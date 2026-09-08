@@ -1,0 +1,560 @@
+"""Durable source/follower copy-episode state machine for issue #1659.
+
+The executor supplies already-settled broker observations and owns dispatch plus
+the audited notification chokepoint.  This module deliberately has no broker,
+transport, or Telegram client dependency: copy evidence must not perturb exits,
+protective orders, flattening, or reconciliation when its writer or alert path
+is unavailable.
+"""
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Literal
+
+from sqlalchemy import text
+
+log = logging.getLogger(__name__)
+
+EpisodeState = Literal["open", "copy_pass", "follower_missed_roundtrip"]
+
+
+@dataclass(frozen=True)
+class CopyRouteKey:
+    """The durable entry-halt scope: one source/follower/exact contract route."""
+
+    source_account: str
+    follower_account: str
+    canonical_contract: str
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("source_account", self.source_account),
+            ("follower_account", self.follower_account),
+            ("canonical_contract", self.canonical_contract),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty exact string")
+
+
+@dataclass(frozen=True)
+class CopyRoute:
+    """Episode identity; native source trade/order evidence distinguishes rounds."""
+
+    source_account: str
+    follower_account: str
+    canonical_contract: str
+    source_trade_id: str
+
+    def __post_init__(self) -> None:
+        # Do not manufacture a strategy or route constant here. source_trade_id
+        # is a stable native source order/trade identity captured by the caller.
+        for name, value in (
+            ("source_account", self.source_account),
+            ("follower_account", self.follower_account),
+            ("canonical_contract", self.canonical_contract),
+            ("source_trade_id", self.source_trade_id),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty exact string")
+
+    @property
+    def halt_key(self) -> CopyRouteKey:
+        return CopyRouteKey(self.source_account, self.follower_account, self.canonical_contract)
+
+    @property
+    def alert_subject(self) -> str:
+        # Delimiter-safe stable key: JSON preserves exact account/contract text.
+        return json.dumps(
+            [self.source_account, self.follower_account, self.canonical_contract, self.source_trade_id],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+
+
+@dataclass
+class CopyEpisode:
+    route: CopyRoute
+    source_entry_at: datetime
+    source_entry_id: str | None = None
+    follower_entry_at: datetime | None = None
+    follower_entry_id: str | None = None
+    source_exit_at: datetime | None = None
+    source_exit_id: str | None = None
+    follower_exit_at: datetime | None = None
+    follower_exit_id: str | None = None
+    follower_window_start: datetime | None = None
+    follower_window_end: datetime | None = None
+    pending_source_exit_at: datetime | None = None
+    state: EpisodeState = "open"
+    causal_classification: str | None = None
+    observations: list[dict[str, Any]] = field(default_factory=list)
+
+    def evidence(self) -> dict[str, Any]:
+        """Bound retained observation evidence independently of DB storage."""
+        return {
+            "source": {
+                "entry_at": _iso(self.source_entry_at), "entry_id": self.source_entry_id,
+                "exit_at": _iso(self.source_exit_at), "exit_id": self.source_exit_id,
+            },
+            "follower": {
+                "entry_at": _iso(self.follower_entry_at), "entry_id": self.follower_entry_id,
+                "exit_at": _iso(self.follower_exit_at), "exit_id": self.follower_exit_id,
+                "window_start": _iso(self.follower_window_start),
+                "window_end": _iso(self.follower_window_end),
+            },
+            "observations": self.observations[-32:],
+        }
+
+
+def _utc(value: datetime) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError("observation time must be datetime")
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _iso(value: datetime | None) -> str | None:
+    return _utc(value).isoformat().replace("+00:00", "Z") if value else None
+
+
+def _call_writer(writer: Callable[..., Any], *args: Any) -> bool:
+    """Run a synchronous audit writer without allowing it to change trading flow."""
+    try:
+        return writer(*args) is not False
+    except Exception as exc:
+        log.warning("copy_episode_persist_failed: %s", exc)
+        return False
+
+
+class CopyEpisodeTracker:
+    """Settled-observation transition engine with durable exact-route halt state.
+
+    It opens only from source-open/follower-flat.  Terminal episode evidence is
+    immutable: later observations and alert dedup acknowledgement are not a
+    rearm mechanism.  ``restore_halts`` is called at executor startup; only
+    ``rearm`` with operator verification is allowed to clear a route halt.
+    """
+
+    def __init__(
+        self,
+        *,
+        exit_debounce: timedelta = timedelta(seconds=5),
+        persist: Callable[[CopyEpisode], bool] | None = None,
+        persist_halt: Callable[[CopyRoute, CopyEpisode], bool] | None = None,
+    ) -> None:
+        if exit_debounce.total_seconds() < 0:
+            raise ValueError("exit_debounce must be non-negative")
+        self.exit_debounce = exit_debounce
+        self._persist = persist or (lambda _episode: True)
+        self._persist_halt = persist_halt or (lambda _route, _episode: True)
+        self._episodes: dict[CopyRoute, CopyEpisode] = {}
+        self._halted_routes: set[CopyRouteKey] = set()
+        # A terminal incident is allowed to halt locally before its bounded DB
+        # writes complete. A failed terminal-episode or route-halt write must
+        # block that exact route because a restart could otherwise reopen it.
+        # This is intentionally route-local: an unreadable durable halt store
+        # remains a global entry failure at the executor hydration gate, but one
+        # failed route write does not fabricate containment failures for
+        # unrelated, successfully hydrated routes.
+        self._halt_persistence_failed_routes: set[CopyRouteKey] = set()
+
+    @property
+    def halted_routes(self) -> frozenset[CopyRouteKey]:
+        return frozenset(self._halted_routes)
+
+    @property
+    def halt_persistence_failed(self) -> bool:
+        """Whether any armed terminal episode or route halt is not durable."""
+        return bool(self._halt_persistence_failed_routes)
+
+    def halt_persistence_failed_for(self, route: CopyRoute | CopyRouteKey) -> bool:
+        """Return whether this exact route's armed terminal persistence failed."""
+        key = route.halt_key if isinstance(route, CopyRoute) else route
+        return key in self._halt_persistence_failed_routes
+
+    def restore_halts(self, routes: list[CopyRouteKey] | tuple[CopyRouteKey, ...] | set[CopyRouteKey]) -> None:
+        """Reload active route halts after restart; no current observation clears them."""
+        self._halted_routes.update(routes)
+
+    def is_halted(self, route: CopyRoute | CopyRouteKey) -> bool:
+        return (route.halt_key if isinstance(route, CopyRoute) else route) in self._halted_routes
+
+    def rearm(
+        self,
+        route: CopyRoute | CopyRouteKey,
+        *,
+        verified_by: str,
+        verification_evidence: str,
+        persist_rearm: Callable[[CopyRouteKey, str, str], bool],
+    ) -> bool:
+        """Clear only after documented verification has durably succeeded."""
+        key = route.halt_key if isinstance(route, CopyRoute) else route
+        if not isinstance(verified_by, str) or not verified_by.strip():
+            raise ValueError("verified_by is required for route-halt rearm")
+        if not isinstance(verification_evidence, str) or not verification_evidence.strip():
+            raise ValueError("verification_evidence is required for route-halt rearm")
+        if key not in self._halted_routes:
+            return False
+        if not _call_writer(persist_rearm, key, verified_by, verification_evidence):
+            return False
+        self._halted_routes.discard(key)
+        self._halt_persistence_failed_routes.discard(key)
+        return True
+
+    def episode(self, route: CopyRoute) -> CopyEpisode | None:
+        return self._episodes.get(route)
+
+    def observe(
+        self,
+        route: CopyRoute,
+        *,
+        source_position: int,
+        follower_position: int,
+        observed_at: datetime,
+        source_order_id: str | None = None,
+        follower_order_id: str | None = None,
+        halt_enabled: bool = False,
+    ) -> CopyEpisode | None:
+        """Apply one already-settled source/follower observation.
+
+        A flat/flat observation without an existing episode is ignored.  This
+        prevents a stale reconcile read from inventing a successful round trip.
+        """
+        at = _utc(observed_at)
+        episode = self._episodes.get(route)
+        if episode is None:
+            if source_position == 0 or follower_position != 0:
+                return None
+            episode = CopyEpisode(
+                route=route,
+                source_entry_at=at,
+                source_entry_id=source_order_id,
+                follower_window_start=at,
+            )
+            self._episodes[route] = episode
+            self._record(episode, at, source_position, follower_position)
+            self._save(episode)
+            return episode
+
+        # A duplicate observation of a terminal source trade must not reopen,
+        # backdate, or otherwise rewrite its proven outcome.
+        if episode.state in ("follower_missed_roundtrip", "copy_pass"):
+            return episode
+
+        self._record(episode, at, source_position, follower_position)
+        if source_position != 0:
+            # A source reopen disproves an unterminalized flat read.  Do not
+            # retain its provisional exit evidence: the next real source exit
+            # must carry its own timestamp and native identity into the audit.
+            episode.pending_source_exit_at = None
+            episode.source_exit_at = None
+            episode.source_exit_id = None
+            if episode.source_entry_id is None and source_order_id:
+                episode.source_entry_id = source_order_id
+            if follower_position != 0 and episode.follower_entry_at is None:
+                episode.follower_entry_at = at
+                episode.follower_entry_id = follower_order_id
+            episode.follower_window_end = at
+            self._save(episode)
+            return episode
+
+        if episode.source_exit_at is None:
+            episode.source_exit_at = at
+            episode.source_exit_id = source_order_id
+        if follower_position != 0:
+            if episode.follower_entry_at is None:
+                episode.follower_entry_at = at
+                episode.follower_entry_id = follower_order_id
+            episode.follower_window_end = at
+            self._save(episode)
+            return episode
+        if episode.follower_entry_at is not None:
+            episode.follower_exit_at = at
+            episode.follower_exit_id = follower_order_id
+            episode.follower_window_end = at
+            episode.state = "copy_pass"
+            episode.causal_classification = "follower_entry_observed"
+            self._save(episode)
+            return episode
+
+        if episode.pending_source_exit_at is None:
+            episode.pending_source_exit_at = at
+            episode.follower_window_end = at
+            if self.exit_debounce > timedelta(0):
+                self._save(episode)
+                return episode
+        if at - episode.pending_source_exit_at < self.exit_debounce:
+            episode.follower_window_end = at
+            self._save(episode)
+            return episode
+
+        episode.follower_window_end = at
+        episode.state = "follower_missed_roundtrip"
+        episode.causal_classification = "source_open_follower_flat_then_source_exit_without_follower_entry"
+        if halt_enabled:
+            # Preserve local containment before either best-effort audit writer.
+            # Only the normal-entry gate consumes this state; exits, protection,
+            # flattening, and reconciliation remain independent.
+            self._halted_routes.add(route.halt_key)
+        episode_persisted = self._save(episode)
+        if halt_enabled:
+            # A terminal episode that cannot be retained would be forgotten on
+            # restart unless the normal-entry gate treats this exact route as
+            # unavailable. Do not let successful route-halt persistence hide a
+            # failed episode-audit write.
+            if not episode_persisted:
+                self._halt_persistence_failed_routes.add(route.halt_key)
+                log.error(
+                    "copy_episode_terminal_persistence_unavailable: source=%s follower=%s contract=%s",
+                    route.source_account,
+                    route.follower_account,
+                    route.canonical_contract,
+                )
+            if not _call_writer(self._persist_halt, route, episode):
+                self._halt_persistence_failed_routes.add(route.halt_key)
+        return episode
+
+    @staticmethod
+    def _record(episode: CopyEpisode, at: datetime, source_position: int, follower_position: int) -> None:
+        episode.observations.append({
+            "at": _iso(at), "source_position": int(source_position), "follower_position": int(follower_position),
+        })
+        if len(episode.observations) > 32:
+            del episode.observations[:-32]
+
+    def _save(self, episode: CopyEpisode) -> bool:
+        """Return whether this episode snapshot reached durable storage."""
+        return _call_writer(self._persist, episode)
+
+
+async def notify_missed_roundtrip(
+    episode: CopyEpisode,
+    notification_chokepoint: Callable[[CopyEpisode], Any],
+    *,
+    record_fire: Callable[[str, str], Any] | None = None,
+    record_drop: Callable[[str, str, str], Any] | None = None,
+    window_minutes: int = 30,
+) -> bool:
+    """Deliver one terminal incident through the executor's sanctioned path.
+
+    The adapter's boundary is deliberately ``CopyEpisode`` so callers cannot
+    accidentally pass a strategy/reason notifier with incompatible arity.
+    Each dedup suppression, transport failure, and completed delivery is sent
+    to the supplied money-path audit seams.  Audit/notification failures never
+    change the already-local containment state.
+    """
+    if episode.state != "follower_missed_roundtrip":
+        return False
+
+    alert_type = "follower_missed_roundtrip"
+    subject = episode.route.alert_subject
+
+    async def audit_drop(reason: str) -> None:
+        if record_drop is None:
+            return
+        try:
+            result = record_drop(alert_type, subject, reason)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("copy_episode_alert_drop_audit_failed: reason=%s", reason)
+
+    try:
+        from src.live import _alert_dedup
+        should_fire = await _alert_dedup.should_fire(alert_type, subject, window_minutes=window_minutes)
+    except Exception:
+        log.exception("copy_episode_alert_dedup_failed")
+        await audit_drop("dedup_failed")
+        return False
+    if not should_fire:
+        await audit_drop("dedup_suppressed")
+        return False
+
+    try:
+        result = notification_chokepoint(episode)
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        # Containment was committed before this best-effort operator page.
+        log.exception("copy_episode_alert_delivery_failed")
+        await audit_drop("delivery_failed")
+        return False
+
+    if record_fire is not None:
+        try:
+            recorded = record_fire(alert_type, subject)
+            if inspect.isawaitable(recorded):
+                await recorded
+        except Exception:
+            # The page was delivered; retain that fact in logs even if the
+            # secondary audit writer is unavailable.
+            log.exception("copy_episode_alert_fire_audit_failed")
+    return True
+
+
+def persist_copy_episode(session_factory: Callable[[], Any], episode: CopyEpisode, *, logger=None) -> bool:
+    """Durably upsert an episode; this audit writer never becomes an order dependency."""
+    logger = logger or log
+    try:
+        with session_factory() as session:
+            # Evidence must not become an unbounded order-path dependency.
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            session.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            session.execute(text("""
+                INSERT INTO follower_copy_episodes (
+                    source_account, follower_account, canonical_contract, source_trade_id,
+                    source_entry_at, source_entry_id, source_exit_at, source_exit_id,
+                    follower_entry_at, follower_entry_id, follower_exit_at, follower_exit_id,
+                    follower_window_start, follower_window_end, state, causal_classification, evidence
+                ) VALUES (
+                    :source_account, :follower_account, :canonical_contract, :source_trade_id,
+                    :source_entry_at, :source_entry_id, :source_exit_at, :source_exit_id,
+                    :follower_entry_at, :follower_entry_id, :follower_exit_at, :follower_exit_id,
+                    :follower_window_start, :follower_window_end, :state, :causal_classification,
+                    CAST(:evidence AS jsonb)
+                ) ON CONFLICT (source_account, follower_account, canonical_contract, source_trade_id, source_entry_at)
+                DO UPDATE SET
+                    source_entry_id = EXCLUDED.source_entry_id, source_exit_at = EXCLUDED.source_exit_at,
+                    source_exit_id = EXCLUDED.source_exit_id, follower_entry_at = EXCLUDED.follower_entry_at,
+                    follower_entry_id = EXCLUDED.follower_entry_id, follower_exit_at = EXCLUDED.follower_exit_at,
+                    follower_exit_id = EXCLUDED.follower_exit_id, follower_window_start = EXCLUDED.follower_window_start,
+                    follower_window_end = EXCLUDED.follower_window_end, state = EXCLUDED.state,
+                    causal_classification = EXCLUDED.causal_classification, evidence = EXCLUDED.evidence,
+                    updated_at = CURRENT_TIMESTAMP
+            """), {
+                "source_account": episode.route.source_account, "follower_account": episode.route.follower_account,
+                "canonical_contract": episode.route.canonical_contract, "source_trade_id": episode.route.source_trade_id,
+                "source_entry_at": episode.source_entry_at, "source_entry_id": episode.source_entry_id,
+                "source_exit_at": episode.source_exit_at, "source_exit_id": episode.source_exit_id,
+                "follower_entry_at": episode.follower_entry_at, "follower_entry_id": episode.follower_entry_id,
+                "follower_exit_at": episode.follower_exit_at, "follower_exit_id": episode.follower_exit_id,
+                "follower_window_start": episode.follower_window_start, "follower_window_end": episode.follower_window_end,
+                "state": episode.state, "causal_classification": episode.causal_classification,
+                "evidence": json.dumps(episode.evidence(), sort_keys=True, separators=(",", ":")),
+            })
+            session.commit()
+        return True
+    except Exception as exc:
+        logger.warning("copy_episode_persist_failed: %s", exc)
+        return False
+
+
+def persist_copy_route_halt(session_factory: Callable[[], Any], route: CopyRoute, episode: CopyEpisode, *, logger=None) -> bool:
+    """Persist/reactivate an active exact-route halt with immutable rearm audit."""
+    logger = logger or log
+    try:
+        with session_factory() as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            session.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            result = session.execute(text("""
+                INSERT INTO follower_copy_route_halts (
+                    source_account, follower_account, canonical_contract, source_trade_id,
+                    source_entry_at, reason, evidence
+                ) VALUES (
+                    :source_account, :follower_account, :canonical_contract, :source_trade_id,
+                    :source_entry_at, :reason, CAST(:evidence AS jsonb)
+                ) ON CONFLICT (source_account, follower_account, canonical_contract)
+                DO UPDATE SET
+                    source_trade_id = EXCLUDED.source_trade_id,
+                    source_entry_at = EXCLUDED.source_entry_at,
+                    reason = EXCLUDED.reason,
+                    evidence = EXCLUDED.evidence,
+                    halted_at = CURRENT_TIMESTAMP,
+                    -- A verified rearm is immutable audit history.  A later
+                    -- incident reactivates the route atomically rather than
+                    -- being suppressed by the old rearmed_at marker.
+                    rearmed_at = NULL,
+                    rearmed_by = NULL,
+                    rearm_evidence = NULL
+                RETURNING source_account
+            """), {
+                "source_account": route.source_account, "follower_account": route.follower_account,
+                "canonical_contract": route.canonical_contract, "source_trade_id": route.source_trade_id,
+                "source_entry_at": episode.source_entry_at,
+                "reason": episode.causal_classification,
+                "evidence": json.dumps(episode.evidence(), sort_keys=True, separators=(",", ":")),
+            })
+            # A durable containment write is confirmed only by exactly one
+            # affected row.  SQLAlchemy uses an unknown rowcount when a driver
+            # cannot verify it; that is not proof an active halt persisted.
+            if getattr(result, "rowcount", None) != 1:
+                rollback = getattr(session, "rollback", None)
+                if callable(rollback):
+                    rollback()
+                logger.warning(
+                    "copy_route_halt_persist_unconfirmed_rows: rowcount=%r",
+                    getattr(result, "rowcount", None),
+                )
+                return False
+            session.commit()
+        return True
+    except Exception as exc:
+        logger.warning("copy_route_halt_persist_failed: %s", exc)
+        return False
+
+
+def load_active_copy_route_halts(
+    session_factory: Callable[[], Any], *, logger=None, strict: bool = False,
+) -> set[CopyRouteKey]:
+    """Load only unrearmed exact route halts for executor startup.
+
+    ``strict`` is for the normal-entry gate: an unreadable database is not
+    evidence that no route is halted, so callers must fail closed.  The default
+    preserves the historical best-effort audit-reader contract.
+    """
+    logger = logger or log
+    try:
+        with session_factory() as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            session.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            rows = session.execute(text("""
+                SELECT source_account, follower_account, canonical_contract
+                  FROM follower_copy_route_halts
+                 WHERE rearmed_at IS NULL
+            """)).fetchall()
+        return {CopyRouteKey(str(row[0]), str(row[1]), str(row[2])) for row in rows}
+    except Exception as exc:
+        logger.warning("copy_route_halt_load_failed: %s", exc)
+        if strict:
+            raise RuntimeError("copy route halt state unavailable") from exc
+        return set()
+
+
+def rearm_copy_route_halt(
+    session_factory: Callable[[], Any], key: CopyRouteKey, verified_by: str, verification_evidence: str, *, logger=None,
+) -> bool:
+    """Durably document a verified rearm. Alerts and flat reads cannot call this."""
+    if not verified_by.strip() or not verification_evidence.strip():
+        raise ValueError("verified rearm requires operator and evidence")
+    logger = logger or log
+    try:
+        with session_factory() as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            session.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            result = session.execute(text("""
+                UPDATE follower_copy_route_halts
+                   SET rearmed_at = CURRENT_TIMESTAMP,
+                       rearmed_by = :verified_by,
+                       rearm_evidence = :verification_evidence,
+                       rearm_history = rearm_history || jsonb_build_array(jsonb_build_object(
+                           'rearmed_at', CURRENT_TIMESTAMP,
+                           'rearmed_by', :verified_by,
+                           'rearm_evidence', :verification_evidence
+                       ))
+                 WHERE source_account = :source_account AND follower_account = :follower_account
+                   AND canonical_contract = :canonical_contract AND rearmed_at IS NULL
+            """), {
+                "source_account": key.source_account, "follower_account": key.follower_account,
+                "canonical_contract": key.canonical_contract, "verified_by": verified_by,
+                "verification_evidence": verification_evidence,
+            })
+            session.commit()
+        # A missing/unknown rowcount is not proof that the durable rearm happened.
+        # Keep the in-memory halt armed unless PostgreSQL confirms one row changed.
+        return getattr(result, "rowcount", None) == 1
+    except Exception as exc:
+        logger.warning("copy_route_halt_rearm_failed: %s", exc)
+        return False

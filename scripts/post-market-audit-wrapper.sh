@@ -39,12 +39,31 @@ if ! [[ "$CAT_F" =~ ^[0-9]+$ ]]; then
     [[ "$rc" == "0" ]] && rc=1
 fi
 
+# Producer degradation markers are authoritative independently of Category F.
+# A later terminal-order category can supersede a strategy's displayed data
+# category, so preserve both the specific markers and generic PARTIAL verdict.
+LIVE_BAR_DEGRADED=false
+EXECUTION_OUTCOME_DEGRADED=false
+AUDIT_PARTIAL=false
+if grep -q '^AUDIT_LIVE_BAR_DEGRADED=true' "$ARTIFACT"; then
+    LIVE_BAR_DEGRADED=true
+fi
+if grep -q '^AUDIT_EXECUTION_OUTCOME_DEGRADED=true' "$ARTIFACT"; then
+    EXECUTION_OUTCOME_DEGRADED=true
+fi
+if grep -q '^AUDIT_VERDICT=PARTIAL$' "$ARTIFACT"; then
+    AUDIT_PARTIAL=true
+fi
+
 if [[ "$rc" == "0" ]]; then
     result="PASS"
     log_result="pass"
     if [[ "$CAT_F" != "0" ]]; then
         result="FINDINGS"
         log_result="fail"
+    elif [[ "$LIVE_BAR_DEGRADED" == "true" || "$EXECUTION_OUTCOME_DEGRADED" == "true" || "$AUDIT_PARTIAL" == "true" ]]; then
+        result="PARTIAL"
+        log_result="partial"
     fi
 
     verdict="AUDIT_VERDICT: result=${result} cat_f=${CAT_F} date=${AUDIT_DATE} artifact=${ARTIFACT}"

@@ -13,11 +13,12 @@ $ErrorActionPreference = 'Stop'
 if ($From -gt $To) { throw '--From must not exceed --To.' }
 if (($To - $From + 1) -gt $BatchSize) { throw 'Requested range width must not exceed --BatchSize.' }
 New-Item -ItemType Directory -Force -Path $InstallDirectory | Out-Null
-$request = @{ schema_version = 1; requested_at = (Get-Date).ToString('o'); from = $From; to = $To; batch_size = $BatchSize; dry_run = [bool]$DryRun }
+$unavailableMessage = 'CAPABILITY_UNAVAILABLE: legacy simulation-account provisioning has no reviewed typed-capability executor.'
+$request = @{ schema_version = 1; mode = 'provision'; capability_status = 'unavailable'; failure_reason = $unavailableMessage; requested_at = (Get-Date).ToString('o'); from = $From; to = $To; batch_size = $BatchSize; dry_run = [bool]$DryRun }
 $request | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDirectory 'request.json') -Encoding UTF8
-Write-Output "Wrote bounded request SimRalph-$From through SimRalph-$To."
 if ($Start) {
-    schtasks.exe /Run /TN $TaskName | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to trigger scheduled task '$TaskName'." }
-    Write-Output "Triggered $TaskName. It will run only in the logged-on operator's interactive desktop session."
+    [Console]::Error.WriteLine("$unavailableMessage Request was recorded but the interactive task was not triggered.")
+    exit 3
 }
+[Console]::Error.WriteLine("$unavailableMessage Bounded request was recorded for audit only; use no task trigger.")
+exit 3

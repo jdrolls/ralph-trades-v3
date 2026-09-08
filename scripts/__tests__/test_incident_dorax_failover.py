@@ -546,8 +546,8 @@ def test_persisted_completed_step_history_reuses_authority_duplicate_denial():
     assert completed_step.denial_reason == "duplicate_destructive_action"
     assert completed_step.would_authorize is False
     assert completed_step.would_execute is False
-    assert uncompleted_step.denial_reason is None
-    assert uncompleted_step.would_authorize is True
+    assert uncompleted_step.denial_reason == "operation_step_mismatch"
+    assert uncompleted_step.would_authorize is False
     assert uncompleted_step.would_execute is False
 
 

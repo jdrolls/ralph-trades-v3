@@ -195,19 +195,14 @@ Cross-cutting rules that bite in nearly every session. The full catalog is in [d
 
 ## PR Review Routing
 
-Ralph is real-money trading code. Open PRs get a layered pre-merge review, then a post-merge cloud audit. Pick the surface by merge state and run them in this order on every non-trivial PR:
+Ralph is real-money trading code. Every non-trivial PR passes deterministic acceptance checks and dora's fail-closed independent cross-vendor `ReviewGate` before merge. The gate inlines the merge-base diff through `ReviewBundle.ts`, supplies the actual builder vendor family to Cato, and blocks merge on incomplete, unavailable, malformed, or same-vendor review. GitHub inline comments are optional presentation, not review evidence or merge eligibility.
 
-**1. Security guidance (pre-merge, run FIRST) — `/security-review`**
-- **Invocation:** check out the PR branch (`gh pr checkout <PR#>`), then run `/security-review` (the built-in Claude Code security skill — completes a security review of the pending changes on the current branch). It ships with the harness; no plugin install required.
-- **When to run:** on every open PR that touches credentials, auth/bearer middleware, SQL/DB queries, order-execution or risk paths, webhook/CrossTrade payloads, or any input parsing — i.e. effectively all Ralph PRs, since this is real-money code. Run it BEFORE `/code-review` so security anti-patterns (injection, secret leakage, unsafe deserialization, missing authZ, unvalidated external input) are surfaced first.
-- **Output:** findings are reported on the changes in the branch diff; triage them inline before merge. Pair with `--comment` on the code-review pass below to post the combined pre-merge findings to the PR.
-- **Why this tool:** `/security-review` is the dedicated, security-only pass. It is distinct from `/code-review` (bugs + quality) and from the general-purpose `code-reviewer` agent in the installed `pr-review-toolkit` plugin (which treats security as one concern among many). For a security-anti-pattern safety net on real-money code, the dedicated skill is the correct fit — and it's native, so there is no third-party supply-chain surface.
+**Security review (separate pre-merge gate)**
+- Run the dedicated `/security-review` for credentials, auth/bearer middleware, SQL/DB queries, order-execution or risk paths, webhook/CrossTrade payloads, deploy/hook changes, and untrusted-input parsing. Ralph money-path changes normally meet this threshold.
+- Resolve its findings before merge in addition to the generic independent audit. A security-specific pass is additive; cross-vendor general review does not replace it.
 
-**2. Inline scan (pre-merge, cheap, local) — `/code-review high --comment`**
-- claude-code v2.1.147 renamed `/simplify` to `/code-review` and added `--comment` to post findings as inline GitHub PR comments. Use on open PRs to catch bugs before merge. Runs after the security pass.
-
-**3. Cloud audit (post-merge, billed) — `/ultrareview <PR#>`**
-- claude-code 2.1.111+ cloud-multi-agent review; the canonical post-merge audit (also invoked automatically by FixIssue Step 11a after each merge). Cost is user-billed cloud-side — one run per PR; do not fan out across a batch without explicit confirmation.
+**Optional post-merge audit — `/ultrareview <PR#>`**
+- This is attended, billed defense-in-depth after merge. It is not automatic, not a pre-merge fallback, and does not substitute for either required gate.
 
 ## Deployment
 

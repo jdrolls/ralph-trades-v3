@@ -184,6 +184,30 @@ NT EXECUTION CROSS-REFERENCE: no CSV for 2026-05-19 found; pass --nt-csv PATH or
 AUDIT_CSV_SKIPPED=true
 '
 
+# #1661 regression: live-bars source degradation is retained even after an
+# Unknown/Discarded terminal-order result selects G_EXECUTION_OUTCOME_DEGRADED.
+SAMPLE_1661_COMBINED_PARTIAL_OUTPUT='Auditing 2026-09-01
+
+SESSION SUMMARY
+  Enabled strategies: 1
+  Strategies with trades: 0
+  Total live trades: 0
+
+DIVERGENCE CLASSIFICATION
+ ⚠ G_EXECUTION_OUTCOME_DEGRADED    1 strategies
+
+AUDIT_CAT_F_COUNT=0
+AUDIT_LIVE_BAR_DEGRADED=true strategies=[1661] reason=daily-parquet-absent-live-unattested
+AUDIT_VERDICT=PARTIAL
+AUDIT_EXECUTION_OUTCOME_DEGRADED=true strategies=[1661]
+
+NT EXECUTION CROSS-REFERENCE
+  Source: /tmp/nt.csv
+  NT executions for 2026-09-01: 0
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+
 SAMPLE_ZERO_ACTIVITY_OUTPUT='Auditing 2026-05-19
 
 SESSION SUMMARY
@@ -546,6 +570,31 @@ assert "T3.MEMORY contains single-layer note" "grep -q 'single-layer' \"$PMAUDIT
 assert "T3.audit-degraded gh issue filed" "grep -q 'audit-degraded' \"$PMAUDIT_GH_LOG\""
 assert "T3.telegram PARTIAL" "grep -q '^telegram PARTIAL' \"$PMAUDIT_TG_LOG\""
 assert "T3.jsonl partial" "grep -q 'post_market cron partial' \"$PMAUDIT_LOG_LOG\""
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 3b: #1661 combined live-bars-unattested + Unknown/Discarded outcome
+# must be PARTIAL, not PASS, with clean DB/CSV probes and no F findings.
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 3b: #1661 combined source/outcome degradation is PARTIAL ==="
+setup_tmp
+write_mock_audit SAMPLE_1661_COMBINED_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_3B="$(bash "$PIPELINE" 2026-09-01 2>"$TMPDIR/stderr.log")"
+EXIT_3B=$?
+
+assert "T3b.exit==0" "[ $EXIT_3B -eq 0 ]"
+assert "T3b.verdict=PARTIAL (NOT PASS)" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^verdict=PARTIAL$'"
+assert "T3b.no Category F findings" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^cat_f_bugs=0$'"
+assert "T3b.live-bar degradation propagated" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^live_bar_degraded=true$'"
+assert "T3b.execution-outcome degradation propagated" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^execution_outcome_degraded=true$'"
+assert "T3b.generic producer PARTIAL propagated" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^producer_partial=true$'"
+assert "T3b.clean DB probe remains verified" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^db_probe_ok=true$'"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────

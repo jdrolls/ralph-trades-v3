@@ -1,0 +1,10 @@
+{
+  "order_id": "NT-M2K-20260901-0001",
+  "account": "SimCT-Tradeify-3",
+  "instrument": "M2K SEP26",
+  "order_action": "SellShort",
+  "order_state": "Rejected",
+  "quantity": 1,
+  "timestamp": "2026-09-01T14:31:02Z",
+  "reason": "Market data is not enabled for M2K SEP26"
+}

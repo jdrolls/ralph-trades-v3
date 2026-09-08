@@ -99,7 +99,14 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity
   FROM live_orders o
   JOIN live_strategies ls ON ls.id = o.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
- WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+ WHERE (
+       (NULLIF(BTRIM(o.effective_account), '') IS NOT NULL
+        AND LOWER(BTRIM(o.effective_account)) = LOWER(%(account)s))
+       OR
+       (NULLIF(BTRIM(o.effective_account), '') IS NULL
+        AND (LOWER(sa.name) = LOWER(%(account)s)
+             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
+   )
    AND o.contract_symbol LIKE %(instr_like)s
    AND o.action = %(action)s
    AND o.quantity >= %(quantity)s
@@ -137,7 +144,14 @@ SELECT p.id, p.opened_at, p.closed_at,
        WHERE matched_position_id IS NOT NULL
        GROUP BY matched_position_id
   ) agg ON agg.matched_position_id = p.id
- WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+ WHERE (
+       (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
+        AND LOWER(BTRIM(p.effective_account)) = LOWER(%(account)s))
+       OR
+       (NULLIF(BTRIM(p.effective_account), '') IS NULL
+        AND (LOWER(sa.name) = LOWER(%(account)s)
+             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
+   )
    AND p.contract_symbol LIKE %(instr_like)s
    AND p.opened_at <= ((%(nt_time)s AT TIME ZONE 'UTC') + make_interval(secs => %(window)s))
    AND (
@@ -162,7 +176,14 @@ SELECT p.id
   FROM live_positions p
   JOIN live_strategies ls ON ls.id = p.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
- WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+ WHERE (
+       (NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
+        AND LOWER(BTRIM(p.effective_account)) = LOWER(%(account)s))
+       OR
+       (NULLIF(BTRIM(p.effective_account), '') IS NULL
+        AND (LOWER(sa.name) = LOWER(%(account)s)
+             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
+   )
    AND (p.stop_order_id = %(order_id)s OR p.take_profit_order_id = %(order_id)s)
  LIMIT 1
 """
@@ -599,5 +620,27 @@ def _notify_orphan_alert(
         )
 
 
+def reconcile_entry_finality_observe() -> None:
+    """Run #1660's local finalizer without changing fill reconciliation availability.
+
+    The finalizer has no broker/order side effect.  A missing forward migration or
+    other finalizer failure is isolated so the established execution reconciler and
+    its orphan alert semantics remain unchanged during rollout.
+    """
+    try:
+        from finality import reconcile_entry_finality
+        reconcile_entry_finality()
+    except Exception:
+        # Keep this failure observable at the existing reconciliation log surface.
+        # Missing or incompatible #1660 schema is intentionally fail-closed in
+        # finality.py, but must not prevent the established fill reconciler from
+        # completing before this observer runs.
+        log.exception(
+            "entry_finality_reconcile_failed: finality unavailable; schema may be "
+            "missing or incompatible; established reconciliation was not interrupted"
+        )
+
+
 if __name__ == "__main__":
     reconcile_once()
+    reconcile_entry_finality_observe()

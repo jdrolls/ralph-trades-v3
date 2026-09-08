@@ -105,6 +105,21 @@ def test_exact_production_resolver_is_used_and_unsupported_root_fails_closed(mon
     assert "unsupported_root" in results[0].evidence["failure_reasons"]
 
 
+def test_fail_evidence_preserves_the_full_certification_schema():
+    result = _mod.certify_contract(
+        contract="UNKNOWN 09-26", root="UNKNOWN", tick_size=0.25,
+        samples=[], ibkr_quote=None, now_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert {
+        "freshness_classification", "feed_parity_verdict", "market_quality_classification",
+        "temporal_skew_seconds", "temporal_skew_basis", "nt", "ibkr", "parity_ticks",
+        "spread_ticks", "basis_ticks",
+    } <= result.evidence.keys()
+    assert result.evidence["freshness_classification"] == "unknown"
+    assert result.evidence["feed_parity_verdict"] is False
+
+
 def test_load_quote_samples_skips_malformed_rows_and_returns_valid_samples(monkeypatch):
     monkeypatch.setattr(_mod, "_canonical_contract", lambda instrument: instrument)
     db = FakeDb([
@@ -136,6 +151,96 @@ def test_liquid_contract_enforces_five_second_quote_age():
     assert "nt_quote_age_exceeds_policy" in result.evidence["failure_reasons"]
 
 
+def test_liquid_quote_fresh_at_nt_capture_passes_after_slow_ibkr_observation():
+    ibkr_observed = NOW + timedelta(seconds=6)
+    result = _mod.certify_contract(
+        contract="ES 09-26", root="ES", tick_size=0.25,
+        samples=_history(lag=1),
+        ibkr_quote=_mod.IBKRQuote(5000.0, 5000.25, ibkr_observed, ibkr_observed),
+        now_utc=ibkr_observed, nt_capture_utc=NOW,
+    )
+    assert result.status == "pass"
+    assert result.evidence["freshness_classification"] == "fresh"
+    assert result.evidence["nt"]["quote_age_seconds"] == 1.0
+    assert result.evidence["temporal_skew_seconds"] == 7.0
+    assert result.evidence["temporal_skew_basis"] == "exchange_event_timestamps"
+
+
+def test_missing_nt_snapshot_does_not_add_unavailable_quote_age_reason():
+    result = _mod.certify_contract(
+        contract="ES 09-26", root="ES", tick_size=0.25,
+        samples=[], ibkr_quote=_quote(), now_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert {"insufficient_recent_samples", "missing_nt_quote_snapshot"} <= set(result.evidence["failure_reasons"])
+    assert "nt_quote_age_exceeds_policy" not in result.evidence["failure_reasons"]
+
+
+def test_missing_nt_quote_timestamps_fail_closed_for_liquid_contract():
+    samples = [
+        _mod.QuoteSample(
+            "ES 09-26", "IBKR", NOW - timedelta(seconds=(3 - i) * 15),
+            5000.0, 5000.25, None, None, 10, True,
+        )
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(
+        contract="ES 09-26", root="ES", tick_size=0.25,
+        samples=samples, ibkr_quote=_quote(), now_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert result.evidence["freshness_classification"] == "stale"
+    assert "nt_fixed_delay_unproven" in result.evidence["failure_reasons"]
+
+
+def test_thin_unknown_quote_clock_is_not_snapshot_confirmed():
+    old_quote = NOW - timedelta(seconds=61)
+    samples = [
+        _mod.QuoteSample(
+            "UB 09-26", "IBKR", NOW - timedelta(seconds=(3 - i) * 15),
+            120.0, 120.03125,
+            old_quote if i < 3 else None,
+            old_quote if i < 3 else None,
+            10, True,
+        )
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(
+        contract="UB 09-26", root="UB", tick_size=0.03125,
+        samples=samples,
+        ibkr_quote=_mod.IBKRQuote(120.0, 120.03125, NOW, NOW),
+        now_utc=NOW, nt_capture_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert result.evidence["fixed_delay_classification"] == "unknown"
+    assert result.evidence["freshness_classification"] == "stale"
+    assert "nt_fixed_delay_unproven" in result.evidence["failure_reasons"]
+
+
+def test_spread_delta_mismatch_fails_even_when_midpoint_and_sides_match():
+    result = _mod.certify_contract(
+        contract="ES 09-26", root="ES", tick_size=0.25,
+        samples=_history(),
+        ibkr_quote=_mod.IBKRQuote(4999.375, 5000.875, NOW),
+        now_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert result.evidence["feed_parity_verdict"] is False
+    assert "spread_parity_exceeds_policy" in result.evidence["failure_reasons"]
+
+
+def test_fresh_nt_with_unavailable_ibkr_has_distinct_failure_classification():
+    result = _mod.certify_contract(
+        contract="ES 09-26", root="ES", tick_size=0.25,
+        samples=_history(),
+        ibkr_quote=_mod.IBKRQuote(None, None, NOW),
+        now_utc=NOW,
+    )
+    assert result.status == "fail"
+    assert result.evidence["freshness_classification"] == "fresh_nt_ibkr_unavailable"
+    assert "ibkr_bid_ask_invalid" in result.evidence["failure_reasons"]
+
+
 def test_thin_contract_allows_old_last_when_bid_ask_are_fresh():
     # Last-tick age is intentionally absent from the predicate: a thin NQ
     # contract may have an old Last while a current two-sided quote is valid.
@@ -150,6 +255,27 @@ def test_thin_contract_allows_old_last_when_bid_ask_are_fresh():
                                    samples=samples, ibkr_quote=_quote(20000.0, 20000.25), now_utc=NOW)
     assert result.status == "pass"
     assert "last_tick" not in " ".join(result.evidence["failure_reasons"])
+
+
+def test_thin_snapshot_latency_does_not_age_a_fresh_heartbeat():
+    old_quote = NOW - timedelta(seconds=61)
+    samples = [
+        _mod.QuoteSample(
+            "UB 09-26", "IBKR", NOW + timedelta(seconds=1 - (3 - i) * 15),
+            120.0, 120.03125, old_quote, old_quote, 10, True,
+        )
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(
+        contract="UB 09-26", root="UB", tick_size=0.03125, samples=samples,
+        ibkr_quote=_mod.IBKRQuote(
+            120.0, 120.03125, NOW + timedelta(seconds=10), NOW + timedelta(seconds=10)
+        ),
+        now_utc=NOW + timedelta(seconds=10), nt_capture_utc=NOW + timedelta(seconds=1),
+    )
+    assert result.status == "pass"
+    assert result.evidence["freshness_classification"] == "unchanged_but_snapshot_confirmed"
+    assert result.evidence["nt"]["heartbeat_transport_age_seconds"] == 0.0
 
 
 @pytest.mark.parametrize("bid,ask,reason", [(0.0, 1.0, "nt_bid_ask_invalid"), (2.0, 1.0, "nt_bid_ask_crossed")])
@@ -341,13 +467,16 @@ def test_empty_enabled_fleet_is_an_operational_failure(monkeypatch):
 
 def test_run_certification_uses_one_post_snapshot_timestamp_for_every_persisted_row(monkeypatch):
     persisted = []
-    times = iter([NOW, NOW + timedelta(seconds=1)])
+    # One clock read seeds the IBKR helper, one marks the NT capture boundary,
+    # and the final read is the shared persistence timestamp.
+    times = iter([NOW, NOW, NOW + timedelta(seconds=1)])
 
     @contextmanager
     def fake_db():
         yield object()
 
-    async def fake_fetch(*_args, **_kwargs):
+    async def fake_fetch(*_args, **kwargs):
+        await kwargs["before_snapshots"]()
         return {"ES 09-26": _quote(timestamp=NOW + timedelta(seconds=1))}
 
     monkeypatch.setattr(_mod, "_get_db", fake_db)
@@ -369,6 +498,126 @@ async def _async_value(value):
     return value
 
 
+def test_qualification_latency_does_not_age_a_fresh_liquid_evidence_window():
+    current = [NOW]
+    captured = []
+
+    class Ticker:
+        bid = 5000.0
+        ask = 5000.25
+        time = NOW + timedelta(seconds=7)
+
+    class FakeIb:
+        connected = False
+
+        async def connectAsync(self, *_args, **_kwargs):
+            self.connected = True
+
+        async def qualifyContractsAsync(self, contract):
+            current[0] += timedelta(seconds=7)
+            return [contract]
+
+        async def reqTickersAsync(self, _contract):
+            return [Ticker()]
+
+        def isConnected(self):
+            return self.connected
+
+        def disconnect(self):
+            self.connected = False
+
+    async def capture():
+        captured.extend([
+            _mod.QuoteSample(s.contract, s.provider, s.received_at + timedelta(seconds=7), s.bid, s.ask,
+                             s.bid_utc + timedelta(seconds=7), s.ask_utc + timedelta(seconds=7),
+                             s.quote_count, s.quote_snapshot_ok)
+            for s in _history()
+        ])
+
+    quotes = asyncio.run(_mod.fetch_ibkr_quotes(
+        ["ES 09-26"], client_id=61, now_utc=NOW, ib_factory=FakeIb,
+        contract_builder=lambda _: {"ES 09-26": "ES"}, before_snapshots=capture,
+        clock=lambda: current[0],
+    ))
+    result = _mod.certify_contract(contract="ES 09-26", root="ES", tick_size=.25,
+                                   samples=captured, ibkr_quote=quotes["ES 09-26"],
+                                   now_utc=current[0])
+    assert result.status == "pass"
+    assert quotes["ES 09-26"].observed_at == NOW + timedelta(seconds=7)
+
+
+def test_slow_contract_does_not_age_other_contract_evidence():
+    first = _mod.IBKRQuote(5000.0, 5000.25, NOW, NOW)
+    second_time = NOW + timedelta(seconds=20)
+    second = _mod.IBKRQuote(5000.0, 5000.25, second_time, second_time)
+    first_result = _mod.certify_contract(contract="ES 09-26", root="ES", tick_size=.25,
+                                         samples=_history(), ibkr_quote=first,
+                                         now_utc=second_time, nt_capture_utc=NOW)
+    second_samples = [
+        _mod.QuoteSample(s.contract, s.provider, s.received_at + timedelta(seconds=20), s.bid, s.ask,
+                         s.bid_utc + timedelta(seconds=20), s.ask_utc + timedelta(seconds=20),
+                         s.quote_count, s.quote_snapshot_ok)
+        for s in _history()
+    ]
+    second_result = _mod.certify_contract(contract="ES 09-26", root="ES", tick_size=.25,
+                                          samples=second_samples, ibkr_quote=second,
+                                          now_utc=second_time)
+    assert first_result.status == second_result.status == "pass"
+    assert first_result.evidence["nt"]["quote_age_seconds"] == 1.0
+
+
+def test_wide_matching_gc_is_market_quality_evidence_not_parity_failure():
+    samples = [
+        _mod.QuoteSample("GC 12-26", s.provider, s.received_at, 2400.0, 2400.5,
+                         s.bid_utc, s.ask_utc, s.quote_count, s.quote_snapshot_ok)
+        for s in _history()
+    ]
+    result = _mod.certify_contract(contract="GC 12-26", root="GC", tick_size=.1,
+                                   samples=samples, ibkr_quote=_quote(2400.0, 2400.5), now_utc=NOW)
+    assert result.status == "pass"
+    assert result.evidence["feed_parity_verdict"] is True
+    assert result.evidence["market_quality_classification"] == "wide"
+
+
+def test_narrow_bid_ask_mismatch_fails_feed_parity():
+    result = _mod.certify_contract(contract="ES 09-26", root="ES", tick_size=.25,
+                                   samples=_history(), ibkr_quote=_quote(5001.5, 5001.75), now_utc=NOW)
+    assert result.status == "fail"
+    assert result.evidence["feed_parity_verdict"] is False
+    assert {"bid_parity_exceeds_policy", "ask_parity_exceeds_policy"} <= set(result.evidence["failure_reasons"])
+
+
+def test_thin_unchanged_quote_is_confirmed_by_current_matching_snapshot():
+    old_quote_time = NOW - timedelta(seconds=61)
+    samples = [
+        _mod.QuoteSample("UB 09-26", "IBKR", NOW - timedelta(seconds=(3 - i) * 15),
+                         120.0, 120.03125, old_quote_time, old_quote_time, 10, True)
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(contract="UB 09-26", root="UB", tick_size=.03125,
+                                   samples=samples, ibkr_quote=_quote(120.0, 120.03125), now_utc=NOW)
+    assert result.status == "pass"
+    assert result.evidence["freshness_classification"] == "unchanged_but_snapshot_confirmed"
+
+
+@pytest.mark.parametrize("received,ibkr_bid,reason", [
+    (NOW - timedelta(seconds=6), 120.0, "nt_heartbeat_transport_stale"),
+    (NOW, 120.5, "bid_parity_exceeds_policy"),
+])
+def test_thin_unchanged_quote_fails_without_current_matching_transport(received, ibkr_bid, reason):
+    old_quote_time = NOW - timedelta(seconds=61)
+    samples = [
+        _mod.QuoteSample("UB 09-26", "IBKR", received - timedelta(seconds=(3 - i) * 15),
+                         120.0, 120.03125, old_quote_time, old_quote_time, 10, True)
+        for i in range(4)
+    ]
+    result = _mod.certify_contract(contract="UB 09-26", root="UB", tick_size=.03125,
+                                   samples=samples, ibkr_quote=_quote(ibkr_bid, ibkr_bid + .03125), now_utc=NOW)
+    assert result.status == "fail"
+    assert reason in result.evidence["failure_reasons"]
+    assert result.evidence["freshness_classification"] == "stale"
+
+
 def test_dry_run_does_not_write(monkeypatch):
     writes = []
 
@@ -376,7 +625,8 @@ def test_dry_run_does_not_write(monkeypatch):
     def fake_db():
         yield object()
 
-    async def fake_quotes(*args, **kwargs):
+    async def fake_quotes(*_args, **kwargs):
+        await kwargs["before_snapshots"]()
         return {"ES 09-26": _quote()}
 
     monkeypatch.setattr(_mod, "_get_db", fake_db)

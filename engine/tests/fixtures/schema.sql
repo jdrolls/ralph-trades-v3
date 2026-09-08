@@ -5376,7 +5376,8 @@ CREATE TABLE public.live_orders (
     cancelled_at timestamp without time zone,
     signal_reason text,
     error_message text,
-    entry_timing_mode text
+    entry_timing_mode text,
+    effective_account text
 );
 
 
@@ -5425,7 +5426,8 @@ CREATE TABLE public.live_positions (
     closed_at timestamp without time zone,
     realized_pnl numeric,
     entry_v0_mark double precision,
-    entry_suspect boolean
+    entry_suspect boolean,
+    effective_account text
 );
 
 
@@ -5583,7 +5585,8 @@ CREATE TABLE public.nt_executions (
     matched_position_id integer,
     reconciled_at timestamp with time zone,
     classification text,
-    entry_timing_mode text
+    entry_timing_mode text,
+    native_execution_id text
 );
 
 
@@ -9882,8 +9885,58 @@ ALTER TABLE ONLY public.winners
 
 
 --
+-- Name: #1659/#1660 Phase 0 source-execution evidence contracts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_nt_executions_native_execution_id
+    ON public.nt_executions USING btree (native_execution_id)
+    WHERE (native_execution_id IS NOT NULL);
+
+CREATE TABLE public.execution_intents (
+    id uuid NOT NULL,
+    live_order_id integer NOT NULL,
+    source_account text NOT NULL,
+    canonical_contract text NOT NULL,
+    requested_action text NOT NULL,
+    requested_quantity integer NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT execution_intents_pkey PRIMARY KEY (id),
+    CONSTRAINT execution_intents_live_order_unique UNIQUE (live_order_id),
+    CONSTRAINT execution_intents_live_order_fkey FOREIGN KEY (live_order_id) REFERENCES public.live_orders(id) ON DELETE RESTRICT,
+    CONSTRAINT execution_intents_source_account_present CHECK ((btrim(source_account) <> ''::text)),
+    CONSTRAINT execution_intents_canonical_contract_present CHECK ((btrim(canonical_contract) <> ''::text)),
+    CONSTRAINT execution_intents_requested_action_known CHECK ((requested_action = ANY (ARRAY['Buy'::text, 'Sell'::text]))),
+    CONSTRAINT execution_intents_requested_quantity_positive CHECK ((requested_quantity > 0))
+);
+
+CREATE TABLE public.execution_transport_attempts (
+    id uuid NOT NULL,
+    execution_intent_id uuid NOT NULL,
+    attempt_number integer NOT NULL,
+    transport_name text NOT NULL,
+    attempted_at timestamp with time zone NOT NULL,
+    transport_state text NOT NULL,
+    transport_accepted_at timestamp with time zone,
+    completed_at timestamp with time zone,
+    transport_response jsonb,
+    CONSTRAINT execution_transport_attempts_pkey PRIMARY KEY (id),
+    CONSTRAINT execution_transport_attempts_intent_fkey FOREIGN KEY (execution_intent_id) REFERENCES public.execution_intents(id) ON DELETE RESTRICT,
+    CONSTRAINT execution_transport_attempts_intent_attempt_unique UNIQUE (execution_intent_id, attempt_number),
+    CONSTRAINT execution_transport_attempts_number_positive CHECK ((attempt_number > 0)),
+    CONSTRAINT execution_transport_attempts_transport_present CHECK ((btrim(transport_name) <> ''::text)),
+    CONSTRAINT execution_transport_attempts_state_known CHECK ((transport_state = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text, 'uncertain'::text]))),
+    CONSTRAINT execution_transport_attempts_acceptance_timestamp CHECK (((transport_state <> 'accepted'::text) OR (transport_accepted_at IS NOT NULL))),
+    CONSTRAINT execution_transport_attempts_acceptance_time_order CHECK (((transport_accepted_at IS NULL) OR (transport_accepted_at >= attempted_at))),
+    CONSTRAINT execution_transport_attempts_completed_time_order CHECK (((completed_at IS NULL) OR (completed_at >= attempted_at))),
+    CONSTRAINT execution_transport_attempts_completion_after_acceptance CHECK (((completed_at IS NULL) OR (transport_accepted_at IS NULL) OR (completed_at >= transport_accepted_at)))
+);
+
+CREATE INDEX idx_execution_transport_attempts_settlement
+    ON public.execution_transport_attempts USING btree (attempted_at)
+    WHERE (transport_state = ANY (ARRAY['pending'::text, 'uncertain'::text]));
+
+--
 -- PostgreSQL database dump complete
 --
 
 \unrestrict iy4hU27AhLR9Vg7qAgVuKoIww4c2kbf5H18btqfjfYrMf9hvtCNQPCQRmPR46Nn
-

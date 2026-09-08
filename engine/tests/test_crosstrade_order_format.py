@@ -32,8 +32,23 @@ import pytest
 for _m in ("src.crosstrade.trading", "src.crosstrade.client", "src.crosstrade.auth"):
     _sys.modules.pop(_m, None)
 
+from src.crosstrade.client import CrossTradeAPIError  # noqa: E402
 from src.crosstrade.trading import BracketOrderResult, CrossTradeTrader  # noqa: E402
 from src.live.executor import StrategyExecutor  # noqa: E402
+
+
+def test_place_bracket_includes_protocol_safe_caller_marker_only_when_provided():
+    t = _trader()
+    t.client.send_webhook = AsyncMock(return_value={})
+    result = asyncio.run(t.place_bracket(
+        "SimRalph-Test", "ES.v.0", "Buy", 1, order_id="simralph-canary-run-ES",
+    ))
+    assert result.status == "Sent"
+    signal = t.client.send_webhook.await_args.args[0]
+    assert "order_id=simralph-canary-run-ES;" in signal
+    for marker in ("", "   ", "bad;command=place", "bad=marker", "bad\nmarker"):
+        with pytest.raises(ValueError):
+            asyncio.run(t.place_bracket("SimRalph-Test", "ES.v.0", "Buy", 1, order_id=marker))
 
 
 # ── A. place_limit_bracket — marketable-limit pricing + delegation ────────────────────────────
@@ -41,6 +56,49 @@ def _trader():
     client = MagicMock()
     client.auth.secret_key = "SEKRIT"
     return CrossTradeTrader(client)
+
+
+def test_flatten_account_strict_degraded_positions_fails_closed_without_close_signals():
+    """Containment must not acknowledge a malformed /positions read as flat."""
+    trader = _trader()
+    strict_reads = []
+
+    async def degraded_positions(*, raise_on_degraded=False):
+        strict_reads.append(raise_on_degraded)
+        if raise_on_degraded:
+            raise CrossTradeAPIError("malformed /positions response")
+        return []
+
+    trader.client.get_positions = degraded_positions
+    trader.client.send_webhook = AsyncMock()
+
+    result = asyncio.run(trader.flatten_account("SimRalph-Test", raise_on_degraded=True))
+
+    assert strict_reads == [True], "strict flatten must request a strict positions read"
+    assert result["ok"] is False
+    assert result["flattened"] == result["failed"] == 0
+    assert result["error"] == "get_positions failed: malformed /positions response"
+    trader.client.send_webhook.assert_not_awaited()
+
+
+def test_flatten_account_default_degraded_read_preserves_legacy_empty_behavior():
+    """Existing callers retain the default tolerant empty-read behavior."""
+    trader = _trader()
+    reads = []
+
+    async def degraded_positions(*, raise_on_degraded=False):
+        reads.append(raise_on_degraded)
+        return []
+
+    trader.client.get_positions = degraded_positions
+    trader.client.send_webhook = AsyncMock()
+
+    result = asyncio.run(trader.flatten_account("SimRalph-Test"))
+
+    assert reads == [False]
+    assert result["ok"] is True
+    assert result["flattened"] == result["failed"] == 0
+    trader.client.send_webhook.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

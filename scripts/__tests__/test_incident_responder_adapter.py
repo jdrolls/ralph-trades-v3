@@ -14,9 +14,10 @@ sys.path.insert(0, str(SCRIPTS))
 
 import incident_responder_adapter as adapter  # noqa: E402
 from incident_lease import ClaimDisposition  # noqa: E402
-from incident_remediation import RemediationRequest, StepKind, dispatch_remediation  # noqa: E402
+from incident_remediation import RemediationClass, RemediationRequest, StepKind, dispatch_remediation  # noqa: E402
 from incident_responder_authority import (  # noqa: E402
     AuthorityAction,
+    DenialReason,
     RecordedDurableIntent,
     ResponderActionRequest,
     evaluate_responder_authority,
@@ -29,6 +30,21 @@ SCENARIOS = (
     ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
     ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
 )
+NINJATRADER_PROVIDER_LIFECYCLE_STEP_KINDS = {
+    StepKind.VISIBLE_CLOSE,
+    StepKind.BOUNDED_FORCED_TERMINATION,
+    StepKind.NORMAL_LAUNCH,
+}
+
+
+def is_provider_lifecycle_step(proposal, step):
+    return (
+        proposal.remediation_class is RemediationClass.NINJATRADER_RECOVERY
+        and step.kind in NINJATRADER_PROVIDER_LIFECYCLE_STEP_KINDS
+    ) or (
+        proposal.remediation_class is RemediationClass.STALE_TICK_RECOVERY
+        and step.kind is StepKind.FEED_RESTORATION
+    )
 
 
 def proposal_for(scenario):
@@ -65,13 +81,15 @@ def authority_for(incident_id, proposal, step):
     return request, decision
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_projects_every_canonical_step_for_all_remediation_classes(scenario):
+@pytest.mark.parametrize("scenario", SCENARIOS[1:])
+def test_projects_every_canonically_authorized_step_for_non_provider_remediation_classes(scenario):
     incident_id, proposal = proposal_for(scenario)
     lease_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"lease:{scenario[1]}"))
 
     intents = []
     for step in proposal.steps:
+        if is_provider_lifecycle_step(proposal, step):
+            continue
         request, decision = authority_for(incident_id, proposal, step)
         intent = adapter.project_monitoring_intent(
             lease_disposition=ClaimDisposition.ACQUIRED,
@@ -87,7 +105,46 @@ def test_projects_every_canonical_step_for_all_remediation_classes(scenario):
         assert intent.would_execute is False
         intents.append(intent)
 
-    assert tuple(intent.ordinal for intent in intents) == tuple(step.ordinal for step in proposal.steps)
+    assert tuple(intent.ordinal for intent in intents) == tuple(
+        step.ordinal for step in proposal.steps if not is_provider_lifecycle_step(proposal, step)
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "step_kind"),
+    [
+        (SCENARIOS[0], StepKind.VISIBLE_CLOSE),
+        (SCENARIOS[0], StepKind.BOUNDED_FORCED_TERMINATION),
+        (SCENARIOS[0], StepKind.NORMAL_LAUNCH),
+        (SCENARIOS[1], StepKind.FEED_RESTORATION),
+    ],
+)
+def test_provider_intent_projection_rechecks_and_rejects_every_provider_lifecycle_step(scenario, step_kind):
+    incident_id, proposal = proposal_for(scenario)
+    step = next(item for item in proposal.steps if item.kind is step_kind)
+    assert is_provider_lifecycle_step(proposal, step)
+    completed = tuple(item.idempotency_key for item in proposal.steps[:step.ordinal - 1])
+    request = ResponderActionRequest(
+        proposal=proposal,
+        step=step,
+        affected_scope=proposal.affected_scope.as_affected_scope(),
+        proposal_idempotency_key=proposal.idempotency_key,
+        step_idempotency_key=step.idempotency_key,
+        action=AuthorityAction.PROPOSED_STEP,
+        completed_step_idempotency_keys=completed,
+    )
+    denied = evaluate_responder_authority(request)
+    forged_authorization = replace(denied, would_authorize=True, denial_reason=None)
+
+    assert denied.would_authorize is False
+    assert denied.denial_reason is DenialReason.OPERATION_STEP_MISMATCH
+    assert adapter.project_monitoring_intent(
+        lease_disposition=ClaimDisposition.ACQUIRED,
+        incident_id=incident_id,
+        lease_id=str(uuid.uuid4()),
+        authority_request=request,
+        authority_decision=forged_authorization,
+    ) is None
 
 
 def test_identity_scope_binding_and_json_serialization_are_deterministic():
@@ -121,7 +178,7 @@ def test_identity_scope_binding_and_json_serialization_are_deterministic():
 
 def test_intent_idempotency_is_stable_across_lease_renewal_and_takeover():
     incident_id, proposal = proposal_for(SCENARIOS[1])
-    first_step, distinct_step = proposal.steps[:2]
+    first_step, _, distinct_step = proposal.steps[:3]
     request, decision = authority_for(incident_id, proposal, first_step)
     acquired_lease_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "adapter-acquired-lease"))
     renewed_lease_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "adapter-renewed-lease"))
@@ -162,7 +219,7 @@ def test_intent_idempotency_is_stable_across_lease_renewal_and_takeover():
 
 
 def test_no_intent_before_valid_lease_or_canonical_authority():
-    incident_id, proposal = proposal_for(SCENARIOS[0])
+    incident_id, proposal = proposal_for(SCENARIOS[1])
     request, decision = authority_for(incident_id, proposal, proposal.steps[0])
     lease_id = str(uuid.uuid4())
 
@@ -191,7 +248,7 @@ def test_no_intent_before_valid_lease_or_canonical_authority():
 
 def test_authority_denial_and_forged_or_malformed_input_fail_closed_without_authority_evaluation(monkeypatch):
     incident_id, proposal = proposal_for(SCENARIOS[1])
-    request, decision = authority_for(incident_id, proposal, proposal.steps[1])
+    request, decision = authority_for(incident_id, proposal, proposal.steps[2])
     denied_request = replace(request, completed_step_idempotency_keys=())
     denied = evaluate_responder_authority(denied_request)
     assert denied.would_authorize is False

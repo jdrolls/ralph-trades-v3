@@ -28,6 +28,11 @@ from src.utils.trading_calendar import (
     get_trading_days,
     estimate_calendar_days_for_trading_days,
 )
+from src.core.session_metrics import (
+    DEFAULT_CAPITAL_DENOMINATOR,
+    calculate_session_metrics,
+    metric_contract,
+)
 
 log = structlog.get_logger()
 
@@ -675,33 +680,77 @@ def scale_trades_for_contract_size(
     Returns:
         DataFrame with scaled Profit column
     """
-    df = trades_df.copy()
+    if isinstance(contract_size, bool) or isinstance(base_contract_size, bool):
+        raise TypeError("contract sizes must be numeric")
+    try:
+        target_size = float(contract_size)
+        source_size = float(base_contract_size)
+    except (TypeError, ValueError) as error:
+        raise TypeError("contract sizes must be numeric") from error
+    if not np.isfinite(target_size) or not np.isfinite(source_size):
+        raise ValueError("contract sizes must be finite")
+    if target_size <= 0.0 or source_size <= 0.0:
+        raise ValueError("contract sizes must be positive")
+    if "Profit" not in trades_df.columns:
+        raise ValueError("trades must contain Profit")
 
-    # Scale factor for profits
-    scale = contract_size / base_contract_size
+    df = trades_df.copy(deep=True)
+    try:
+        profits = df["Profit"].to_numpy(dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Profit must be finite numeric data") from error
+    if not np.all(np.isfinite(profits)):
+        raise ValueError("Profit must be finite")
 
-    # Get fees
-    base_fee = calculate_fee_for_contract_size(instrument, base_contract_size)
-    new_fee = calculate_fee_for_contract_size(instrument, contract_size)
+    scale = target_size / source_size
+    source_fee = calculate_fee_for_contract_size(instrument, source_size)
+    target_fee = calculate_fee_for_contract_size(instrument, target_size)
+    if not np.isfinite(source_fee) or not np.isfinite(target_fee) or source_fee <= 0.0 or target_fee < 0.0:
+        raise ValueError("contract fee calculation must be finite and positive")
+    if "TransactionCost" in df.columns:
+        try:
+            source_costs = df["TransactionCost"].to_numpy(dtype=np.float64)
+        except (TypeError, ValueError) as error:
+            raise ValueError("TransactionCost must be finite numeric data") from error
+        if len(source_costs) != len(df) or not np.all(np.isfinite(source_costs)) or np.any(source_costs < 0.0):
+            raise ValueError("TransactionCost must be finite and non-negative")
+    else:
+        source_costs = np.full(len(df), source_fee, dtype=np.float64)
 
-    # Each trade's profit = (raw_pnl * scale) - new_fee + base_fee
-    # (we add back base_fee because it was already subtracted, then apply new_fee)
-    # Simplified: profit_new = profit_old * scale + (base_fee - new_fee) * num_trades...
-    # Actually, fee is per trade, so:
-    # profit_new = (profit_old + base_fee) * scale - new_fee
-
-    # Simpler approach: just scale the profit directly
-    # The fee differential is small relative to the profit scaling
-    df["Profit"] = df["Profit"] * scale
-
-    # Adjust for fee differential per trade
-    fee_adjustment = base_fee * scale - new_fee
-    df["Profit"] = df["Profit"] + fee_adjustment
-
-    # Scale MAE if present
+    fee_ratio = target_fee / source_fee
+    target_costs = source_costs * fee_ratio
+    scaled_profits = (profits + source_costs) * scale - target_costs
+    if not np.all(np.isfinite(scaled_profits)) or not np.all(np.isfinite(target_costs)) or np.any(target_costs < 0.0):
+        raise ValueError("scaled Profit and TransactionCost must be finite")
+    df["Profit"] = scaled_profits
     if "MAE" in df.columns:
-        df["MAE"] = df["MAE"] * scale
-
+        mae = df["MAE"].to_numpy(dtype=np.float64)
+        scaled_mae = mae * scale
+        if not np.all(np.isfinite(mae)) or np.any(mae < 0.0) or not np.all(np.isfinite(scaled_mae)):
+            raise ValueError("MAE must be finite and non-negative")
+        df["MAE"] = scaled_mae
+    if "EquityPath" in df.columns:
+        transformed_paths = []
+        for row_index, path in enumerate(df["EquityPath"]):
+            if isinstance(path, (str, bytes)):
+                raise ValueError("EquityPath must contain numeric arrays")
+            try:
+                values = np.asarray(path)
+            except (TypeError, ValueError) as error:
+                raise ValueError("EquityPath must contain numeric arrays") from error
+            if values.ndim != 1 or len(values) == 0 or values.dtype.kind not in "fiu":
+                raise ValueError("EquityPath must contain finite non-empty numeric arrays")
+            numeric_values = values.astype(np.float64, copy=False)
+            if not np.all(np.isfinite(numeric_values)):
+                raise ValueError("EquityPath must contain finite non-empty numeric arrays")
+            if not np.isclose(numeric_values[-1], profits[row_index], rtol=0.0, atol=1e-9):
+                raise ValueError("EquityPath terminal value must equal Profit")
+            transformed = (numeric_values + source_costs[row_index]) * scale - target_costs[row_index]
+            if not np.all(np.isfinite(transformed)) or not np.isclose(transformed[-1], scaled_profits[row_index], rtol=0.0, atol=1e-9):
+                raise ValueError("scaled EquityPath must be finite and terminally aligned")
+            transformed_paths.append(transformed)
+        df["EquityPath"] = transformed_paths
+    df["TransactionCost"] = target_costs
     return df
 
 
@@ -1603,17 +1652,25 @@ def run_eval_sim_batch(
     start_balance,
     target_profit,
     trailing_dist,
-    drawdown_type,     # 0 = intraday, 1 = eod
-    daily_loss_limit,  # Only for EOD mode
+    drawdown_type,
+    daily_loss_limit,
+    transaction_costs=None,
 ):
-    """
-    Apex 4.0 Eval simulation (batched).
+    """Run batched Apex 4.0 eval simulations.
 
-    Key differences from V3 legacy:
-    - No consistency rule during eval
-    - No minimum days
-    - EOD mode: threshold only updates at session boundary (date change)
-    - EOD mode: DLL breach = session pause (not failure)
+    ``profits`` are terminal net P&L. ``mae`` is the gross price excursion and
+    ``transaction_costs`` is the known, non-negative full round-trip cost already
+    deducted from each matching terminal P&L. EOD DLL liquidation evaluates the
+    cost-adjusted adverse equity as ``-(mae + transaction_cost)`` and chooses the
+    worse of that value and terminal net P&L, so a terminal loss is never charged
+    twice. Arrays must have identical trade ordering and length.
+
+    EOD evaluation with a positive DLL fails closed when transaction costs are
+    absent, malformed, or non-finite; an old Profit/MAE array cannot establish
+    whether gross MAE includes costs. A deliberately zero-cost array is supported
+    only by supplying an explicit zero-valued ``transaction_costs`` array. Intraday
+    evaluation does not consume this metadata because its DLL invariant is zero.
+    The aggregate inputs still do not represent chronological equity or fills.
     """
     n_starts = len(start_indices)
     n_trades = len(profits)
@@ -1622,98 +1679,96 @@ def run_eval_sim_batch(
     durations = np.zeros(n_starts, dtype=np.float64)
     total_profits = np.zeros(n_starts, dtype=np.float64)
 
-    for s in range(n_starts):
-        start_idx = start_indices[s]
+    if transaction_costs is None:
+        transaction_costs = np.empty(0, dtype=np.float64)
+    costs_available = len(transaction_costs) == n_trades
+
+    for simulation_index in range(n_starts):
+        start_idx = start_indices[simulation_index]
 
         if start_idx >= n_trades:
+            continue
+        if drawdown_type == 1 and daily_loss_limit > 0 and not costs_available:
             continue
 
         current_balance = start_balance
         max_balance = start_balance
         threshold = start_balance - trailing_dist
         start_date = dates[start_idx]
-
-        # EOD tracking
         session_date = dates[start_idx]
-        session_start_balance = start_balance
-        session_loss = 0.0
+        session_pnl = 0.0
+        session_paused = False
 
-        for i in range(start_idx, n_trades):
-            pnl = profits[i]
-            d = dates[i]
-            m = mae[i]
+        for trade_index in range(start_idx, n_trades):
+            pnl = profits[trade_index]
+            trade_date = dates[trade_index]
+            adverse_excursion = mae[trade_index]
 
-            # Session boundary detection (date changed)
-            if d != session_date:
-                # EOD mode: update threshold at session boundary
-                if drawdown_type == 1:  # EOD
-                    if current_balance > max_balance:
-                        max_balance = current_balance
-                        new_threshold = max_balance - trailing_dist
-                        if new_threshold > threshold:
-                            threshold = new_threshold
-                # Reset session tracking
-                session_date = d
-                session_start_balance = current_balance
-                session_loss = 0.0
+            if trade_date != session_date:
+                if drawdown_type == 1 and current_balance > max_balance:
+                    max_balance = current_balance
+                    new_threshold = max_balance - trailing_dist
+                    if new_threshold > threshold:
+                        threshold = new_threshold
+                session_date = trade_date
+                session_pnl = 0.0
+                session_paused = False
 
-            # EOD mode: check daily loss limit
+            if drawdown_type == 1 and daily_loss_limit > 0 and session_paused:
+                continue
+
+            if drawdown_type == 0:
+                if (current_balance - adverse_excursion) <= threshold:
+                    total_profits[simulation_index] = (
+                        current_balance - adverse_excursion - start_balance
+                    )
+                    durations[simulation_index] = float(trade_date - start_date + 1)
+                    break
+
             if drawdown_type == 1 and daily_loss_limit > 0:
-                # Simulate DLL check before trade
-                potential_loss = session_loss + (m if pnl < 0 else 0.0)
-                if potential_loss >= daily_loss_limit:
-                    # DLL breach — pause this session (skip remaining trades today)
-                    continue
-
-            # Intraday mode: check MAE against threshold
-            if drawdown_type == 0:
-                if (current_balance - m) < threshold:
-                    total_profits[s] = current_balance - m - start_balance
-                    durations[s] = float(d - start_date + 1)
+                transaction_cost = transaction_costs[trade_index]
+                if not np.isfinite(transaction_cost) or transaction_cost < 0.0:
                     break
+                liquidation_pnl = -(adverse_excursion + transaction_cost)
+                if pnl < liquidation_pnl:
+                    liquidation_pnl = pnl
 
-            # Apply trade
-            current_balance += pnl
+                if session_pnl + liquidation_pnl <= -daily_loss_limit:
+                    current_balance += liquidation_pnl
+                    session_pnl += liquidation_pnl
+                    session_paused = True
+                else:
+                    current_balance += pnl
+                    session_pnl += pnl
+            else:
+                current_balance += pnl
 
-            # Track session loss for DLL
-            if pnl < 0:
-                session_loss += abs(pnl)
-
-            # Intraday mode: check post-trade balance
             if drawdown_type == 0:
-                if current_balance < threshold:
-                    total_profits[s] = current_balance - start_balance
-                    durations[s] = float(d - start_date + 1)
+                if current_balance <= threshold:
+                    total_profits[simulation_index] = current_balance - start_balance
+                    durations[simulation_index] = float(trade_date - start_date + 1)
                     break
-
-                # Intraday: update threshold after every trade
                 if current_balance > max_balance:
                     max_balance = current_balance
                     new_threshold = max_balance - trailing_dist
                     if new_threshold > threshold:
                         threshold = new_threshold
 
-            # EOD mode: check if balance dropped below threshold (at trade level)
-            # EOD threshold only moves at session boundary (handled above),
-            # but we still fail if balance goes below current threshold
-            if drawdown_type == 1:
-                if current_balance < threshold:
-                    total_profits[s] = current_balance - start_balance
-                    durations[s] = float(d - start_date + 1)
-                    break
+            if drawdown_type == 1 and current_balance <= threshold:
+                total_profits[simulation_index] = current_balance - start_balance
+                durations[simulation_index] = float(trade_date - start_date + 1)
+                break
 
-            # Check if we hit target
             profit_so_far = current_balance - start_balance
             if profit_so_far >= target_profit:
-                durations[s] = float(d - start_date + 1)
-                total_profits[s] = profit_so_far
-                successes[s] = 1.0
+                durations[simulation_index] = float(trade_date - start_date + 1)
+                total_profits[simulation_index] = profit_so_far
+                successes[simulation_index] = 1.0
                 break
         else:
-            # Loop completed without break — didn't hit target or fail
-            total_profits[s] = current_balance - start_balance
+            total_profits[simulation_index] = current_balance - start_balance
             if n_trades > 0:
-                durations[s] = float(dates[n_trades - 1] - start_date + 1)
+                durations[simulation_index] = float(dates[n_trades - 1] - start_date + 1)
 
     return successes, durations, total_profits
 
@@ -1884,76 +1939,54 @@ def run_pa_sim_batch(
     return survived, payout_cycles, total_extracted, consistency_violations
 
 
-def calculate_market_edge(trades_df: pd.DataFrame) -> dict:
-    """
-    Calculate market edge metrics from trade results.
-
-    Returns:
-        Dict with sharpe, sortino, max_drawdown_pct, profit_factor, trades_per_day
-    """
+def calculate_market_edge(
+    trades_df: pd.DataFrame,
+    evaluated_bars: Optional[pd.DataFrame] = None,
+    capital_denominator: float = DEFAULT_CAPITAL_DENOMINATOR,
+    session_metrics: Optional[dict] = None,
+    *,
+    evaluated_session_labels: Optional[list[str]] = None,
+) -> dict:
+    """Calculate market-edge metrics by recomputing the canonical session sample."""
+    canonical = calculate_session_metrics(
+        trades_df,
+        evaluated_bars=evaluated_bars,
+        capital_denominator=capital_denominator,
+        evaluated_session_labels=evaluated_session_labels,
+    )
     if trades_df is None or trades_df.empty or "Profit" not in trades_df.columns:
         return {
             "sharpe": 0.0,
             "sortino": 0.0,
-            "max_drawdown_pct": 1.0,
+            "max_drawdown": 0.0,
+            "max_drawdown_pct": 0.0,
             "profit_factor": 0.0,
             "trades_per_day": 0.0,
+            "session_metrics": canonical,
+            "metric_contract": metric_contract(),
         }
 
-    profits = trades_df["Profit"].values
-    n = len(profits)
-
-    # Sharpe ratio (annualized, assuming ~252 trading days)
-    mean_pnl = np.mean(profits)
-    std_pnl = np.std(profits)
-
-    if std_pnl > 0:
-        daily_sharpe = mean_pnl / std_pnl
-        sharpe = daily_sharpe * np.sqrt(252)
-    else:
-        sharpe = 0.0
-
-    # Sortino (only downside deviation)
-    downside = profits[profits < 0]
-    if len(downside) > 0:
-        downside_std = np.std(downside)
-        if downside_std > 0:
-            sortino = (mean_pnl / downside_std) * np.sqrt(252)
-        else:
-            sortino = sharpe * 2.0  # No downside = great
-    else:
-        sortino = sharpe * 2.0
-
-    # Max drawdown percentage
-    cumulative = np.cumsum(profits)
-    running_max = np.maximum.accumulate(cumulative)
-    drawdowns = running_max - cumulative
-    max_dd = np.max(drawdowns) if len(drawdowns) > 0 else 0.0
-    peak = np.max(running_max) if len(running_max) > 0 else 1.0
-    max_dd_pct = max_dd / peak if peak > 0 else 1.0
-
-    # Profit factor
+    profits = pd.to_numeric(trades_df["Profit"], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(profits)):
+        return {
+            "sharpe": 0.0, "sortino": 0.0, "max_drawdown": 0.0,
+            "max_drawdown_pct": 0.0, "profit_factor": 0.0, "trades_per_day": 0.0,
+            "session_metrics": canonical, "metric_contract": metric_contract(),
+        }
     wins = profits[profits > 0].sum()
     losses = abs(profits[profits < 0].sum())
     profit_factor = wins / losses if losses > 0 else (10.0 if wins > 0 else 0.0)
-
-    # Trades per day
-    if "CloseTime" in trades_df.columns:
-        try:
-            close_times = pd.to_datetime(trades_df["CloseTime"])
-            date_range = (close_times.max() - close_times.min()).days
-            trades_per_day = n / max(1, date_range)
-        except Exception:
-            trades_per_day = n / 252.0
-    else:
-        trades_per_day = n / 252.0
+    trading_sessions = max(1, int(canonical.get("observation_count", 0)))
 
     return {
-        "sharpe": float(sharpe),
-        "sortino": float(sortino),
-        "max_drawdown_pct": float(max_dd_pct),
+        "sharpe": float(canonical["sharpe"]),
+        "sortino": float(canonical["sortino"]),
+        "max_drawdown": float(canonical["max_drawdown"]),
+        "max_drawdown_pct": float(canonical["max_drawdown_pct"]),
         "profit_factor": float(min(profit_factor, 10.0)),
-        "trades_per_day": float(trades_per_day),
+        "trades_per_day": float(len(profits) / trading_sessions),
+        "session_metrics": canonical,
+        "metric_contract": metric_contract(),
     }
 
 
@@ -2042,6 +2075,416 @@ def score_for_pa(pa_result: dict) -> float:
     return survival_rate * avg_extracted * consistency_factor * cycle_factor
 
 
+EQUITY_PATH_METRICS_VERSION = "equity-path-v1"
+EQUITY_PATH_FLOAT_TOLERANCE = 1e-9
+FLOAT64_MAXIMUM = np.finfo(np.float64).max
+
+
+def _finite_float64_array(values: np.ndarray) -> Optional[np.ndarray]:
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            normalized_values = values.astype(np.float64, copy=False)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not np.all(np.isfinite(normalized_values)):
+        return None
+    return normalized_values
+
+
+def _path_matches_declared_trade(path: np.ndarray, profit: float, mae: float, cost: float) -> bool:
+    if not np.isclose(path[0], -cost, rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE):
+        return False
+    if not np.isclose(path[-1], profit, rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE):
+        return False
+    if mae > FLOAT64_MAXIMUM - cost:
+        return False
+    return bool(np.min(path) <= -(mae + cost))
+
+
+def _session_date_ordinals(close_times: pd.Series) -> np.ndarray:
+    timestamps = pd.to_datetime(close_times, utc=True)
+    eastern = timestamps.dt.tz_convert("America/New_York")
+    session_dates = eastern.dt.normalize() + pd.to_timedelta((eastern.dt.hour >= 18).astype(np.int64), unit="D")
+    return session_dates.dt.date.map(lambda value: value.toordinal()).to_numpy(dtype=np.int64)
+
+
+def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Validate and flatten exact, non-ambiguous net-equity paths by trade row."""
+    empty_values = np.empty(0, dtype=np.float64)
+    empty_offsets = np.empty(0, dtype=np.int64)
+    required_columns = {
+        "EquityPath", "EquityPathVersion", "EquityPathAmbiguous", "Profit",
+        "MAE", "TransactionCost",
+    }
+    if not isinstance(trades_df, pd.DataFrame) or trades_df.empty or not required_columns.issubset(trades_df.columns):
+        return empty_values, empty_offsets, False
+    raw_profits = trades_df["Profit"].to_numpy()
+    raw_maes = trades_df["MAE"].to_numpy()
+    raw_costs = trades_df["TransactionCost"].to_numpy()
+    if any(not _is_real_numeric_array(values) for values in (raw_profits, raw_maes, raw_costs)):
+        return empty_values, empty_offsets, False
+    profits = _finite_float64_array(raw_profits)
+    maes = _finite_float64_array(raw_maes)
+    costs = _finite_float64_array(raw_costs)
+    if profits is None or maes is None or costs is None:
+        return empty_values, empty_offsets, False
+    if np.any(maes < 0.0) or np.any(costs < 0.0):
+        return empty_values, empty_offsets, False
+    for version, ambiguous in zip(trades_df["EquityPathVersion"], trades_df["EquityPathAmbiguous"]):
+        if isinstance(version, (bool, np.bool_)) or not isinstance(version, (int, float, np.integer, np.floating)):
+            return empty_values, empty_offsets, False
+        if not np.isfinite(version) or int(version) != 1 or version != 1:
+            return empty_values, empty_offsets, False
+        if not isinstance(ambiguous, (bool, np.bool_)) or bool(ambiguous):
+            return empty_values, empty_offsets, False
+    flattened_values: list[float] = []
+    offsets = np.zeros(len(trades_df) + 1, dtype=np.int64)
+    for row_index, path in enumerate(trades_df["EquityPath"]):
+        if isinstance(path, (str, bytes)):
+            return empty_values, empty_offsets, False
+        try:
+            raw_path = np.asarray(path)
+        except (TypeError, ValueError):
+            return empty_values, empty_offsets, False
+        if raw_path.ndim != 1 or len(raw_path) == 0 or raw_path.dtype.kind not in "fiu":
+            return empty_values, empty_offsets, False
+        numeric_path = _finite_float64_array(raw_path)
+        if numeric_path is None or not _path_matches_declared_trade(
+            numeric_path, profits[row_index], maes[row_index], costs[row_index]
+        ):
+            return empty_values, empty_offsets, False
+        flattened_values.extend(numeric_path.tolist())
+        offsets[row_index + 1] = len(flattened_values)
+    return np.asarray(flattened_values, dtype=np.float64), offsets, True
+
+
+@njit(cache=True)
+def _run_equity_path_eval_kernel(
+    profits, dates, mae, start_indices, start_balance, target_profit,
+    trailing_dist, drawdown_type, daily_loss_limit, transaction_costs,
+    path_values, path_offsets,
+):
+    n_starts = len(start_indices)
+    successes = np.zeros(n_starts, dtype=np.float64)
+    durations = np.zeros(n_starts, dtype=np.float64)
+    total_profits = np.zeros(n_starts, dtype=np.float64)
+    n_trades = len(profits)
+    valid_paths = len(path_offsets) == n_trades + 1 and len(path_offsets) > 0
+    valid_costs = len(transaction_costs) == n_trades
+    if valid_paths:
+        if path_offsets[0] != 0 or path_offsets[n_trades] != len(path_values):
+            valid_paths = False
+        for trade_index in range(n_trades):
+            path_start = path_offsets[trade_index]
+            path_end = path_offsets[trade_index + 1]
+            if path_start < 0 or path_end <= path_start or path_end > len(path_values):
+                valid_paths = False
+            else:
+                if not np.isfinite(path_values[path_end - 1]) or abs(path_values[path_end - 1] - profits[trade_index]) > 1e-9:
+                    valid_paths = False
+                for path_index in range(path_start, path_end):
+                    if not np.isfinite(path_values[path_index]):
+                        valid_paths = False
+            if not np.isfinite(profits[trade_index]) or not np.isfinite(mae[trade_index]) or mae[trade_index] < 0.0:
+                valid_paths = False
+    for simulation_index in range(n_starts):
+        start_index = start_indices[simulation_index]
+        if start_index < 0 or start_index >= n_trades or not valid_paths:
+            continue
+        if drawdown_type == 1 and daily_loss_limit > 0.0 and not valid_costs:
+            continue
+        current_balance = start_balance
+        max_balance = start_balance
+        threshold = start_balance - trailing_dist
+        start_date = dates[start_index]
+        session_date = dates[start_index]
+        session_pnl = 0.0
+        session_paused = False
+        failed = False
+        for trade_index in range(start_index, n_trades):
+            trade_date = dates[trade_index]
+            if trade_date != session_date:
+                if drawdown_type == 1 and current_balance > max_balance:
+                    max_balance = current_balance
+                    threshold = max(threshold, max_balance - trailing_dist)
+                session_date = trade_date
+                session_pnl = 0.0
+                session_paused = False
+            if drawdown_type == 1 and daily_loss_limit > 0.0 and session_paused:
+                continue
+            path_start = path_offsets[trade_index]
+            path_end = path_offsets[trade_index + 1]
+            liquidated = False
+            for path_index in range(path_start, path_end):
+                path_pnl = path_values[path_index]
+                equity = current_balance + path_pnl
+                if equity <= threshold:
+                    total_profits[simulation_index] = equity - start_balance
+                    durations[simulation_index] = float(trade_date - start_date + 1)
+                    failed = True
+                    break
+                if drawdown_type == 1 and daily_loss_limit > 0.0:
+                    if session_pnl + path_pnl <= -daily_loss_limit:
+                        current_balance += path_pnl
+                        session_pnl += path_pnl
+                        session_paused = True
+                        liquidated = True
+                        break
+                if drawdown_type == 0 and equity > max_balance:
+                    max_balance = equity
+                    threshold = max(threshold, max_balance - trailing_dist)
+            if failed:
+                break
+            if liquidated:
+                continue
+            pnl = profits[trade_index]
+            current_balance += pnl
+            session_pnl += pnl
+            if current_balance <= threshold:
+                total_profits[simulation_index] = current_balance - start_balance
+                durations[simulation_index] = float(trade_date - start_date + 1)
+                failed = True
+                break
+            profit_so_far = current_balance - start_balance
+            if profit_so_far >= target_profit:
+                successes[simulation_index] = 1.0
+                durations[simulation_index] = float(trade_date - start_date + 1)
+                total_profits[simulation_index] = profit_so_far
+                break
+        else:
+            total_profits[simulation_index] = current_balance - start_balance
+            durations[simulation_index] = float(dates[n_trades - 1] - start_date + 1)
+    return successes, durations, total_profits
+
+
+def _invalid_path_result(start_indices) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    count = len(start_indices) if isinstance(start_indices, np.ndarray) and start_indices.ndim == 1 else 0
+    return np.zeros(count), np.zeros(count), np.zeros(count)
+
+
+def _is_finite_real_scalar(value) -> bool:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            normalized_value = np.float64(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return bool(np.isfinite(normalized_value))
+
+
+def _is_real_numeric_array(array) -> bool:
+    return isinstance(array, np.ndarray) and array.ndim == 1 and array.dtype.kind in "fiu"
+
+
+def _is_integer_array(array) -> bool:
+    return isinstance(array, np.ndarray) and array.ndim == 1 and array.dtype.kind in "iu"
+
+
+def _fits_int64(array) -> bool:
+    return array.dtype.kind != "u" or bool(np.all(array <= np.iinfo(np.int64).max))
+
+
+def _validated_path_arrays(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets) -> bool:
+    real_arrays = (profits, mae, transaction_costs, path_values)
+    integer_arrays = (dates, start_indices, path_offsets)
+    if any(not _is_real_numeric_array(array) for array in real_arrays) or any(not _is_integer_array(array) for array in integer_arrays) or any(not _fits_int64(array) for array in integer_arrays):
+        return False
+    if isinstance(drawdown_type, (bool, np.bool_)) or not isinstance(drawdown_type, (int, np.integer)) or drawdown_type not in (0, 1):
+        return False
+    numeric_inputs = (start_balance, target_profit, trailing_dist, daily_loss_limit)
+    if any(not _is_finite_real_scalar(value) for value in numeric_inputs):
+        return False
+    if start_balance <= 0.0 or target_profit <= 0.0 or trailing_dist <= 0.0 or daily_loss_limit < 0.0:
+        return False
+    trade_count = len(profits)
+    if trade_count == 0 or len(dates) != trade_count or len(mae) != trade_count or len(transaction_costs) != trade_count or len(path_offsets) != trade_count + 1 or len(start_indices) == 0:
+        return False
+    normalized_profits = _finite_float64_array(profits)
+    normalized_mae = _finite_float64_array(mae)
+    normalized_costs = _finite_float64_array(transaction_costs)
+    normalized_path_values = _finite_float64_array(path_values)
+    if normalized_profits is None or normalized_mae is None or normalized_costs is None or normalized_path_values is None:
+        return False
+    if np.any(normalized_mae < 0.0) or np.any(normalized_costs < 0.0):
+        return False
+    if int(dates[0]) <= 0:
+        return False
+    for index in range(1, trade_count):
+        if int(dates[index]) <= 0 or int(dates[index]) < int(dates[index - 1]):
+            return False
+    for index in range(len(start_indices)):
+        start_index = int(start_indices[index])
+        if start_index < 0 or start_index >= trade_count:
+            return False
+        if index > 0 and start_index < int(start_indices[index - 1]):
+            return False
+    if int(path_offsets[0]) != 0 or int(path_offsets[-1]) != len(path_values):
+        return False
+    for trade_index in range(trade_count):
+        path_start = int(path_offsets[trade_index])
+        path_end = int(path_offsets[trade_index + 1])
+        if path_start < 0 or path_end <= path_start or path_end > len(path_values):
+            return False
+        if not _path_matches_declared_trade(
+            normalized_path_values[path_start:path_end],
+            normalized_profits[trade_index],
+            normalized_mae[trade_index],
+            normalized_costs[trade_index],
+        ):
+            return False
+    return True
+
+
+def _validated_pa_parameters(safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit) -> bool:
+    values = (safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_min_day_profit)
+    if any(not _is_finite_real_scalar(value) for value in values):
+        return False
+    if safety_net_floor <= 0.0 or max_contracts_ratio <= 0.0 or max_contracts_ratio > 1.0:
+        return False
+    if scaling_start_ratio <= 0.0 or scaling_start_ratio > max_contracts_ratio:
+        return False
+    if consistency_threshold <= 0.0 or consistency_threshold > 1.0 or payout_min_day_profit < 0.0:
+        return False
+    return not isinstance(payout_qualifying_days, (bool, np.bool_)) and isinstance(payout_qualifying_days, (int, np.integer)) and payout_qualifying_days > 0
+
+
+def run_equity_path_eval_batch(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+    """Validate and normalize public arrays before the typed Numba kernel."""
+    if not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+        return _invalid_path_result(start_indices)
+    return _run_equity_path_eval_kernel(
+        profits.astype(np.float64, copy=False), dates.astype(np.int64, copy=False),
+        mae.astype(np.float64, copy=False), start_indices.astype(np.int64, copy=False),
+        float(start_balance), float(target_profit), float(trailing_dist), int(drawdown_type),
+        float(daily_loss_limit), transaction_costs.astype(np.float64, copy=False),
+        path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False),
+    )
+
+
+@njit(cache=True)
+def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+    """Run the typed chronological PA path simulation after boundary validation."""
+    survived = np.zeros(len(start_indices))
+    cycles = np.zeros(len(start_indices))
+    extracted = np.zeros(len(start_indices))
+    violations = np.zeros(len(start_indices))
+    for simulation_index, start_index in enumerate(start_indices):
+        balance = float(start_balance)
+        peak = float(start_balance)
+        threshold = float(start_balance - trailing_dist)
+        ratio = float(scaling_start_ratio)
+        at_full_contracts = False
+        session_date = dates[start_index]
+        session_pnl = 0.0
+        session_paused = False
+        cycle_profit = 0.0
+        qualifying_days = 0
+        day_profits = np.zeros(500, dtype=np.float64)
+        day_count = 0
+        failed = False
+        for trade_index in range(start_index, len(profits)):
+            trade_date = dates[trade_index]
+            if trade_date != session_date:
+                if day_count < 500:
+                    day_profits[day_count] = session_pnl
+                    day_count += 1
+                cycle_profit += session_pnl
+                if session_pnl >= payout_min_day_profit:
+                    qualifying_days += 1
+                if qualifying_days >= payout_qualifying_days and cycle_profit > 0.0:
+                    max_day_profit = -1e10
+                    for day_index in range(day_count):
+                        if day_profits[day_index] > max_day_profit:
+                            max_day_profit = day_profits[day_index]
+                    if max_day_profit <= cycle_profit * consistency_threshold:
+                        cycles[simulation_index] += 1.0
+                        extracted[simulation_index] += cycle_profit * 0.5
+                        cycle_profit = 0.0
+                        qualifying_days = 0
+                        day_profits = np.zeros(500, dtype=np.float64)
+                        day_count = 0
+                    else:
+                        violations[simulation_index] += 1.0
+                if drawdown_type == 1 and balance > peak:
+                    peak = balance
+                    threshold = max(threshold, peak - trailing_dist)
+                if not at_full_contracts and balance >= start_balance + trailing_dist + 100.0:
+                    at_full_contracts = True
+                    ratio = float(max_contracts_ratio)
+                session_date = trade_date
+                session_pnl = 0.0
+                session_paused = False
+            if drawdown_type == 1 and daily_loss_limit > 0.0 and session_paused:
+                continue
+            liquidated = False
+            for path_index in range(path_offsets[trade_index], path_offsets[trade_index + 1]):
+                path_pnl = path_values[path_index] * ratio
+                equity = balance + path_pnl
+                if equity <= threshold or equity <= safety_net_floor:
+                    failed = True
+                    break
+                if drawdown_type == 1 and daily_loss_limit > 0.0 and session_pnl + path_pnl <= -daily_loss_limit:
+                    balance += path_pnl
+                    session_pnl += path_pnl
+                    session_paused = True
+                    liquidated = True
+                    break
+                if drawdown_type == 0 and equity > peak:
+                    peak = equity
+                    threshold = max(threshold, peak - trailing_dist)
+            if failed:
+                break
+            if liquidated:
+                continue
+            terminal_pnl = profits[trade_index] * ratio
+            balance += terminal_pnl
+            session_pnl += terminal_pnl
+            if balance <= threshold or balance <= safety_net_floor:
+                failed = True
+                break
+        if not failed:
+            survived[simulation_index] = 1.0
+    return survived, cycles, extracted, violations
+
+
+def run_equity_path_pa_batch(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+    """Validate and normalize PA inputs before invoking the typed path kernel."""
+    if not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, 1.0, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets) or not _validated_pa_parameters(safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit):
+        count = len(start_indices) if isinstance(start_indices, np.ndarray) and start_indices.ndim == 1 else 0
+        return np.zeros(count), np.zeros(count), np.zeros(count), np.zeros(count)
+    return _run_equity_path_pa_kernel(
+        profits.astype(np.float64, copy=False), dates.astype(np.int64, copy=False),
+        mae.astype(np.float64, copy=False), start_indices.astype(np.int64, copy=False),
+        float(start_balance), float(trailing_dist), float(safety_net_floor),
+        float(max_contracts_ratio), float(scaling_start_ratio), float(consistency_threshold),
+        int(payout_qualifying_days), float(payout_min_day_profit), int(drawdown_type),
+        float(daily_loss_limit), transaction_costs.astype(np.float64, copy=False),
+        path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False),
+    )
+
+
+def _transaction_costs_for_eval(trades_df: pd.DataFrame) -> Optional[np.ndarray]:
+    """Return verified, row-aligned per-trade costs or ``None``.
+
+    ``TransactionCost`` is a full round-trip cost already deducted from ``Profit``.
+    It must be finite, non-negative, and aligned to the sorted/filtered trade rows.
+    Missing metadata is intentionally not interpreted as zero because legacy
+    Profit/MAE inputs cannot establish whether MAE is gross or cost-adjusted.
+    """
+    if "TransactionCost" not in trades_df.columns:
+        return None
+    try:
+        transaction_costs = trades_df["TransactionCost"].to_numpy(dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if len(transaction_costs) != len(trades_df):
+        return None
+    if not np.all(np.isfinite(transaction_costs)) or np.any(transaction_costs < 0.0):
+        return None
+    return transaction_costs
+
+
 def _run_eval_simulation(
     trades_df: pd.DataFrame,
     instrument: str,
@@ -2051,15 +2494,22 @@ def _run_eval_simulation(
     """
     Run Apex 4.0 Eval simulation on trade data.
 
-    Returns dict with pass_rate, avg_days_to_pass, passes_eval flag.
+    Returns dict with pass_rate, avg_days_to_pass, passes_eval, and
+    transaction_costs_verified. Sorted and lookback-filtered arrays retain one
+    shared row order for Profit, MAE, and TransactionCost.
     """
     if trades_df.empty or len(trades_df) < 10:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": False,
+        }
 
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
-    df = df.sort_values("CloseTime")
-    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+    df = df.sort_values("CloseTime", kind="stable")
+    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -2070,30 +2520,57 @@ def _run_eval_simulation(
     sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
 
     if sim_data.empty:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": False,
+        }
 
     # Get unique starting dates
     unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
     if len(unique_dates) == 0:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": False,
+        }
 
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
+    transaction_costs = _transaction_costs_for_eval(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+
+    if not paths_verified:
+        return {
+            "pass_rate": 0.0,
+            "avg_days_to_pass": 0.0,
+            "passes_eval": False,
+            "transaction_costs_verified": transaction_costs is not None,
+            "equity_path_verified": False,
+        }
 
     start_indices = np.array(
         [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
     )
 
     dd_type = 0 if account_config.drawdown_type == "intraday" else 1
+    costs_for_kernel = transaction_costs
+    if costs_for_kernel is None:
+        costs_for_kernel = np.empty(0, dtype=np.float64)
 
-    successes, durations, _ = run_eval_sim_batch(
+    successes, durations, _ = run_equity_path_eval_batch(
         profits_arr, dates_arr, mae_arr, start_indices,
         float(account_config.account_size),
         account_config.profit_target,
         account_config.trailing_drawdown,
         dd_type,
         account_config.daily_loss_limit,
+        costs_for_kernel,
+        path_values,
+        path_offsets,
     )
 
     passes = int(np.sum(successes))
@@ -2109,6 +2586,8 @@ def _run_eval_simulation(
         "pass_rate": pass_rate,
         "avg_days_to_pass": avg_days,
         "passes_eval": pass_rate >= 0.50,
+        "transaction_costs_verified": transaction_costs is not None,
+        "equity_path_verified": True,
     }
 
 
@@ -2129,13 +2608,13 @@ def _run_pa_simulation(
         return {
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
-            "pa_score": 0.0,
+            "pa_score": 0.0, "equity_path_verified": False,
         }
 
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
-    df = df.sort_values("CloseTime")
-    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+    df = df.sort_values("CloseTime", kind="stable")
+    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -2148,7 +2627,7 @@ def _run_pa_simulation(
         return {
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
-            "pa_score": 0.0,
+            "pa_score": 0.0, "equity_path_verified": False,
         }
 
     unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
@@ -2156,12 +2635,20 @@ def _run_pa_simulation(
         return {
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
-            "pa_score": 0.0,
+            "pa_score": 0.0, "equity_path_verified": False,
         }
 
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
+    transaction_costs = _transaction_costs_for_eval(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    if not paths_verified or transaction_costs is None:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0, "equity_path_verified": False,
+        }
 
     start_indices = np.array(
         [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
@@ -2177,7 +2664,7 @@ def _run_pa_simulation(
     safety_net = float(account_config.account_size - account_config.trailing_drawdown + account_config.safety_net_buffer)
     dd_type = 0 if account_config.drawdown_type == "intraday" else 1
 
-    survived_arr, cycles_arr, extracted_arr, violations_arr = run_pa_sim_batch(
+    survived_arr, cycles_arr, extracted_arr, violations_arr = run_equity_path_pa_batch(
         profits_arr, dates_arr, mae_arr, start_indices,
         float(account_config.account_size),
         account_config.trailing_drawdown,
@@ -2189,6 +2676,9 @@ def _run_pa_simulation(
         account_config.payout_min_day_profit,
         dd_type,
         account_config.daily_loss_limit,
+        transaction_costs,
+        path_values,
+        path_offsets,
     )
 
     count = len(unique_dates)
@@ -2213,6 +2703,7 @@ def _run_pa_simulation(
         "avg_total_extracted": avg_extracted,
         "consistency_violation_rate": violation_rate,
         "pa_score": pa_score,
+        "equity_path_verified": True,
     }
 
 
@@ -2222,13 +2713,18 @@ def evaluate_strategy_v5(
     base_contracts: float = 1.0,
     account_size: int = 100000,
     drawdown_type: str = "eod",
+    evaluated_bars: Optional[pd.DataFrame] = None,
+    session_metrics: Optional[dict] = None,
+    *,
+    evaluated_session_labels: Optional[list[str]] = None,
 ) -> dict:
     """
     Ralph 5.0 strategy evaluation.
 
     Returns:
         {
-            'eval': {pass_rate_90d, pass_rate_365d, avg_days_to_pass, passes_eval},
+            'eval': {pass_rate_90d, pass_rate_365d, avg_days_to_pass, passes_eval,
+                     transaction_costs_verified},
             'pa': {survival_rate_90d, survival_rate_365d, avg_payout_cycles, ...},
             'market_edge': {sharpe, sortino, max_drawdown_pct, profit_factor, ...},
             'v5_score': float (0-100 composite),
@@ -2236,10 +2732,22 @@ def evaluate_strategy_v5(
     """
     if trades_df is None or trades_df.empty:
         return {
-            "eval": {"pass_rate_90d": 0, "pass_rate_365d": 0, "avg_days_to_pass": 0, "passes_eval": False},
+            "eval": {
+                "pass_rate_90d": 0,
+                "pass_rate_365d": 0,
+                "avg_days_to_pass": 0,
+                "passes_eval": False,
+                "transaction_costs_verified": False,
+            },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
-            "market_edge": {"sharpe": 0, "sortino": 0, "max_drawdown_pct": 1, "profit_factor": 0, "trades_per_day": 0},
+            "market_edge": calculate_market_edge(
+                trades_df,
+                evaluated_bars=evaluated_bars,
+                capital_denominator=float(account_size),
+                session_metrics=session_metrics,
+                evaluated_session_labels=evaluated_session_labels,
+            ),
             "v5_score": 0.0,
         }
 
@@ -2265,13 +2773,24 @@ def evaluate_strategy_v5(
         payout_min_day_profit=config.payout_min_day_profit,
     )
 
-    # 1. Market edge metrics (fast, no simulation)
-    market_edge = calculate_market_edge(trades_df)
+    market_edge = calculate_market_edge(
+        trades_df,
+        evaluated_bars=evaluated_bars,
+        capital_denominator=float(config.account_size),
+        session_metrics=session_metrics,
+        evaluated_session_labels=evaluated_session_labels,
+    )
 
     # 2. Quick viability check — skip expensive sims for clearly bad strategies
     if market_edge["sharpe"] < 0.5 or market_edge["profit_factor"] < 1.0:
         return {
-            "eval": {"pass_rate_90d": 0, "pass_rate_365d": 0, "avg_days_to_pass": 0, "passes_eval": False},
+            "eval": {
+                "pass_rate_90d": 0,
+                "pass_rate_365d": 0,
+                "avg_days_to_pass": 0,
+                "passes_eval": False,
+                "transaction_costs_verified": False,
+            },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
             "market_edge": market_edge,
@@ -2287,6 +2806,14 @@ def evaluate_strategy_v5(
         "pass_rate_365d": eval_365["pass_rate"],
         "avg_days_to_pass": eval_90["avg_days_to_pass"],
         "passes_eval": eval_90["passes_eval"] or eval_365["passes_eval"],
+        "transaction_costs_verified": (
+            eval_90["transaction_costs_verified"]
+            and eval_365["transaction_costs_verified"]
+        ),
+        "equity_path_verified": (
+            eval_90.get("equity_path_verified", False)
+            and eval_365.get("equity_path_verified", False)
+        ),
     }
 
     # 4. PA simulation (only if eval passes — early exit saves compute)
@@ -2300,12 +2827,18 @@ def evaluate_strategy_v5(
             "avg_total_extracted": pa_90["avg_total_extracted"],
             "consistency_violation_rate": pa_90["consistency_violation_rate"],
             "pa_score": pa_90["pa_score"],
+            "equity_path_verified": bool(
+                pa_90.get("equity_path_verified", False)
+                and pa_365.get("equity_path_verified", False)
+            ),
+            "simulated": True,
         }
     else:
         pa_result = {
             "survival_rate_90d": 0, "survival_rate_365d": 0,
             "avg_payout_cycles": 0, "avg_total_extracted": 0,
             "consistency_violation_rate": 0, "pa_score": 0,
+            "equity_path_verified": False, "simulated": False,
         }
 
     # 5. Composite score
@@ -2316,4 +2849,8 @@ def evaluate_strategy_v5(
         "pa": pa_result,
         "market_edge": market_edge,
         "v5_score": v5_score,
+        "equity_path_metrics_version": EQUITY_PATH_METRICS_VERSION,
+        "eval_equity_path_verified": bool(eval_result.get("equity_path_verified", False)),
+        "pa_equity_path_verified": bool(pa_result.get("equity_path_verified", False)),
+        "equity_path_verified": bool(eval_result.get("equity_path_verified", False)),
     }

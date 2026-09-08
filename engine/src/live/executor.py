@@ -9,7 +9,9 @@ No special handling, no interference, no "improvements."
 """
 
 import asyncio
+import html
 import logging
+import math
 import os
 import signal
 import time as _time_mod
@@ -23,6 +25,23 @@ import pandas as pd
 from src.database.connection import get_db
 from src.database.models import Winner, Instrument
 from src.live.feature_router import FeatureRouter, feature_enabled
+from src.live.signal_evidence import (
+    build_candidate_decision_evidence,
+    persist_candidate_decision_evidence,
+    source_bars_from_dataframe,
+)
+from src.live.execution_ledger import ShadowExecutionLedger
+from src.live.copy_episode import (
+    CopyEpisode,
+    CopyEpisodeTracker,
+    CopyRoute,
+    CopyRouteKey,
+    load_active_copy_route_halts,
+    notify_missed_roundtrip,
+    persist_copy_episode,
+    persist_copy_route_halt,
+    rearm_copy_route_halt,
+)
 from src.live.risk import RiskManager, RiskLimits
 from src.live._alert_audit import (
     ACTION_DROP,
@@ -42,7 +61,7 @@ from src.live.session import (
     session_date,
 )
 from src.config import MINI_INSTRUMENT_MAP
-from src.tradovate.ibkr_feed import IBKRFeed
+from src.tradovate.ibkr_feed import IBKRFeed, canonical_ibkr_instrument_id
 
 # Tradovate imports (kept for fallback)
 from src.tradovate.auth import TradovateAuth
@@ -74,6 +93,12 @@ from src.live._flatten_recovery import (
 )
 
 log = logging.getLogger(__name__)
+
+# Deliberately a module seam: evidence uses its own short-lived SQLAlchemy
+# session and must never share the order transaction. Tests monkeypatch this
+# factory to prove a failed receipt cannot affect dispatch.
+candidate_evidence_session_factory = get_db
+CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
@@ -1046,6 +1071,9 @@ class LiveStrategy:
 
     # Runtime state
     current_position: int = 0
+    # #1659: local execution-intent UUID for the currently observed source round.
+    # It is never presented as a NinjaTrader-native order or execution identifier.
+    current_execution_intent_id: Optional[str] = None
     daily_pnl: float = 0.0
     total_pnl: float = 0.0
     unrealized_pnl: float = 0.0  # V4.1.14: refreshed each tick by _update_position_prices; used for daily_loss_limit check
@@ -1169,6 +1197,334 @@ class LiveStrategy:
 
 
 class StrategyExecutor:
+    """Live strategy executor."""
+
+    def _copy_episode_state(self) -> CopyEpisodeTracker:
+        """Return the #1659 tracker, including for logic-only ``__new__`` tests.
+
+        The tracker is intentionally local until a complete position observation
+        is available.  This avoids treating a missing/degraded follower read as
+        proof that a copy occurred.
+        """
+        tracker = getattr(self, "_copy_episode_tracker", None)
+        if tracker is None:
+            try:
+                from src.config import get_settings
+                exit_debounce_seconds = float(
+                    get_settings().ralph_copy_episode_exit_debounce_seconds
+                )
+            except Exception:
+                exit_debounce_seconds = 5.0
+            tracker = CopyEpisodeTracker(
+                exit_debounce=timedelta(seconds=max(0.0, exit_debounce_seconds)),
+                persist=lambda episode: persist_copy_episode(get_db, episode, logger=log),
+                persist_halt=lambda route, episode: persist_copy_route_halt(get_db, route, episode, logger=log),
+            )
+            self._copy_episode_tracker = tracker
+            self._copy_episode_halts_hydrated = False
+            self._copy_episode_halt_load_failed = False
+        return tracker
+
+    def _hydrate_copy_episode_halts(self, *, force: bool = False) -> bool:
+        """Load durable halts before normal-entry dispatch; DB uncertainty blocks.
+
+        ``load_active_copy_route_halts`` historically returns an empty set for a
+        read failure, so use its strict mode here rather than mistaking failure
+        for a verified absence of active route halts.
+        """
+        tracker = self._copy_episode_state()
+        if getattr(self, "_copy_episode_halts_hydrated", False) and not force:
+            return True
+        try:
+            tracker.restore_halts(load_active_copy_route_halts(get_db, logger=log, strict=True))
+        except Exception as exc:
+            self._copy_episode_halt_load_failed = True
+            log.error("copy_episode_halt_hydration_failed: %s", type(exc).__name__)
+            return False
+        self._copy_episode_halts_hydrated = True
+        self._copy_episode_halt_load_failed = False
+        return True
+
+    @staticmethod
+    def _copy_episode_canonical_contract(strategy) -> str:
+        """Resolve the exact durable contract key used by #1659 route state."""
+        for attribute in ("canonical_contract", "live_instrument_id", "instrument_id"):
+            value = getattr(strategy, attribute, None)
+            if isinstance(value, str) and value.strip():
+                return value
+        return ""
+
+    @staticmethod
+    def _copy_episode_route_is_exact(strategy, follower_account: str) -> bool:
+        """Prove the currently-supported one-source/one-follower topology."""
+        followers = getattr(strategy, "follower_accounts", None)
+        source = getattr(strategy, "broker_account_name", None)
+        return (
+            isinstance(source, str) and bool(source.strip())
+            and isinstance(followers, (list, tuple))
+            and len(followers) == 1
+            and isinstance(followers[0], str) and followers[0].strip() == follower_account
+        )
+
+    def _lookup_copy_episode_source_identity(
+        self, source_account: str, canonical_contract: str
+    ) -> str | None:
+        """Recover one durable local source identity after an executor restart."""
+        try:
+            from sqlalchemy import text
+            with get_db() as db:
+                rows = db.execute(text("""
+                    SELECT ei.id::text
+                      FROM execution_intents ei
+                      JOIN live_orders lo ON lo.id = ei.live_order_id
+                     WHERE ei.source_account = :source_account
+                       AND ei.canonical_contract = :canonical_contract
+                       AND lo.status IN ('Sent', 'Pending', 'PartiallyFilled', 'Filled', 'Unknown', 'Uncertain')
+                     ORDER BY ei.created_at DESC
+                     LIMIT 2
+                """), {
+                    "source_account": source_account,
+                    "canonical_contract": canonical_contract,
+                }).fetchall()
+        except Exception as exc:
+            log.warning("copy_episode_source_identity_lookup_failed: %s", type(exc).__name__)
+            return None
+        if len(rows) != 1:
+            return None
+        value = rows[0][0]
+        return value if isinstance(value, str) and value.strip() else None
+
+    def _copy_episode_halts_enabled(self) -> bool:
+        """Return whether #1659 containment, rather than observation, is armed."""
+        override = getattr(self, "_copy_episode_halt_enabled", None)
+        if isinstance(override, bool):
+            return override
+        try:
+            from src.config import get_settings
+            return bool(get_settings().ralph_copy_episode_route_halt_enabled)
+        except Exception:
+            return False
+
+    def _copy_episode_entry_permitted(self, strategy, canonical_contract: str) -> tuple[bool, str | None]:
+        """Gate only a *new normal source entry* on exact durable route state."""
+        if not self._copy_episode_halts_enabled():
+            return True, None
+        followers = getattr(strategy, "follower_accounts", None)
+        source = getattr(strategy, "broker_account_name", None)
+        if not isinstance(source, str) or not source.strip() or not isinstance(followers, (list, tuple)):
+            return False, "copy_episode_topology_unverified"
+        if len(followers) != 1 or not isinstance(followers[0], str) or not followers[0].strip():
+            return False, f"copy_episode_topology_not_one_to_one: fanout={len(followers)}"
+        if not isinstance(canonical_contract, str) or not canonical_contract.strip():
+            return False, "copy_episode_contract_unverified"
+        if not self._hydrate_copy_episode_halts():
+            # A durable-state read failure is global: no route can prove that it
+            # is safe while active halts are unavailable.
+            return False, "copy_episode_halt_state_unavailable"
+        route = CopyRouteKey(source, followers[0], canonical_contract)
+        tracker = self._copy_episode_state()
+        # A failed armed halt write is route-local only after a strict reload
+        # proves durable halt state is still readable. If that reload fails,
+        # containment must fail closed for every route rather than silently
+        # treating a global durable-state outage as one route's write failure.
+        if tracker.halt_persistence_failed:
+            if not self._hydrate_copy_episode_halts(force=True):
+                return False, "copy_episode_halt_state_unavailable"
+            if tracker.halt_persistence_failed_for(route):
+                return False, "copy_episode_halt_persistence_unavailable"
+        if tracker.is_halted(route):
+            return False, "copy_episode_route_halted"
+        return True, None
+
+    def _copy_episode_entry_block_reason(self, strategy, canonical_contract: str) -> str | None:
+        """Return an auditable normal-entry block reason, if containment applies."""
+        permitted, reason = self._copy_episode_entry_permitted(strategy, canonical_contract)
+        return None if permitted else reason
+
+    async def _observe_copy_episodes_from_divergences(self, strategy, divergences) -> None:
+        """Bridge the complete follower check to #1659 before its handler.
+
+        `_check_follower_divergence` sets both fields only after its settled
+        CrossTrade read and reconfirmation.  An empty divergence set is evidence
+        of equality only when that read succeeded; otherwise this method does
+        nothing rather than manufacturing a follower fill/pass.
+        """
+        if getattr(self, "_last_follower_check_ok", False) is not True:
+            return
+        source_position = getattr(self, "_last_follower_check_sim_net", None)
+        if not isinstance(source_position, int):
+            return
+        followers = getattr(strategy, "follower_accounts", None)
+        if not isinstance(followers, (list, tuple)) or len(followers) != 1:
+            return
+        follower = followers[0]
+        if not isinstance(follower, str) or not follower.strip():
+            return
+        source_account = getattr(strategy, "broker_account_name", None)
+        if not isinstance(source_account, str) or not source_account.strip():
+            # A source account is part of both the durable route and transient
+            # cache key; no substitute identity is safe here.
+            log.warning("copy_episode_source_account_unavailable")
+            return
+        matching_divergences = [
+            item for item in divergences
+            if isinstance(item, (tuple, list)) and len(item) >= 1 and item[0] == follower
+        ]
+        follower_positions: list[int] = []
+        for item in matching_divergences:
+            if len(item) < 3 or not isinstance(item[2], int):
+                # A malformed record for this follower is not evidence of
+                # equality. Keep #1659 observation fail-closed and leave the
+                # existing divergence handler to process its full response.
+                log.warning(
+                    "copy_episode_invalid_follower_divergence: source=%s follower=%s",
+                    source_account, follower,
+                )
+                return
+            follower_positions.append(item[2])
+        if len(set(follower_positions)) > 1:
+            # Different settled follower positions cannot be safely collapsed.
+            # The existing divergence handler still receives the full list.
+            log.error(
+                "copy_episode_conflicting_follower_divergences: source=%s follower=%s positions=%s",
+                source_account, follower, sorted(set(follower_positions)),
+            )
+            return
+        # Duplicate tuples are one settled observation only when every valid
+        # tuple reports the same follower position. A clean full comparison is
+        # evidence of equality; otherwise use that agreed observed net.
+        follower_position = source_position if not follower_positions else follower_positions[0]
+        canonical_contract = self._copy_episode_canonical_contract(strategy)
+        if not canonical_contract:
+            return
+        identities = getattr(self, "_copy_episode_source_identities", None)
+        if identities is None:
+            identities = {}
+            self._copy_episode_source_identities = identities
+        # Source account prevents absent strategy IDs from merging state from
+        # distinct source routes.  Never invent a missing source identity.
+        identity_key = (getattr(strategy, "id", None), source_account, follower, canonical_contract)
+        source_trade_id = identities.get(identity_key)
+        if source_position != 0 and source_trade_id is None:
+            candidate = getattr(strategy, "current_execution_intent_id", None)
+            if isinstance(candidate, str) and candidate.strip():
+                # Set immediately after the source execution intent is created.
+                # It is a durable Ralph identity, never an invented NT identity.
+                source_trade_id = candidate
+            else:
+                source_trade_id = self._lookup_copy_episode_source_identity(
+                    source_account, canonical_contract,
+                )
+            if source_trade_id is not None:
+                identities[identity_key] = source_trade_id
+        if source_trade_id is None:
+            # Never invent an observation-time UUID as source trade evidence.
+            # Existing divergence/position-integrity controls still own the
+            # unsafe state until a durable local identity can be recovered.
+            log.warning(
+                "copy_episode_source_identity_unavailable: strategy_id=%s source=%s contract=%s",
+                getattr(strategy, "id", "unknown"),
+                getattr(strategy, "broker_account_name", "unknown"),
+                canonical_contract,
+            )
+            return
+        await self._observe_copy_episode(
+            strategy, follower_account=follower, canonical_contract=canonical_contract,
+            source_position=source_position, follower_position=follower_position,
+            observed_at=datetime.now(timezone.utc), source_trade_id=source_trade_id,
+            complete=True,
+        )
+        if source_position == 0:
+            # Leave the route halt in the durable tracker; only this transient
+            # local identity expires after its source round has reached flat.
+            identities.pop(identity_key, None)
+
+    async def _observe_copy_episode(
+        self,
+        strategy,
+        *,
+        follower_account: str,
+        canonical_contract: str,
+        source_position: int,
+        follower_position: int,
+        observed_at,
+        source_trade_id: str,
+        source_order_id: str | None = None,
+        follower_order_id: str | None = None,
+        complete: bool,
+    ) -> None:
+        """Record one complete settled observation before divergence handling.
+
+        Callers must provide exact canonical contract and a local durable source
+        order identity (or the current matching execution-intent UUID).  No
+        inference is attempted from divergence tuples or failed reads.
+        """
+        if not complete or not self._copy_episode_route_is_exact(strategy, follower_account):
+            return
+        try:
+            route = CopyRoute(
+                str(strategy.broker_account_name), follower_account,
+                canonical_contract, source_trade_id,
+            )
+            tracker = self._copy_episode_state()
+            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state == "follower_missed_roundtrip")
+            halt_enabled = self._copy_episode_halts_enabled()
+            episode = tracker.observe(
+                route, source_position=source_position, follower_position=follower_position,
+                observed_at=observed_at, source_order_id=source_order_id,
+                follower_order_id=follower_order_id, halt_enabled=halt_enabled,
+            )
+            if (
+                halt_enabled
+                and not was_missed
+                and episode is not None
+                and episode.state == "follower_missed_roundtrip"
+            ):
+                # The chokepoint is deliberately best-effort and can never undo
+                # the already-applied in-memory/durable route containment.
+                await notify_missed_roundtrip(
+                    episode,
+                    lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
+                    record_drop=lambda alert_type, subject, reason: record_fire(
+                        alert_type,
+                        subject,
+                        severity=SEVERITY_CRITICAL,
+                        delivery_action=ACTION_DROP,
+                        delivered=False,
+                        message=reason,
+                    ),
+                )
+        except Exception as exc:
+            log.warning("copy_episode_observation_failed: %s", type(exc).__name__)
+
+    def rearm_copy_episode_route(
+        self, strategy, *, follower_account: str, canonical_contract: str,
+        verified_by: str, verification_evidence: str, observation_complete: bool,
+        source_position: int | None, follower_position: int | None,
+    ) -> bool:
+        """Explicit local operator seam; it never mutates a copier.
+
+        A rearm is not triggered by polling, alert acknowledgement, restart, or
+        a missing response.  The caller must deliberately supply a complete,
+        non-divergent observation plus durable operator evidence.
+        """
+        if (
+            observation_complete is not True
+            or not isinstance(source_position, int)
+            or not isinstance(follower_position, int)
+            or source_position != follower_position
+        ):
+            return False
+        if not self._copy_episode_route_is_exact(strategy, follower_account):
+            return False
+        key = CopyRouteKey(str(strategy.broker_account_name), follower_account, canonical_contract)
+        return self._copy_episode_state().rearm(
+            key, verified_by=verified_by, verification_evidence=verification_evidence,
+            persist_rearm=lambda route, operator, evidence: rearm_copy_route_halt(
+                get_db, route, operator, evidence, logger=log
+            ),
+        )
+
     # #1591: no entry may rely on an unrefreshed health verdict.
     from src.live.canonical_feed_gate import CanonicalFeedGateDecision as _CanonicalFeedGateDecision
     _canonical_feed_gate_decision = _CanonicalFeedGateDecision(
@@ -1327,6 +1683,10 @@ class StrategyExecutor:
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
+        # #1653: bounded strong references for off-loop receipt writes. Evidence
+        # persistence is observational; saturation drops evidence loudly rather
+        # than delaying any broker dispatch.
+        self._candidate_evidence_tasks: set["asyncio.Task[bool]"] = set()
         # Issue #658: strong references to in-flight emergency flatten tasks so
         # asyncio.create_task results are not GC'd mid-execution.
         self._sl_reject_tasks: set["asyncio.Task[None]"] = set()
@@ -1808,7 +2168,11 @@ class StrategyExecutor:
                 winner_id=str(row.winner_id),
                 winner_name=row.winner_name or "",
                 strategy_type_id=row.strategy_type_id,
-                instrument_id=row.instrument_id,
+                # Winners retain their DB identity (for example bare ``ZS``), while
+                # the executor uses the map-supported IBKR feed key everywhere it
+                # reads or subscribes to bars (``ZS.v.0``). Unknown IDs stay raw so
+                # IBKRFeed keeps its existing loud unsupported-instrument failure.
+                instrument_id=canonical_ibkr_instrument_id(row.instrument_id),
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
                 tradovate_account_id=str(row.tradovate_account_id or "0"),
@@ -3546,6 +3910,15 @@ class StrategyExecutor:
         if strategy.current_position != 0:
             return None
 
+        # A webhook acknowledgement is not a broker fill. Keep the durable position
+        # flat until the fill reconciler books it, but suppress another signal while
+        # the first entry's outcome remains unresolved.
+        if any(
+            pending.get("strategy") is strategy
+            for pending in getattr(self, "_pending_orders", [])
+        ):
+            return None
+
         # V4.1.7: Warmup position suppression — if signal replay determined
         # we "should" be in a position, suppress new entries. Check if the
         # simulated position would have exited (TP/SL hit) on recent bars.
@@ -4023,7 +4396,26 @@ class StrategyExecutor:
                         strategy.id, strategy.strategy_type_id,
                         strategy.instrument_id, bar_time, bars_ago, lookback,
                     )
-                    return {"action": "Buy", "reason": reason, "_bar_time": bar_time}
+                    candidate = {"action": "Buy", "reason": reason, "_bar_time": bar_time}
+                    try:
+                        candidate["_candidate_decision_evidence"] = (
+                            build_candidate_decision_evidence(
+                                live_strategy_id=int(strategy.id),
+                                candidate_time=bar_time,
+                                action="Buy",
+                                reason=reason,
+                                source_bars=source_bars_from_dataframe(df),
+                                strategy_parameters=dict(strategy.parameters),
+                                base_timeframe=base_tf,
+                            )
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "candidate_decision_evidence_build_failed: strategy_id=%s "
+                            "candidate_time=%s action=Buy error=%s",
+                            getattr(strategy, "id", "?"), bar_time, exc,
+                        )
+                    return candidate
                 elif bar.get("entry_short", False):
                     reason = f"entry_short (bars_ago={bars_ago})" if bars_ago > 0 else "entry_short"
                     log.info(
@@ -4032,7 +4424,26 @@ class StrategyExecutor:
                         strategy.id, strategy.strategy_type_id,
                         strategy.instrument_id, bar_time, bars_ago, lookback,
                     )
-                    return {"action": "Sell", "reason": reason, "_bar_time": bar_time}
+                    candidate = {"action": "Sell", "reason": reason, "_bar_time": bar_time}
+                    try:
+                        candidate["_candidate_decision_evidence"] = (
+                            build_candidate_decision_evidence(
+                                live_strategy_id=int(strategy.id),
+                                candidate_time=bar_time,
+                                action="Sell",
+                                reason=reason,
+                                source_bars=source_bars_from_dataframe(df),
+                                strategy_parameters=dict(strategy.parameters),
+                                base_timeframe=base_tf,
+                            )
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "candidate_decision_evidence_build_failed: strategy_id=%s "
+                            "candidate_time=%s action=Sell error=%s",
+                            getattr(strategy, "id", "?"), bar_time, exc,
+                        )
+                    return candidate
 
         return None
 
@@ -4368,6 +4779,74 @@ class StrategyExecutor:
             return f"{strategy.id}:{quarantined_at.isoformat()}"
         return f"{strategy.id}:unknown"
 
+    def _candidate_evidence_write_done(self, task: "asyncio.Task[bool]") -> None:
+        """Release one writer slot and surface failures without touching dispatch."""
+        tasks = getattr(self, "_candidate_evidence_tasks", None)
+        if tasks is not None:
+            tasks.discard(task)
+        try:
+            persisted = task.result()
+        except asyncio.CancelledError:
+            log.warning("candidate_decision_evidence_write_task_cancelled")
+        except Exception as exc:
+            log.error(
+                "candidate_decision_evidence_write_task_failed: error=%s",
+                exc,
+                exc_info=exc,
+            )
+        else:
+            if not persisted:
+                log.error("candidate_decision_evidence_write_reported_failure")
+
+    def _schedule_candidate_evidence_write(self, evidence: dict) -> None:
+        """Schedule one independent sync writer without ever awaiting it."""
+        tasks = getattr(self, "_candidate_evidence_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._candidate_evidence_tasks = tasks
+
+        # A done callback normally removes completed tasks. Clean first as a
+        # capacity backstop when this tick runs before callbacks are serviced.
+        for completed in tuple(task for task in tasks if task.done()):
+            tasks.discard(completed)
+
+        fingerprint = str(evidence.get("decision_fingerprint") or "")
+        if len(tasks) >= CANDIDATE_EVIDENCE_MAX_IN_FLIGHT:
+            log.error(
+                "candidate_decision_evidence_dropped_inflight_full: "
+                "strategy_id=%s fingerprint=%s in_flight=%d limit=%d",
+                evidence.get("live_strategy_id", "?"),
+                fingerprint[:12] or "missing",
+                len(tasks),
+                CANDIDATE_EVIDENCE_MAX_IN_FLIGHT,
+            )
+            return None
+
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                persist_candidate_decision_evidence,
+                candidate_evidence_session_factory,
+                evidence,
+                logger=log,
+            ),
+            name=(
+                "candidate-evidence-"
+                f"{evidence.get('live_strategy_id', 'unknown')}-"
+                f"{fingerprint[:12] or 'missing'}"
+            ),
+        )
+        tasks.add(task)
+        task.add_done_callback(self._candidate_evidence_write_done)
+        return None
+
+    def _shadow_execution_ledger(self) -> ShadowExecutionLedger:
+        """Return this executor's bounded, observational CrossTrade ledger."""
+        ledger = getattr(self, "_execution_shadow_ledger", None)
+        if ledger is None:
+            ledger = ShadowExecutionLedger()
+            self._execution_shadow_ledger = ledger
+        return ledger
+
     async def _send_order_now(
         self,
         strategy: "LiveStrategy",
@@ -4403,6 +4882,40 @@ class StrategyExecutor:
                 strategy.id, mode, signal.get("action", "<unknown>"),
             )
             return
+
+        candidate_evidence = signal.pop("_candidate_decision_evidence", None)
+        decision_fingerprint: Optional[str] = None
+        if candidate_evidence is None:
+            log.warning(
+                "candidate_decision_evidence_missing_source_frame: strategy_id=%s",
+                getattr(strategy, "id", "?"),
+            )
+        else:
+            candidate_fingerprint = candidate_evidence.get("decision_fingerprint")
+            if (
+                isinstance(candidate_fingerprint, str)
+                and len(candidate_fingerprint) == 64
+                and all(char in "0123456789abcdef" for char in candidate_fingerprint)
+            ):
+                decision_fingerprint = candidate_fingerprint
+            else:
+                log.error(
+                    "candidate_decision_evidence_invalid_fingerprint: strategy_id=%s",
+                    getattr(strategy, "id", "?"),
+                )
+            try:
+                self._schedule_candidate_evidence_write(candidate_evidence)
+            except Exception as exc:
+                # Scheduling is observability-only. Even event-loop/task creation
+                # failure cannot interfere with a real-money broker dispatch.
+                log.error(
+                    "candidate_decision_evidence_schedule_failed: strategy_id=%s "
+                    "fingerprint=%s error=%s",
+                    getattr(strategy, "id", "?"),
+                    (decision_fingerprint or "missing")[:12],
+                    exc,
+                    exc_info=exc,
+                )
 
         action = signal["action"]
 
@@ -4516,18 +5029,67 @@ class StrategyExecutor:
         # honestly (Verifier-Fidelity: tag what actually ran).
         original_entry_price = entry_price
         _order_format_used: Optional[str] = None
+        execution_ledger = None
+        shadow_intent = None
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
+                # Persist the entry gate BEFORE the fire-and-forget webhook.
+                # A process crash after an accepted send must restart into a
+                # quarantined seat rather than treat the broker outcome as flat.
+                if not self._quarantine_unconfirmed_entry(strategy, instrument, 0):
+                    log.critical(
+                        "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
+                        strategy.id, instrument,
+                    )
+                    return
                 _order_format_used = self._resolve_crosstrade_order_format(strategy)
                 if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
                     tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
                 ):
                     _order_format_used = "atomic"
-                result = await self._execute_crosstrade(
-                    strategy, action, quantity, tp_ticks, sl_ticks, instrument,
-                    entry_price=entry_price, order_format=_order_format_used,
-                )
+
+                # #1660 Phase 1 shadow-only evidence. This schedules a bounded
+                # writer immediately before normal ENTRY dispatch, but never awaits
+                # it or treats it as durable-before-send. The Phase 0 FK anchors the
+                # actual DB insert to existing post-dispatch live_orders persistence.
+                if shadow_intent is None:
+                    try:
+                        execution_ledger = self._shadow_execution_ledger()
+                        shadow_intent = execution_ledger.begin_intent(
+                            source_account=str(getattr(strategy, "broker_account_name", "") or ""),
+                            canonical_contract=instrument,
+                            requested_action=action,
+                            requested_quantity=quantity,
+                        )
+                        # #1659 uses this immutable local ID to join settled
+                        # source/follower observations without claiming it is a
+                        # NinjaTrader-native order identifier.
+                        strategy.current_execution_intent_id = str(shadow_intent.id)
+                    except Exception as exc:
+                        log.warning(
+                            "execution_ledger_intent_schedule_isolated: strategy_id=%s error=%s",
+                            getattr(strategy, "id", "?"), type(exc).__name__,
+                        )
+
+                try:
+                    result = await self._execute_crosstrade(
+                        strategy, action, quantity, tp_ticks, sl_ticks, instrument,
+                        entry_price=entry_price, order_format=_order_format_used,
+                    )
+                except Exception as exc:
+                    if execution_ledger is not None and shadow_intent is not None:
+                        execution_ledger.record_transport(
+                            shadow_intent, outcome="Exception", error=exc
+                        )
+                        execution_ledger.resolve_live_order(shadow_intent, None)
+                    raise
+                if execution_ledger is not None and shadow_intent is not None:
+                    execution_ledger.record_transport(
+                        shadow_intent,
+                        outcome=getattr(result, "status", "Unknown"),
+                        error=getattr(result, "error", None),
+                    )
             else:
                 result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
 
@@ -4587,11 +5149,21 @@ class StrategyExecutor:
                 )
                 break
 
+            retry_order_db_id = None
             try:
                 # Preserve the rejected pre-placement attempt in the audit trail.
-                self._record_order(strategy, signal, result, entry_timing_mode=mode)
+                retry_order_db_id = self._record_order(
+                    strategy,
+                    signal,
+                    result,
+                    entry_timing_mode=mode,
+                    decision_fingerprint=decision_fingerprint,
+                )
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            finally:
+                if execution_ledger is not None and shadow_intent is not None:
+                    execution_ledger.resolve_live_order(shadow_intent, retry_order_db_id)
             self._record_rejection_event(
                 event_type="entry_rejection_retry",
                 strategy_id=strategy.id,
@@ -4607,6 +5179,12 @@ class StrategyExecutor:
             )
             # Rebuild a marketable limit bracket from the post-delay quote.
             entry_price = fresh_price
+
+        # A synchronous rejection is terminal at the broker, so it releases the
+        # pre-dispatch outcome gate. Unknown and successful acknowledgements remain
+        # quarantined until actual fill evidence resolves them.
+        if self.broker == "crosstrade" and getattr(result, "status", "") == "Rejected":
+            self._clear_orphan_state(strategy)
 
         # Check for rejection
         if getattr(result, "status", "") == "Rejected":
@@ -4669,14 +5247,24 @@ class StrategyExecutor:
                 )
                 self._sl_reject_tasks.add(_task)
                 _task.add_done_callback(self._sl_reject_tasks.discard)
+            rejected_order_db_id = None
             try:
                 # v5.2.3 / issue #320: pass the entry_timing_mode the order was
                 # dispatched under (the parameter `mode`), NOT the current live
                 # value on `strategy`. The latter is mutable and would defeat
                 # the whole point of the per-fill snapshot.
-                self._record_order(strategy, signal, result, entry_timing_mode=mode)
+                rejected_order_db_id = self._record_order(
+                    strategy,
+                    signal,
+                    result,
+                    entry_timing_mode=mode,
+                    decision_fingerprint=decision_fingerprint,
+                )
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            finally:
+                if execution_ledger is not None and shadow_intent is not None:
+                    execution_ledger.resolve_live_order(shadow_intent, rejected_order_db_id)
             return
 
         # #1379: a webhook TIMEOUT is an UNKNOWN outcome, not a rejection. The order
@@ -4686,9 +5274,9 @@ class StrategyExecutor:
         # created, and a funded Apex account held an unmanaged NQ short for 8 minutes.
         # We do NOT retry (blind resend = double-fill risk). We fall through into the
         # normal pending-order path so the existing fast-poll / 60s CT recheck /
-        # nt_executions recovery ladder reconciles the true outcome and either adopts
-        # the real fill (with the broker fill price + bracket capture) or discards the
-        # order as never-executed.
+        # nt_executions recovery ladder can adopt a real fill with its broker price
+        # and bracket capture. An unresolved outcome stays quarantined; eventual-
+        # consistency reads never declare the broker entry impossible.
         outcome_unknown = getattr(result, "status", "") == "Unknown"
         if outcome_unknown:
             log.critical(
@@ -4706,19 +5294,14 @@ class StrategyExecutor:
                 action_taken="pending_reconcile",
             )
 
-        # Update state
-        if action == "Buy":
-            strategy.current_position += quantity
-        else:
-            strategy.current_position -= quantity
-
+        # A CrossTrade webhook acknowledgement is not a fill confirmation. Persist
+        # dispatch metadata now, but leave current_position flat until the fill
+        # reconciler creates the live_positions row from broker evidence.
         strategy.last_signal_time = datetime.utcnow()
         strategy.last_trade_date = datetime.now(ET).date()
 
-        # V4.1.9: Increment daily entry counter
+        # V4.1.9: Increment daily entry counter.
         strategy.entries_today += 1
-
-        # Persist state to DB
         self._save_strategy_state(strategy)
 
         # Record order in live_orders table.
@@ -4726,7 +5309,20 @@ class StrategyExecutor:
         # dispatched under (the parameter `mode`), NOT the current live value
         # on `strategy`. The latter is mutable and would defeat the per-fill
         # snapshot the A/B report depends on.
-        order_db_id = self._record_order(strategy, signal, result, entry_timing_mode=mode)
+        try:
+            order_db_id = self._record_order(
+                strategy,
+                signal,
+                result,
+                entry_timing_mode=mode,
+                decision_fingerprint=decision_fingerprint,
+            )
+        except Exception:
+            if execution_ledger is not None and shadow_intent is not None:
+                execution_ledger.resolve_live_order(shadow_intent, None)
+            raise
+        if execution_ledger is not None and shadow_intent is not None:
+            execution_ledger.resolve_live_order(shadow_intent, order_db_id)
 
         # Track pending order for fill checking
         order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
@@ -4752,6 +5348,7 @@ class StrategyExecutor:
                 "strategy": strategy,
                 "action": action,
                 "quantity": quantity,
+                "_unconfirmed_entry_quarantined": self.broker == "crosstrade",
                 "placed_at": _placed_at,
                 "broker": self.broker,
                 "instrument": instrument,
@@ -4765,6 +5362,16 @@ class StrategyExecutor:
             # T+5, leaving Ralph with no record of the fill.
             if self.broker == "crosstrade":
                 asyncio.create_task(self._fast_poll_after_send(self._pending_orders[-1]))
+        elif self.broker == "crosstrade":
+            # A successful webhook with no durable live_orders row cannot be
+            # reconciled after a restart. Quarantine immediately rather than
+            # accepting another signal against an entry Ralph cannot prove absent.
+            log.critical(
+                "ct_entry_untracked_order_quarantined: strategy_id=%d instrument=%s "
+                "— live_orders persistence failed after webhook acknowledgement",
+                strategy.id, instrument,
+            )
+            self._quarantine_unconfirmed_entry(strategy, instrument, 0)
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
@@ -5939,6 +6546,8 @@ class StrategyExecutor:
             return sim_net, by_follower
 
         first_read = await _read_nets()
+        if not getattr(self, "running", True):
+            return []
         if first_read is None:
             self._last_follower_check_ok = False  # CT read failed; never disarm a halt.
             self._last_follower_check_sim_net = None
@@ -5957,6 +6566,8 @@ class StrategyExecutor:
         # BOTH the sim master and the followers (broker-to-broker, both live) so
         # an in-flight replication that settles during the sleep clears.
         await asyncio.sleep(3.0)
+        if not getattr(self, "running", True):
+            return []
         second_read = await _read_nets()
         if second_read is None:
             # Couldn't reconfirm — be conservative, do not report. Next
@@ -6270,6 +6881,13 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, instrument: str, reason: str,
     ) -> None:
         """Schedule #1379 copy-aware reconciliation without blocking a master flatten."""
+        if not getattr(self, "running", True):
+            log.info(
+                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
         try:
             reconcile = self._reconcile_followers_after_master_flatten
             # Lightweight test stubs may not provide this real async seam.
@@ -6313,15 +6931,40 @@ class StrategyExecutor:
         if self.broker != "crosstrade" or not strategy.follower_accounts:
             return
 
+        if not getattr(self, "running", True):
+            log.info(
+                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
         try:
             from src.config import get_settings
             settings = get_settings()
             settle_s = self._flatten_settle_seconds()
             await asyncio.sleep(settle_s)
+            if not getattr(self, "running", True):
+                log.info(
+                    "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                    strategy.id,
+                )
+                return
             divergences = await self._check_follower_divergence(strategy)
+            if not getattr(self, "running", True):
+                log.info(
+                    "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                    strategy.id,
+                )
+                return
             base_symbol = instrument.replace(".v.0", "")
 
             for follower, sim_pos, follower_pos in divergences:
+                if not getattr(self, "running", True):
+                    log.info(
+                        "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
                 if sim_pos != 0 or follower_pos == 0:
                     continue
                 log.critical(
@@ -6341,10 +6984,23 @@ class StrategyExecutor:
                         strategy.id, follower, str(e), exc_info=True,
                     )
 
+                if not getattr(self, "running", True):
+                    log.info(
+                        "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
+
                 action_taken = "copy_aware_flatten_disabled"
                 if getattr(settings, "ralph_copy_aware_emergency_flatten", True):
                     try:
                         ok = await self.ct_trader.flatten_position(follower, instrument)
+                        if not getattr(self, "running", True):
+                            log.info(
+                                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
+                                strategy.id,
+                            )
+                            return
                         if not ok:
                             action_taken = "ct_closeposition_failed"
                         else:
@@ -6586,6 +7242,71 @@ class StrategyExecutor:
             log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
         record_fire(
             "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
+
+    async def _notify_copy_episode_missed_roundtrip(
+        self,
+        strategy: "LiveStrategy",
+        episode: CopyEpisode,
+    ) -> None:
+        """Page a durable #1659 miss through the audited money-path chokepoint."""
+        subject = episode.route.alert_subject
+        instrument = (
+            getattr(strategy, "live_instrument_id", None)
+            or getattr(strategy, "instrument_id", "unknown")
+        )
+        escaped_strategy_id = html.escape(str(strategy.id))
+        escaped_source = html.escape(episode.route.source_account)
+        escaped_follower = html.escape(episode.route.follower_account)
+        escaped_contract = html.escape(episode.route.canonical_contract)
+        escaped_instrument = html.escape(str(instrument))
+        escaped_trade_id = html.escape(episode.route.source_trade_id)
+        if not _should_alert_for_strategy(strategy):
+            record_fire(
+                "follower_missed_roundtrip", subject,
+                severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            record_fire(
+                "follower_missed_roundtrip", subject,
+                severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+            )
+            return
+        message = (
+            "🚨 <b>CRITICAL — Follower Missed Source Round Trip</b>\n\n"
+            f"Strategy id: {escaped_strategy_id}\n"
+            f"Source account: {escaped_source}\n"
+            f"Follower account: {escaped_follower}\n"
+            f"Contract: {escaped_contract}\n"
+            f"Instrument: {escaped_instrument}\n"
+            f"Source trade: {escaped_trade_id}\n"
+            f"Source entry: {episode.source_entry_at.isoformat()}\n"
+            f"Source exit: {episode.source_exit_at.isoformat() if episode.source_exit_at else 'unobserved'}\n\n"
+            "New source entries for this exact route are halted. Exits and protection remain available. "
+            "A documented verified rearm is required."
+        )
+        delivered = False
+        try:
+            import httpx
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
+                )
+                response.raise_for_status()
+                delivered = True
+        except Exception as exc:
+            log.warning("telegram_follower_missed_roundtrip_alert_failed: %s", exc)
+        record_fire(
+            "follower_missed_roundtrip", subject,
+            severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
+            delivered=delivered, message=message,
         )
 
     async def _notify_copy_leg_halt(
@@ -9051,11 +9772,8 @@ class StrategyExecutor:
             try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                strategy.current_position = 0
-                strategy._last_entry_bar_time = None
-                self._save_strategy_state(strategy)
+                if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    strategy._last_entry_bar_time = None
 
             except Exception as exc:  # noqa: BLE001 — broker is flat; keep gate closed
                 log.exception(
@@ -9173,6 +9891,56 @@ class StrategyExecutor:
                 s.id, ct_instrument, s.current_position, s.orphan_quarantined_at,
             )
             self._spawn_orphan_recovery(s, ct_instrument)
+
+    def _quarantine_unconfirmed_entry(
+        self, strategy: LiveStrategy, ct_instrument: str, order_db_id: int,
+    ) -> bool:
+        """Persist the entry gate while a CrossTrade outcome is unresolved.
+
+        Called before the fire-and-forget webhook and retained through the pending
+        reconciliation window. CrossTrade REST and ``nt_executions`` are eventually
+        consistent reads, not a broker-correlated cancellation receipt. This
+        deliberately does not start orphan flatten recovery: Ralph has no confirmed
+        broker position to flatten.
+        """
+        if strategy.orphan_quarantined_at is not None:
+            return True
+
+        from sqlalchemy import text
+
+        now = datetime.utcnow()
+        try:
+            with get_db() as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = :ts, updated_at = NOW()
+                        WHERE id = :id AND orphan_quarantined_at IS NULL
+                    """),
+                    {"id": strategy.id, "ts": now},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                log.warning(
+                    "unconfirmed_entry_quarantine_not_applied: strategy_id=%d order_id=%d "
+                    "— preserving pending order for retry",
+                    strategy.id, order_db_id,
+                )
+                return False
+        except Exception as error:
+            log.critical(
+                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error=%s",
+                strategy.id, order_db_id, str(error), exc_info=True,
+            )
+            return False
+
+        strategy.orphan_quarantined_at = now
+        log.critical(
+            "unconfirmed_entry_quarantined: strategy_id=%d instrument=%s order_id=%d "
+            "— entry outcome unresolved; no new entries until broker fill evidence "
+            "or operator-confirmed cancellation clears the quarantine",
+            strategy.id, ct_instrument, order_db_id,
+        )
+        return True
 
     def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
         """V4.1.16: Mark a strategy orphaned after a failed flatten.
@@ -9520,27 +10288,27 @@ class StrategyExecutor:
                 break
 
         if recovered:
-            # Close any open live_positions row + zero local state, mirroring
-            # what the post-session sweep does on a successful primary flatten.
+            # The broker flatten is necessary but not sufficient: keep the
+            # quarantine until the ledger close and P&L receipt are durable.
+            close_durable = False
             try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                close_durable = self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                if close_durable:
+                    strategy._last_entry_bar_time = None
             except Exception as e:
                 log.warning(
                     "orphan_recovery_close_position_failed: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
-            strategy.current_position = 0
-            strategy._last_entry_bar_time = None
-            try:
-                self._save_strategy_state(strategy)
-            except Exception as e:  # pragma: no cover - DB rare-path
-                log.warning(
-                    "orphan_recovery_state_save_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+            if not close_durable:
+                log.error(
+                    "orphan_recovery_close_not_durable: strategy_id=%d "
+                    "broker_flat=true — retaining quarantine for ledger retry",
+                    strategy.id,
                 )
+                return
             self._clear_orphan_state(strategy)
             log.warning(
                 "orphan_recovery_succeeded: strategy_id=%d method=%s attempts=%d",
@@ -10289,6 +11057,7 @@ class StrategyExecutor:
         signal: dict,
         result,
         entry_timing_mode: Optional[str] = None,
+        decision_fingerprint: Optional[str] = None,
     ) -> Optional[int]:
         """Record an order in the live_orders table. Returns the DB row id.
 
@@ -10319,9 +11088,11 @@ class StrategyExecutor:
                     INSERT INTO live_orders
                     (live_strategy_id, tradovate_order_id, contract_symbol,
                      action, order_type, quantity, status, signal_reason,
-                     error_message, entry_timing_mode)
+                     error_message, entry_timing_mode, effective_account,
+                     decision_fingerprint)
                     VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status,
-                            :reason, :err, :etm)
+                            :reason, :err, :etm, :effective_account,
+                            :decision_fingerprint)
                     RETURNING id
                 """),
                 {
@@ -10335,6 +11106,8 @@ class StrategyExecutor:
                     "reason": signal.get("reason", ""),
                     "err": error_msg[:500] if error_msg else None,
                     "etm": entry_timing_mode,
+                    "effective_account": strategy.broker_account_name or None,
+                    "decision_fingerprint": decision_fingerprint,
                 },
             ).fetchone()
             return row[0] if row else None
@@ -10428,10 +11201,12 @@ class StrategyExecutor:
                     "tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.2f",
                     strategy.id, strategy.current_position, exit_price,
                 )
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
-                strategy.current_position = 0
-                self._save_strategy_state(strategy)
+                if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                    log.error(
+                        "tp_sl_exit_close_not_durable: strategy_id=%d "
+                        "exit_price=%.4f — preserving retryable state",
+                        strategy.id, exit_price,
+                    )
 
         # 3. Update current prices for all open positions
         await self._update_position_prices()
@@ -10597,9 +11372,12 @@ class StrategyExecutor:
                         # detector's target class (stale entry + real exit), so it
                         # is BRACKET, not flatten — the move-vs-bracket invariant
                         # applies and a stale-entry phantom here must not be missed.
-                        self._close_position(order["strategy"], exit_price, _EXIT_KIND_BRACKET)
-                        order["strategy"].current_position = 0
-                        self._save_strategy_state(order["strategy"])
+                        if not self._close_position(order["strategy"], exit_price, _EXIT_KIND_BRACKET):
+                            log.error(
+                                "exit_fill_close_not_durable: order_db_id=%d "
+                                "exit_price=%.4f — preserving retryable state",
+                                order["order_db_id"], exit_price,
+                            )
             else:
                 # No fill found but strategy completed — mark as completed without fill
                 log.warning(
@@ -11101,13 +11879,7 @@ class StrategyExecutor:
             )
 
     def _mark_order_discarded(self, order_db_id: int) -> None:
-        """V4.1.16: Mark a live_order as discarded after CT confirms no fill within 60s.
-
-        Replaces the old ct_fill_assumed → fake-position path. Status='Discarded'
-        is distinct from 'Rejected' (broker actively rejected) and 'Failed'
-        (Ralph couldn't send) — it means we sent successfully but no broker
-        execution occurred.
-        """
+        """Mark a confirmed non-fill without creating a phantom position row."""
         from sqlalchemy import text
 
         with get_db() as db:
@@ -11268,7 +12040,7 @@ class StrategyExecutor:
             # Avoid duplicate positions (held under the same row-lock).
             existing = db.execute(
                 text("""
-                    SELECT id FROM live_positions
+                    SELECT id, quantity FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     LIMIT 1
                 """),
@@ -11276,22 +12048,53 @@ class StrategyExecutor:
             ).fetchone()
 
             if existing:
-                return  # Position already exists
+                position_quantity = int(existing.quantity)
+            else:
+                db.execute(
+                    text("""
+                        INSERT INTO live_positions
+                        (live_strategy_id, contract_symbol, quantity, avg_entry_price,
+                         entry_v0_mark, opened_at, effective_account)
+                        VALUES (:sid, :sym, :qty, :price, :ev0, NOW(), :effective_account)
+                    """),
+                    {
+                        "sid": strategy.id,
+                        "sym": strategy.contract_symbol or strategy.instrument_id,
+                        "qty": quantity,
+                        "price": fill_price,
+                        "ev0": entry_v0_mark,
+                        "effective_account": strategy.broker_account_name or None,
+                    },
+                )
+                position_quantity = quantity
 
+            # Publish the durable position state in the same transaction as the
+            # ledger row. A webhook acknowledgement never changes this field.
             db.execute(
                 text("""
-                    INSERT INTO live_positions
-                    (live_strategy_id, contract_symbol, quantity, avg_entry_price, entry_v0_mark, opened_at)
-                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW())
+                    UPDATE live_strategies
+                    SET current_position = :position, updated_at = NOW()
+                    WHERE id = :sid
                 """),
-                {
-                    "sid": strategy.id,
-                    "sym": strategy.contract_symbol or strategy.instrument_id,
-                    "qty": quantity,
-                    "price": fill_price,
-                    "ev0": entry_v0_mark,
-                },
+                {"position": position_quantity, "sid": strategy.id},
             )
+
+        # The transaction is committed before the in-memory state becomes non-flat.
+        # A 60-second hot reload may have replaced the object retained by a pending
+        # webhook with a fresh strategy object. Keep the active object in sync so a
+        # late fill is exit-managed in this loop, not after another reload interval.
+        strategy.current_position = position_quantity
+        active_strategy = next(
+            (candidate for candidate in self.strategies if candidate.id == strategy.id),
+            strategy,
+        )
+        active_strategy.current_position = position_quantity
+        if order_info.get("_unconfirmed_entry_quarantined"):
+            # The previously ambiguous webhook is now a managed position. Its
+            # uncertainty quarantine has served its purpose and must not strand
+            # the seat after this real position later closes.
+            self._clear_orphan_state(active_strategy)
+            strategy.orphan_quarantined_at = active_strategy.orphan_quarantined_at
 
         # #521: the walk won the advisory lock and disabled the seat before we booked the
         # (real) fill. The position IS recorded above; surface it loudly so the operator
@@ -11952,6 +12755,13 @@ class StrategyExecutor:
         if not bool(getattr(strategy, "follower_accounts", []) or []):
             return
 
+        if not getattr(self, "running", True):
+            log.info(
+                "post_close_follower_check_skipped_shutdown: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -12129,6 +12939,8 @@ class StrategyExecutor:
         for follower in now_divergent_followers:
             self._follower_divergence_active.add((strategy.id, follower))
 
+        if read_ok:
+            await self._observe_copy_episodes_from_divergences(strategy, divergences)
         if divergences:
             await self._handle_follower_divergences(strategy, divergences)
 
@@ -12245,11 +13057,13 @@ class StrategyExecutor:
             # nt_executions) — exactly the #564 stale-entry/fast-real-exit class.
             # Close as BRACKET so the detector runs; classifying it FLATTEN would
             # silently miss a phantom reconstructed through this funded-money path.
-            self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
-            # V4.1.20: nt_recovery opens and closes the position in one shot, so the
-            # in-memory position counter must be explicitly reset to flat (issue #109).
-            strategy.current_position = 0
-            self._save_strategy_state(strategy)
+            if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                log.error(
+                    "nt_recovery_close_not_durable: strategy_id=%d "
+                    "exit_price=%.4f — preserving retryable recovery state",
+                    strategy.id, exit_price,
+                )
+                return False
             # V4.1.20: Directly link the exit NT execution to the recovery position.
             # The reconciler's 60s match window can't cover the gap between NT exec
             # time and when nt_recovery fires (up to 120s later) — link directly here.
@@ -12723,16 +13537,16 @@ class StrategyExecutor:
                                 self._consecutive_failures[strategy.id] = 0
                                 resolved.append(pending)
                             else:
-                                # V4.1.16 phantom-position guard preserved:
-                                # nt_executions has NO entry row → CT acked
-                                # but NT silently refused (April 22 episode).
-                                # Real discard — no broker fill, no phantom row.
-                                log.info(
-                                    "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
-                                    strategy.id, instrument,
-                                )
-                                self._mark_order_discarded(pending["order_db_id"])
-                                resolved.append(pending)
+                                # No combination of eventually-consistent CrossTrade
+                                # snapshots and NT execution polling proves that an
+                                # accepted webhook can no longer fill. Preserve the
+                                # pending order and quarantine the seat rather than
+                                # freeing it into a possible delayed broker entry.
+                                if not pending.get("_unconfirmed_entry_quarantined"):
+                                    if self._quarantine_unconfirmed_entry(
+                                        strategy, instrument, pending["order_db_id"],
+                                    ):
+                                        pending["_unconfirmed_entry_quarantined"] = True
 
         for p in resolved:
             if p in self._pending_orders:
@@ -12837,10 +13651,12 @@ class StrategyExecutor:
                     "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d fallback_exit=%.4f fallback_source=%s ibkr_close=%.4f",
                     strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
-                strategy.current_position = 0
-                self._save_strategy_state(strategy)
+                if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                    log.error(
+                        "ct_tp_sl_exit_close_not_durable: strategy_id=%d "
+                        "exit_price=%.4f — preserving retryable state",
+                        strategy.id, exit_price,
+                    )
 
         # Update prices for all open positions
         await self._update_position_prices()
@@ -13346,8 +14162,12 @@ class StrategyExecutor:
     def _close_position(
         self, strategy: LiveStrategy, exit_price: float,
         exit_kind: str = _EXIT_KIND_FLATTEN,
-    ) -> None:
-        """Close an open position and calculate realized P&L.
+    ) -> bool:
+        """Durably close one open position and its matching strategy state.
+
+        Returns ``True`` only after the position row and strategy P&L/flat state
+        commit together and the committed rows are verified.  Callers must leave
+        their runtime state retryable when this returns ``False``.
 
         #570 (M1): ``exit_kind`` is ``_EXIT_KIND_BRACKET`` only for a TP/SL bracket
         exit (``tp_sl_exit_detected`` / ``ct_tp_sl_exit_detected``); every other
@@ -13391,7 +14211,8 @@ class StrategyExecutor:
             ).fetchone()
 
         if not pos:
-            return
+            log.warning("position_close_no_open_row: strategy_id=%d", strategy.id)
+            return False
 
         entry_price = float(pos.avg_entry_price)
         quantity = pos.quantity  # Signed
@@ -13407,6 +14228,17 @@ class StrategyExecutor:
             opened_at=getattr(pos, "opened_at", None),
             entry_price=entry_price,
         )
+        try:
+            exit_price = float(exit_price)
+        except (TypeError, ValueError):
+            exit_price = 0.0
+        if not math.isfinite(exit_price) or exit_price <= 0:
+            log.error(
+                "position_close_unresolved_exit_price: strategy_id=%d pos_id=%d "
+                "passed_exit=%r resolved_source=%s — preserving retryable state",
+                strategy.id, pos.id, exit_price, exit_source,
+            )
+            return False
 
         # #577: observe-only fabricated-flat diagnostic. If the exit price came from a
         # non-fill source ("passed") AND it landed ~equal to the entry (within half a
@@ -13478,40 +14310,176 @@ class StrategyExecutor:
             abs_move_cap_usd=_abs_cap,
         )
 
-        with get_db() as db:
-            result = db.execute(
-                text("""
-                    UPDATE live_positions
-                    SET closed_at = NOW(), realized_pnl = :rpnl,
-                        current_price = :eprice, unrealized_pnl = 0
-                    WHERE id = :id AND closed_at IS NULL
-                """),
-                {"id": pos.id, "rpnl": round(realized_pnl, 2), "eprice": exit_price},
-            )
+        # Calculate all persisted values before entering the transaction, but do
+        # not publish them to the runtime object until the commit is verified.
+        realized_pnl = round(realized_pnl, 2)
+        next_daily_pnl = strategy.daily_pnl + realized_pnl
+        next_total_pnl = strategy.total_pnl + realized_pnl
+        try:
+            with get_db() as db:
+                position_result = db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET closed_at = NOW(), realized_pnl = :rpnl,
+                            current_price = :eprice, unrealized_pnl = 0
+                        WHERE id = :id AND closed_at IS NULL
+                    """),
+                    {"id": pos.id, "rpnl": realized_pnl, "eprice": exit_price},
+                )
+                if getattr(position_result, "rowcount", 0) != 1:
+                    raise RuntimeError("open position update affected zero rows")
 
-            # #473 (HIGH-1): only fold P&L into the in-memory accumulators when the
-            # UPDATE actually closed the row. The read/write split means the row
-            # could (in principle) be closed between the read and this write; a
-            # 0-row UPDATE with an unconditional `+=` would silently double-count
-            # real-money P&L into total_pnl — the same class that drives a phantom
-            # drawdown disable (#476). On 0 rows, WARN and skip the mutation.
-            if getattr(result, "rowcount", 1) != 1:
-                log.warning(
-                    "position_close_noop: strategy_id=%d pos_id=%d already closed "
-                    "(0-row UPDATE) — skipping P&L accumulation to avoid double-count",
+                strategy_result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET current_position = 0, daily_pnl = :dpnl,
+                            total_pnl = :tpnl, last_signal_time = :lst,
+                            last_trade_date = :ltd, updated_at = NOW()
+                        WHERE id = :id
+                          AND daily_pnl = :old_dpnl
+                          AND total_pnl = :old_tpnl
+                    """),
+                    {
+                        "id": strategy.id,
+                        "dpnl": next_daily_pnl,
+                        "tpnl": next_total_pnl,
+                        "old_dpnl": strategy.daily_pnl,
+                        "old_tpnl": strategy.total_pnl,
+                        "lst": getattr(strategy, "last_signal_time", None),
+                        "ltd": getattr(strategy, "last_trade_date", None),
+                    },
+                )
+                if getattr(strategy_result, "rowcount", 0) != 1:
+                    raise RuntimeError("strategy state update affected zero rows")
+        except Exception as close_error:  # context manager rolls the paired writes back
+            log.error(
+                "position_close_rolled_back: strategy_id=%d pos_id=%d error=%s "
+                "— preserving retryable runtime state",
+                strategy.id, pos.id, str(close_error), exc_info=True,
+            )
+            return False
+
+        # A separate read occurs only after the write context has committed.  The
+        # predicates verify the exact position and matching strategy values rather
+        # than trusting a successful execute() call as a durable close receipt.
+        try:
+            with get_db() as db:
+                verified = db.execute(
+                    text("""
+                        SELECT 1
+                        FROM live_positions AS lp
+                        JOIN live_strategies AS ls ON ls.id = lp.live_strategy_id
+                        WHERE lp.id = :pos_id
+                          AND lp.live_strategy_id = :strategy_id
+                          AND lp.closed_at IS NOT NULL
+                          AND lp.realized_pnl = :rpnl
+                          AND lp.current_price = :eprice
+                          AND lp.unrealized_pnl = 0
+                          AND ls.current_position = 0
+                          AND ls.daily_pnl = :dpnl
+                          AND ls.total_pnl = :tpnl
+                    """),
+                    {
+                        "pos_id": pos.id,
+                        "strategy_id": strategy.id,
+                        "rpnl": realized_pnl,
+                        "eprice": exit_price,
+                        "dpnl": next_daily_pnl,
+                        "tpnl": next_total_pnl,
+                    },
+                ).fetchone()
+        except Exception as verify_error:
+            log.critical(
+                "position_close_verification_error: strategy_id=%d pos_id=%d error=%s "
+                "— attempting authoritative post-commit recovery",
+                strategy.id, pos.id, str(verify_error), exc_info=True,
+            )
+            verified = None
+        if verified is None:
+            # A different durable close may have updated this strategy's P&L in
+            # the short window after our commit.  Do not strand runtime as
+            # non-flat when the exact position close is durable and the final
+            # strategy row is still flat; publish that authoritative P&L.
+            try:
+                with get_db() as db:
+                    superseded = db.execute(
+                        text("""
+                            SELECT ls.current_position, ls.daily_pnl, ls.total_pnl
+                            FROM live_positions AS lp
+                            JOIN live_strategies AS ls ON ls.id = lp.live_strategy_id
+                            WHERE lp.id = :pos_id
+                              AND lp.live_strategy_id = :strategy_id
+                              AND lp.closed_at IS NOT NULL
+                              AND lp.realized_pnl = :rpnl
+                              AND lp.current_price = :eprice
+                              AND lp.unrealized_pnl = 0
+                              AND ls.current_position = 0
+                        """),
+                        {
+                            "pos_id": pos.id,
+                            "strategy_id": strategy.id,
+                            "rpnl": realized_pnl,
+                            "eprice": exit_price,
+                        },
+                    ).fetchone()
+            except Exception as superseded_error:
+                log.critical(
+                    "position_close_verification_error: strategy_id=%d pos_id=%d "
+                    "error=%s — durable state is unknown; runtime preserved for operator recovery",
+                    strategy.id, pos.id, str(superseded_error), exc_info=True,
+                )
+                return False
+
+            if superseded is None:
+                log.critical(
+                    "position_close_verification_failed: strategy_id=%d pos_id=%d "
+                    "— committed close/state receipt did not match; runtime preserved",
                     strategy.id, pos.id,
                 )
-                return
+                return False
 
-            # Update strategy P&L
-            strategy.daily_pnl += realized_pnl
-            strategy.total_pnl += realized_pnl
-            self._save_strategy_state(strategy)
-
-            log.info(
-                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
-                strategy.id, entry_price, exit_price, realized_pnl, exit_source,
+            mapping = getattr(superseded, "_mapping", {})
+            settled_position = getattr(
+                superseded, "current_position", mapping.get("current_position")
             )
+            settled_daily = getattr(
+                superseded, "daily_pnl", mapping.get("daily_pnl")
+            )
+            settled_total = getattr(
+                superseded, "total_pnl", mapping.get("total_pnl")
+            )
+            try:
+                settled_position = int(settled_position)
+                settled_daily = float(settled_daily)
+                settled_total = float(settled_total)
+            except (TypeError, ValueError):
+                settled_position = 1
+            if (
+                settled_position != 0
+                or not math.isfinite(settled_daily)
+                or not math.isfinite(settled_total)
+            ):
+                log.critical(
+                    "position_close_verification_failed: strategy_id=%d pos_id=%d "
+                    "— superseded receipt was not flat with finite P&L; runtime preserved",
+                    strategy.id, pos.id,
+                )
+                return False
+            next_daily_pnl = settled_daily
+            next_total_pnl = settled_total
+            log.warning(
+                "position_close_receipt_superseded: strategy_id=%d pos_id=%d "
+                "— later durable P&L update observed; publishing authoritative flat state",
+                strategy.id, pos.id,
+            )
+
+        strategy.daily_pnl = next_daily_pnl
+        strategy.total_pnl = next_total_pnl
+        strategy.current_position = 0
+        log.info(
+            "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
+            strategy.id, entry_price, exit_price, realized_pnl, exit_source,
+        )
 
         # #1337: durable exit attribution, best-effort AFTER the critical close and
         # in its OWN txn + try/except (the #564 _mark_position_suspect precedent) so a
@@ -13523,8 +14491,8 @@ class StrategyExecutor:
         self._stamp_position_close_reason(strategy, exit_kind, pos_id=pos.id)
 
         # Issue #975: a follower can partially fill a source-position exit after
-        # the source has already closed. Check at T+5/T+15 without changing the
-        # default alert-only (no auto-flatten) divergence behavior.
+        # the source has already closed. Check at T+5/T+15 through the tracked
+        # divergence workflow, which owns its alert and guarded remediation paths.
         self._schedule_post_close_follower_check(strategy)
 
         # #564: loud alarm + best-effort suspect MARK, AFTER the critical close
@@ -13559,7 +14527,16 @@ class StrategyExecutor:
                 exit_kind, exit_source, entry_price, exit_price, _fc_move,
                 _raw_move, _bracket_dist, _stale_mult, _abs_cap, realized_pnl,
             )
-            self._mark_position_suspect(strategy.id, pos.id)
+            try:
+                self._mark_position_suspect(strategy.id, pos.id)
+            except Exception as mark_error:  # noqa: BLE001 — close is already durable
+                log.warning(
+                    "stale_fill_suspect_mark_failed: strategy_id=%d pos_id=%d error=%s "
+                    "— alarm already logged (#564)",
+                    strategy.id, pos.id, str(mark_error),
+                )
+
+        return True
 
     def _mark_position_suspect(self, strategy_id: int, pos_id: int) -> None:
         """#564: best-effort suspect MARK on a closed position. Its own txn +
@@ -13860,10 +14837,50 @@ class StrategyExecutor:
         """
         if self.broker != "crosstrade":
             return
+        if not getattr(self, "running", True):
+            log.info("position_reconciliation_shutdown_interrupted: phase=before_start")
+            return
 
         from sqlalchemy import text
 
+        # A flat runtime state may hide an open ledger row after a restart-time
+        # phantom close.  Read every potentially affected strategy in one bounded
+        # query; never issue a per-strategy ledger probe in this safety sweep.
+        flat_strategy_ids = [s.id for s in self.strategies if s.current_position == 0]
+        open_ledger_rows: dict[int, list[object]] = {}
+        ledger_probe_failed = False
+        if flat_strategy_ids:
+            try:
+                with get_db() as db:
+                    rows = db.execute(
+                        text("""
+                            SELECT id, live_strategy_id, quantity
+                            FROM live_positions
+                            WHERE closed_at IS NULL
+                              AND live_strategy_id = ANY(:strategy_ids)
+                            ORDER BY live_strategy_id, opened_at DESC
+                        """),
+                        {"strategy_ids": flat_strategy_ids},
+                    ).fetchall()
+                for row in rows:
+                    sid = getattr(row, "live_strategy_id", None)
+                    if sid is None:
+                        mapping = getattr(row, "_mapping", {})
+                        sid = mapping.get("live_strategy_id")
+                    if sid is not None:
+                        open_ledger_rows.setdefault(int(sid), []).append(row)
+            except Exception as ledger_error:
+                log.critical(
+                    "reconcile_open_ledger_query_failed: strategy_ids=%s error=%s "
+                    "— refusing equality-based flat confirmation for this cycle",
+                    flat_strategy_ids, str(ledger_error), exc_info=True,
+                )
+                ledger_probe_failed = True
+
         for strategy in self.strategies:
+            if not getattr(self, "running", True):
+                log.info("position_reconciliation_shutdown_interrupted: phase=before_next_strategy")
+                return
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
 
@@ -13875,6 +14892,13 @@ class StrategyExecutor:
                 ct_positions = await self.ct_trader.get_positions(
                     strategy.broker_account_name, raise_on_degraded=True,
                 )
+                if not getattr(self, "running", True):
+                    log.info(
+                        "position_reconciliation_shutdown_interrupted: "
+                        "phase=after_position_read strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
             except Exception as e:
                 log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
                 continue
@@ -13890,8 +14914,66 @@ class StrategyExecutor:
                     break
 
             db_pos = strategy.current_position
+            restored_from_ledger = False
+            if db_pos == 0 and strategy.id in open_ledger_rows:
+                ledger_rows = open_ledger_rows[strategy.id]
+                if len(ledger_rows) != 1:
+                    log.critical(
+                        "reconcile_ambiguous_open_ledger: strategy_id=%d open_rows=%d "
+                        "nt_pos=%d — refusing to guess or flatten",
+                        strategy.id, len(ledger_rows), nt_pos,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                    )
+                    continue
+                ledger_row = ledger_rows[0]
+                ledger_qty = getattr(ledger_row, "quantity", None)
+                if ledger_qty is None:
+                    ledger_qty = getattr(ledger_row, "_mapping", {}).get("quantity")
+                try:
+                    ledger_qty = int(ledger_qty)
+                except (TypeError, ValueError):
+                    ledger_qty = 0
+                if ledger_qty == 0:
+                    log.critical(
+                        "reconcile_invalid_open_ledger_quantity: strategy_id=%d "
+                        "quantity=%r — refusing equality-based flat confirmation",
+                        strategy.id, ledger_qty,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                    )
+                    continue
+                strategy.current_position = ledger_qty
+                db_pos = ledger_qty
+                restored_from_ledger = True
+                log.warning(
+                    "reconcile_runtime_state_restored_from_open_ledger: strategy_id=%d "
+                    "quantity=%d nt_pos=%d",
+                    strategy.id, ledger_qty, nt_pos,
+                )
 
             if db_pos == nt_pos:
+                if db_pos == 0 and ledger_probe_failed:
+                    log.warning(
+                        "reconcile_flat_equality_deferred: strategy_id=%d "
+                        "— open-ledger probe failed; retrying next cycle",
+                        strategy.id,
+                    )
+                    continue
+                # A stale flat strategy row has just been repaired from the ledger;
+                # persist that repair before taking the equality fast path.
+                if restored_from_ledger:
+                    try:
+                        self._save_strategy_state(strategy)
+                    except Exception as save_error:
+                        log.critical(
+                            "reconcile_ledger_state_restore_save_failed: strategy_id=%d "
+                            "error=%s — runtime remains non-flat for retry",
+                            strategy.id, str(save_error), exc_info=True,
+                        )
+                        continue
                 # Positions in sync — clear any pending mismatch alert dedup state
                 self._last_mismatch_alert_sent.pop(strategy.id, None)
                 continue  # In sync
@@ -13971,6 +15053,13 @@ class StrategyExecutor:
                     strategy.id, db_pos,
                 )
                 await asyncio.sleep(0.5)
+                if not getattr(self, "running", True):
+                    log.info(
+                        "position_reconciliation_shutdown_interrupted: "
+                        "phase=before_flat_reconfirm strategy_id=%d",
+                        strategy.id,
+                    )
+                    return
                 try:
                     # #832 (H1): degraded confirm read must preserve the position,
                     # not fall through to the phantom close. raise_on_degraded so
@@ -13979,6 +15068,13 @@ class StrategyExecutor:
                     ct_reconfirm = await self.ct_trader.get_positions(
                         strategy.broker_account_name, raise_on_degraded=True,
                     )
+                    if not getattr(self, "running", True):
+                        log.info(
+                            "position_reconciliation_shutdown_interrupted: "
+                            "phase=after_flat_reconfirm strategy_id=%d",
+                            strategy.id,
+                        )
+                        return
                 except Exception as _e:
                     log.warning(
                         "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
@@ -14008,10 +15104,15 @@ class StrategyExecutor:
                 )
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if exit_price > 0:
-                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                strategy.current_position = 0
-                self._save_strategy_state(strategy)
+                # With no bar fallback, _close_position may still close from a
+                # uniquely matched broker exit fill.  It alone publishes flat
+                # runtime state after the paired DB commit is verified.
+                if not self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    log.error(
+                        "reconcile_close_not_durable: strategy_id=%d db_pos=%d "
+                        "exit_price=%.4f — preserving retryable non-flat state",
+                        strategy.id, db_pos, exit_price,
+                    )
 
             elif db_pos == 0 and nt_pos != 0:
                 # NinjaTrader has a position but DB thinks we're flat
@@ -14068,6 +15169,9 @@ class StrategyExecutor:
         # (strategy, follower) inside the 30-min window is not silently
         # suppressed.
         for strategy in self.strategies:
+            if not getattr(self, "running", True):
+                log.info("position_reconciliation_shutdown_interrupted: phase=before_follower_strategy")
+                return
             if not strategy.follower_accounts:
                 continue
             try:
@@ -14324,6 +15428,9 @@ class StrategyExecutor:
 
         # V4.1: Reconcile DB position state with actual NinjaTrader positions
         await self._reconcile_positions()
+        if not self.running:
+            log.info("executor_shutdown_after_position_reconciliation")
+            return
 
         # V4.1.7: Replay today's signal history to set warmup position state
         await self._warmup_position_state()
@@ -14488,11 +15595,8 @@ class StrategyExecutor:
                             if _flatten_ok:
                                 _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                                 _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
-                                if _exit > 0:
-                                    self._close_position(_s, _exit, _EXIT_KIND_FLATTEN)
-                                _s.current_position = 0
-                                _s._last_entry_bar_time = None
-                                self._save_strategy_state(_s)
+                                if self._close_position(_s, _exit, _EXIT_KIND_FLATTEN):
+                                    _s._last_entry_bar_time = None
                             else:
                                 # V4.1.16: DLL-triggered flatten failed at the broker.
                                 # Quarantine — DO NOT zero current_position or write
@@ -14567,18 +15671,14 @@ class StrategyExecutor:
                                 if not _hb_bars.empty
                                 else 0.0
                             )
-                            if _hb_exit > 0:
-                                self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN)
+                            if self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN):
+                                _hb._last_entry_bar_time = None
                             else:
-                                log.warning(
-                                    "heartbeat_time_exit_no_exit_price: strategy_id=%d flattened at "
-                                    "broker but no bar to book the close — live_positions row left "
-                                    "open (no phantom/zero-price close booked)",
+                                log.error(
+                                    "heartbeat_time_exit_close_not_durable: strategy_id=%d "
+                                    "— preserving retryable non-flat state",
                                     _hb.id,
                                 )
-                            _hb.current_position = 0
-                            _hb._last_entry_bar_time = None
-                            self._save_strategy_state(_hb)
                         else:
                             # Flatten failed at the broker. Mirror the DLL path:
                             # do NOT zero current_position or book a phantom close —
@@ -14674,11 +15774,8 @@ class StrategyExecutor:
                                     # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
                                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                                    if exit_price > 0:
-                                        self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                                    strategy.current_position = 0
-                                    strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
-                                    self._save_strategy_state(strategy)
+                                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                                        strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
                                 else:
                                     # V4.1.16: ORPHANED. Do NOT close the DB position.
                                     # Do NOT zero current_position. The broker still has
@@ -14889,7 +15986,13 @@ class StrategyExecutor:
                     # divergent across N consecutive dedup-surviving alerts with no resolve, so
                     # stop opening NEW positions. Exits, reconcile and flatten are unaffected;
                     # the halt clears itself the moment the divergence resolves.
-                    _halt_reason = self._copy_leg_halted.get(strategy.id)
+                    _halt_reason = (
+                        self._copy_leg_halted.get(strategy.id)
+                        or self._copy_episode_entry_block_reason(
+                            strategy,
+                            self._copy_episode_canonical_contract(strategy),
+                        )
+                    )
                     if _halt_reason:
                         _dbg_copy_leg_halt_blocked += 1
                         continue
@@ -14988,6 +16091,10 @@ class StrategyExecutor:
                 # been flattened but were missed (e.g., entered during flatten loop,
                 # or clock raced past window). Runs every tick — cheap when nothing to do.
                 for strategy in self.strategies:
+                    if not self.running:
+                        log.info("post_session_sweep_shutdown_interrupted: before_next_strategy")
+                        break
+
                     if not (
                         strategy.session
                         and not strategy.session.is_active()
@@ -15026,22 +16133,27 @@ class StrategyExecutor:
                             )
                             flatten_success = True
 
+                        if not self.running:
+                            log.info(
+                                "post_session_sweep_shutdown_interrupted: "
+                                "after_flatten_attempt strategy_id=%d",
+                                strategy.id,
+                            )
+                            break
+
                         if flatten_success:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                            if exit_price > 0:
-                                self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
-                            strategy.current_position = 0
-                            strategy._last_entry_bar_time = None
-                            self._save_strategy_state(strategy)
-                            # V4.1.16: Sweep recovered the orphan (broker came back).
-                            # Clear quarantine so the strategy can resume next session.
-                            if strategy.orphan_quarantined_at is not None:
-                                self._clear_orphan_state(strategy)
-                                log.warning(
-                                    "orphan_quarantine_auto_cleared: strategy_id=%d — sweep flatten succeeded",
-                                    strategy.id,
-                                )
+                            if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                                strategy._last_entry_bar_time = None
+                                # V4.1.16: Sweep recovered the orphan (broker came back).
+                                # Clear quarantine so the strategy can resume next session.
+                                if strategy.orphan_quarantined_at is not None:
+                                    self._clear_orphan_state(strategy)
+                                    log.warning(
+                                        "orphan_quarantine_auto_cleared: strategy_id=%d — sweep flatten succeeded",
+                                        strategy.id,
+                                    )
                         else:
                             # V4.1.16: Sweep also failed. Quarantine (idempotent)
                             # and keep retrying with backoff.
@@ -15053,6 +16165,10 @@ class StrategyExecutor:
                             await self._notify_flatten_failure(strategy, ct_instrument)
                     finally:
                         self._flatten_pending.discard(strategy.id)
+
+                if not self.running:
+                    log.info("executor_shutdown_breaking_after_post_session_sweep")
+                    break
 
                 # V4.1.9 / V4.1.16: Export daily bars per-instrument after session close.
                 # Per-instrument so an orphaned strategy on one symbol does NOT
@@ -15662,6 +16778,12 @@ class StrategyExecutor:
             self._feed_recovery_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
+        for task in list(getattr(self, "_copy_reconcile_tasks", set())):
+            task.cancel()
+
+        for task in list(getattr(self, "_post_close_follower_check_tasks", set())):
+            task.cancel()
+
         for task in getattr(self, "_eval_settlement_tasks", {}).values():
             task.cancel()
         if self.ct_client:

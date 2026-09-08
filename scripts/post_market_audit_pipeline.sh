@@ -1199,6 +1199,25 @@ if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_CSV_SKIPPED=true$'; then
 else
   CSV_SKIPPED=false
 fi
+# #1661: the producer emits this authoritative marker when exact live-bar
+# provenance is missing, invalid, stale, or conflicts with the selected source.
+# Preserve it through the outer verdict instead of letting zero Category-F
+# findings become a false PASS.
+if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_LIVE_BAR_DEGRADED=true'; then
+  LIVE_BAR_DEGRADED=true
+else
+  LIVE_BAR_DEGRADED=false
+fi
+if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_EXECUTION_OUTCOME_DEGRADED=true'; then
+  EXECUTION_OUTCOME_DEGRADED=true
+else
+  EXECUTION_OUTCOME_DEGRADED=false
+fi
+if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_VERDICT=PARTIAL$'; then
+  AUDIT_PRODUCER_PARTIAL=true
+else
+  AUDIT_PRODUCER_PARTIAL=false
+fi
 
 # NT cross-reference summary numbers (informational; also rolled into BUG_COUNT
 # via the orphan/phantom DB query below).
@@ -1209,7 +1228,7 @@ NT_RACE_MISSES="$(printf '%s' "$AUDIT_OUTPUT" \
 NT_PHANTOM_FILLS="${NT_PHANTOM_FILLS:-0}"
 NT_RACE_MISSES="${NT_RACE_MISSES:-0}"
 
-log "parsed: strategies=$STRATEGY_COUNT trades=$TRADE_COUNT cat_f=$CAT_F_COUNT csv_skipped=$CSV_SKIPPED"
+log "parsed: strategies=$STRATEGY_COUNT trades=$TRADE_COUNT cat_f=$CAT_F_COUNT csv_skipped=$CSV_SKIPPED live_bar_degraded=$LIVE_BAR_DEGRADED execution_outcome_degraded=$EXECUTION_OUTCOME_DEGRADED producer_partial=$AUDIT_PRODUCER_PARTIAL"
 
 # ────────────────────────────────────────────────────────────────────────
 # Step 3 — DB-side orphan + phantom counts (authoritative DB reconciler)
@@ -1322,7 +1341,7 @@ if [[ "$BUG_COUNT" -gt 0 ]]; then
   VERDICT="FAIL"
 elif [[ "$DB_PROBE_OK" != "true" ]]; then
   VERDICT="PARTIAL"
-elif [[ "$CSV_SKIPPED" == "true" ]]; then
+elif [[ "$CSV_SKIPPED" == "true" || "$LIVE_BAR_DEGRADED" == "true" || "$EXECUTION_OUTCOME_DEGRADED" == "true" || "$AUDIT_PRODUCER_PARTIAL" == "true" ]]; then
   VERDICT="PARTIAL"
 else
   VERDICT="PASS"
@@ -1651,6 +1670,9 @@ esac
 
 DEGRADED_NOTES=""
 [[ "$CSV_SKIPPED" == "true" ]] && DEGRADED_NOTES+="NT CSV cross-reference skipped (single-layer attestation); "
+[[ "$LIVE_BAR_DEGRADED" == "true" ]] && DEGRADED_NOTES+="exact live_bars provenance was unavailable, invalid, stale, or conflicted with the selected source (signal parity partial); "
+[[ "$EXECUTION_OUTCOME_DEGRADED" == "true" ]] && DEGRADED_NOTES+="terminal UNKNOWN/Discarded order outcome evidence was degraded (execution outcome partial); "
+[[ "$AUDIT_PRODUCER_PARTIAL" == "true" ]] && DEGRADED_NOTES+="audit producer explicitly reported PARTIAL; "
 [[ "$DB_PROBE_OK" != "true" ]] && DEGRADED_NOTES+="DB-side reconciler did not return parseable output (orphan/phantom counts unverified); "
 DEGRADED_NOTE="${DEGRADED_NOTES%; }"
 [[ -z "$DEGRADED_NOTE" ]] && DEGRADED_NOTE="none"
@@ -1832,6 +1854,9 @@ soaking=$SOAK_COUNT
 orphans=$ORPHAN_COUNT
 phantoms=$PHANTOM_COUNT
 db_probe_ok=$DB_PROBE_OK
+live_bar_degraded=$LIVE_BAR_DEGRADED
+execution_outcome_degraded=$EXECUTION_OUTCOME_DEGRADED
+producer_partial=$AUDIT_PRODUCER_PARTIAL
 issues=$ISSUE_LIST
 report_path=$REPORT_PATH
 report_landed=$REPORT_LANDED

@@ -111,6 +111,25 @@ fi
   || bad "W6 expected loud malformed-token fallback, got rc=$rc out=[$out]"
 cleanup
 
+# W7: #1661 live fallback failure is a PARTIAL audit even with zero Category F.
+make_sandbox
+artifact=$'AUDIT_CAT_F_COUNT=0\nAUDIT_LIVE_BAR_DEGRADED=true strategies=[1661] reason=attested_live_fallback_unavailable'
+out="$(STUB_ARTIFACT="$artifact" run_wrapper 2>&1)"; rc=$?
+[[ "$rc" == "0" && "$out" == *"AUDIT_VERDICT: result=PARTIAL cat_f=0"* ]] \
+  && ok "W7 unattested live fallback cannot report PASS" \
+  || bad "W7 expected PARTIAL for live-bar degradation, got rc=$rc out=[$out]"
+cleanup
+
+# W8: generic producer PARTIAL and terminal outcome degradation are independent
+# no-PASS contracts, including after a category override hides live-bar degradation.
+make_sandbox
+artifact=$'AUDIT_CAT_F_COUNT=0\nAUDIT_LIVE_BAR_DEGRADED=true strategies=[1661] reason=daily-parquet-absent-live-unattested\nAUDIT_EXECUTION_OUTCOME_DEGRADED=true strategies=[1661]\nAUDIT_VERDICT=PARTIAL'
+out="$(STUB_ARTIFACT="$artifact" run_wrapper 2>&1)"; rc=$?
+[[ "$rc" == "0" && "$out" == *"AUDIT_VERDICT: result=PARTIAL cat_f=0"* ]] \
+  && ok "W8 combined live-bar and Unknown/Discarded markers cannot report PASS" \
+  || bad "W8 expected PARTIAL for combined producer degradation, got rc=$rc out=[$out]"
+cleanup
+
 echo "=================================================================="
 echo "post_market_audit_wrapper_cat_f_stub: PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" == "0" ]] || exit 1

@@ -17,7 +17,7 @@ Key difference from Tradovate:
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
 
@@ -36,6 +36,7 @@ _INDEX_THIRD_FRIDAY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD
 _BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Dec (see _BIMONTHLY_MONTHS)
 _SILVER = {"SI", "SIL"}             # Silver: Mar/May/Jul/Sep/Dec (H/K/N/U/Z)
 _COPPER = {"HG", "MHG"}             # Copper: Mar/May/Jul/Sep/Dec (H/K/N/U/Z) — same metals cycle as silver
+_SOYBEANS = {"ZS"}                  # Soybeans: Jan/Mar/May/Jul/Aug/Sep/Nov (F/H/K/N/Q/U/X)
 _PLATINUM_CYCLE = {"PL"}            # Platinum (NYMEX): Jan/Apr/Jul/Oct (F/J/N/V); monthly-style roll
 # Treasury futures are physically delivered; roll before First Position Day rather
 # than retaining the delivery-month contract through index-futures expiry.
@@ -52,6 +53,7 @@ _QUARTERLY_MONTHS = {3, 6, 9, 12}
 _BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}
 _SILVER_MONTHS = {3, 5, 7, 9, 12}
 _COPPER_MONTHS = {3, 5, 7, 9, 12}
+_SOYBEAN_MONTHS = (1, 3, 5, 7, 8, 9, 11)
 _PLATINUM_MONTHS = {1, 4, 7, 10}
 _TREASURY_MONTHS = {3, 6, 9, 12}
 
@@ -104,6 +106,10 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
         valid_months = sorted(_SILVER_MONTHS)
     elif base_symbol in _COPPER:
         valid_months = sorted(_COPPER_MONTHS)
+    elif base_symbol in _SOYBEANS:
+        # ZS is physically delivered, so retain the monthly-style pre-delivery
+        # roll below while constraining the contract grid to listed months.
+        valid_months = _SOYBEAN_MONTHS
     elif base_symbol in _PLATINUM_CYCLE:
         # NYMEX PL trades Jan/Apr/Jul/Oct but expires last business day of
         # month BEFORE delivery — same roll convention as monthly-cycle
@@ -230,11 +236,18 @@ class CrossTradeTrader:
         tp_ticks: int = 0,
         sl_ticks: int = 0,
         entry_price: Optional[float] = None,
+        order_id: Optional[str] = None,
     ) -> BracketOrderResult:
         """Place a bracket order (entry + TP + SL) via CrossTrade webhook.
 
-        CrossTrade accepts TP/SL in ticks directly — no conversion needed.
+        ``order_id`` is an optional caller marker for CrossTrade's place command;
+        it is not a NinjaTrader native order ID. CrossTrade accepts TP/SL in
+        ticks directly — no conversion needed.
         """
+        if order_id is not None:
+            if (not isinstance(order_id, str) or not order_id.strip()
+                    or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
+                raise ValueError("order_id must be a nonblank protocol-safe string")
         instrument = self._instrument_for_nt(instrument_id)
 
         signal_params = {
@@ -245,6 +258,7 @@ class CrossTradeTrader:
             "qty": quantity,
             "order_type": "market" if entry_price is None else "limit",
             "tif": "day",
+            "order_id": order_id,
         }
 
         if entry_price is not None:
@@ -431,7 +445,13 @@ class CrossTradeTrader:
             log.error("flatten_failed: account=%s instrument=%s error=%s", account_name, instrument, str(e))
             return False
 
-    async def flatten_account(self, account_name: str) -> dict:
+    async def flatten_account(
+        self,
+        account_name: str,
+        *,
+        before_each_flatten: Optional[Callable[[], None]] = None,
+        raise_on_degraded: bool = False,
+    ) -> dict:
         """Close every open position on an account (defense-in-depth flatten).
 
         Issue #336 — eval-threshold-monitor calls this when an eval account
@@ -439,7 +459,10 @@ class CrossTradeTrader:
         confirmed zero open positions, but we still send the per-instrument
         `closeposition` for every position CrossTrade reports back. If the
         position list is empty, this is a no-op that returns ok=True with
-        flattened=0.
+        flattened=0. ``before_each_flatten`` is an optional fail-closed guard
+        invoked immediately before each emitted closeposition signal.
+        ``raise_on_degraded`` forwards strict REST-read handling to
+        ``get_positions``; it defaults to False for backward compatibility.
 
         Returns:
             {
@@ -454,8 +477,12 @@ class CrossTradeTrader:
         log.info("flatten_account_starting: account=%s", account_name)
 
         # 1. Snapshot positions via REST (raises on network failure — caller wraps).
+        # Strict callers must not acknowledge an empty sweep from a degraded body.
         try:
-            positions = await self.get_positions(account_name=account_name)
+            positions = await self.get_positions(
+                account_name=account_name,
+                raise_on_degraded=raise_on_degraded,
+            )
         except Exception as e:
             log.error("flatten_account_get_positions_failed: account=%s error=%s", account_name, str(e))
             return {
@@ -486,6 +513,8 @@ class CrossTradeTrader:
         failed = 0
         positions_log = []
         for pos in positions:
+            if before_each_flatten is not None:
+                before_each_flatten()
             instrument_str = pos.instrument
             positions_log.append({
                 "instrument": instrument_str,

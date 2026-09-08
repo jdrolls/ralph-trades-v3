@@ -107,6 +107,8 @@ class _ExitHarness:
 
     def _close_position(self, strategy, exit_price, exit_kind):
         self.close_position_calls.append((strategy.id, exit_price, exit_kind))
+        strategy.current_position = 0
+        return True
 
     def _save_strategy_state(self, strategy):
         self.save_state_calls.append(strategy.id)
@@ -256,6 +258,8 @@ class _ReconcileHarness:
 
     def _close_position(self, strategy, exit_price, exit_kind):
         self.close_position_calls.append((strategy.id, exit_kind))
+        strategy.current_position = 0
+        return True
 
     def _save_strategy_state(self, strategy):
         return None

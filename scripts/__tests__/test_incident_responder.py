@@ -14,7 +14,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 from incident_lease import ClaimDisposition, ClaimResult, Lease  # noqa: E402
-from incident_remediation import RemediationRequest, StepKind, dispatch_remediation  # noqa: E402
+from incident_remediation import RemediationClass, RemediationRequest, StepKind, dispatch_remediation  # noqa: E402
 from incident_responder import (  # noqa: E402
     ACTIVATION_MODE,
     MonitoringOnlyResponderCoordinator,
@@ -30,6 +30,21 @@ SCENARIOS = (
     ("copier_follower_unarmed", "copier_repair", {"kind": "copier", "copier_id": "sim-topology-a"}),
     ("failed_order", "failed_order_close_recovery", {"kind": "order", "account_id": "SIM101", "order_id": "order-44", "durable_intent_id": "intent-44"}),
 )
+NINJATRADER_PROVIDER_LIFECYCLE_STEP_KINDS = {
+    StepKind.VISIBLE_CLOSE,
+    StepKind.BOUNDED_FORCED_TERMINATION,
+    StepKind.NORMAL_LAUNCH,
+}
+
+
+def is_provider_lifecycle_step(proposal, step):
+    return (
+        proposal.remediation_class is RemediationClass.NINJATRADER_RECOVERY
+        and step.kind in NINJATRADER_PROVIDER_LIFECYCLE_STEP_KINDS
+    ) or (
+        proposal.remediation_class is RemediationClass.STALE_TICK_RECOVERY
+        and step.kind is StepKind.FEED_RESTORATION
+    )
 
 
 def proposal_for(scenario):
@@ -122,12 +137,17 @@ def test_all_classes_record_authority_evidence_after_acquired_or_renewed_lease(s
     assert evidence.lease_id is not None
     assert evidence.would_execute is False
     assert len(evidence.steps) == 1
-    assert evidence.steps[0].would_authorize is True
+    lifecycle_denied = is_provider_lifecycle_step(proposal, proposal.steps[0])
+    assert evidence.steps[0].would_authorize is not lifecycle_denied
     assert evidence.steps[0].would_execute is False
     assert evidence.steps[0].affected_scope == tuple(sorted(scenario[2].items()))
-    assert evidence.steps[0].adapter_intent is not None
-    assert evidence.steps[0].adapter_intent.would_execute is False
-    assert evidence.steps[0].adapter_intent.step_kind == proposal.steps[0].kind.value
+    if lifecycle_denied:
+        assert evidence.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
+        assert evidence.steps[0].adapter_intent is None
+    else:
+        assert evidence.steps[0].adapter_intent is not None
+        assert evidence.steps[0].adapter_intent.would_execute is False
+        assert evidence.steps[0].adapter_intent.step_kind == proposal.steps[0].kind.value
 
 
 def test_canonical_step_cases_cover_all_thirteen_steps():
@@ -135,7 +155,7 @@ def test_canonical_step_cases_cover_all_thirteen_steps():
 
 
 @pytest.mark.parametrize("scenario, ordinal", CANONICAL_STEP_CASES)
-def test_every_canonical_step_projects_an_inert_adapter_intent_with_valid_prerequisites(scenario, ordinal):
+def test_every_canonical_step_is_either_lifecycle_denied_or_projects_with_valid_prerequisites(scenario, ordinal):
     _, proposal = proposal_for(scenario)
     step = proposal.steps[ordinal - 1]
     completed = [item.idempotency_key for item in proposal.steps[:step.ordinal - 1]]
@@ -151,10 +171,15 @@ def test_every_canonical_step_projects_an_inert_adapter_intent_with_valid_prereq
     evidence = coordinate_at_test_time(RecordingLeaseCapability(), request)
 
     assert len(evidence.steps) == 1
-    assert evidence.steps[0].would_authorize is True
-    assert evidence.steps[0].denial_reason is None
-    assert evidence.steps[0].adapter_intent is not None
-    assert evidence.steps[0].adapter_intent.would_execute is False
+    if is_provider_lifecycle_step(proposal, step):
+        assert evidence.steps[0].would_authorize is False
+        assert evidence.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
+        assert evidence.steps[0].adapter_intent is None
+    else:
+        assert evidence.steps[0].would_authorize is True
+        assert evidence.steps[0].denial_reason is None
+        assert evidence.steps[0].adapter_intent is not None
+        assert evidence.steps[0].adapter_intent.would_execute is False
 
 
 @pytest.mark.parametrize("disposition", [ClaimDisposition.BUSY, ClaimDisposition.INELIGIBLE])
@@ -191,9 +216,14 @@ def test_later_steps_are_canonically_ordered_and_require_completed_predecessors(
         **(recovery_evidence(proposal) if step.kind is StepKind.REUSE_EXISTING_RECOVERY else {}),
     ))
 
-    assert missing.steps[0].denial_reason == DenialReason.PREREQUISITE_STEP_INCOMPLETE.value
-    assert complete.steps[0].would_authorize is True
-    assert complete.steps[0].denial_reason is None
+    if is_provider_lifecycle_step(proposal, step):
+        assert missing.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
+        assert complete.steps[0].would_authorize is False
+        assert complete.steps[0].denial_reason == DenialReason.OPERATION_STEP_MISMATCH.value
+    else:
+        assert missing.steps[0].denial_reason == DenialReason.PREREQUISITE_STEP_INCOMPLETE.value
+        assert complete.steps[0].would_authorize is True
+        assert complete.steps[0].denial_reason is None
 
 
 def test_approved_projection_failure_fails_closed_without_projecting_later_steps(monkeypatch):
@@ -412,7 +442,7 @@ def test_production_module_has_no_operational_capability_or_cli_surface():
         elif isinstance(node, ast.ImportFrom):
             imports.add((node.module or "").split(".")[0])
     assert imports <= {
-        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_adapter", "incident_responder_authority",
+        "__future__", "dataclasses", "datetime", "typing", "uuid", "incident_lease", "incident_remediation", "incident_responder_adapter", "incident_responder_authority", "incident_operational_capability",
     }
     forbidden = {
         "subprocess", "socket", "os", "shutil", "pathlib", "requests", "http", "urllib", "paramiko",
