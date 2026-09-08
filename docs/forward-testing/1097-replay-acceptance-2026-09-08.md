@@ -6,8 +6,8 @@ principles. Adjust the criteria if needed, but get this complete and closed out.
 This explicitly revises **issue delivery acceptance**, not trading promotion,
 certification, risk policy, or the automatic incident-closure gate.
 
-The original epic combined software delivery with future unrestricted unattended
-operation. The concrete September 8 reopening was narrower: no production code
+The original epic combined software delivery with future unattended
+operation across the full rollout ladder. The concrete September 8 reopening was narrower: no production code
 could emit the session observations that the existing SLO verifier required.
 PR #1741 repaired and deployed that defect. This closeout accepts that delivered
 pipeline plus reproducible historical-policy and simulated SQL evidence. It does
@@ -23,7 +23,7 @@ unattended rollout ladder. No other campaign issue or activation stage is resume
 | Real SQL producer output reaches the existing verifier | Disposable PostgreSQL integration creates two **simulated** dated order/fill/signal sets, runs both collector transactions, and passes the unchanged two-session SLO. It then injects an attributable defect and gets `fail`; a later incomplete audit invalidates the old observation and gets `inconclusive`. |
 | Identity, isolation, and failure gates remain effective | Tests cover live-seat refusal, open-position refusal, row-scoped designation/undesignation, exact process/commit provenance, hash tampering, rollout epoch, synthetic and duplicate fills, source coverage, retry idempotence, and savepoint isolation. Restricted-role SQL cannot UPDATE feature flags. |
 | Rollout and closure controls are demonstrated at their actual boundary | Controller simulations prove observe mode does not mutate phases, blocked policy prevents promotion, failed SLO disables the feature with the exact-prior rollback manifest, mutation caps hold, and the failure attaches evidence without closure. Closure tests require two distinct same-version real-evidence rows and exactly one fix label; synthetic, wrong-version, weekend, and unapproved rows fail. |
-| Deployment claims are independently checkable | PR #1741 code/security reviews and main CI passed. Its live deployment receipt proves clean `f825d1955bedc4726a73d31a9b669bad3b240d3e`, restarted executor PID 1191466, process-bound mode-0600 marker, active audit timer, and a rollback-only SQL probe with no event growth (6→6). This follow-up contains only offline verification, tests, CI, and documentation; its deployment requires checkout verification, not a trading-service restart. |
+| Deployment claims are independently checkable | [PR #1741 review receipt](https://github.com/jdrolls/ralph-trades-v3/pull/1741#issuecomment-5590250047) and main CI passed. Its [live deployment receipt](https://github.com/jdrolls/ralph-trades-v3/issues/1097#issuecomment-5590310461) proves clean `f825d1955bedc4726a73d31a9b669bad3b240d3e`, restarted executor PID 1191466, process-bound mode-0600 marker, active audit timer, and a rollback-only SQL probe with no event growth (6→6). This follow-up contains only offline verification, tests, CI, and documentation; its deployment requires checkout verification, not a trading-service restart. |
 | Independent review and durable closeout | Complete-diff GLM 5.3 Flash code and security review, including this criteria amendment, plus green PR CI are required before merge. Final review, CI, merge, live-checkout verification, and one `fix:audit-classifier` label are recorded on #1097. |
 
 The full targeted suite comprises **130 passing tests**, including six actual
@@ -38,7 +38,8 @@ no production credentials, no scheduler and no deployment action.
 bundle hashes, fingerprints, source commits, categories, and gate reasons. It
 contains no raw account/log payload. The private, unchanged corpus remains at
 `/home/jdrolls/.local/state/ralph-1097-labeling/corpus-to-label.json` on the operator
-host. Its content hash is
+host. Its canonical JSON content address (the report’s `corpus_hash`, not the file’s
+`sha256sum`) is
 `sha256:600f5d79c325708b074a971f9367c426fd151ca6e0ba1b4a1ffcd90209399922`.
 Reproduce with the repository test environment:
 
