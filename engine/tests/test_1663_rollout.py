@@ -79,3 +79,15 @@ def test_early_exit_keeps_first_order_identity_after_later_reversal():
     assert episode.follower_exit_at == start + timedelta(seconds=10)
     assert episode.follower_exit_id == "early-exit"
     assert tracker.is_halted(route)
+
+
+def test_observed_reversal_is_not_excused_by_short_exit_lag():
+    tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    route = CopyRoute("source", "follower", "MYM.v.0", "source-order")
+    start = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
+    for seconds, source, follower in [(0, 1, 1), (10, 1, -1), (12, 0, 0)]:
+        episode = tracker.observe(route, source_position=source, follower_position=follower,
+                                  observed_at=start + timedelta(seconds=seconds), halt_enabled=True)
+    assert episode.state == "follower_early_exit"
+    assert episode.causal_classification == "follower_exited_while_source_open_then_reversed"
+    assert tracker.is_halted(route)

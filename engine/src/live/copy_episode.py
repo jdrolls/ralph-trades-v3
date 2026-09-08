@@ -283,6 +283,22 @@ class CopyEpisodeTracker:
             episode.source_exit_id = None
             if episode.source_entry_id is None and source_order_id:
                 episode.source_entry_id = source_order_id
+            if (
+                episode.follower_entry_position is not None
+                and follower_position * episode.follower_entry_position < 0
+            ):
+                # A settled opposite-side position is a reversal, not ordinary
+                # flat-leading copier lag. Preserve this fact even if both
+                # accounts become flat inside the timing allowance.
+                if episode.pending_follower_exit_at is None:
+                    episode.pending_follower_exit_at = at
+                    episode.pending_follower_exit_id = follower_order_id
+                episode.follower_exit_at = episode.pending_follower_exit_at
+                episode.follower_exit_id = episode.pending_follower_exit_id
+                episode.causal_classification = "follower_exited_while_source_open_then_reversed"
+                episode.follower_window_end = at
+                self._save(episode)
+                return episode
             if follower_position != 0 and episode.follower_entry_at is None and follower_position * source_position > 0:
                 episode.follower_entry_at = at
                 episode.follower_entry_id = follower_order_id
@@ -324,6 +340,11 @@ class CopyEpisodeTracker:
         if episode.source_exit_at is None:
             episode.source_exit_at = at
             episode.source_exit_id = source_order_id
+        if episode.causal_classification == "follower_exited_while_source_open_then_reversed":
+            episode.follower_window_end = at
+            episode.state = "follower_early_exit"
+            self._arm_halt(episode, route, halt_enabled)
+            return episode
         if follower_position != 0:
             # A position first observed after the source has closed cannot
             # prove that this source trade was copied. In particular, an
