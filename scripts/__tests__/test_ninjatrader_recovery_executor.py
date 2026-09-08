@@ -272,6 +272,8 @@ def test_native_terminate_rechecks_image_and_start_identity_before_kill(monkeypa
     assert platform.terminate_exact(42, NOW, 15) is True
     assert kernel32.terminated == [(99, 1)]
     assert kernel32.closed == [99]
+    assert kernel32.OpenProcess.restype is wintypes.HANDLE
+    assert kernel32.CloseHandle.argtypes == [wintypes.HANDLE]
 
 
 @pytest.mark.parametrize("kwargs, message", [

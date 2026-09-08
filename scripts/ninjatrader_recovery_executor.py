@@ -150,6 +150,11 @@ class WindowsNinjaTraderPlatform:
         PROCESS_TERMINATE = 0x0001
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         SYNCHRONIZE = 0x00100000
+        # ctypes defaults to a 32-bit int return; HANDLE is pointer-sized.
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
         handle = kernel.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, process_id)
         if not handle:
             raise OperationalExecutorError("exact NinjaTrader PID could not be opened")

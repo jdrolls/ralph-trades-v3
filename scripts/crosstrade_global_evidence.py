@@ -63,6 +63,7 @@ class CrossTradeGlobalEvidenceReader:
         self._loop = asyncio.new_event_loop()
 
     async def _read(self) -> GlobalBrokerEvidence:
+        observed_at = self._clock()
         try:
             positions, orders = await asyncio.wait_for(asyncio.gather(
                 self._client.get_positions(raise_on_degraded=True),
@@ -83,9 +84,13 @@ class CrossTradeGlobalEvidenceReader:
                     or type(row.get("instrument")) is not str or not row["instrument"]
                     or type(state) is not str or state.lower() not in {
                         "working", "accepted", "submitted", "pending", "part filled",
+                        "partfilled", "cancelpending", "cancelsubmitted",
+                        "changepending", "changesubmitted", "triggerpending",
+                        "initialized",
                     }):
                 raise CrossTradeReadDegraded("CrossTrade returned an invalid working-order row")
-        observed_at = self._clock()
+        # Preserve the start timestamp: completion of the slower endpoint
+        # must not rejuvenate the earlier endpoint observation.
         if type(observed_at) is not datetime or observed_at.tzinfo is None:
             raise CrossTradeReadDegraded("evidence clock is not timezone-aware")
         return GlobalBrokerEvidence(observed_at, tuple(positions), tuple(orders))

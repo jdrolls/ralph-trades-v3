@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -70,6 +71,11 @@ def _addon_probe() -> dict[str, Any]:
 def _heartbeat_evidence(connection: Any, *, now: datetime, expected_contracts: tuple[str, ...],
                         max_age_seconds: float) -> tuple[dict[str, Any], ...]:
     """Read exact contract rows; caller owns and closes the connection."""
+    if (type(now) is not datetime or now.tzinfo is None
+            or not isinstance(max_age_seconds, (int, float))
+            or isinstance(max_age_seconds, bool) or not math.isfinite(max_age_seconds)
+            or max_age_seconds <= 0):
+        raise ValueError("valid heartbeat clock and positive finite freshness bound required")
     sql = """
             SELECT instrument, last_tick_utc, received_at, provider, source
             FROM nt_tick_heartbeats
@@ -89,9 +95,12 @@ def _heartbeat_evidence(connection: Any, *, now: datetime, expected_contracts: t
     by_contract: dict[str, dict[str, Any]] = {}
     evidence: list[dict[str, Any]] = []
     for row in rows:
-        if not isinstance(row, (tuple, list)) or len(row) != 5:
+        # SQLAlchemy Row is neither tuple nor list. Both supported drivers
+        # expose the same five-column iteration contract.
+        try:
+            instrument, tick_at, received_at, provider, source = row
+        except (TypeError, ValueError):
             continue
-        instrument, tick_at, received_at, provider, source = row
         try:
             from src.live.stale_tick_detector import canonical_nt_contract
             contract = canonical_nt_contract(instrument)
@@ -129,12 +138,12 @@ def run_preflight(*, addon: dict[str, Any], broker_reader: Any,
             assertions["process_loaded"] = "unknown"
             blockers.append(Blocker("windows_probe_malformed", "unknown", "probe assertions missing"))
         else:
-            for name in ("assembly_compiled", "process_loaded"):
+            for name in ("source_current", "assembly_compiled", "process_loaded"):
                 value = raw_assertions.get(name)
                 assertions[name] = value if value in {"pass", "fail"} else "unknown"
                 if assertions[name] != "pass":
                     blockers.append(Blocker(f"windows_{name}", "unknown" if assertions[name] == "unknown" else "blocked", f"{name} is {assertions[name]}"))
-            assertions["addon_loaded"] = assertions["assembly_compiled"]
+            assertions["addon_loaded"] = "pass" if all(assertions[name] == "pass" for name in ("source_current", "assembly_compiled", "process_loaded")) else "unknown"
             # The existing deployed probe cannot prove Control Center/UI or
             # account/copier status. Preserve those as explicit unknowns.
             for name in ("control_center_visible", "account_connected", "copier_ready"):

@@ -10,3 +10,5 @@ This change provides a reviewed typed authority boundary, durable database-routi
 - The kill switch initializes active, no issuer secret or grant is seeded, and no live adapter is bound by this migration.
 
 No physical NinjaTrader/Windows, broker, provider, copier, or account action is performed or claimed by this change. No NT/broker drill is claimed. A future adapter requires separate review, exact scope reconciliation, and an operational drill before it can be bound to this contract.
+
+The separately developed NinjaTrader recovery components are still unbound. See [attended recovery integration status](NT_RECOVERY_ATTENDED_INTEGRATION.md) for the runnable read-only preflight, concrete remaining transport/authority/outage dependencies, and physical drill sequence. Its tests and simulation transcript receipts do not establish a physical recovery.
