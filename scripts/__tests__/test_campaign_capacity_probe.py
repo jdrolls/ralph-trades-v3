@@ -185,3 +185,34 @@ def test_scoped_cancel_payload_cannot_use_global_or_account_only_command():
     for account,contract in [('SimCT-Master','MES 09-26'),('SimRalph-2',''),('SimRalph-2','GC 12-26'),('SimRalph-2','MES 09-26;command=cancelallorders')]:
         with pytest.raises(probe.Refusal):asyncio.run(probe.cancel_probe_orders(trader,account,contract))
     assert len(trader.calls)==1
+
+
+def test_actual_trader_sends_scoped_bracket_close_and_cancel(monkeypatch):
+    import asyncio
+    from types import ModuleType,SimpleNamespace
+    # Exercise actual trader signal construction with only its network dependency
+    # replaced; a misleading broad helper cannot hide behind a mock method name.
+    dependency=ModuleType('src.crosstrade.client')
+    dependency.CrossTradeClient=object
+    dependency.CrossTradeTimeoutError=type('CrossTradeTimeoutError',(Exception,),{})
+    monkeypatch.setitem(sys.modules,'src.crosstrade.client',dependency)
+    source=Path(__file__).resolve().parents[2]/'engine/src/crosstrade/trading.py'
+    spec=importlib.util.spec_from_file_location('capacity_fixture_actual_trading',source)
+    module=importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules,spec.name,module);spec.loader.exec_module(module)
+    class Client:
+        auth=SimpleNamespace(secret_key='fixture-noncredential')
+        def __init__(self):self.payloads=[]
+        async def send_webhook(self,payload,**kw):self.payloads.append(payload);return {'success':True}
+    client=Client();trader=module.CrossTradeTrader(client)
+    contract=module._instrument_for_nt('MES.v.0')
+    async def run():
+        await trader.place_bracket('SimRalph-2','MES.v.0','Buy',1,tp_ticks=10,sl_ticks=10,order_id='fixture-marker')
+        await trader.flatten_position('SimRalph-2','MES.v.0')
+        await probe.cancel_probe_orders(trader,'SimRalph-2',contract)
+    asyncio.run(run())
+    payloads=[dict(kv.split('=',1) for kv in raw.rstrip(';').split(';')) for raw in client.payloads]
+    assert [p['command'] for p in payloads]==['place','closeposition','cancelorders']
+    assert all(p['account']=='SimRalph-2' and p['instrument']==contract for p in payloads)
+    assert payloads[0]['qty']=='1' and payloads[0]['take_profit']==payloads[0]['stop_loss']=='10ticks'
+    assert payloads[0]['order_id']=='fixture-marker'

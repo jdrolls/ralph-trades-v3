@@ -4,6 +4,9 @@ on:
     paths:
       - 'scripts/campaign_capacity_probe.py'
       - 'scripts/copier_coverage_reconcile.py'
+      - 'engine/src/crosstrade/trading.py'
+      - 'engine/src/crosstrade/client.py'
+      - 'engine/src/live/stale_tick_detector.py'
       - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
       - 'scripts/__tests__/test_campaign_capacity_probe.py'
       - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
@@ -13,6 +16,9 @@ on:
     paths:
       - 'scripts/campaign_capacity_probe.py'
       - 'scripts/copier_coverage_reconcile.py'
+      - 'engine/src/crosstrade/trading.py'
+      - 'engine/src/crosstrade/client.py'
+      - 'engine/src/live/stale_tick_detector.py'
       - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
       - 'scripts/__tests__/test_campaign_capacity_probe.py'
       - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
