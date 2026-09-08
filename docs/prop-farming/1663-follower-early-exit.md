@@ -1,4 +1,4 @@
-# Issue #1663: follower early exit evidence and containment plan
+# Issue #1663: follower early exit evidence and containment
 
 ## Finding
 
@@ -54,30 +54,30 @@ working orders. No live state was modified for this investigation.
 
 ## Fix and rollout design
 
-The implementation should extend the durable episode state machine to retain
+The implementation extends the durable episode state machine to retain
 follower exit timing and classify a follower exit before the source exit as a
-terminal execution-fidelity failure. A bounded timing allowance must cover
+terminal execution-fidelity failure. A bounded timing allowance covers
 ordinary copier entry/exit lag; the September 2 multi-thousand-second lead is
-outside that allowance. The terminal record should include both native order
-identities, source/follower timestamps, exact contract, and the observed
-evidence window.
+outside that allowance. The terminal record retains the supplied order identities, observation timestamps,
+canonical instrument key, and evidence window. Broker IDs are not invented when
+the settled position observer has no native order evidence.
 
-Containment should arm only the exact source/follower/contract route and block
+Containment arms only the exact source/follower/contract route and block
 new entries for that route. Existing exits, protective orders, flattening, and
 reconciliation must remain available. The detector must not blindly flatten a
 follower or submit a catch-up order. Existing orphan and in-flight trade guards
 remain necessary while the episode settles.
 
-Planned verification is:
+Release verification:
 
 1. Add hermetic early-exit and delayed-settlement regression tests, including
    the 53283 source/follower TP case and a normal bounded-lag pass.
-2. Apply and verify the already-authored #1659 migration before enabling the
-   policy.
+2. Apply and verify the forward migration
+   `scripts/migrate_2026-09-08_1663_follower_exit.sql` before enabling the policy.
 3. Re-run the exact-route copier coverage gate immediately before deployment.
 4. Deploy with a reviewed scoped source allowlist for
-   `SimCT-Bulenox-1`/`BX-M103090070163`/`MYM`, once the implementer provides
-   that allowlist, while retaining the global default off for unrelated routes.
+   `SimCT-Bulenox-1`/`BX-M103090070163`/`MYM`, using `RALPH_COPY_EPISODE_ROUTE_HALT_SOURCE_ALLOWLIST=SimCT-Bulenox-1`,
+   while retaining the global default off for unrelated routes.
 5. Verify route-halt persistence and that an armed halt blocks only new route
    entries while source/follower exits and protective behavior still run.
 
@@ -87,3 +87,13 @@ configuration, account flatness, and native order evidence using the existing
 `rearm_copy_route_halt` helper. No automatic flat-state acknowledgement is a
 valid rearm.
 
+
+The existing runtime canonical route key is `MYM.v.0`; the native executions
+use `MYM SEP26`. Historical containment must use the runtime key to reach the
+entry gate. The source allowlist selects which seats enforce policy; each
+durable halt still selects one source, follower, and canonical instrument.
+
+This change extends the existing unattended episode and route-halt database
+writers to early-exit incidents. It does not write `live_strategies` or
+`prop_farm_accounts`, and introduces no deployment trigger. Arming policy and
+recording the verified historical incident are attended deployment operations.
