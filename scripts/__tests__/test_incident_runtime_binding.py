@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import asyncio
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+from crosstrade_global_evidence import (  # noqa: E402
+    CrossTradeGlobalEvidenceReader,
+    CrossTradeReadDegraded,
+    NinjaTraderProcessAbsent,
+)
+from incident_operational_capability import (  # noqa: E402
+    CapabilityDenial,
+    CapabilityOperation,
+    CapabilityRequest,
+    DurableOperationIntent,
+    ExecutionReceipt,
+    PostgresDurableIntentStore,
+)
+
+
+class Cursor:
+    def __init__(self, value):
+        self.value = value
+        self.calls = []
+
+    def execute(self, sql, params):
+        self.calls.append((sql, params))
+
+    def fetchone(self):
+        return (self.value,)
+
+    def close(self):
+        pass
+
+
+class Connection:
+    def __init__(self, value):
+        self.cursor_obj = Cursor(value)
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return self.cursor_obj
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def test_store_calls_only_guarded_routines_and_rejects_bad_fence_uuid():
+    connection = Connection("not-a-uuid")
+    store = PostgresDurableIntentStore(connection)
+    intent = DurableOperationIntent(
+        uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "00000000-0000-0000-0000-000000000001",
+        "proposal", "step", CapabilityOperation.NINJATRADER_CLOSE,
+        "a" * 64, "replay-key-000001", "owner",
+    )
+    lease = type("Lease", (), {"lease_id": uuid.uuid4()})()
+    request = type("Request", (), {"risk": type("Risk", (), {"evidence_id": "risk-1"})(),
+                                    "completed_step_idempotency_keys": ()})()
+    assert store.execution_fence(intent, lease, request) is None
+    assert connection.commits == 1
+    sql, params = connection.cursor_obj.calls[-1]
+    assert "production_capability_execution_fence" in sql
+    assert "production_capability_intents" not in sql
+    assert params[0] == intent.intent_id
+
+
+def test_abort_maps_denial_to_sql_reconciliation_code():
+    claim = uuid.uuid4()
+    connection = Connection(claim)
+    store = PostgresDurableIntentStore(connection)
+    intent = type("Intent", (), {"intent_id": uuid.uuid4(), "owner_id": "owner"})()
+    assert store.abort_pending(intent, object(), CapabilityDenial.EXECUTION_FENCE_FAILED) == claim
+    assert connection.cursor_obj.calls[-1][1][2] == "reconciliation_execution_fence_failed"
+
+
+class Broker:
+    def __init__(self, positions=None, orders=None, error=None):
+        self.positions = [] if positions is None else positions
+        self.orders = [] if orders is None else orders
+        self.error = error
+
+    async def get_positions(self, *, raise_on_degraded):
+        if self.error:
+            raise self.error
+        return self.positions
+
+    async def get_orders(self, *, raise_on_degraded):
+        if self.error:
+            raise self.error
+        return self.orders
+
+
+def test_global_reader_accepts_only_strict_empty_global_lists():
+    reader = CrossTradeGlobalEvidenceReader(Broker(), process_probe=lambda: True)
+    evidence = reader.read()
+    assert evidence.all_accounts_flat
+    assert evidence.working_orders_clear
+
+
+def test_global_reader_distinguishes_absent_nt_from_degraded_broker():
+    with pytest.raises(NinjaTraderProcessAbsent):
+        CrossTradeGlobalEvidenceReader(Broker(), process_probe=lambda: False).read()
+    with pytest.raises(CrossTradeReadDegraded):
+        CrossTradeGlobalEvidenceReader(Broker(error=RuntimeError("down")), process_probe=lambda: True).read()
+
+
+def test_global_reader_does_not_normalize_malformed_rows_to_flat():
+    with pytest.raises(CrossTradeReadDegraded):
+        CrossTradeGlobalEvidenceReader(Broker(positions=[None]), process_probe=lambda: True).read()

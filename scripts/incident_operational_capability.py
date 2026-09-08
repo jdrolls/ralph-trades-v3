@@ -322,6 +322,157 @@ class DurableIntentStore(Protocol):
         """Append a receipt only for the exact durable execution claim."""
 
 
+class PostgresDurableIntentStore:
+    """Production adapter for the guarded capability SQL routines.
+
+    The connection is injected so the service owns credentials and pooling.  No
+    capability tables are queried directly here: every operation goes through
+    the SECURITY DEFINER routine from the production capability migration.
+    """
+
+    def __init__(self, connection: Any):
+        if connection is None or not callable(getattr(connection, "cursor", None)):
+            raise TypeError("a DB-API connection is required")
+        self._connection = connection
+
+    def _call(self, sql: str, params: tuple[Any, ...], *, decode_json: bool = False) -> Any:
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(sql, params)
+            row = cursor.fetchone()
+            self._connection.commit()
+        except Exception:
+            try:
+                self._connection.rollback()
+            finally:
+                cursor.close()
+            raise
+        cursor.close()
+        if not row:
+            return None
+        value = row[0]
+        if decode_json and isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                return None
+        return value
+
+    @staticmethod
+    def _scope_source(request: CapabilityRequest) -> str | None:
+        return request.durable_intent.source_intent_id
+
+    def verify_preconditions(self, request: CapabilityRequest) -> PreconditionEvidence | None:
+        payload = self._call(
+            "SELECT public.production_capability_verify_preconditions(%s,%s,%s,%s)",
+            (request.proposal_idempotency_key, request.step_idempotency_key,
+             request.owner_id, self._scope_source(request)),
+            decode_json=True,
+        )
+        if not isinstance(payload, dict):
+            return None
+        keys = payload.get("completed_step_idempotency_keys")
+        verified_at = payload.get("verified_at")
+        evidence_id = payload.get("evidence_id")
+        if (not isinstance(evidence_id, str) or not evidence_id
+                or not isinstance(keys, list)
+                or any(type(key) is not str or not key for key in keys)
+                or type(verified_at) is not datetime or _utc(verified_at) is None
+                or payload.get("proposal_idempotency_key") != request.proposal_idempotency_key
+                or payload.get("step_idempotency_key") != request.step_idempotency_key):
+            return None
+        source_payload = payload.get("source_intent")
+        source = None
+        if source_payload is not None:
+            if not isinstance(source_payload, dict):
+                return None
+            required = ("durable_intent_id", "intended_quantity", "account_id",
+                        "instrument", "order_id", "side")
+            if (any(key not in source_payload for key in required)
+                    or type(source_payload["durable_intent_id"]) is not str
+                    or type(source_payload["intended_quantity"]) is not int
+                    or source_payload["intended_quantity"] <= 0
+                    or any(type(source_payload[key]) is not str or not source_payload[key]
+                           for key in required if key != "intended_quantity")
+                    or source_payload["side"] not in {"long", "short"}):
+                return None
+            source = RecordedDurableIntent(
+                durable_intent_id=source_payload["durable_intent_id"],
+                intended_quantity=source_payload["intended_quantity"],
+                account_id=source_payload["account_id"],
+                instrument=source_payload["instrument"],
+                order_id=source_payload["order_id"],
+                side=source_payload["side"],
+            )
+        return PreconditionEvidence(
+            request.proposal_idempotency_key,
+            request.step_idempotency_key,
+            tuple(keys),
+            evidence_id,
+            _utc(verified_at),
+            source,
+        )
+
+    def consume_once(self, intent: DurableOperationIntent, lease: CapabilityLease,
+                     request: CapabilityRequest) -> bool:
+        result = self._call(
+            "SELECT public.production_capability_consume_intent(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (intent.intent_id, intent.grant_id, lease.lease_id, intent.owner_id,
+             intent.operation.value, intent.scope_digest, intent.replay_key,
+             intent.source_intent_id, request.risk.evidence_id,
+             list(request.completed_step_idempotency_keys)),
+        )
+        return type(result) is bool and result
+
+    def execution_fence(self, intent: DurableOperationIntent, lease: CapabilityLease,
+                        request: CapabilityRequest) -> uuid.UUID | None:
+        result = self._call(
+            "SELECT public.production_capability_execution_fence(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (intent.intent_id, intent.grant_id, lease.lease_id, intent.owner_id,
+             intent.operation.value, intent.scope_digest, intent.replay_key,
+             intent.source_intent_id, request.risk.evidence_id,
+             list(request.completed_step_idempotency_keys)),
+        )
+        if isinstance(result, uuid.UUID):
+            return result
+        if isinstance(result, str):
+            try:
+                return uuid.UUID(result)
+            except ValueError:
+                pass
+        return None
+
+    def abort_pending(self, intent: DurableOperationIntent, request: CapabilityRequest,
+                      detail: CapabilityDenial) -> uuid.UUID | None:
+        if type(detail) is not CapabilityDenial:
+            return None
+        result = self._call(
+            "SELECT public.production_capability_abort_pending_intent(%s,%s,%s)",
+            (intent.intent_id, intent.owner_id, f"reconciliation_{detail.value}"),
+        )
+        if isinstance(result, uuid.UUID):
+            return result
+        if isinstance(result, str):
+            try:
+                return uuid.UUID(result)
+            except ValueError:
+                pass
+        return None
+
+    def append_receipt(self, intent: DurableOperationIntent, claim_id: uuid.UUID,
+                       receipt: ExecutionReceipt) -> bool:
+        if type(claim_id) is not uuid.UUID or type(receipt) is not ExecutionReceipt:
+            return False
+        observation = receipt.observation.as_dict() if receipt.observation is not None else None
+        result = self._call(
+            "SELECT public.production_capability_record_receipt(%s,%s,%s,%s,%s,%s,%s::jsonb)",
+            (receipt.receipt_id, intent.intent_id, claim_id, intent.owner_id,
+             "success" if receipt.result is CapabilityResult.SUCCESS else "unknown",
+             receipt.detail, json.dumps(observation, separators=(",", ":")) if observation is not None else None),
+        )
+        return type(result) is bool and result
+
+
 class RiskGate(Protocol):
     """Trusted live-state verifier for risk, position, and kill-switch evidence."""
 
