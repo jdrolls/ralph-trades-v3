@@ -37,6 +37,7 @@ from sqlalchemy import bindparam, text
 
 from src.config import MINI_INSTRUMENT_MAP
 from src.database.connection import SyncSessionLocal
+from src.live.canary_signal_evidence import PROCESS_COMMIT as AUDIT_SOURCE_COMMIT
 import execution_fidelity_evidence as fidelity_evidence
 from src.live.signal_evidence import (
     build_source_window_receipt,
@@ -8554,6 +8555,39 @@ def main() -> int:
     if evidence_receipts:
         inserted = sum(1 for _bundle_hash, was_inserted in evidence_receipts if was_inserted)
         print(f"EXECUTION_FIDELITY_EVIDENCE_BUNDLES={len(evidence_receipts)} inserted={inserted}")
+
+    # #1097: a new unattended, append-only production evidence writer. It
+    # consumes this audit's own complete verdict; it cannot change that verdict,
+    # strategy state, feature policy, or deployment eligibility thresholds.
+    try:
+        from canary_session_observations import emit_observations
+        with SyncSessionLocal() as canary_db:
+            # One consistent source snapshot, including immutable feature/seat
+            # identity locks, prevents mixing reconciliation revisions.
+            canary_db.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+            canary_result = emit_observations(
+                canary_db, target_date=target_date, categories=categories,
+                strategies={s[0]: s for s in strats}, strategy_context=_evidence_strategy_context,
+                audit_complete=(
+                    args.run_backtests and not warnings and not csv_skipped
+                    and not log_info.get("_log_source_empty")
+                    and nt_coverage_max_ts is not None
+                    and nt_coverage_max_ts >= ET.localize(datetime.combine(target_date, dtime(17))).astimezone(pytz.utc)
+                    and not nt_findings and not live_bar_degraded
+                    and not audit_degradation.get("blocked_count")
+                    and not audit_degradation.get("degraded_signal_count")
+                    and not orphans
+                ),
+                audit_run_id=(os.getenv("RALPH_POST_MARKET_AUDIT_RUN_ID", "").strip()
+                              or f"post-market-audit:{target_date.isoformat()}"),
+                audit_source_commit=AUDIT_SOURCE_COMMIT,
+            )
+            canary_db.commit()
+        print("CANARY_SESSION_OBSERVATIONS=" + json.dumps(canary_result, sort_keys=True))
+    except Exception as exc:
+        # Preserve the pre-existing detector output but explicitly degrade this
+        # new evidence surface. No observation is committed after a failed load.
+        print("CANARY_SESSION_OBSERVATIONS_DEGRADED=true reason=" + _sanitize_line_text(repr(exc)))
 
     # Audit-local source receipts are emitted with verdicts so a clean-looking
     # strategy row cannot hide whether it was evaluated on parquet or attested live bars.

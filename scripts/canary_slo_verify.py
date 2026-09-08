@@ -167,6 +167,11 @@ def _observation_from_event(
         return "invalid", None
     if detail.get("target_commit") != target_commit:
         return "wrong_version", None
+    # Bind observations to this rollout epoch, including same-commit restarts.
+    # The producer reads feature flags with SELECT-only privileges; a concurrent
+    # phase/target change must never make an old snapshot count in a new rollout.
+    if _as_utc(detail.get("canary_started_at")) != window_start:
+        return "invalid", None
 
     classification = str(detail.get("classification") or "").strip().lower()
     evidence_kind = str(detail.get("evidence_kind") or "").strip().lower()
