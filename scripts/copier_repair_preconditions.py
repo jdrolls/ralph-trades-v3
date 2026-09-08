@@ -77,6 +77,17 @@ def exclusion_attestation_digest(evidence: ExclusionEvidence) -> str:
     attested_at = _utc(evidence.attested_at)
     if attested_at is None or not isinstance(evidence.source, str) or not evidence.source.strip():
         raise ValueError("exclusion attestation provenance is malformed")
+    entries = _exclusion_values(evidence)
+    return _digest({
+        "version": "copier-exclusions-v1", "source": evidence.source.strip(),
+        "attested_at": attested_at.isoformat(), "entries": entries,
+    })
+
+
+def _exclusion_values(evidence: ExclusionEvidence) -> list[dict[str, str]]:
+    """Return the canonical exact exclusion entries used by all bindings."""
+    if type(evidence) is not ExclusionEvidence:
+        raise ValueError("exclusion attestation is malformed")
     entries: list[dict[str, str]] = []
     for item in evidence.entries:
         if type(item) is not CopierExclusion or not all(
@@ -90,10 +101,26 @@ def exclusion_attestation_digest(evidence: ExclusionEvidence) -> str:
             "reason": item.reason.strip(),
         })
     entries.sort(key=lambda item: (item["master"], item["instrument_root"], item["resolved_contract"], item["follower"]))
-    return _digest({
-        "version": "copier-exclusions-v1", "source": evidence.source.strip(),
-        "attested_at": attested_at.isoformat(), "entries": entries,
-    })
+    return entries
+
+
+def _desired_exclusion_values(desired: DesiredCopierState) -> list[dict[str, str]]:
+    if type(desired) is not DesiredCopierState:
+        raise ValueError("desired copier state is malformed")
+    entries: list[dict[str, str]] = []
+    for item in desired.exclusions:
+        if type(item) is not CopierExclusion or not all(
+            type(value) is str and value.strip()
+            for value in (item.master, item.instrument_root, item.resolved_contract, item.follower, item.reason)
+        ):
+            raise ValueError("desired exclusion is malformed")
+        entries.append({
+            "master": item.master.strip(), "instrument_root": item.instrument_root.strip().upper(),
+            "resolved_contract": item.resolved_contract.strip(), "follower": item.follower.strip(),
+            "reason": item.reason.strip(),
+        })
+    entries.sort(key=lambda item: (item["master"], item["instrument_root"], item["resolved_contract"], item["follower"]))
+    return entries
 
 
 def plan_digest(plan: CopierStatePlan) -> str:
@@ -107,7 +134,20 @@ def plan_digest(plan: CopierStatePlan) -> str:
         route = _route_value(diff.route)
         diffs.append({"route": route, "status": diff.status, "detail": diff.detail, "action": diff.action})
     diffs.sort(key=lambda item: (item["route"]["master"], item["route"]["instrument_root"], item["route"]["follower"], item["status"], item["action"]))
-    return _digest({"version": "copier-plan-v1", "diffs": diffs})
+    excluded = []
+    for item in plan.excluded:
+        if type(item) is not CopierExclusion or not all(
+            type(value) is str and value.strip()
+            for value in (item.master, item.instrument_root, item.resolved_contract, item.follower, item.reason)
+        ):
+            raise ValueError("copier state plan contains a malformed exclusion")
+        excluded.append({
+            "master": item.master.strip(), "instrument_root": item.instrument_root.strip().upper(),
+            "resolved_contract": item.resolved_contract.strip(), "follower": item.follower.strip(),
+            "reason": item.reason.strip(),
+        })
+    excluded.sort(key=lambda item: (item["master"], item["instrument_root"], item["resolved_contract"], item["follower"]))
+    return _digest({"version": "copier-plan-v1", "diffs": diffs, "excluded": excluded})
 
 
 @dataclass(frozen=True)
@@ -200,6 +240,12 @@ def bind_copier_repair_precondition(
     desired_digest = desired_topology_digest(desired)
     exclusion_digest = exclusion_attestation_digest(exclusions)
     repair_digest = plan_digest(plan)
+    if desired.exclusion_source != exclusions.source.strip():
+        raise ValueError("desired exclusion source does not match attestation")
+    if _desired_exclusion_values(desired) != _exclusion_values(exclusions):
+        raise ValueError("desired exclusions do not match attestation")
+    if type(plan) is not CopierStatePlan or plan.excluded != desired.exclusions:
+        raise ValueError("repair plan exclusions do not match desired state")
     for digest in (desired_digest, exclusion_digest, repair_digest):
         if not _HEX.fullmatch(digest):
             raise ValueError("computed copier evidence digest is malformed")

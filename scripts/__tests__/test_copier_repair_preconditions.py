@@ -119,6 +119,25 @@ def test_changed_durable_intent_or_copier_scope_is_rejected() -> None:
     )
 
 
+def test_desired_exclusions_must_match_attestation_and_plan() -> None:
+    desired, plan, binding = valid_binding()
+    other_exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "different reason",
+    )
+    with pytest.raises(ValueError, match="desired exclusions do not match"):
+        bind_copier_repair_precondition(
+            copier_id="sim-topology-a", durable_intent_id="intent-1617-1", desired=desired,
+            exclusions=evidence((other_exclusion,)), plan=plan,
+            observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, "a" * 64),
+            evidence_id="evidence-1", now=NOW,
+        )
+    forged_plan = replace(plan, excluded=(other_exclusion,))
+    assert not validate_copier_repair_precondition(
+        binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
+        desired=desired, exclusions=evidence(), plan=forged_plan, now=NOW,
+    )
+
+
 def test_stale_or_future_observation_is_rejected() -> None:
     desired, plan = desired_and_plan()
     for observed_at in (NOW - timedelta(seconds=61), NOW + timedelta(seconds=1)):
