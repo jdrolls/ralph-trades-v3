@@ -158,3 +158,11 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
     if fault in {'reject','missing_native','cleanup'}:assert not released
     else:assert len(released)==1 and len(released[0]['runs'])==len(cohort)
     if fault=='reject':assert len(submitted)<=4
+
+
+def test_postgres_numeric_entry_price_is_supported_and_nonfinite_is_rejected():
+    from decimal import Decimal
+    event,fill=events_and_fills()
+    assert probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[{**fill,'price':Decimal('6500.25')}])['price']==6500.25
+    for price in [True,'6500',None,Decimal('NaN'),float('inf'),-1]:
+        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[{**fill,'price':price}])

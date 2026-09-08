@@ -18,6 +18,7 @@ import sys
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,8 +116,8 @@ def entry_evidence(account, marker, contract, events, fills):
     latency = (native[0]['nt_time'] - entry['nt_time']).total_seconds()
     require(0 <= latency <= MAX_FILL_SECONDS, 'native acceptance-to-fill latency exceeds two seconds')
     price = native[0].get('price')
-    require(isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0, 'invalid native entry price')
-    return {'account': account, 'price': price, 'order_id': entry['order_id'], 'execution_id': native[0]['execution_id'],
+    require(isinstance(price, (int, float, Decimal)) and not isinstance(price, bool) and math.isfinite(price) and price > 0, 'invalid native entry price')
+    return {'account': account, 'price': float(price), 'order_id': entry['order_id'], 'execution_id': native[0]['execution_id'],
             'execution_row_id': native[0]['id'], 'filled_at': native[0]['nt_time'], 'fill_latency_ms': latency * 1000}
 
 def protective_evidence(entry, contract, events):
