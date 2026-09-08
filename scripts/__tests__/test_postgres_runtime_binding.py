@@ -62,6 +62,7 @@ def pg_runtime():
                 input_text=MIGRATION.read_text())
         _docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "ralph",
                 input_text=FORWARD_MIGRATION.read_text())
+        _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-c", "INSERT INTO production_capability_observer_keys(observer_id,observer_secret) VALUES ('observer1', repeat('x',32)::bytea)")
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-c",
                 "ALTER ROLE ralph_production_capability LOGIN PASSWORD 'cap'; ALTER ROLE ralph_production_executor LOGIN PASSWORD 'exec'; ALTER ROLE ralph_production_observer LOGIN PASSWORD 'observer';")
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-v", "ON_ERROR_STOP=1", "-c", """
@@ -116,3 +117,61 @@ def test_store_uses_real_json_uuid_and_distinct_role_connections(pg_runtime):
         raise AssertionError(f"receipt routine rejected claim state={state} receipt={receipt.receipt_id} expected={expected}")
     assert recorded is True
     capability.close(); executor.close()
+
+
+def test_real_postgres_authenticated_lifecycle_fallback_cases(pg_runtime):
+    """Exercise observer identity, stale proof, replay, and UNKNOWN preservation."""
+    def connect(user, password):
+        return psycopg2.connect(host="127.0.0.1", port=pg_runtime, dbname="ralph", user=user, password=password)
+    admin = connect("postgres", "postgres")
+    observer = connect("ralph_production_observer", "observer")
+    scope = '{"host":"nt-windows","account_id":null,"instrument":null,"order_id":null,"copier_id":null,"quantity":null,"feed":null,"side":null,"provider":"ninjatrader"}'
+    close_id = "00000000-0000-0000-0000-000000000095"
+    term_id = "00000000-0000-0000-0000-000000000096"
+    incident = "00000000-0000-0000-0000-000000000091"
+    grant = "00000000-0000-0000-0000-000000000092"
+    lease = "00000000-0000-0000-0000-000000000093"
+    digest = ""  # populated by SQL below
+    with admin.cursor() as c:
+        c.execute("SELECT production_capability_scope_digest(%s::jsonb)", (scope,)); digest = c.fetchone()[0]
+        c.execute("SELECT precondition_version_id FROM production_capability_preconditions WHERE evidence_id='evidence-real'")
+        precondition = c.fetchone()[0]
+        c.execute("""INSERT INTO production_capability_intents
+          (intent_id,grant_id,lease_id,incident_id,owner_id,proposal_idempotency_key,step_idempotency_key,source_intent_id,risk_attestation_id,replay_key,required_predecessor_keys,precondition_version_id,operation,scope_digest,scope,execution_state,execution_claim_id,execution_claimed_at,execution_claim_owner)
+          VALUES (%s,%s,%s,%s,'agent-real','close-fallback','close-fallback-step',NULL,'risk-real','close-fallback-replay',ARRAY[]::text[],%s,'ninjatrader_close',%s,%s::jsonb,'claimed','00000000-0000-0000-0000-000000000097',clock_timestamp(),'agent-real')""", (close_id,grant,lease,incident,precondition,digest,scope))
+        c.execute("""INSERT INTO production_capability_intents
+          (intent_id,grant_id,lease_id,incident_id,owner_id,proposal_idempotency_key,step_idempotency_key,source_intent_id,risk_attestation_id,replay_key,required_predecessor_keys,precondition_version_id,operation,scope_digest,scope)
+          VALUES (%s,%s,%s,%s,'agent-real','terminate-fallback','terminate-fallback-step',NULL,'risk-real','terminate-fallback-replay',ARRAY[]::text[],%s,'ninjatrader_terminate',%s,%s::jsonb)""", (term_id,grant,lease,incident,precondition,digest,scope))
+        c.execute("INSERT INTO production_capability_receipt_outbox(intent_id,replay_key) VALUES (%s,'close-fallback-replay'),(%s,'terminate-fallback-replay')", (close_id,term_id))
+        c.execute("SELECT 'ralph:production-capability:v1:'||encode(production_capability_crypto_digest(convert_to(concat_ws('|','ralph:production-capability:v1',%s::text,'close-fallback-replay','unknown','reconciliation_close_failed'),'UTF8')),'hex')", (incident,))
+        receipt_id = c.fetchone()[0]
+        c.execute("INSERT INTO production_capability_receipts(receipt_id,intent_id,result,detail_code) VALUES (%s,%s,'unknown','reconciliation_close_failed')", (receipt_id,close_id))
+        admin.commit()
+    started = datetime.now(timezone.utc) - __import__('datetime').timedelta(seconds=2)
+    observed = datetime.now(timezone.utc)
+    def sig(kind, pid, when, evidence, term=term_id, gates=(True,True,True,True)):
+        with admin.cursor() as c:
+            if kind == "close":
+                c.execute("SELECT production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-close-attempt:v1',%s::text,%s::text,'agent-real','nt-windows',%s::text,extract(epoch FROM %s::timestamptz)::text,%s,extract(epoch FROM %s::timestamptz)::text),'UTF8'),repeat('x',32)::bytea)", (close_id,incident,pid,started,evidence,when))
+            else:
+                c.execute("SELECT production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-observer-proof:v1',%s::text,%s::text,%s::text,'agent-real','nt-windows',%s::text,extract(epoch FROM %s::timestamptz)::text,%s,extract(epoch FROM %s::timestamptz)::text,%s::text,%s::text,%s::text,%s::text),'UTF8'),repeat('x',32)::bytea)", (close_id,term,incident,pid,started,evidence,when,*gates))
+            return c.fetchone()[0]
+    with observer.cursor() as c:
+        assert c.execute("SELECT production_capability_publish_close_attempt(%s,'nt-windows',%s,%s,%s,%s,'observer1',%s)", (close_id,1860,started,'close-proof',observed,sig('close',1860,observed,'close-proof'))) is None
+        assert c.fetchone()[0] is True
+        assert c.execute("SELECT production_capability_publish_observer_proof(%s,%s,'nt-windows',%s,%s,%s,%s,true,true,true,true,'observer1',%s)", (close_id,term_id,1861,started,'wrong-pid',observed,sig('proof',1861,observed,'wrong-pid'))) is None
+        assert c.fetchone()[0] is False
+        stale = observed - __import__('datetime').timedelta(seconds=11)
+        assert c.execute("SELECT production_capability_publish_observer_proof(%s,%s,'nt-windows',%s,%s,%s,%s,true,true,true,true,'observer1',%s)", (close_id,term_id,1860,started,'stale-proof',stale,sig('proof',1860,stale,'stale-proof'))) is None
+        assert c.fetchone()[0] is False
+        assert c.execute("SELECT production_capability_publish_observer_proof(%s,%s,'nt-windows',%s,%s,%s,%s,true,true,true,true,'observer1',%s)", (close_id,term_id,1860,started,'renewed-proof',observed,sig('proof',1860,observed,'renewed-proof'))) is None
+        assert c.fetchone()[0] is True
+        observer.commit()
+    with admin.cursor() as c:
+        c.execute("UPDATE production_capability_intents SET execution_state='completed' WHERE intent_id=%s", (close_id,))
+        admin.commit()
+    capability = connect("ralph_production_capability", "cap")
+    with capability.cursor() as c:
+        c.execute("SELECT production_capability_record_lifecycle_fallback(%s,%s)", (close_id,term_id)); assert c.fetchone()[0] is True
+        c.execute("SELECT production_capability_record_lifecycle_fallback(%s,%s)", (close_id,term_id)); assert c.fetchone()[0] is False
+    capability.close(); observer.close(); admin.close()

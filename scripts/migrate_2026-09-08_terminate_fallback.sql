@@ -8,6 +8,7 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+CREATE TABLE IF NOT EXISTS public.production_capability_observer_keys (observer_id text PRIMARY KEY, observer_secret bytea NOT NULL CHECK (octet_length(observer_secret) >= 32), configured_at timestamptz NOT NULL DEFAULT clock_timestamp());
 CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_close_attempts (
   close_intent_id uuid PRIMARY KEY REFERENCES public.production_capability_intents(intent_id),
   incident_id uuid NOT NULL,
@@ -17,7 +18,7 @@ CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_close_attempts
   process_started_at timestamptz NOT NULL,
   observer_evidence_id text NOT NULL CHECK (observer_evidence_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
   observed_at timestamptz NOT NULL,
-  issuer_id text NOT NULL REFERENCES public.production_capability_issuer_config(issuer_id),
+  issuer_id text NOT NULL,
   signature bytea NOT NULL CHECK (octet_length(signature) = 32),
   published_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_observer_proof
   global_flat boolean NOT NULL,
   working_orders_clear boolean NOT NULL,
   custody_confirmed boolean NOT NULL,
-  issuer_id text NOT NULL REFERENCES public.production_capability_issuer_config(issuer_id),
+  issuer_id text NOT NULL,
   signature bytea NOT NULL CHECK (octet_length(signature) = 32),
   published_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -73,8 +74,7 @@ BEGIN
      OR p_observed_at < clock_timestamp() - interval '10 seconds'
      OR p_process_started_at > p_observed_at OR octet_length(p_signature) <> 32 THEN RETURN false; END IF;
   SELECT * INTO i FROM public.production_capability_intents WHERE intent_id = p_close_intent_id FOR SHARE;
-  SELECT issuer_secret INTO secret FROM public.production_capability_issuer_config
-   WHERE issuer_id = p_issuer_id AND is_active;
+  SELECT observer_secret INTO secret FROM public.production_capability_observer_keys WHERE observer_id = p_issuer_id;
   expected := public.production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-close-attempt:v1',p_close_intent_id::text,i.incident_id::text,i.owner_id,p_host,p_process_id::text,extract(epoch FROM p_process_started_at)::text,p_observer_evidence_id,extract(epoch FROM p_observed_at)::text),'UTF8'),secret);
   IF i.intent_id IS NULL OR i.operation <> 'ninjatrader_close' OR i.execution_state <> 'claimed'
      OR i.scope->>'host' <> p_host OR secret IS NULL OR expected IS DISTINCT FROM p_signature THEN RETURN false; END IF;
@@ -104,7 +104,7 @@ BEGIN
      OR NOT (p_maintenance_clear AND p_global_flat AND p_working_orders_clear AND p_custody_confirmed) THEN RETURN false; END IF;
   SELECT * INTO c FROM public.production_capability_lifecycle_close_attempts WHERE close_intent_id=p_close_intent_id FOR SHARE;
   SELECT * INTO t FROM public.production_capability_intents WHERE intent_id=p_terminate_intent_id FOR SHARE;
-  SELECT issuer_secret INTO secret FROM public.production_capability_issuer_config WHERE issuer_id=p_issuer_id AND is_active;
+  SELECT observer_secret INTO secret FROM public.production_capability_observer_keys WHERE observer_id=p_issuer_id;
   expected := public.production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-observer-proof:v1',p_close_intent_id::text,p_terminate_intent_id::text,c.incident_id::text,c.owner_id,p_host,p_process_id::text,extract(epoch FROM p_process_started_at)::text,p_observer_evidence_id,extract(epoch FROM p_observed_at)::text,p_maintenance_clear::text,p_global_flat::text,p_working_orders_clear::text,p_custody_confirmed::text),'UTF8'),secret);
   IF c.close_intent_id IS NULL OR t.intent_id IS NULL OR t.operation <> 'ninjatrader_terminate'
      OR t.execution_state <> 'pending' OR c.incident_id <> t.incident_id OR c.owner_id <> t.owner_id
@@ -157,7 +157,7 @@ BEGIN
   RETURN public.production_capability_execution_fence(p_intent_id,p_grant_id,p_lease_id,p_owner_id,p_operation,p_scope_digest,p_replay_key,p_source_intent_id,p_risk_attestation_id,p_required_predecessor_keys);
 END $$;
 
-REVOKE ALL ON TABLE public.production_capability_lifecycle_close_attempts, public.production_capability_lifecycle_observer_proofs, public.production_capability_lifecycle_fallbacks FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;
+REVOKE ALL ON TABLE public.production_capability_observer_keys, public.production_capability_lifecycle_close_attempts, public.production_capability_lifecycle_observer_proofs, public.production_capability_lifecycle_fallbacks FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;
 REVOKE ALL ON FUNCTION public.production_capability_execution_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]) FROM ralph_production_capability;
 REVOKE ALL ON FUNCTION public.production_capability_publish_close_attempt(uuid,text,bigint,timestamptz,text,timestamptz,text,bytea), public.production_capability_publish_observer_proof(uuid,uuid,text,bigint,timestamptz,text,timestamptz,boolean,boolean,boolean,boolean,text,bytea), public.production_capability_record_lifecycle_fallback(uuid,uuid), public.production_capability_terminate_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]) FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO ralph_production_observer;
