@@ -95,7 +95,10 @@ def test_child_timeout_and_output_cap_kill_and_reap(monkeypatch):
 
 @pytest.mark.parametrize('exit_code,classification', [
     (10, 'child_identity'), (20, 'child_window'), (30, 'child_bounds'),
-    (40, 'child_walk_bound'), (50, 'child_output_bound'), (1, 'child_failure'),
+    (40, 'child_walk_bound'), (41, 'child_foreign_process'),
+    (42, 'child_repeated_element'), (43, 'child_text_bound'),
+    (44, 'child_walk_failure'), (50, 'child_output_bound'),
+    (51, 'child_output_failure'), (1, 'child_failure'),
 ])
 def test_fixed_child_exit_codes_are_sanitized(monkeypatch,exit_code,classification):
     original=subprocess.Popen

@@ -24,7 +24,9 @@ class PassiveInspectionError(ValueError):
         if code not in {
             'child_timeout', 'child_output_bound', 'child_identity',
             'child_window', 'child_bounds', 'child_walk_bound',
-            'child_failure', 'validation_identity', 'validation_structure',
+            'child_foreign_process', 'child_repeated_element', 'child_text_bound',
+            'child_walk_failure', 'child_output_failure', 'child_failure',
+            'validation_identity', 'validation_structure',
             'validation_redaction', 'validation_bounds', 'validation_patterns',
             'validation_schema', 'validation_date', 'stale_observation',
         }:
@@ -72,7 +74,10 @@ def read_child(process_id: int, session_id: int, start_ticks: str, window_handle
             # mapping is intentionally coarse and never exposes stderr/UI text.
             code = {
                 10: 'child_identity', 20: 'child_window', 30: 'child_bounds',
-                40: 'child_walk_bound', 50: 'child_output_bound',
+                40: 'child_walk_bound', 41: 'child_foreign_process',
+                42: 'child_repeated_element', 43: 'child_text_bound',
+                44: 'child_walk_failure', 50: 'child_output_bound',
+                51: 'child_output_failure',
             }.get(child.returncode, 'child_failure')
             raise PassiveInspectionError(code)
         return output[0]

@@ -115,12 +115,15 @@ try {
         'identity' { 10 }
         'window' { 20 }
         'walk' {
-            if ($failureMessage -in @('invalid_screen_bounds', 'text_bound_exceeded')) { 30 }
+            if ($failureMessage -eq 'invalid_screen_bounds') { 30 }
             elseif ($failureMessage -in @('inspection_bound_exceeded', 'depth_bound_exceeded', 'pattern_bound_exceeded')) { 40 }
-            else { 50 }
+            elseif ($failureMessage -eq 'foreign_process_descendant') { 41 }
+            elseif ($failureMessage -eq 'ambiguous_repeated_element') { 42 }
+            elseif ($failureMessage -eq 'text_bound_exceeded') { 43 }
+            else { 44 }
         }
-        'output' { if ($failureMessage -eq 'output_bound_exceeded') { 50 } else { 50 } }
-        default { 50 }
+        'output' { if ($failureMessage -eq 'output_bound_exceeded') { 50 } else { 51 } }
+        default { 1 }
     }
     exit $code
 }
