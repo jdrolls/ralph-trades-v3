@@ -96,3 +96,12 @@ def test_tampered_receipt_and_premature_session_block():
     with pytest.raises(ValueError, match='hash_mismatch'): producer.build_observation(**kwargs)
     kwargs=inputs(); kwargs['now']=datetime(2026,9,8,16,tzinfo=timezone.utc)
     with pytest.raises(ValueError, match='session_not_complete'): producer.build_observation(**kwargs)
+
+
+def test_equivalent_price_and_time_encoding_cannot_hide_duplicate_fill():
+    kwargs=inputs()
+    duplicate=deepcopy(kwargs['fills'][0])
+    duplicate.update(execution_id='other-export', price='100.00', nt_time='2026-09-08T11:00:00-04:00')
+    kwargs['fills'].append(duplicate)
+    with pytest.raises(ValueError, match='duplicate_exported_fill_identity'):
+        producer.build_observation(**kwargs)
