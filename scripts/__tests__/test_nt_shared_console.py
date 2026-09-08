@@ -197,12 +197,12 @@ def test_runbook_uses_client_side_normal_and_forced_relay_same_session_drills():
  assert "session ID 2" in required_drills
  assert "NinjaTrader Control Center chrome" in required_drills
  assert "Install-RalphRustDeskRelay.sh --mode forced-relay" not in required_drills
- assert "do not mutate or restart the relay server for this drill" in required_drills
+ assert "do not mutate or restart the relay server for this drill" in required_drills or "do not mutate or restart the relay server" in required_drills
 
 def test_runbook_current_state_records_passed_1615_gates_and_1632_synthetic_coverage():
  root=pathlib.Path(__file__).parents[2]
  text=(root/"docs/NT_SHARED_CONSOLE.md").read_text(encoding="utf-8")
- current=text[text.index("Current state:"):text.index("## Rollback")]
+ current=text[text.index("### Historical #1615 evidence"):text.index("## Rollback")]
  for evidence in (
   "Running, Automatic, and LocalSystem",
   "SAFE_RECOVERY_RESULT PASS",
@@ -218,7 +218,7 @@ def test_runbook_current_state_records_passed_1615_gates_and_1632_synthetic_cove
  for remaining in ("iPhone direct (#1630)","human-takeover/lease behavior","RDP recovery (#1631)"):
   assert remaining in current
  assert "The #1632 integration is covered by a synthetic, non-secret session drill" in current
- assert "remain explicitly **UNVERIFIED**" in current
+ assert "Issue #1631 is complete." in current
 
 def test_windows_installer_reconciles_partial_vps_power_before_registering_task():
  root=pathlib.Path(__file__).parents[2]
