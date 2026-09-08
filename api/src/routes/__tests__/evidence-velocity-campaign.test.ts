@@ -64,7 +64,9 @@ function activationModes(armed = 2, extraEnabled: string[] = []) {
     enabled: index < armed || extraEnabled.includes(mode),
     updated_at: now.toISOString(), updated_by: 'migration:#1240', rollback_procedure: 'disable via campaign_activation_controls.ts disable' }));
 }
-const drillSteps = (overrides: Record<string, boolean> = {}) => [
+const drillSteps = (overrides: Record<string, boolean> = {}): Array<{
+  id: string; ok: boolean; reason: string; evidence: Record<string, unknown>;
+}> => [
   'observe_only_baseline', 'bounded_write_armed', 'bounded_write_authority_granted',
   'canary_blast_radius_verified', 'rolled_back_to_baseline', 'bounded_write_authority_revoked',
 ].map((id) => ({ id, ok: overrides[id] ?? true, reason: 'ok', evidence: { observed_step: id } }));
