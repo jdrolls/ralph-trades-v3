@@ -232,7 +232,7 @@ function persistedPlan(row: PersistedPlanRow): PersistedPlan {
 /** Loads only immutable plan records in the caller-supplied deterministic window. */
 export async function loadPersistedPlans(sql: postgres.Sql, asOf: string, sinceDays: number): Promise<PersistedPlan[]> {
   const rows = await sql<PersistedPlanRow[]>`SELECT id,plan_hash,mode,input_as_of::text,applied_at::text,body
-    FROM evidence_velocity_plans
+    FROM evidence_velocity_daily_plans
     WHERE input_as_of >= ${asOf}::timestamptz - (${sinceDays} || ' days')::interval
       AND input_as_of < ${asOf}::timestamptz
     ORDER BY id`;

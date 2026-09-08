@@ -718,7 +718,7 @@ def database_connection(kind: str) -> tuple[dict[str, str], list[str]]:
 def read_database_payload() -> dict[str, Any]:
     query = r"""
 WITH latest_plan AS (
-  SELECT id,mode,input_as_of,generated_at FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1
+  SELECT id,mode,input_as_of,generated_at FROM evidence_velocity_daily_plans ORDER BY generated_at DESC,id DESC LIMIT 1
 ), mutation_actions AS (
   SELECT a.* FROM evidence_velocity_actions a JOIN latest_plan p ON p.id=a.plan_id
   WHERE a.disposition IN ('release_certified','replace_candidate')

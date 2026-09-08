@@ -335,7 +335,7 @@ function gitHead(): string | null {
   return result.exitCode === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
 }
 export async function campaignHealth(sql: postgres.Sql): Promise<Record<string, unknown> | null> {
-  const rows = await sql<{ id: unknown; plan_hash: unknown; mode: unknown; input_as_of: unknown; applied_at: unknown }[]>`SELECT id,plan_hash,mode,input_as_of::text,applied_at::text FROM evidence_velocity_plans ORDER BY id DESC LIMIT 1`;
+  const rows = await sql<{ id: unknown; plan_hash: unknown; mode: unknown; input_as_of: unknown; applied_at: unknown }[]>`SELECT id,plan_hash,mode,input_as_of::text,applied_at::text FROM evidence_velocity_daily_plans ORDER BY id DESC LIMIT 1`;
   if (!rows.length) return null;
   const row = rows[0];
   if ((typeof row.id !== 'string' && typeof row.id !== 'number') || typeof row.plan_hash !== 'string' || typeof row.mode !== 'string' ||
