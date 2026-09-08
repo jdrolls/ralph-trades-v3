@@ -11,6 +11,7 @@ from src.core.apex import (
     run_eval_sim_batch,
 )
 from src.core import apex
+from src.core.firm_configs import TRADEIFY_SELECT_ACCOUNTS, firm_simulation_contract
 from src.backtest.vectorized import apex_session_dates, get_session_close_time
 from src.utils.trading_calendar import (
     APEX_EARLY_CLOSES_VERSION,
@@ -151,6 +152,19 @@ def test_v5_result_contract_versions_session_and_rule_boundaries():
         "counting": "calendar_days_inclusive",
     }
     assert contract["payout_qualifying_rule"]["identity"] == "trading_session_id"
+
+
+def test_firm_score_contract_keeps_rule_dimensions_versioned_and_distinct():
+    contract = firm_simulation_contract(TRADEIFY_SELECT_ACCOUNTS[50000])
+
+    assert contract["simulation_contract_version"] == "firm-simulation-v1"
+    assert contract["session_calendar"]["version"] == TRADING_SESSION_CALENDAR_VERSION
+    assert contract["entry_window"]["version"] == APEX_ENTRY_WINDOW_VERSION
+    assert contract["entry_window"]["early_closes_version"] == APEX_EARLY_CLOSES_VERSION
+    assert contract["evaluation_expiry"]["version"] == "apex-eval-expiry-v1"
+    assert contract["evaluation_expiry"]["days"] == 30
+    assert contract["payout_qualifying_rule"]["version"] == "apex-pa-qualifying-day-v1"
+    assert contract["payout_qualifying_rule"]["days"] == 5
 
 
 def test_selected_calendar_is_forwarded_to_v5_market_edge(monkeypatch):

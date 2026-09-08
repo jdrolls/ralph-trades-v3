@@ -373,8 +373,9 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
         session_metrics=None,
         *,
         evaluated_session_labels=None,
+        session_calendar_id=None,
     ):
-        market_edge_calls.append((evaluated_bars, capital_denominator))
+        market_edge_calls.append((evaluated_bars, capital_denominator, session_calendar_id))
         return {
             "sharpe": 2.0,
             "sortino": 2.0,
@@ -420,5 +421,6 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
     assert single_result["error"] is None
     assert batched_result[("tradeify", 50000)]["error"] is None
     assert batched_result[("tradeify", 100000)]["error"] == "Ineligible equity-path data"
-    assert [denominator for _, denominator in market_edge_calls] == [50000.0, 50000.0, 100000.0]
-    assert all(calendar is evaluated_bars for calendar, _ in market_edge_calls)
+    assert [denominator for _, denominator, _ in market_edge_calls] == [50000.0, 50000.0, 100000.0]
+    assert all(calendar is evaluated_bars for calendar, _, _ in market_edge_calls)
+    assert all(calendar_id == "cme-globex" for _, _, calendar_id in market_edge_calls)

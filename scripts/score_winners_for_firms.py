@@ -356,6 +356,10 @@ def main():
                 # fresh rows, making them invisible to or needlessly re-queued by nightly
                 # version-mismatch scoring.
                 session_contract = result.get("session_calendar_contract") or {}
+                simulation_contract = result.get("simulation_contract") or {}
+                entry_window = simulation_contract.get("entry_window") or {}
+                evaluation_expiry = simulation_contract.get("evaluation_expiry") or {}
+                payout_rule = simulation_contract.get("payout_qualifying_rule") or {}
                 if not args.dry_run:
                     try:
                         db.execute(
@@ -367,12 +371,18 @@ def main():
                                      pa_consistency_violation_rate,
                                      contract_compatible, data_end_timestamp, score_version,
                                      session_calendar_id, session_calendar_version,
+                                     simulation_contract_version, entry_window_version, early_closes_version,
+                                     evaluation_expiry_version, evaluation_expiry_days,
+                                     payout_qualifying_rule_version, payout_qualifying_days, payout_min_day_profit,
                                      news_safe, news_pct_pnl,
                                      news_n_trades_in_lockout, scored_at)
                                 VALUES
                                     (:wid, :firm, :acct, :epr, :ead, :es,
                                      :psr, :pac, :pae, :ps, :pvr, :cc, :det, :ver,
                                      :session_calendar_id, :session_calendar_version,
+                                     :simulation_contract_version, :entry_window_version, :early_closes_version,
+                                     :evaluation_expiry_version, :evaluation_expiry_days,
+                                     :payout_qualifying_rule_version, :payout_qualifying_days, :payout_min_day_profit,
                                      :news_safe, :news_pct_pnl, :news_n, NOW())
                                 ON CONFLICT (winner_id, firm, account_size)
                                 DO UPDATE SET
@@ -389,6 +399,14 @@ def main():
                                     score_version = EXCLUDED.score_version,
                                     session_calendar_id = EXCLUDED.session_calendar_id,
                                     session_calendar_version = EXCLUDED.session_calendar_version,
+                                    simulation_contract_version = EXCLUDED.simulation_contract_version,
+                                    entry_window_version = EXCLUDED.entry_window_version,
+                                    early_closes_version = EXCLUDED.early_closes_version,
+                                    evaluation_expiry_version = EXCLUDED.evaluation_expiry_version,
+                                    evaluation_expiry_days = EXCLUDED.evaluation_expiry_days,
+                                    payout_qualifying_rule_version = EXCLUDED.payout_qualifying_rule_version,
+                                    payout_qualifying_days = EXCLUDED.payout_qualifying_days,
+                                    payout_min_day_profit = EXCLUDED.payout_min_day_profit,
                                     news_safe = EXCLUDED.news_safe,
                                     news_pct_pnl = EXCLUDED.news_pct_pnl,
                                     news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
@@ -414,6 +432,14 @@ def main():
                                 "ver": CURRENT_SCORE_VERSION,
                                 "session_calendar_id": session_contract.get("calendar_id"),
                                 "session_calendar_version": session_contract.get("version"),
+                                "simulation_contract_version": simulation_contract.get("simulation_contract_version"),
+                                "entry_window_version": entry_window.get("version"),
+                                "early_closes_version": entry_window.get("early_closes_version"),
+                                "evaluation_expiry_version": evaluation_expiry.get("version"),
+                                "evaluation_expiry_days": evaluation_expiry.get("days"),
+                                "payout_qualifying_rule_version": payout_rule.get("version"),
+                                "payout_qualifying_days": payout_rule.get("days"),
+                                "payout_min_day_profit": payout_rule.get("minimum_profit"),
                                 # News-exposure columns: V4.1.33 / issue #186.
                                 # Only firm='bulenox' populates these; other
                                 # firms return None and store NULL.

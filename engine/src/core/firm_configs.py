@@ -30,6 +30,7 @@ import pandas as pd
 from src.core.apex import (
     ApexAccountConfig,
     APEX_V4_ACCOUNTS,
+    APEX_EVAL_ACCESS_DAYS,
     run_eval_sim_batch,
     run_pa_sim_batch,
     run_equity_path_eval_batch,
@@ -46,6 +47,7 @@ from src.core.news_exposure import compute_news_exposure
 from src.backtest.signal_align import align_signals_to_1m
 from src.utils.trading_calendar import (
     get_trading_session_calendar,
+    apex_entry_window_contract,
     trading_session_contract,
     trading_session_ordinals,
 )
@@ -58,6 +60,27 @@ from src.utils.trading_calendar import (
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
 CURRENT_SCORE_VERSION = 8
+FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v1"
+
+
+def firm_simulation_contract(firm_config: "FirmConfig") -> dict:
+    """Return the versioned rule contract persisted with a firm score."""
+    return {
+        "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
+        "session_calendar": trading_session_contract(firm_config.session_calendar_id),
+        "entry_window": apex_entry_window_contract(),
+        "evaluation_expiry": {
+            "version": "apex-eval-expiry-v1",
+            "days": APEX_EVAL_ACCESS_DAYS,
+            "counting": "calendar_days_inclusive",
+        },
+        "payout_qualifying_rule": {
+            "version": "apex-pa-qualifying-day-v1",
+            "days": int(firm_config.payout_qualifying_days),
+            "identity": "trading_session_id",
+            "minimum_profit": float(firm_config.payout_min_day_profit),
+        },
+    }
 
 
 # ==============================================================================
@@ -1153,6 +1176,7 @@ def score_winner_for_firm(
             "news_pct_pnl": None,
             "news_n_trades_in_lockout": None,
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+            "simulation_contract": firm_simulation_contract(firm_config),
         }
 
     # Get instrument config for backtesting
@@ -1198,15 +1222,6 @@ def score_winner_for_firm(
     # scoring run so the writer can keep winner_firm_scores.data_end_timestamp
     # fresh on every rescore (FindStrategy's freshness gate reads this column).
     data_end_timestamp = df_1m.index.max()
-    calendar_contracts = {
-        f"{firm}:{size}": trading_session_contract(
-            configs[(firm, size)].session_calendar_id
-        )
-        for firm, size in valid_pairs
-    }
-    calendar_ids = {
-        contract["calendar_id"] for contract in calendar_contracts.values()
-    }
 
     # Generate signals
     try:
@@ -1263,6 +1278,7 @@ def score_winner_for_firm(
                 if news_exposure is not None else None
             ),
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+            "simulation_contract": firm_simulation_contract(firm_config),
         }
 
     if contract_size != 1.0:
@@ -1290,6 +1306,7 @@ def score_winner_for_firm(
             "winner_mode": winner_mode,
             "data_end_timestamp": data_end_timestamp,
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+            "simulation_contract": firm_simulation_contract(firm_config),
         }
 
     # Compute market edge for eval scoring
@@ -1341,6 +1358,7 @@ def score_winner_for_firm(
             if news_exposure is not None else None
         ),
         "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
+        "simulation_contract": firm_simulation_contract(firm_config),
     }
 
 
@@ -1439,6 +1457,15 @@ def score_winner_all_firms_batched(
         return results
 
     data_end_timestamp = df_1m.index.max()
+    calendar_contracts = {
+        f"{firm}:{size}": trading_session_contract(
+            configs[(firm, size)].session_calendar_id
+        )
+        for firm, size in valid_pairs
+    }
+    calendar_ids = {
+        contract["calendar_id"] for contract in calendar_contracts.values()
+    }
 
     try:
         signals = strategy.generate_signals(data, params_copy)
@@ -1482,6 +1509,7 @@ def score_winner_all_firms_batched(
                 "session_calendar_contract": trading_session_contract(
                     configs[p].session_calendar_id
                 ),
+                "simulation_contract": firm_simulation_contract(configs[p]),
                 "news_safe": (
                     bool(exposure["news_safe"]) if exposure is not None else None
                 ),
@@ -1526,6 +1554,7 @@ def score_winner_all_firms_batched(
         session_calendar_contract = trading_session_contract(
             firm_config.session_calendar_id
         )
+        simulation_contract = firm_simulation_contract(firm_config)
         compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
         news_safe = None
         news_pct_pnl = None
@@ -1550,6 +1579,7 @@ def score_winner_all_firms_batched(
                 "news_pct_pnl": news_pct_pnl,
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
                 "session_calendar_contract": session_calendar_contract,
+                "simulation_contract": simulation_contract,
             }
             continue
 
@@ -1579,6 +1609,7 @@ def score_winner_all_firms_batched(
                     "apex_score": apex_score,
                     "winner_mode": winner_mode,
                     "session_calendar_contract": session_calendar_contract,
+                    "simulation_contract": simulation_contract,
                 }
                 continue
             eval_score = score_for_eval(
@@ -1611,6 +1642,7 @@ def score_winner_all_firms_batched(
                 "news_pct_pnl": news_pct_pnl,
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
                 "session_calendar_contract": session_calendar_contract,
+                "simulation_contract": simulation_contract,
             }
         except Exception as e:
             results[(firm, size)] = {"error": f"Sim: {e}"}

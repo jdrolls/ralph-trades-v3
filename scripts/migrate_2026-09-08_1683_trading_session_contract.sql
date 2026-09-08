@@ -20,12 +20,36 @@ BEGIN;
 
 ALTER TABLE winner_firm_scores
     ADD COLUMN IF NOT EXISTS session_calendar_id TEXT,
-    ADD COLUMN IF NOT EXISTS session_calendar_version TEXT;
+    ADD COLUMN IF NOT EXISTS session_calendar_version TEXT,
+    ADD COLUMN IF NOT EXISTS simulation_contract_version TEXT,
+    ADD COLUMN IF NOT EXISTS entry_window_version TEXT,
+    ADD COLUMN IF NOT EXISTS early_closes_version TEXT,
+    ADD COLUMN IF NOT EXISTS evaluation_expiry_version TEXT,
+    ADD COLUMN IF NOT EXISTS evaluation_expiry_days INTEGER,
+    ADD COLUMN IF NOT EXISTS payout_qualifying_rule_version TEXT,
+    ADD COLUMN IF NOT EXISTS payout_qualifying_days INTEGER,
+    ADD COLUMN IF NOT EXISTS payout_min_day_profit DOUBLE PRECISION;
 
 COMMENT ON COLUMN winner_firm_scores.session_calendar_id IS
     '#1683: trading-session calendar identity used by the firm simulation.';
 COMMENT ON COLUMN winner_firm_scores.session_calendar_version IS
     '#1683: version of the trading-session calendar used by the firm simulation.';
+COMMENT ON COLUMN winner_firm_scores.simulation_contract_version IS
+    '#1683: version of the firm simulation rule contract.';
+COMMENT ON COLUMN winner_firm_scores.entry_window_version IS
+    '#1683: version of the permitted entry/close window contract.';
+COMMENT ON COLUMN winner_firm_scores.early_closes_version IS
+    '#1683: version of the early-close schedule used by the simulation.';
+COMMENT ON COLUMN winner_firm_scores.evaluation_expiry_version IS
+    '#1683: version of the evaluation-expiry rule contract.';
+COMMENT ON COLUMN winner_firm_scores.evaluation_expiry_days IS
+    '#1683: evaluation expiry days used by the simulation.';
+COMMENT ON COLUMN winner_firm_scores.payout_qualifying_rule_version IS
+    '#1683: version of the payout qualifying-day rule contract.';
+COMMENT ON COLUMN winner_firm_scores.payout_qualifying_days IS
+    '#1683: payout qualifying-day count used by the simulation.';
+COMMENT ON COLUMN winner_firm_scores.payout_min_day_profit IS
+    '#1683: minimum profit per payout qualifying day used by the simulation.';
 
 DO $$
 BEGIN
@@ -89,11 +113,20 @@ WITH live_agg AS (
    WHERE w.status != 'disqualified' AND wfs.firm <> 'apex' AND w.sl_floor_status = 'pass'
      AND w.edge_status IS DISTINCT FROM 'edge_rejected'
      AND w.edge_status IS DISTINCT FROM 'edge_rejected_final'
-     AND wfs.score_version >= 8
+     AND wfs.score_version = 8
+     AND wfs.error_message IS NULL
      AND wfs.session_calendar_id = 'cme-globex'
      AND wfs.session_calendar_version = 'cme-globex-session-v1'
+     AND wfs.simulation_contract_version = 'firm-simulation-v1'
+     AND wfs.entry_window_version = 'apex-entry-window-v1'
+     AND wfs.early_closes_version = 'apex-early-closes-v1'
+     AND wfs.evaluation_expiry_version = 'apex-eval-expiry-v1'
+     AND wfs.evaluation_expiry_days = 30
+     AND wfs.payout_qualifying_rule_version = 'apex-pa-qualifying-day-v1'
+     AND wfs.payout_qualifying_days > 0
+     AND wfs.payout_min_day_profit >= 0
   UNION ALL
-  SELECT w.id AS winner_id, 'apex'::varchar AS firm, w.name AS winner_name, w.strategy_type_id,
+  SELECT w.id AS winner_id, CAST('apex' AS varchar) AS firm, w.name AS winner_name, w.strategy_type_id,
          w.instrument_id, w.winner_mode, w.sl_floor_status, w.edge_status, r.profit_factor, r.max_drawdown,
          w.best_session, w.session_verdict_kind, w.session_grid_version, w.session_oos_pvalue,
          w.oos_trade_count, w.trades_per_tradeable_day, TRUE::boolean AS news_safe,
@@ -126,6 +159,14 @@ WITH live_agg AS (
      AND r.raw_results->'metric_contract'->>'metric_version' = 'session-return-v2'
      AND r.raw_results->'metric_contract'->>'trading_session_calendar_id' = 'cme-globex'
      AND r.raw_results->'metric_contract'->>'trading_session_calendar_version' = 'cme-globex-session-v1'
+     AND r.raw_results->'v5'->'simulation_contract'->>'simulation_contract_version' = 'apex-simulation-v1'
+     AND r.raw_results->'v5'->'simulation_contract'->'entry_window'->>'version' = 'apex-entry-window-v1'
+     AND r.raw_results->'v5'->'simulation_contract'->'entry_window'->>'early_closes_version' = 'apex-early-closes-v1'
+     AND r.raw_results->'v5'->'simulation_contract'->'evaluation_expiry'->>'version' = 'apex-eval-expiry-v1'
+     AND (r.raw_results->'v5'->'simulation_contract'->'evaluation_expiry'->>'days')::integer = 30
+     AND r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'version' = 'apex-pa-qualifying-day-v1'
+     AND (r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'days')::integer > 0
+     AND (r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'minimum_profit')::double precision >= 0
 )
 SELECT winner_id, firm, winner_name, strategy_type_id, instrument_id, winner_mode,
        profit_factor, max_drawdown, best_session, session_verdict_kind, session_grid_version,
@@ -171,11 +212,27 @@ BEGIN
          OR w.metric_version IS DISTINCT FROM 'session-return-v2'
          OR r.raw_results->'metric_contract'->>'trading_session_calendar_id' IS DISTINCT FROM 'cme-globex'
          OR r.raw_results->'metric_contract'->>'trading_session_calendar_version' IS DISTINCT FROM 'cme-globex-session-v1'
+         OR r.raw_results->'v5'->'simulation_contract'->>'simulation_contract_version' IS DISTINCT FROM 'apex-simulation-v1'
+         OR r.raw_results->'v5'->'simulation_contract'->'entry_window'->>'version' IS DISTINCT FROM 'apex-entry-window-v1'
+         OR r.raw_results->'v5'->'simulation_contract'->'entry_window'->>'early_closes_version' IS DISTINCT FROM 'apex-early-closes-v1'
+         OR r.raw_results->'v5'->'simulation_contract'->'evaluation_expiry'->>'version' IS DISTINCT FROM 'apex-eval-expiry-v1'
+         OR (r.raw_results->'v5'->'simulation_contract'->'evaluation_expiry'->>'days')::integer IS DISTINCT FROM 30
+         OR r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'version' IS DISTINCT FROM 'apex-pa-qualifying-day-v1'
+         OR (r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'days')::integer <= 0
          ))
       OR (cl.firm <> 'apex' AND (
-         wfs.score_version < 8 OR wfs.score_version IS NULL
+         wfs.score_version IS DISTINCT FROM 8
+         OR wfs.error_message IS NOT NULL
          OR wfs.session_calendar_id IS DISTINCT FROM 'cme-globex'
          OR wfs.session_calendar_version IS DISTINCT FROM 'cme-globex-session-v1'
+         OR wfs.simulation_contract_version IS DISTINCT FROM 'firm-simulation-v1'
+         OR wfs.entry_window_version IS DISTINCT FROM 'apex-entry-window-v1'
+         OR wfs.early_closes_version IS DISTINCT FROM 'apex-early-closes-v1'
+         OR wfs.evaluation_expiry_version IS DISTINCT FROM 'apex-eval-expiry-v1'
+         OR wfs.evaluation_expiry_days IS DISTINCT FROM 30
+         OR wfs.payout_qualifying_rule_version IS DISTINCT FROM 'apex-pa-qualifying-day-v1'
+         OR wfs.payout_qualifying_days IS NULL OR wfs.payout_qualifying_days <= 0
+         OR wfs.payout_min_day_profit IS NULL OR wfs.payout_min_day_profit < 0
          ));
   IF leaked > 0 THEN
     RAISE EXCEPTION '#1683 self-verify failed — % stale-contract row(s) visible', leaked;

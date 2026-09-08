@@ -1477,6 +1477,14 @@ winner_firm_scores|scored_at|timestamp without time zone
 winner_firm_scores|scoring_duration_ms|integer
 winner_firm_scores|session_calendar_id|text
 winner_firm_scores|session_calendar_version|text
+winner_firm_scores|simulation_contract_version|text
+winner_firm_scores|entry_window_version|text
+winner_firm_scores|early_closes_version|text
+winner_firm_scores|evaluation_expiry_version|text
+winner_firm_scores|evaluation_expiry_days|integer
+winner_firm_scores|payout_qualifying_rule_version|text
+winner_firm_scores|payout_qualifying_days|integer
+winner_firm_scores|payout_min_day_profit|double precision
 winner_firm_scores|winner_id|uuid
 winner_fresh_trades|computed_at|timestamp without time zone
 winner_fresh_trades|data_end|timestamp without time zone
