@@ -435,6 +435,33 @@ def plan_copier_state(
             route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
                                 exclusion.follower, "", "", "")
             diffs.append(CopierRouteDiff(route, "excluded_route_armed", "deliberately excluded follower is armed", "disarm_follower"))
+    exact_known_routes = {
+        (route.master.strip(), route.instrument_root, route.resolved_contract,
+         route.follower.strip().casefold()) for route in desired.routes
+    }
+    exact_known_routes.update(
+        (item.master.strip(), item.instrument_root, item.resolved_contract, item.follower.strip().casefold())
+        for item in desired.exclusions
+    )
+    for tab in tabs:
+        root = symbol_root_from_copier_instrument(tab.instrument)
+        contract = canonical_nt_contract(tab.instrument)
+        if not contract:
+            raise ValueError("observed copier tab has an invalid contract")
+        related_master = any(
+            normalize_account(tab.master) == normalize_account(route.master)
+            for route in desired.routes
+        ) or any(
+            normalize_account(tab.master) == normalize_account(item.master)
+            for item in desired.exclusions
+        )
+        if related_master:
+            continue
+        for follower in tab.followers:
+            identity = (tab.master.strip(), root, contract, follower.account.strip().casefold())
+            if follower.on and identity not in exact_known_routes:
+                route = CopierRoute(tab.master.strip(), root, contract, follower.account.strip(), "", "", "")
+                diffs.append(CopierRouteDiff(route, "orphan_armed_tab", "armed observed follower is outside exact desired topology", "manual_review"))
     return CopierStatePlan(tuple(diffs), desired.exclusions)
 
 

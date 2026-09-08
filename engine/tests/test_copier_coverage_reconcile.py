@@ -363,7 +363,10 @@ def test_plan_reports_exact_route_repair_needed(
         exclusion_evidence(),
     )
     plan = plan_copier_state(desired, observed or [tab(master="Other", instrument="MNQ SEP26")])
-    assert [(item.status, item.action) for item in plan.diffs] == [(expected_status, expected_action)]
+    expected = [(expected_status, expected_action)]
+    if not observed:
+        expected.append(("orphan_armed_tab", "manual_review"))
+    assert [(item.status, item.action) for item in plan.diffs] == expected
 
 
 def test_plan_is_idempotently_converged_after_exact_repair() -> None:
@@ -429,7 +432,20 @@ def test_excluded_route_missing_requires_manual_review() -> None:
     )
     plan = plan_copier_state(desired, [tab(master="Other-Master", instrument="MNQ SEP26")])
     assert [(item.status, item.action) for item in plan.diffs] == [
-        ("excluded_route_missing", "manual_review"),
+        ("excluded_route_missing", "manual_review"), ("orphan_armed_tab", "manual_review"),
+    ]
+
+
+def test_orphan_armed_follower_requires_manual_review() -> None:
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(), exclusion_evidence(),
+    )
+    plan = plan_copier_state(
+        desired,
+        [tab(master="Other-Master", followers=(CopierFollower("UNKNOWN", True),))],
+    )
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("missing_tab", "create_tab"), ("orphan_armed_tab", "manual_review"),
     ]
 
 
