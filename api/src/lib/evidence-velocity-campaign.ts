@@ -178,15 +178,19 @@ export function activationDrillProjection(input: CampaignInput, now: Date, armed
 
   const canary = record(receipt.canary_evidence);
   const canaryRunAt = asDate(canary?.run_at);
-  const canaryAgeHours = canaryRunAt ? (now.getTime() - canaryRunAt.getTime()) / 3_600_000 : null;
+  // This is historical proof of the drill, not today's producer liveness.
+  // The receipt's 90-day window controls expiry; the embedded canary must have
+  // run while authority was enabled, matching the database acceptance contract.
+  const canaryWithinDrill = canaryRunAt !== null
+    && canaryRunAt.getTime() >= enableAt!.getTime()
+    && canaryRunAt.getTime() <= rollbackAt!.getTime();
   const canaryChecks = Array.isArray(canary?.checks)
     ? canary.checks.map(record).filter((entry) => entry?.id === 'canary_expected_commit_and_canary_first_verified') : [];
   const canaryCheck = canaryChecks[0] ?? null;
   const canaryProof = record(canaryCheck?.evidence);
   const canarySubchecks = Array.isArray(canaryProof?.checks) ? canaryProof.checks.map(record) : [];
   const canaryReasons = Array.isArray(canaryProof?.reasons) ? canaryProof.reasons : null;
-  const canaryProven = canary?.status === 'healthy' && canaryAgeHours !== null
-    && canaryAgeHours >= -(MAX_CLOCK_SKEW_MS / 3_600_000) && canaryAgeHours <= MAX_FRESHNESS_HOURS
+  const canaryProven = canary?.status === 'healthy' && canaryWithinDrill
     && canaryChecks.length === 1 && canaryCheck?.ok === true && canaryCheck?.blocking === true
     && canaryProof?.result === 'pass' && !!nullableString(canaryProof?.feature_name)?.trim()
     && /^[0-9a-f]{7,64}$/.test(nullableString(canaryProof?.expected_commit) ?? '')

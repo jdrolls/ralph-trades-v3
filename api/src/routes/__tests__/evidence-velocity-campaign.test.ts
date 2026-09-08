@@ -84,7 +84,7 @@ function validDrillReceipt(overrides: Record<string, unknown> = {}) {
     rollback_transition_mode: 'controller_bounded_write', rollback_previous_enabled: true, rollback_new_enabled: false,
     rollback_transition_actor: 'jdrolls', rollback_transitioned_at: new Date(now.getTime() - 60_000).toISOString(),
     rollback_rolled_back_from: '7', canary_evidence: {
-      id: 42, run_at: now.toISOString(), status: 'healthy', checks: [canaryCheck(true)],
+      id: 42, run_at: new Date(now.getTime() - 90_000).toISOString(), status: 'healthy', checks: [canaryCheck(true)],
     },
     ...overrides,
   };
@@ -955,6 +955,30 @@ describe('#1097 remediation/canary gate reads real evidence and fails closed', (
     expect(body.slo.checks.find((entry: any) => entry.id === 'activation_reversibility_drill_proven')).toMatchObject({ ok: true,
       evidence: { reason: 'ok', proven_stage: 3, armed_stage: 2 } });
     expect(body.slo.alerts).not.toContain('activation_reversibility_unproven');
+  });
+
+  test.each([2, 30, 90, 91])('expires historical drill proof at 90 days, not 26 hours: %s days', async (days) => {
+    setSystemTime(now);
+    try {
+      const receipt = validDrillReceipt();
+      const shift = (value: string) => new Date(new Date(value).getTime() - days * 86_400_000).toISOString();
+      for (const key of ['started_at', 'finished_at', 'enable_transitioned_at', 'rollback_transitioned_at'] as const)
+        receipt[key] = shift(receipt[key]);
+      receipt.canary_evidence.run_at = shift(receipt.canary_evidence.run_at);
+      const body = await campaign(healthyResponses({ activationDrill: [receipt] }));
+      expect(body.activation_readiness.drill).toMatchObject({ ok: days <= 90,
+        reason: days <= 90 ? 'ok' : 'drill_receipt_stale' });
+    } finally { setSystemTime(); }
+  });
+
+  test('rejects canaries outside the enable-to-rollback interval regardless of freshness', async () => {
+    const receipt = validDrillReceipt();
+    for (const run_at of [new Date(now.getTime() - 121_000).toISOString(),
+      new Date(now.getTime() - 59_000).toISOString(), 'invalid']) {
+      const body = await campaign(healthyResponses({ activationDrill: [{ ...receipt,
+        canary_evidence: { ...receipt.canary_evidence, run_at } }] }));
+      expect(body.activation_readiness.drill).toMatchObject({ ok: false, reason: 'drill_canary_execution_unproven' });
+    }
   });
 
   test('fails closed for stale, unreverted, under-proven, and future drill receipts', async () => {
