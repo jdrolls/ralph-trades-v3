@@ -54,18 +54,22 @@ def events_and_fills():
     return event,fill
 
 
+def with_filled(events):
+    return [*events,*[{**e,'order_state':'Filled','nt_time':e['nt_time']+timedelta(milliseconds=10)}
+                      for e in events if e['order_state']=='Accepted']]
+
 def dispatch_window():
     stamp=datetime(2026,9,8,16,tzinfo=timezone.utc)
     return dict(started_at=stamp-timedelta(seconds=1),completed_at=stamp+timedelta(seconds=1))
 
 def test_capacity_requires_native_correlated_entry_not_webhook_ack():
     event,fill=events_and_fills()
-    assert probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])['fill_latency_ms']==50
+    assert probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[fill])['fill_latency_ms']==50
     for ev,fs in [([],[]),([event],[]),([event],[fill,fill]),([{**event,'nt_time':event['nt_time']-timedelta(seconds=3)}],[fill]),
                   ([event],[{**fill,'account':'SimCT-Master'}]),([event],[{**fill,'quantity':2}]),
                   ([event],[{**fill,'nt_time':event['nt_time']+timedelta(seconds=3)}]),
                   ([event],[{**fill,'nt_time':event['nt_time']-timedelta(seconds=1)}])]:
-        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',ev,fs)
+        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled(ev),fs)
 
 
 def test_scope_does_not_include_other_account_or_instrument():
@@ -77,7 +81,7 @@ def test_scope_does_not_include_other_account_or_instrument():
 
 def test_native_protective_oco_and_prices_are_required():
     event,fill=events_and_fills()
-    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])
+    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[fill])
     child={**event,'order_action':'Sell','quantity':1,'nt_time':fill['nt_time'], 'oco_id':'oco'}
     tp={**child,'id':2,'order_id':'tp','order_type':'Limit','limit_price':6502.5}
     sl={**child,'id':3,'order_id':'sl','order_type':'StopMarket','stop_price':6497.5}
@@ -137,7 +141,7 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
                 if fault!='missing_native':
                     event,fill=events_and_fills();event.update(account=a,order_name=kw['order_id'],order_id=a,id=len(events)+1)
                     fill.update(account=a,order_id=a,id=len(fills)+1)
-                    events.append(event);fills.append(fill)
+                    events.extend(with_filled([event]));fills.append(fill)
                     for typ,price in [('Limit',6502.5),('StopMarket',6497.5)]:
                         events.append({**event,'id':len(events)+1,'order_id':a+typ,'order_action':'Sell',
                                        'order_type':typ,'oco_id':a+'oco','nt_time':fill['nt_time'],
@@ -170,9 +174,9 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
 def test_postgres_numeric_entry_price_is_supported_and_nonfinite_is_rejected():
     from decimal import Decimal
     event,fill=events_and_fills()
-    assert probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[{**fill,'price':Decimal('6500.25')}])['price']==6500.25
+    assert probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[{**fill,'price':Decimal('6500.25')}])['price']==6500.25
     for price in [True,'6500',None,Decimal('NaN'),float('inf'),-1]:
-        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[{**fill,'price':price}])
+        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[{**fill,'price':price}])
 
 
 def test_actual_trader_sends_scoped_bracket_and_close(monkeypatch):
@@ -209,10 +213,25 @@ def test_named_contract_and_empty_order_name_still_require_one_native_entry():
     event,fill=events_and_fills()
     event={**event,'order_name':''}
     fill={**fill,'instrument':'MES SEP26'}
-    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])
+    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[fill])
     assert entry['execution_row_id']==10
     assert entry['identity_basis']=='exclusive_account_contract_native_dispatch_window'
     assert probe.broker_scope([dict(account='SimRalph-2',instrument='MES SEP26')],{'SimRalph-2'},'MES 09-26')
-    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event,{**event,'order_id':'other'}],[fill])
+    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event,{**event,'order_id':'other'}]),[fill])
     with pytest.raises(probe.Refusal):probe.broker_scope([dict(account='SimRalph-2',instrument='MES')],{'SimRalph-2'},'MES 09-26')
-    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[{**fill,'instrument':'MES DEC26'}])
+    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[{**fill,'instrument':'MES DEC26'}])
+
+
+def test_protective_chronology_uses_native_order_filled_event():
+    event,fill=events_and_fills()
+    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',with_filled([event]),[fill])
+    # Order filled at +10ms, protective initialization +30ms, execution callback
+    # timestamp +50ms. The real probe observed the same callback ordering.
+    child={**event,'order_action':'Sell','quantity':1,'nt_time':event['nt_time']+timedelta(milliseconds=30),'oco_id':'oco'}
+    tp={**child,'id':2,'order_id':'tp','order_type':'Limit','limit_price':6502.5}
+    sl={**child,'id':3,'order_id':'sl','order_type':'StopMarket','stop_price':6497.5}
+    assert probe.protective_evidence(entry,'MES 09-26',[tp,sl])
+    with pytest.raises(probe.Refusal):probe.protective_evidence(entry,'MES 09-26',[{**tp,'nt_time':event['nt_time']},sl])
+    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])
+    bad=[event,{**event,'order_state':'Filled','nt_time':event['nt_time']-timedelta(milliseconds=1)}]
+    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',bad,[fill])

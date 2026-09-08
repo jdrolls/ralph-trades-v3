@@ -120,6 +120,13 @@ def entry_evidence(account, dispatch, contract, events, fills):
     require(len(ids) == 1 and all(ids), 'missing or ambiguous native entry acceptance')
     entry = min(accepted, key=lambda e: e['nt_time'])
     require(started <= entry['nt_time'] <= completed + timedelta(seconds=2), 'native acceptance outside dispatch interval')
+    filled_events = [e for e in events if e['account'] == account
+                     and canonical_nt_contract(e['instrument']) == contract
+                     and e['order_id'] == entry['order_id'] and e['order_state'] == 'Filled']
+    require(bool(filled_events) and all(e['quantity'] == 1 and e['order_action'] == 'Buy'
+            and e['order_type'] == 'Market' for e in filled_events), 'missing or malformed native Filled order event')
+    order_filled_at = min(e['nt_time'] for e in filled_events)
+    require(order_filled_at >= entry['nt_time'], 'native Filled order event precedes acceptance')
     native = [f for f in fills if f['account'] == account and canonical_nt_contract(f['instrument']) == contract
               and f['order_id'] == entry['order_id']]
     require(len(native) == 1 and native[0]['quantity'] == 1 and native[0]['side'] == 'Long',
@@ -129,14 +136,17 @@ def entry_evidence(account, dispatch, contract, events, fills):
     price = native[0].get('price')
     require(isinstance(price, (int, float, Decimal)) and not isinstance(price, bool) and math.isfinite(price) and price > 0, 'invalid native entry price')
     return {'account': account, 'identity_basis':'exclusive_account_contract_native_dispatch_window', 'price': float(price), 'order_id': entry['order_id'], 'execution_id': native[0]['execution_id'],
-            'execution_row_id': native[0]['id'], 'filled_at': native[0]['nt_time'], 'fill_latency_ms': latency * 1000}
+            'execution_row_id': native[0]['id'], 'filled_at': native[0]['nt_time'], 'order_filled_at': order_filled_at, 'fill_latency_ms': latency * 1000}
 
 def protective_evidence(entry, contract, events):
     relevant = [e for e in events if e['account'] == entry['account'] and canonical_nt_contract(e['instrument']) == contract]
     require(not any(e['order_state'] == 'Rejected' for e in relevant), 'native order rejection')
     children = [e for e in relevant if e['order_action'] == 'Sell']
+    # Compare OrderUpdate chronology within that stream. The separately exported
+    # execution timestamp may follow protective initialization despite the native
+    # order already being Filled; do not confuse callback timestamps with causality.
     require(all(e['quantity'] == 1 and e.get('order_id') and e.get('oco_id')
-                and e['nt_time'] >= entry['filled_at'] for e in children), 'malformed protective child')
+                and e['nt_time'] >= entry['order_filled_at'] for e in children), 'malformed protective child')
     ids = {e['order_id'] for e in children}
     require(len(ids) == 2, 'expected exactly two native protective orders')
     accepted = []
