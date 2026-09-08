@@ -103,7 +103,7 @@ class FakeGh:
     def __call__(self, args, timeout=None):
         args = list(args)
         self.calls.append(args)
-        head = " ".join(args[:2])
+        head = self._head(args)
         if head in self.fail_on:
             return 1, "", f"simulated failure for {head}"
         if args[:1] == ["--version"]:
@@ -122,6 +122,12 @@ class FakeGh:
     @staticmethod
     def _flag(args, name):
         return args[args.index(name) + 1] if name in args else None
+
+    @staticmethod
+    def _head(args):
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith("/issues"):
+            return "issue create"
+        return " ".join(args[:2])
 
     def _list(self, args):
         search = self._flag(args, "--search")
@@ -154,18 +160,17 @@ class FakeGh:
         return 0, json.dumps(payload), ""
 
     def _create(self, args):
-        body = Path(self._flag(args, "--body-file")).read_text()
-        labels = [args[i + 1] for i, a in enumerate(args) if a == "--label"]
+        payload = json.loads(Path(self._flag(args, "--input")).read_text())
         number = self.next_number
         self.next_number += 1
         self.issues[number] = {
-            "title": self._flag(args, "--title"),
-            "body": body,
-            "labels": labels,
+            "title": payload["title"],
+            "body": payload["body"],
+            "labels": payload["labels"],
             "comments": [],
             "state": "open",
         }
-        return 0, f"https://github.com/jdrolls/ralph-trades-v3/issues/{number}\n", ""
+        return 0, json.dumps({"number": number}), ""
 
     def _comment(self, args):
         number = int(args[2])
@@ -175,7 +180,7 @@ class FakeGh:
         return 0, "", ""
 
     def count(self, head):
-        return sum(1 for call in self.calls if " ".join(call[:2]) == head)
+        return sum(1 for call in self.calls if self._head(call) == head)
 
 
 class GroupingTests(unittest.TestCase):
@@ -634,6 +639,14 @@ class IdempotencyTests(unittest.TestCase):
 
 
 class LimitTests(unittest.TestCase):
+    def test_failed_creates_consume_the_attempt_limit(self):
+        gh = FakeGh(fail_on={"issue create"})
+        items = [candidate(alert_type=f"t{i}") for i in range(7)]
+        with mock.patch.object(rak, "_run_gh", gh):
+            summary, _ = rak.process(items, limit=2, now=NOW)
+        self.assertEqual(2, gh.count("issue create"))
+        self.assertEqual((0, 2, 5), (summary["filed"], summary["errors"], summary["deferred"]))
+
     def test_limit_caps_issues_filed_per_run(self):
         gh = FakeGh()
         items = [candidate(alert_type=f"t{i}", subject_id=str(i), fires=10 - i) for i in range(7)]
@@ -698,6 +711,13 @@ class GrowthCommentTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_filing_errors_fail_the_service_exit_status(self):
+        rows = [fire("engine-stopped", "global", "CRITICAL", d) for d in range(5)]
+        with mock.patch.object(rak, "db_connect", return_value=FakeConn(rows)), \
+             mock.patch.object(rak, "_run_gh", FakeGh(fail_on={"issue create"})), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, rak.main([]))
+
     def test_window_threshold_and_limit_are_flags(self):
         args = rak.build_parser().parse_args(["--window-days", "14", "--threshold", "9", "--limit", "1"])
         self.assertEqual((14, 9, 1), (args.window_days, args.threshold, args.limit))

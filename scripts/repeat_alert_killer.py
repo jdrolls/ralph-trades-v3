@@ -59,9 +59,7 @@ Usage::
     python3 scripts/repeat_alert_killer.py --dry-run          # review first
     python3 scripts/repeat_alert_killer.py --limit 5          # live
 
-Exit: 0 on a completed run (even with non-fatal gh errors — see ``errors=`` in
-the SUMMARY line), 1 when the run could not complete (DB unreachable, missing
-table, or ``gh`` unusable in live mode).
+Exit: 0 on an error-free run; 1 for infrastructure or per-candidate GitHub errors.
 """
 from __future__ import annotations
 
@@ -77,6 +75,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
+
+from alert_triage_github import issue_number as parse_issue_number, post_json
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -785,21 +785,17 @@ def _with_body_file(body: str, build_args) -> tuple[int, str, str]:
 def create_issue(title: str, body: str, labels: Sequence[str], *, repo: str) -> tuple[str, Optional[int]]:
     """File one issue. Returns ``("created", number)`` or ``("error", None)``."""
 
-    def build(path: str) -> list[str]:
-        args = ["issue", "create", "--repo", repo, "--title", title, "--body-file", path]
-        for label in labels:
-            args += ["--label", label]
-        return args
-
-    code, stdout, stderr = _with_body_file(body, build)
+    code, stdout, stderr = post_json(
+        _run_gh, f"repos/{repo}/issues", {"title": title, "body": body, "labels": list(labels)},
+    )
     if code != 0:
         _warn(f"issue create failed for {title!r}: {stderr.strip() or f'exit {code}'}")
         return "error", None
-    match = re.search(r"/issues/(\d+)", stdout or "")
-    if match:
-        return "created", int(match.group(1))
-    _warn(f"issue create returned no issue number for {title!r}: {stdout.strip()}")
-    return "created", None
+    try:
+        return "created", parse_issue_number(stdout)
+    except (ValueError, TypeError):
+        _warn("issue create returned an invalid issue number; verify markers before retrying")
+        return "error", None
 
 
 def comment_issue(number: int, body: str, *, repo: str) -> str:
@@ -844,6 +840,7 @@ def process(
     index: Optional[Mapping[str, int]] = load_marker_index(repo) if candidates else {}
     lines: list[str] = []
     filed = 0
+    create_attempts = 0
     commented = 0
     existing = 0
     deferred = 0
@@ -925,7 +922,7 @@ def process(
             continue
 
         # status == "absent" → candidate for a NEW issue, under the run cap.
-        if filed >= int(limit):
+        if create_attempts >= int(limit):
             deferred += 1
             lines.append(
                 f"DEFERRED type={candidate.alert_type} subject={candidate.subject_id} "
@@ -939,6 +936,9 @@ def process(
             max_fires_per_minute=max_fires_per_minute, min_distinct_days=min_distinct_days,
         )
         labels = issue_labels(candidate)
+        # A failed/ambiguous HTTP response still consumes an attempt. Otherwise
+        # a scoped-auth failure retries the entire backlog despite --limit.
+        create_attempts += 1
 
         if dry_run:
             filed += 1
@@ -1129,7 +1129,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "max_fires_per_minute": grouping_stats.max_fires_per_minute,
         })
         print(json.dumps(summary, default=str))
-    return 0
+    return 1 if summary["errors"] else 0
 
 
 if __name__ == "__main__":

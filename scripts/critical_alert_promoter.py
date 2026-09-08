@@ -89,6 +89,8 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from urllib.parse import quote
 
+from alert_triage_github import issue_number as parse_issue_number, post_json
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
 ENGINE_DIR = REPO_ROOT / "engine"
@@ -595,16 +597,16 @@ class GitHubClient:
         return [str(c.get("body") or "") for c in (data.get("comments") or [])]
 
     def create_issue(self, title: str, body: str, labels: Sequence) -> Optional[int]:
-        args = ["issue", "create", "--repo", self.repo, "--title", title, "--body", body]
-        for label in labels:
-            args += ["--label", label]
-        out = self._run(args).strip()
-        # `gh issue create` prints the new issue URL.
-        tail = out.rstrip("/").rsplit("/", 1)[-1] if out else ""
-        return int(tail) if tail.isdigit() else None
+        out = post_json(self._run, f"repos/{self.repo}/issues", {
+            "title": title, "body": body, "labels": list(labels),
+        })
+        try:
+            return parse_issue_number(out)
+        except (ValueError, TypeError) as exc:
+            raise GitHubError("issue create returned an invalid issue number; verify markers before retrying") from exc
 
     def add_comment(self, number: int, body: str) -> None:
-        self._run(["issue", "comment", str(number), "--repo", self.repo, "--body", body])
+        post_json(self._run, f"repos/{self.repo}/issues/{number}/comments", {"body": body})
 
 
 def find_issue_with_marker(issues: Sequence, marker: str) -> Optional[int]:
@@ -806,6 +808,7 @@ def run(
             writes += 1
             continue
 
+        writes += 1  # Failed or ambiguous requests consume the write-attempt cap too.
         try:
             if plan.action == ACTION_FILE:
                 number = github.create_issue(
@@ -831,8 +834,6 @@ def run(
             summary.errors += 1
             _warn(f"{candidate.key}: gh write failed ({exc})")
             continue
-
-        writes += 1
 
     return summary
 
