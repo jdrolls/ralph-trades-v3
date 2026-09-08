@@ -53,3 +53,16 @@ successful installation. Inspect an incomplete installation explicitly; do not
 remove existing data or silently replace its functions to make a retry pass.
 Payload hashing uses PostgreSQL's built-in SHA256 function, so the capability
 registry's protected pgcrypto schema does not break receipt publication.
+
+## Recorded unresolved lifecycle fixture
+
+`scripts/__tests__/fixtures/nt_lifecycle_cancel_pending_anonymized.json` is an
+anonymized, read-only CrossTrade lifecycle response captured during operational
+inspection on 2026-09-08 at approximately 23:07 UTC. Account, native order,
+OCO, and price identifiers were anonymized; the fixture preserves the response
+shape, numeric epoch, ISO timestamp precision, `order_update` source, and
+`CancelPending` state. The response has `originalOrderId: null`, so it does not
+prove correlation to any Ralph admission and remains unresolved. `CancelPending`
+is not a terminal state accepted by the verifier. The fixture is evidence of a
+broker lifecycle observation only; it is not evidence that an order was
+cancelled, that an account is flat, or that copier exclusions are intentional.

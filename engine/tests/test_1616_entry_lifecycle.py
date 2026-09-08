@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +18,26 @@ def _payload(**event):
         "originalOrderId": "ralph-marker-1", "orderId": "native-7", "instrument": "ES 09-26", "orderAction": "buy",
             "quantity": 2, "filled": 2, "timestamp": "2026-09-08T20:00:00Z", "epoch": 1788897600000.0, **event}],
     }
+
+
+def test_recorded_cancel_pending_fixture_remains_unresolved():
+    fixture = json.loads((Path(__file__).resolve().parents[2] /
+                          "scripts/__tests__/fixtures/nt_lifecycle_cancel_pending_anonymized.json").read_text())
+    assert fixture["events"][0]["orderState"] == "CancelPending"
+    assert fixture["events"][0]["source"] == "order_update"
+    # Bind the fixture to a hypothetical marker only for this assertion. The
+    # captured response itself has originalOrderId=null and cannot be correlated.
+    payload = dict(fixture)
+    payload["originalOrderId"] = "captured-marker"
+    event = dict(payload["events"][0])
+    event["originalOrderId"] = "captured-marker"
+    payload["events"] = [event]
+    context = AdmissionContext(
+        "captured-dispatch", "ANON-ACCOUNT", "ES 09-26", "Buy", 1,
+        "captured-marker", datetime(2026, 8, 31, 12, 0, tzinfo=timezone.utc),
+    )
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(context, payload, observed_at=datetime(2026, 9, 8, 23, 7, tzinfo=timezone.utc))
 
 
 def test_api_received_and_sent_are_unresolved():
