@@ -4,6 +4,9 @@ on:
     paths:
       - 'scripts/campaign_capacity_probe.py'
       - 'scripts/copier_coverage_reconcile.py'
+      - 'scripts/copier_repair_preconditions.py'
+      - 'scripts/__tests__/test_copier_repair_preconditions.py'
+      - 'engine/tests/test_copier_coverage_reconcile.py'
       - 'engine/src/crosstrade/trading.py'
       - 'engine/src/crosstrade/client.py'
       - 'engine/src/live/stale_tick_detector.py'
@@ -16,6 +19,9 @@ on:
     paths:
       - 'scripts/campaign_capacity_probe.py'
       - 'scripts/copier_coverage_reconcile.py'
+      - 'scripts/copier_repair_preconditions.py'
+      - 'scripts/__tests__/test_copier_repair_preconditions.py'
+      - 'engine/tests/test_copier_coverage_reconcile.py'
       - 'engine/src/crosstrade/trading.py'
       - 'engine/src/crosstrade/client.py'
       - 'engine/src/live/stale_tick_detector.py'
@@ -39,3 +45,5 @@ jobs:
         run: python -m pytest -q scripts/__tests__/test_campaign_capacity_probe.py
       - name: Verify database assignment guard and concurrent lease acquisition
         run: bash scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh
+      - name: Verify copier topology and signed repair preconditions
+        run: PYTHONPATH=engine:scripts python -m pytest -q scripts/__tests__/test_copier_repair_preconditions.py engine/tests/test_copier_coverage_reconcile.py

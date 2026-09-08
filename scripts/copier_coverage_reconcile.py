@@ -173,9 +173,11 @@ def _is_on(value: Optional[str]) -> bool:
     return isinstance(value, str) and value.strip().lower() == _TRUE
 
 
-_ELIGIBLE_PFA_STATUSES = frozenset({
-    "eval", "eval_passed", "pa_pending", "pa_active", "funded", "payout_received",
-})
+# Keep this exact four-status universe aligned with ``load_db_state``'s SQL
+# predicate.  The planner is a money-path preflight: statuses not returned by
+# the authoritative loader must fail closed rather than broaden eligibility in
+# Python (notably pa_pending/payout_received are not currently copier seats).
+_ELIGIBLE_PFA_STATUSES = frozenset({"eval", "eval_passed", "pa_active", "funded"})
 _ELIGIBLE_EXECUTION_STATUSES = frozenset({"execution_verified", "grandfathered"})
 
 
@@ -248,6 +250,7 @@ def build_desired_state(
 
     routes: list[CopierRoute] = []
     route_keys: set[tuple[str, str, str, str]] = set()
+    matched_exclusion_keys: set[tuple[str, str, str, str]] = set()
     for seat in seats:
         if not isinstance(seat, Seat):
             raise ValueError("desired-state input contains a malformed seat")
@@ -295,8 +298,15 @@ def build_desired_state(
             raise ValueError(f"duplicate desired copier route for {route.key}")
         route_keys.add(route.key)
         if route.key in exclusion_keys:
+            matched_exclusion_keys.add(route.key)
             continue
         routes.append(route)
+    if len(matched_exclusion_keys) != len(normalized_exclusions):
+        unmatched = [
+            _route_exclusion_key(item) for item in normalized_exclusions
+            if _route_exclusion_key(item) not in matched_exclusion_keys
+        ]
+        raise ValueError(f"deliberate exclusion does not match an eligible seat: {unmatched}")
     return DesiredCopierState(
         tuple(sorted(routes, key=lambda item: item.key)),
         tuple(sorted(normalized_exclusions, key=_route_exclusion_key)),
@@ -448,15 +458,6 @@ def plan_copier_state(
         contract = canonical_nt_contract(tab.instrument)
         if not contract:
             raise ValueError("observed copier tab has an invalid contract")
-        related_master = any(
-            normalize_account(tab.master) == normalize_account(route.master)
-            for route in desired.routes
-        ) or any(
-            normalize_account(tab.master) == normalize_account(item.master)
-            for item in desired.exclusions
-        )
-        if related_master:
-            continue
         for follower in tab.followers:
             identity = (tab.master.strip(), root, contract, follower.account.strip().casefold())
             if follower.on and identity not in exact_known_routes:
