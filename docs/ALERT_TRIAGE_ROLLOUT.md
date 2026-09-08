@@ -15,8 +15,12 @@ Both service definitions require `%h/.config/ralph/alert-triage.env`. Provision
 this host-local file as the `ubuntu` service user with mode `0600`. It contains
 `GH_TOKEN` for a fine-grained token restricted to `jdrolls/ralph-trades-v3`, with
 Issues read/write and metadata read. Never commit the token, print the file,
-or put it in a command argument. This file loads after `engine/.env` so the
-dedicated identity wins; a missing file prevents service execution.
+or put it in a command argument. Between `engine/.env` and the dedicated file,
+the tracked `scripts/alert-triage-defaults.env` clears both GitHub token variables
+and sets both live flags to zero. A missing credential file or an empty/missing
+`GH_TOKEN` prevents service execution; a missing live flag stays dry-run even
+if `engine/.env` has a stale live setting. The pre-start check uses bash's
+builtin `test` so the secret is never expanded into an external command argument.
 
 Keep `REPEAT_ALERT_KILLER_LIVE=0` in that file during the initial unit dry run.
 Pull merged main on `ralph-live`, install R1's tracked service/timer into
@@ -46,7 +50,8 @@ After at least 168 elapsed hours from the first successful R1 live invocation:
    actual candidate list, and select a real overlapping R1 case. Its action
    must be a comment on R1's issue, never a new R2 issue.
 4. Land the R2 activation manifest change through review and the git deploy
-   plane. Set `CRITICAL_ALERT_PROMOTER_LIVE=1` only after the evidence above is
+   plane. Set `CRITICAL_ALERT_PROMOTER_LIVE=1` in the host-local
+   `~/.config/ralph/alert-triage.env` only after the evidence above is
    recorded. Verify two live runs, bounded writes, acknowledged-key skips,
    unique markers, and exactly one critical-note comment on the overlapping
    R1 issue. Classify R2 for history-only timer smoke auditing when arming it.

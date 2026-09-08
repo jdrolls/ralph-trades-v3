@@ -13,7 +13,10 @@ After=network.target postgresql.service
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+EnvironmentFile=%h/live/ralph-trades-v3/scripts/alert-triage-defaults.env
 EnvironmentFile=%h/.config/ralph/alert-triage.env
+# $$ leaves expansion to bash's builtin test; the secret never enters argv.
+ExecStartPre=/bin/bash -c 'test -n "$$GH_TOKEN"'
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/repeat-alert-killer-wrapper.sh
 # Outer backstop above the wrapper's REPEAT_ALERT_KILLER_TIMEOUT default of
 # 600s, so the wrapper reports a diagnosable exit 124 first.
