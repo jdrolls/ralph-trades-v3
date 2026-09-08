@@ -10,6 +10,7 @@ after the console/RDP continuity proof.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.util
 import json
 import os
@@ -43,12 +44,9 @@ class ScreenshotCapture:
     def __init__(self, interval: float = 1.0, stimulus: str = "rustdesk", startup_timeout: float = 10.0):
         if ImageGrab is None:
             raise RecordingError("Pillow is required for the Windows screenshot backend")
-        try:
-            available = importlib.util.find_spec("pywinauto") is not None
-        except (ImportError, ValueError):
-            available = "pywinauto" in sys.modules
-        if not available:
-            raise RecordingError("pywinauto is required for Windows UI text coverage")
+        required = ("winrt.windows.media.ocr", "winrt.windows.graphics.imaging", "winrt.windows.storage")
+        if any(importlib.util.find_spec(name) is None for name in required):
+            raise RecordingError("Windows OCR projection packages are required for text coverage")
         if not 0.1 <= interval <= 5:
             raise RecordingError("capture interval must be 0.1..5 seconds")
         if stimulus not in ("rustdesk", "rdp"):
@@ -94,6 +92,8 @@ class _ScreenshotHandle:
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._desktop = None
+        self._ocr_engine = None
+        self._ocr_loop = None
         self._thread: threading.Thread | None = None
         self._frame_count = 0
         self._thread = threading.Thread(target=self._capture_loop, name="console-drill-capture", daemon=True)
@@ -113,17 +113,22 @@ class _ScreenshotHandle:
         image = ImageGrab.grab(all_screens=True)
         if self._stop.is_set():
             raise RecordingError("desktop capture cancelled")
-        text = self._capture_ui_text()
-        if SENSITIVE.search(text):
-            raise RecordingError("UI text secret detector matched raw desktop text")
-        if self._stop.is_set():
-            raise RecordingError("desktop capture cancelled")
         with self._frame_lock:
             frame_number = self._frame_count
         frame = self.frames_dir / (f"{frame_number:06d}.png")
         temporary = self.frames_dir / (f".{frame_number:06d}.tmp")
         image.save(temporary, format="PNG")
         os.replace(temporary, frame)
+        try:
+            text = self._capture_ui_text(image)
+            if SENSITIVE.search(text):
+                raise RecordingError("UI text secret detector matched raw desktop text")
+        except Exception:
+            frame.unlink(missing_ok=True)
+            raise
+        if self._stop.is_set():
+            frame.unlink(missing_ok=True)
+            raise RecordingError("desktop capture cancelled")
         # The .capture file is a bounded, append-only frame archive.  Each
         # record is length-prefixed so the evidence consumer can enumerate
         # every genuine frame without treating a concatenated PNG as one file.
@@ -139,29 +144,37 @@ class _ScreenshotHandle:
             self._frame_count += 1
             self._last_success = time.monotonic()
 
-    def _capture_ui_text(self) -> str:
-        # UI Automation is the provisioned Windows-native text backend.  It
-        # reports actual visible controls; there is no placeholder text path.
-        values = []
-        for window in self._desktop.windows():
-            if not window.is_visible():
-                continue
-            values.append(window.window_text())
-            for child in window.descendants():
-                if child.is_visible():
-                    values.append(child.window_text())
-        text = "\n".join(value.strip() for value in values if isinstance(value, str) and value.strip())
-        if not text.strip():
-            raise RecordingError("Windows UI text coverage is empty")
-        return text + "\n"
+    async def _ocr_frame(self, image) -> str:
+        from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+        if image.width <= 0 or image.height <= 0 or image.width * image.height > 40_000_000:
+            raise RecordingError("desktop frame dimensions are unsafe")
+        bitmap = SoftwareBitmap.create_copy_from_buffer(
+            image.convert("RGBA").tobytes(), BitmapPixelFormat.RGBA8, image.width, image.height
+        )
+        try:
+            result = await self._ocr_engine.recognize_async(bitmap)
+            return result.text
+        finally:
+            bitmap.close()
+
+    def _capture_ui_text(self, image) -> str:
+        # Windows OCR runs on the exact pixels committed for this sample.
+        # The projection and OCR engine are created only in the capture worker.
+        text = self._ocr_loop.run_until_complete(
+            asyncio.wait_for(self._ocr_frame(image), timeout=self.startup_timeout)
+        )
+        if not isinstance(text, str) or not text.strip():
+            raise RecordingError("Windows OCR coverage is empty")
+        return text.strip() + "\n"
 
     def _capture_loop(self):
-        comtypes = None
         try:
-            import comtypes
-            comtypes.CoInitialize()
-            from pywinauto import Desktop
-            self._desktop = Desktop(backend="uia")
+            from winrt.windows.media.ocr import OcrEngine
+            self._ocr_engine = OcrEngine.try_create_from_user_profile_languages()
+            if self._ocr_engine is None:
+                raise RecordingError("Windows OCR engine unavailable")
+            self._ocr_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._ocr_loop)
             self._write()
             self._ready.set()
             while not self._stop.wait(self.interval):
@@ -176,9 +189,10 @@ class _ScreenshotHandle:
                 self._alive = False
             self._ready.set()
         finally:
-            self._desktop = None
-            if comtypes is not None:
-                comtypes.CoUninitialize()
+            if self._ocr_loop is not None:
+                self._ocr_loop.close()
+            self._ocr_loop = None
+            self._ocr_engine = None
 
     def is_alive(self):
         with self._frame_lock:

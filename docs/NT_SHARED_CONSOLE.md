@@ -131,7 +131,7 @@ Human takeover is authenticated keyboard or mouse input through a macOS or iPhon
 
 ## Bounded console recovery drill helper (#1631)
 
-`scripts/ninjatrader-console/nt_recovery_drill.py` is an operator-invoked diagnostic. It does not transfer sessions, restart applications, or enable production UI automation. Stage it with the reviewed lease and recorder artifacts only after merge and provenance verification. The host must already have Pillow and pywinauto installed in the monitor's absolute Python environment.
+`scripts/ninjatrader-console/nt_recovery_drill.py` is an operator-invoked diagnostic. It does not transfer sessions, restart applications, or enable production UI automation. Stage it with the reviewed lease and recorder artifacts only after merge and provenance verification. The host must already have Pillow and the pinned pywinrt 3.2.1 projections for `Windows.Foundation`, `Windows.Foundation.Collections`, `Windows.Globalization`, `Windows.Media.Ocr`, and `Windows.Graphics.Imaging` installed in the monitor's absolute Python environment. OCR runs on the exact captured pixels and fails closed on unavailable or empty output.
 
 Run `preflight` inside the authenticated interactive session to report console readiness, active RDP, and lease availability. After the guarded same-session handoff and visible Control Center proof, run `recover-ready`; its input-settle delay does not bypass any readiness probe. Control Center identification checks the anchored `Control Center` title, verifies that its owning executable is `NinjaTrader.exe`, and retains visibility, active-console session, and inactive-RDP checks.
 

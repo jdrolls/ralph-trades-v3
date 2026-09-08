@@ -13,6 +13,16 @@ from nt_ui_lease import HUMAN_OWNED, LeaseError
 import nt_recovery_drill
 
 
+def native_capture_test_stubs(monkeypatch, text="NinjaTrader Control Center"):
+    monkeypatch.setattr(nt_recovery_drill.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(nt_recovery_drill._ScreenshotHandle, "_capture_ui_text", lambda _self, _image: text + "\n")
+    ocr = SimpleNamespace(try_create_from_user_profile_languages=lambda: object())
+    for name, module in (("winrt", SimpleNamespace()), ("winrt.windows", SimpleNamespace()),
+                         ("winrt.windows.media", SimpleNamespace()),
+                         ("winrt.windows.media.ocr", SimpleNamespace(OcrEngine=ocr))):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
 class FakeLease:
     def __init__(self, states):
         self.states = iter(states)
@@ -73,6 +83,7 @@ def test_reacquisition_probe_error_is_not_ownership_refusal():
 
 
 def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch)
     class Image:
         def save(self, path, format=None):
             pathlib.Path(path).write_bytes(b"real-frame")
@@ -92,6 +103,7 @@ def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monk
 
 
 def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch, "password: leaked")
     class Image:
         def save(self, path, format=None): pathlib.Path(path).write_bytes(b"real-frame")
     class Window:
@@ -107,6 +119,7 @@ def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
 
 
 def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch)
     entered = threading.Event()
     release = threading.Event()
     class Image:
@@ -134,6 +147,7 @@ def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypat
 
 
 def test_requested_stop_during_next_frame_is_not_capture_failure(tmp_path, monkeypatch):
+    native_capture_test_stubs(monkeypatch)
     entered, release = threading.Event(), threading.Event()
     calls = []
     class Image:
