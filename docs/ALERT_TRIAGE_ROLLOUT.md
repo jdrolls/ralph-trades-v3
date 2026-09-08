@@ -9,6 +9,15 @@ R1 recognizes both routines' issue markers: if R2 files a one-off CRITICAL
 before it becomes chronic, R1 reuses that issue. Where both issue markers
 already exist, R1's issue takes precedence regardless of listing order.
 
+Creation uses `gh api` against the REST issues endpoint. The host's older
+`gh issue create` queries `defaultBranchRef` and fails with an Issues-only
+credential even though issue reads and comments succeed. Keep the credential
+scoped; do not add Contents access to accommodate that CLI implementation.
+JSON request bodies use owner-only temporary files and never appear in argv.
+Failed or ambiguous create requests consume R1's attempt cap, and any reported
+GitHub error makes its process exit nonzero. R2 also counts failed writes
+against its write-attempt cap.
+
 ## Credential and activation
 
 Both service definitions require `%h/.config/ralph/alert-triage.env`. Provision

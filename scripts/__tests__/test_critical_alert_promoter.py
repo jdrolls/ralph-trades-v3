@@ -765,6 +765,20 @@ class RepeatAlertKillerContractTests(unittest.TestCase):
 
 
 class GhFailureTests(unittest.TestCase):
+    def test_failed_create_consumes_the_write_attempt_limit(self):
+        class Broken(FakeGitHub):
+            attempts = 0
+
+            def create_issue(self, title, body, labels):
+                self.attempts += 1
+                raise cap.GitHubError("scoped credential rejected")
+
+        conn = FakeConn(rows=[fire("type-0", "s0"), fire("type-1", "s1")])
+        github = Broken()
+        summary = cap.run(conn, github, now=NOW, limit=1)
+        self.assertEqual(1, github.attempts)
+        self.assertEqual((0, 1, 1), (summary.filed, summary.errors, summary.deferred_by_limit))
+
     def test_a_failed_create_does_not_abort_the_run(self):
         class Flaky(FakeGitHub):
             def create_issue(self, title, body, labels):
