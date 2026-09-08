@@ -48,6 +48,18 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _market_session_state(now: datetime) -> str:
+    """Return the repository calendar result, preserving unknown as fail-closed."""
+    try:
+        from zoneinfo import ZoneInfo
+        from src.live.session import cme_globex_open
+        et = now.astimezone(ZoneInfo("America/New_York"))
+        result = cme_globex_open(et)
+    except (ImportError, ModuleNotFoundError, TypeError, ValueError, AttributeError):
+        return "unknown"
+    return "open" if type(result) is bool and result else "closed" if result is False else "unknown"
+
+
 def _addon_probe() -> dict[str, Any]:
     """Run the fixed deployed read-only probe and parse only its JSON object."""
     try:
@@ -121,7 +133,13 @@ def _heartbeat_evidence(connection: Any, *, now: datetime, expected_contracts: t
         by_contract[contract] = {"instrument": instrument, "contract": contract, "provider": provider, "source": HEARTBEAT_SOURCE, "state": state,
                          "tick_age_seconds": round(age, 3), "received_age_seconds": round(received_age, 3)}
     for contract in expected_contracts:
-        evidence.append(by_contract.get(contract, {"contract": contract, "state": "missing"}))
+        item = by_contract.get(contract, {"contract": contract, "state": "missing"})
+        if item["state"] in {"missing", "stale"}:
+            session = _market_session_state(now)
+            item = dict(item, session_state=session)
+            if session == "closed":
+                item["state"] = "deferred"
+        evidence.append(item)
     return tuple(evidence)
 
 
@@ -171,7 +189,7 @@ def run_preflight(*, addon: dict[str, Any], broker_reader: Any,
     if not heartbeat_rows:
         assertions["exact_feed_heartbeat"] = "unknown"
         blockers.append(Blocker("heartbeat_missing", "unknown", "no exact-contract heartbeat rows"))
-    elif all(row.get("state") == "fresh" for row in heartbeat_rows):
+    elif all(row.get("state") in {"fresh", "deferred"} for row in heartbeat_rows):
         assertions["exact_feed_heartbeat"] = "pass"
     else:
         assertions["exact_feed_heartbeat"] = "unknown"

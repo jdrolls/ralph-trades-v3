@@ -140,6 +140,16 @@ def test_global_reader_accepts_only_strict_empty_global_lists():
     assert evidence.working_orders_clear
 
 
+def test_global_reader_treats_cancel_pending_as_present_working_evidence():
+    reader = CrossTradeGlobalEvidenceReader(
+        Broker(orders=[{"account": "Sim", "instrument": "NQ SEP26", "orderState": "CancelPending"}]),
+        process_probe=lambda: True,
+    )
+    evidence = reader.read()
+    assert not evidence.working_orders_clear
+    assert len(evidence.working_orders) == 1
+
+
 def test_global_reader_distinguishes_absent_nt_from_degraded_broker():
     with pytest.raises(NinjaTraderProcessAbsent):
         CrossTradeGlobalEvidenceReader(Broker(), process_probe=lambda: False).read()

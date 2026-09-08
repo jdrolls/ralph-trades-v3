@@ -87,6 +87,7 @@ class CrossTradeGlobalEvidenceReader:
                         "partfilled", "cancelpending", "cancelsubmitted",
                         "changepending", "changesubmitted", "triggerpending",
                         "initialized",
+                        "cancel pending",
                     }):
                 raise CrossTradeReadDegraded("CrossTrade returned an invalid working-order row")
         # Preserve the start timestamp: completion of the slower endpoint
