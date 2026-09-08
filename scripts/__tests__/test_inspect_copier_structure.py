@@ -50,7 +50,10 @@ def test_structure_bounds_and_redaction():
     assert valid['nodes'][0]['automation_id'] == 'CopierRoot'
     assert valid['nodes'][0]['class_name'] == 'ControlCenter'
     assert valid['nodes'][0]['bounds']['width'] == 800
-    for mutation in ('foreign', 'depth', 'parent', 'count', 'secret', 'password', 'selector', 'bounds'):
+    offscreen = report()
+    offscreen['nodes'][0]['bounds'] = None
+    assert inspector.validate(json.dumps(offscreen).encode(), *IDENTITY)['nodes'][0]['bounds'] is None
+    for mutation in ('foreign', 'depth', 'parent', 'count', 'secret', 'password', 'selector', 'bounds', 'nonfinite'):
         data = report()
         if mutation == 'foreign': data['nodes'][0]['process_id'] = 99
         if mutation == 'depth': data['nodes'][0]['depth'] = 17
@@ -60,6 +63,7 @@ def test_structure_bounds_and_redaction():
         if mutation == 'password': data['nodes'][0]['password'] = True
         if mutation == 'selector': data['nodes'][0]['automation_id'] = 'button with spaces'
         if mutation == 'bounds': data['nodes'][0]['bounds']['width'] = 10001
+        if mutation == 'nonfinite': data['nodes'][0]['bounds']['width'] = float('inf')
         with pytest.raises(ValueError):
             inspector.validate(json.dumps(data).encode(), *IDENTITY)
     with pytest.raises(ValueError):

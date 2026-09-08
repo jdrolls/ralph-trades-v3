@@ -102,11 +102,12 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             elif value is not None and (not isinstance(value, str) or not SAFE_IDENTIFIER.fullmatch(value)):
                 raise ValueError('unsafe stable selector')
         bounds = node['bounds']
-        if (type(bounds) is not dict or set(bounds) != {'x', 'y', 'width', 'height'}
+        if (bounds is not None and
+                (type(bounds) is not dict or set(bounds) != {'x', 'y', 'width', 'height'}
                 or any(type(bounds[key]) not in (int, float) or not math.isfinite(bounds[key])
                        for key in bounds)
                 or not -10000 <= bounds['x'] <= 10000 or not -10000 <= bounds['y'] <= 10000
-                or not 1 <= bounds['width'] <= 10000 or not 1 <= bounds['height'] <= 10000):
+                or not 1 <= bounds['width'] <= 10000 or not 1 <= bounds['height'] <= 10000)):
             raise ValueError('invalid screen bounds')
         if not isinstance(node['control_type'], str) or not re.fullmatch(r'ControlType\.[A-Za-z]{1,40}', node['control_type']):
             raise ValueError('invalid control type')

@@ -25,12 +25,16 @@ partial evidence. No child process is detached.
 Machine-readable output must be consumed through a private pipe by the evidence
 collector and, if retained, stored under that collector's existing private ACL.
 Terminal output is refused. There is no raw UI text artifact: password metadata
-is omitted; other names, automation IDs and classes become HMAC tokens using a
-new random key for each capture, which is never emitted. Only fixed public labels
+is omitted; unknown names become HMAC tokens using a new random key for each
+capture, which is never emitted. Safe identifier-shaped AutomationId and
+ClassName values are retained as bounded selector metadata; arbitrary values are
+omitted. Only fixed public labels
 (`Apex Copier`, `Apex Trade Copier`, `Control Center`, `ON`, `OFF`) remain readable.
-Text/value patterns are not queried. Tokens cannot identify accounts or be used
-as selectors across captures; subsequent selector verification must correlate
-structural/pattern evidence with an attended view. No credentials, account names,
+Text/value patterns are not queried. Name tokens cannot identify accounts or be
+used as selectors across captures; subsequent selector verification must
+correlate structural/pattern evidence with an attended view. Bounds are finite
+screen-correlation hints only; null bounds represent offscreen or empty controls
+and are never click authorization. No credentials, account names,
 window titles from other applications, or screenshots are collected here.
 
 A successful result says `discovery_only` and `authoritative_topology: false`.

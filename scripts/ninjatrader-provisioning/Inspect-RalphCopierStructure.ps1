@@ -28,6 +28,8 @@ try {
     # No text/value extraction: unknown names remain per-capture HMAC tokens.
     # AutomationId/ClassName are retained only when they are safe stable
     # identifiers, never arbitrary UI text. Password controls expose neither.
+    # Bounds are correlation hints only; null means offscreen/empty and is not
+    # actionable for clicking.
     $hmac = New-Object System.Security.Cryptography.HMACSHA256
     function Token([string]$Value) {
         if ($Value.Length -gt 256) { throw 'text_bound_exceeded' }
@@ -41,8 +43,9 @@ try {
     function SafeBounds($Rect) {
         $values=@([double]$Rect.X,[double]$Rect.Y,[double]$Rect.Width,[double]$Rect.Height)
         if ($values | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) }) { throw 'invalid_screen_bounds' }
+        if ($values[2] -le 0 -or $values[3] -le 0) { return $null }
         if ($values[0] -lt -10000 -or $values[0] -gt 10000 -or $values[1] -lt -10000 -or $values[1] -gt 10000 -or
-            $values[2] -lt 1 -or $values[2] -gt 10000 -or $values[3] -lt 1 -or $values[3] -gt 10000) { throw 'invalid_screen_bounds' }
+            $values[2] -gt 10000 -or $values[3] -gt 10000) { throw 'invalid_screen_bounds' }
         return [ordered]@{x=$values[0]; y=$values[1]; width=$values[2]; height=$values[3]}
     }
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -73,7 +76,7 @@ try {
             $automationId = SafeIdentifier $current.AutomationId
             $className = SafeIdentifier $current.ClassName
         }
-        $bounds = SafeBounds $current.BoundingRectangle
+        $bounds = if ([bool]$current.IsOffscreen) { $null } else { SafeBounds $current.BoundingRectangle }
         $rows.Add([ordered]@{ index=$index; parent=$item.parent; depth=$item.depth;
             process_id=$current.ProcessId; control_type=$current.ControlType.ProgrammaticName;
             known_label=$knownLabel; name_token=$nameToken; automation_id_token=$idToken;
