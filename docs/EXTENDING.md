@@ -704,12 +704,23 @@ Ensure the DataBento client knows how to fetch data for this symbol. Update `ins
 }
 ```
 
+### Step 5: Declare the Historical Contract Cycle
+
+If the instrument can be rebuilt from NinjaTrader contract exports, add its
+valid delivery-month set to `_VALID_CONTRACT_MONTHS` in
+`engine/src/data/loader.py` and assign it to the correct versioned roll-boundary
+family there. The loader intentionally fails closed for an undeclared root or
+an invalid delivery month; do not use the generic physical-delivery rule as an
+implicit default. Bump `HISTORICAL_STITCH_POLICY_VERSION` when changing an
+existing boundary or cycle so old and new research datasets remain distinct.
+
 ### Verification Checklist
 
 - [ ] Instrument appears in `SELECT * FROM instruments`
 - [ ] Dashboard shows instrument in dropdown
 - [ ] Backtest can fetch data for this instrument
 - [ ] Heatmap includes new instrument column
+- [ ] Historical contract months and roll-boundary family are explicitly declared
 
 ### Automatic Exploration (V3.14.4)
 

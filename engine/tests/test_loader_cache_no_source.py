@@ -54,9 +54,9 @@ def _write_cache_parquet(nt_dir, symbol, rows=3):
     idx = pd.date_range("2026-06-30 13:30", periods=rows, freq="1min", tz="UTC")
     df = pd.DataFrame(
         {
-            "Open": [1.0] * rows,
-            "High": [1.0] * rows,
-            "Low": [1.0] * rows,
+            "Open": [59.7] * rows,
+            "High": [59.7] * rows,
+            "Low": [59.7] * rows,
             "Close": [59.7] * rows,
             "Volume": [10] * rows,
         },
@@ -87,15 +87,18 @@ def test_no_txt_and_no_cache_returns_empty(tmp_path):
     assert ldr._load_from_nt_exports("MCL").empty
 
 
-def test_corrupt_cache_no_source_returns_empty_not_raise(tmp_path):
-    """A corrupt cache parquet on the no-source path must be swallowed (empty),
-    never raise into the loader."""
+def test_corrupt_cache_no_source_fails_closed(tmp_path):
+    """A present-but-corrupt canonical cache must not fall through to another
+    historical data plane as though the stitched cache were merely absent."""
     nt = tmp_path / "nt_exports"
     cache = nt / "cache"
     cache.mkdir(parents=True)
     (cache / "MCL_stitched.parquet").write_bytes(b"not a parquet")
     ldr = _loader_with_nt_dir(nt)
-    assert ldr._load_from_nt_exports("MCL").empty
+    import pytest
+
+    with pytest.raises(_loader_mod.SourceSnapshotError, match="unreadable stitched cache"):
+        ldr._load_from_nt_exports("MCL")
 
 
 def test_nonexistent_nt_dir_returns_empty(tmp_path):
@@ -115,7 +118,7 @@ def test_txt_source_present_uses_fresh_cache_fast_path(tmp_path):
     nt.mkdir()
     # A .txt source so `matches` is non-empty (content irrelevant on the fast path).
     txt = nt / "MCL_06-26_1min.txt"
-    txt.write_text("20260630 133000;1.0;1.0;1.0;59.7;10\n")
+    txt.write_text("20260630 133000;59.7;59.7;59.7;59.7;10\n")
     _write_cache_parquet(nt, "MCL", rows=5)
     cache_path = nt / "cache" / "MCL_stitched.parquet"
     # Cache strictly newer than the source -> freshness check takes the fast cache hit.

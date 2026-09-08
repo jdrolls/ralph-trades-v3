@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import importlib.util
+import os
 import pandas as pd
 import pytest
 
@@ -190,7 +191,7 @@ def test_loader_pins_source_bytes_until_explicit_new_epoch(tmp_path):
     DataLoader.clear_cache()
 
 
-def test_loader_manifest_names_actual_fallback_source(tmp_path):
+def test_loader_rejects_malformed_canonical_source_without_legacy_fallback(tmp_path):
     from src.data.loader import DataLoader
 
     DataLoader.clear_cache()
@@ -204,11 +205,11 @@ def test_loader_manifest_names_actual_fallback_source(tmp_path):
     loader = DataLoader(cache_dir=str(legacy))
     loader.nt_exports_dir = nt
     loader.start_new_epoch()
-    assert loader.get_data("ES")["Close"].iloc[0] == 123.0
+    assert loader.get_data("ES").empty
     manifest = loader.get_dataset_provenance("ES")
-    assert manifest["source_kind"] == "legacy_parquet"
-    assert manifest["decoder"]["source_kind"] == "legacy_parquet"
-    assert [record["name"] for record in manifest["files"]] == ["ES.v.0.parquet"]
+    assert manifest["source_kind"] == "unavailable"
+    assert manifest["decoder"]["source_kind"] == "unavailable"
+    assert manifest["files"] == []
     DataLoader.clear_cache()
 
 
@@ -224,6 +225,7 @@ def test_nt_and_derived_cache_decoders_share_canonical_dataset_identity(tmp_path
         "20260102 000100;100;102;99;101;2\n",
         encoding="utf-8",
     )
+    os.utime(source, (1_700_000_000, 1_700_000_000))
     first_loader = DataLoader(cache_dir=str(tmp_path / "legacy"))
     first_loader.nt_exports_dir = nt
     first_loader.start_new_epoch()

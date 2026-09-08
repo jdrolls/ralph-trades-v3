@@ -24,12 +24,21 @@ NinjaTrader data provides:
 - No forward-fill artifacts
 """
 
+import fcntl
 import hashlib
+import io
 import json
+import os
+import re
+import stat as stat_module
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 import pandas as pd
 import numpy as np
 from pathlib import Path
-from typing import Optional, Dict, List, Union
+from typing import Any, Iterator, Optional, Dict, List, Union
 import structlog
 import pytz
 
@@ -87,6 +96,334 @@ HOLIDAY_EARLY_CLOSES = {
     "2026-12-31": (13, 0),
 }
 
+# #1684: Historical contract selection is a dataset property, not an incidental
+# consequence of filesystem enumeration. Bump this identifier whenever any
+# boundary or tie-break rule changes; it is persisted in each stitched manifest.
+HISTORICAL_STITCH_POLICY_VERSION = "nt-history-roll-v1"
+STITCH_MANIFEST_SCHEMA_VERSION = 1
+SOURCE_QUIESCENCE_SECONDS = 2.0
+MAX_NT_SOURCE_BYTES = 512 * 1024 * 1024
+
+_INDEX_CONTRACTS = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD"}
+_NON_INDEX_QUARTERLY = {
+    "6A", "M6A", "6B", "M6B", "6C", "6E", "M6E", "6J", "6S", "6N", "6M",
+    "SR3", "PA", "HE", "LE", "GF",
+}
+_MONTHLY_EARLY_ROLL_DAYS = {"CL": 7, "MCL": 7}
+_QUARTERLY_MONTHS = {3, 6, 9, 12}
+_VALID_CONTRACT_MONTHS = {
+    **{symbol: _QUARTERLY_MONTHS for symbol in _INDEX_CONTRACTS | _NON_INDEX_QUARTERLY},
+    **{symbol: _QUARTERLY_MONTHS for symbol in {"ZN", "ZB", "ZF", "ZT", "UB", "SR3"}},
+    **{symbol: set(range(1, 13)) for symbol in {"CL", "MCL", "QM", "NG", "MNG"}},
+    **{symbol: {2, 4, 6, 8, 12} for symbol in {"GC", "MGC"}},
+    **{symbol: {3, 5, 7, 9, 12} for symbol in {"SI", "SIL", "HG", "ZC"}},
+    "PL": {1, 4, 7, 10},
+    "ZS": {1, 3, 5, 7, 8, 9, 11},
+}
+_MONTH_NAMES = {
+    "JAN": 1, "JANUARY": 1, "FEB": 2, "FEBRUARY": 2,
+    "MAR": 3, "MARCH": 3, "APR": 4, "APRIL": 4,
+    "MAY": 5, "JUN": 6, "JUNE": 6, "JUL": 7, "JULY": 7,
+    "AUG": 8, "AUGUST": 8, "SEP": 9, "SEPT": 9, "SEPTEMBER": 9,
+    "OCT": 10, "OCTOBER": 10, "NOV": 11, "NOVEMBER": 11,
+    "DEC": 12, "DECEMBER": 12,
+}
+
+HISTORICAL_STITCH_POLICY = {
+    "version": HISTORICAL_STITCH_POLICY_VERSION,
+    "selection": "all parseable <SYMBOL>_<CONTRACT>_1min.txt sources",
+    "precedence": "one active contract per timestamp; intervals are [previous contract roll, this contract roll), with an open-ended latest contract",
+    # Historical index caches intentionally use the established volume-roll
+    # convention from Plans/ibkr-cache-rebuild.md. Live execution rolls later
+    # (Tuesday of expiry week) for broker acceptance; the two policies serve
+    # different purposes and must not be silently conflated.
+    "index_roll": "third Friday of delivery month minus 8 calendar days, 00:00 America/New_York",
+    "non_index_quarterly_roll": "delivery month day 15, 00:00 America/New_York",
+    "physical_delivery_roll": "prior month day 25, 00:00 America/New_York",
+    "physical_delivery_overrides": {"CL": "prior month day 18", "MCL": "prior month day 18"},
+    "timezone": "America/New_York; ambiguous fall-back times use the standard-time occurrence; nonexistent spring-forward times shift forward one hour",
+}
+
+
+class SourceSnapshotError(RuntimeError):
+    """A complete, stable historical source snapshot could not be proven."""
+
+
+def stitch_manifest_path(cache_path: Path) -> Path:
+    """Return the deterministic provenance sidecar path for a stitched cache."""
+    return cache_path.with_name(cache_path.name.replace(".parquet", ".manifest.json"))
+
+
+@contextmanager
+def cache_file_lock(cache_path: Path) -> Iterator[None]:
+    """Serialize read/merge/publish cycles for one cache across processes."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_path.with_name(f"{cache_path.name}.lock")
+    if cache_path.parent.is_symlink() or lock_path.is_symlink():
+        raise SourceSnapshotError(f"cache lock path is a symlink: {lock_path}")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise SourceSnapshotError(f"cannot securely open cache lock {lock_path}: {exc}") from exc
+    with os.fdopen(lock_fd, "a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _fsync_directory(path: Path) -> None:
+    """Durably record a rename where the platform supports directory fsync."""
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def atomic_write_parquet(df: pd.DataFrame, destination: Path, **kwargs: Any) -> None:
+    """Publish parquet by same-directory write + fsync + atomic replace."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_temp_path = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    temp_path = Path(raw_temp_path)
+    try:
+        with os.fdopen(fd, "w+b") as temp_file:
+            df.to_parquet(temp_file, **kwargs)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, destination)
+        _fsync_directory(destination.parent)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def atomic_write_json(payload: Dict[str, Any], destination: Path) -> None:
+    """Publish canonical JSON without exposing a partially written sidecar."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    fd, raw_temp_path = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    temp_path = Path(raw_temp_path)
+    try:
+        with os.fdopen(fd, "wb") as temp_file:
+            temp_file.write(encoded)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, destination)
+        _fsync_directory(destination.parent)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _third_friday(year: int, month: int) -> date:
+    first = date(year, month, 1)
+    return first + timedelta(days=(4 - first.weekday()) % 7 + 14)
+
+
+def _parse_contract_identity(symbol: str, path: Path) -> Dict[str, Any]:
+    prefix, suffix = f"{symbol}_", "_1min.txt"
+    if not path.name.startswith(prefix) or not path.name.endswith(suffix):
+        raise SourceSnapshotError(f"unexpected source filename: {path.name}")
+    token = path.name[len(prefix):-len(suffix)].upper().replace("_", "-")
+    named = re.fullmatch(r"([A-Z]+)-?(\d{2}|\d{4})", token)
+    numeric = re.fullmatch(r"(\d{1,2})-(\d{2}|\d{4})", token)
+    if named:
+        month = _MONTH_NAMES.get(named.group(1))
+        year_text = named.group(2)
+    elif numeric:
+        month = int(numeric.group(1))
+        year_text = numeric.group(2)
+    else:
+        month, year_text = None, ""
+    if month is None or not 1 <= month <= 12:
+        raise SourceSnapshotError(f"unparseable contract in source filename: {path.name}")
+    year = int(year_text)
+    if len(year_text) == 2:
+        year += 2000
+    if not 2000 <= year <= 2199:
+        raise SourceSnapshotError(f"unsupported contract year in source filename: {path.name}")
+    valid_months = _VALID_CONTRACT_MONTHS.get(symbol)
+    if valid_months is None:
+        raise SourceSnapshotError(
+            f"no versioned contract cycle is declared for {symbol}: {path.name}"
+        )
+    if month not in valid_months:
+        raise SourceSnapshotError(
+            f"contract month {month:02d} is not valid for {symbol}: {path.name}"
+        )
+    return {
+        "contract": f"{year:04d}-{month:02d}",
+        "contract_token": token,
+        "year": year,
+        "month": month,
+    }
+
+
+def _historical_roll_start(symbol: str, year: int, month: int) -> pd.Timestamp:
+    """Resolve the v1 historical activation boundary for a contract."""
+    if symbol in _INDEX_CONTRACTS:
+        boundary = _third_friday(year, month) - timedelta(days=8)
+    elif symbol in _NON_INDEX_QUARTERLY:
+        boundary = date(year, month, 15)
+    else:
+        previous_year = year if month > 1 else year - 1
+        previous_month = month - 1 if month > 1 else 12
+        day = 25 - _MONTHLY_EARLY_ROLL_DAYS.get(symbol, 0)
+        boundary = date(previous_year, previous_month, day)
+    local = EASTERN_TZ.localize(datetime.combine(boundary, datetime.min.time()))
+    return pd.Timestamp(local.astimezone(pytz.UTC))
+
+
+def stable_dataframe_hash(df: pd.DataFrame) -> str:
+    """Content hash independent of source enumeration and parquet metadata."""
+    digest = hashlib.sha256()
+    digest.update(json.dumps([str(c) for c in df.columns], separators=(",", ":")).encode())
+    digest.update(json.dumps([str(t) for t in df.dtypes], separators=(",", ":")).encode())
+    digest.update(pd.util.hash_pandas_object(df, index=True, categorize=True).values.tobytes())
+    return digest.hexdigest()
+
+
+def _manifest_hash(payload: Dict[str, Any]) -> str:
+    material = dict(payload)
+    material.pop("manifest_sha256", None)
+    encoded = json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_regular_source_bytes(path: Path, source_root: Path) -> tuple[bytes, os.stat_result]:
+    """Read a bounded regular file without following a replaceable symlink."""
+    root = source_root.resolve(strict=True)
+    if path.is_symlink() or path.parent.resolve(strict=True) != root:
+        raise SourceSnapshotError(f"source escapes export root or is a symlink: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SourceSnapshotError(f"cannot securely open source {path.name}: {exc}") from exc
+    with os.fdopen(fd, "rb") as source_file:
+        before = os.fstat(source_file.fileno())
+        if not stat_module.S_ISREG(before.st_mode):
+            raise SourceSnapshotError(f"source is not a regular file: {path.name}")
+        age_seconds = (time.time_ns() - before.st_mtime_ns) / 1_000_000_000
+        if age_seconds < SOURCE_QUIESCENCE_SECONDS:
+            raise SourceSnapshotError(
+                f"source is not quiescent ({age_seconds:.3f}s old): {path.name}"
+            )
+        if before.st_size > MAX_NT_SOURCE_BYTES:
+            raise SourceSnapshotError(
+                f"source exceeds {MAX_NT_SOURCE_BYTES} byte admission limit: {path.name}"
+            )
+        payload = source_file.read(MAX_NT_SOURCE_BYTES + 1)
+        after_fd = os.fstat(source_file.fileno())
+    if len(payload) > MAX_NT_SOURCE_BYTES or len(payload) != before.st_size:
+        raise SourceSnapshotError(f"oversized or short source read: {path.name}")
+    after_path = path.stat()
+    identity_before = (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+    )
+    identity_after_fd = (
+        after_fd.st_dev, after_fd.st_ino, after_fd.st_size, after_fd.st_mtime_ns
+    )
+    identity_after_path = (
+        after_path.st_dev, after_path.st_ino, after_path.st_size, after_path.st_mtime_ns
+    )
+    if identity_before != identity_after_fd or identity_before != identity_after_path:
+        raise SourceSnapshotError(f"source changed while being read: {path.name}")
+    return payload, before
+
+
+def _source_fingerprint(path: Path) -> Dict[str, Any]:
+    """Hash one quiescent file while proving its stat identity stayed fixed."""
+    payload, snapshot = _read_regular_source_bytes(path, path.parent)
+    return {
+        "size_bytes": snapshot.st_size,
+        "mtime_ns": snapshot.st_mtime_ns,
+        "source_sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def _validate_manifested_cache(
+    cached: pd.DataFrame,
+    manifest: Dict[str, Any],
+    source_paths: Optional[List[Path]],
+    symbol: str,
+) -> bool:
+    """Validate manifest/data identity and, when available, every source byte."""
+    if not isinstance(manifest, dict):
+        return False
+    if (
+        manifest.get("schema_version") != STITCH_MANIFEST_SCHEMA_VERSION
+        or manifest.get("writer") != "ninjatrader-contract-stitch"
+        or manifest.get("symbol") != symbol
+        or manifest.get("policy") != HISTORICAL_STITCH_POLICY
+    ):
+        return False
+    if manifest.get("manifest_sha256") != _manifest_hash(manifest):
+        return False
+    output = manifest.get("output", {})
+    expected_output = {
+        "rows": len(cached),
+        "columns": [str(column) for column in cached.columns],
+        "timestamp_start": cached.index[0].isoformat(),
+        "timestamp_end": cached.index[-1].isoformat(),
+        "dataset_sha256": stable_dataframe_hash(cached),
+        "hash_algorithm": "pandas-hash-v1",
+    }
+    if output != expected_output:
+        return False
+    manifest_sources = manifest.get("sources")
+    if not isinstance(manifest_sources, list) or not manifest_sources:
+        return False
+    if not all(isinstance(entry, dict) for entry in manifest_sources):
+        return False
+    selected_counts = [entry.get("selected_rows") for entry in manifest_sources]
+    if not all(isinstance(count, int) and count > 0 for count in selected_counts):
+        return False
+    if sum(selected_counts) != len(cached):
+        return False
+    if source_paths is None:
+        return True
+
+    recorded = {entry.get("file"): entry for entry in manifest_sources}
+    if len(recorded) != len(manifest_sources) or set(recorded) != {
+        path.name for path in source_paths
+    }:
+        return False
+    for path in sorted(source_paths):
+        current = _source_fingerprint(path)
+        expected = recorded[path.name]
+        if any(expected.get(key) != value for key, value in current.items()):
+            return False
+    return True
+
+
+def _revalidate_snapshot_sources(
+    source_paths: List[Path],
+    manifest: Dict[str, Any],
+    *,
+    source_root: Optional[Path] = None,
+    symbol: Optional[str] = None,
+) -> None:
+    """Close the multi-file TOCTOU window immediately before publication."""
+    if source_root is not None and symbol is not None:
+        source_paths = sorted(source_root.glob(f"{symbol}_*_1min.txt"))
+    recorded = {entry["file"]: entry for entry in manifest["sources"]}
+    if set(recorded) != {path.name for path in source_paths}:
+        raise SourceSnapshotError("source set changed during snapshot construction")
+    for path in sorted(source_paths):
+        current = _source_fingerprint(path)
+        expected = recorded[path.name]
+        if any(expected.get(key) != value for key, value in current.items()):
+            raise SourceSnapshotError(f"source changed before publication: {path.name}")
+
 
 def compute_session_close_flags(df: pd.DataFrame) -> np.ndarray:
     """
@@ -129,6 +466,69 @@ def compute_session_close_flags(df: pd.DataFrame) -> np.ndarray:
     return is_session_close.astype(bool)
 
 
+def _parse_ninjatrader_export(source: Any, source_name: str) -> pd.DataFrame:
+    """Parse one NT export stream and enforce the minimum OHLCV contract."""
+    if hasattr(source, "read"):
+        raw = source.read()
+    else:
+        raw = Path(source).read_bytes()
+    if isinstance(raw, str):
+        raw = raw.encode()
+    for line_number, line in enumerate(raw.splitlines(), start=1):
+        if len(line.split(b";")) != 6:
+            raise SourceSnapshotError(
+                f"expected 6 fields at {source_name}:{line_number}"
+            )
+    df = pd.read_csv(
+        io.BytesIO(raw),
+        sep=";",
+        header=None,
+        names=["DateTime", "Open", "High", "Low", "Close", "Volume"],
+    )
+    if df.empty:
+        raise SourceSnapshotError(f"empty NinjaTrader source: {source_name}")
+    df["DateTime"] = pd.to_datetime(df["DateTime"], format="%Y%m%d %H%M%S")
+    if df["DateTime"].isna().any():
+        raise SourceSnapshotError(f"missing timestamp in NinjaTrader source: {source_name}")
+    numeric_columns = ["Open", "High", "Low", "Close", "Volume"]
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(df[column], errors="raise")
+    if df[numeric_columns].isna().any().any():
+        raise SourceSnapshotError(f"missing OHLCV value in NinjaTrader source: {source_name}")
+    numeric_values = df[numeric_columns].to_numpy(dtype=float, copy=False)
+    if not np.isfinite(numeric_values).all():
+        raise SourceSnapshotError(f"non-finite OHLCV value in NinjaTrader source: {source_name}")
+    invalid_ohlc = (
+        (df["High"] < df[["Open", "Close", "Low"]].max(axis=1))
+        | (df["Low"] > df[["Open", "Close", "High"]].min(axis=1))
+        | (df["Volume"] < 0)
+    )
+    if invalid_ohlc.any():
+        raise SourceSnapshotError(f"invalid OHLCV relationship in NinjaTrader source: {source_name}")
+
+    # NT exports in exchange local time (ET for US futures). A fall-back hour can
+    # appear only once in an individual contract export, so pandas cannot infer
+    # which occurrence it represents. Pin it to standard time (ambiguous=False)
+    # as part of the versioned stitch policy. Retained NT exports also contain a
+    # sparse bar in the nonexistent spring-forward hour; advance such bars by one
+    # hour while preserving their minutes, rather than collapsing them all onto
+    # 03:00. A resulting collision is still rejected by the duplicate check.
+    df["DateTime"] = (
+        df["DateTime"]
+        .dt.tz_localize(
+            EASTERN_TZ,
+            ambiguous=False,
+            nonexistent=timedelta(hours=1),
+        )
+        .dt.tz_convert("UTC")
+    )
+    df.set_index("DateTime", inplace=True)
+    df.sort_index(inplace=True)
+    if df.index.has_duplicates:
+        raise SourceSnapshotError(f"duplicate timestamp in NinjaTrader source: {source_name}")
+    return df[numeric_columns]
+
+
 def load_ninjatrader_export(file_path: str, resample: bool = False) -> pd.DataFrame:
     """
     Load NinjaTrader exported data file.
@@ -152,28 +552,7 @@ def load_ninjatrader_export(file_path: str, resample: bool = False) -> pd.DataFr
         return pd.DataFrame()
 
     try:
-        # Read the file - NT uses semicolons
-        df = pd.read_csv(
-            path,
-            sep=";",
-            header=None,
-            names=["DateTime", "Open", "High", "Low", "Close", "Volume"],
-        )
-
-        # Parse datetime - format is "YYYYMMDD HHMMSS"
-        df["DateTime"] = pd.to_datetime(df["DateTime"], format="%Y%m%d %H%M%S")
-
-        # NT exports in exchange local time (ET for US futures)
-        # Convert to UTC for consistency
-        # Handle DST transitions with nonexistent/ambiguous times
-        df["DateTime"] = (
-            df["DateTime"]
-            .dt.tz_localize(EASTERN_TZ, ambiguous="infer", nonexistent="shift_forward")
-            .dt.tz_convert("UTC")
-        )
-
-        df.set_index("DateTime", inplace=True)
-        df.sort_index(inplace=True)
+        df = _parse_ninjatrader_export(path, path.name)
 
         log.info(
             "nt_export_loaded",
@@ -183,7 +562,7 @@ def load_ninjatrader_export(file_path: str, resample: bool = False) -> pd.DataFr
             end=str(df.index[-1]),
         )
 
-        result = df[["Open", "High", "Low", "Close", "Volume"]]
+        result = df
 
         if resample:
             result = resample_to_continuous(result)
@@ -193,6 +572,277 @@ def load_ninjatrader_export(file_path: str, resample: bool = False) -> pd.DataFr
     except Exception as e:
         log.error("nt_export_load_failed", path=file_path, error=str(e))
         return pd.DataFrame()
+
+
+def _capture_stable_nt_source(
+    symbol: str, path: Path, source_root: Path
+) -> Dict[str, Any]:
+    """Read exactly one quiescent source version or reject the whole snapshot."""
+    identity = _parse_contract_identity(symbol, path)
+    payload, snapshot = _read_regular_source_bytes(path, source_root)
+    frame = _parse_ninjatrader_export(io.BytesIO(payload), path.name)
+    after_parse = path.stat()
+    if (
+        snapshot.st_dev, snapshot.st_ino, snapshot.st_size, snapshot.st_mtime_ns
+    ) != (
+        after_parse.st_dev, after_parse.st_ino, after_parse.st_size, after_parse.st_mtime_ns
+    ):
+        raise SourceSnapshotError(f"source changed while being parsed: {path.name}")
+
+    return {
+        **identity,
+        "path": path,
+        "frame": frame,
+        "size_bytes": snapshot.st_size,
+        "mtime_ns": snapshot.st_mtime_ns,
+        "source_sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def _build_stitched_snapshot(
+    symbol: str, source_paths: List[Path], source_root: Optional[Path] = None
+) -> tuple[pd.DataFrame, Dict[str, Any]]:
+    """Build one deterministic historical dataset and its provenance manifest."""
+    if not source_paths:
+        raise SourceSnapshotError("no NinjaTrader sources matched")
+    root = source_root or source_paths[0].parent
+    sources = [
+        _capture_stable_nt_source(symbol, path, root) for path in sorted(source_paths)
+    ]
+    sources.sort(key=lambda source: (source["year"], source["month"], source["path"].name))
+    contracts = [source["contract"] for source in sources]
+    if len(contracts) != len(set(contracts)):
+        duplicates = sorted({contract for contract in contracts if contracts.count(contract) > 1})
+        raise SourceSnapshotError(f"multiple sources declare the same contract: {duplicates}")
+
+    roll_boundaries = [
+        _historical_roll_start(symbol, source["year"], source["month"])
+        for source in sources
+    ]
+    selected_frames: List[pd.DataFrame] = []
+    manifest_sources: List[Dict[str, Any]] = []
+    for position, source in enumerate(sources):
+        frame = source["frame"]
+        # A contract becomes front month when the preceding listed contract
+        # rolls out, then remains active until its own roll boundary.
+        active_from = None if position == 0 else roll_boundaries[position - 1]
+        active_until = (
+            None if position == len(sources) - 1 else roll_boundaries[position]
+        )
+        selected = frame
+        if active_from is not None:
+            selected = selected[selected.index >= active_from]
+        if active_until is not None:
+            selected = selected[selected.index < active_until]
+        if selected.empty:
+            raise SourceSnapshotError(
+                f"roll policy selected zero rows from matched source: {source['path'].name}"
+            )
+        selected_frames.append(selected)
+        manifest_sources.append(
+            {
+                "contract": source["contract"],
+                "contract_token": source["contract_token"],
+                "file": source["path"].name,
+                "size_bytes": source["size_bytes"],
+                "mtime_ns": source["mtime_ns"],
+                "source_sha256": source["source_sha256"],
+                "source_rows": len(frame),
+                "source_timestamp_start": frame.index[0].isoformat(),
+                "source_timestamp_end": frame.index[-1].isoformat(),
+                "declared_roll_out": roll_boundaries[position].isoformat(),
+                "selected_from": active_from.isoformat() if active_from is not None else None,
+                "selected_until_exclusive": (
+                    active_until.isoformat() if active_until is not None else None
+                ),
+                "selected_rows": len(selected),
+            }
+        )
+
+    if not selected_frames:
+        raise SourceSnapshotError("roll policy selected zero source rows")
+    combined = pd.concat(selected_frames).sort_index()
+    if combined.index.has_duplicates:
+        raise SourceSnapshotError("roll policy produced duplicate output timestamps")
+
+    manifest: Dict[str, Any] = {
+        "schema_version": STITCH_MANIFEST_SCHEMA_VERSION,
+        "writer": "ninjatrader-contract-stitch",
+        "symbol": symbol,
+        "policy": HISTORICAL_STITCH_POLICY,
+        "sources": manifest_sources,
+    }
+    return combined, manifest
+
+
+def _complete_stitch_manifest(
+    manifest: Dict[str, Any], combined: pd.DataFrame
+) -> Dict[str, Any]:
+    completed = {
+        **manifest,
+        "output": {
+            "rows": len(combined),
+            "columns": [str(column) for column in combined.columns],
+            "timestamp_start": combined.index[0].isoformat(),
+            "timestamp_end": combined.index[-1].isoformat(),
+            "dataset_sha256": stable_dataframe_hash(combined),
+            "hash_algorithm": "pandas-hash-v1",
+        },
+    }
+    completed["manifest_sha256"] = _manifest_hash(completed)
+    return completed
+
+
+def _validate_market_frame(df: pd.DataFrame, artifact_name: str) -> None:
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if df.empty:
+        raise SourceSnapshotError(f"empty market-data artifact: {artifact_name}")
+    missing = [column for column in required if column not in df.columns]
+    if missing:
+        raise SourceSnapshotError(
+            f"market-data artifact missing {missing}: {artifact_name}"
+        )
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise SourceSnapshotError(f"market-data index is not datetime: {artifact_name}")
+    if df.index.hasnans or df.index.has_duplicates or not df.index.is_monotonic_increasing:
+        raise SourceSnapshotError(
+            f"market-data index is invalid, duplicate, or unsorted: {artifact_name}"
+        )
+    try:
+        values = df[required].to_numpy(dtype=float, copy=False)
+    except (TypeError, ValueError) as exc:
+        raise SourceSnapshotError(
+            f"market-data OHLCV is not numeric: {artifact_name}"
+        ) from exc
+    if not np.isfinite(values).all():
+        raise SourceSnapshotError(f"market-data OHLCV is non-finite: {artifact_name}")
+    invalid_ohlc = (
+        (df["High"] < df[["Open", "Close", "Low"]].max(axis=1))
+        | (df["Low"] > df[["Open", "Close", "High"]].min(axis=1))
+        | (df["Volume"] < 0)
+    )
+    if invalid_ohlc.any():
+        raise SourceSnapshotError(f"market-data OHLCV relationship is invalid: {artifact_name}")
+
+
+def _read_complete_cache(cache_path: Path, symbol: str) -> pd.DataFrame:
+    """Read and validate a complete cache artifact or fail closed."""
+    try:
+        with _open_regular_artifact(cache_path) as cache_file:
+            cached = pd.read_parquet(cache_file)
+        _validate_market_frame(cached, cache_path.name)
+        return cached
+    except Exception as exc:
+        log.error("parquet_cache_read_failed", symbol=symbol, error=str(exc))
+        if isinstance(exc, SourceSnapshotError):
+            raise
+        raise SourceSnapshotError(
+            f"unreadable stitched cache for {symbol}: {exc}"
+        ) from exc
+
+
+@contextmanager
+def _open_regular_artifact(path: Path) -> Iterator[Any]:
+    """Open a cache artifact without following symlinks or path replacements."""
+    if path.parent.is_symlink() or path.is_symlink():
+        raise SourceSnapshotError(f"cache artifact is a symlink: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SourceSnapshotError(f"cannot securely open cache artifact {path}: {exc}") from exc
+    with os.fdopen(fd, "rb") as artifact:
+        before = os.fstat(artifact.fileno())
+        if not stat_module.S_ISREG(before.st_mode):
+            raise SourceSnapshotError(f"cache artifact is not a regular file: {path}")
+        yield artifact
+        after_fd = os.fstat(artifact.fileno())
+    try:
+        after_path = path.stat()
+    except OSError as exc:
+        raise SourceSnapshotError(f"cache artifact changed while being read: {path}") from exc
+    before_identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    after_fd_identity = (
+        after_fd.st_dev, after_fd.st_ino, after_fd.st_size, after_fd.st_mtime_ns
+    )
+    after_path_identity = (
+        after_path.st_dev, after_path.st_ino, after_path.st_size, after_path.st_mtime_ns
+    )
+    if before_identity != after_fd_identity or before_identity != after_path_identity:
+        raise SourceSnapshotError(f"cache artifact changed while being read: {path}")
+
+
+def _read_manifest(path: Path) -> Dict[str, Any]:
+    """Read a provenance sidecar through the same secure artifact boundary."""
+    with _open_regular_artifact(path) as manifest_file:
+        return json.load(manifest_file)
+
+
+def _read_fresh_source_cache(
+    cache_path: Path, source_paths: List[Path], symbol: str
+) -> Optional[pd.DataFrame]:
+    """Return a proven-fresh cache, including legacy mtime-only compatibility."""
+    if not cache_path.exists():
+        return None
+    manifest_path = stitch_manifest_path(cache_path)
+    if cache_path.is_symlink() or manifest_path.is_symlink():
+        return None
+    try:
+        cache_mtime = cache_path.stat().st_mtime_ns
+        newest_source = max(path.stat().st_mtime_ns for path in source_paths)
+        if cache_mtime <= newest_source:
+            return None
+
+        # Production caches created before #1684 have no sidecar. Preserve their
+        # established mtime-based fast path so a deploy cannot replace a newer
+        # canonical IBKR cache with the legacy NT source set merely because the
+        # provenance format is new.
+        cached = _read_complete_cache(cache_path, symbol)
+        if cached.empty:
+            return None
+        if manifest_path.exists():
+            manifest = _read_manifest(manifest_path)
+            embedded = cached.attrs.get("ralph_stitch_manifest")
+            if embedded != manifest:
+                return None
+        else:
+            embedded = cached.attrs.get("ralph_stitch_manifest")
+            manifest = embedded or None
+        if manifest is not None and not _validate_manifested_cache(
+            cached, manifest, source_paths, symbol
+        ):
+            return None
+        # Fingerprinting can be slow enough for a newly delivered contract to
+        # appear during validation. The accepted source set is the final
+        # directory snapshot, not the first glob result.
+        current_paths = sorted(cache_path.parent.parent.glob(f"{symbol}_*_1min.txt"))
+        if [path.name for path in current_paths] != [path.name for path in source_paths]:
+            return None
+        return cached
+    except Exception as exc:
+        log.warning("parquet_cache_freshness_failed", symbol=symbol, error=str(exc))
+        return None
+
+
+def _no_source_cache_is_valid(
+    cache_path: Path, cached: pd.DataFrame, symbol: str
+) -> bool:
+    """Validate embedded/sidecar provenance when a cache has no local sources."""
+    manifest_path = stitch_manifest_path(cache_path)
+    embedded = cached.attrs.get("ralph_stitch_manifest")
+    if manifest_path.is_symlink():
+        return False
+    if manifest_path.exists():
+        try:
+            sidecar = _read_manifest(manifest_path)
+        except Exception:
+            return False
+        if embedded != sidecar:
+            return False
+        return _validate_manifested_cache(cached, sidecar, None, symbol)
+    if embedded:
+        return _validate_manifested_cache(cached, embedded, None, symbol)
+    return True
 
 
 def resample_to_continuous(df: pd.DataFrame, freq: str = "1min") -> pd.DataFrame:
@@ -389,6 +1039,7 @@ class DataLoader:
         self._source_manifests: Dict[str, dict] = {}
         self._selected_source_paths: Dict[str, list[Path]] = {}
         self._selected_source_kinds: Dict[str, str] = {}
+        self._selected_source_signatures: Dict[str, tuple] = {}
         self._identity_source_paths: Dict[str, list[Path]] = {}
         self._identity_source_kinds: Dict[str, str] = {}
         self.epoch_id = self._compute_epoch_id()
@@ -403,10 +1054,16 @@ class DataLoader:
         stitched = self.nt_exports_dir / "cache" / f"{symbol}_stitched.parquet"
         if stitched.exists():
             paths.append(stitched)
-        for name in (f"{symbol}.c.0.parquet", f"{symbol}.HOT.parquet", f"{symbol}.v.0.parquet"):
-            legacy = self.cache_dir / name
-            if legacy.exists():
-                paths.append(legacy)
+        legacy_cache_dir = getattr(self, "cache_dir", None)
+        if legacy_cache_dir is not None:
+            for name in (
+                f"{symbol}.c.0.parquet",
+                f"{symbol}.HOT.parquet",
+                f"{symbol}.v.0.parquet",
+            ):
+                legacy = legacy_cache_dir / name
+                if legacy.exists():
+                    paths.append(legacy)
         return paths
 
     def _record_selected_source(
@@ -429,6 +1086,22 @@ class DataLoader:
             paths if identity_paths is None else identity_paths
         )
         self._identity_source_kinds[symbol] = identity_kind or kind
+        if not hasattr(self, "_selected_source_signatures"):
+            self._selected_source_signatures = {}
+        self._selected_source_signatures[symbol] = source_signature(
+            self._matching_source_paths(symbol)
+        )
+
+    def _assert_selected_source_unchanged(self, symbol: str) -> None:
+        """Prove provenance still describes the snapshot that was decoded."""
+        expected = getattr(self, "_selected_source_signatures", {}).get(symbol)
+        if expected is None:
+            return
+        current = source_signature(self._matching_source_paths(symbol))
+        if current != expected:
+            raise DatasetRevisionChanged(
+                f"dataset source changed between decode and provenance for {symbol}"
+            )
 
     def _compute_epoch_id(self) -> str:
         """Cheap process-epoch marker; byte hashes live in per-symbol manifests."""
@@ -467,6 +1140,7 @@ class DataLoader:
         self._source_manifests.clear()
         self._selected_source_paths.clear()
         self._selected_source_kinds.clear()
+        self._selected_source_signatures.clear()
         self._identity_source_paths.clear()
         self._identity_source_kinds.clear()
         self.epoch_id = self._compute_epoch_id()
@@ -479,12 +1153,13 @@ class DataLoader:
         """Return the pinned, reconstructable manifest for an instrument."""
         symbol = instrument_id.split(".")[0].upper()
         self._assert_epoch_unchanged(symbol)
+        self._assert_selected_source_unchanged(symbol)
         if symbol in self._source_manifests:
             manifest = dict(self._source_manifests[symbol])
         else:
             # Record the bytes actually decoded, not every candidate on disk.
-            # A malformed NT export can legitimately fall back to legacy
-            # parquet; claiming the NT candidate would make reconstruction lie.
+            # Legacy parquet is eligible only when the canonical plane is
+            # absent; a present-but-rejected NT source/cache fails closed.
             decoder_paths = getattr(self, "_selected_source_paths", {}).get(symbol, [])
             decoder_kind = getattr(self, "_selected_source_kinds", {}).get(
                 symbol, "unavailable"
@@ -507,10 +1182,36 @@ class DataLoader:
                 decoder_kind=decoder_kind,
                 decoder_paths=decoder_paths,
             )
-            self._source_manifests[symbol] = manifest
-            self._pinned_source_signatures[symbol] = source_signature(
-                self._matching_source_paths(symbol)
+            self._assert_selected_source_unchanged(symbol)
+            stitch_manifest = (
+                frame.attrs.get("ralph_stitch_manifest")
+                if frame is not None
+                else None
             )
+            if stitch_manifest and kind == "ninjatrader_exports":
+                stitched_files = {
+                    entry["file"]: (
+                        entry["size_bytes"], entry["source_sha256"]
+                    )
+                    for entry in stitch_manifest.get("sources", [])
+                }
+                research_files = {
+                    entry["name"]: (entry["size"], entry["sha256"])
+                    for entry in manifest.get("files", [])
+                }
+                if research_files != stitched_files:
+                    raise DatasetRevisionChanged(
+                        f"research provenance disagrees with stitched snapshot for {symbol}"
+                    )
+            self._source_manifests[symbol] = manifest
+            selected_signature = getattr(
+                self, "_selected_source_signatures", {}
+            ).get(symbol)
+            if selected_signature is None:
+                selected_signature = source_signature(
+                    self._matching_source_paths(symbol)
+                )
+            self._pinned_source_signatures[symbol] = selected_signature
         # Bounds/row count are properties of the evaluated frame and may differ
         # between train and holdout slices; they are not source identity.
         if frame is not None and not frame.empty:
@@ -553,17 +1254,27 @@ class DataLoader:
 
         for symbol in instruments:
             if symbol not in DataLoader._global_cache:
-                df = self._load_from_nt_exports(symbol)
-                if not df.empty:
-                    DataLoader._global_cache[symbol] = df
-                    DataLoader._global_cache_signatures[symbol] = source_signature(
-                        self._matching_source_paths(symbol)
+                try:
+                    df = self._load_from_nt_exports(symbol)
+                    if df.empty:
+                        continue
+                    provenance = self.get_source_manifest(symbol, frame=df)
+                    selected_signature = self._pinned_source_signatures[symbol]
+                except (SourceSnapshotError, DatasetRevisionChanged) as exc:
+                    # Reject only the affected instrument. Its absence is safer
+                    # than either using a stale fallback or aborting preload for
+                    # every otherwise healthy symbol.
+                    log.error(
+                        "preload_historical_snapshot_rejected",
+                        symbol=symbol,
+                        error=str(exc),
                     )
-                    DataLoader._global_cache_provenance[symbol] = self.get_source_manifest(
-                        symbol, frame=df
-                    )
-                    loaded_count += 1
-                    total_rows += len(df)
+                    continue
+                DataLoader._global_cache[symbol] = df
+                DataLoader._global_cache_signatures[symbol] = selected_signature
+                DataLoader._global_cache_provenance[symbol] = provenance
+                loaded_count += 1
+                total_rows += len(df)
 
         # Calculate memory usage
         total_bytes = sum(
@@ -628,6 +1339,9 @@ class DataLoader:
         """
         # Normalize symbol (strip any suffix like .v.0)
         base_symbol = instrument_id.split(".")[0].upper()
+        if not re.fullmatch(r"[A-Z0-9]+", base_symbol):
+            log.error("invalid_instrument_id", instrument_id=instrument_id)
+            return pd.DataFrame()
 
         self._assert_epoch_unchanged(base_symbol)
 
@@ -662,17 +1376,27 @@ class DataLoader:
                 return df
 
         # 1. Try NinjaTrader export (primary source)
-        df = self._load_from_nt_exports(base_symbol)
+        try:
+            df = self._load_from_nt_exports(base_symbol)
+        except SourceSnapshotError as exc:
+            # A present-but-rejected canonical source/cache is not equivalent to
+            # "NT data absent". Fail closed for this symbol without falling
+            # through to the legacy DataBento plane or aborting a multi-symbol
+            # batch that can safely skip the affected instrument.
+            log.error(
+                "canonical_historical_snapshot_rejected",
+                symbol=base_symbol,
+                error=str(exc),
+            )
+            return pd.DataFrame()
         if not df.empty:
             df = attach_cme_coverage_provenance(df, base_symbol)
             # Cache it for future use
+            provenance = self.get_source_manifest(base_symbol, frame=df)
+            selected_signature = self._pinned_source_signatures[base_symbol]
             self._data_cache[base_symbol] = df
-            DataLoader._global_cache_signatures[base_symbol] = source_signature(
-                self._matching_source_paths(base_symbol)
-            )
-            DataLoader._global_cache_provenance[base_symbol] = self.get_source_manifest(
-                base_symbol, frame=df
-            )
+            DataLoader._global_cache_signatures[base_symbol] = selected_signature
+            DataLoader._global_cache_provenance[base_symbol] = provenance
             if resample:
                 df = resample_to_continuous(df)
             return df
@@ -686,13 +1410,11 @@ class DataLoader:
         if not df.empty:
             df = attach_cme_coverage_provenance(df, base_symbol)
             # Cache it for future use
+            provenance = self.get_source_manifest(base_symbol, frame=df)
+            selected_signature = self._pinned_source_signatures[base_symbol]
             self._data_cache[base_symbol] = df
-            DataLoader._global_cache_signatures[base_symbol] = source_signature(
-                self._matching_source_paths(base_symbol)
-            )
-            DataLoader._global_cache_provenance[base_symbol] = self.get_source_manifest(
-                base_symbol, frame=df
-            )
+            DataLoader._global_cache_signatures[base_symbol] = selected_signature
+            DataLoader._global_cache_provenance[base_symbol] = provenance
             if resample:
                 df = resample_to_continuous(df)
             return df
@@ -708,141 +1430,143 @@ class DataLoader:
 
         V3.6.3: Stitches multiple contract files together for continuous data.
         V3.8.2: Added parquet cache for 40x faster subsequent loads.
+        #1684: Versioned roll policy, stable source snapshots, provenance, and
+        atomic/serialized cache publication.
 
         Cache invalidation: Rebuilds if any source file is newer than cache.
         """
         if not self.nt_exports_dir.exists():
             return pd.DataFrame()
+        if not re.fullmatch(r"[A-Z0-9]+", symbol):
+            raise SourceSnapshotError(f"invalid instrument symbol: {symbol!r}")
 
-        # Find all matching files for this symbol
         pattern = f"{symbol}_*_1min.txt"
-        matches = list(self.nt_exports_dir.glob(pattern))
 
         # V3.8.2: parquet cache path (also the IBKR-backfill output path).
         cache_dir = self.nt_exports_dir / "cache"
         cache_path = cache_dir / f"{symbol}_stitched.parquet"
 
-        # #813: No NinjaTrader .txt source files present (e.g. ralph-live post-#743,
-        # where the NT exports were Syncthing-only and are no longer in the code
-        # path). scripts/ibkr_backfill.py writes the stitched parquet DIRECTLY to
-        # cache/ — its own docstring calls it "the parquet cache used by the engine's
-        # DataLoader". With no source files there is nothing newer to invalidate the
-        # cache against, so load the backfill-produced cache parquet directly.
-        # Without this the freshly-filled cache is unreachable on ralph-live and
-        # rebacktest_winners.py fails data_not_found for every symbol (#813).
-        if not matches:
-            if cache_path.exists():
-                try:
-                    df = pd.read_parquet(cache_path)
-                    self._record_selected_source(symbol, "stitched_parquet", [cache_path])
-                    log.info(
-                        "parquet_cache_hit_no_source",
-                        symbol=symbol,
-                        rows=len(df),
-                        cache_file=cache_path.name,
-                    )
-                    return df
-                except Exception as e:
-                    log.warning(
-                        "parquet_cache_read_failed", symbol=symbol, error=str(e),
-                    )
-            return pd.DataFrame()
-
-        # V3.8.2: Check parquet cache first
-        if cache_path.exists():
-            try:
-                # Check if cache is fresh (newer than all source files)
-                cache_mtime = cache_path.stat().st_mtime
-                newest_source = max(f.stat().st_mtime for f in matches)
-
-                if cache_mtime > newest_source:
-                    # Cache is fresh - load it (fast path: ~300ms vs ~12s)
-                    df = pd.read_parquet(cache_path)
-                    self._record_selected_source(
-                        symbol,
-                        "stitched_parquet",
-                        [cache_path],
-                        identity_kind="ninjatrader_exports",
-                        identity_paths=sorted(matches, key=lambda path: str(path)),
-                    )
-                    log.info(
-                        "parquet_cache_hit",
-                        symbol=symbol,
-                        rows=len(df),
-                        cache_file=cache_path.name,
-                    )
-                    return df
+        # Every existence/freshness decision occurs inside the per-symbol lock.
+        # Multiple workers can miss together at startup, and a new source can be
+        # delivered while another process is validating the prior source set.
+        with cache_file_lock(cache_path):
+            matches = sorted(self.nt_exports_dir.glob(pattern))
+            source_set_appeared = False
+            if not matches:
+                # #813: On hosts without retained NT exports, IBKR backfill's
+                # complete cache is the canonical historical input.
+                if not cache_path.exists():
+                    matches = sorted(self.nt_exports_dir.glob(pattern))
+                    if not matches:
+                        return pd.DataFrame()
+                    source_set_appeared = True
                 else:
+                    cached = _read_complete_cache(cache_path, symbol)
+                    if not _no_source_cache_is_valid(cache_path, cached, symbol):
+                        log.error("parquet_cache_manifest_invalid", symbol=symbol)
+                        raise SourceSnapshotError(
+                            f"stitched cache manifest/hash invalid for {symbol}"
+                        )
+                    matches = sorted(self.nt_exports_dir.glob(pattern))
+                    if not matches:
+                        self._record_selected_source(
+                            symbol, "stitched_parquet", [cache_path]
+                        )
+                        log.info(
+                            "parquet_cache_hit_no_source",
+                            symbol=symbol,
+                            rows=len(cached),
+                            cache_file=cache_path.name,
+                        )
+                        return cached
+                    source_set_appeared = True
+                if source_set_appeared:
                     log.info(
-                        "parquet_cache_stale",
+                        "nt_source_set_appeared_during_cache_read",
                         symbol=symbol,
-                        reason="source files newer than cache",
+                        contracts=len(matches),
                     )
-            except Exception as e:
-                log.warning("parquet_cache_read_failed", symbol=symbol, error=str(e))
-
-        # Cache miss or stale - stitch contracts from source files
-        if len(matches) == 1:
-            # Single file - just load it
-            combined = load_ninjatrader_export(str(matches[0]))
-        else:
-            # Multiple contracts - stitch them together
-            all_dfs = []
-            for file_path in matches:
-                df = load_ninjatrader_export(str(file_path))
-                if not df.empty:
-                    all_dfs.append(df)
-
-            if not all_dfs:
-                return pd.DataFrame()
-
-            # Concatenate all dataframes
-            combined = pd.concat(all_dfs)
-
-            # Remove duplicate timestamps (keep first occurrence - earlier contract)
-            combined = combined[~combined.index.duplicated(keep="first")]
-
-            # Sort by timestamp
-            combined.sort_index(inplace=True)
-
-            log.info(
-                "nt_contracts_stitched",
-                symbol=symbol,
-                contracts=len(all_dfs),
-                total_rows=len(combined),
-                start=str(combined.index[0]),
-                end=str(combined.index[-1]),
+            fresh = (
+                None
+                if source_set_appeared
+                else _read_fresh_source_cache(cache_path, matches, symbol)
             )
+            if fresh is not None:
+                self._record_selected_source(
+                    symbol,
+                    "stitched_parquet",
+                    [cache_path],
+                    identity_kind="ninjatrader_exports",
+                    identity_paths=matches,
+                )
+                log.info(
+                    "parquet_cache_hit",
+                    symbol=symbol,
+                    rows=len(fresh),
+                    cache_file=cache_path.name,
+                )
+                return fresh
+            matches = sorted(self.nt_exports_dir.glob(pattern))
 
-        if not combined.empty:
-            self._record_selected_source(
-                symbol, "ninjatrader_exports", sorted(matches, key=lambda path: str(path))
-            )
-
-        # V3.8.2: Save to parquet cache for next time
-        # V3.9: Include pre-computed session close flags
-        if not combined.empty:
             try:
-                cache_dir.mkdir(parents=True, exist_ok=True)
+                combined, manifest = _build_stitched_snapshot(
+                    symbol, matches, self.nt_exports_dir
+                )
 
                 # V3.9: Pre-compute session close flags (expensive TZ conversion done once)
                 log.info(
                     "computing_session_close_flags", symbol=symbol, rows=len(combined)
                 )
                 combined["is_session_close"] = compute_session_close_flags(combined)
+                manifest = _complete_stitch_manifest(manifest, combined)
+                # The same deterministic manifest is embedded in the parquet so
+                # provenance remains inseparable from the data even if a crash
+                # occurs between the two atomic final-path renames.
+                combined.attrs["ralph_stitch_manifest"] = manifest
+                _revalidate_snapshot_sources(
+                    matches,
+                    manifest,
+                    source_root=self.nt_exports_dir,
+                    symbol=symbol,
+                )
 
-                combined.to_parquet(cache_path, compression="snappy")
+                # A stale sidecar must never describe a newly published parquet.
+                # If publication is interrupted, readers see either the prior full
+                # cache or the new full cache; no direct write touches the final path.
+                manifest_path = stitch_manifest_path(cache_path)
+                manifest_path.unlink(missing_ok=True)
+                atomic_write_parquet(combined, cache_path, compression="snappy")
+                atomic_write_json(manifest, manifest_path)
                 log.info(
                     "parquet_cache_saved",
                     symbol=symbol,
                     rows=len(combined),
                     cache_file=cache_path.name,
                     has_session_close=True,
+                    policy_version=HISTORICAL_STITCH_POLICY_VERSION,
+                    manifest_file=manifest_path.name,
                 )
-            except Exception as e:
-                log.warning("parquet_cache_save_failed", symbol=symbol, error=str(e))
-
-        return combined
+                log.info(
+                    "nt_contracts_stitched",
+                    symbol=symbol,
+                    contracts=len(matches),
+                    total_rows=len(combined),
+                    start=str(combined.index[0]),
+                    end=str(combined.index[-1]),
+                )
+                self._record_selected_source(
+                    symbol, "ninjatrader_exports", matches
+                )
+                return combined
+            except Exception as exc:
+                # Fail loudly on the new source revision. Returning the prior
+                # cache as an ordinary non-empty frame would make callers cache
+                # stale evidence without any degraded status; falling through to
+                # a different data plane would be equally ambiguous.
+                log.error("nt_snapshot_build_failed", symbol=symbol, error=str(exc))
+                raise SourceSnapshotError(
+                    f"refusing incomplete historical snapshot for {symbol}: {exc}"
+                ) from exc
 
     def _load_from_parquet_cache(self, symbol: str) -> pd.DataFrame:
         """Load data from legacy parquet cache (DataBento format)."""
