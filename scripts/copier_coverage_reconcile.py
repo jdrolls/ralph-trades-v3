@@ -268,10 +268,13 @@ def build_desired_state(
             if (
                 normalize_account(exclusion.master) == normalize_account(seat.master)
                 and exclusion.instrument_root == root
-                and exclusion.follower.strip().casefold() == seat.follower.strip().casefold()
-                and exclusion.master != seat.master.strip()
+                and normalize_account(exclusion.follower) == normalize_account(seat.follower)
+                and (
+                    exclusion.master != seat.master.strip()
+                    or exclusion.follower.strip().casefold() != seat.follower.strip().casefold()
+                )
             ):
-                raise ValueError("exclusion identity mismatch: master spelling is not exact")
+                raise ValueError("exclusion identity mismatch: account spelling is not exact")
         if not root:
             raise ValueError(f"seat {seat.live_strategy_id} has blank instrument root")
         contract_value = current_contracts.get((seat.master.strip(), root))
@@ -410,6 +413,10 @@ def plan_copier_state(
                 route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
                                     exclusion.follower, "", "", "")
                 diffs.append(CopierRouteDiff(route, "identity_mismatch", "excluded master spelling is a normalized near-miss", "manual_review"))
+            else:
+                route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
+                                    exclusion.follower, "", "", "")
+                diffs.append(CopierRouteDiff(route, "excluded_route_missing", "excluded route is absent from observed topology", "manual_review"))
             continue
         followers = [f for f in matching[0].followers if f.account.strip().casefold() == exclusion.follower.strip().casefold()]
         normalized_followers = [

@@ -420,9 +420,32 @@ def test_excluded_route_armed_is_an_explicit_disarm_plan() -> None:
     assert not plan.converged
 
 
+def test_excluded_route_missing_requires_manual_review() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+    )
+    plan = plan_copier_state(desired, [tab(master="Other-Master", instrument="MNQ SEP26")])
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("excluded_route_missing", "manual_review"),
+    ]
+
+
 def test_exclusion_master_near_miss_fails_closed_before_desired_state() -> None:
     exclusion = CopierExclusion(
         "SimCT_Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    with pytest.raises(ValueError, match="identity mismatch"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+        )
+
+
+def test_exclusion_follower_near_miss_fails_closed_before_desired_state() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY_1", "temporary test isolation",
     )
     with pytest.raises(ValueError, match="identity mismatch"):
         build_desired_state(
