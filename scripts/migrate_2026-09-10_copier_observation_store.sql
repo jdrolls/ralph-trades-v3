@@ -189,6 +189,25 @@ BEGIN
   RETURN FOUND;
 END $$;
 
+-- The observation claim can block on row locks. Recheck the kill switch and
+-- the exact durable execution claim immediately before a copier side effect.
+CREATE OR REPLACE FUNCTION public.production_capability_revalidate_copier_execution(
+  p_durable_intent_id uuid, p_execution_claim_id uuid, p_owner_id text
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE intent public.production_capability_intents%ROWTYPE;
+BEGIN
+  IF (session_user <> current_user AND session_user <> 'ralph_production_capability')
+     OR p_durable_intent_id IS NULL OR p_execution_claim_id IS NULL
+     OR p_owner_id IS NULL OR p_owner_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' THEN RETURN false; END IF;
+  IF EXISTS (SELECT 1 FROM public.production_capability_kill_switch WHERE singleton AND is_active) THEN RETURN false; END IF;
+  SELECT * INTO intent FROM public.production_capability_intents
+   WHERE intent_id = p_durable_intent_id FOR SHARE;
+  RETURN FOUND AND intent.execution_state = 'claimed'
+    AND intent.execution_claim_id IS NOT DISTINCT FROM p_execution_claim_id
+    AND intent.execution_claim_owner IS NOT DISTINCT FROM p_owner_id
+    AND intent.operation = 'copier_repair';
+END $$;
+
 REVOKE ALL ON TABLE public.production_capability_copier_observations,
   public.production_capability_copier_observation_claims,
   public.production_capability_copier_observer_keys
@@ -196,9 +215,11 @@ REVOKE ALL ON TABLE public.production_capability_copier_observations,
 REVOKE ALL ON FUNCTION public.production_capability_copier_append_only(),
   public.production_capability_record_copier_observation(text,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz),
   public.production_capability_claim_copier_observation(text,uuid,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz)
+  ,public.production_capability_revalidate_copier_execution(uuid,uuid,text)
   FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO ralph_production_capability;
 GRANT EXECUTE ON FUNCTION public.production_capability_record_copier_observation(text,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz),
   public.production_capability_claim_copier_observation(text,uuid,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz)
+  ,public.production_capability_revalidate_copier_execution(uuid,uuid,text)
   TO ralph_production_capability;
 COMMIT;

@@ -328,6 +328,9 @@ class CopierObservationStore(Protocol):
     def claim(self, binding: Any, execution_claim_id: uuid.UUID, owner_id: str) -> None:
         """Atomically claim the exact observation for the exact capability claim."""
 
+    def revalidate(self, durable_intent_id: uuid.UUID, execution_claim_id: uuid.UUID, owner_id: str) -> None:
+        """Recheck the kill switch and exact claim immediately before dispatch."""
+
 
 class RiskGate(Protocol):
     """Trusted live-state verifier for risk, position, and kill-switch evidence."""
@@ -465,6 +468,7 @@ def execute_typed_capability(
     if request.operation is CapabilityOperation.COPIER_REPAIR and (
         copier_observation_store is None or copier_observation is None
         or not hasattr(copier_observation_store, "claim")
+        or not hasattr(copier_observation_store, "revalidate")
     ):
         return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.PREREQUISITE_INCOMPLETE)
 
@@ -546,6 +550,14 @@ def execute_typed_capability(
         except Exception:
             return _abort_consumed_intent(
                 intent_store, request, CapabilityDenial.PRECONDITION_EVIDENCE_INVALID,
+            )
+        try:
+            copier_observation_store.revalidate(
+                request.durable_intent.intent_id, execution_claim_id, request.owner_id,
+            )
+        except Exception:
+            return _abort_consumed_intent(
+                intent_store, request, CapabilityDenial.EXECUTION_FENCE_FAILED,
             )
 
     # The reviewed executor contract is synchronous and cancellation-safe. Its

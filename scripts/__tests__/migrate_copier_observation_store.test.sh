@@ -93,6 +93,13 @@ CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','1111
 [[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
 pass 'fresh connection claims exact intent'
 
+REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1');"
+admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'final execution revalidation'
+admin -c "UPDATE public.production_capability_kill_switch SET is_active=true WHERE singleton" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'kill switch bypassed final execution revalidation'
+pass 'final execution fence rechecks claim and kill switch'
+
 [[ "$(cap -Atq -c "$CLAIM")" == f ]] || fail 'replay claim was accepted'
 pass 'restart/replay claim is rejected'
 

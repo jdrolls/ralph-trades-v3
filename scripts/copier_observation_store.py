@@ -24,6 +24,7 @@ _RECORD_SQL = """SELECT public.production_capability_record_copier_observation(
 %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
 _CLAIM_SQL = """SELECT public.production_capability_claim_copier_observation(
 %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+_REVALIDATE_SQL = """SELECT public.production_capability_revalidate_copier_execution(%s,%s,%s)"""
 
 
 def _aware(value: datetime) -> datetime:
@@ -120,6 +121,26 @@ class DurableCopierObservationStore:
             if not claimed:
                 connection.rollback()
                 raise RuntimeError("copier observation claim rejected")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def revalidate(self, durable_intent_id: UUID, execution_claim_id: UUID, owner_id: str) -> None:
+        """Perform the final kill-switch and claim fence before dispatch."""
+        if type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID \
+                or not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("execution claim and owner are required")
+        connection = self._connection_factory()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(_REVALIDATE_SQL, (durable_intent_id, execution_claim_id, owner_id.strip()))
+                valid = _strict_bool(cursor.fetchone()[0])
+            if not valid:
+                connection.rollback()
+                raise RuntimeError("copier execution revalidation rejected")
             connection.commit()
         except Exception:
             connection.rollback()
