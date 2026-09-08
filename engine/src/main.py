@@ -1188,6 +1188,23 @@ class RalphEngine:
             schema = self.optimizer.parameter_schema
         except AttributeError:
             schema = strategy_type.get("parameter_schema", {})
+
+        # The optimizer space contains the effective per-instrument bounds,
+        # which may differ from the strategy schema.
+        try:
+            from skopt.space import Categorical as _SkCategorical, Real as _SkReal
+
+            for dim in (self.optimizer.space or []):
+                name = getattr(dim, "name", None)
+                if name is None or isinstance(dim, _SkCategorical):
+                    continue
+                entry = schema.setdefault(name, {})
+                entry["min"], entry["max"] = dim.low, dim.high
+                if entry.get("type") != "categorical":
+                    entry["type"] = "float" if isinstance(dim, _SkReal) else "int"
+        except AttributeError:
+            pass
+
         jitter_params_up, jitter_params_down, jittered_keys = self._jitter_params(
             params, schema
         )
@@ -1336,6 +1353,23 @@ class RalphEngine:
             jittered_keys.append(key)
 
         return jitter_params_up, jitter_params_down, jittered_keys
+
+    def _apply_robustness_discount(self, result: dict) -> None:
+        """Apply the declared #1687 plateau discount to the final objective."""
+        robust = result.get("robust") or {}
+        base_v5 = robust.get("base_v5_score") or 0.0
+        if robust.get("variants_evaluated", 0) > 0 and base_v5 > 0:
+            plateau_ratio = min(
+                1.0,
+                max(0.0, (robust.get("v5_score") or 0.0) / base_v5),
+            )
+            result["optimization_score"] *= plateau_ratio
+            result["robustness_discount_applied"] = plateau_ratio
+            if plateau_ratio < 0.5:
+                log.info(
+                    "robust_point_sensitive_candidate",
+                    plateau_ratio=round(plateau_ratio, 3),
+                )
 
     @staticmethod
     def _align_signals_to_index(signals, index, base_timeframe=None, return_offset=False):
@@ -2954,22 +2988,7 @@ class RalphEngine:
                         result["optimization_score"] *= dsr_conf
 
                         # #1687: declared robustness rule — plateau discount on the final objective.
-                        robust = result.get("robust") or {}
-                        base_v5 = robust.get("base_v5_score") or 0.0
-                        if robust.get("variants_evaluated", 0) > 0 and base_v5 > 0:
-                            plateau_ratio = min(
-                                1.0,
-                                max(0.0, (robust.get("v5_score") or 0.0) / base_v5),
-                            )
-                            result["optimization_score"] *= plateau_ratio
-                            result["robustness_discount_applied"] = plateau_ratio
-                            if plateau_ratio < 0.5:
-                                log.info(
-                                    "robust_point_sensitive_candidate",
-                                    strategy=strategy_type_id,
-                                    instrument=instrument["id"],
-                                    plateau_ratio=round(plateau_ratio, 3),
-                                )
+                        self._apply_robustness_discount(result)
 
                         result["phase_weights"] = None  # No longer used in V5
 

@@ -5,6 +5,7 @@ import types
 
 import pandas as pd
 import pytest
+from skopt.space import Integer
 
 import src.main as main_mod
 from src.main import RalphEngine
@@ -43,6 +44,25 @@ def test_jitter_clamps_integer_to_schema_max():
     assert keys == ["period"]
     assert up["period"] == 10
     assert down["period"] == 9
+
+
+def test_jitter_clamps_to_effective_optimizer_bounds(monkeypatch):
+    schema = {"tp_ticks": {"type": "int", "min": 4, "max": 200}}
+    stub = _stub(schema)
+    stub.optimizer.space = [Integer(20, 80, name="tp_ticks")]
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args[2])
+        return _result()
+
+    monkeypatch.setattr(main_mod, "evaluate_strategy_v5", lambda *a, **k: {"v5_score": 1.0})
+    stub.run_backtest = run
+    stub.run_robust_backtest(ST, INST, {"tp_ticks": 80}, base_result=_result())
+
+    assert calls[0]["tp_ticks"] == 80
+    assert calls[1]["tp_ticks"] == 76
+    assert all(20 <= call["tp_ticks"] <= 80 for call in calls)
 
 
 def test_jitter_skips_fixed_categorical_and_non_numeric_values():
@@ -130,15 +150,6 @@ def test_zero_trade_variant_contributes_zero_without_failure(monkeypatch):
     assert result["robust"]["v5_score"] == pytest.approx(10 / 3)
 
 
-def _apply_discount(result):
-    robust = result.get("robust") or {}
-    base_v5 = robust.get("base_v5_score") or 0.0
-    if robust.get("variants_evaluated", 0) > 0 and base_v5 > 0:
-        ratio = min(1.0, max(0.0, (robust.get("v5_score") or 0.0) / base_v5))
-        result["optimization_score"] *= ratio
-        result["robustness_discount_applied"] = ratio
-
-
 @pytest.mark.parametrize(
     "evaluated,base,robust,expected,has_discount",
     [(2, 100, 20, 20, True), (2, 100, 120, 100, True), (0, 100, 20, 100, False), (2, 0, 20, 100, False)],
@@ -152,6 +163,8 @@ def test_plateau_discount_policy(evaluated, base, robust, expected, has_discount
             "v5_score": robust,
         },
     }
-    _apply_discount(result)
+    stub = types.SimpleNamespace()
+    stub._apply_robustness_discount = RalphEngine._apply_robustness_discount.__get__(stub)
+    stub._apply_robustness_discount(result)
     assert result["optimization_score"] == expected
     assert ("robustness_discount_applied" in result) is has_discount
