@@ -45,8 +45,8 @@ class FakePlatform:
         self.calls.append(("close", pid, timeout_seconds))
         return self.close_result
 
-    def terminate_exact(self, pid, timeout_seconds):
-        self.calls.append(("terminate", pid, timeout_seconds))
+    def terminate_exact(self, pid, expected_started_at, timeout_seconds):
+        self.calls.append(("terminate", pid, expected_started_at, timeout_seconds))
         return self.terminate_result
 
     def launch_normal(self):
@@ -59,7 +59,7 @@ def run(executor, operation):
 
 
 def make_executor(platform):
-    return NinjaTraderRecoveryExecutor(platform, session_id=SESSION, clock=lambda: NOW, sleeper=lambda _: None)
+    return NinjaTraderRecoveryExecutor(platform, clock=lambda: NOW, sleeper=lambda _: None)
 
 
 def test_visible_close_precedes_success_and_returns_exact_observation():
@@ -81,7 +81,7 @@ def test_failed_visible_close_allows_only_exact_pid_bounded_fallback():
     result = run(executor, CapabilityOperation.NINJATRADER_TERMINATE)
 
     assert result.result.value == "success"
-    assert ("terminate", 42, 15) in platform.calls
+    assert ("terminate", 42, NOW, 15) in platform.calls
 
 
 def test_termination_before_visible_close_is_denied_without_platform_mutation():
@@ -158,7 +158,7 @@ def test_separate_recovery_session_cannot_reuse_close_predecessor():
     first = make_executor(platform)
     with pytest.raises(Exception, match="visible NinjaTrader close failed"):
         run(first, CapabilityOperation.NINJATRADER_CLOSE)
-    second = NinjaTraderRecoveryExecutor(platform, session_id="another-session", clock=lambda: NOW, sleeper=lambda _: None)
+    second = NinjaTraderRecoveryExecutor(platform, clock=lambda: NOW, sleeper=lambda _: None)
     with pytest.raises(Exception, match="requires recorded visible close"):
         second.execute(CapabilityOperation.NINJATRADER_TERMINATE, SCOPE, "actual-sql-replay-key", uuid.uuid4())
 

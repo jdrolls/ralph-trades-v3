@@ -67,7 +67,7 @@ class NinjaTraderPlatform(Protocol):
 
     def close_visible(self, process_id: int, timeout_seconds: int) -> bool: ...
 
-    def terminate_exact(self, process_id: int, timeout_seconds: int) -> bool: ...
+    def terminate_exact(self, process_id: int, expected_started_at: datetime, timeout_seconds: int) -> bool: ...
 
     def launch_normal(self) -> bool: ...
 
@@ -96,21 +96,36 @@ class WindowsNinjaTraderPlatform:
 
     def close_visible(self, process_id: int, timeout_seconds: int) -> bool:
         try:
-            from pywinauto import Desktop
-            windows = Desktop(backend="uia").windows()
-            center = next(
-                (window for window in windows
-                 if window.element_info.class_name == "ControlCenter"
-                 and window.is_visible() and window.process_id() == process_id),
-                None,
-            )
-            if center is None:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            HWND = wintypes.HWND
+            user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM), wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.IsWindowVisible.argtypes = [HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetClassNameW.restype = ctypes.c_int
+            found = []
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM)
+            def visit(hwnd, _):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                name = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(hwnd, name, len(name))
+                if pid.value == process_id and name.value == "ControlCenter":
+                    found.append(hwnd)
+                    return False
+                return True
+            user32.EnumWindows(visit, 0)
+            if not found:
                 return False
             # WM_CLOSE through SendMessageTimeout is the same visible window
             # close request, with an OS-enforced deadline.  pywinauto's
             # click_input has no cancellation guarantee and could leave an
             # executor blocked while the lifecycle request remains live.
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
             user32.SendMessageTimeoutW.argtypes = [
                 wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                 wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
@@ -118,24 +133,55 @@ class WindowsNinjaTraderPlatform:
             user32.SendMessageTimeoutW.restype = wintypes.LRESULT
             result = ctypes.c_size_t()
             sent = user32.SendMessageTimeoutW(
-                int(center.handle), 0x0010, 0, 0, 0x0002 | 0x0001,
+                found[0], 0x0010, 0, 0, 0x0002 | 0x0001,
                 max(1, int(timeout_seconds * 1000)), ctypes.byref(result),
             )
             return bool(sent)
         except Exception as exc:
             raise OperationalExecutorError(f"visible Control Center close failed: {exc}") from exc
 
-    def terminate_exact(self, process_id: int, timeout_seconds: int) -> bool:
+    def terminate_exact(self, process_id: int, expected_started_at: datetime, timeout_seconds: int) -> bool:
         if type(process_id) is not int or process_id <= 0:
             raise OperationalExecutorError("invalid NinjaTrader PID")
+        if type(expected_started_at) is not datetime or expected_started_at.tzinfo is None:
+            raise OperationalExecutorError("process start identity is invalid")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_TERMINATE = 0x0001
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        handle = kernel.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, process_id)
+        if not handle:
+            raise OperationalExecutorError("exact NinjaTrader PID could not be opened")
         try:
-            subprocess.run(
-                ["taskkill.exe", "/PID", str(process_id), "/T", "/F"],
-                check=True, capture_output=True, text=True, timeout=timeout_seconds,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise OperationalExecutorError(f"exact NinjaTrader termination failed: {exc}") from exc
-        return True
+            path = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(path))
+            kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+                raise OperationalExecutorError("NinjaTrader image path could not be verified")
+            if path.value.casefold() != NT_EXECUTABLE.casefold():
+                raise OperationalExecutorError("PID image is not the approved NinjaTrader executable")
+            creation = wintypes.FILETIME(); exit_time = wintypes.FILETIME()
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME)]
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            if not kernel.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_time), ctypes.byref(wintypes.FILETIME()), ctypes.byref(wintypes.FILETIME())):
+                raise OperationalExecutorError("NinjaTrader process start time could not be verified")
+            ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            actual = datetime(1601, 1, 1, tzinfo=timezone.utc).fromtimestamp(ticks / 10_000_000, timezone.utc)
+            expected = expected_started_at.astimezone(timezone.utc)
+            if abs((actual - expected).total_seconds()) > 1.0:
+                raise OperationalExecutorError("NinjaTrader process identity changed before termination")
+            kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel.TerminateProcess.restype = wintypes.BOOL
+            if not kernel.TerminateProcess(handle, 1):
+                raise OperationalExecutorError("exact NinjaTrader termination request failed")
+            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel.WaitForSingleObject.restype = wintypes.DWORD
+            if kernel.WaitForSingleObject(handle, max(1, int(timeout_seconds * 1000))) != 0:
+                raise OperationalExecutorError("exact NinjaTrader termination did not complete")
+            return True
+        finally:
+            kernel.CloseHandle(handle)
 
     def launch_normal(self) -> bool:
         try:
@@ -148,16 +194,12 @@ class WindowsNinjaTraderPlatform:
 class NinjaTraderRecoveryExecutor:
     """Fail-closed executor for exact, simulation-only NT lifecycle actions."""
 
-    def __init__(self, platform: NinjaTraderPlatform, *, session_id: str, clock=None, sleeper=None, monotonic=None):
-        if not isinstance(session_id, str) or not session_id or any(c in session_id for c in ":|\r\n"):
-            raise ValueError("recovery session_id must be a nonempty delimiter-safe token")
+    def __init__(self, platform: NinjaTraderPlatform, *, clock=None, sleeper=None, monotonic=None):
         self._platform = platform
-        self._session_id = session_id
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._sleep = sleeper or time.sleep
         self._monotonic = monotonic or time.monotonic
-        self._close_claim: uuid.UUID | None = None
-        self._close_attempt: tuple[uuid.UUID, str, int, datetime] | None = None
+        self._close_attempt: tuple[str, int, datetime] | None = None
         self._terminated_claim: uuid.UUID | None = None
 
     def execute(
@@ -187,8 +229,7 @@ class NinjaTraderRecoveryExecutor:
     def _close(self, scope, claim_id, before):
         pid = self._single_pid(before)
         identity = self._process_start(before, pid)
-        self._close_claim = claim_id
-        self._close_attempt = (claim_id, scope.host, pid, identity)
+        self._close_attempt = (scope.host, pid, identity)
         if not self._platform.close_visible(pid, MAX_CLOSE_SECONDS):
             raise OperationalExecutorError("visible NinjaTrader close failed")
         after = self._wait_for(lambda s: not s.process_present, MAX_CLOSE_SECONDS)
@@ -200,10 +241,10 @@ class NinjaTraderRecoveryExecutor:
         if self._close_attempt is None:
             raise OperationalExecutorError("bounded termination requires recorded visible close attempt")
         pid = self._single_pid(before)
-        attempt_claim, attempt_host, attempt_pid, attempt_started = self._close_attempt
+        attempt_host, attempt_pid, attempt_started = self._close_attempt
         if attempt_host != scope.host or attempt_pid != pid or attempt_started != self._process_start(before, pid):
             raise OperationalExecutorError("NinjaTrader PID identity changed after visible close")
-        if not self._platform.terminate_exact(pid, MAX_TERMINATE_SECONDS):
+        if not self._platform.terminate_exact(pid, attempt_started, MAX_TERMINATE_SECONDS):
             raise OperationalExecutorError("bounded exact-PID termination failed")
         after = self._wait_for(lambda s: not s.process_present, MAX_TERMINATE_SECONDS)
         if after is None:
@@ -212,7 +253,7 @@ class NinjaTraderRecoveryExecutor:
         return self._success(CapabilityOperation.NINJATRADER_TERMINATE, scope, claim_id, after, "ninjatrader_terminated")
 
     def _launch(self, scope, claim_id, before):
-        if self._close_claim is None and self._terminated_claim is None:
+        if self._close_attempt is None and self._terminated_claim is None:
             raise OperationalExecutorError("normal launch requires completed close or termination")
         if before.process_present:
             raise OperationalExecutorError("NinjaTrader is already running")
