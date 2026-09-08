@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,10 @@ CopierFollower = MODULE.CopierFollower
 CopierTab = MODULE.CopierTab
 FirmInstrumentPolicy = MODULE.FirmInstrumentPolicy
 Seat = MODULE.Seat
+CopierExclusion = MODULE.CopierExclusion
+ExclusionEvidence = MODULE.ExclusionEvidence
+build_desired_state = MODULE.build_desired_state
+plan_copier_state = MODULE.plan_copier_state
 evaluate = MODULE.evaluate
 parse_copier_tabs = MODULE.parse_copier_tabs
 gate_evaluation = MODULE._gate_evaluation
@@ -43,6 +48,39 @@ def tab(
     followers: tuple[object, ...] = (CopierFollower("TDFY-1", True),),
 ) -> object:
     return CopierTab(master, instrument, followers)
+
+
+def eligible_seat(**kwargs: object) -> object:
+    values = {
+        "master": "SimCT-Tradeify-2",
+        "instrument_id": "GC.v.0",
+        "follower": "TDFY-1",
+        "firm": "tradeify",
+        "status": "eval_passed",
+        "eval_start_date": "2026-07-01",
+        "role": "live",
+        "execution_status": "execution_verified",
+        "account_active": True,
+    }
+    values.update(kwargs)
+    return Seat("1", pfa_id="33", **values)
+
+
+def current_contracts(value: str = "GC AUG26") -> dict[tuple[str, str], str]:
+    return {("SimCT-Tradeify-2", "GC"): value}
+
+
+def exclusion_evidence(
+    entries: tuple[object, ...] = (),
+    *,
+    source: str = "reviewed:1617",
+    attested_at: datetime | None = None,
+) -> object:
+    return ExclusionEvidence(
+        source,
+        entries,
+        attested_at=attested_at or datetime.now(timezone.utc),
+    )
 
 
 def codes(evaluation: object, severity: str) -> list[str]:
@@ -272,3 +310,228 @@ def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
 
     assert result.critical == ()
     assert result.seats == 1
+
+
+def test_desired_state_requires_attested_exclusion_evidence() -> None:
+    with pytest.raises(ValueError, match="exclusion evidence"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(), None,
+        )
+    with pytest.raises(ValueError, match="exclusion evidence"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(),
+            ExclusionEvidence("reviewed:1617", (), declared=1),
+        )
+
+
+def test_desired_state_accepts_explicit_empty_exclusion_evidence() -> None:
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(),
+        exclusion_evidence(source="reviewed:1617:no-exclusions"),
+    )
+    assert len(desired.routes) == 1
+    assert desired.routes[0].resolved_contract == "GC 08-26"
+
+
+def test_desired_state_excludes_only_exact_route() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(),
+        exclusion_evidence((exclusion,)),
+    )
+    assert desired.routes == ()
+    assert desired.exclusions[0].resolved_contract == "GC 08-26"
+    assert desired.exclusions[0].reason == exclusion.reason
+
+
+@pytest.mark.parametrize("status", ["pa_pending", "payout_received"])
+def test_desired_state_rejects_statuses_outside_authoritative_loader_universe(status: str) -> None:
+    with pytest.raises(ValueError, match="ineligible follower status"):
+        build_desired_state(
+            [eligible_seat(status=status)], current_contracts(), exclusion_evidence(),
+        )
+
+
+@pytest.mark.parametrize(
+    "observed,expected_status,expected_action",
+    [
+        ([], "missing_tab", "create_tab"),
+        ([tab(instrument="GC DEC26")], "wrong_contract", "repair_contract"),
+        ([tab(followers=(CopierFollower("TDFY-1", False),))], "follower_off", "arm_follower"),
+        ([tab(followers=(CopierFollower("OTHER", True),))], "missing_follower", "add_follower"),
+    ],
+)
+def test_plan_reports_exact_route_repair_needed(
+    observed: list[object], expected_status: str, expected_action: str,
+) -> None:
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(),
+        exclusion_evidence(),
+    )
+    plan = plan_copier_state(desired, observed or [tab(master="Other", instrument="MNQ SEP26")])
+    expected = [(expected_status, expected_action)]
+    if not observed or expected_status in {"wrong_contract", "missing_follower"}:
+        expected.append(("orphan_armed_tab", "manual_review"))
+    assert [(item.status, item.action) for item in plan.diffs] == expected
+
+
+def test_plan_is_idempotently_converged_after_exact_repair() -> None:
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(),
+        exclusion_evidence(),
+    )
+    plan = plan_copier_state(desired, [tab(instrument="GC AUG26")])
+    assert plan.converged
+    assert plan.diffs == ()
+
+
+def test_plan_rejects_ambiguous_tabs_and_bad_contract_evidence() -> None:
+    with pytest.raises(ValueError, match="authoritative current contract"):
+        build_desired_state(
+            [eligible_seat()], current_contracts("GC"),
+            exclusion_evidence(),
+        )
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(),
+        exclusion_evidence(),
+    )
+    with pytest.raises(ValueError, match="ambiguous copier tabs"):
+        plan_copier_state(desired, [tab(), tab()])
+
+
+def test_plan_rejects_alias_master_and_nonboolean_armed_state() -> None:
+    desired = build_desired_state(
+        [eligible_seat(master="SimCT-Apex-3")],
+        {("SimCT-Apex-3", "GC"): "GC AUG26"},
+        exclusion_evidence(),
+    )
+    with pytest.raises(ValueError, match="malformed follower"):
+        plan_copier_state(
+            desired,
+            [CopierTab("SimCT-Apex-3", "GC AUG26", (CopierFollower("TDFY-1", "false"),))],
+        )
+    alias = CopierTab("SimCT_Apex-3", "GC AUG26", (CopierFollower("TDFY-1", True),))
+    plan = plan_copier_state(desired, [alias])
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("identity_mismatch", "manual_review"), ("orphan_armed_tab", "manual_review"),
+    ]
+
+
+def test_excluded_route_armed_is_an_explicit_disarm_plan() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+    )
+    plan = plan_copier_state(desired, [tab(instrument="GC AUG26")])
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("excluded_route_armed", "disarm_follower"),
+    ]
+    assert not plan.converged
+
+
+def test_excluded_route_missing_requires_manual_review() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+    )
+    plan = plan_copier_state(desired, [tab(master="Other-Master", instrument="MNQ SEP26")])
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("excluded_route_missing", "manual_review"), ("orphan_armed_tab", "manual_review"),
+    ]
+
+
+def test_orphan_armed_follower_requires_manual_review() -> None:
+    desired = build_desired_state(
+        [eligible_seat()], current_contracts(), exclusion_evidence(),
+    )
+    plan = plan_copier_state(
+        desired,
+        [tab(master="Other-Master", followers=(CopierFollower("UNKNOWN", True),))],
+    )
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("missing_tab", "create_tab"), ("orphan_armed_tab", "manual_review"),
+    ]
+
+
+def test_exclusion_master_near_miss_fails_closed_before_desired_state() -> None:
+    exclusion = CopierExclusion(
+        "SimCT_Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    with pytest.raises(ValueError, match="identity mismatch"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+        )
+
+
+def test_exclusion_follower_near_miss_fails_closed_before_desired_state() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY_1", "temporary test isolation",
+    )
+    with pytest.raises(ValueError, match="identity mismatch"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+        )
+
+
+def test_exclusion_for_nonexistent_follower_fails_closed() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-9", "temporary test isolation",
+    )
+    with pytest.raises(ValueError, match="does not match an eligible seat"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(), exclusion_evidence((exclusion,)),
+        )
+
+
+def test_exclusion_attestation_must_be_fresh_for_current_contract() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    with pytest.raises(ValueError, match="stale for the current contract"):
+        build_desired_state(
+            [eligible_seat()], current_contracts("GC SEP26"), exclusion_evidence((exclusion,)),
+        )
+
+
+def test_old_exclusion_attestation_cannot_silently_rearm_route() -> None:
+    old = datetime.now(timezone.utc) - timedelta(minutes=6)
+    with pytest.raises(ValueError, match="exclusion attestation is stale"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(), exclusion_evidence(attested_at=old),
+        )
+
+
+def test_future_exclusion_attestation_is_rejected_with_injected_observation_time() -> None:
+    future = datetime(2026, 9, 8, 12, 5, tzinfo=timezone.utc)
+    observed = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+    evidence = exclusion_evidence(attested_at=future)
+    with pytest.raises(ValueError, match="exclusion attestation is stale"):
+        build_desired_state([eligible_seat()], current_contracts(), evidence, observed_at=observed)
+
+
+def test_exact_and_alias_master_tabs_require_manual_review() -> None:
+    desired = build_desired_state([eligible_seat()], current_contracts(), exclusion_evidence())
+    plan = plan_copier_state(
+        desired,
+        [tab(), tab(master="SimCT_Tradeify-2")],
+    )
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("identity_mismatch", "manual_review"), ("orphan_armed_tab", "manual_review"),
+    ]
+
+
+def test_follower_dash_underscore_near_miss_requires_manual_review() -> None:
+    desired = build_desired_state([eligible_seat()], current_contracts(), exclusion_evidence())
+    plan = plan_copier_state(
+        desired,
+        [tab(followers=(CopierFollower("TDFY_1", True),))],
+    )
+    assert [(item.status, item.action) for item in plan.diffs] == [
+        ("identity_mismatch", "manual_review"), ("orphan_armed_tab", "manual_review"),
+    ]

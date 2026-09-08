@@ -1,0 +1,110 @@
+# Passive discovery child. Invoke through inspect_copier_structure.py for a hard deadline.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedProcessId,
+    [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedSessionId,
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{16,19}$')][string]$ExpectedStartTicks,
+    [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    if (-not [Environment]::UserInteractive) { throw 'interactive_session_required' }
+    if ((Get-Process -Id $PID).SessionId -ne $ExpectedSessionId) { throw 'session_mismatch' }
+    function Assert-Identity {
+        $target = Get-Process -Id $ExpectedProcessId -ErrorAction Stop
+        if ($target.ProcessName -cne 'NinjaTrader' -or $target.SessionId -ne $ExpectedSessionId -or
+            $target.StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks) {
+            throw 'process_identity_mismatch'
+        }
+    }
+    Assert-Identity
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
+    if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
+        $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window_identity_mismatch' }
+    # No text/value extraction: unknown names remain per-capture HMAC tokens.
+    # AutomationId/ClassName are retained only when they are safe stable
+    # identifiers, never arbitrary UI text. Password controls expose neither.
+    # Bounds are correlation hints only; null means offscreen/empty and is not
+    # actionable for clicking.
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    function Token([string]$Value) {
+        if ($Value.Length -gt 256) { throw 'text_bound_exceeded' }
+        return ([BitConverter]::ToString($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($Value)))).Replace('-', '').ToLowerInvariant()
+    }
+    function SafeIdentifier([string]$Value) {
+        if ([string]::IsNullOrEmpty($Value) -or $Value.Length -gt 128) { return $null }
+        if ($Value -notmatch '^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$') { return $null }
+        return $Value
+    }
+    function SafeBounds($Rect) {
+        $values=@([double]$Rect.X,[double]$Rect.Y,[double]$Rect.Width,[double]$Rect.Height)
+        if ($values | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) }) { throw 'invalid_screen_bounds' }
+        if ($values[2] -le 0 -or $values[3] -le 0) { return $null }
+        if ($values[0] -lt -10000 -or $values[0] -gt 10000 -or $values[1] -lt -10000 -or $values[1] -gt 10000 -or
+            $values[2] -gt 10000 -or $values[3] -gt 10000) { throw 'invalid_screen_bounds' }
+        return [ordered]@{x=$values[0]; y=$values[1]; width=$values[2]; height=$values[3]}
+    }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $rows = New-Object System.Collections.Generic.List[object]
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue(@{ element=$root; parent=-1; depth=0 })
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    while ($queue.Count -gt 0) {
+        if ($watch.Elapsed.TotalSeconds -gt 8 -or $rows.Count -ge 512) { throw 'inspection_bound_exceeded' }
+        $item = $queue.Dequeue()
+        $element = $item.element
+        $current = $element.Current
+        if ($current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
+        $runtimeId = [string]::Join(',', [int[]]$element.GetRuntimeId())
+        if (-not $seen.Add($runtimeId)) { throw 'ambiguous_repeated_element' }
+        $index = $rows.Count
+        $patterns = @($element.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
+        if ($patterns.Count -gt 32) { throw 'pattern_bound_exceeded' }
+        $knownLabel = $null
+        if (-not $current.IsPassword -and $current.Name -cin @('Apex Copier','Apex Trade Copier','Control Center','ON','OFF')) { $knownLabel = $current.Name }
+        $nameToken = $null; $idToken = $null; $classToken = $null
+        $automationId = $null; $className = $null
+        if (-not $current.IsPassword) {
+            $nameToken = Token $current.Name
+            $idToken = Token $current.AutomationId
+            $classToken = Token $current.ClassName
+            $automationId = SafeIdentifier $current.AutomationId
+            $className = SafeIdentifier $current.ClassName
+        }
+        $bounds = if ([bool]$current.IsOffscreen) { $null } else { SafeBounds $current.BoundingRectangle }
+        $rows.Add([ordered]@{ index=$index; parent=$item.parent; depth=$item.depth;
+            process_id=$current.ProcessId; control_type=$current.ControlType.ProgrammaticName;
+            known_label=$knownLabel; name_token=$nameToken; automation_id_token=$idToken;
+            class_token=$classToken; automation_id=$automationId; class_name=$className; bounds=$bounds;
+            password=[bool]$current.IsPassword;
+            enabled=[bool]$current.IsEnabled; offscreen=[bool]$current.IsOffscreen; patterns=$patterns })
+        $child = $walker.GetFirstChild($element)
+        if ($child -and $item.depth -ge 16) { throw 'depth_bound_exceeded' }
+        while ($child) {
+            if ($watch.Elapsed.TotalSeconds -gt 8 -or ($queue.Count + $rows.Count) -ge 512) { throw 'inspection_bound_exceeded' }
+            if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
+            $queue.Enqueue(@{ element=$child; parent=$index; depth=($item.depth + 1) })
+            $child = $walker.GetNextSibling($child)
+        }
+    }
+    Assert-Identity
+    if ($root.Current.ProcessId -ne $ExpectedProcessId -or $root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window_identity_changed' }
+    $result = [ordered]@{ version=1; status='discovery_only'; authoritative_topology=$false;
+        complete=$true; process_id=$ExpectedProcessId; session_id=$ExpectedSessionId;
+        process_start_ticks=$ExpectedStartTicks; window_handle=$WindowHandle;
+        captured_at=[DateTime]::UtcNow.ToString('o'); nodes=@($rows.ToArray()) }
+    $json = $result | ConvertTo-Json -Depth 8 -Compress
+    if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 262144) { throw 'output_bound_exceeded' }
+    [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+    [Console]::Out.Write($json)
+    $hmac.Dispose()
+} catch {
+    # Never print exception strings or partial UI data.
+    [Console]::Error.Write('passive_inspection_failed')
+    exit 1
+}

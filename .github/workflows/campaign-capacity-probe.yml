@@ -4,24 +4,52 @@ on:
     paths:
       - 'scripts/campaign_capacity_probe.py'
       - 'scripts/copier_coverage_reconcile.py'
+      - 'scripts/copier_repair_preconditions.py'
+      - 'scripts/__tests__/test_copier_repair_preconditions.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
+      - 'scripts/__tests__/test_inspect_copier_structure.py'
+      - 'engine/tests/test_copier_coverage_reconcile.py'
       - 'engine/src/crosstrade/trading.py'
       - 'engine/src/crosstrade/client.py'
       - 'engine/src/live/stale_tick_detector.py'
       - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
       - 'scripts/__tests__/test_campaign_capacity_probe.py'
       - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
+      - 'scripts/__tests__/test_recorded_copier_collector.py'
+      - 'scripts/ninjatrader-console/collect_copier_structure.py'
+      - 'scripts/ninjatrader-console/Test-RalphPassiveCollector.ps1'
+      - 'scripts/ninjatrader-console/nt_ui_lease.py'
+      - 'scripts/ninjatrader-console/record_computer_use.py'
+      - 'scripts/ninjatrader-console/nt_recovery_drill.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
       - '.github/workflows/campaign-capacity-probe.yml'
   push:
     branches: [main]
     paths:
       - 'scripts/campaign_capacity_probe.py'
       - 'scripts/copier_coverage_reconcile.py'
+      - 'scripts/copier_repair_preconditions.py'
+      - 'scripts/__tests__/test_copier_repair_preconditions.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
+      - 'scripts/__tests__/test_inspect_copier_structure.py'
+      - 'engine/tests/test_copier_coverage_reconcile.py'
       - 'engine/src/crosstrade/trading.py'
       - 'engine/src/crosstrade/client.py'
       - 'engine/src/live/stale_tick_detector.py'
       - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
       - 'scripts/__tests__/test_campaign_capacity_probe.py'
       - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
+      - 'scripts/__tests__/test_recorded_copier_collector.py'
+      - 'scripts/ninjatrader-console/collect_copier_structure.py'
+      - 'scripts/ninjatrader-console/Test-RalphPassiveCollector.ps1'
+      - 'scripts/ninjatrader-console/nt_ui_lease.py'
+      - 'scripts/ninjatrader-console/record_computer_use.py'
+      - 'scripts/ninjatrader-console/nt_recovery_drill.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
       - '.github/workflows/campaign-capacity-probe.yml'
 permissions:
   contents: read
@@ -34,8 +62,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install pytest
+      - run: python -m pip install pytest 'psycopg2-binary>=2.9.9' 'sqlalchemy>=2.0.25'
       - name: Verify isolated cohort, native proof, and failure cleanup
         run: python -m pytest -q scripts/__tests__/test_campaign_capacity_probe.py
       - name: Verify database assignment guard and concurrent lease acquisition
         run: bash scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh
+      - name: Verify copier topology and signed repair preconditions
+        run: PYTHONPATH=engine:scripts python -m pytest -q scripts/__tests__/test_copier_repair_preconditions.py engine/tests/test_copier_coverage_reconcile.py scripts/__tests__/test_inspect_copier_structure.py
+      - name: Verify recorded passive copier collector
+        run: PYTHONPATH=engine:scripts/ninjatrader-console:scripts python -m pytest -q scripts/__tests__/test_recorded_copier_collector.py
