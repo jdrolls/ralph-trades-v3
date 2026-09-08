@@ -227,6 +227,10 @@ EXIT_TP = 1
 EXIT_SL = 2
 EXIT_SESSION_CLOSE = 3
 EXIT_DATA_END = 4
+# Conservative fallback when an open-time entry has no completed bar yet.
+# This preserves the existing volatility-normalization fallback without
+# consulting the entry bar's as-yet unknown high/low (#1680).
+ENTRY_VOLATILITY_FALLBACK = 0.001
 
 
 @njit(cache=True)
@@ -376,7 +380,12 @@ def run_backtest_equity_path_numba(
             # Check for entry
             if entry_long[i]:
                 position = 1
-                vol = volatility[i]
+                # Entry slippage is priced at the execution bar's OPEN.  Only
+                # the preceding bar is complete at that instant; using
+                # volatility[i] would include the execution bar's future H/L
+                # (especially visible for HTF offset=0 entries, #1680).
+                vol = (volatility[next_entry_idx - 1]
+                       if next_entry_idx > 0 else ENTRY_VOLATILITY_FALLBACK)
                 impact = eta * eta_mult[i] * vol
                 entry_price = opens[next_entry_idx] * (1.0 + impact)
                 entry_idx = next_entry_idx
@@ -391,7 +400,10 @@ def run_backtest_equity_path_numba(
                 continue
             elif entry_short[i]:
                 position = -1
-                vol = volatility[i]
+                # See the long-entry branch above: open-time slippage must be
+                # based on the last completed bar, never the execution bar.
+                vol = (volatility[next_entry_idx - 1]
+                       if next_entry_idx > 0 else ENTRY_VOLATILITY_FALLBACK)
                 impact = eta * eta_mult[i] * vol
                 entry_price = opens[next_entry_idx] * (1.0 - impact)
                 entry_idx = next_entry_idx
@@ -890,8 +902,14 @@ class VectorizedBacktester:
         # Pre-calc volatility for slippage model (Simple 14-period ATR proxy)
         # TR = max(H-L, |H-Cp|, |L-Cp|)
         h_l = highs - lows
-        h_cp = np.abs(highs - np.roll(closes, 1))
-        l_cp = np.abs(lows - np.roll(closes, 1))
+        # np.roll would make the first bar compare against the FINAL close,
+        # allowing data at the end of the sample to alter an earlier fill.
+        previous_closes = np.empty_like(closes)
+        if len(previous_closes):
+            previous_closes[0] = closes[0]
+            previous_closes[1:] = closes[:-1]
+        h_cp = np.abs(highs - previous_closes)
+        l_cp = np.abs(lows - previous_closes)
         tr = np.maximum(h_l, np.maximum(h_cp, l_cp))
 
         # Rolling mean normalized by price
@@ -1175,8 +1193,12 @@ class VectorizedBacktesterLegacy:
         times = time_index.values
 
         h_l = highs - lows
-        h_cp = np.abs(highs - np.roll(closes, 1))
-        l_cp = np.abs(lows - np.roll(closes, 1))
+        previous_closes = np.empty_like(closes)
+        if len(previous_closes):
+            previous_closes[0] = closes[0]
+            previous_closes[1:] = closes[:-1]
+        h_cp = np.abs(highs - previous_closes)
+        l_cp = np.abs(lows - previous_closes)
         tr = np.maximum(h_l, np.maximum(h_cp, l_cp))
 
         vol_series = pd.Series(tr).rolling(window=14, min_periods=1).mean()
@@ -1246,7 +1268,8 @@ class VectorizedBacktesterLegacy:
                     continue
                 if entry_long[i]:
                     position = 1
-                    vol = volatility[i]
+                    vol = (volatility[next_entry_idx - 1]
+                           if next_entry_idx > 0 else ENTRY_VOLATILITY_FALLBACK)
                     impact = self.eta * vol
                     entry_price = opens[next_entry_idx] * (1 + impact)
                     entry_idx = next_entry_idx
@@ -1257,7 +1280,8 @@ class VectorizedBacktesterLegacy:
                     continue
                 elif entry_short[i]:
                     position = -1
-                    vol = volatility[i]
+                    vol = (volatility[next_entry_idx - 1]
+                           if next_entry_idx > 0 else ENTRY_VOLATILITY_FALLBACK)
                     impact = self.eta * vol
                     entry_price = opens[next_entry_idx] * (1 - impact)
                     entry_idx = next_entry_idx
