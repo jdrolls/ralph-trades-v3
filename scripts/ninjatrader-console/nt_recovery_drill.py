@@ -157,6 +157,9 @@ class _ScreenshotHandle:
         with self._frame_lock:
             fresh = time.monotonic() - self._last_success <= max(1.0, self.interval * 3)
             frame_count = len(self.frames)
+        if not fresh:
+            self._error = RecordingError("desktop capture freshness expired")
+            self._alive = False
         return bool(self._alive and self._error is None and self._thread is not None and self._thread.is_alive()
                     and fresh and frame_count and self.path.is_file() and self.path.stat().st_size > 0)
 
@@ -255,8 +258,10 @@ def assert_reacquisition_refused(recorder: ComputerUseRecorder, incident_id: str
     try:
         with recorder.session(incident_id, session_id, {}, False, heartbeat_interval=0.5):
             acquired = True
-    except LeaseError:
-        return
+    except LeaseError as exc:
+        if not acquired and str(exc) == "console is not available for agent control":
+            return
+        raise
     except RecordingError:
         if acquired:
             raise LeaseError("lease reacquisition unexpectedly succeeded")
@@ -276,6 +281,8 @@ def run(args) -> int:
     if sys.platform != "win32":
         raise RecordingError("the live drill must run in the active Windows console session")
     assert_protected_root(args)
+    if not 0.1 <= args.settle <= 30:
+        raise ValueError("settle must be 0.1..30 seconds")
     root = pathlib.Path(args.evidence_root)
     lease = LeaseStore(args.lease_root)
     time.sleep(args.settle)
@@ -315,6 +322,8 @@ def run(args) -> int:
     if body_error is not None:
         raise body_error
     if finish_error is not None:
+        if not isinstance(finish_error, RecordingError):
+            raise finish_error
         evidence = session.evidence or {}
         capture_stopped = bool(capture_handle and not capture_handle[0]._thread.is_alive())
         valid_expected = (expected_takeover and denied and evidence.get("scrub_verdict") == "not_clean"

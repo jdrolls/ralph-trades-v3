@@ -26,7 +26,7 @@ class RefusingRecorder:
     def session(self, *_args, **_kwargs):
         class Session:
             def __enter__(self):
-                raise LeaseError("human owned")
+                raise LeaseError("console is not available for agent control")
             def __exit__(self, *_args):
                 return False
         return Session()
@@ -56,6 +56,19 @@ def test_unexpected_reacquisition_is_a_failure():
             return Session()
     with pytest.raises(LeaseError, match="unexpectedly succeeded"):
         assert_reacquisition_refused(SuccessfulRecorder(), "incident", "retry")
+
+
+def test_reacquisition_probe_error_is_not_ownership_refusal():
+    class BrokenRecorder:
+        def session(self, *_args, **_kwargs):
+            class Session:
+                def __enter__(self):
+                    raise LeaseError("platform safety probe failed; control suspended")
+                def __exit__(self, *_args):
+                    return False
+            return Session()
+    with pytest.raises(LeaseError, match="platform safety probe"):
+        assert_reacquisition_refused(BrokenRecorder(), "incident", "retry")
 
 
 def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monkeypatch):
