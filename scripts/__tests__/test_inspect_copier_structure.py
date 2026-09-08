@@ -19,7 +19,9 @@ def report():
                 captured_at='2026-09-08T20:00:00Z', nodes=[dict(
                     index=0, parent=-1, depth=0, process_id=42, control_type='ControlType.Window',
                     known_label='Apex Copier', name_token='a'*64, automation_id_token='b'*64,
-                    class_token='c'*64, password=False, enabled=True, offscreen=False,
+                    class_token='c'*64, automation_id='CopierRoot', class_name='ControlCenter',
+                    bounds={'x': 10, 'y': 20, 'width': 800, 'height': 600},
+                    password=False, enabled=True, offscreen=False,
                     patterns=['WindowPatternIdentifiers.Pattern'])])
 
 
@@ -43,8 +45,12 @@ def test_identity_and_partial_results_fail_closed(field, value):
 
 
 def test_structure_bounds_and_redaction():
-    assert inspector.validate(json.dumps(report()).encode(), *IDENTITY)['status'] == 'discovery_only'
-    for mutation in ('foreign', 'depth', 'parent', 'count', 'secret', 'password'):
+    valid = inspector.validate(json.dumps(report()).encode(), *IDENTITY)
+    assert valid['status'] == 'discovery_only'
+    assert valid['nodes'][0]['automation_id'] == 'CopierRoot'
+    assert valid['nodes'][0]['class_name'] == 'ControlCenter'
+    assert valid['nodes'][0]['bounds']['width'] == 800
+    for mutation in ('foreign', 'depth', 'parent', 'count', 'secret', 'password', 'selector', 'bounds'):
         data = report()
         if mutation == 'foreign': data['nodes'][0]['process_id'] = 99
         if mutation == 'depth': data['nodes'][0]['depth'] = 17
@@ -52,6 +58,8 @@ def test_structure_bounds_and_redaction():
         if mutation == 'count': data['nodes'] *= 513
         if mutation == 'secret': data['nodes'][0]['name'] = 'unredacted'
         if mutation == 'password': data['nodes'][0]['password'] = True
+        if mutation == 'selector': data['nodes'][0]['automation_id'] = 'button with spaces'
+        if mutation == 'bounds': data['nodes'][0]['bounds']['width'] = 10001
         with pytest.raises(ValueError):
             inspector.validate(json.dumps(data).encode(), *IDENTITY)
     with pytest.raises(ValueError):

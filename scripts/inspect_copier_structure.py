@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -14,6 +15,7 @@ MAX_BYTES = 262144
 DEADLINE_SECONDS = 12
 CHILD = Path(__file__).resolve().parent / 'ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
 POWERSHELL = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+SAFE_IDENTIFIER = re.compile(r'^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$')
 
 
 def command(process_id: int, session_id: int, start_ticks: str, window_handle: int) -> list[str]:
@@ -77,8 +79,8 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                     or node['depth'] != nodes[node['parent']]['depth'] + 1))):
             raise ValueError('invalid or ambiguous UI structure')
         if set(node) != {'index', 'parent', 'depth', 'process_id', 'control_type', 'known_label',
-                         'name_token', 'automation_id_token', 'class_token', 'password',
-                         'enabled', 'offscreen', 'patterns'}:
+                         'name_token', 'automation_id_token', 'class_token', 'automation_id',
+                         'class_name', 'bounds', 'password', 'enabled', 'offscreen', 'patterns'}:
             raise ValueError('unexpected node fields')
         if node['known_label'] not in (None, 'Apex Copier', 'Apex Trade Copier', 'Control Center', 'ON', 'OFF'):
             raise ValueError('unexpected plaintext label')
@@ -92,6 +94,20 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                     raise ValueError('password metadata must be omitted')
             elif not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
                 raise ValueError('invalid redacted token')
+        for key in ('automation_id', 'class_name'):
+            value = node[key]
+            if node['password']:
+                if value is not None:
+                    raise ValueError('password metadata must be omitted')
+            elif value is not None and (not isinstance(value, str) or not SAFE_IDENTIFIER.fullmatch(value)):
+                raise ValueError('unsafe stable selector')
+        bounds = node['bounds']
+        if (type(bounds) is not dict or set(bounds) != {'x', 'y', 'width', 'height'}
+                or any(type(bounds[key]) not in (int, float) or not math.isfinite(bounds[key])
+                       for key in bounds)
+                or not -10000 <= bounds['x'] <= 10000 or not -10000 <= bounds['y'] <= 10000
+                or not 1 <= bounds['width'] <= 10000 or not 1 <= bounds['height'] <= 10000):
+            raise ValueError('invalid screen bounds')
         if not isinstance(node['control_type'], str) or not re.fullmatch(r'ControlType\.[A-Za-z]{1,40}', node['control_type']):
             raise ValueError('invalid control type')
         if (type(node['patterns']) is not list or len(node['patterns']) > 32 or

@@ -25,13 +25,25 @@ try {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
     if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
         $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window_identity_mismatch' }
-    # No text/value extraction: unknown names, IDs and classes are per-capture
-    # HMAC tokens. Password elements have no token at all. Matching these tokens
-    # across runs is intentionally impossible; they are not reusable selectors.
+    # No text/value extraction: unknown names remain per-capture HMAC tokens.
+    # AutomationId/ClassName are retained only when they are safe stable
+    # identifiers, never arbitrary UI text. Password controls expose neither.
     $hmac = New-Object System.Security.Cryptography.HMACSHA256
     function Token([string]$Value) {
         if ($Value.Length -gt 256) { throw 'text_bound_exceeded' }
         return ([BitConverter]::ToString($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($Value)))).Replace('-', '').ToLowerInvariant()
+    }
+    function SafeIdentifier([string]$Value) {
+        if ([string]::IsNullOrEmpty($Value) -or $Value.Length -gt 128) { return $null }
+        if ($Value -notmatch '^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$') { return $null }
+        return $Value
+    }
+    function SafeBounds($Rect) {
+        $values=@([double]$Rect.X,[double]$Rect.Y,[double]$Rect.Width,[double]$Rect.Height)
+        if ($values | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) }) { throw 'invalid_screen_bounds' }
+        if ($values[0] -lt -10000 -or $values[0] -gt 10000 -or $values[1] -lt -10000 -or $values[1] -gt 10000 -or
+            $values[2] -lt 1 -or $values[2] -gt 10000 -or $values[3] -lt 1 -or $values[3] -gt 10000) { throw 'invalid_screen_bounds' }
+        return [ordered]@{x=$values[0]; y=$values[1]; width=$values[2]; height=$values[3]}
     }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $rows = New-Object System.Collections.Generic.List[object]
@@ -53,15 +65,20 @@ try {
         $knownLabel = $null
         if (-not $current.IsPassword -and $current.Name -cin @('Apex Copier','Apex Trade Copier','Control Center','ON','OFF')) { $knownLabel = $current.Name }
         $nameToken = $null; $idToken = $null; $classToken = $null
+        $automationId = $null; $className = $null
         if (-not $current.IsPassword) {
             $nameToken = Token $current.Name
             $idToken = Token $current.AutomationId
             $classToken = Token $current.ClassName
+            $automationId = SafeIdentifier $current.AutomationId
+            $className = SafeIdentifier $current.ClassName
         }
+        $bounds = SafeBounds $current.BoundingRectangle
         $rows.Add([ordered]@{ index=$index; parent=$item.parent; depth=$item.depth;
             process_id=$current.ProcessId; control_type=$current.ControlType.ProgrammaticName;
             known_label=$knownLabel; name_token=$nameToken; automation_id_token=$idToken;
-            class_token=$classToken; password=[bool]$current.IsPassword;
+            class_token=$classToken; automation_id=$automationId; class_name=$className; bounds=$bounds;
+            password=[bool]$current.IsPassword;
             enabled=[bool]$current.IsEnabled; offscreen=[bool]$current.IsOffscreen; patterns=$patterns })
         $child = $walker.GetFirstChild($element)
         if ($child -and $item.depth -ge 16) { throw 'depth_bound_exceeded' }
