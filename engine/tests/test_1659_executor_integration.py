@@ -121,6 +121,54 @@ async def test_later_flat_never_acknowledges_halt_and_restart_hydration_holds_it
     assert not allowed and reason == "copy_episode_route_halted"
 
 
+@pytest.mark.asyncio
+async def test_rehydrated_open_episode_recovers_identity_on_source_flat_read():
+    executor, strategy = _executor(), _strategy()
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "restored-intent")
+    restored_tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    restored_tracker.observe(route, source_position=1, follower_position=0, observed_at=T0)
+    executor._copy_episode_tracker = restored_tracker
+    executor._copy_episode_source_identities = {}
+    executor._last_follower_check_ok = True
+    executor._last_follower_check_sim_net = 0
+
+    await executor._observe_copy_episodes_from_divergences(strategy, [])
+
+    assert executor._copy_episode_source_identities[(strategy.id, route.source_account, route.follower_account, route.canonical_contract)] == route.source_trade_id
+    assert restored_tracker.episode(route).pending_source_exit_at is not None
+
+
+@pytest.mark.asyncio
+async def test_current_source_intent_wins_over_stale_rehydrated_episode():
+    executor, strategy = _executor(), _strategy()
+    executor._last_follower_check_sim_net = 1
+    old_route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "old-intent")
+    tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    tracker.observe(old_route, source_position=1, follower_position=0, observed_at=T0)
+    executor._copy_episode_tracker = tracker
+    strategy.current_execution_intent_id = "new-intent"
+    executor._observe_copy_episode = AsyncMock()
+
+    await executor._observe_copy_episodes_from_divergences(
+        strategy, [(strategy.follower_accounts[0], 1, 0)]
+    )
+
+    assert executor._observe_copy_episode.await_args.kwargs["source_trade_id"] == "new-intent"
+
+
+def test_pending_source_exit_blocks_exact_route_normal_entry():
+    executor, strategy = _executor(), _strategy()
+    executor._copy_episode_tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "pending-intent")
+    executor._copy_episode_tracker.observe(route, source_position=1, follower_position=0, observed_at=T0)
+    executor._copy_episode_tracker.observe(route, source_position=0, follower_position=0,
+                                           observed_at=T0 + timedelta(seconds=1))
+
+    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_episode_pending"
+    unrelated = _strategy(source="SimCT-Apex-2")
+    assert executor._copy_episode_entry_block_reason(unrelated, "NQ SEP26") is None
+
+
 def test_fanout_fails_closed_before_normal_entry_dispatch_and_rearm():
     executor = _executor()
     strategy = _strategy(followers=("APEX-A", "APEX-B"))
@@ -301,7 +349,12 @@ async def test_observation_uses_current_durable_intent_and_never_invents_identit
         strategy.current_execution_intent_id,
         strategy.current_execution_intent_id,
     ]
-    assert executor._copy_episode_source_identities == {}
+    # The identity remains until the tracker proves the episode terminal;
+    # mocked observation cannot safely authorize deletion during debounce.
+    assert executor._copy_episode_source_identities == {
+        (strategy.id, strategy.broker_account_name, strategy.follower_accounts[0], strategy.canonical_contract):
+            strategy.current_execution_intent_id,
+    }
 
 
 @pytest.mark.asyncio

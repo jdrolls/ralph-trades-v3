@@ -1005,6 +1005,7 @@ router.get('/api/live/winners-available', async (c) => {
   const winners = await sql`
     SELECT w.id, w.name, w.strategy_type_id, w.instrument_id, w.parameters,
            w.sharpe_ratio, w.apex_potential_score, w.profit_factor,
+           w.metric_version,
            w.apex_phase, w.apex_pass_rate, w.live_enabled,
            r.optimization_score, r.base_timeframe, r.contract_size, r.max_drawdown,
            CASE WHEN ls.id IS NOT NULL THEN TRUE ELSE FALSE END as is_live

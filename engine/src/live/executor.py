@@ -38,6 +38,7 @@ from src.live.copy_episode import (
     CopyRoute,
     CopyRouteKey,
     load_active_copy_route_halts,
+    load_open_copy_episodes,
     notify_missed_roundtrip,
     persist_copy_episode,
     persist_copy_route_halt,
@@ -1263,6 +1264,7 @@ class StrategyExecutor:
             return True
         try:
             tracker.restore_halts(load_active_copy_route_halts(get_db, logger=log, strict=True))
+            tracker.restore_episodes(load_open_copy_episodes(get_db, logger=log, strict=True))
         except Exception as exc:
             self._copy_episode_halt_load_failed = True
             log.error("copy_episode_halt_hydration_failed: %s", type(exc).__name__)
@@ -1320,20 +1322,25 @@ class StrategyExecutor:
         value = rows[0][0]
         return value if isinstance(value, str) and value.strip() else None
 
-    def _copy_episode_halts_enabled(self) -> bool:
+    def _copy_episode_halts_enabled(self, strategy=None) -> bool:
         """Return whether #1659 containment, rather than observation, is armed."""
         override = getattr(self, "_copy_episode_halt_enabled", None)
         if isinstance(override, bool):
             return override
         try:
             from src.config import get_settings
-            return bool(get_settings().ralph_copy_episode_route_halt_enabled)
+            settings = get_settings()
+            if bool(settings.ralph_copy_episode_route_halt_enabled):
+                return True
+            source = getattr(strategy, "broker_account_name", "") if strategy is not None else ""
+            allowlist = getattr(settings, "ralph_copy_episode_route_halt_source_allowlist", "")
+            return bool(source and source in {item.strip() for item in allowlist.split(",") if item.strip()})
         except Exception:
             return False
 
     def _copy_episode_entry_permitted(self, strategy, canonical_contract: str) -> tuple[bool, str | None]:
         """Gate only a *new normal source entry* on exact durable route state."""
-        if not self._copy_episode_halts_enabled():
+        if not self._copy_episode_halts_enabled(strategy):
             return True, None
         followers = getattr(strategy, "follower_accounts", None)
         source = getattr(strategy, "broker_account_name", None)
@@ -1349,6 +1356,8 @@ class StrategyExecutor:
             return False, "copy_episode_halt_state_unavailable"
         route = CopyRouteKey(source, followers[0], canonical_contract)
         tracker = self._copy_episode_state()
+        if tracker.has_pending_exit(route):
+            return False, "copy_episode_episode_pending"
         # A failed armed halt write is route-local only after a strict reload
         # proves durable halt state is still readable. If that reload fails,
         # containment must fail closed for every route rather than silently
@@ -1375,6 +1384,9 @@ class StrategyExecutor:
         of equality only when that read succeeded; otherwise this method does
         nothing rather than manufacturing a follower fill/pass.
         """
+        if self._copy_episode_halts_enabled(strategy) and not getattr(self, "_copy_episode_halts_hydrated", False):
+            if not self._hydrate_copy_episode_halts():
+                return
         if getattr(self, "_last_follower_check_ok", False) is not True:
             return
         source_position = getattr(self, "_last_follower_check_sim_net", None)
@@ -1431,8 +1443,21 @@ class StrategyExecutor:
         # distinct source routes.  Never invent a missing source identity.
         identity_key = (getattr(strategy, "id", None), source_account, follower, canonical_contract)
         source_trade_id = identities.get(identity_key)
+        current_intent = getattr(strategy, "current_execution_intent_id", None)
+        if source_position != 0 and isinstance(current_intent, str) and current_intent.strip():
+            # A live source intent is authoritative over any stale rehydrated
+            # episode left by an earlier source trade.
+            source_trade_id = current_intent
+            identities[identity_key] = source_trade_id
+        elif source_trade_id is None:
+            restored = self._copy_episode_state().open_episode_for_route(
+                source_account, follower, canonical_contract,
+            )
+            if restored is not None:
+                source_trade_id = restored.route.source_trade_id
+                identities[identity_key] = source_trade_id
         if source_position != 0 and source_trade_id is None:
-            candidate = getattr(strategy, "current_execution_intent_id", None)
+            candidate = current_intent
             if isinstance(candidate, str) and candidate.strip():
                 # Set immediately after the source execution intent is created.
                 # It is a durable Ralph identity, never an invented NT identity.
@@ -1461,9 +1486,15 @@ class StrategyExecutor:
             complete=True,
         )
         if source_position == 0:
-            # Leave the route halt in the durable tracker; only this transient
-            # local identity expires after its source round has reached flat.
-            identities.pop(identity_key, None)
+            # Keep identity while source-flat debounce is pending; dropping it
+            # here would make the next settled confirmation start a new route.
+            episode = self._copy_episode_state().episode(
+                CopyRoute(source_account, follower, canonical_contract, source_trade_id)
+            )
+            if episode is not None and episode.state in (
+                "follower_missed_roundtrip", "follower_early_exit", "copy_pass",
+            ):
+                identities.pop(identity_key, None)
 
     async def _observe_copy_episode(
         self,
@@ -1493,8 +1524,8 @@ class StrategyExecutor:
                 canonical_contract, source_trade_id,
             )
             tracker = self._copy_episode_state()
-            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state == "follower_missed_roundtrip")
-            halt_enabled = self._copy_episode_halts_enabled()
+            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state in ("follower_missed_roundtrip", "follower_early_exit"))
+            halt_enabled = self._copy_episode_halts_enabled(strategy)
             episode = tracker.observe(
                 route, source_position=source_position, follower_position=follower_position,
                 observed_at=observed_at, source_order_id=source_order_id,
@@ -1504,24 +1535,25 @@ class StrategyExecutor:
                 halt_enabled
                 and not was_missed
                 and episode is not None
-                and episode.state == "follower_missed_roundtrip"
+                and episode.state in ("follower_missed_roundtrip", "follower_early_exit")
             ):
                 # The chokepoint is deliberately best-effort and can never undo
                 # the already-applied in-memory/durable route containment.
                 await notify_missed_roundtrip(
                     episode,
                     lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
-                    record_drop=lambda alert_type, subject, reason: record_fire(
-                        alert_type,
-                        subject,
-                        severity=SEVERITY_CRITICAL,
-                        delivery_action=ACTION_DROP,
-                        delivered=False,
-                        message=reason,
-                    ),
+                    record_drop=self._record_copy_episode_drop,
                 )
         except Exception as exc:
             log.warning("copy_episode_observation_failed: %s", type(exc).__name__)
+
+    @staticmethod
+    def _record_copy_episode_drop(alert_type: str, subject: str, reason: str) -> None:
+        """Keep the audit adapter explicit for the alert binding safety guard."""
+        record_fire(
+            alert_type, subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_DROP, delivered=False, message=reason,
+        )
 
     def rearm_copy_episode_route(
         self, strategy, *, follower_account: str, canonical_contract: str,
@@ -7288,7 +7320,8 @@ class StrategyExecutor:
         strategy: "LiveStrategy",
         episode: CopyEpisode,
     ) -> None:
-        """Page a durable #1659 miss through the audited money-path chokepoint."""
+        """Page a durable #1659 copy episode through the audited chokepoint."""
+        alert_type = episode.state
         subject = episode.route.alert_subject
         instrument = (
             getattr(strategy, "live_instrument_id", None)
@@ -7302,7 +7335,7 @@ class StrategyExecutor:
         escaped_trade_id = html.escape(episode.route.source_trade_id)
         if not _should_alert_for_strategy(strategy):
             record_fire(
-                "follower_missed_roundtrip", subject,
+                alert_type, subject,
                 severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
             return
@@ -7312,12 +7345,12 @@ class StrategyExecutor:
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
             record_fire(
-                "follower_missed_roundtrip", subject,
+                alert_type, subject,
                 severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
             return
         message = (
-            "🚨 <b>CRITICAL — Follower Missed Source Round Trip</b>\n\n"
+            f"🚨 <b>CRITICAL — Follower Copy Episode {html.escape(episode.state)}</b>\n\n"
             f"Strategy id: {escaped_strategy_id}\n"
             f"Source account: {escaped_source}\n"
             f"Follower account: {escaped_follower}\n"
@@ -7343,7 +7376,7 @@ class StrategyExecutor:
         except Exception as exc:
             log.warning("telegram_follower_missed_roundtrip_alert_failed: %s", exc)
         record_fire(
-            "follower_missed_roundtrip", subject,
+            alert_type, subject,
             severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
             delivered=delivered, message=message,
         )

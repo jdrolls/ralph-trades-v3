@@ -95,6 +95,45 @@ class TestApexAccountConfig:
                 f"{size}: scaling start too high"
 
 
+class TestSimulationHorizon:
+    def test_eval_expiry_is_calendar_day_30_inclusive(self):
+        profits = [0.0] * 30 + [3000.0]
+        p, d, m, si = make_arrays(profits)
+        successes, durations, _ = _run_eval_sim_batch(
+            p, d, m, si, 50000.0, 3000.0, 2000.0, 0, 0.0,
+            np.zeros(len(profits), dtype=np.float64), 30,
+        )
+        assert successes[0] == 0.0
+        assert durations[0] == 30.0
+
+    def test_eval_day_30_passes_and_day_31_does_not(self):
+        profits = [0.0] * 29 + [3000.0]
+        p, d, m, si = make_arrays(profits)
+        successes, _, _ = _run_eval_sim_batch(
+            p, d, m, si, 50000.0, 3000.0, 2000.0, 0, 0.0,
+            np.zeros(len(profits), dtype=np.float64), 30,
+        )
+        assert successes[0] == 1.0
+
+    def test_pa_horizon_stops_after_requested_calendar_days(self):
+        profits = [100.0] * 10 + [10000.0]
+        p, d, m, si = make_arrays(profits)
+        survived, _, _, _ = run_pa_sim_batch(
+            p, d, m, si, 50000.0, 2000.0, 48100.0,
+            1.0, 0.5, 0.50, 5, 150.0, 0, 0.0, 10,
+        )
+        assert survived[0] == 1.0
+
+    def test_eval_reports_incomplete_data_end_starts_as_censored(self):
+        trades = make_trades([100.0] * 40)
+        result = apex._run_eval_simulation(
+            trades, "NQ.v.0", APEX_V4_ACCOUNTS[50000], lookback_days=90
+        )
+        assert result["complete_count"] == 11
+        assert result["censored_count"] == 29
+        assert result["expiry_days"] == 30
+
+
 class TestEvalSimIntraday:
     """Test eval simulation with intraday (tick-by-tick) drawdown."""
 

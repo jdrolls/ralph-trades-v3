@@ -125,7 +125,7 @@ class ComputerUseRecorder:
                     if any(pattern.search(text) for pattern in self.patterns): artifacts_ok=False
         clean=capture_ok and stop_ok and file_ok and artifacts_ok and session.get("safety_failed") is not True
         evidence={key:value for key,value in session.items() if key not in ("recording","handle","safety_failed")}
-        evidence.update(finalized_at=_utc(self.clock()),recording_sha256=_sha(recording) if file_ok else None,scrub_verdict="clean" if clean else "not_clean",scrub_coverage_supplied=coverage_ok,artifact_count=count,capture_verified=capture_ok,recording_nonempty=file_ok)
+        evidence.update(finalized_at=_utc(self.clock()),recording_sha256=_sha(recording) if file_ok else None,scrub_verdict="clean" if clean else "not_clean",scrub_coverage_supplied=coverage_ok,artifact_count=count,capture_verified=capture_ok,recording_nonempty=file_ok,capture_stopped=stop_ok,artifacts_verified=artifacts_ok)
         evidence=self._write_evidence(evidence)
         if not clean: raise RecordingError("recording or secret-scrub verification failed; evidence is not_clean",evidence)
         return evidence

@@ -1575,6 +1575,7 @@ CRITICAL_TIMERS=(
     "ralph-winner-reeval.timer"
     "ralph-nt-reconciler.timer"
     "ralph-fill-parity-check.timer"
+    "ralph-nt-csv-pull.timer"
 )
 for T in "${CRITICAL_TIMERS[@]}"; do
     # user_systemctl wraps the cron/sudo XDG_RUNTIME_DIR dance from Section 0.
