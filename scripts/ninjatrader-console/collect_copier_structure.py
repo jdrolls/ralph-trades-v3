@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""One fixed passive copier discovery under the mandatory console recorder."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+import uuid
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS))
+import inspect_copier_structure as inspector
+from nt_recovery_drill import ScreenshotCapture, SENSITIVE, _artifacts, assert_console_ready, assert_protected_root
+from nt_ui_lease import LeaseStore, _windows_reparse_point
+from record_computer_use import ComputerUseRecorder, RecordingError
+
+ROOT = Path(r'C:\ProgramData\RalphSharedConsole')
+CODE = ROOT / 'passive-collector' / 'scripts'
+PREFLIGHT = Path(__file__).with_name('Test-RalphPassiveCollector.ps1')
+SOURCE_FILES = ('inspect_copier_structure.py', 'ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1',
+                'ninjatrader-console/collect_copier_structure.py', 'ninjatrader-console/Test-RalphPassiveCollector.ps1',
+                'ninjatrader-console/nt_ui_lease.py', 'ninjatrader-console/record_computer_use.py',
+                'ninjatrader-console/nt_recovery_drill.py')
+
+
+def native_preflight(identity):
+    """Must precede even status(): a session-0 lease probe mutates the latch."""
+    inspector.command(*identity)  # Same exact numeric identity validation.
+    if sys.platform != 'win32' or SCRIPTS != CODE:
+        raise RecordingError('collector requires its protected Windows installation')
+    argv = inspector.command(*identity)
+    argv[5] = str(PREFLIGHT)
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise RecordingError('console or protected-root preflight unavailable') from None
+    if result.returncode or result.stdout != b'{"console_and_acl_verified":true}':
+        raise RecordingError('console or protected-root preflight refused')
+    assert_protected_root(SimpleNamespace(lease_root=ROOT, evidence_root=ROOT))
+
+
+def source_digests():
+    result = {}
+    for relative in SOURCE_FILES:
+        path = SCRIPTS / relative
+        if path.is_symlink() or _windows_reparse_point(path) or not path.is_file() or path.stat().st_size > 524288:
+            raise RecordingError('collector source provenance unavailable')
+        result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def _inspect(identity):
+    raw = inspector.read_child(*identity)  # Fixed child, private anonymous pipe.
+    data = inspector.validate(raw, *identity)
+    when = datetime.fromisoformat(data['captured_at'].replace('Z', '+00:00'))
+    if when.tzinfo is None or not 0 <= (datetime.now(timezone.utc)-when).total_seconds() <= 5:
+        raise RecordingError('passive observation is stale')
+    return json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
+
+
+def _save_structure(path, raw):
+    if len(raw) > inspector.MAX_BYTES or path.parent.is_symlink() or _windows_reparse_point(path.parent):
+        raise RecordingError('passive artifact exceeds protected boundary')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as output:
+        output.write(raw); output.flush(); os.fsync(output.fileno())
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _complete(session, digest):
+    session._session['passive_structure_sha256'] = digest
+    session._session['passive_result'] = 'complete'
+
+
+def collect(identity):
+    native_preflight(identity)
+    provenance = source_digests()
+    lease = LeaseStore(ROOT)
+    # These probes/status calls are only reached in the proven active console.
+    assert_console_ready(lease)
+    state = lease.status()
+    if state.get('state') != 'FREE' or state.get('rdp_latched') is not False:
+        raise RecordingError('shared console lease is not available')
+    run_id = 'copier-discovery-' + str(uuid.uuid4())
+    backend = ScreenshotCapture(interval=.5, stimulus='rustdesk', startup_timeout=5)
+    recorder = ComputerUseRecorder(ROOT, lease, backend, secret_patterns=[SENSITIVE.pattern])
+    handle = []
+    structure = []
+    def artifacts():
+        if not handle:
+            raise RecordingError('capture artifacts unavailable')
+        values = session.action(_artifacts, ROOT, handle[0], run_id)
+        if structure:
+            values['metadata'].append(structure[0])
+        return values
+    session = recorder.session('issue-1617', run_id, artifacts, True,
+                               owner='copier-passive-discovery', heartbeat_interval=.25)
+    # The existing broker owns capture shutdown and lease release on every exit.
+    with session:
+        handle.append(session._session['handle'])  # Same artifact access as #1631 helper.
+        session._session['passive_target'] = dict(process_id=identity[0],session_id=identity[1],start_ticks=identity[2],window_handle=identity[3])
+        session._session['passive_source_sha256'] = provenance
+        session._session['passive_authoritative_topology'] = False
+        session._session['passive_result'] = 'failed'
+        raw = session.action(_inspect, identity)
+        # action() checks BEFORE its callback. This separate action therefore
+        # checks lease/capture again after the bounded inspector has returned.
+        target = handle[0].metadata_path.with_name('copier-structure.json')
+        digest = session.action(_save_structure, target, raw)
+        structure.append(target)
+        # Check again after filesystem publication, before marking success.
+        session.action(_complete, session, digest)
+    evidence = session.evidence
+    if (not evidence or evidence.get('scrub_verdict') != 'clean' or evidence.get('capture_stopped') is not True
+            or evidence.get('artifacts_verified') is not True or evidence.get('passive_structure_sha256') != digest):
+        raise RecordingError('recorded discovery did not finalize cleanly')
+    return {'verdict':'recorded_discovery_only', 'session_id':run_id,
+            'structure_sha256':digest, 'evidence_hmac_sha256':evidence['evidence_hmac_sha256'],
+            'authoritative_topology':False}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--process-id',required=True,type=int)
+    parser.add_argument('--session-id',required=True,type=int)
+    parser.add_argument('--start-ticks',required=True)
+    parser.add_argument('--window-handle',required=True,type=int)
+    args = parser.parse_args(argv)
+    try:
+        result = collect((args.process_id,args.session_id,args.start_ticks,args.window_handle))
+    except BaseException:
+        print('{"verdict":"NOT_READY","reason":"recorded_passive_discovery_failed"}')
+        return 2
+    print(json.dumps(result,sort_keys=True))  # Digests only; no UI text/structure.
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
