@@ -1609,6 +1609,11 @@ APEX_EOD_DAILY_LOSS_LIMIT = {
     50000: 1000.0,
 }
 
+# The current Apex evaluation product grants 30 calendar days, including the
+# session on which the simulated account starts.  Keep this separate from the
+# lookback used to choose representative starts.
+APEX_EVAL_ACCESS_DAYS = 30
+
 
 def apex_daily_loss_limit(account_size: int, drawdown_type: str) -> float:
     """Resolve the Apex daily-loss limit for an account size + trail type (#455).
@@ -1655,6 +1660,7 @@ def run_eval_sim_batch(
     drawdown_type,
     daily_loss_limit,
     transaction_costs=None,
+    follow_up_days=APEX_EVAL_ACCESS_DAYS,
 ):
     """Run batched Apex 4.0 eval simulations.
 
@@ -1702,6 +1708,10 @@ def run_eval_sim_batch(
         for trade_index in range(start_idx, n_trades):
             pnl = profits[trade_index]
             trade_date = dates[trade_index]
+            if follow_up_days > 0 and trade_date - start_date + 1 > follow_up_days:
+                durations[simulation_index] = float(follow_up_days)
+                total_profits[simulation_index] = current_balance - start_balance
+                break
             adverse_excursion = mae[trade_index]
 
             if trade_date != session_date:
@@ -1789,6 +1799,7 @@ def run_pa_sim_batch(
     payout_min_day_profit,     # 250.0
     drawdown_type,             # 0 = intraday, 1 = eod
     daily_loss_limit,
+    follow_up_days=90,
 ):
     """
     Apex 4.0 PA sustainability simulation (batched).
@@ -1838,6 +1849,8 @@ def run_pa_sim_batch(
         for i in range(start_idx, n_trades):
             pnl_raw = profits[i]
             d = dates[i]
+            if follow_up_days > 0 and d - start_date + 1 > follow_up_days:
+                break
             m_raw = mae[i]
 
             # Scale PnL by current contract ratio
@@ -2162,7 +2175,7 @@ def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, n
 def _run_equity_path_eval_kernel(
     profits, dates, mae, start_indices, start_balance, target_profit,
     trailing_dist, drawdown_type, daily_loss_limit, transaction_costs,
-    path_values, path_offsets,
+    path_values, path_offsets, follow_up_days=0,
 ):
     n_starts = len(start_indices)
     successes = np.zeros(n_starts, dtype=np.float64)
@@ -2203,6 +2216,10 @@ def _run_equity_path_eval_kernel(
         failed = False
         for trade_index in range(start_index, n_trades):
             trade_date = dates[trade_index]
+            if follow_up_days > 0 and trade_date - start_date + 1 > follow_up_days:
+                durations[simulation_index] = float(follow_up_days)
+                total_profits[simulation_index] = current_balance - start_balance
+                break
             if trade_date != session_date:
                 if drawdown_type == 1 and current_balance > max_balance:
                     max_balance = current_balance
@@ -2349,21 +2366,21 @@ def _validated_pa_parameters(safety_net_floor, max_contracts_ratio, scaling_star
     return not isinstance(payout_qualifying_days, (bool, np.bool_)) and isinstance(payout_qualifying_days, (int, np.integer)) and payout_qualifying_days > 0
 
 
-def run_equity_path_eval_batch(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+def run_equity_path_eval_batch(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets, follow_up_days=APEX_EVAL_ACCESS_DAYS):
     """Validate and normalize public arrays before the typed Numba kernel."""
-    if not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+    if not isinstance(follow_up_days, (int, np.integer)) or isinstance(follow_up_days, (bool, np.bool_)) or follow_up_days <= 0 or not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, target_profit, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
         return _invalid_path_result(start_indices)
     return _run_equity_path_eval_kernel(
         profits.astype(np.float64, copy=False), dates.astype(np.int64, copy=False),
         mae.astype(np.float64, copy=False), start_indices.astype(np.int64, copy=False),
         float(start_balance), float(target_profit), float(trailing_dist), int(drawdown_type),
         float(daily_loss_limit), transaction_costs.astype(np.float64, copy=False),
-        path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False),
+        path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False), int(follow_up_days),
     )
 
 
 @njit(cache=True)
-def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets, follow_up_days=0):
     """Run the typed chronological PA path simulation after boundary validation."""
     survived = np.zeros(len(start_indices))
     cycles = np.zeros(len(start_indices))
@@ -2385,6 +2402,8 @@ def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance
         failed = False
         for trade_index in range(start_index, len(profits)):
             trade_date = dates[trade_index]
+            if follow_up_days > 0 and trade_date - dates[start_index] + 1 > follow_up_days:
+                break
             if trade_date != session_date:
                 if day_count < 500:
                     day_profits[day_count] = session_pnl
@@ -2448,9 +2467,9 @@ def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance
     return survived, cycles, extracted, violations
 
 
-def run_equity_path_pa_batch(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets):
+def run_equity_path_pa_batch(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets, follow_up_days=90):
     """Validate and normalize PA inputs before invoking the typed path kernel."""
-    if not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, 1.0, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets) or not _validated_pa_parameters(safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit):
+    if not isinstance(follow_up_days, (int, np.integer)) or isinstance(follow_up_days, (bool, np.bool_)) or follow_up_days <= 0 or not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, 1.0, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets) or not _validated_pa_parameters(safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit):
         count = len(start_indices) if isinstance(start_indices, np.ndarray) and start_indices.ndim == 1 else 0
         return np.zeros(count), np.zeros(count), np.zeros(count), np.zeros(count)
     return _run_equity_path_pa_kernel(
@@ -2460,7 +2479,7 @@ def run_equity_path_pa_batch(profits, dates, mae, start_indices, start_balance, 
         float(max_contracts_ratio), float(scaling_start_ratio), float(consistency_threshold),
         int(payout_qualifying_days), float(payout_min_day_profit), int(drawdown_type),
         float(daily_loss_limit), transaction_costs.astype(np.float64, copy=False),
-        path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False),
+        path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False), int(follow_up_days),
     )
 
 
@@ -2485,6 +2504,33 @@ def _transaction_costs_for_eval(trades_df: pd.DataFrame) -> Optional[np.ndarray]
     return transaction_costs
 
 
+def _bounded_start_indices(
+    dates: np.ndarray,
+    candidate_dates: np.ndarray,
+    end_date: int,
+    follow_up_days: int,
+) -> tuple[np.ndarray, int, np.ndarray]:
+    """Return starts with a complete calendar follow-up window and censored count.
+
+    A start is anchored to its first trading session (the modeled purchase/start
+    timestamp).  Calendar days, not observed trade rows, determine completeness;
+    weekends and data gaps therefore cannot manufacture a full observation.
+    """
+    complete_mask = (candidate_dates + follow_up_days - 1) <= end_date
+    start_indices = np.array(
+        [np.searchsorted(dates, d) for d in candidate_dates], dtype=np.int64
+    )
+    return start_indices, int(len(candidate_dates) - np.sum(complete_mask)), complete_mask
+
+
+def _horizon_result(censored_count: int, follow_up_days: int) -> dict:
+    return {
+        "observation_days": int(follow_up_days),
+        "complete_count": 0,
+        "censored_count": int(censored_count),
+    }
+
+
 def _run_eval_simulation(
     trades_df: pd.DataFrame,
     instrument: str,
@@ -2504,6 +2550,7 @@ def _run_eval_simulation(
             "avg_days_to_pass": 0.0,
             "passes_eval": False,
             "transaction_costs_verified": False,
+            **_horizon_result(0, APEX_EVAL_ACCESS_DAYS),
         }
 
     df = trades_df.copy()
@@ -2525,6 +2572,7 @@ def _run_eval_simulation(
             "avg_days_to_pass": 0.0,
             "passes_eval": False,
             "transaction_costs_verified": False,
+            **_horizon_result(0, APEX_EVAL_ACCESS_DAYS),
         }
 
     # Get unique starting dates
@@ -2535,8 +2583,15 @@ def _run_eval_simulation(
             "avg_days_to_pass": 0.0,
             "passes_eval": False,
             "transaction_costs_verified": False,
+            **_horizon_result(len(unique_dates), APEX_EVAL_ACCESS_DAYS),
         }
 
+    start_indices, censored_count, complete_mask = _bounded_start_indices(
+        sim_data["DateInt"].values.astype(np.int64),
+        unique_dates.astype(np.int64),
+        int(sim_data["DateInt"].max()),
+        APEX_EVAL_ACCESS_DAYS,
+    )
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
@@ -2550,11 +2605,8 @@ def _run_eval_simulation(
             "passes_eval": False,
             "transaction_costs_verified": transaction_costs is not None,
             "equity_path_verified": False,
+            **_horizon_result(censored_count, APEX_EVAL_ACCESS_DAYS),
         }
-
-    start_indices = np.array(
-        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
-    )
 
     dd_type = 0 if account_config.drawdown_type == "intraday" else 1
     costs_for_kernel = transaction_costs
@@ -2573,13 +2625,13 @@ def _run_eval_simulation(
         path_offsets,
     )
 
-    passes = int(np.sum(successes))
-    count = len(unique_dates)
+    passes = int(np.sum(successes[complete_mask]))
+    count = int(np.sum(complete_mask))
     pass_rate = passes / count if count > 0 else 0.0
 
     avg_days = 0.0
     if passes > 0:
-        passed_mask = successes > 0
+        passed_mask = (successes > 0) & complete_mask
         avg_days = float(np.mean(durations[passed_mask]))
 
     return {
@@ -2588,6 +2640,10 @@ def _run_eval_simulation(
         "passes_eval": pass_rate >= 0.50,
         "transaction_costs_verified": transaction_costs is not None,
         "equity_path_verified": True,
+        "observation_days": APEX_EVAL_ACCESS_DAYS,
+        "complete_count": count,
+        "censored_count": censored_count,
+        "expiry_days": APEX_EVAL_ACCESS_DAYS,
     }
 
 
@@ -2609,6 +2665,7 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            **_horizon_result(0, lookback_days),
         }
 
     df = trades_df.copy()
@@ -2628,6 +2685,7 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            **_horizon_result(0, lookback_days),
         }
 
     unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
@@ -2636,8 +2694,15 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            **_horizon_result(0, lookback_days),
         }
 
+    start_indices, censored_count, complete_mask = _bounded_start_indices(
+        sim_data["DateInt"].values.astype(np.int64),
+        unique_dates.astype(np.int64),
+        int(sim_data["DateInt"].max()),
+        lookback_days,
+    )
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
@@ -2648,11 +2713,8 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            **_horizon_result(censored_count, lookback_days),
         }
-
-    start_indices = np.array(
-        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
-    )
 
     # Contract scaling ratios
     pa_max = account_config.pa_max_contracts
@@ -2679,15 +2741,16 @@ def _run_pa_simulation(
         transaction_costs,
         path_values,
         path_offsets,
+        lookback_days,
     )
 
-    count = len(unique_dates)
-    survival_rate = float(np.sum(survived_arr)) / count if count > 0 else 0.0
-    avg_cycles = float(np.mean(cycles_arr))
-    avg_extracted = float(np.mean(extracted_arr))
+    count = int(np.sum(complete_mask))
+    survival_rate = float(np.sum(survived_arr[complete_mask])) / count if count > 0 else 0.0
+    avg_cycles = float(np.mean(cycles_arr[complete_mask])) if count > 0 else 0.0
+    avg_extracted = float(np.mean(extracted_arr[complete_mask])) if count > 0 else 0.0
 
-    total_violations = float(np.sum(violations_arr))
-    total_cycles_attempted = float(np.sum(cycles_arr)) + total_violations
+    total_violations = float(np.sum(violations_arr[complete_mask]))
+    total_cycles_attempted = float(np.sum(cycles_arr[complete_mask])) + total_violations
     violation_rate = total_violations / total_cycles_attempted if total_cycles_attempted > 0 else 0.0
 
     # PA composite score (0-100)
@@ -2704,6 +2767,10 @@ def _run_pa_simulation(
         "consistency_violation_rate": violation_rate,
         "pa_score": pa_score,
         "equity_path_verified": True,
+        "observation_days": lookback_days,
+        "complete_count": count,
+        "censored_count": censored_count,
+        "censoring": "starts without the full calendar horizon are excluded from rates",
     }
 
 
@@ -2738,9 +2805,16 @@ def evaluate_strategy_v5(
                 "avg_days_to_pass": 0,
                 "passes_eval": False,
                 "transaction_costs_verified": False,
+                "observation_days": APEX_EVAL_ACCESS_DAYS,
+                "expiry_days": APEX_EVAL_ACCESS_DAYS,
+                "complete_count_90d": 0, "censored_count_90d": 0,
+                "complete_count_365d": 0, "censored_count_365d": 0,
             },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
-                   "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
+                   "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0,
+                   "complete_count_90d": 0, "censored_count_90d": 0,
+                   "complete_count_365d": 0, "censored_count_365d": 0,
+                   "observation_days_90d": 90, "observation_days_365d": 365},
             "market_edge": calculate_market_edge(
                 trades_df,
                 evaluated_bars=evaluated_bars,
@@ -2790,9 +2864,16 @@ def evaluate_strategy_v5(
                 "avg_days_to_pass": 0,
                 "passes_eval": False,
                 "transaction_costs_verified": False,
+                "observation_days": APEX_EVAL_ACCESS_DAYS,
+                "expiry_days": APEX_EVAL_ACCESS_DAYS,
+                "complete_count_90d": 0, "censored_count_90d": 0,
+                "complete_count_365d": 0, "censored_count_365d": 0,
             },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
-                   "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
+                   "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0,
+                   "complete_count_90d": 0, "censored_count_90d": 0,
+                   "complete_count_365d": 0, "censored_count_365d": 0,
+                   "observation_days_90d": 90, "observation_days_365d": 365},
             "market_edge": market_edge,
             "v5_score": 0.0,
         }
@@ -2814,6 +2895,12 @@ def evaluate_strategy_v5(
             eval_90.get("equity_path_verified", False)
             and eval_365.get("equity_path_verified", False)
         ),
+        "observation_days": APEX_EVAL_ACCESS_DAYS,
+        "complete_count_90d": eval_90["complete_count"],
+        "censored_count_90d": eval_90["censored_count"],
+        "complete_count_365d": eval_365["complete_count"],
+        "censored_count_365d": eval_365["censored_count"],
+        "expiry_days": APEX_EVAL_ACCESS_DAYS,
     }
 
     # 4. PA simulation (only if eval passes — early exit saves compute)
@@ -2832,6 +2919,13 @@ def evaluate_strategy_v5(
                 and pa_365.get("equity_path_verified", False)
             ),
             "simulated": True,
+            "complete_count_90d": pa_90["complete_count"],
+            "censored_count_90d": pa_90["censored_count"],
+            "complete_count_365d": pa_365["complete_count"],
+            "censored_count_365d": pa_365["censored_count"],
+            "observation_days_90d": pa_90["observation_days"],
+            "observation_days_365d": pa_365["observation_days"],
+            "censoring": pa_90["censoring"],
         }
     else:
         pa_result = {
@@ -2839,6 +2933,10 @@ def evaluate_strategy_v5(
             "avg_payout_cycles": 0, "avg_total_extracted": 0,
             "consistency_violation_rate": 0, "pa_score": 0,
             "equity_path_verified": False, "simulated": False,
+            "complete_count_90d": 0, "censored_count_90d": 0,
+            "complete_count_365d": 0, "censored_count_365d": 0,
+            "observation_days_90d": 90, "observation_days_365d": 365,
+            "censoring": "PA simulation skipped because evaluation did not pass",
         }
 
     # 5. Composite score
