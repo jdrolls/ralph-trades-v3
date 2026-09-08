@@ -56,7 +56,8 @@ and wiring but does not force additional filings with `--run`.
    `CRITICAL_ALERT_PROMOTER_LIVE=1` in the protected credential file. Run two
    consecutive live invocations, verify unique issue markers and the default
    five-write limit. For a bounded real overlap test, temporarily narrow the
-   service's candidates using its existing exclusion flags, run twice, and
+   service's candidates with an `ExecStart` systemd drop-in appending the
+   existing exclusion flags to the wrapper, run twice, and
    verify exactly one critical-note comment on the existing R1 issue. Remove
    temporary overrides before leaving the timer active.
 4. Verify acknowledged-key exclusion with real SQL. A transaction-local
