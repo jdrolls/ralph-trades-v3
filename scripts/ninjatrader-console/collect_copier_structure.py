@@ -57,11 +57,14 @@ def source_digests():
 
 
 def _inspect(identity):
-    raw = inspector.read_child(*identity)  # Fixed child, private anonymous pipe.
-    data = inspector.validate(raw, *identity)
+    try:
+        raw = inspector.read_child(*identity)  # Fixed child, private anonymous pipe.
+        data = inspector.validate(raw, *identity)
+    except inspector.PassiveInspectionError:
+        raise
     when = datetime.fromisoformat(data['captured_at'].replace('Z', '+00:00'))
     if when.tzinfo is None or not 0 <= (datetime.now(timezone.utc)-when).total_seconds() <= 5:
-        raise RecordingError('passive observation is stale')
+        raise inspector.PassiveInspectionError('stale_observation')
     return json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
 
 
@@ -109,7 +112,13 @@ def collect(identity):
         session._session['passive_source_sha256'] = provenance
         session._session['passive_authoritative_topology'] = False
         session._session['passive_result'] = 'failed'
-        raw = session.action(_inspect, identity)
+        try:
+            raw = session.action(_inspect, identity)
+        except inspector.PassiveInspectionError as exc:
+            # Signed evidence contains only this fixed classification. Never
+            # persist child stderr, exception text, UI text, or partial output.
+            session._session['passive_failure_code'] = exc.code
+            raise RecordingError('passive inspection failed') from None
         # action() checks BEFORE its callback. This separate action therefore
         # checks lease/capture again after the bounded inspector has returned.
         target = handle[0].metadata_path.with_name('copier-structure.json')

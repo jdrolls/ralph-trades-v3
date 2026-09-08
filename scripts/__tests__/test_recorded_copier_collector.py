@@ -97,6 +97,21 @@ def test_child_error_stops_capture_releases_and_records_failure(harness,monkeypa
     assert not list(harness.root.glob('artifacts/*/copier-structure.json'))
 
 
+def test_sanitized_child_failure_code_is_signed_without_private_error(harness,monkeypatch):
+    def fail(_):
+        raise collector.inspector.PassiveInspectionError('child_walk_bound')
+    monkeypatch.setattr(collector,'_inspect',fail)
+    with pytest.raises(RecordingError): collector.collect(IDENTITY)
+    receipt=json.loads(next(harness.root.glob('*.evidence.json')).read_text())
+    assert receipt['passive_failure_code']=='child_walk_bound'
+    assert 'exception' not in receipt and 'stderr' not in receipt
+
+
+def test_validation_failure_is_classified_without_raw_payload():
+    with pytest.raises(collector.inspector.PassiveInspectionError, match='validation_schema'):
+        collector.inspector.validate(b'{"private":"ui text"}', *IDENTITY)
+
+
 def test_takeover_during_child_prevents_structure_publication(harness,monkeypatch):
     def taken_over(_):
         harness.probe.takeover=True
@@ -186,7 +201,7 @@ def test_observation_timestamp_cannot_be_stale_or_future(monkeypatch,age):
     data={'captured_at':(datetime.now(timezone.utc)-timedelta(seconds=age)).isoformat()}
     monkeypatch.setattr(collector.inspector,'read_child',lambda *args:b'private child bytes')
     monkeypatch.setattr(collector.inspector,'validate',lambda *args:data)
-    with pytest.raises(RecordingError,match='stale'): collector._inspect(IDENTITY)
+    with pytest.raises(collector.inspector.PassiveInspectionError,match='stale_observation'): collector._inspect(IDENTITY)
 
 
 def test_takeover_during_save_cannot_sign_success(harness,monkeypatch):

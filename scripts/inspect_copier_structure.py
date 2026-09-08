@@ -18,6 +18,19 @@ POWERSHELL = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 SAFE_IDENTIFIER = re.compile(r'^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$')
 
 
+class PassiveInspectionError(ValueError):
+    """Sanitized bounded child/validation failure; never contains UI text."""
+    def __init__(self, code: str):
+        if code not in {
+            'child_timeout', 'child_output_bound', 'child_identity',
+            'child_window', 'child_bounds', 'child_walk_bound',
+            'child_failure', 'validation_schema', 'stale_observation',
+        }:
+            code = 'child_failure'
+        self.code = code
+        super().__init__(code)
+
+
 def command(process_id: int, session_id: int, start_ticks: str, window_handle: int) -> list[str]:
     for value, limit in ((process_id, 2147483647), (session_id, 2147483647),
                          (window_handle, 9223372036854775807)):
@@ -47,29 +60,40 @@ def read_child(process_id: int, session_id: int, start_ticks: str, window_handle
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait(timeout=3)
-            raise RuntimeError('passive inspection timed out') from None
+            raise PassiveInspectionError('child_timeout') from None
         finally:
             reader.join(timeout=3)
-        if reader.is_alive() or child.returncode != 0 or not output or len(output[0]) > MAX_BYTES:
-            raise RuntimeError('passive inspection failed or exceeded bounds')
+        if reader.is_alive() or not output or len(output[0]) > MAX_BYTES:
+            raise PassiveInspectionError('child_output_bound')
+        if child.returncode != 0:
+            # The fixed PowerShell child uses stage-specific exit codes. The
+            # mapping is intentionally coarse and never exposes stderr/UI text.
+            code = {
+                10: 'child_identity', 20: 'child_window', 30: 'child_bounds',
+                40: 'child_walk_bound', 50: 'child_output_bound',
+            }.get(child.returncode, 'child_failure')
+            raise PassiveInspectionError(code)
         return output[0]
 
 
 def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, window_handle: int) -> dict:
     if len(raw) > MAX_BYTES:
-        raise ValueError('output bound exceeded')
-    data = json.loads(raw)
+        raise PassiveInspectionError('child_output_bound')
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        raise PassiveInspectionError('validation_schema') from None
     if (type(data) is not dict or data.get('version') != 1 or data.get('status') != 'discovery_only'
             or data.get('authoritative_topology') is not False or data.get('complete') is not True
             or data.get('process_id') != process_id or data.get('session_id') != session_id
             or data.get('process_start_ticks') != start_ticks or data.get('window_handle') != window_handle):
-        raise ValueError('inspection identity or completeness mismatch')
+        raise PassiveInspectionError('validation_schema')
     if set(data) != {'version', 'status', 'authoritative_topology', 'complete', 'process_id',
                      'session_id', 'process_start_ticks', 'window_handle', 'captured_at', 'nodes'}:
-        raise ValueError('unexpected inspection fields')
+        raise PassiveInspectionError('validation_schema')
     nodes = data.get('nodes')
     if type(nodes) is not list or not 1 <= len(nodes) <= 512:
-        raise ValueError('invalid node count')
+        raise PassiveInspectionError('validation_schema')
     for index, node in enumerate(nodes):
         if (type(node) is not dict or node.get('index') != index or node.get('process_id') != process_id
                 or type(node.get('depth')) is not int or not 0 <= node['depth'] <= 16
@@ -77,30 +101,30 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                 or (index == 0 and (node['parent'] != -1 or node['depth'] != 0))
                 or (index > 0 and (not 0 <= node['parent'] < index
                     or node['depth'] != nodes[node['parent']]['depth'] + 1))):
-            raise ValueError('invalid or ambiguous UI structure')
+            raise PassiveInspectionError('validation_schema')
         if set(node) != {'index', 'parent', 'depth', 'process_id', 'control_type', 'known_label',
                          'name_token', 'automation_id_token', 'class_token', 'automation_id',
                          'class_name', 'bounds', 'password', 'enabled', 'offscreen', 'patterns'}:
             raise ValueError('unexpected node fields')
         if node['known_label'] not in (None, 'Apex Copier', 'Apex Trade Copier', 'Control Center', 'ON', 'OFF'):
-            raise ValueError('unexpected plaintext label')
+            raise PassiveInspectionError('validation_schema')
         for key in ('password', 'enabled', 'offscreen'):
             if type(node[key]) is not bool:
-                raise ValueError('invalid UI flag')
+                raise PassiveInspectionError('validation_schema')
         for key in ('name_token', 'automation_id_token', 'class_token'):
             value = node[key]
             if node['password']:
                 if value is not None or node['known_label'] is not None:
-                    raise ValueError('password metadata must be omitted')
+                    raise PassiveInspectionError('validation_schema')
             elif not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
-                raise ValueError('invalid redacted token')
+                raise PassiveInspectionError('validation_schema')
         for key in ('automation_id', 'class_name'):
             value = node[key]
             if node['password']:
                 if value is not None:
-                    raise ValueError('password metadata must be omitted')
+                    raise PassiveInspectionError('validation_schema')
             elif value is not None and (not isinstance(value, str) or not SAFE_IDENTIFIER.fullmatch(value)):
-                raise ValueError('unsafe stable selector')
+                raise PassiveInspectionError('validation_schema')
         bounds = node['bounds']
         if (bounds is not None and
                 (type(bounds) is not dict or set(bounds) != {'x', 'y', 'width', 'height'}
@@ -108,13 +132,13 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                        for key in bounds)
                 or not -10000 <= bounds['x'] <= 10000 or not -10000 <= bounds['y'] <= 10000
                 or not 1 <= bounds['width'] <= 10000 or not 1 <= bounds['height'] <= 10000)):
-            raise ValueError('invalid screen bounds')
+            raise PassiveInspectionError('validation_schema')
         if not isinstance(node['control_type'], str) or not re.fullmatch(r'ControlType\.[A-Za-z]{1,40}', node['control_type']):
-            raise ValueError('invalid control type')
+            raise PassiveInspectionError('validation_schema')
         if (type(node['patterns']) is not list or len(node['patterns']) > 32 or
                 any(not isinstance(p, str) or not re.fullmatch(r'[A-Za-z]{1,40}PatternIdentifiers\.Pattern', p)
                     for p in node['patterns'])):
-            raise ValueError('invalid supported patterns')
+            raise PassiveInspectionError('validation_schema')
     return data
 
 

@@ -10,6 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {
+    $stage = 'identity'
     if (-not [Environment]::UserInteractive) { throw 'interactive_session_required' }
     if ((Get-Process -Id $PID).SessionId -ne $ExpectedSessionId) { throw 'session_mismatch' }
     function Assert-Identity {
@@ -20,6 +21,7 @@ try {
         }
     }
     Assert-Identity
+    $stage = 'window'
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
@@ -48,6 +50,7 @@ try {
             $values[2] -gt 10000 -or $values[3] -gt 10000) { throw 'invalid_screen_bounds' }
         return [ordered]@{x=$values[0]; y=$values[1]; width=$values[2]; height=$values[3]}
     }
+    $stage = 'walk'
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $rows = New-Object System.Collections.Generic.List[object]
     $queue = New-Object System.Collections.Generic.Queue[object]
@@ -94,6 +97,7 @@ try {
     }
     Assert-Identity
     if ($root.Current.ProcessId -ne $ExpectedProcessId -or $root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window_identity_changed' }
+    $stage = 'output'
     $result = [ordered]@{ version=1; status='discovery_only'; authoritative_topology=$false;
         complete=$true; process_id=$ExpectedProcessId; session_id=$ExpectedSessionId;
         process_start_ticks=$ExpectedStartTicks; window_handle=$WindowHandle;
@@ -106,5 +110,12 @@ try {
 } catch {
     # Never print exception strings or partial UI data.
     [Console]::Error.Write('passive_inspection_failed')
-    exit 1
+    $code = switch ($stage) {
+        'identity' { 10 }
+        'window' { 20 }
+        'walk' { if ($_.Exception.Message -match 'bound|depth|pattern') { 40 } else { 30 } }
+        'output' { 50 }
+        default { 50 }
+    }
+    exit $code
 }

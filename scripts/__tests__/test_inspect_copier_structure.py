@@ -82,13 +82,13 @@ def test_child_timeout_and_output_cap_kill_and_reap(monkeypatch):
     monkeypatch.setattr(inspector.subprocess, 'Popen', launch)
     monkeypatch.setattr(inspector, 'DEADLINE_SECONDS', 0.15)
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match='timed out'):
+    with pytest.raises(inspector.PassiveInspectionError, match='child_timeout'):
         inspector.read_child(*IDENTITY)
     assert time.monotonic() - started < 2
     assert children[-1].poll() is not None
     program[0] = "import sys; sys.stdout.write('x' * 300000); sys.stdout.flush()"
     monkeypatch.setattr(inspector, 'DEADLINE_SECONDS', 3)
-    with pytest.raises(RuntimeError, match='exceeded bounds'):
+    with pytest.raises(inspector.PassiveInspectionError, match='child_output_bound'):
         inspector.read_child(*IDENTITY)
     assert children[-1].poll() is not None
 
