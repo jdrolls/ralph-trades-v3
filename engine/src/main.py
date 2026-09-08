@@ -25,6 +25,10 @@ import pandas as pd
 
 import numpy as np
 import structlog
+from sqlalchemy import func as sa_func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 # Add parent to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -88,7 +92,6 @@ from src.backtest.vectorized import VectorizedBacktester
 from src.backtest.signal_align import align_signals_to_1m
 from src.strategies import get_strategy, STRATEGY_REGISTRY
 from src.utils.namer import generate_name
-from sqlalchemy import func as sa_func
 from src.database.connection import get_db
 from src.database.models import (
     Instrument,
@@ -2307,41 +2310,85 @@ class RalphEngine:
     def update_bandit_in_db(
         self, strategy_type_id: str, instrument_id: str, regime_id: int, success: bool
     ):
-        """Update bandit weights in database. V5.1: Filtered by mode."""
-        with get_db() as db:
-            weight = (
-                db.query(BanditWeight)
-                .filter(
-                    BanditWeight.strategy_type_id == strategy_type_id,
-                    BanditWeight.instrument_id == instrument_id,
-                    BanditWeight.regime_id == regime_id,
-                    BanditWeight.mode == self.mode,
-                )
-                .first()
-            )
+        """Atomically update one mode-scoped bandit cell.
 
-            if weight:
-                if success:
-                    weight.alpha += 1.0
-                    weight.total_wins += 1
-                else:
-                    weight.beta += 1.0
-                weight.total_trials += 1
-                weight.last_updated = datetime.now()
-            else:
-                weight = BanditWeight(
+        The unique cell constraint plus a dialect-native upsert is required here:
+        a read followed by an ORM write loses concurrent increments, and a
+        first-insert race otherwise creates duplicate cells.
+
+        The retry path exists for constraint-rejection races only.  Ambiguous
+        post-commit outcomes fail loud and can never double-count because
+        get_db() rolls back any non-committed work.
+        """
+        table = BanditWeight.__table__
+        for attempt in range(1, 4):
+            try:
+                with get_db() as db:
+                    insert = (
+                        pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+                    )
+                    stmt = insert(table).values(
+                        strategy_type_id=strategy_type_id,
+                        instrument_id=instrument_id,
+                        regime_id=regime_id,
+                        mode=self.mode,
+                        alpha=2.0 if success else 1.0,
+                        beta=1.0 if success else 2.0,
+                        total_trials=1,
+                        total_wins=1 if success else 0,
+                        last_updated=datetime.now(),
+                    )
+                    db.execute(
+                        stmt.on_conflict_do_update(
+                            index_elements=[
+                                table.c.strategy_type_id,
+                                table.c.instrument_id,
+                                table.c.regime_id,
+                                table.c.mode,
+                            ],
+                            set_={
+                                "alpha": table.c.alpha + (1.0 if success else 0.0),
+                                "beta": table.c.beta + (0.0 if success else 1.0),
+                                "total_trials": table.c.total_trials + 1,
+                                "total_wins": table.c.total_wins + (1 if success else 0),
+                                "last_updated": datetime.now(),
+                            },
+                        )
+                    )
+                    db.commit()
+                return
+            except IntegrityError as exc:
+                if attempt == 3:
+                    log.error(
+                        "bandit_atomic_update_failed",
+                        strategy_type_id=strategy_type_id,
+                        instrument_id=instrument_id,
+                        regime_id=regime_id,
+                        mode=self.mode,
+                        attempt=attempt,
+                        error=str(exc),
+                    )
+                    raise
+                log.warning(
+                    "bandit_atomic_update_retry",
                     strategy_type_id=strategy_type_id,
                     instrument_id=instrument_id,
                     regime_id=regime_id,
                     mode=self.mode,
-                    alpha=2.0 if success else 1.0,
-                    beta=1.0 if success else 2.0,
-                    total_trials=1,
-                    total_wins=1 if success else 0,
+                    attempt=attempt,
+                    error=str(exc),
                 )
-                db.add(weight)
-
-            db.commit()
+            except Exception as exc:
+                log.error(
+                    "bandit_atomic_update_failed",
+                    strategy_type_id=strategy_type_id,
+                    instrument_id=instrument_id,
+                    regime_id=regime_id,
+                    mode=self.mode,
+                    attempt=attempt,
+                    error=str(exc),
+                )
+                raise
 
     def save_optimizer_states(self):
         """
@@ -2452,18 +2499,51 @@ class RalphEngine:
             return 0
 
     def increment_global_trials(self):
-        """Increment global trial counter."""
-        with get_db() as db:
-            stat = db.query(GlobalStat).filter(GlobalStat.key == "total_trials").first()
-            if not stat:
-                stat = GlobalStat(key="total_trials", value_int=0)
-                db.add(stat)
+        """Atomically increment the global trial counter, including legacy NULL rows.
 
-            if stat.value_int is None:
-                stat.value_int = 0
-
-            stat.value_int += 1
-            db.commit()
+        The retry path exists for constraint-rejection races only.  Ambiguous
+        post-commit outcomes fail loud and can never double-count because
+        get_db() rolls back any non-committed work.
+        """
+        table = GlobalStat.__table__
+        for attempt in range(1, 4):
+            try:
+                with get_db() as db:
+                    insert = (
+                        pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+                    )
+                    stmt = insert(table).values(key="total_trials", value_int=1)
+                    db.execute(
+                        stmt.on_conflict_do_update(
+                            index_elements=[table.c.key],
+                            set_={
+                                "value_int": sa_func.coalesce(table.c.value_int, 0) + 1,
+                                "updated_at": datetime.now(),
+                            },
+                        )
+                    )
+                    db.commit()
+                return
+            except IntegrityError as exc:
+                if attempt == 3:
+                    log.error(
+                        "global_trials_atomic_increment_failed",
+                        attempt=attempt,
+                        error=str(exc),
+                    )
+                    raise
+                log.warning(
+                    "global_trials_atomic_increment_retry",
+                    attempt=attempt,
+                    error=str(exc),
+                )
+            except Exception as exc:
+                log.error(
+                    "global_trials_atomic_increment_failed",
+                    attempt=attempt,
+                    error=str(exc),
+                )
+                raise
 
     async def run_loop(self):
         """The main discovery loop."""
