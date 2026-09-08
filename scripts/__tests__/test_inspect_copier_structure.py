@@ -14,7 +14,7 @@ IDENTITY = (42, 3, '638900000000000000', 123)
 
 
 def report():
-    return dict(version=1, status='discovery_only', authoritative_topology=False, complete=True,
+    return dict(version=2, traversal_view='control', status='discovery_only', authoritative_topology=False, complete=True,
                 process_id=42, session_id=3, process_start_ticks=IDENTITY[2], window_handle=123,
                 captured_at='2026-09-08T20:00:00Z', nodes=[dict(
                     index=0, parent=-1, depth=0, process_id=42, control_type='ControlType.Window',
@@ -37,7 +37,7 @@ def test_fixed_command_has_no_arbitrary_script_or_command():
 
 @pytest.mark.parametrize('field,value', [('process_id', 99), ('session_id', 4),
     ('process_start_ticks', '638900000000000001'), ('window_handle', 124),
-    ('complete', False), ('authoritative_topology', True)])
+    ('complete', False), ('authoritative_topology', True), ('version', 1), ('traversal_view', 'raw'), ('traversal_view', None)])
 def test_identity_and_partial_results_fail_closed(field, value):
     value_report = report(); value_report[field] = value
     with pytest.raises(ValueError):
@@ -82,15 +82,33 @@ def test_child_timeout_and_output_cap_kill_and_reap(monkeypatch):
     monkeypatch.setattr(inspector.subprocess, 'Popen', launch)
     monkeypatch.setattr(inspector, 'DEADLINE_SECONDS', 0.15)
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match='timed out'):
+    with pytest.raises(inspector.PassiveInspectionError, match='child_timeout'):
         inspector.read_child(*IDENTITY)
     assert time.monotonic() - started < 2
     assert children[-1].poll() is not None
     program[0] = "import sys; sys.stdout.write('x' * 300000); sys.stdout.flush()"
     monkeypatch.setattr(inspector, 'DEADLINE_SECONDS', 3)
-    with pytest.raises(RuntimeError, match='exceeded bounds'):
+    with pytest.raises(inspector.PassiveInspectionError, match='child_output_bound'):
         inspector.read_child(*IDENTITY)
     assert children[-1].poll() is not None
+
+
+@pytest.mark.parametrize('exit_code,classification', [
+    (10, 'child_identity'), (20, 'child_window'), (30, 'child_bounds'),
+    (40, 'child_time_bound'), (41, 'child_foreign_process'),
+    (42, 'child_repeated_element'), (43, 'child_text_bound'),
+    (44, 'child_walk_failure'), (45, 'child_node_bound'),
+    (46, 'child_depth_bound'), (47, 'child_pattern_bound'),
+    (50, 'child_output_bound'),
+    (51, 'child_output_failure'), (1, 'child_failure'),
+])
+def test_fixed_child_exit_codes_are_sanitized(monkeypatch,exit_code,classification):
+    original=subprocess.Popen
+    def launch(argv, **kwargs):
+        return original([sys.executable, '-c', f'import sys;sys.exit({exit_code})'], **kwargs)
+    monkeypatch.setattr(inspector.subprocess, 'Popen', launch)
+    with pytest.raises(inspector.PassiveInspectionError, match=classification):
+        inspector.read_child(*IDENTITY)
 
 
 def test_powershell_has_only_passive_uia_method_allowlist():
@@ -100,8 +118,16 @@ def test_powershell_has_only_passive_uia_method_allowlist():
     # Explicit list means introducing a new UIA method requires test review.
     calls = set(re.findall(r'\$(?:root|element|child|walker)\.([A-Za-z]+)\(', source))
     assert calls == {'GetRuntimeId', 'GetSupportedPatterns', 'GetFirstChild', 'GetNextSibling'}
-    assert '$current.ProcessId -ne $ExpectedProcessId' in source
-    assert '$child.Current.ProcessId -ne $ExpectedProcessId' in source
+    assert '$cached.ProcessId -ne $ExpectedProcessId' in source
+    assert '$child.Cached.ProcessId -ne $ExpectedProcessId' in source
+    assert 'CacheRequest' in source
+    assert 'GetFirstChild($element, $cache)' in source
+    assert 'GetNextSibling($child, $cache)' in source
+    assert 'TreeScope]::Element' in source
+    assert 'CachedChildren' not in source
+    assert '$element.Current' not in source and '$child.Current' not in source
+    assert 'inspection_time_bound' in source and 'node_bound_exceeded' in source
+    assert 'depth_bound_exceeded' in source and 'pattern_bound_exceeded' in source
     assert 'Assert-Identity' in source and 'UserInteractive' in source
 
 

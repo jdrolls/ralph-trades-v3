@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Iterable, Optional
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
-METRIC_VERSION = "session-return-v1"
-SESSION_TIMEZONE = "America/New_York"
-SESSION_BOUNDARY_HOUR = 18
+from src.utils.trading_calendar import (
+    DEFAULT_TRADING_SESSION_CALENDAR_ID,
+    TRADING_SESSION_CALENDAR_VERSION,
+    TRADING_SESSION_REOPEN_HOUR,
+    TRADING_SESSION_TIMEZONE,
+    trading_session_contract,
+    trading_session_date,
+)
+
+METRIC_VERSION = "session-return-v2"
+SESSION_TIMEZONE = TRADING_SESSION_TIMEZONE
+SESSION_BOUNDARY_HOUR = TRADING_SESSION_REOPEN_HOUR
 ANNUALIZATION_FREQUENCY = 252
 SAMPLE_DDOF = 1
 DOWNSIDE_TARGET = 0.0
@@ -24,6 +32,8 @@ DEFAULT_CAPITAL_DENOMINATOR = 50_000.0
 @dataclass(frozen=True)
 class SessionMetricContract:
     metric_version: str = METRIC_VERSION
+    trading_session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID
+    trading_session_calendar_version: str = TRADING_SESSION_CALENDAR_VERSION
     timezone: str = SESSION_TIMEZONE
     session_boundary_hour: int = SESSION_BOUNDARY_HOUR
     annualization_frequency: int = ANNUALIZATION_FREQUENCY
@@ -34,22 +44,19 @@ class SessionMetricContract:
     minimum_dsr_observations: int = MINIMUM_DSR_OBSERVATIONS
 
 
-def session_key(value: Any) -> pd.Timestamp:
-    """Map a raw timestamp to its CME-style New York session-ending date."""
-    timestamp = pd.Timestamp(value)
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.tz_localize("UTC")
-    else:
-        timestamp = timestamp.tz_convert("UTC")
-    new_york_time = timestamp.tz_convert(ZoneInfo(SESSION_TIMEZONE))
-    session_date = new_york_time.date()
-    if new_york_time.hour >= SESSION_BOUNDARY_HOUR:
-        session_date += timedelta(days=1)
-    return pd.Timestamp(session_date)
+def session_key(
+    value: Any,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> pd.Timestamp:
+    """Map a raw timestamp to the selected shared trading-session ID."""
+    return trading_session_date(value, calendar_id=calendar_id)
 
 
-def _session_keys(values: Iterable[Any]) -> list[pd.Timestamp]:
-    return [session_key(value) for value in values]
+def _session_keys(
+    values: Iterable[Any],
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> list[pd.Timestamp]:
+    return [session_key(value, calendar_id=calendar_id) for value in values]
 
 
 def _bar_timestamps(evaluated_bars: Optional[pd.DataFrame]) -> Optional[pd.Index]:
@@ -117,9 +124,24 @@ def empirical_standardized_moments(values: Any) -> Optional[tuple[float, float]]
     return skewness, kurtosis
 
 
-def _invalid_metrics(capital_denominator: float, status: str) -> dict[str, Any]:
+def _invalid_metrics(
+    capital_denominator: float,
+    status: str,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> dict[str, Any]:
+    try:
+        calendar = trading_session_contract(calendar_id)
+    except ValueError:
+        calendar = {
+            "calendar_id": calendar_id,
+            "version": "unsupported",
+            "timezone": None,
+            "reopen_hour": None,
+        }
     return {
         "metric_version": METRIC_VERSION,
+        "trading_session_calendar_id": calendar["calendar_id"],
+        "trading_session_calendar_version": calendar["version"],
         "return_frequency": "trading_session",
         "annualization_frequency": ANNUALIZATION_FREQUENCY,
         "capital_denominator": float(capital_denominator),
@@ -144,7 +166,10 @@ def _invalid_metrics(capital_denominator: float, status: str) -> dict[str, Any]:
     }
 
 
-def _calendar_from_bars(evaluated_bars: pd.DataFrame) -> Optional[pd.Index]:
+def _calendar_from_bars(
+    evaluated_bars: pd.DataFrame,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> Optional[pd.Index]:
     bar_times = _bar_timestamps(evaluated_bars)
     if bar_times is None:
         return None
@@ -154,7 +179,7 @@ def _calendar_from_bars(evaluated_bars: pd.DataFrame) -> Optional[pd.Index]:
         return None
     if parsed_bar_times.isna().any():
         return None
-    return pd.Index(sorted(set(_session_keys(parsed_bar_times))))
+    return pd.Index(sorted(set(_session_keys(parsed_bar_times, calendar_id=calendar_id))))
 
 
 def calculate_session_metrics(
@@ -163,6 +188,7 @@ def calculate_session_metrics(
     capital_denominator: float = DEFAULT_CAPITAL_DENOMINATOR,
     *,
     evaluated_session_labels: Optional[Iterable[Any]] = None,
+    session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
 ) -> dict[str, Any]:
     """Calculate canonical metrics from net P&L and an evidenced session calendar.
 
@@ -172,58 +198,71 @@ def calculate_session_metrics(
     """
     if not np.isfinite(capital_denominator) or capital_denominator <= 0:
         raise ValueError("capital_denominator must be a finite positive number")
+    try:
+        calendar = trading_session_contract(session_calendar_id)
+    except ValueError:
+        return _invalid_metrics(
+            capital_denominator,
+            "unsupported_session_calendar",
+            session_calendar_id,
+        )
     if evaluated_bars is not None and evaluated_session_labels is not None:
-        return _invalid_metrics(capital_denominator, "ambiguous_calendar")
+        return _invalid_metrics(capital_denominator, "ambiguous_calendar", session_calendar_id)
 
     calendar_verified = False
     if evaluated_bars is not None:
-        session_index = _calendar_from_bars(evaluated_bars)
+        session_index = _calendar_from_bars(evaluated_bars, session_calendar_id)
         if session_index is None:
-            return _invalid_metrics(capital_denominator, "malformed_calendar")
+            return _invalid_metrics(capital_denominator, "malformed_calendar", session_calendar_id)
         if session_index.empty:
-            return _invalid_metrics(capital_denominator, "empty_calendar")
+            return _invalid_metrics(capital_denominator, "empty_calendar", session_calendar_id)
         calendar_verified = True
     elif evaluated_session_labels is not None:
         session_index = _validated_session_labels(evaluated_session_labels)
         if session_index is None or session_index.empty:
-            return _invalid_metrics(capital_denominator, "malformed_calendar")
+            return _invalid_metrics(capital_denominator, "malformed_calendar", session_calendar_id)
         calendar_verified = True
     else:
         session_index = None
 
     if not isinstance(trades_df, pd.DataFrame):
-        return _invalid_metrics(capital_denominator, "malformed")
+        return _invalid_metrics(capital_denominator, "malformed", session_calendar_id)
     if trades_df.empty:
         if session_index is None:
-            return _invalid_metrics(capital_denominator, "empty")
+            return _invalid_metrics(capital_denominator, "empty", session_calendar_id)
         trade_sessions = pd.Series(dtype=float)
     else:
         if "Profit" not in trades_df.columns or "CloseTime" not in trades_df.columns:
-            return _invalid_metrics(capital_denominator, "malformed")
+            return _invalid_metrics(capital_denominator, "malformed", session_calendar_id)
         try:
             profits = pd.to_numeric(trades_df["Profit"], errors="coerce").to_numpy(dtype=float)
             close_times = pd.to_datetime(trades_df["CloseTime"], utc=True, errors="coerce")
         except (TypeError, ValueError):
-            return _invalid_metrics(capital_denominator, "malformed")
+            return _invalid_metrics(capital_denominator, "malformed", session_calendar_id)
         if len(profits) == 0 or not np.all(np.isfinite(profits)) or close_times.isna().any():
-            return _invalid_metrics(capital_denominator, "malformed")
+            return _invalid_metrics(capital_denominator, "malformed", session_calendar_id)
         trade_sessions = pd.DataFrame(
-            {"session": _session_keys(close_times), "profit": profits}
+            {
+                "session": _session_keys(close_times, calendar_id=session_calendar_id),
+                "profit": profits,
+            }
         ).groupby("session", sort=True)["profit"].sum()
 
     if session_index is None:
         session_index = trade_sessions.index
     elif not set(trade_sessions.index).issubset(set(session_index)):
-        return _invalid_metrics(capital_denominator, "trade_outside_calendar")
+        return _invalid_metrics(capital_denominator, "trade_outside_calendar", session_calendar_id)
 
     session_pnl = trade_sessions.reindex(session_index, fill_value=0.0).sort_index()
     returns = session_pnl.to_numpy(dtype=float) / capital_denominator
     observation_count = len(returns)
     downside = np.minimum(returns - DOWNSIDE_TARGET, 0.0)
     downside_count = int(np.count_nonzero(downside < 0.0))
-    result = _invalid_metrics(capital_denominator, "valid")
+    result = _invalid_metrics(capital_denominator, "valid", session_calendar_id)
     result.update(
         calendar_verified=calendar_verified,
+        trading_session_calendar_id=calendar["calendar_id"],
+        trading_session_calendar_version=calendar["version"],
         observation_count=int(observation_count),
         downside_observation_count=downside_count,
         session_pnl=[float(value) for value in session_pnl.to_numpy()],
@@ -273,6 +312,16 @@ def calculate_session_metrics(
     return result
 
 
-def metric_contract() -> dict[str, Any]:
+def metric_contract(
+    session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> dict[str, Any]:
     """Return serializable contract metadata for persisted result payloads."""
-    return asdict(SessionMetricContract())
+    calendar = trading_session_contract(session_calendar_id)
+    return asdict(
+        SessionMetricContract(
+            trading_session_calendar_id=calendar["calendar_id"],
+            trading_session_calendar_version=calendar["version"],
+            timezone=calendar["timezone"],
+            session_boundary_hour=calendar["reopen_hour"],
+        )
+    )

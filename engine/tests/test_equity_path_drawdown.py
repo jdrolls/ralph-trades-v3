@@ -280,6 +280,41 @@ def test_simulation_wrappers_reject_unverified_path_metadata(column, value):
     assert run_pa_sim_firm(trades, "NQ.v.0", TRADEIFY_SELECT_ACCOUNTS[50000])["equity_path_verified"] is False
 
 
+def test_firm_wrappers_apply_complete_follow_up_horizons(monkeypatch):
+    trades = make_verified_trades([500.0] * 120)
+    captured = {}
+
+    def fake_eval_kernel(*args):
+        captured["eval_follow_up_days"] = args[-1]
+        count = len(args[3])
+        return np.ones(count), np.ones(count), np.zeros(count)
+
+    def fake_pa_kernel(*args):
+        captured["pa_follow_up_days"] = args[-1]
+        count = len(args[3])
+        return (
+            np.ones(count), np.ones(count), np.ones(count), np.zeros(count)
+        )
+
+    monkeypatch.setattr(firm_configs, "run_equity_path_eval_batch", fake_eval_kernel)
+    monkeypatch.setattr(firm_configs, "run_equity_path_pa_batch", fake_pa_kernel)
+
+    eval_result = run_eval_sim_firm(
+        trades, "NQ.v.0", TRADEIFY_SELECT_ACCOUNTS[50000], lookback_days=90
+    )
+    pa_result = run_pa_sim_firm(
+        trades, "NQ.v.0", TRADEIFY_SELECT_ACCOUNTS[50000], lookback_days=90
+    )
+
+    assert captured == {"eval_follow_up_days": 30, "pa_follow_up_days": 90}
+    assert eval_result["complete_count"] > 0
+    assert eval_result["censored_count"] > 0
+    assert eval_result["pass_rate"] == 1.0
+    assert pa_result["complete_count"] > 0
+    assert pa_result["censored_count"] > 0
+    assert pa_result["survival_rate"] == 1.0
+
+
 def test_path_array_boundary_rejects_unsigned_wraparound_and_bad_shapes():
     profits = np.array([100.0, 100.0], dtype=np.float64)
     mae = np.zeros(2, dtype=np.float64)
@@ -373,8 +408,9 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
         session_metrics=None,
         *,
         evaluated_session_labels=None,
+        session_calendar_id=None,
     ):
-        market_edge_calls.append((evaluated_bars, capital_denominator))
+        market_edge_calls.append((evaluated_bars, capital_denominator, session_calendar_id))
         return {
             "sharpe": 2.0,
             "sortino": 2.0,
@@ -420,5 +456,6 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
     assert single_result["error"] is None
     assert batched_result[("tradeify", 50000)]["error"] is None
     assert batched_result[("tradeify", 100000)]["error"] == "Ineligible equity-path data"
-    assert [denominator for _, denominator in market_edge_calls] == [50000.0, 50000.0, 100000.0]
-    assert all(calendar is evaluated_bars for calendar, _ in market_edge_calls)
+    assert [denominator for _, denominator, _ in market_edge_calls] == [50000.0, 50000.0, 100000.0]
+    assert all(calendar is evaluated_bars for calendar, _, _ in market_edge_calls)
+    assert all(calendar_id == "cme-globex" for _, _, calendar_id in market_edge_calls)

@@ -61,10 +61,36 @@ The primary table. Every run (pass or fail) is recorded here.
 | `contract_size` | real | **V3.14** Contract size multiplier (0.1=1 micro, 1.0=1 full) |
 | `optimization_mode` | varchar(10) | **V5.1** 'eval' or 'pa' — which optimization mode produced this run |
 | `optimization_score` | real | **V5.1** Mode-specific score: eval = pass_rate x speed (0-100), PA = survival_rate x avg_extraction (dollar EV) |
+| `evaluated_start` / `evaluated_end` | timestamptz | **#1686** Exact first/last bar consumed by the objective (not synthetic calendar dates) |
+| `train_start` / `train_end` | timestamptz | **#1686** Exact training bounds after WFV holdout exclusion |
+| `holdout_boundary` / `holdout_end` | timestamptz | **#1686** WFV boundary and source end; holdout bars are excluded from selection |
+| `dataset_hash` | char(64) | **#1686** SHA-256 identity of the complete source-file manifest |
+| `dataset_manifest` | jsonb | **#1686** Source contract, files, byte hashes, bounds, row count, and timeframe metadata |
+| `source_contract_policy` | varchar(100) | **#1686** Loader contract used to select source data |
+| `code_revision` | varchar(128) | **#1686** Git revision that produced the run |
+| `metric_version`, `fill_model_version`, `calendar_version`, `rule_version` | varchar | **#1686** Versioned scoring inputs |
+| `random_seed` | integer | **#1686** Deterministic seed derived from trial inputs |
+| `objective_identity` / `trial_identity` | char(64) | **#1686** Source/objective-aware identities for optimizer compatibility and duplicate suppression |
+| `provenance` | jsonb | **#1686** Complete immutable reconstruction document |
 
 **Dual-mode scoring (V5.1):** The `optimization_score` column stores different metrics depending on `optimization_mode`. Eval mode uses `score_for_eval()` (pass_rate x speed, range 0-100). PA mode uses `score_for_pa()` (survival_rate x avg_extraction, dollar expected value). Always filter by `optimization_mode` when comparing scores.
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
+
+**Research provenance (#1686):** New duplicate and optimizer lookups require a
+non-NULL `trial_identity`/`compatibility_key` matching the pinned dataset and
+objective contract. Legacy rows and checkpoints remain queryable for audit but
+are deliberately not reused for duplicate reconciliation, exploration/DSR
+counts, or optimizer checkpoint restoration. The loader pins source bytes for the
+worker epoch and raises if they change; call `DataLoader.start_new_epoch()` only
+between trials after a complete snapshot refresh. Reporting-only metadata is
+excluded from dataset/objective identity. Executable strategy, backtest, and
+scoring AST is a separate input to objective identity, so semantic code edits
+invalidate compatibility while comments, formatting, and docstrings do not.
+The effective runtime scoring, gate, parameter-domain, and optimizer settings
+are also stored in the provenance JSON and included in objective identity.
+
+**Migration:** `scripts/migrate_2026-09-08_research_provenance.sql`
 
 **IMPORTANT: Column naming differs between tables:**
 - `runs` table uses `run_timestamp` for when the run executed
@@ -118,6 +144,7 @@ When writing queries, check which table you're querying:
 | `instrument_id` | text | FK to instruments |
 | `regime_id` | integer | FK to regimes |
 | `mode` | varchar(10) | **V5.1** 'eval' or 'pa' — which optimization mode this state belongs to |
+| `compatibility_key` | char(64) | **#1686** Pinned source/objective compatibility identity; always read with the mode filter |
 | `model_pickle` | bytea | Serialized scikit-optimize model |
 | `observation_count` | integer | Number of observations |
 | `best_score` | real | Best score found |

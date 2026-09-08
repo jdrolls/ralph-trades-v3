@@ -80,6 +80,21 @@ class _FakeLoader:
     def get_data(self, symbol):
         return self._1m
 
+    def get_dataset_provenance(self, symbol, frame=None, timeframes=None):
+        source = self._1m if frame is None else frame
+        return {
+            "schema_version": "research-provenance/v1",
+            "source_contract_policy": "test-memory-v1",
+            "symbol": symbol,
+            "source_kind": "test_memory",
+            "timeframes": timeframes or ["1m"],
+            "files": [],
+            "rows": len(source),
+            "start": source.index[0].isoformat() if not source.empty else None,
+            "end": source.index[-1].isoformat() if not source.empty else None,
+            "dataset_hash": "d" * 64,
+        }
+
     def get_multi_timeframe_data(self, symbol, tfs):
         out = {"1m": self._1m}
         if self._15m is not None:
@@ -443,7 +458,7 @@ def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital
     assert v5_calls[0][2]["evaluated_session_labels"] == labels
 
 
-def test_robust_backtest_scales_each_jittered_contract_and_retains_calendar(monkeypatch):
+def test_robust_backtest_keeps_contract_fixed_and_retains_calendar(monkeypatch):
     eng = _engine(_make_1m(10), ralph_apex_account_size=75_000)
     base_trades = pd.DataFrame([
         {"CloseTime": "2026-01-05T20:00:00Z", "Profit": 100.0},
@@ -487,12 +502,14 @@ def test_robust_backtest_scales_each_jittered_contract_and_retains_calendar(monk
         },
     )
 
+    # #1687: contract_size is a fixed position-sizing param — it must NOT be
+    # jittered; every variant scales trades by the same 2.0 contracts.
     assert [call[2]["base_contracts"] for call in v5_calls] == pytest.approx(
-        [2.0, 2.1, 1.9]
+        [2.0, 2.0, 2.0]
     )
     np.testing.assert_allclose(
         [call[0]["Profit"].to_numpy() for call in v5_calls],
-        [[200.0, -100.0], [210.0, -105.0], [190.0, -95.0]],
+        [[200.0, -100.0], [200.0, -100.0], [200.0, -100.0]],
     )
     assert all(
         call[2]["evaluated_session_labels"] == labels for call in v5_calls

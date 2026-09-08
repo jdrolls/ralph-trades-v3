@@ -91,6 +91,7 @@ _spec.loader.exec_module(_executor_mod)
 
 StrategyExecutor = _executor_mod.StrategyExecutor
 _drop_incomplete_trailing_bucket = _executor_mod._drop_incomplete_trailing_bucket
+_resample_live_bars_with_coverage = _executor_mod._resample_live_bars_with_coverage
 
 from src.strategies.orb import ORBStrategy  # noqa: E402
 
@@ -200,6 +201,18 @@ class TestDropIncompleteTrailingBucket:
         # partial-bucket drop for that timeframe.
         assert set(_executor_mod._TF_MINUTES) == set(StrategyExecutor._TF_TO_OFFSET)
 
+    def test_coverage_classified_session_boundary_tail_is_kept(self):
+        df = _bars_1m(
+            [(f"2026-09-01 14:0{m}:00", 1, 2, 0.5, 1.5) for m in (2, 3, 4)]
+        )
+        df.attrs["coverage_session_windows"] = [
+            ("2026-09-01 14:02", "2026-09-01 14:05")
+        ]
+        eligible = _resample_live_bars_with_coverage(df, "5min", "5m")
+        out = _drop_incomplete_trailing_bucket(eligible, df.index, 5)
+        assert len(out) == 1
+        assert out.index[0] == pd.Timestamp("2026-09-01 14:00:00")
+
 
 # ---------------------------------------------------------------------------
 # Regression: ORB direction agreement on the PL fixture spanning the
@@ -261,6 +274,16 @@ def _pl_fixture_1m(through: str, shift: "pd.Timedelta | None" = None) -> pd.Data
     df = _bars_1m(rows)
     if shift is not None:
         df.index = df.index + shift
+    # The compact fixture intentionally uses one print for each old background
+    # bucket. Classify only elapsed absent minutes as legitimate no-trade
+    # intervals; the still-future tail of the current bucket remains unknown,
+    # so the production fail-closed coverage policy and #578 tail guard are
+    # both exercised rather than bypassed by an implicit sparse heuristic.
+    full_elapsed = pd.date_range(df.index.min(), df.index.max(), freq="1min")
+    missing_elapsed = full_elapsed.difference(df.index)
+    df.attrs["known_no_trade_intervals"] = [
+        (ts, ts + pd.Timedelta(minutes=1)) for ts in missing_elapsed
+    ]
     return df
 
 
@@ -323,6 +346,10 @@ class TestWiringContracts578:
         assert src.count("= _drop_incomplete_trailing_bucket(") >= 2, (
             "#578: warmup replay must ASSIGN the helper's result on both "
             "resample paths or it can fabricate phantom warmup positions"
+        )
+        assert "warmup_mtf_htf_frame_empty_skipping_replay" in src, (
+            "coverage rejection of a required HTF frame must skip replay "
+            "instead of silently running the strategy without its filter"
         )
 
     def test_stale_check_is_bar_close_based(self):

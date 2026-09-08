@@ -24,9 +24,15 @@ from dataclasses import dataclass
 import structlog
 
 from src.utils.trading_calendar import (
+    DEFAULT_TRADING_SESSION_CALENDAR_ID,
     count_trading_days,
     get_trading_days,
+    get_trading_session_calendar,
     estimate_calendar_days_for_trading_days,
+    apex_entry_window_contract,
+    TRADING_SESSION_TIMEZONE,
+    trading_session_contract,
+    trading_session_ordinals,
 )
 from src.core.session_metrics import (
     DEFAULT_CAPITAL_DENOMINATOR,
@@ -223,7 +229,10 @@ def calculate_all_phase_scores(
     }
 
 
-def calculate_consistency_penalty(trades_df: pd.DataFrame) -> float:
+def calculate_consistency_penalty(
+    trades_df: pd.DataFrame,
+    session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> float:
     """
     V3.11: Calculate consistency penalty for Phase 1 strategies.
 
@@ -248,8 +257,10 @@ def calculate_consistency_penalty(trades_df: pd.DataFrame) -> float:
     # Group by date and sum profits
     try:
         trades_df = trades_df.copy()
-        trades_df["TradeDate"] = pd.to_datetime(trades_df["CloseTime"]).dt.date
-        daily_pnl = trades_df.groupby("TradeDate")["Profit"].sum()
+        trades_df["SessionId"] = trading_session_ordinals(
+            trades_df["CloseTime"], calendar_id=session_calendar_id
+        )
+        daily_pnl = trades_df.groupby("SessionId")["Profit"].sum()
 
         total_profit = daily_pnl.sum()
         if total_profit <= 0:
@@ -268,8 +279,10 @@ def calculate_consistency_penalty(trades_df: pd.DataFrame) -> float:
         else:
             return 1.0  # No penalty
 
-    except Exception:
-        return 1.0  # Default to no penalty on error
+    except (TypeError, ValueError, OverflowError):
+        # An unknown or malformed session calendar must not silently remove a
+        # consistency penalty from a candidate that may reach live execution.
+        return 0.3
 
 
 def calculate_optimization_target(
@@ -1010,6 +1023,7 @@ class ApexPhaseSimulator:
         trades_df: pd.DataFrame,
         base_contracts: float = 1.0,
         instrument: Optional[str] = None,
+        session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
     ):
         """
         Initialize the simulator.
@@ -1022,6 +1036,8 @@ class ApexPhaseSimulator:
         self.original_df = trades_df.copy()
         self.instrument = instrument
         self.base_contracts = base_contracts
+        self.session_calendar_id = session_calendar_id
+        get_trading_session_calendar(session_calendar_id)
 
         # Get instrument config
         if instrument:
@@ -1038,8 +1054,9 @@ class ApexPhaseSimulator:
         self.original_df = self.original_df.sort_values("CloseTime")
 
         # Convert dates to ordinal integers for Numba
-        self.original_df["DateInt"] = self.original_df["CloseTime"].dt.date.apply(
-            lambda x: x.toordinal()
+        self.original_df["DateInt"] = trading_session_ordinals(
+            self.original_df["CloseTime"],
+            calendar_id=self.session_calendar_id,
         )
 
         # Add MAE if not present (estimate from losses)
@@ -1536,6 +1553,12 @@ class ApexAccountConfig:
     consistency_threshold: float  # 0.50 (50% rule)
     payout_qualifying_days: int
     payout_min_day_profit: float
+    # Session IDs are selected by firm/product configuration. The evaluation
+    # expiry and PA qualifying-day count remain separate rules.
+    session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID
+
+    def __post_init__(self) -> None:
+        get_trading_session_calendar(self.session_calendar_id)
 
 
 APEX_V4_ACCOUNTS = {
@@ -1613,6 +1636,32 @@ APEX_EOD_DAILY_LOSS_LIMIT = {
 # session on which the simulated account starts.  Keep this separate from the
 # lookback used to choose representative starts.
 APEX_EVAL_ACCESS_DAYS = 30
+APEX_SIMULATION_CONTRACT_VERSION = "apex-simulation-v1"
+
+
+def apex_simulation_contract(account_config: ApexAccountConfig) -> dict:
+    """Return versioned simulation metadata without conflating rule concepts."""
+    return {
+        "simulation_contract_version": APEX_SIMULATION_CONTRACT_VERSION,
+        "session_calendar": trading_session_contract(account_config.session_calendar_id),
+        "entry_window": apex_entry_window_contract(),
+        "evaluation_expiry": {
+            "version": "apex-eval-expiry-v1",
+            "days": APEX_EVAL_ACCESS_DAYS,
+            "counting": "calendar_days_inclusive",
+        },
+        "payout_qualifying_rule": {
+            "version": "apex-pa-qualifying-day-v1",
+            "days": int(account_config.payout_qualifying_days),
+            "identity": "trading_session_id",
+            "minimum_profit": float(account_config.payout_min_day_profit),
+        },
+        # Keep the scalar fields for consumers written before the nested
+        # contract was introduced.
+        "eval_expiry_days": APEX_EVAL_ACCESS_DAYS,
+        "payout_qualifying_days": int(account_config.payout_qualifying_days),
+        "payout_day_identity": "trading_session_id",
+    }
 
 
 def apex_daily_loss_limit(account_size: int, drawdown_type: str) -> float:
@@ -1959,6 +2008,7 @@ def calculate_market_edge(
     session_metrics: Optional[dict] = None,
     *,
     evaluated_session_labels: Optional[list[str]] = None,
+    session_calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
 ) -> dict:
     """Calculate market-edge metrics by recomputing the canonical session sample."""
     canonical = calculate_session_metrics(
@@ -1966,6 +2016,7 @@ def calculate_market_edge(
         evaluated_bars=evaluated_bars,
         capital_denominator=capital_denominator,
         evaluated_session_labels=evaluated_session_labels,
+        session_calendar_id=session_calendar_id,
     )
     if trades_df is None or trades_df.empty or "Profit" not in trades_df.columns:
         return {
@@ -1976,7 +2027,7 @@ def calculate_market_edge(
             "profit_factor": 0.0,
             "trades_per_day": 0.0,
             "session_metrics": canonical,
-            "metric_contract": metric_contract(),
+            "metric_contract": metric_contract(session_calendar_id),
         }
 
     profits = pd.to_numeric(trades_df["Profit"], errors="coerce").to_numpy(dtype=float)
@@ -1984,7 +2035,7 @@ def calculate_market_edge(
         return {
             "sharpe": 0.0, "sortino": 0.0, "max_drawdown": 0.0,
             "max_drawdown_pct": 0.0, "profit_factor": 0.0, "trades_per_day": 0.0,
-            "session_metrics": canonical, "metric_contract": metric_contract(),
+            "session_metrics": canonical, "metric_contract": metric_contract(session_calendar_id),
         }
     wins = profits[profits > 0].sum()
     losses = abs(profits[profits < 0].sum())
@@ -1999,7 +2050,7 @@ def calculate_market_edge(
         "profit_factor": float(min(profit_factor, 10.0)),
         "trades_per_day": float(len(profits) / trading_sessions),
         "session_metrics": canonical,
-        "metric_contract": metric_contract(),
+        "metric_contract": metric_contract(session_calendar_id),
     }
 
 
@@ -2114,11 +2165,12 @@ def _path_matches_declared_trade(path: np.ndarray, profit: float, mae: float, co
     return bool(np.min(path) <= -(mae + cost))
 
 
-def _session_date_ordinals(close_times: pd.Series) -> np.ndarray:
-    timestamps = pd.to_datetime(close_times, utc=True)
-    eastern = timestamps.dt.tz_convert("America/New_York")
-    session_dates = eastern.dt.normalize() + pd.to_timedelta((eastern.dt.hour >= 18).astype(np.int64), unit="D")
-    return session_dates.dt.date.map(lambda value: value.toordinal()).to_numpy(dtype=np.int64)
+def _session_date_ordinals(
+    close_times: pd.Series,
+    calendar_id: str = DEFAULT_TRADING_SESSION_CALENDAR_ID,
+) -> np.ndarray:
+    """Backward-compatible alias for the shared session-ID contract."""
+    return trading_session_ordinals(close_times, calendar_id=calendar_id)
 
 
 def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, bool]:
@@ -2556,7 +2608,9 @@ def _run_eval_simulation(
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
     df = df.sort_values("CloseTime", kind="stable")
-    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
+    df["DateInt"] = _session_date_ordinals(
+        df["CloseTime"], calendar_id=account_config.session_calendar_id
+    )
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -2671,7 +2725,9 @@ def _run_pa_simulation(
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
     df = df.sort_values("CloseTime", kind="stable")
-    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
+    df["DateInt"] = _session_date_ordinals(
+        df["CloseTime"], calendar_id=account_config.session_calendar_id
+    )
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -2784,6 +2840,7 @@ def evaluate_strategy_v5(
     session_metrics: Optional[dict] = None,
     *,
     evaluated_session_labels: Optional[list[str]] = None,
+    session_calendar_id: Optional[str] = None,
 ) -> dict:
     """
     Ralph 5.0 strategy evaluation.
@@ -2797,6 +2854,27 @@ def evaluate_strategy_v5(
             'v5_score': float (0-100 composite),
         }
     """
+    source_config = APEX_V4_ACCOUNTS.get(account_size, APEX_V4_ACCOUNTS[100000])
+    selected_calendar_id = (
+        source_config.session_calendar_id
+        if session_calendar_id is None
+        else session_calendar_id
+    )
+    config = ApexAccountConfig(
+        account_size=source_config.account_size,
+        profit_target=source_config.profit_target,
+        trailing_drawdown=source_config.trailing_drawdown,
+        drawdown_type=source_config.drawdown_type,
+        daily_loss_limit=source_config.daily_loss_limit,
+        eval_max_contracts=source_config.eval_max_contracts,
+        pa_max_contracts=source_config.pa_max_contracts,
+        pa_scaling_start_contracts=source_config.pa_scaling_start_contracts,
+        safety_net_buffer=source_config.safety_net_buffer,
+        consistency_threshold=source_config.consistency_threshold,
+        payout_qualifying_days=source_config.payout_qualifying_days,
+        payout_min_day_profit=source_config.payout_min_day_profit,
+        session_calendar_id=selected_calendar_id,
+    )
     if trades_df is None or trades_df.empty:
         return {
             "eval": {
@@ -2821,12 +2899,17 @@ def evaluate_strategy_v5(
                 capital_denominator=float(account_size),
                 session_metrics=session_metrics,
                 evaluated_session_labels=evaluated_session_labels,
+                **(
+                    {"session_calendar_id": config.session_calendar_id}
+                    if config.session_calendar_id != DEFAULT_TRADING_SESSION_CALENDAR_ID
+                    else {}
+                ),
             ),
             "v5_score": 0.0,
+            "simulation_contract": apex_simulation_contract(config),
         }
 
     # Get account config (override drawdown_type if specified)
-    config = APEX_V4_ACCOUNTS.get(account_size, APEX_V4_ACCOUNTS[100000])
     # Create a copy with the requested drawdown type. The daily-loss limit is
     # resolved from the trail type (#455): EOD-Trail layers the real per-session
     # stop ($1,000 for 50K) on top of the trailing floor, while Intraday-Trail
@@ -2845,14 +2928,19 @@ def evaluate_strategy_v5(
         consistency_threshold=config.consistency_threshold,
         payout_qualifying_days=config.payout_qualifying_days,
         payout_min_day_profit=config.payout_min_day_profit,
+        session_calendar_id=config.session_calendar_id,
     )
 
+    market_edge_kwargs = {}
+    if config.session_calendar_id != DEFAULT_TRADING_SESSION_CALENDAR_ID:
+        market_edge_kwargs["session_calendar_id"] = config.session_calendar_id
     market_edge = calculate_market_edge(
         trades_df,
         evaluated_bars=evaluated_bars,
         capital_denominator=float(config.account_size),
         session_metrics=session_metrics,
         evaluated_session_labels=evaluated_session_labels,
+        **market_edge_kwargs,
     )
 
     # 2. Quick viability check — skip expensive sims for clearly bad strategies
@@ -2876,6 +2964,7 @@ def evaluate_strategy_v5(
                    "observation_days_90d": 90, "observation_days_365d": 365},
             "market_edge": market_edge,
             "v5_score": 0.0,
+            "simulation_contract": apex_simulation_contract(config),
         }
 
     # 3. Eval simulation (90-day and 365-day lookbacks)
@@ -2947,6 +3036,7 @@ def evaluate_strategy_v5(
         "pa": pa_result,
         "market_edge": market_edge,
         "v5_score": v5_score,
+        "simulation_contract": apex_simulation_contract(config),
         "equity_path_metrics_version": EQUITY_PATH_METRICS_VERSION,
         "eval_equity_path_verified": bool(eval_result.get("equity_path_verified", False)),
         "pa_equity_path_verified": bool(pa_result.get("equity_path_verified", False)),

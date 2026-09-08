@@ -32,6 +32,21 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.config import get_settings, HAS_MINI_INSTRUMENTS, INSTRUMENT_PARAM_OVERRIDES
 from src.utils.logging import configure_logging, RunContext
 from src.utils.hashing import hash_params
+from src.utils.research_provenance import (
+    CALENDAR_VERSION,
+    FILL_MODEL_VERSION,
+    SOURCE_CONTRACT_POLICY,
+    DatasetRevisionChanged,
+    build_provenance,
+    code_revision,
+    deterministic_seed,
+    engine_version,
+    objective_identity,
+    optimizer_compatibility_identity,
+    research_code_identity,
+    timestamp_or_none,
+    trial_identity,
+)
 from src.utils.trading_calendar import count_trading_days
 from src.learning import (
     ThompsonSampler,
@@ -67,6 +82,7 @@ from src.core.apex import (
     score_for_pa,
     APEX_V4_ACCOUNTS,
 )
+from src.core.firm_configs import CURRENT_SCORE_VERSION
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
 from src.backtest.signal_align import align_signals_to_1m
@@ -89,6 +105,7 @@ from src.database.models import (
 
 settings = get_settings()
 log = structlog.get_logger()
+RESEARCH_RULE_VERSION = f"apex-v4-score-{CURRENT_SCORE_VERSION}"
 
 # Global shutdown flag
 shutdown_requested = False
@@ -161,6 +178,54 @@ class RalphEngine:
         """
         self.mode = mode  # V5.1: 'eval' or 'pa'
         self.settings = get_settings()
+        self.code_revision = code_revision()
+        self.research_code_identity = research_code_identity()
+        self._research_metric_version = metric_contract().get("metric_version", "unknown")
+        # Persist and hash effective runtime settings that can alter scores,
+        # gates, explored parameter domains, or optimizer observations.  Env
+        # changes therefore cannot silently reuse incompatible evidence.
+        self._research_objective_settings = {
+            "apex_account_size": self.settings.ralph_apex_account_size,
+            "apex_drawdown_type": self.settings.ralph_apex_drawdown_type,
+            "contract_size_exploration": self.settings.ralph_contract_size_exploration,
+            "contract_sizes": self.settings.ralph_contract_sizes,
+            "dsr_gate_enabled": self.settings.ralph_dsr_gate_enabled,
+            "engine_min_profit_factor": self.settings.engine_min_profit_factor,
+            "engine_min_sharpe": self.settings.engine_min_sharpe,
+            "engine_min_trades": self.settings.engine_min_trades,
+            "eval_min_pass_rate": self.settings.ralph_eval_min_pass_rate,
+            "eval_min_sharpe": self.settings.ralph_eval_min_sharpe,
+            "exploration_epsilon": self.settings.ralph_exploration_epsilon,
+            "exploration_timeframes": self.settings.ralph_exploration_timeframes,
+            "hierarchical_prior_weight": self.settings.ralph_hierarchical_prior_weight,
+            "htf_entry_index_fix": self.settings.htf_entry_index_fix,
+            "min_pa_extraction_ev": self.settings.ralph_min_pa_extraction_ev,
+            "min_pa_payouts": self.settings.ralph_min_pa_payouts,
+            "min_pa_survival": self.settings.ralph_min_pa_survival,
+            "min_trials_per_instrument": self.settings.ralph_min_trials_per_instrument,
+            "min_trials_per_pair": self.settings.ralph_min_trials_per_pair,
+            "quick_filter_sharpe": self.settings.ralph_quick_filter_sharpe,
+            "realism_threshold": self.settings.ralph_realism_threshold,
+            "tiered_eval": self.settings.ralph_tiered_eval,
+            "timeframe_exploration": self.settings.ralph_timeframe_exploration,
+            "ucb_kappa": self.settings.ralph_ucb_kappa,
+            "use_hierarchical_bandit": self.settings.ralph_use_hierarchical_bandit,
+            "use_ucb_acquisition": self.settings.ralph_use_ucb_acquisition,
+            "winner_min_profit_factor": self.settings.winner_min_profit_factor,
+        }
+        self._research_objective_identity = objective_identity(
+            mode=getattr(self, "mode", "eval"),
+            metric_version=self._research_metric_version,
+            fill_model_version=FILL_MODEL_VERSION,
+            calendar_version=CALENDAR_VERSION,
+            rule_version=RESEARCH_RULE_VERSION,
+            wfv_enabled=self.settings.ralph_wfv_enabled,
+            wfv_exclude_holdout=self.settings.ralph_wfv_exclude_holdout_from_selection,
+            wfv_train_pct=self.settings.ralph_wfv_train_pct,
+            wfv_min_pf=self.settings.ralph_wfv_oos_min_pf,
+            research_code_identity_value=self.research_code_identity,
+            objective_settings=self._research_objective_settings,
+        )
 
         # V3.11: Use hierarchical bandit if configured (for transfer learning)
         if self.settings.ralph_use_hierarchical_bandit:
@@ -349,14 +414,47 @@ class RalphEngine:
                 mode=self.mode,
             )
 
-            # V5.1: Bulk-load pair trial counts filtered by mode
+            # Bulk-load only trials from this source/objective epoch.  Legacy
+            # rows remain auditable but cannot satisfy current exploration
+            # floors or inflate current DSR multiplicity.
             pair_counts = (
-                db.query(Run.strategy_type_id, Run.instrument_id, sa_func.count())
-                .filter(Run.optimization_mode == self.mode)
-                .group_by(Run.strategy_type_id, Run.instrument_id)
+                db.query(
+                    Run.strategy_type_id,
+                    Run.instrument_id,
+                    Run.dataset_hash,
+                    Run.objective_identity,
+                    sa_func.count(),
+                )
+                .filter(
+                    Run.optimization_mode == self.mode,
+                    Run.objective_identity == self._research_objective_identity,
+                )
+                .group_by(
+                    Run.strategy_type_id,
+                    Run.instrument_id,
+                    Run.dataset_hash,
+                    Run.objective_identity,
+                )
                 .all()
             )
-            self._pair_trial_cache = {(row[0], row[1]): row[2] for row in pair_counts}
+            current_hashes: dict[str, str] = {}
+            for instrument in self.instruments:
+                instrument_id = instrument["id"]
+                try:
+                    frame = self.data_loader.get_data(instrument_id)
+                    if frame.empty:
+                        continue
+                    current_hashes[instrument_id] = self.data_loader.get_dataset_provenance(
+                        instrument_id, frame=frame
+                    )["dataset_hash"]
+                except (FileNotFoundError, ValueError):
+                    # Missing datasets cannot contribute usable current trials.
+                    continue
+            self._pair_trial_cache = {
+                (row[0], row[1]): row[4]
+                for row in pair_counts
+                if current_hashes.get(row[1]) == row[2]
+            }
             log.info("loaded_pair_trial_cache", pairs=len(self._pair_trial_cache))
 
             # V4.0.2: Derive per-instrument trial counts from pair cache
@@ -377,6 +475,7 @@ class RalphEngine:
 
         strategy_type_id, instrument_id, regime_id = optimizer_key
         try:
+            compatibility_key = self._optimizer_compatibility_key(instrument_id)
             with get_db() as db:
                 saved_state = (
                     db.query(OptimizerState.model_pickle)
@@ -385,6 +484,7 @@ class RalphEngine:
                         OptimizerState.instrument_id == instrument_id,
                         OptimizerState.regime_id == regime_id,
                         OptimizerState.mode == self.mode,
+                        OptimizerState.compatibility_key == compatibility_key,
                     )
                     .order_by(OptimizerState.last_updated.desc())
                     .scalar()
@@ -408,6 +508,15 @@ class RalphEngine:
             self.optimizer_saved_states.popitem(last=False)
 
         return saved_state
+
+    def _optimizer_compatibility_key(self, instrument_id: str) -> str:
+        """Return source/objective identity for optimizer checkpoints."""
+        manifest = self.data_loader.get_dataset_provenance(instrument_id)
+        return optimizer_compatibility_identity(
+            dataset_hash_value=manifest.get("dataset_hash", ""),
+            objective_identity_value=self._research_objective_identity,
+            code_revision_value=self.code_revision,
+        )
 
     def refresh_bandit_from_db(self):
         """
@@ -476,6 +585,10 @@ class RalphEngine:
             regime_name = self.regime_detector.detect(df)
             return self.regimes.get(regime_name, 1)
 
+        except DatasetRevisionChanged:
+            # A pinned epoch must never be silently replaced by fallback regime
+            # data; stop this trial and let the worker adopt a fresh epoch.
+            raise
         except Exception as e:
             log.warning("regime_detection_failed", error=str(e))
             return self.regimes.get("LowVol_Trending", 1)
@@ -610,11 +723,19 @@ class RalphEngine:
             This allows callers to feed the score back to the optimizer on restart
             (when saved optimizer state lags behind actual runs).
         """
-        param_hash = hash_params(strategy_type_id, instrument_id, params)
+        # Parameter equality alone is unsafe: a source refresh or score-rule
+        # change makes old evidence non-comparable.  The loader has already
+        # loaded this instrument while detecting its regime, so this resolves
+        # the pinned epoch identity without another data read.
+        dataset_manifest = self.data_loader.get_dataset_provenance(instrument_id)
+        trial_id = self._trial_identity(
+            strategy_type_id, instrument_id, params, regime_id,
+            dataset_manifest.get("dataset_hash", ""),
+        )
 
         with get_db() as db:
             query = db.query(Run.optimization_score).filter(
-                Run.parameter_hash == param_hash,
+                Run.trial_identity == trial_id,
                 Run.regime_id == regime_id,
             )
             # V5.1: Only count duplicates within the same mode
@@ -626,12 +747,89 @@ class RalphEngine:
             return None
         return float(row[0] or 0.0)
 
+    def _trial_identity(
+        self, strategy_type_id: str, instrument_id: str, params: dict,
+        regime_id: int, dataset_hash_value: str,
+    ) -> str:
+        identity_params = dict(params)
+        valid_timeframes = {"1m", "2m", "5m", "10m", "15m", "30m", "60m"}
+        base_timeframe = identity_params.get("base_timeframe")
+        if base_timeframe not in valid_timeframes:
+            try:
+                strategy = get_strategy(strategy_type_id)
+                required = getattr(strategy, "required_timeframes", None) or ["1m"]
+                base_timeframe = required[0]
+            except ValueError:
+                base_timeframe = "1m"
+            identity_params["base_timeframe"] = base_timeframe
+        return trial_identity(
+            strategy_type_id=strategy_type_id,
+            instrument_id=instrument_id,
+            regime_id=regime_id,
+            parameters=identity_params,
+            mode=getattr(self, "mode", "eval"),
+            dataset_hash_value=dataset_hash_value,
+            objective_identity_value=getattr(self, "_research_objective_identity", "legacy-objective"),
+            code_revision_value=getattr(self, "code_revision", "unknown"),
+        )
+
+    def _build_run_provenance(
+        self, strategy_type_id: str, instrument_id: str, params: dict,
+        regime_id: int, manifest: dict, evaluated_frame: pd.DataFrame,
+        holdout_boundary: Optional[pd.Timestamp],
+    ) -> dict:
+        """Build provenance from the exact train frame used by the objective."""
+        evaluated_start = evaluated_frame.index[0] if not evaluated_frame.empty else None
+        evaluated_end = evaluated_frame.index[-1] if not evaluated_frame.empty else None
+        source_start = manifest.get("start")
+        source_end = manifest.get("end")
+        # Empty means no bars were evaluated.  Keep those bounds NULL rather
+        # than borrowing the source range and claiming work that did not occur.
+        train_start = evaluated_start
+        train_end = evaluated_end
+        dataset_hash_value = manifest.get("dataset_hash", "")
+        trial_id = self._trial_identity(
+            strategy_type_id, instrument_id, params, regime_id, dataset_hash_value,
+        )
+        objective_id = getattr(self, "_research_objective_identity", "legacy-objective")
+        metric_version = getattr(self, "_research_metric_version", "session-return-v1")
+        code_rev = getattr(self, "code_revision", "unknown")
+        seed = deterministic_seed(
+            strategy_type_id=strategy_type_id,
+            instrument_id=instrument_id,
+            parameters=params,
+            dataset_hash_value=dataset_hash_value,
+            objective_identity_value=objective_id,
+        )
+        # Holdout bounds come from the same full source frame as the WFV split;
+        # the objective frame remains strictly before the boundary (#828).
+        return build_provenance(
+            manifest=manifest,
+            evaluated_start=evaluated_start,
+            evaluated_end=evaluated_end,
+            train_start=train_start,
+            train_end=train_end,
+            holdout_boundary=holdout_boundary,
+            holdout_end=source_end if holdout_boundary is not None else None,
+            mode=getattr(self, "mode", "eval"),
+            metric_version=metric_version,
+            rule_version=RESEARCH_RULE_VERSION,
+            fill_model_version=FILL_MODEL_VERSION,
+            calendar_version=CALENDAR_VERSION,
+            seed=seed,
+            code_revision_value=code_rev,
+            objective_identity_value=objective_id,
+            trial_identity_value=trial_id,
+            objective_settings=getattr(self, "_research_objective_settings", {}),
+        )
+
     def run_backtest(
         self,
         strategy_type: dict,
         instrument: dict,
         params: dict,
         holdout_boundary: Optional[pd.Timestamp] = None,
+        regime_id: int = 0,
     ) -> dict:
         """
         Run a REAL vectorized backtest using historical data.
@@ -707,6 +905,14 @@ class RalphEngine:
             df = self.data_loader.get_data(instrument["symbol"])
             data = df  # Pass DataFrame directly for single-timeframe strategies
 
+        # Capture the complete source manifest before slicing the WFV holdout.
+        # The manifest describes all available bytes; the evaluated bounds below
+        # describe the exact train frame consumed by this trial.
+        full_df = df
+        dataset_manifest = self.data_loader.get_dataset_provenance(
+            instrument["symbol"], frame=full_df, timeframes=timeframes,
+        )
+
         # C2/#828: Exclude the WFV holdout from the optimizer's objective. When a
         # boundary is supplied, keep only bars strictly BEFORE it (train window) so
         # optimizer.record() + winner metrics never see the OOS slice that WFV
@@ -732,7 +938,21 @@ class RalphEngine:
             log.info(
                 "instrument_blacklisted", symbol=instrument["symbol"], duration="1h"
             )
-            return {}
+            provenance = self._build_run_provenance(
+                st_id, instrument["id"], params, regime_id, dataset_manifest, df,
+                holdout_boundary,
+            )
+            return {
+                "provenance": provenance,
+                "dataset_manifest": dataset_manifest,
+                "dataset_hash": provenance.get("dataset_hash"),
+                "random_seed": provenance.get("seed"),
+            }
+
+        provenance = self._build_run_provenance(
+            st_id, instrument["id"], params, regime_id, dataset_manifest, df,
+            holdout_boundary,
+        )
 
         # 2. Initialize Backtester (if not cached)
         # Get instrument config from ApexPhaseSimulator (authoritative source)
@@ -818,14 +1038,26 @@ class RalphEngine:
             )
 
             if trades_df.empty:
-                return {}
+                return {
+                    "provenance": provenance,
+                    "dataset_manifest": dataset_manifest,
+                    "dataset_hash": provenance.get("dataset_hash"),
+                    "random_seed": provenance.get("seed"),
+                    "evaluated_start": provenance["evaluated"]["start"],
+                    "evaluated_end": provenance["evaluated"]["end"],
+                }
 
             total_profit = trades_df["Profit"].sum()
             win_rate = (trades_df["Profit"] > 0).mean()
+            session_calendar_id = APEX_V4_ACCOUNTS.get(
+                self.settings.ralph_apex_account_size,
+                APEX_V4_ACCOUNTS[100000],
+            ).session_calendar_id
             session_metrics = calculate_session_metrics(
                 trades_df,
                 evaluated_bars=df,
                 capital_denominator=float(self.settings.ralph_apex_account_size),
+                session_calendar_id=session_calendar_id,
             )
 
             return {
@@ -836,7 +1068,7 @@ class RalphEngine:
                 "max_drawdown_pct": float(session_metrics["max_drawdown_pct"]),
                 "session_metrics": session_metrics,
                 "evaluated_session_labels": session_metrics["session_dates"],
-                "metric_contract": metric_contract(),
+                "metric_contract": metric_contract(session_calendar_id),
                 "dsr_inputs": serializable_dsr_inputs(session_metrics),
                 "total_trades": int(len(trades_df)),
                 "win_rate": float(win_rate),
@@ -853,11 +1085,22 @@ class RalphEngine:
                 # V3.8: Timeframe tracking
                 "base_timeframe": base_tf,
                 "required_timeframes": result_timeframes,
+                "provenance": provenance,
+                "dataset_manifest": dataset_manifest,
+                "dataset_hash": provenance.get("dataset_hash"),
+                "random_seed": provenance.get("seed"),
             }
 
+        except DatasetRevisionChanged:
+            raise
         except Exception as e:
             log.error("backtest_failed", error=str(e), strategy=strategy_type["name"])
-            return {}
+            return {
+                "provenance": provenance,
+                "dataset_manifest": dataset_manifest,
+                "dataset_hash": provenance.get("dataset_hash"),
+                "random_seed": provenance.get("seed"),
+            }
 
     def _generate_legacy_signals(
         self, df: pd.DataFrame, st_id: str, params: dict
@@ -921,6 +1164,8 @@ class RalphEngine:
         instrument: dict,
         params: dict,
         holdout_boundary: Optional[pd.Timestamp] = None,
+        regime_id: int = 0,
+        base_result: Optional[dict] = None,
     ) -> dict:
         """
         Run a robust backtest using Noise Injection (Plateau Selection).
@@ -930,52 +1175,66 @@ class RalphEngine:
         robust (optimizer-objective) score is also computed train-only.
         """
         # 1. Base Run
-        base_result = self.run_backtest(
-            strategy_type, instrument, params, holdout_boundary=holdout_boundary
-        )
+        if not (base_result and isinstance(base_result, dict) and "sharpe_ratio" in base_result):
+            base_result = self.run_backtest(
+                strategy_type, instrument, params, holdout_boundary=holdout_boundary,
+                regime_id=regime_id,
+            )
         if not base_result or "sharpe_ratio" not in base_result:
             return base_result
 
         # 2. Jitter Runs
-        jitter_params_up = params.copy()
-        jitter_params_down = params.copy()
+        try:
+            schema = self.optimizer.parameter_schema
+        except AttributeError:
+            schema = strategy_type.get("parameter_schema", {})
 
-        has_jitter = False
-        for k, v in params.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                # Don't jitter categorical/fixed params if defined in schema (simplified check here)
-                if v != 0:
-                    has_jitter = True
-                    if isinstance(v, int):
-                        delta = max(1, int(abs(v) * 0.05))
-                        jitter_params_up[k] = v + delta
-                        jitter_params_down[k] = v - delta
-                    else:
-                        jitter_params_up[k] = v * 1.05
-                        jitter_params_down[k] = v * 0.95
+        # The optimizer space contains the effective per-instrument bounds,
+        # which may differ from the strategy schema.
+        try:
+            from skopt.space import Categorical as _SkCategorical, Real as _SkReal
 
-        if not has_jitter:
+            for dim in (self.optimizer.space or []):
+                name = getattr(dim, "name", None)
+                if name is None or isinstance(dim, _SkCategorical):
+                    continue
+                entry = schema.setdefault(name, {})
+                entry["min"], entry["max"] = dim.low, dim.high
+                if entry.get("type") != "categorical":
+                    entry["type"] = "float" if isinstance(dim, _SkReal) else "int"
+        except AttributeError:
+            pass
+
+        jitter_params_up, jitter_params_down, jittered_keys = self._jitter_params(
+            params, schema
+        )
+
+        if not jittered_keys:
             return base_result
 
-        res_up = self.run_backtest(
-            strategy_type, instrument, jitter_params_up, holdout_boundary=holdout_boundary
-        )
-        res_down = self.run_backtest(
-            strategy_type, instrument, jitter_params_down, holdout_boundary=holdout_boundary
-        )
+        variant_results = []
+        variants_failed = 0
+        for side, jittered_params in (("up", jitter_params_up), ("down", jitter_params_down)):
+            try:
+                variant = self.run_backtest(
+                    strategy_type, instrument, jittered_params,
+                    holdout_boundary=holdout_boundary,
+                    regime_id=regime_id,
+                )
+                if not variant or "sharpe_ratio" not in variant:
+                    raise ValueError("missing valid sharpe_ratio result")
+                variant_results.append((side, variant, jittered_params))
+            except Exception as exc:
+                variants_failed += 1
+                log.warning("robust_variant_failed", side=side, error=str(exc))
 
         # 3. Average Metrics
         s_base = base_result.get("sharpe_ratio", 0)
-        s_up = res_up.get("sharpe_ratio", 0) if res_up else 0
-        s_down = res_down.get("sharpe_ratio", 0) if res_down else 0
-
-        robust_sharpe = (s_base + s_up + s_down) / 3.0
+        included_results = [base_result] + [variant for _, variant, _ in variant_results]
+        robust_sharpe = sum(res.get("sharpe_ratio", 0) for res in included_results) / len(included_results)
 
         # Also average profit to avoid "stable loser" bias
-        profit_base = base_result.get("net_profit", 0)
-        profit_up = res_up.get("net_profit", 0) if res_up else 0
-        profit_down = res_down.get("net_profit", 0) if res_down else 0
-        robust_profit = (profit_base + profit_up + profit_down) / 3.0
+        robust_profit = sum(res.get("net_profit", 0) for res in included_results) / len(included_results)
 
         # V5.0: Robust V5 Score
         # Evaluate V5 on all 3 jittered results and average
@@ -989,6 +1248,10 @@ class RalphEngine:
                             scaled_trades, contract_size, inst_id,
                             base_contract_size=1.0,
                         )
+                    session_calendar_id = APEX_V4_ACCOUNTS.get(
+                        self.settings.ralph_apex_account_size,
+                        APEX_V4_ACCOUNTS[100000],
+                    ).session_calendar_id
                     v5_res = evaluate_strategy_v5(
                         scaled_trades,
                         inst_id,
@@ -996,6 +1259,7 @@ class RalphEngine:
                         account_size=self.settings.ralph_apex_account_size,
                         drawdown_type=self.settings.ralph_apex_drawdown_type,
                         evaluated_session_labels=res.get("evaluated_session_labels"),
+                        session_calendar_id=session_calendar_id,
                     )
                     return v5_res.get("v5_score", 0.0)
                 except Exception:
@@ -1003,21 +1267,109 @@ class RalphEngine:
             return 0.0
 
         score_base = get_v5_score(base_result, instrument["id"], params)
-        score_up = get_v5_score(res_up, instrument["id"], jitter_params_up)
-        score_down = get_v5_score(res_down, instrument["id"], jitter_params_down)
+        scores = [score_base]
+        for _, variant, variant_params in variant_results:
+            scores.append(get_v5_score(variant, instrument["id"], variant_params))
 
-        robust_v5_score = (score_base + score_up + score_down) / 3.0
+        robust_v5_score = sum(scores) / len(scores) if variant_results else None
 
         # Update base result
-        base_result["sharpe_ratio"] = robust_sharpe
-        base_result["net_profit"] = robust_profit
         base_result["robustness_penalty_sharpe"] = s_base - robust_sharpe
 
         # Store robust scores for main loop
         base_result["robust_apex_score"] = robust_v5_score
         base_result["robust_v5_score"] = robust_v5_score
+        base_result["robust"] = {
+            "sharpe": robust_sharpe,
+            "net_profit": robust_profit,
+            "v5_score": robust_v5_score,
+            "base_v5_score": score_base,
+            "variants_evaluated": len(variant_results),
+            "variants_failed": variants_failed,
+            "jittered_params": jittered_keys,
+        }
+        if not variant_results:
+            log.warning(
+                "robust_all_variants_failed",
+                variants_failed=variants_failed,
+                jittered_params=jittered_keys,
+            )
 
         return base_result
+
+    def _jitter_params(
+        self, params: dict, schema: dict
+    ) -> tuple[dict, dict, list[str]]:
+        """Create bounded +/-5% parameter variants for robustness testing."""
+        jitter_params_up = params.copy()
+        jitter_params_down = params.copy()
+        jittered_keys = []
+
+        for key, value in params.items():
+            if (
+                key == "contract_size"
+                or value is None
+                or isinstance(value, (bool, str, list, dict))
+                or value == 0
+                or not isinstance(value, (int, float))
+            ):
+                continue
+
+            entry = (schema.get(key, {}) if isinstance(schema, dict) else {}) or {}
+            if entry.get("fixed") is True or entry.get("type") == "categorical":
+                continue
+
+            lower = entry.get("min", entry.get("low"))
+            upper = entry.get("max", entry.get("high"))
+            is_int = isinstance(value, int) and not isinstance(value, bool)
+            if is_int:
+                delta = (
+                    max(1, int(round(abs(value) * 0.05)))
+                    if lower is not None or upper is not None
+                    else max(1, int(abs(value) * 0.05))
+                )
+                up = value + delta
+                down = value - delta
+                if lower is not None:
+                    down = max(down, int(lower))
+                    up = max(up, int(lower))
+                if upper is not None:
+                    up = min(up, int(upper))
+                    down = min(down, int(upper))
+            else:
+                up = value * 1.05
+                down = value * 0.95
+                if lower is not None:
+                    up = max(up, lower)
+                    down = max(down, lower)
+                if upper is not None:
+                    up = min(up, upper)
+                    down = min(down, upper)
+
+            if up == value and down == value:
+                continue
+            jitter_params_up[key] = up
+            jitter_params_down[key] = down
+            jittered_keys.append(key)
+
+        return jitter_params_up, jitter_params_down, jittered_keys
+
+    def _apply_robustness_discount(self, result: dict) -> None:
+        """Apply the declared #1687 plateau discount to the final objective."""
+        robust = result.get("robust") or {}
+        base_v5 = robust.get("base_v5_score") or 0.0
+        if robust.get("variants_evaluated", 0) > 0 and base_v5 > 0:
+            plateau_ratio = min(
+                1.0,
+                max(0.0, (robust.get("v5_score") or 0.0) / base_v5),
+            )
+            result["optimization_score"] *= plateau_ratio
+            result["robustness_discount_applied"] = plateau_ratio
+            if plateau_ratio < 0.5:
+                log.info(
+                    "robust_point_sensitive_candidate",
+                    plateau_ratio=round(plateau_ratio, 3),
+                )
 
     @staticmethod
     def _align_signals_to_index(signals, index, base_timeframe=None, return_offset=False):
@@ -1043,6 +1395,8 @@ class RalphEngine:
         """
         try:
             df1m = self.data_loader.get_data(symbol)
+        except DatasetRevisionChanged:
+            raise
         except Exception:
             return None
         if df1m is None or df1m.empty:
@@ -1388,6 +1742,42 @@ class RalphEngine:
         # Extract Apex metrics if available
         apex_data = clean_result.get("apex")
 
+        run_provenance = clean_result.get("provenance")
+        if not run_provenance:
+            # Legacy callers/tests may call save_run directly.  Still persist a
+            # usable identity (an unavailable source is explicit, not guessed).
+            loader = getattr(self, "data_loader", None)
+            if clean_result.get("dataset_manifest"):
+                manifest = clean_result["dataset_manifest"]
+            elif loader is not None:
+                manifest = loader.get_dataset_provenance(instrument["symbol"])
+            else:
+                manifest = {
+                    "schema_version": "research-provenance/v1",
+                    "source_contract_policy": SOURCE_CONTRACT_POLICY,
+                    "symbol": instrument.get("symbol", instrument.get("id", "unknown")),
+                    "source_kind": "unavailable",
+                    "files": [],
+                    "dataset_hash": "0" * 64,
+                }
+            run_provenance = self._build_run_provenance(
+                strategy_type["id"], instrument["id"], clean_params, regime_id,
+                manifest, pd.DataFrame(), None,
+            )
+        versions = run_provenance.get("versions", {})
+        evaluated = run_provenance.get("evaluated", {})
+        train = run_provenance.get("train", {})
+        holdout = run_provenance.get("holdout", {})
+        dataset_manifest = run_provenance.get("dataset") or clean_result.get("dataset_manifest")
+        evaluated_start = timestamp_or_none(evaluated.get("start"))
+        evaluated_end = timestamp_or_none(evaluated.get("end"))
+        train_start = timestamp_or_none(train.get("start"))
+        train_end = timestamp_or_none(train.get("end"))
+        holdout_boundary = timestamp_or_none(holdout.get("boundary"))
+        holdout_end = timestamp_or_none(holdout.get("end"))
+        legacy_start = evaluated_start.date() if evaluated_start else date.today() - timedelta(days=365)
+        legacy_end = evaluated_end.date() if evaluated_end else date.today()
+
         with get_db() as db:
             run = Run(
                 strategy_type_id=strategy_type["id"],
@@ -1395,8 +1785,8 @@ class RalphEngine:
                 parameters=clean_params,
                 parameter_hash=param_hash,
                 regime_id=regime_id,
-                backtest_start=date.today() - timedelta(days=365),
-                backtest_end=date.today(),
+                backtest_start=legacy_start,
+                backtest_end=legacy_end,
                 net_profit=float(clean_result.get("net_profit"))
                 if clean_result.get("net_profit") is not None
                 else None,
@@ -1473,7 +1863,8 @@ class RalphEngine:
                 dsr_confidence=float(clean_result.get("dsr_confidence"))
                 if clean_result.get("dsr_confidence") is not None
                 else None,
-                metric_version=(clean_result.get("metric_contract") or {}).get("metric_version"),
+                metric_version=(clean_result.get("metric_contract") or {}).get("metric_version")
+                or versions.get("metric_version"),
                 phase_weights=clean_result.get("phase_weights"),
                 passed_filter=passed,
                 failure_reason=failure_reason,
@@ -1500,6 +1891,27 @@ class RalphEngine:
                 contract_size=float(clean_params.get("contract_size", 1.0)),
                 # V5.1: Dual-mode tracking
                 optimization_mode=self.mode,
+                engine_version=engine_version(),
+                # #1686: typed provenance columns plus the immutable document.
+                evaluated_start=evaluated_start,
+                evaluated_end=evaluated_end,
+                train_start=train_start,
+                train_end=train_end,
+                holdout_boundary=holdout_boundary,
+                holdout_end=holdout_end,
+                dataset_hash=run_provenance.get("dataset_hash"),
+                dataset_manifest=dataset_manifest,
+                source_contract_policy=run_provenance.get(
+                    "source_contract_policy", SOURCE_CONTRACT_POLICY
+                ),
+                code_revision=versions.get("code_revision", getattr(self, "code_revision", "unknown")),
+                fill_model_version=versions.get("fill_model_version", FILL_MODEL_VERSION),
+                calendar_version=versions.get("calendar_version", CALENDAR_VERSION),
+                rule_version=versions.get("rule_version", RESEARCH_RULE_VERSION),
+                random_seed=run_provenance.get("seed"),
+                objective_identity=run_provenance.get("objective_identity"),
+                trial_identity=run_provenance.get("trial_identity"),
+                provenance=run_provenance,
             )
             db.add(run)
             db.flush()  # Get run ID
@@ -1958,6 +2370,7 @@ class RalphEngine:
 
                 # V5.1: Use separate session per key to isolate deadlocks
                 with get_db() as db:
+                    compatibility_key = self._optimizer_compatibility_key(instrument_id)
                     existing = (
                         db.query(OptimizerState)
                         .filter(
@@ -1970,6 +2383,11 @@ class RalphEngine:
                     )
 
                     if existing:
+                        # Existing rows may be legacy/incompatible.  The
+                        # optimizer object in this process is already fresh,
+                        # so replace the checkpoint and stamp its new identity
+                        # rather than violating the legacy unique cell key.
+                        existing.compatibility_key = compatibility_key
                         existing.model_pickle = state_bytes
                         existing.observation_count = optimizer.observation_count
                         existing.best_score = safe_best_score
@@ -1982,6 +2400,7 @@ class RalphEngine:
                             instrument_id=instrument_id,
                             regime_id=regime_id,
                             mode=self.mode,
+                            compatibility_key=compatibility_key,
                             model_pickle=state_bytes,
                             observation_count=optimizer.observation_count,
                             best_score=safe_best_score,
@@ -2016,6 +2435,9 @@ class RalphEngine:
                     Run.instrument_id == instrument_id,
                     Run.regime_id == regime_id,
                     Run.optimization_mode == self.mode,
+                    Run.dataset_hash
+                    == self.data_loader.get_dataset_provenance(instrument_id)["dataset_hash"],
+                    Run.objective_identity == self._research_objective_identity,
                 )
                 .count()
             )
@@ -2182,7 +2604,7 @@ class RalphEngine:
                     # STAGE 1: Quick single backtest (no jitter)
                     result = self.run_backtest(
                         strategy_type, instrument, params,
-                        holdout_boundary=holdout_boundary,
+                        holdout_boundary=holdout_boundary, regime_id=regime_id,
                     )
 
                     # V3.4.3 FIX: Save failed runs instead of skipping
@@ -2220,6 +2642,10 @@ class RalphEngine:
                                     pd.DataFrame(), capital_denominator=float(self.settings.ralph_apex_account_size)
                                 )
                             ),
+                            "provenance": result.get("provenance") if result else None,
+                            "dataset_manifest": result.get("dataset_manifest") if result else None,
+                            "dataset_hash": result.get("dataset_hash") if result else None,
+                            "random_seed": result.get("random_seed") if result else None,
                         }
                         log.debug("empty_result_saved", strategy=strategy_type["id"])
                         self.save_run(
@@ -2258,7 +2684,8 @@ class RalphEngine:
                             # Promising - run robust backtest (3x with jitter)
                             result = self.run_robust_backtest(
                                 strategy_type, instrument, params,
-                                holdout_boundary=holdout_boundary,
+                                holdout_boundary=holdout_boundary, regime_id=regime_id,
+                                base_result=result,
                             )
                             if not result or "sharpe_ratio" not in result:
                                 # V3.4.3 FIX: Save failed robust run
@@ -2298,6 +2725,10 @@ class RalphEngine:
                                             evaluated_session_labels=retained_session_labels,
                                         )
                                     ),
+                                    "provenance": result.get("provenance") if result else None,
+                                    "dataset_manifest": result.get("dataset_manifest") if result else None,
+                                    "dataset_hash": result.get("dataset_hash") if result else None,
+                                    "random_seed": result.get("random_seed") if result else None,
                                 }
                                 log.debug(
                                     "robust_empty_result_saved",
@@ -2341,7 +2772,8 @@ class RalphEngine:
                         # Original behavior: always run robust
                         result = self.run_robust_backtest(
                             strategy_type, instrument, params,
-                            holdout_boundary=holdout_boundary,
+                            holdout_boundary=holdout_boundary, regime_id=regime_id,
+                            base_result=result,
                         )
                         if not result or "sharpe_ratio" not in result:
                             # V3.4.3 FIX: Save failed run
@@ -2381,6 +2813,12 @@ class RalphEngine:
                                         evaluated_session_labels=retained_session_labels,
                                     )
                                 ),
+                                # Preserve source bounds and identity even when
+                                # a no-trade/error result is persisted.
+                                "provenance": result.get("provenance") if result else None,
+                                "dataset_manifest": result.get("dataset_manifest") if result else None,
+                                "dataset_hash": result.get("dataset_hash") if result else None,
+                                "random_seed": result.get("random_seed") if result else None,
                             }
                             log.debug(
                                 "empty_result_saved", strategy=strategy_type["id"]
@@ -2428,10 +2866,15 @@ class RalphEngine:
                             )
 
                         evaluated_session_labels = result.get("evaluated_session_labels")
+                        session_calendar_id = APEX_V4_ACCOUNTS.get(
+                            self.settings.ralph_apex_account_size,
+                            APEX_V4_ACCOUNTS[100000],
+                        ).session_calendar_id
                         session_metrics = calculate_session_metrics(
                             trades_df,
                             capital_denominator=float(self.settings.ralph_apex_account_size),
                             evaluated_session_labels=evaluated_session_labels,
+                            session_calendar_id=session_calendar_id,
                         )
                         v5_results = evaluate_strategy_v5(
                             trades_df=trades_df,
@@ -2440,6 +2883,7 @@ class RalphEngine:
                             account_size=self.settings.ralph_apex_account_size,
                             drawdown_type=self.settings.ralph_apex_drawdown_type,
                             evaluated_session_labels=evaluated_session_labels,
+                            session_calendar_id=session_calendar_id,
                         )
 
                         result["v5"] = v5_results
@@ -2450,7 +2894,7 @@ class RalphEngine:
                         result["pa_equity_path_verified"] = bool(v5_results.get("pa_equity_path_verified", False))
                         result["session_metrics"] = session_metrics
                         result["evaluated_session_labels"] = session_metrics["session_dates"]
-                        result["metric_contract"] = metric_contract()
+                        result["metric_contract"] = metric_contract(session_calendar_id)
                         result["dsr_inputs"] = serializable_dsr_inputs(session_metrics)
                         result["sharpe_ratio"] = v5_results["market_edge"]["sharpe"]
                         result["sortino_ratio"] = v5_results["market_edge"]["sortino"]
@@ -2542,6 +2986,9 @@ class RalphEngine:
                             dsr_conf = 0.0
                         result["dsr_confidence"] = dsr_conf
                         result["optimization_score"] *= dsr_conf
+
+                        # #1687: declared robustness rule — plateau discount on the final objective.
+                        self._apply_robustness_discount(result)
 
                         result["phase_weights"] = None  # No longer used in V5
 
@@ -2829,6 +3276,19 @@ class RalphEngine:
                 sleep_seconds = self.settings.ralph_loop_sleep_ms / 1000.0
                 await asyncio.sleep(sleep_seconds)
 
+            except DatasetRevisionChanged as exc:
+                # Source refreshes happen between trials.  Exit this worker
+                # loudly so the coordinator can spawn a new process with a new
+                # pinned epoch; retrying this instance would wedge forever on
+                # the deliberately immutable snapshot.
+                self.update_status("Dataset epoch changed; restarting worker")
+                log.critical(
+                    "dataset_epoch_changed_worker_exit",
+                    error=str(exc),
+                    worker_id=self.worker_id,
+                    epoch=self.data_loader.epoch_id,
+                )
+                raise
             except Exception as e:
                 log.error("loop_error", error=str(e), worker_id=self.worker_id)
                 await asyncio.sleep(1)
@@ -3043,7 +3503,7 @@ class RalphEngine:
                     # Run backtest (train-only when the leakage fix is enabled)
                     result = self.run_backtest(
                         strategy_type, instrument, params,
-                        holdout_boundary=holdout_boundary,
+                        holdout_boundary=holdout_boundary, regime_id=1,
                     )
 
                     if not result or "sharpe_ratio" not in result:
@@ -3064,6 +3524,10 @@ class RalphEngine:
                                 account_size=self.settings.ralph_apex_account_size,
                                 drawdown_type=self.settings.ralph_apex_drawdown_type,
                                 evaluated_session_labels=result.get("evaluated_session_labels"),
+                                session_calendar_id=APEX_V4_ACCOUNTS.get(
+                                    self.settings.ralph_apex_account_size,
+                                    APEX_V4_ACCOUNTS[100000],
+                                ).session_calendar_id,
                             )
                             score = v5_ref["v5_score"]
                             result["optimization_score"] = score
@@ -3193,6 +3657,22 @@ class RalphEngine:
                     worker_id=getattr(self, "worker_id", 0),
                 )
 
+            except DatasetRevisionChanged as exc:
+                # Release the claimed winner before exiting.  The coordinator
+                # will respawn this refinement worker with a fresh pinned data
+                # epoch; retrying inside the old process would wedge forever.
+                with get_db() as db:
+                    db.query(Winner).filter(Winner.id == winner["id"]).update(
+                        {"refinement_status": "pending"}
+                    )
+                    db.commit()
+                log.critical(
+                    "refinement_dataset_epoch_changed_worker_exit",
+                    winner_id=winner["id"],
+                    error=str(exc),
+                    worker_id=getattr(self, "worker_id", 0),
+                )
+                raise
             except Exception as e:
                 log.error(
                     "refinement_failed",

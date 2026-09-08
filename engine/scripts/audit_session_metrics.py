@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only offline comparison of legacy trade metrics and session-return-v1."""
+"""Read-only offline comparison of legacy trade metrics and session-return-v2."""
 
 from __future__ import annotations
 
