@@ -82,15 +82,31 @@ def test_child_timeout_and_output_cap_kill_and_reap(monkeypatch):
     monkeypatch.setattr(inspector.subprocess, 'Popen', launch)
     monkeypatch.setattr(inspector, 'DEADLINE_SECONDS', 0.15)
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match='timed out'):
+    with pytest.raises(inspector.PassiveInspectionError, match='child_timeout'):
         inspector.read_child(*IDENTITY)
     assert time.monotonic() - started < 2
     assert children[-1].poll() is not None
     program[0] = "import sys; sys.stdout.write('x' * 300000); sys.stdout.flush()"
     monkeypatch.setattr(inspector, 'DEADLINE_SECONDS', 3)
-    with pytest.raises(RuntimeError, match='exceeded bounds'):
+    with pytest.raises(inspector.PassiveInspectionError, match='child_output_bound'):
         inspector.read_child(*IDENTITY)
     assert children[-1].poll() is not None
+
+
+@pytest.mark.parametrize('exit_code,classification', [
+    (10, 'child_identity'), (20, 'child_window'), (30, 'child_bounds'),
+    (40, 'child_walk_bound'), (41, 'child_foreign_process'),
+    (42, 'child_repeated_element'), (43, 'child_text_bound'),
+    (44, 'child_walk_failure'), (50, 'child_output_bound'),
+    (51, 'child_output_failure'), (1, 'child_failure'),
+])
+def test_fixed_child_exit_codes_are_sanitized(monkeypatch,exit_code,classification):
+    original=subprocess.Popen
+    def launch(argv, **kwargs):
+        return original([sys.executable, '-c', f'import sys;sys.exit({exit_code})'], **kwargs)
+    monkeypatch.setattr(inspector.subprocess, 'Popen', launch)
+    with pytest.raises(inspector.PassiveInspectionError, match=classification):
+        inspector.read_child(*IDENTITY)
 
 
 def test_powershell_has_only_passive_uia_method_allowlist():
