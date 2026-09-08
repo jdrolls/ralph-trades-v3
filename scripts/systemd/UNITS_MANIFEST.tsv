@@ -13,8 +13,8 @@ ralph-post-market-audit.timer	live	money-path post-market fidelity audit, 15:05 
 ralph-daily-ibkr-backfill.timer	live	IBKR daily bar backfill on the IB Gateway box
 ralph-sunday-ibkr-backfill.timer	live	365-day full-universe cache re-baseline, Sat 23:00 UTC; TimeoutStartSec must stay 0/>=14h and the ExecStopPost failure observer must stay wired (#1341)
 ralph-copy-path-canary.timer	none	ships inert by design (#1268); armed manually only
-ralph-repeat-alert-killer.timer	live	nightly bounded issue triage (#1311); scoped identity and reviewed production dry-run verified for #1312 live-week observation
-ralph-critical-alert-promoter.timer	none	ships inert by design (#1312); defers to #1311's precedent, armed only after #1311's live week
+ralph-repeat-alert-killer.timer	live	nightly bounded issue triage (#1311); scoped identity and reviewed production dry-run verified for #1312 activation
+ralph-critical-alert-promoter.timer	live	nightly bounded CRITICAL triage after R1 (#1312); owner-approved supervised spot-test activation
 ralph-incident-observer.timer	live	#1584 monitoring-only, idempotent alert-ledger projection; schema verified before timer activation
 ralph-incident-observer-onfailure@.service	live	#1584 timer-less OnFailure notification handler for the live incident observer; installed but never independently enabled
 ralph-incident-responder.timer	discovery	#1614 monitoring-only responder/control plane: trusted intake, containment, leases; no remediation authority

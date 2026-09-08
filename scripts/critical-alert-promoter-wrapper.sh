@@ -5,15 +5,10 @@
 # unresolved after 24h and is not already tracked. #1311's repeat-alert issues
 # take precedence: an existing one gets a comment, never a second issue.
 #
-# SHIPS INERT: `ralph-critical-alert-promoter.timer` is NOT enabled (manifest
-# box=none). Un-gate only after #1311 has run cleanly for a week and
-# `alert_fires` actually has rows.
-#
-# SAFETY DEFAULT — this wrapper runs in --dry-run unless CRITICAL_ALERT_PROMOTER_LIVE=1.
-# Issue #1312 requires a reviewed dry-run against real data before the first
-# live run, and the timer ships disabled, so even an accidentally-enabled timer
-# files nothing. Arming is a two-step operator decision, exactly as with #1311
-# (see the .service unit header).
+# SAFETY DEFAULT — runs in --dry-run unless CRITICAL_ALERT_PROMOTER_LIVE=1.
+# The live-owned timer requires an explicit host-local opt-in for GitHub writes.
+# Review real-data dry runs and supervised spot tests before activation; see
+# docs/ALERT_TRIAGE_ROLLOUT.md (#1312, owner revised the week gate 2026-09-08).
 #
 # The routine itself is QUIET by design — filing an issue never pages. Telegram
 # here is reserved for wrapper-level failure: a run that could not happen at all
@@ -21,10 +16,8 @@
 # chokepoint (scripts/notify.sh) so this job's own alerts land in `alert_fires`
 # like every other producer's.
 #
-# DEPLOY PREREQUISITE: an authenticated `gh` CLI on the host. As of 2026-07-28
-# ralph-live has NO gh installed, so this wrapper aborts loudly there rather
-# than failing silently every night. Install + `gh auth login` (or run the unit
-# from a host that has it) before enabling the timer.
+# DEPLOY PREREQUISITE: gh installed and a repo-scoped Issues read/write token
+# in the service's required ~/.config/ralph/alert-triage.env (mode 0600).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
