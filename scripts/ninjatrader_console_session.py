@@ -15,7 +15,7 @@ from ninjatrader_recovery_transport import TransportError,read_fixed,safe_root
 BIN=Path(__file__).resolve().parent
 sys.path.insert(0,str(BIN/'ninjatrader-console'))
 from nt_ui_lease import LeaseStore
-from nt_recovery_drill import ScreenshotCapture,SENSITIVE,_artifacts,assert_console_ready,assert_protected_root
+from nt_recovery_drill import ScreenshotCapture,SENSITIVE,_artifacts,assert_protected_root
 from record_computer_use import ComputerUseRecorder
 
 ROOT=Path(r'C:\ProgramData\RalphAttendedRecovery')
@@ -63,7 +63,12 @@ def preflight():
 def recorded_session():
     provenance=preflight()
     lease=LeaseStore(SHARED)
-    assert_console_ready(lease)
+    # Only this fixed recovery recorder may begin its challenge with NT absent.
+    # It has no effect authority until the worker validates a signed exact
+    # operation, fresh Mac custody, and process/window or absence evidence.
+    # Generic recorder users and recover-ready keep their Control Center gate.
+    if not lease.probe.active_console_ready():
+        raise TransportError('native active console is not ready')
     state=lease.status()
     if state.get('state')!='FREE' or state.get('rdp_latched') is not False:
         raise TransportError('shared console is not free')

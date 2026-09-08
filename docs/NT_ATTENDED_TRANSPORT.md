@@ -87,8 +87,12 @@ Dispatch reports bind the claim to the recorder's session and shared lease
 generation. After the durable UNKNOWN receipt, the coordinator stops/finalizes
 Mac observation, then publishes a fixed signed `recording-finish` data packet
 bound to claim, challenge nonce and recording session. The worker keeps the
-challenge visible while awaiting this packet for at most eight seconds; the
-handshake cannot dispatch an operation. It then destroys the challenge only if
+challenge visible in a signed `dispatch_closed` recording phase until the
+original permit expiry plus 45 seconds. The monotonic clock also bounds that
+wait, and the deadline is checked again after reading the finish packet. The
+coordinator validates this exact phase/deadline before accepting the dispatch
+report. This separate recording window covers permit expiry, durable receipt
+publication, Mac shutdown and relay latency; it cannot dispatch an operation. It then destroys the challenge only if
 the broker still permits UI activity, finalizes the recording and releases only
 its own lease generation. On takeover, process exit removes its own challenge;
 no cleanup input is injected into a human-owned session.
@@ -111,3 +115,24 @@ shared lease and recorder tests passed 100 tests on Linux. Two existing checks
 for Windows process locking and junction attributes were skipped. Native Windows
 execution and the updated Mac helper's runtime custody proof were not performed
 by this source work.
+
+
+The fixed recovery recorder checks native active-console identity independently
+of application readiness, so it can start a recorded challenge while NT is
+absent. This grants no process action: the worker still consumes exactly one
+signed operation permit and checks fresh independent Mac custody plus exact NT
+process/window identity for close or fresh process absence for launch. Generic
+collector/drill readiness and `recover-ready` still require Control Center.
+There is no auto-unlatch or altered ownership state. The deployed-source monitor
+path (`monitor -> status -> _suspend_if_needed`) checks input, RDP and stale lease
+ownership; it does not call Control Center readiness, so NT absence alone does
+not latch that monitor. Its installed provenance must still match the reviewed
+source. Live physical close/launch and end-to-end relay timing remain unproved.
+
+During the recording phase, every loop checks current console custody and the
+mandatory recorder; finalization checks them again. The native capture backend's
+health check requires a recent completed capture (1.5 seconds at this recorder's
+0.5-second interval). A finish packet arriving after the bounded deadline,
+platform takeover, stalled capture or missing scrub evidence yields failed or
+unavailable recording evidence. No finish packet claims broker/account/copier
+readiness, changes the 60-second outage rule or releases a maintenance hold.

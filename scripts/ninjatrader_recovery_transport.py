@@ -23,6 +23,20 @@ OPERATIONS = frozenset({"ninjatrader_close", "ninjatrader_terminate", "ninjatrad
 MAX_PACKET_BYTES = 16384
 MAX_PERMIT_SECONDS = 10
 MAX_ATTENDANCE_SECONDS = 2
+# Separate read-only recording phase. Never accepted as a dispatch extension.
+MAX_RECORDING_FINISH_SECONDS = 45
+
+
+def validate_recording_phase(report, permit_expires, now):
+    """Bind the worker's no-more-dispatch phase to the original effect deadline."""
+    if (type(report) is not dict or not _number(permit_expires) or not _number(now)
+            or report.get("recording_phase") != "dispatch_closed"
+            or type(report.get("recording_finish_deadline")) not in (int, float)
+            or report["recording_finish_deadline"] != permit_expires + MAX_RECORDING_FINISH_SECONDS
+            or type(report.get("reported_at")) not in (int, float)
+            or not report["reported_at"] <= now < report["recording_finish_deadline"]):
+        raise TransportError("invalid or expired read-only recording phase")
+    return report["recording_finish_deadline"]
 
 
 class TransportError(RuntimeError):

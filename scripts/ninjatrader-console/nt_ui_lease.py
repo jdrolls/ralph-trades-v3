@@ -96,16 +96,26 @@ class WindowsProbe:
         finally:
             kernel.CloseHandle(handle)
 
-    def console_ready(self):
-        """Prove this monitor is in the active VPS virtual console, RDP is inactive, and Control Center shares that session."""
+    def active_console_ready(self):
+        """Prove native console transport only, independently of any application.
+
+        Recovery may record its challenge while NinjaTrader is absent. This
+        confers no process authority and is never used by recover_ready().
+        """
         if os.name != "nt": raise ProbeError("virtual-console readiness probe is only available on Windows")
         kernel, user = ctypes.windll.kernel32, ctypes.windll.user32
         active = ctypes.c_uint(kernel.WTSGetActiveConsoleSessionId()).value
-        if active == 0xFFFFFFFF: return False
+        if active in (0, 0xFFFFFFFF): return False
         monitor_session = ctypes.c_uint()
         if not kernel.ProcessIdToSessionId(kernel.GetCurrentProcessId(), ctypes.byref(monitor_session)) or monitor_session.value != active:
             return False
-        if self.rdp_active(): return False
+        return not self.rdp_active()
+
+    def console_ready(self):
+        """Generic UI readiness still requires a visible NT Control Center."""
+        if not self.active_console_ready(): return False
+        kernel, user = ctypes.windll.kernel32, ctypes.windll.user32
+        active = ctypes.c_uint(kernel.WTSGetActiveConsoleSessionId()).value
         found = []
         CALLBACK = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         def visit(hwnd, _):

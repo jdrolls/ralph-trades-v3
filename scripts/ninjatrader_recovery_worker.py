@@ -25,7 +25,7 @@ import time
 from ninjatrader_console_session import recorded_session
 from ninjatrader_recovery_executor import NT_EXECUTABLE, WindowsNinjaTraderPlatform
 from ninjatrader_recovery_transport import (
-    ClaimJournal, TransportError, canonical, open_packet, read_fixed, safe_root,
+    MAX_RECORDING_FINISH_SECONDS, MAX_PERMIT_SECONDS, ClaimJournal, TransportError, canonical, open_packet, read_fixed, safe_root,
     seal, validate_attendance, validate_challenge, validate_permit, write_fixed,
 )
 
@@ -280,9 +280,9 @@ def _run_recorded(session):
         try:
             deadline = time.monotonic() + 110
             while time.monotonic() < deadline:
-                session.action(window.update)
                 if probe.custody() != custody:
                     raise TransportError("Windows desktop custody changed")
+                session.action(window.update)
                 try:
                     packet = read_fixed(ROOT, "permit.json")
                     permit = validate_permit(open_packet(packet, transport_key, purpose="dispatch"), challenge, time.time())
@@ -318,6 +318,11 @@ def _run_recorded(session):
             # or a full readiness receipt from this acknowledgement.
             report["claim_consumed_locally"] = consumed
             report["reported_at"] = time.time()
+            if consumed:
+                # This worker cannot dispatch again after leaving the request
+                # loop. The durable journal remains consumed even on error.
+                report["recording_phase"] = "dispatch_closed"
+                report["recording_finish_deadline"] = permit["expires_at"] + MAX_RECORDING_FINISH_SECONDS
             report["recording_session_id"] = session._session["session_id"]
             report["console_lease_generation"] = session._session["lease_generation"]
             write_fixed(ROOT, "dispatch-report.json", canonical(seal(report, transport_key, purpose="dispatch_report")))
@@ -330,8 +335,16 @@ def _run_recorded(session):
             write_fixed(ROOT, "startup-report.json", canonical(seal(startup, transport_key, purpose="startup_report")))
         # Keep the challenge visible until the independently recording Mac observer
         # has finalized. No effect is possible here; the consumed claim is immutable.
-        finish_deadline = time.monotonic()+8
-        while time.monotonic()<finish_deadline:
+        # A consumed claim and expired effect permit cannot be revived by this
+        # phase. Its separate bounded clock covers permit expiry, durable receipt
+        # publication, observer shutdown and relay latency; no process effect is
+        # reachable here. Also cap monotonic elapsed time against clock regression.
+        finish_deadline = report["recording_finish_deadline"]
+        finish_monotonic = time.monotonic()+min(MAX_RECORDING_FINISH_SECONDS+MAX_PERMIT_SECONDS,
+                                               max(0,finish_deadline-time.time()))
+        while time.time()<finish_deadline and time.monotonic()<finish_monotonic:
+            if probe.custody() != custody:
+                raise TransportError("Windows desktop custody changed during recording finish")
             session.action(window.update)
             try:
                 finished = open_packet(read_fixed(ROOT,"recording-finish.json"),transport_key,purpose="recording_finish")
@@ -339,8 +352,15 @@ def _run_recorded(session):
                 time.sleep(.1); continue
             expected = {"claim_id":permit["claim_id"],"nonce":challenge["nonce"],"recording_session_id":session._session["session_id"]}
             if finished != expected: raise TransportError("recording finish binding mismatch")
+            if time.time() >= finish_deadline or time.monotonic() >= finish_monotonic:
+                raise TransportError("recording finish acknowledgement expired")
+            if probe.custody() != custody:
+                raise TransportError("Windows desktop custody changed during recording finish")
+            # Fresh native capture/lease checks at completion; a signed finish
+            # acknowledgement alone is never readiness or capture evidence.
             session.action(_no_effect)
             session._session["recovery_result"] = "complete"
+            session._session["recovery_recording_phase"] = "dispatch_closed"
             return report
         raise TransportError("recording finish acknowledgement unavailable")
     finally:

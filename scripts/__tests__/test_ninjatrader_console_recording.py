@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import ninjatrader_console_session as console
 import ninjatrader_recovery_worker as worker
+REAL_DISPATCH_ONCE=worker.dispatch_once
 from ninjatrader_recovery_transport import canonical,seal,open_packet,TransportError,write_fixed
 from nt_ui_lease import LeaseStore
 from record_computer_use import RecordingError
@@ -25,6 +26,7 @@ def setup(monkeypatch,tmp_path):
     class Probe:
         taken=False
         def console_ready(self): return True
+        def active_console_ready(self): return True
         def rdp_active(self): return False
         def human_input_fresh(self): return self.taken
     probe=Probe();lease=LeaseStore(shared,probe=probe);handles=[];events=[]
@@ -144,7 +146,7 @@ def test_source_manifest_requires_exact_files_hash_and_safe_paths(tmp_path,monke
 def recording_evidence(claim,nonce,intent,operation):
     """Explicit fixture for coordinator field validation, never runtime proof."""
     return dict(recovery_claim_id=claim,recovery_challenge_nonce=nonce,recovery_intent_id=intent,recovery_operation=operation,session_id='nt-recovery-'+'a'*32,
-        lease_generation=12,recovery_mode='attended_console',recovery_result='complete',scrub_verdict='clean',
+        lease_generation=12,recovery_mode='attended_console',recovery_result='complete',recovery_recording_phase='dispatch_closed',scrub_verdict='clean',
         capture_stopped=True,capture_verified=True,artifacts_verified=True,recording_sha256='b'*64,evidence_hmac_sha256='c'*64)
 
 
@@ -212,3 +214,146 @@ def test_fixed_recording_routes_reach_actual_cli_and_relay(tmp_path,monkeypatch)
     assert relay._packet_command('windows','read','recording-report')[0]=='ssh'
     with pytest.raises(NotReady): relay._packet_command('mac','write','recording-finish')
     with pytest.raises(TransportError): packets.endpoint('write','recording-report',incoming=b'{}')
+
+
+def native_absent_probe(monkeypatch, *, active=3, current=3, rdp=False):
+    """Exercise actual WindowsProbe code with an empty native EnumWindows result."""
+    import nt_ui_lease as native
+    class Kernel:
+        def WTSGetActiveConsoleSessionId(self): return active
+        def GetCurrentProcessId(self): return 900
+        def ProcessIdToSessionId(self,pid,target): target._obj.value=current;return True
+    class User:
+        def EnumWindows(self,callback,arg): return True  # NT is absent, no windows.
+    monkeypatch.setattr(native,'os',SimpleNamespace(name='nt'))
+    monkeypatch.setattr(native.ctypes,'windll',SimpleNamespace(kernel32=Kernel(),user32=User()),raising=False)
+    monkeypatch.setattr(native.ctypes,'WINFUNCTYPE',native.ctypes.CFUNCTYPE,raising=False)
+    probe=native.WindowsProbe()
+    monkeypatch.setattr(probe,'rdp_active',lambda:rdp)
+    monkeypatch.setattr(probe,'human_input_fresh',lambda:False)
+    return probe
+
+
+@pytest.mark.parametrize('active,current,rdp,ready',[(3,3,False,True),(3,0,False,False),(0,0,False,False),(4,3,False,False),(3,3,True,False),(0xffffffff,3,False,False)])
+def test_actual_native_console_probe_is_independent_of_absent_nt(monkeypatch,active,current,rdp,ready):
+    probe=native_absent_probe(monkeypatch,active=active,current=current,rdp=rdp)
+    assert probe.active_console_ready() is ready
+    assert probe.console_ready() is False
+
+
+def test_recovery_can_record_with_nt_absent_but_generic_recover_ready_refuses(setup,monkeypatch):
+    from nt_ui_lease import LeaseError
+    probe=native_absent_probe(monkeypatch)
+    # Restore normal filesystem platform handling; the tested bound readiness
+    # methods alone keep the native boundary above.
+    active=probe.active_console_ready();generic=probe.console_ready()
+    import nt_ui_lease as native
+    monkeypatch.setattr(native,'os',os)
+    setup.probe.active_console_ready=lambda:active
+    setup.probe.console_ready=lambda:generic
+    # Use the production recorder lifecycle, no NT effect and no fake readiness.
+    with console.recorded_session() as session:
+        assert session._session['recovery_mode']=='attended_console'
+        assert setup.lease.status()['state']=='AGENT_OWNED'
+    assert setup.lease.status()['state']=='FREE'
+    with pytest.raises(LeaseError): setup.lease.recover_ready()
+
+
+def test_monitor_does_not_latch_on_nt_absence_and_still_latches_input(setup):
+    setup.probe.console_ready=lambda:False
+    generation=setup.lease.acquire('test')['generation']
+    assert setup.lease.status()['state']=='AGENT_OWNED'
+    assert setup.lease.heartbeat(generation)['state']=='AGENT_OWNED'
+    setup.probe.taken=True
+    assert setup.lease.status()['state']=='HUMAN_OWNED'
+
+
+def test_slow_finish_after_effect_expiry_records_once_without_extending_permit(setup,monkeypatch):
+    """Twenty seconds of relay/finalization latency exceeded the old 8s window."""
+    original_read=worker.read_fixed
+    real_time=worker.time.time;real_mono=worker.time.monotonic
+    clock=SimpleNamespace(offset=0)
+    monkeypatch.setattr(worker,'time',SimpleNamespace(time=lambda:real_time()+clock.offset,
+        monotonic=lambda:real_mono()+clock.offset,sleep=lambda _:None))
+    def read(root,name):
+        if name=='recording-finish.json' and clock.offset==0:
+            clock.offset=20
+            raise FileNotFoundError(name)
+        return original_read(root,name)
+    monkeypatch.setattr(worker,'read_fixed',read)
+    report=worker.run_once()
+    assert setup.events.count('dispatch')==1
+    permit=open_packet((setup.root/'permit.json').read_bytes(),setup.keys['transport'],purpose='dispatch')
+    assert worker.time.time()>permit['expires_at']
+    assert report['recording_finish_deadline']==permit['expires_at']+45
+    from ninjatrader_recovery_transport import validate_permit
+    with pytest.raises(TransportError): validate_permit(permit,setup.state['challenge'],worker.time.time())
+    evidence=open_packet((setup.root/'recording-report.json').read_bytes(),setup.keys['transport'],purpose='console_recording')
+    assert evidence['recovery_recording_phase']=='dispatch_closed'
+
+
+def test_recording_phase_timeout_cannot_be_renewed_by_finish_packet(setup,monkeypatch):
+    original_read=worker.read_fixed
+    real_time=worker.time.time;real_mono=worker.time.monotonic
+    clock=SimpleNamespace(offset=0)
+    monkeypatch.setattr(worker,'time',SimpleNamespace(time=lambda:real_time()+clock.offset,
+        monotonic=lambda:real_mono()+clock.offset,sleep=lambda _:None))
+    def read(root,name):
+        if name=='recording-finish.json':
+            clock.offset=60
+            raise FileNotFoundError(name)
+        return original_read(root,name)
+    monkeypatch.setattr(worker,'read_fixed',read)
+    with pytest.raises(TransportError,match='finish acknowledgement'): worker.run_once()
+    assert setup.events.count('dispatch')==1
+    evidence=open_packet((setup.root/'recording-report.json').read_bytes(),setup.keys['transport'],purpose='console_recording')
+    assert evidence['recovery_result']=='failed'
+
+
+def test_absent_nt_recorded_launch_reaches_only_the_bound_native_effect(setup,monkeypatch):
+    import nt_ui_lease as native
+    actual=native_absent_probe(monkeypatch)
+    active,generic=actual.active_console_ready(),actual.console_ready()
+    monkeypatch.setattr(native,'os',os)
+    setup.probe.active_console_ready=lambda:active
+    setup.probe.console_ready=lambda:generic
+    original_write=worker.write_fixed
+    def write(root,name,data):
+        if name=='permit.json':
+            body=open_packet(data,setup.keys['transport'],purpose='dispatch')
+            body.update(operation='ninjatrader_launch',process_id=None,process_started_at=None)
+            data=canonical(seal(body,setup.keys['transport'],purpose='dispatch'))
+        return original_write(root,name,data)
+    monkeypatch.setattr(worker,'write_fixed',write)
+    monkeypatch.setattr(sys.modules[__name__],'write_fixed',write)
+    monkeypatch.setattr(worker,'InteractiveWindowsProbe',lambda:SimpleNamespace(custody=lambda:(3,100),process_ids=lambda:[]))
+    monkeypatch.setattr(worker,'dispatch_once',REAL_DISPATCH_ONCE)
+    monkeypatch.setattr(worker.WindowsNinjaTraderPlatform,'launch_normal',lambda _:setup.events.append('native-launch') or True)
+    monkeypatch.setattr(worker,'observe_startup',lambda *args:dict(window_state='unknown'))
+    report=worker.run_once()
+    assert report['operation']=='ninjatrader_launch'
+    assert setup.events.count('native-launch')==1
+    assert setup.events.index('capture')<setup.events.index('native-launch')<setup.events.index('stop')
+    assert setup.lease.status()['state']=='FREE'
+
+
+@pytest.mark.parametrize('mutation',[{'recording_phase':'dispatching'}, {'recording_finish_deadline':155}, {'reported_at':200}])
+def test_coordinator_refuses_unbound_recording_phase(mutation):
+    from ninjatrader_recovery_transport import validate_recording_phase
+    report=dict(recording_phase='dispatch_closed',recording_finish_deadline=145,reported_at=99)
+    report.update(mutation)
+    with pytest.raises(TransportError): validate_recording_phase(report,100,101)
+
+
+def test_takeover_during_finish_cannot_mark_recording_complete(setup,monkeypatch):
+    original=worker.read_fixed
+    def read(root,name):
+        raw=original(root,name)
+        if name=='recording-finish.json': setup.probe.taken=True
+        return raw
+    monkeypatch.setattr(worker,'read_fixed',read)
+    with pytest.raises(RecordingError): worker.run_once()
+    assert setup.events.count('dispatch')==1 and 'destroy' not in setup.events
+    assert setup.lease.status()['state']=='HUMAN_OWNED'
+    evidence=open_packet((setup.root/'recording-report.json').read_bytes(),setup.keys['transport'],purpose='console_recording')
+    assert evidence['recovery_result']=='failed'

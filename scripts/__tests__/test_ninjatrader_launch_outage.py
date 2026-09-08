@@ -169,7 +169,8 @@ def test_real_pg_signed_file_relay_launch_and_unknown_receipt(launch_runtime, mo
                     journal.consume(permit,c.time.time())
                     probe=SimpleNamespace(process_ids=lambda: [p['pid'] for p in self.processes])
                     report=worker.dispatch_once(permit,probe=probe,custody=(3,1),assert_safe=safe)
-                    report.update(recording_session_id='nt-recovery-'+'a'*32,console_lease_generation=12)
+                    report.update(recording_session_id='nt-recovery-'+'a'*32,console_lease_generation=12,
+                                  recording_phase='dispatch_closed',reported_at=c.time.time(),recording_finish_deadline=permit['expires_at']+45)
                     write_fixed(tmp_path,'dispatch-report.json',canonical(seal(report,registry.keys['transport'],purpose='dispatch_report')))
                     process=self.processes[0]
                     startup={'claim_id':permit['claim_id'],'pid':process['pid'],'session_id':3,'started_at':process['started_at'],

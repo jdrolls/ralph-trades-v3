@@ -39,7 +39,7 @@ from incident_responder_service import Candidate, reconstruct_proposal
 from lifecycle_observer_codec import LifecycleObserverPublisher
 from ninjatrader_recovery_transport import (
     MAX_PACKET_BYTES, TransportError, canonical, open_packet, read_fixed, safe_root,
-    seal, validate_attendance, validate_challenge, validate_permit,
+    seal, validate_attendance, validate_challenge, validate_permit, validate_recording_phase,
 )
 
 CONFIG_ROOT = Path("/etc/ralph/attended-recovery")
@@ -444,6 +444,7 @@ class AttendedCloseExecutor:
                     or not re.fullmatch(r"nt-recovery-[0-9a-f]{32}", report["recording_session_id"])
                     or type(report.get("console_lease_generation")) is not int or report["console_lease_generation"]<=0):
                 raise NotReady("mandatory_console_recording_unbound")
+            self.recording_finish_deadline = validate_recording_phase(report, permit_expires, time.time())
             self.console_recording_binding = report
             # Read actual process state through SSH, not the worker's requested
             # acknowledgement. No CT flatness is inferred after NT is absent.
@@ -489,6 +490,8 @@ class AttendedCloseExecutor:
         binding = getattr(self, "console_recording_binding", None)
         if binding is not None:
             try:
+                if time.time() >= self.recording_finish_deadline:
+                    raise NotReady("recording_finish_phase_expired")
                 finish = {"claim_id":claim,"nonce":self.challenge["nonce"],"recording_session_id":binding["recording_session_id"]}
                 self.relay.packet("windows","write","recording-finish",canonical(seal(finish,self.registry.keys["transport"],purpose="recording_finish")))
                 # This is after the durable receipt, outside the effect deadline.
@@ -508,6 +511,7 @@ class AttendedCloseExecutor:
                         or recorded.get("recovery_intent_id")!=str(self.request.durable_intent.intent_id)
                         or recorded.get("recovery_operation")!=self.operation.value
                         or recorded.get("recovery_mode")!="attended_console" or recorded.get("recovery_result")!="complete"
+                        or recorded.get("recovery_recording_phase")!="dispatch_closed"
                         or recorded.get("scrub_verdict")!="clean" or recorded.get("capture_stopped") is not True
                         or recorded.get("capture_verified") is not True or recorded.get("artifacts_verified") is not True
                         or type(recorded.get("evidence_hmac_sha256")) is not str or not re.fullmatch(r"[0-9a-f]{64}",recorded["evidence_hmac_sha256"])

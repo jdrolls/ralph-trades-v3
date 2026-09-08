@@ -155,6 +155,7 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
                 if name == "permit":
                     events.append("permit")
                     packet = open_packet(data, keys["transport"], purpose="dispatch")
+                    self.permit = packet
                     assert packet["claim_id"] == claim
                 if name == "observer-stop": observer.stopped = True
                 return b'{"stored":true}'
@@ -165,7 +166,8 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
                            "window_title_sha256": "b"*64, "mode": "attended_console"}
                 return canonical(seal(payload, keys["observer"], purpose="attendance"))
             if name == "dispatch-report":
-                return canonical(seal({"claim_id": claim, "dispatch_state": "requested", "recording_session_id":"nt-recovery-"+"a"*32,"console_lease_generation":12}, keys["transport"], purpose="dispatch_report"))
+                return canonical(seal({"claim_id": claim, "dispatch_state": "requested", "recording_session_id":"nt-recovery-"+"a"*32,"console_lease_generation":12,"recording_phase":"dispatch_closed","reported_at":clock.value,
+                    "recording_finish_deadline":self.permit['expires_at']+45}, keys["transport"], purpose="dispatch_report"))
             if name == "recording-report":
                 from test_ninjatrader_console_recording import recording_evidence
                 return canonical(seal(recording_evidence(claim,challenge['nonce'],str(request.durable_intent.intent_id),'ninjatrader_close'),keys['transport'],purpose='console_recording'))
