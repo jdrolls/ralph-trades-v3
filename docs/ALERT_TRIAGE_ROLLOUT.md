@@ -20,7 +20,7 @@ Pull merged main on `ralph-live`, install R1's tracked service/timer into
 its journal before changing the host-local flag to `REPEAT_ALERT_KILLER_LIVE=1`.
 Start the service twice, inspect the actual issues for unique routine markers,
 then enable its timer. Record the live start timestamp and both summaries on
-#1312. The default limit is five writes per invocation, so a second run may
+#1312. R1 limits new issues to five per invocation (growth comments are separate), so a second run may
 legitimately file the next five deferred keys; it must never re-file an open key.
 
 R1 is classified DENY by `smoke-audit-timers.sh`: the audit checks its last run
