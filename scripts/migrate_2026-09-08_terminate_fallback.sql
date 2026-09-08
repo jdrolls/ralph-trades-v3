@@ -75,7 +75,7 @@ BEGIN
      OR p_process_started_at > p_observed_at OR octet_length(p_signature) <> 32 THEN RETURN false; END IF;
   SELECT * INTO i FROM public.production_capability_intents WHERE intent_id = p_close_intent_id FOR SHARE;
   SELECT observer_secret INTO secret FROM public.production_capability_observer_keys WHERE observer_id = p_issuer_id;
-  expected := public.production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-close-attempt:v1',p_close_intent_id::text,i.incident_id::text,i.owner_id,p_host,p_process_id::text,extract(epoch FROM p_process_started_at)::text,p_observer_evidence_id,extract(epoch FROM p_observed_at)::text),'UTF8'),secret);
+  expected := public.production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-close-attempt:v1',p_close_intent_id::text,i.incident_id::text,i.owner_id,p_host,p_process_id::text,floor(extract(epoch FROM p_process_started_at)*1000000)::bigint::text,p_observer_evidence_id,floor(extract(epoch FROM p_observed_at)*1000000)::bigint::text),'UTF8'),secret);
   IF i.intent_id IS NULL OR i.operation <> 'ninjatrader_close' OR i.execution_state <> 'claimed'
      OR i.scope->>'host' <> p_host OR secret IS NULL OR expected IS DISTINCT FROM p_signature THEN RETURN false; END IF;
   INSERT INTO public.production_capability_lifecycle_close_attempts
@@ -105,7 +105,7 @@ BEGIN
   SELECT * INTO c FROM public.production_capability_lifecycle_close_attempts WHERE close_intent_id=p_close_intent_id FOR SHARE;
   SELECT * INTO t FROM public.production_capability_intents WHERE intent_id=p_terminate_intent_id FOR SHARE;
   SELECT observer_secret INTO secret FROM public.production_capability_observer_keys WHERE observer_id=p_issuer_id;
-  expected := public.production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-observer-proof:v1',p_close_intent_id::text,p_terminate_intent_id::text,c.incident_id::text,c.owner_id,p_host,p_process_id::text,extract(epoch FROM p_process_started_at)::text,p_observer_evidence_id,extract(epoch FROM p_observed_at)::text,p_maintenance_clear::text,p_global_flat::text,p_working_orders_clear::text,p_custody_confirmed::text),'UTF8'),secret);
+  expected := public.production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-observer-proof:v1',p_close_intent_id::text,p_terminate_intent_id::text,c.incident_id::text,c.owner_id,p_host,p_process_id::text,floor(extract(epoch FROM p_process_started_at)*1000000)::bigint::text,p_observer_evidence_id,floor(extract(epoch FROM p_observed_at)*1000000)::bigint::text,p_maintenance_clear::text,p_global_flat::text,p_working_orders_clear::text,p_custody_confirmed::text),'UTF8'),secret);
   IF c.close_intent_id IS NULL OR t.intent_id IS NULL OR t.operation <> 'ninjatrader_terminate'
      OR t.execution_state <> 'pending' OR c.incident_id <> t.incident_id OR c.owner_id <> t.owner_id
      OR c.host <> p_host OR c.process_id <> p_process_id OR c.process_started_at <> p_process_started_at

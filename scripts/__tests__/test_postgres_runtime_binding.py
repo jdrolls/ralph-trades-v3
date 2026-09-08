@@ -121,6 +121,7 @@ def test_store_uses_real_json_uuid_and_distinct_role_connections(pg_runtime):
 
 def test_real_postgres_authenticated_lifecycle_fallback_cases(pg_runtime):
     """Exercise observer identity, stale proof, replay, and UNKNOWN preservation."""
+    from lifecycle_observer_codec import close_attempt_signature, observer_proof_signature
     def connect(user, password):
         return psycopg2.connect(host="127.0.0.1", port=pg_runtime, dbname="ralph", user=user, password=password)
     admin = connect("postgres", "postgres")
@@ -150,12 +151,9 @@ def test_real_postgres_authenticated_lifecycle_fallback_cases(pg_runtime):
     started = datetime.now(timezone.utc) - __import__('datetime').timedelta(seconds=2)
     observed = datetime.now(timezone.utc)
     def sig(kind, pid, when, evidence, term=term_id, gates=(True,True,True,True)):
-        with admin.cursor() as c:
-            if kind == "close":
-                c.execute("SELECT production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-close-attempt:v1',%s::text,%s::text,'agent-real','nt-windows',%s::text,extract(epoch FROM %s::timestamptz)::text,%s,extract(epoch FROM %s::timestamptz)::text),'UTF8'),repeat('x',32)::bytea)", (close_id,incident,pid,started,evidence,when))
-            else:
-                c.execute("SELECT production_capability_crypto_hmac(convert_to(concat_ws('|','ralph:nt-observer-proof:v1',%s::text,%s::text,%s::text,'agent-real','nt-windows',%s::text,extract(epoch FROM %s::timestamptz)::text,%s,extract(epoch FROM %s::timestamptz)::text,%s::text,%s::text,%s::text,%s::text),'UTF8'),repeat('x',32)::bytea)", (close_id,term,incident,pid,started,evidence,when,*gates))
-            return c.fetchone()[0]
+        if kind == "close":
+            return close_attempt_signature(close_id, incident, "agent-real", "nt-windows", pid, started, evidence, when, b"x" * 32)
+        return observer_proof_signature(close_id, term, incident, "agent-real", "nt-windows", pid, started, evidence, when, gates, b"x" * 32)
     with observer.cursor() as c:
         assert c.execute("SELECT production_capability_publish_close_attempt(%s,'nt-windows',%s,%s,%s,%s,'observer1',%s)", (close_id,1860,started,'close-proof',observed,sig('close',1860,observed,'close-proof'))) is None
         assert c.fetchone()[0] is True
