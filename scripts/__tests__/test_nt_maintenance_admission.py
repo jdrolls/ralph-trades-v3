@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import asyncio
 import subprocess
 import sys
 import threading
@@ -107,6 +108,53 @@ def test_hold_and_admission_are_serialized(pg_runtime):
         assert cur.fetchone()[0] is False
     producer.rollback()
     producer.close(); owner.close()
+
+
+def test_production_gate_blocks_real_crosstrade_dispatch_and_keeps_sent_open(pg_runtime):
+    """Compose the production gate and trader against disposable PostgreSQL."""
+    sys.path.insert(0, str(ROOT / "engine"))
+    from src.crosstrade.trading import CrossTradeTrader
+    from src.live.maintenance_admission import AUTHORITATIVE_PRODUCER, EntryAdmissionGate
+
+    owner = conn(pg_runtime, "ralph_nt_maintenance_owner", "owner")
+    with owner.cursor() as cur:
+        cur.execute("SELECT nt_register_producer('nt-windows', %s, 'ralph_nt_entry_producer')",
+                    (AUTHORITATIVE_PRODUCER,))
+    owner.commit()
+    owner.close()
+
+    def producer_connection():
+        return conn(pg_runtime, "ralph_nt_entry_producer", "producer")
+
+    class Client:
+        auth = type("Auth", (), {"secret_key": "test-secret"})()
+        def __init__(self):
+            self.webhooks = []
+        async def send_webhook(self, signal):
+            self.webhooks.append(signal)
+            return {"accepted": True}
+
+    client = Client()
+    trader = CrossTradeTrader(client, EntryAdmissionGate(producer_connection))
+    sent = asyncio.run(trader.place_bracket("acct", "NQ.v.0", "Buy", 1))
+    assert sent.status == "Sent"
+    assert len(client.webhooks) == 1
+
+    admin = conn(pg_runtime, "postgres", "postgres")
+    with admin.cursor() as cur:
+        cur.execute("SELECT state FROM nt_entry_admissions ORDER BY admitted_at DESC LIMIT 1")
+        assert cur.fetchone()[0] == "open", "HTTP acceptance must not drain admission"
+        cur.execute("SELECT nt_request_maintenance_hold('nt-windows', 'integration-test')")
+        hold_id = cur.fetchone()[0]
+        cur.execute("SELECT nt_activate_after_drain('nt-windows', %s)", (hold_id,))
+        assert cur.fetchone()[0] is False
+    admin.commit()
+
+    from src.live.maintenance_admission import MaintenanceAdmissionDenied
+    with pytest.raises(MaintenanceAdmissionDenied):
+        asyncio.run(trader.place_bracket("acct", "NQ.v.0", "Buy", 1))
+    assert len(client.webhooks) == 1
+    admin.close()
 
 
 def test_unknown_stays_open_and_blocks_drain_without_timeout_release(pg_runtime):
