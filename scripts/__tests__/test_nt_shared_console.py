@@ -82,8 +82,11 @@ def test_windows_lock_seam_uses_one_non_append_byte(tmp_path,monkeypatch):
   handle.seek(0); handle.write(b"0"); handle.flush()
  assert observed and observed[0] & os.O_RDWR and observed[0] & os.O_CREAT and not observed[0] & os.O_APPEND
  source=pathlib.Path(nt_ui_lease.__file__).read_text(encoding="utf-8")
- assert "handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)" in source
+ assert "msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)" in source
  assert "handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)" in source
+ lock_start=source.index("msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)")
+ sentinel_read=source.index("if handle.read(1) != b\"0\":")
+ assert lock_start < sentinel_read
 
 @pytest.mark.skipif(os.name != "nt",reason="Windows msvcrt process locking is required")
 def test_windows_lock_serializes_independent_processes(tmp_path):

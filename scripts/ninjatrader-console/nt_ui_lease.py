@@ -148,18 +148,22 @@ class LeaseStore:
                 import msvcrt
                 # msvcrt.locking locks from the current file position.  The
                 # sentinel byte and both operations must therefore be offset 0.
+                # Acquire before reading: another process may hold the byte,
+                # and Windows can reject an unlocked read of that sharing mode.
                 handle.seek(0)
-                if handle.read(1) != b"0":
-                    handle.seek(0); handle.write(b"0"); handle.truncate(1); handle.flush()
-                handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    handle.seek(0)
+                    if handle.read(1) != b"0":
+                        handle.seek(0); handle.write(b"0"); handle.truncate(1); handle.flush()
+                    yield
+                finally:
+                    handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try: yield
-            finally:
-                if os.name == "nt":
-                    handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                try: yield
+                finally: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def _read(self):
         if not self.path.exists(): return self._default()
