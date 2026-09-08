@@ -10,6 +10,8 @@ on:
       - 'engine/tests/test_executor_canary_plumbing.py'
       - 'engine/tests/test_execution_fidelity_evidence_bundle.py'
       - 'scripts/canary*.py'
+      - 'scripts/fidelity_*.py'
+      - 'engine/tests/test_fidelity*.py'
       - 'scripts/post_market_audit.py'
       - 'scripts/execution_fidelity_evidence.py'
       - '.github/workflows/canary-evidence.yml'
@@ -23,6 +25,8 @@ on:
       - 'engine/tests/test_executor_canary_plumbing.py'
       - 'engine/tests/test_execution_fidelity_evidence_bundle.py'
       - 'scripts/canary*.py'
+      - 'scripts/fidelity_*.py'
+      - 'engine/tests/test_fidelity*.py'
       - 'scripts/post_market_audit.py'
       - 'scripts/execution_fidelity_evidence.py'
       - '.github/workflows/canary-evidence.yml'
@@ -64,6 +68,12 @@ jobs:
       - name: Verify provenance, dispatch isolation, SQL privileges, and SLOs
         run: >-
           python -m pytest -q
+          engine/tests/test_canary_historical_replay.py
+          engine/tests/test_canary_deploy_verify.py
+          engine/tests/test_canary_seat_manager.py
+          engine/tests/test_fidelity_evaluator.py
+          engine/tests/test_fidelity_evaluator_calibrate.py
+          engine/tests/test_fidelity_policy_engine.py
           engine/tests/test_canary_session_observations.py
           engine/tests/test_canary_signal_evidence.py
           engine/tests/test_canary_session_postgres.py
