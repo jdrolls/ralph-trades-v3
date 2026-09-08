@@ -456,14 +456,15 @@ BEGIN
   SELECT count(*), (jsonb_agg(check_row)->0) INTO v_canary_matches,v_canary_check
     FROM jsonb_array_elements(v_canary.checks) check_row
     WHERE check_row->>'id'='canary_expected_commit_and_canary_first_verified';
-  IF v_canary_matches<>1 OR v_canary_check->>'ok' IS DISTINCT FROM 'true'
-     OR v_canary_check->'evidence'->>'result'<>'pass'
+  IF v_canary_matches<>1 OR v_canary_check->'ok' IS DISTINCT FROM 'true'::jsonb
+     OR v_canary_check->'blocking' IS DISTINCT FROM 'true'::jsonb
+     OR v_canary_check->'evidence'->>'result' IS DISTINCT FROM 'pass'
      OR NULLIF(btrim(v_canary_check->'evidence'->>'feature_name'),'') IS NULL
      OR COALESCE(v_canary_check->'evidence'->>'expected_commit','') !~ '^[0-9a-f]{7,64}$'
      OR NULLIF(btrim(v_canary_check->'evidence'->>'affected_path'),'') IS NULL
      OR jsonb_typeof(v_canary_check->'evidence'->'checks') IS DISTINCT FROM 'array'
      OR jsonb_array_length(v_canary_check->'evidence'->'checks')=0
-     OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_canary_check->'evidence'->'checks') subcheck WHERE subcheck->>'ok' IS DISTINCT FROM 'true')
+     OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_canary_check->'evidence'->'checks') subcheck WHERE subcheck->'ok' IS DISTINCT FROM 'true'::jsonb)
      OR jsonb_typeof(v_canary_check->'evidence'->'reasons') IS DISTINCT FROM 'array'
      OR jsonb_array_length(v_canary_check->'evidence'->'reasons')<>0 THEN
     RAISE EXCEPTION 'drill canary execution is not proven';

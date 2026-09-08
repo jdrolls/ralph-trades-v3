@@ -1,398 +1,139 @@
-# Shadow Rollout Drill — Evidence & Runbook
+# Campaign shadow rollout and activation drill
 
-This document records the operational evidence for the three-session observe-only shadow rollout and staged bounded-write/canary/rollback drill required before production activation of the evidence-velocity allocator.
+Issue #1100 remains open until a production drill proves bounded writes, an actual
+simulation canary, and rollback. The executable registry drill proves grant and
+revocation of authority while the allocator is paused. It does **not** apply seat
+changes, so its receipt alone cannot satisfy that acceptance criterion.
 
-## Requirement (GAP-4)
+## Relevance check — 2026-09-08
 
-Before enabling `bounded_write` or `campaign` modes, the system must demonstrate:
+Read-only probes against the live database and the deployed discovery evaluator:
 
-1. **Three distinct shadow sessions** — each session must:
-   - Complete the full producer chain (link roundtrip → execution verify → edge validate → archetype verify → bench refresh)
-   - Record a fresh, clean `observe` plan via `evidence_velocity_allocator.ts`
-   - Show no unresolved classifier or freshness failures
-   - Cover distinct NY RTH trading sessions (weekend/holiday reruns don't count)
+- `audit_evidence_velocity_allocator()` returned `(0,0,0,0,0,0,0)`.
+  The August #1099 ledger-divergence blocker is no longer present.
+- `evidence_velocity_shadow_gate.ts --assert` passed. It reported clean session
+  dates August 31 and September 1, 2, 3, 4, and 7. September 7 was Labor Day;
+  the five earlier weekday dates independently exceed the three-session minimum.
+  The evaluator uses observed RTH bars, not a holiday-calendar assertion.
+- Plans remain `observe`, with no `applied_at`. Plan 50 was fresh and clean;
+  plan 49 retained its `archetype_verifier_stale` failure.
+- Only `catalog_report_only` and `controller_observe_only` were enabled.
+- Production had neither `campaign_activation_drill_sessions` nor
+  `campaign_activation_controller_state`. Deploying code does not apply migrations.
+- Latest reverse-check receipt 39 (September 7) was degraded: producer freshness,
+  digest age, unmeasured safe capacity, and four disabled/missing discovery timers.
+- The last persisted capacity measurement was July 23 and unproven. A fresh
+  read-only probe on September 8, 14:38 UTC found 90 enabled bench seats,
+  102 fills, and 13 peak concurrent fillers: coverage 0.1444 against 0.60 required.
+  This cannot be promoted to a proven ceiling. The manifest now assigns the
+  existing hourly measurement timer to live, restoring receipt collection only;
+  it does not change capacity thresholds or enable any trading mode.
 
-2. **Staged activation drill** — a controlled exercise demonstrating:
-   - Bounded-write mode activation with explicit `--confirm --plan-hash`
-   - Canary deployment verification via `canary_slo_verify.py`
-   - Rollback execution using `rollback_evidence_velocity_action(...)`
-   - Database audit before/after each state change
+These observations supersede the old `0/3` shadow-session note, but do not prove
+production activation readiness or authorize overriding an evidence gate.
 
-## Shadow Session Evidence
+## Deployment contract
 
-### Session 1
+The migration and credential order is mandatory. Both migrations revoke runtime
+receipt-writing authority; changing the daily producer without supplying its
+independent credentials would stop receipt production.
 
-**Date:** `YYYY-MM-DD` (NY RTH session)
-**Plan ID:** `<plan_id>`
-**Mode:** `observe`
-**Status:** ⬜ Not Run | ⬜ Failed | ⬜ Passed
+1. Complete the full-diff independent cross-vendor and dedicated security reviews,
+   SQL integration tests, and CI. This change introduces a scheduled request
+   consumer that appends production reverse-check receipts and changes systemd
+   deploy inputs. It also re-enables the existing unattended capacity-measurement
+   receipt writer on live. It does not schedule activation drills.
+2. Provision a dedicated read-only database login with only the source-table
+   `SELECT` privileges the reverse-check feeder needs, and a distinct independent
+   producer login with no role memberships. The producer must not be reachable
+   from runtime role `ralph`, own receipt storage, or have administrative rights.
+   Do not reuse the runtime credential as either the independent receipt writer
+   or a privileged reader.
+3. Put `CAMPAIGN_REVERSE_CHECK_READER_{HOST,PORT,DB,USER,PASSWORD}` and
+   `CAMPAIGN_REVERSE_CHECK_WRITER_{HOST,PORT,DB,USER,PASSWORD}` in the untracked,
+   mode-0600 discovery file `~/.config/ralph/campaign-reverse-check-db.env`.
+   Never print credential values or commit this file.
+4. Merge reviewed code, then pull the committed `main` on the affected boxes.
+   Before restarting producers, probe database, connection port, trusted owner,
+   and `(pg_control_system()).system_identifier`. Apply, as that owner, in order:
+   - `scripts/migrate_2026-07-18_campaign_reverse_check_results.sql`
+   - `scripts/migrate_2026-08-05_campaign_activation_drills.sql`
 
-**Evidence artifacts:** Save all command outputs to `evidence/session-1/YYYY-MM-DD/`
+   Both require `campaign_expected_database`, `campaign_expected_port`
+   (`unix-socket` for a local socket), `campaign_expected_cluster_id`, and
+   `campaign_expected_owner`. The first also requires
+   `campaign_reverse_check_producer_role`. Pass `ON_ERROR_STOP=1`. Stop on any
+   failed identity, privilege, ownership, or schema precondition.
+5. Verify effective ACLs: runtime has no receipt mutation or sequence authority;
+   the producer has only receipt `INSERT` and sequence `USAGE`; the reader can
+   execute the real feeder and read the drill-request queue. Verify all new
+   tables, functions, and triggers, not just the migration exit code.
+6. Install the merged user service/timer units on discovery, reload its user
+   manager, and run the daily producer once. Exit 2 means it produced a degraded
+   receipt, not that activation is safe. Verify a new persisted receipt before
+   enabling `ralph-campaign-reverse-check-request-poll.timer`. Its failure alerts
+   have persistent primary/fallback backoff.
+7. Verify deployed commit, tracked-tree cleanliness, installed unit contents,
+   timer enablement, and the first scheduled receipt. Resolve actual freshness,
+   timer, capacity, and canary defects before attempting a drill. The existing
+   capacity timer on live also needs installing/enabling from the merged manifest;
+   verify its first observation is persisted even when the result is unproven.
 
-**Producer chain verification:**
-```bash
-# 1. Verify forward-test-bench-refresh completed
-journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager \
-  > evidence/session-1/YYYY-MM-DD/bench-refresh.log
+## Running the authority drill
 
-# 2. Check ralph-edge-validate (23:45 UTC)
-journalctl --user -u ralph-edge-validate --since 'yesterday 23:45 UTC' --until 'today 00:00 UTC' --no-pager \
-  > evidence/session-1/YYYY-MM-DD/edge-validate.log
-
-# 3. Check ralph-execution-verify (22:45 UTC)
-journalctl --user -u ralph-execution-verify --since 'yesterday 22:45 UTC' --until 'yesterday 23:45 UTC' --no-pager \
-  > evidence/session-1/YYYY-MM-DD/execution-verify.log
-
-# 4. Query the persisted allocator plan
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT id, mode, input_as_of, generated_at, plan_hash
-   FROM evidence_velocity_plans
-   WHERE id = <plan_id>;" \
-  > evidence/session-1/YYYY-MM-DD/plan.txt
-
-# 5. Verify producer freshness
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT producer, is_fresh, blockers
-   FROM evidence_velocity_producer_freshness
-   WHERE plan_id = <plan_id>
-   ORDER BY producer;" \
-  > evidence/session-1/YYYY-MM-DD/freshness.txt
-
-# 6. Check allocator actions and classifier state
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT action_key, disposition, blocker_count
-   FROM evidence_velocity_actions
-   WHERE plan_id = <plan_id>
-   ORDER BY action_key
-   LIMIT 50;" \
-  > evidence/session-1/YYYY-MM-DD/actions.txt
-```
-
-**Reviewer:** `<operator_name>`
-**Review date:** `YYYY-MM-DD`
-**Review notes:**
-```
-<Summary of review findings>
-- All producer services completed? (bench-refresh / edge-validate / execution-verify)
-- All producers fresh? (yes/no — from freshness.txt)
-- Blocker count: <N>
-- Any classifier failures? (yes/no/details — from actions.txt)
-- Artifacts saved to: evidence/session-1/YYYY-MM-DD/
-```
-
----
-
-### Session 2
-
-**Date:** `YYYY-MM-DD` (NY RTH session, distinct from Session 1)
-**Plan ID:** `<plan_id>`
-**Mode:** `observe`
-**Status:** ⬜ Not Run | ⬜ Failed | ⬜ Passed
-
-**Evidence artifacts:** Save all command outputs to `evidence/session-2/YYYY-MM-DD/`
-
-**Producer chain verification:**
-```bash
-# 1. Verify forward-test-bench-refresh completed
-journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager \
-  > evidence/session-2/YYYY-MM-DD/bench-refresh.log
-
-# 2. Check ralph-edge-validate (23:45 UTC)
-journalctl --user -u ralph-edge-validate --since 'yesterday 23:45 UTC' --until 'today 00:00 UTC' --no-pager \
-  > evidence/session-2/YYYY-MM-DD/edge-validate.log
-
-# 3. Check ralph-execution-verify (22:45 UTC)
-journalctl --user -u ralph-execution-verify --since 'yesterday 22:45 UTC' --until 'yesterday 23:45 UTC' --no-pager \
-  > evidence/session-2/YYYY-MM-DD/execution-verify.log
-
-# 4. Query the persisted allocator plan
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT id, mode, input_as_of, generated_at, plan_hash
-   FROM evidence_velocity_plans
-   WHERE id = <plan_id>;" \
-  > evidence/session-2/YYYY-MM-DD/plan.txt
-
-# 5. Verify producer freshness
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT producer, is_fresh, blockers
-   FROM evidence_velocity_producer_freshness
-   WHERE plan_id = <plan_id>
-   ORDER BY producer;" \
-  > evidence/session-2/YYYY-MM-DD/freshness.txt
-
-# 6. Check allocator actions and classifier state
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT action_key, disposition, blocker_count
-   FROM evidence_velocity_actions
-   WHERE plan_id = <plan_id>
-   ORDER BY action_key
-   LIMIT 50;" \
-  > evidence/session-2/YYYY-MM-DD/actions.txt
-```
-
-**Reviewer:** `<operator_name>`
-**Review date:** `YYYY-MM-DD`
-**Review notes:**
-```
-<Summary of review findings>
-- All producer services completed? (bench-refresh / edge-validate / execution-verify)
-- All producers fresh? (yes/no — from freshness.txt)
-- Blocker count: <N>
-- Any classifier failures? (yes/no/details — from actions.txt)
-- Artifacts saved to: evidence/session-2/YYYY-MM-DD/
-```
-
----
-
-### Session 3
-
-**Date:** `YYYY-MM-DD` (NY RTH session, distinct from Sessions 1 & 2)
-**Plan ID:** `<plan_id>`
-**Mode:** `observe`
-**Status:** ⬜ Not Run | ⬜ Failed | ⬜ Passed
-
-**Evidence artifacts:** Save all command outputs to `evidence/session-3/YYYY-MM-DD/`
-
-**Producer chain verification:**
-```bash
-# 1. Verify forward-test-bench-refresh completed
-journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager \
-  > evidence/session-3/YYYY-MM-DD/bench-refresh.log
-
-# 2. Check ralph-edge-validate (23:45 UTC)
-journalctl --user -u ralph-edge-validate --since 'yesterday 23:45 UTC' --until 'today 00:00 UTC' --no-pager \
-  > evidence/session-3/YYYY-MM-DD/edge-validate.log
-
-# 3. Check ralph-execution-verify (22:45 UTC)
-journalctl --user -u ralph-execution-verify --since 'yesterday 22:45 UTC' --until 'yesterday 23:45 UTC' --no-pager \
-  > evidence/session-3/YYYY-MM-DD/execution-verify.log
-
-# 4. Query the persisted allocator plan
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT id, mode, input_as_of, generated_at, plan_hash
-   FROM evidence_velocity_plans
-   WHERE id = <plan_id>;" \
-  > evidence/session-3/YYYY-MM-DD/plan.txt
-
-# 5. Verify producer freshness
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT producer, is_fresh, blockers
-   FROM evidence_velocity_producer_freshness
-   WHERE plan_id = <plan_id>
-   ORDER BY producer;" \
-  > evidence/session-3/YYYY-MM-DD/freshness.txt
-
-# 6. Check allocator actions and classifier state
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-  "SELECT action_key, disposition, blocker_count
-   FROM evidence_velocity_actions
-   WHERE plan_id = <plan_id>
-   ORDER BY action_key
-   LIMIT 50;" \
-  > evidence/session-3/YYYY-MM-DD/actions.txt
-```
-
-**Reviewer:** `<operator_name>`
-**Review date:** `YYYY-MM-DD`
-**Review notes:**
-```
-<Summary of review findings>
-- All producer services completed? (bench-refresh / edge-validate / execution-verify)
-- All producers fresh? (yes/no — from freshness.txt)
-- Blocker count: <N>
-- Any classifier failures? (yes/no/details — from actions.txt)
-- Artifacts saved to: evidence/session-3/YYYY-MM-DD/
-```
-
----
-
-### Shadow Gate Verification
-
-After completing three sessions, run the automated shadow gate evaluator:
+After the shadow gate and all blocking SLOs pass:
 
 ```bash
-cd /path/to/ralph-trades-v3
-AS_OF="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-bun scripts/evidence_velocity_shadow_gate.ts --as-of "$AS_OF" --assert
+bun scripts/campaign_activation_drill.ts run \
+  --mode controller_bounded_write --actor '<operator>' \
+  --reason 'reviewed staged authority drill'
 ```
 
-**Gate run date:** `YYYY-MM-DD HH:MM:SS UTC`
-**Exit code:** `<0 for pass, non-zero for fail>`
-**Output:**
-```
-<Paste full output here>
-```
+The command uses the explicitly configured `DATABASE_URL`. Run it only from the
+reviewed deployed commit. `--dry-run` evaluates the registry baseline without
+writing a receipt or acquiring a pause; it does not prove readiness.
 
-**Verdict:** ⬜ PASS | ⬜ FAIL
-**Reviewer:** `<operator_name>`
+The real run checks SLO evidence before taking a persistent controller pause and
+checks it again before arming. It records the same required evidence fields as
+operator transitions: actor, timestamp, complete previous-state map, campaign
+health, source SLO receipt, and rollback procedure. Degraded or unreadable evidence
+refuses an arm. A telemetry-read failure during rollback is recorded explicitly
+and does not prevent reducing authority.
 
----
+The database issues a nonce bound to the originating backend and active pause.
+The independent producer acknowledges the durable canary request inside its
+acceptance window. Passed receipts require linked enable/rollback transitions,
+an exact server-captured baseline restoration, and actual successful canary
+execution evidence recorded while the mode was enabled. `not_applicable`, missing
+results, advisory checks, and string-valued boolean claims are insufficient.
 
-## Staged Activation Drill
+The six steps are:
 
-A checklist is not proof. The executable drill writes one append-only receipt row to
-`campaign_activation_drill_runs`; that row is the durable proof of a reversible control-plane change.
+1. `observe_only_baseline`
+2. `bounded_write_armed`
+3. `bounded_write_authority_granted`
+4. `canary_blast_radius_verified`
+5. `rolled_back_to_baseline`
+6. `bounded_write_authority_revoked`
 
-```bash
-DATABASE_URL="$DATABASE_URL" bun scripts/campaign_activation_drill.ts run \
-  --actor '<operator_name>' \
-  --reason 'scheduled staged activation drill'
-```
+Rollback runs on failure. The controller pause remains held unless the receipt
+is persisted and the exact baseline is authoritatively re-read. Failed drills
+must deliver a warning before release; a receipt/database failure cannot suppress
+that warning. A database outage can prevent persistence: stderr then carries the
+unpersisted receipt, the process fails, and the pause remains held.
 
-Use `--mode controller_bounded_write` to state the target explicitly (it is the default), or
-`--dry-run` to evaluate and print only the observe-only baseline; dry-run makes no change and writes no receipt.
-The runner performs six recorded steps:
+Recover an abandoned pause through the reviewed `campaign_activation_controls.ts
+revoke` path after inspecting current state. Recovery refuses a live owner backend
+and requires the minimum abandoned-pause age. Do not clear the pause with raw SQL.
 
-1. `observe_only_baseline`: the registry is complete, the mode is disabled, and it is exactly the next stage.
-2. `bounded_write_armed`: the enable transition is recorded and advances the contiguous armed stage.
-3. `bounded_write_authority_granted`: the **real** production gate (`assertPlannerModeActivated`) grants the
-   drilled stage's planner authority while it is armed.
-4. `canary_blast_radius_verified`: exactly the planned mode changes, exactly one transition is appended, and
-   the next planner stage up is still refused — the grant's blast radius is exactly one capability.
-5. `rolled_back_to_baseline`: the linked rollback transition restores every mode, not merely the drilled one.
-6. `bounded_write_authority_revoked`: the same production gate now refuses, **with its own disabled-mode
-   message**. This is the negative control: a gate that always granted would pass steps 1–5 unchanged.
+## Completion evidence
 
-Steps 3, 4, and 6 execute the production gate rather than reimplementing it, so the drill proves the
-*authority* the stage confers was granted and withdrawn — not merely that a boolean column moved. Step 6
-demands the exact refusal string because a registry-integrity fault (`missing activation mode …`) also makes
-the gate throw; accepting any throw would let a broken registry impersonate a successful revocation.
+Retain the actual production receipt IDs, deployed commit, shadow plans, full
+before/after ledger audits, applied bounded action IDs, independent simulation
+canary result, and action rollback receipts. Verify the campaign API reports the
+same current catalog counts and the drill's stronger evidence contract.
 
-Step reasons are `ok`, `registry_incomplete`, `drilled_mode_already_enabled`,
-`armed_stage_not_immediately_below_drilled_stage`, `transition_not_recorded`,
-`transition_receipt_malformed`, `armed_stage_did_not_advance`, `unexpected_modes_changed`,
-`drilled_mode_unchanged`, `unexpected_transition_count`, `canary_blast_radius_exceeded`,
-`higher_stage_refusal_misattributed`, `no_higher_stage_capability_probe`, `rollback_not_linked_to_enable`,
-`rollback_transition_missing`, `rollback_transition_malformed`, `state_not_restored`,
-`drill_aborted_before_step`,
-`authority_not_granted_while_armed`, `authority_probe_inconsistent`,
-`authority_still_granted_after_rollback`, `authority_refusal_misattributed`, and
-`no_capability_probe_for_mode`.
-
-The receipt records the actor, git head, drilled mode/stage, baseline and final state arrays, full step ledger,
-enable and rollback transition IDs, latest reverse-check context, outcome, and failure reason. It is append-only.
-The campaign SLO's blocking `activation_reversibility_drill_proven` check requires the latest receipt to pass,
-be no more than 90 days old, prove at least the currently armed stage, and carry each of the six required step
-ids exactly once with `ok:true`. That last clause reads the receipt's own evidence ledger rather than a version
-number the producer asserts about itself: a receipt written by an older drill build made a weaker claim, so it
-is reported `drill_proof_missing_capability_steps` with `unproven_steps` naming the claims it never made
-(absent, duplicated, or failed).
-
-The drill is self-reverting: rollback runs in a `finally` block and state is freshly reloaded before declaring it
-restored. If it cannot restore the registry, it pages at WARNING severity before attempting to persist a
-`failed_unreverted` receipt; if that receipt write fails, its JSON payload is emitted to stderr and the run exits non-zero.
-
-### Recorded production drill — 2026-08-05 (ralph-live `ralph`)
-
-First execution against the production registry, which until this run had **zero** rows in
-`campaign_activation_transitions`: the control plane had never been reversed.
-
-| Receipt | Outcome | Stage | Transitions | Note |
-|---|---|---|---|---|
-| `id=1` | `failed` | 3 | enable `1`, rollback `2` | `rolled_back_to_baseline:rollback_not_linked_to_enable` — the step asserted `rolled_back_from` against `set_campaign_activation_mode`'s receipt, which never returns that column. The registry was still restored exactly. |
-| `id=2` | `passed` | 3 | enable `3` → rollback `4` | After reading the link from the persisted `campaign_activation_transitions` row. |
-| `id=3` | `passed` | 3 | enable `5` → rollback `6` | Re-run at the fix commit so `git_head` names the code that produced the pass. |
-| `id=4` | `passed` | 3 | enable `7` → rollback `8` | 2026-08-09. First run of the six-step build; all three capability probes recorded the production gate's own messages. |
-| `id=5` | `passed` | 3 | enable `9` → rollback `10` | 2026-08-09. Re-run after the review fixes so `git_head` names the code that produced the pass. |
-
-Receipts `id=1..3` predate the capability steps, so the current SLO check reports them
-`drill_proof_missing_capability_steps` with `unproven_steps = [bounded_write_authority_granted,
-bounded_write_authority_revoked]`. They are retained, not rewritten — an older receipt is weaker evidence, not
-false evidence.
-
-Every run finished with `controller_bounded_write` disabled and the registry map byte-identical to
-its baseline; `armed_stage` returned to 2. The append-only guarantee is enforced twice — `ralph`
-holds only `SELECT, INSERT`, and an owner `UPDATE`/`DELETE` raises
-`campaign activation drill runs are append-only`.
-
-The first receipt is the point of the artifact: a manual checklist would have been ticked "passed"
-on a drill whose proof step could not succeed for any input. The failing run is preserved because
-the ledger cannot be rewritten.
-
-## Drill Completion Checklist
-
-Mark each item when complete:
-
-- [ ] Three shadow sessions executed and reviewed (all PASS)
-- [ ] Shadow gate automated verifier ran successfully
-- [ ] Executable activation drill completed with `outcome='passed'`
-- [ ] Receipt links both enable and rollback transitions and restores the full registry baseline
-- [ ] `activation_reversibility_drill_proven` is green on the campaign surface
-- [ ] Receipt is attached or referenced in this document
-
-## Sign-off
-
-**Drill lead:** `<name>`
-**Date:** `YYYY-MM-DD`
-
-**Review board:**
-- `<reviewer_1_name>` — Date: `YYYY-MM-DD` — ⬜ Approved | ⬜ Rejected
-- `<reviewer_2_name>` — Date: `YYYY-MM-DD` — ⬜ Approved | ⬜ Rejected
-
-**Final verdict:** ⬜ PASSED — Ready for production bounded-write activation | ⬜ FAILED — See issues below
-
-**Issues found (if any):**
-```
-<List any failures, blockers, or concerns discovered during the drill>
-```
-
----
-
-## Runbook for Executing This Drill
-
-If the drill has not yet been run, follow these steps:
-
-### A. Schedule the Drill
-
-1. Choose **three consecutive non-holiday weekdays** when NY markets are open
-2. Coordinate with all operators and reviewers
-3. Ensure staging/test database is available and has the `campaign_activation_modes` table (from `migrate_2026-07-27_campaign_activation_controls.sql`)
-4. **Shadow sessions (B) run against production** to observe real allocator behavior; **staged drill (D) runs against staging** to safely test bounded-write/canary/rollback
-
-### B. Execute Shadow Sessions (Days 1–3)
-
-On each of the three scheduled days:
-
-1. Wait for the existing `forward-test-bench-refresh` timer to complete (~00:00 UTC)
-2. Verify successful completion via:
-   ```bash
-   journalctl --user -u forward-test-bench-refresh --since 'today 00:00 UTC' --no-pager
-   ```
-3. Query for the new plan:
-   ```bash
-   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c \
-     "SELECT id, mode, input_as_of, generated_at
-      FROM evidence_velocity_plans
-      ORDER BY id DESC LIMIT 1;"
-   ```
-4. Review freshness and actions for that plan
-5. Document findings in this file (Session 1/2/3 sections above)
-
-### C. Run Shadow Gate Verification
-
-After three sessions are documented:
-
-```bash
-cd /path/to/ralph-trades-v3
-bun scripts/evidence_velocity_shadow_gate.ts --as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --assert
-```
-
-Record output above. Gate must PASS before proceeding.
-
-### D. Execute Staged Activation Drill
-
-Run the executable drill from the "Staged Activation Drill" section above against the approved database. Its append-only receipt, not a hand-maintained checklist, is the proof of the enable/canary/rollback sequence.
-
-### E. Complete Sign-off
-
-Once all steps pass:
-1. Fill in all checkboxes
-2. Obtain reviewer sign-offs
-3. Attach/link all evidence artifacts
-4. File final verdict
-
----
-
-**Last updated:** 2026-08-03
-**Related issues:** #1098 (GAP-4), #1099 (evidence-velocity allocator), #1097 (remediation/canary)
-**Related docs:** `EVIDENCE_VELOCITY_ALLOCATOR.md`, `EVIDENCE_VELOCITY_CAMPAIGN_OPERABILITY.md`, `docs/prop-farming/00-INDEX.md`
+Historical drill receipts 1–5 only toggled registry authority. Preserve them as
+history; do not rewrite or reuse them as proof of a new session, actual bounded
+seat writes, or an executor canary. No successful production rollout is claimed
+by this document.

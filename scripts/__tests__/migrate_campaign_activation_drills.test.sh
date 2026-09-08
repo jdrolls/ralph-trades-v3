@@ -297,6 +297,22 @@ BEGIN
   END;
 END
 \$\$;
+DO \$\$
+DECLARE bad record;
+BEGIN
+  FOR bad IN SELECT id FROM evidence_velocity_campaign_reverse_check_results WHERE receipt_hash LIKE 'sha256:malformed-%' LOOP
+    BEGIN
+      PERFORM * FROM record_campaign_activation_drill_run(
+        current_setting('campaign.activation_drill_session_token'), '$STEPS'::jsonb,
+        (SELECT id FROM campaign_activation_transitions WHERE actor='fixture-receipt' AND reason='receipt enable'),
+        (SELECT id FROM campaign_activation_transitions WHERE actor='fixture-receipt' AND reason='receipt rollback'), bad.id);
+      RAISE EXCEPTION 'malformed canary unexpectedly accepted';
+    EXCEPTION WHEN OTHERS THEN
+      IF SQLERRM <> 'drill canary execution is not proven' THEN RAISE; END IF;
+    END;
+  END LOOP;
+END
+\$\$;
 SELECT id FROM record_campaign_activation_drill_run(:'drill_session_token','$STEPS'::jsonb,:'receipt_enable_id',:'receipt_rollback_id',:'canary_mid_canary_id');
 SELECT resume_campaign_activation_controller(:'pause_token','fixture-receipt');
 SQL
@@ -320,6 +336,21 @@ SQL
 then fail 'a different runtime backend used a leaked drill nonce'; else pass 'leaked nonce cannot cross Postgres backends'; fi
 
 producer -c "INSERT INTO evidence_velocity_campaign_reverse_check_results(receipt_hash,status,checks,payload) VALUES('sha256:drill-armed','healthy','$CANARY_CHECKS'::jsonb,jsonb_build_object('activation_drill_session_token','$DRILL_SESSION_TOKEN'))" >/dev/null
+# Each malformed independently stored receipt must be rejected at the SQL
+# boundary even if a runtime caller skips the TypeScript validator entirely.
+producer >/dev/null <<SQL
+INSERT INTO evidence_velocity_campaign_reverse_check_results(receipt_hash,status,checks,payload)
+SELECT 'sha256:malformed-' || name,'healthy',checks,
+  jsonb_build_object('activation_drill_session_token','$DRILL_SESSION_TOKEN')
+FROM (VALUES
+  ('missing-result', '$CANARY_CHECKS'::jsonb #- '{0,evidence,result}'),
+  ('missing-blocking', '$CANARY_CHECKS'::jsonb #- '{0,blocking}'),
+  ('advisory', jsonb_set('$CANARY_CHECKS'::jsonb,'{0,blocking}','false')),
+  ('string-ok', jsonb_set('$CANARY_CHECKS'::jsonb,'{0,ok}','"true"')),
+  ('string-subcheck-ok', jsonb_set('$CANARY_CHECKS'::jsonb,'{0,evidence,checks,0,ok}','"true"'))
+) AS malformed(name,checks);
+SQL
+[[ "$(scalar "SELECT count(*) FROM evidence_velocity_campaign_reverse_check_results WHERE receipt_hash LIKE 'sha256:malformed-%'")" == 5 ]] || fail 'malformed canary corpus was not populated'
 MID_CANARY_ID="$(scalar "SELECT id FROM evidence_velocity_campaign_reverse_check_results WHERE receipt_hash='sha256:drill-armed'")"
 [[ -n "$MID_CANARY_ID" ]] || fail 'independent producer did not append armed canary'
 for _ in $(seq 1 50); do

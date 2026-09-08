@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { CAMPAIGN_ACTIVATION_MODES, type ActivationState } from '../campaign_activation_controls.ts';
+import { CAMPAIGN_ACTIVATION_MODES, buildSloSnapshot, activationEvidenceGaps, type ActivationState } from '../campaign_activation_controls.ts';
 import {
-  activationStatesMatch, backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
+  drillTransitionEvidence, activationStatesMatch, backfillAbortedSteps, drillOutcome, evaluateArmed, evaluateAuthorityGranted, evaluateAuthorityRevoked, evaluateBaseline,
   evaluateCanaryBlastRadius, evaluateRollback, expectedRefusalMessage, probeActivationCapability, type DrillStep,
   assertWarningPageDelivered, pageBeforePersistingReceipt, validateActualCanaryEvidence, waitForIndependentCanary,
 } from '../campaign_activation_drill.ts';
@@ -223,5 +223,33 @@ describe('#1100 campaign activation drill proof', () => {
       throw new Error('database disconnected');
     })).rejects.toThrow('database disconnected');
     expect(events).toEqual(['page', 'persist']);
+  });
+});
+
+
+describe('drill transition SLO contract', () => {
+  const healthy = () => buildSloSnapshot({ id: 12, run_at: new Date().toISOString(), status: 'healthy',
+    checks: [{ id: 'capacity', ok: true, blocking: true }] }, new Date());
+  test('records the shared complete contract and source receipt before arming', async () => {
+    const evidence = await drillTransitionEvidence(states(), true, async () => healthy(), async () => ({ id: 50 }));
+    expect(activationEvidenceGaps(evidence)).toEqual([]);
+    expect(evidence.slo_snapshot).toMatchObject({ receipt_id: 12, available: true });
+    expect(evidence.states_before).toEqual(states());
+  });
+  test('degraded or absent evidence refuses arm and still permits disarm', async () => {
+    for (const snapshot of [buildSloSnapshot(null, new Date()), { ...healthy(), status: 'degraded', failing_checks: ['capacity'] }]) {
+      await expect(drillTransitionEvidence(states(), true, async () => snapshot, async () => null)).rejects.toThrow('arm refused');
+      const evidence = await drillTransitionEvidence(states(), false, async () => snapshot, async () => null);
+      expect(activationEvidenceGaps(evidence)).toEqual([]);
+      expect(evidence.slo_snapshot).toEqual(snapshot);
+    }
+  });
+  test('telemetry read failure cannot block rollback or produce a healthy claim', async () => {
+    const unreadable = async (): Promise<never> => { throw new Error('telemetry unavailable'); };
+    await expect(drillTransitionEvidence(states(), true, unreadable, unreadable)).rejects.toThrow('telemetry unavailable');
+    const evidence = await drillTransitionEvidence(states(), false, unreadable, unreadable);
+    expect(activationEvidenceGaps(evidence)).toEqual([]);
+    expect(evidence.slo_snapshot).toMatchObject({ available: false, reason: 'receipt_read_failed' });
+    expect(evidence.campaign_health).toBeNull();
   });
 });

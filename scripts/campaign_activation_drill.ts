@@ -3,6 +3,7 @@ import postgres from 'postgres';
 import {
   CAMPAIGN_ACTIVATION_MODES, PLANNER_MODE_ACTIVATION, activationStateMap, armedStage, assertKnownActivationMode,
   activationDisabledMessage, assertPlannerModeActivated, loadActivationStates, withCampaignControllerPaused,
+  campaignHealth, loadSloSnapshot, evaluateEvidenceGate, assertActivationEvidenceComplete, type SloSnapshot,
   type ActivationState, type CampaignActivationMode,
 } from './campaign_activation_controls.ts';
 
@@ -270,11 +271,38 @@ async function transitionCount(sql: postgres.Sql): Promise<number> {
   if (count === null) throw new Error('invalid campaign activation transition count');
   return count;
 }
+/** Use the same evidence contract as operator transitions. Unavailable telemetry
+ * refuses an arm; it is recorded explicitly without preventing a rollback. */
+export async function drillTransitionEvidence(
+  states: ActivationState[], enabled: boolean,
+  loadSlo: () => Promise<SloSnapshot>, loadHealth: () => Promise<Record<string, unknown> | null>,
+): Promise<Record<string, unknown>> {
+  let slo: SloSnapshot;
+  let health: Record<string, unknown> | null;
+  try { slo = await loadSlo(); }
+  catch (error) {
+    if (enabled) throw error;
+    slo = { available: false, source: 'evidence_velocity_campaign_reverse_check_results',
+      receipt_id: null, run_at: null, age_hours: null, status: null, failing_checks: [], reason: 'receipt_read_failed' };
+  }
+  try { health = await loadHealth(); }
+  catch (error) { if (enabled) throw error; health = null; }
+  const gate = evaluateEvidenceGate(enabled ? 'arm' : 'disarm', slo, null);
+  if (!gate.allowed) throw new Error(`activation drill arm refused on SLO evidence: ${gate.blockers.join(',')}`);
+  const evidence = { captured_at: new Date().toISOString(), states_before: states,
+    campaign_health: health, slo_snapshot: gate.snapshot };
+  assertActivationEvidenceComplete(evidence);
+  return evidence;
+}
+
 async function setActivationMode(
   sql: postgres.Sql, mode: string, enabled: boolean, actor: string, reason: string, rollbackProcedure: string,
   evidence: Record<string, unknown>, rolledBackFrom: number | null,
 ): Promise<TransitionReceipt> {
-  const rows = await sql<Record<string, unknown>[]>`SELECT * FROM set_campaign_activation_mode(${mode},${enabled},${actor},${reason},${rollbackProcedure},${sql.json(evidence)},${rolledBackFrom})`;
+  const completeEvidence = { ...evidence, ...await drillTransitionEvidence(
+    await loadActivationStates(sql), enabled, () => loadSloSnapshot(sql), () => campaignHealth(sql),
+  ) };
+  const rows = await sql<Record<string, unknown>[]>`SELECT * FROM set_campaign_activation_mode(${mode},${enabled},${actor},${reason},${rollbackProcedure},${sql.json(completeEvidence)},${rolledBackFrom})`;
   if (rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') throw new Error('invalid activation transition receipt');
   return rows[0];
 }
@@ -344,6 +372,10 @@ async function run(sql: postgres.Sql): Promise<number> {
     process.stdout.write(JSON.stringify({ mode, dry_run: true, step: baselineStep, plan: STEP_IDS }, null, 2) + '\n');
     return baselineStep.ok ? 0 : 1;
   }
+  // Refuse known degraded evidence before acquiring the persistent pause. The
+  // transition repeats this check under the pause to catch intervening changes.
+  await drillTransitionEvidence(await loadActivationStates(sql), true,
+    () => loadSloSnapshot(sql), () => campaignHealth(sql));
   let baseline: ActivationState[] | null = null;
   let receiptPersisted = false;
   let warningPageDelivered = false;

@@ -334,7 +334,7 @@ function gitHead(): string | null {
   const result = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
   return result.exitCode === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
 }
-async function campaignHealth(sql: postgres.Sql): Promise<Record<string, unknown> | null> {
+export async function campaignHealth(sql: postgres.Sql): Promise<Record<string, unknown> | null> {
   const rows = await sql<{ id: unknown; plan_hash: unknown; mode: unknown; input_as_of: unknown; applied_at: unknown }[]>`SELECT id,plan_hash,mode,input_as_of::text,applied_at::text FROM evidence_velocity_plans ORDER BY id DESC LIMIT 1`;
   if (!rows.length) return null;
   const row = rows[0];
