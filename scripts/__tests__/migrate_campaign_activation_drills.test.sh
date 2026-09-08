@@ -47,7 +47,10 @@ CREATE TABLE evidence_velocity_plans (
 CREATE TABLE evidence_velocity_applied_actions (
   plan_id bigint PRIMARY KEY REFERENCES evidence_velocity_plans(id)
 );
-GRANT SELECT ON evidence_velocity_plans TO ralph;
+-- Minimal activation fixture has no release-drill receipts; every plan is daily.
+-- The full receipt/view contract is exercised by test_release_drill_postgres.py.
+CREATE VIEW evidence_velocity_daily_plans AS SELECT * FROM evidence_velocity_plans;
+GRANT SELECT ON evidence_velocity_plans,evidence_velocity_daily_plans TO ralph;
 GRANT SELECT,INSERT ON evidence_velocity_applied_actions TO ralph;
 SQL
 admin -v campaign_expected_database="$DB" -v campaign_expected_port=5432 -v campaign_expected_cluster_id="$CLUSTER_ID" -v campaign_expected_owner="$MIGRATION_OWNER" -v campaign_reverse_check_producer_role="$PRODUCER" < "$ROOT/scripts/migrate_2026-07-18_campaign_reverse_check_results.sql" >/dev/null
