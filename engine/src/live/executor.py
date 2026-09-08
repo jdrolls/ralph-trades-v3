@@ -63,6 +63,11 @@ from src.live.session import (
     session_date,
 )
 from src.config import MINI_INSTRUMENT_MAP
+from src.data.resampling import (
+    SELECTION_ELIGIBLE,
+    filter_selection_eligible,
+    resample_ohlcv_with_coverage,
+)
 from src.tradovate.ibkr_feed import IBKRFeed, canonical_ibkr_instrument_id
 
 # Tradovate imports (kept for fallback)
@@ -311,11 +316,66 @@ def _drop_incomplete_trailing_bucket(
     """
     if resampled.empty or len(source_index) == 0 or tf_minutes <= 1:
         return resampled
+    if SELECTION_ELIGIBLE in resampled.columns:
+        # Coverage-aware resampling has already classified temporal/session
+        # completion and the live wrapper removed ineligible rows. Reapplying
+        # the legacy nominal-width test would wrongly drop a valid shortened
+        # session-boundary or explicitly sparse/no-trade bucket.
+        if bool(resampled.iloc[-1][SELECTION_ELIGIBLE]):
+            return resampled
+        return resampled.iloc[:-1]
     bucket_end = resampled.index[-1] + pd.Timedelta(minutes=tf_minutes)
     # A completed 1m bar labeled t covers [t, t+1min).
     source_end = source_index[-1] + pd.Timedelta(minutes=1)
     if source_end < bucket_end:
         return resampled.iloc[:-1]
+    return resampled
+
+
+def _resample_live_bars_with_coverage(
+    df: pd.DataFrame, offset: str, timeframe: str
+) -> pd.DataFrame:
+    """Resample live 1m bars using the same coverage contract as history.
+
+    The live executor intentionally keeps the old left-labelled frame here:
+    #578's completed-tail watermark is based on that label and the strategy
+    # consumes the newest completed bar only.  The shared helper adds coverage
+    # metadata without changing OHLCV values or bucket membership.  The
+    # existing tail helper remains the final actionability guard, while an
+    # interior incomplete bucket is visibly marked for post-market diagnostics
+    # instead of silently becoming a valid selection bar.
+    """
+    provenance = getattr(df, "attrs", {})
+    resampled = resample_ohlcv_with_coverage(
+        df,
+        timeframe,
+        freq=offset,
+        label="left",
+        closed="left",
+        session_windows=provenance.get("coverage_session_windows"),
+        known_feed_gaps=provenance.get("known_feed_gaps"),
+        known_no_trade_intervals=provenance.get("known_no_trade_intervals"),
+    )
+    # A signal must never consume an interior feed-gap aggregate.  The
+    # completed-tail helper still runs immediately after this function and is
+    # retained as the wall-clock/actionability guard required by #578.
+    if SELECTION_ELIGIBLE in resampled.columns:
+        resampled = filter_selection_eligible(resampled)
+        summary = resampled.attrs.get("coverage_summary", {})
+        rejected = int(summary.get("selection_rejected_bars", 0))
+        if rejected:
+            log_method = (
+                log.warning
+                if summary.get("known_feed_gap_bars", 0) or resampled.empty
+                else log.debug
+            )
+            log_method(
+                "live_resample_coverage_rejected: timeframe=%s "
+                "rejected_bars=%d status_counts=%s",
+                timeframe,
+                rejected,
+                summary.get("status_counts", {}),
+            )
     return resampled
 
 
@@ -4075,7 +4135,7 @@ class StrategyExecutor:
                     continue
                 offset = self._TF_TO_OFFSET.get(tf)
                 if offset:
-                    resampled = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                    resampled = _resample_live_bars_with_coverage(df, offset, tf)
                     # #578: never evaluate a partial trailing bucket.
                     resampled = _drop_incomplete_trailing_bucket(
                         resampled, df.index, tf_minutes.get(tf, 1)
@@ -4101,7 +4161,7 @@ class StrategyExecutor:
             # resample 1m bars to match what the backtester would provide
             offset = self._TF_TO_OFFSET.get(base_tf)
             if offset:
-                data = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                data = _resample_live_bars_with_coverage(df, offset, base_tf)
                 # #578: never evaluate a partial trailing bucket — the
                 # backtester only sees completed bars (root cause of the
                 # ORB PL direction inversion).
@@ -14697,7 +14757,7 @@ class StrategyExecutor:
                         continue
                     offset = self._TF_TO_OFFSET.get(tf)
                     if offset:
-                        resampled = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                        resampled = _resample_live_bars_with_coverage(df, offset, tf)
                         # #578: warmup replay must not see partial buckets
                         # either, or it can fabricate a phantom warmup
                         # position from a transient partial-bar signal.
@@ -14706,10 +14766,29 @@ class StrategyExecutor:
                         )
                         if not resampled.empty:
                             data[tf] = resampled
+                        else:
+                            # A required HTF frame rejected by coverage must
+                            # not silently degrade warmup replay into the
+                            # strategy's no-HTF fallback.  That could create a
+                            # phantom replay position and suppress a valid
+                            # opposite-direction live entry.
+                            log.warning(
+                                "warmup_mtf_htf_frame_empty_skipping_replay: "
+                                "strategy_id=%d instrument=%s timeframe=%s "
+                                "input_bars=%d",
+                                strategy.id,
+                                strategy.instrument_id,
+                                tf,
+                                len(df),
+                            )
+                            data = None
+                            break
+                if data is None:
+                    continue
             elif base_tf != "1m":
                 offset = self._TF_TO_OFFSET.get(base_tf)
                 if offset:
-                    data = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                    data = _resample_live_bars_with_coverage(df, offset, base_tf)
                     # #578: see generate_signal — completed buckets only.
                     data = _drop_incomplete_trailing_bucket(data, df.index, tf_mult)
                     if data.empty or len(data) < 50:

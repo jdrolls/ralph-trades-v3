@@ -131,6 +131,8 @@ engine/state/.health_last_nrestarts
 
 # Data files (too large for git)
 data/
+!engine/src/data/
+!engine/src/data/resampling.py
 *.csv
 *.parquet
 *.feather

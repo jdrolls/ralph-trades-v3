@@ -467,6 +467,46 @@ _EARLY_CLOSE_CALENDAR: dict[str, str] = {
 _early_close_cache: dict = {}
 
 
+@lru_cache(maxsize=128)
+def _bulk_early_closes(
+    start: date, end: date, calendar_name: str
+) -> tuple[tuple[date, datetime], ...]:
+    """Resolve a calendar's early closes with one schedule construction."""
+    import pandas_market_calendars as mcal  # type: ignore[import-untyped]
+
+    cal = mcal.get_calendar(calendar_name)
+    sched = cal.schedule(start.isoformat(), end.isoformat())
+    early = cal.early_closes(sched)
+    return tuple(
+        (pd_ts.date(), pd_ts.to_pydatetime())
+        for pd_ts in early["market_close"]
+    )
+
+
+def get_early_closes(
+    start: date, end: date, instrument_root: Optional[str] = None
+) -> dict[date, datetime]:
+    """Return product-specific early closes for a date range in one lookup.
+
+    As with :func:`get_early_close`, calendar/provider failure returns an empty
+    mapping so callers retain the conservative normal-session boundary.
+    """
+    cal_name = _EARLY_CLOSE_CALENDAR.get((instrument_root or "").upper())
+    if cal_name is None or start > end:
+        return {}
+    try:
+        return dict(_bulk_early_closes(start, end, cal_name))
+    except Exception:  # noqa: BLE001 — calendar failure must not break callers
+        logger.debug(
+            "get_early_closes: could not source %s..%s for %s; no clamp applied",
+            start,
+            end,
+            cal_name,
+            exc_info=True,
+        )
+        return {}
+
+
 def get_early_close(
     d: date, instrument_root: Optional[str] = None
 ) -> Optional[datetime]:

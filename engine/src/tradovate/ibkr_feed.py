@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from src.data.resampling import attach_cme_coverage_provenance
+
 try:
     from ib_async import IB, ContFuture, BarData, Contract
 except ImportError:
@@ -207,6 +209,30 @@ class IBKRFeed:
         self._last_successful_connect: Optional[float] = None
         self._consecutive_connect_failures: int = 0
 
+        # #1685: retain provider outages as coverage provenance. Historical
+        # replay on reconnect normally fills them; any residual missing minute
+        # that overlaps one of these intervals is a known feed gap, not a
+        # legitimate sparse/no-trade minute.
+        self._feed_gap_started_at: Optional[datetime] = None
+        self._known_feed_gaps: list[tuple[datetime, datetime]] = []
+
+    def _begin_feed_gap(self) -> None:
+        if self._feed_gap_started_at is None:
+            self._feed_gap_started_at = datetime.now(timezone.utc).replace(
+                second=0, microsecond=0, tzinfo=None
+            )
+
+    def _end_feed_gap(self) -> None:
+        if self._feed_gap_started_at is None:
+            return
+        ended = datetime.now(timezone.utc).replace(
+            second=0, microsecond=0, tzinfo=None
+        ) + pd.Timedelta(minutes=1)
+        if ended > self._feed_gap_started_at:
+            self._known_feed_gaps.append((self._feed_gap_started_at, ended))
+            self._known_feed_gaps = self._known_feed_gaps[-64:]
+        self._feed_gap_started_at = None
+
     def set_instruments(self, instrument_ids: list[str]) -> None:
         """Set the instruments to subscribe to.
 
@@ -285,7 +311,17 @@ class IBKRFeed:
         df.set_index("datetime", inplace=True)
         df.sort_index(inplace=True)
         df = df[~df.index.duplicated(keep="last")]
-        return df
+        active_gaps = list(self._known_feed_gaps)
+        if self._feed_gap_started_at is not None:
+            active_gaps.append(
+                (
+                    self._feed_gap_started_at,
+                    datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+            )
+        return attach_cme_coverage_provenance(
+            df, instrument_id, known_feed_gaps=active_gaps
+        )
 
     def is_ready(self, instrument_id: str) -> bool:
         """Check if an instrument has enough historical bars for signal generation."""
@@ -376,6 +412,7 @@ class IBKRFeed:
                 # that will immediately reject the next request.
                 self._last_successful_connect = _time.monotonic()
                 self._consecutive_connect_failures = 0
+                self._end_feed_gap()
 
                 # Reset reconnect delay on successful connection
                 reconnect_delay = INITIAL_RECONNECT_DELAY
@@ -386,10 +423,12 @@ class IBKRFeed:
                     await asyncio.sleep(1)
 
                 if self._running:
+                    self._begin_feed_gap()
                     log.warning("ibkr_disconnected: will reconnect")
 
             except ConnectionRefusedError:
                 if self._running:
+                    self._begin_feed_gap()
                     self._consecutive_connect_failures += 1
                     log.warning(
                         "ibkr_connection_refused: host=%s port=%d — is IB Gateway running? (consecutive=%d)",
@@ -397,6 +436,7 @@ class IBKRFeed:
                     )
             except asyncio.TimeoutError:
                 if self._running:
+                    self._begin_feed_gap()
                     self._consecutive_connect_failures += 1
                     log.warning(
                         "ibkr_connection_timeout (consecutive=%d)",
@@ -404,6 +444,7 @@ class IBKRFeed:
                     )
             except Exception as e:
                 if self._running:
+                    self._begin_feed_gap()
                     self._consecutive_connect_failures += 1
                     log.error(
                         "ibkr_error: %s (consecutive=%d)",
@@ -1232,6 +1273,7 @@ class IBKRFeed:
             reason,
         )
         try:
+            self._begin_feed_gap()
             self._ib.disconnect()
             return True
         except Exception as e:
