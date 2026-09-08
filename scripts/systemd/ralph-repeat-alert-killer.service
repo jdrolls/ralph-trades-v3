@@ -1,4 +1,4 @@
-# R1 / #1311: nightly alert triage on ralph-live, activated for #1312's live-week evidence.
+# R1 / #1311: nightly alert triage on ralph-live, active with scoped credentials for #1312.
 # Postgres access is read-only; writes are bounded GitHub issue filings/comments.
 # The wrapper remains dry-run unless REPEAT_ALERT_KILLER_LIVE=1 is explicitly set.
 # Required host-local credential: ~/.config/ralph/alert-triage.env (0600), containing

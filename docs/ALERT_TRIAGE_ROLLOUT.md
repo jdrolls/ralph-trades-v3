@@ -1,9 +1,10 @@
 # Alert triage activation (#1312)
 
 R1 (`repeat_alert_killer.py`, #1311) runs nightly on `ralph-live` at 09:00 UTC.
-R2 (`critical_alert_promoter.py`, #1312) remains uninstalled and manifest-inert
-until R1 has a verified clean live week. A closed #1311 issue, old alert data,
-or successful dry runs do not establish that week.
+R2 (`critical_alert_promoter.py`, #1312) is owned by `ralph-live` and runs at
+09:15 UTC. On 2026-09-08 the owner explicitly replaced the elapsed-week gate
+with supervised spot testing. Activation still requires real-data previews,
+live deduplication/overlap evidence, and an explicit host-local live flag.
 
 R1 recognizes both routines' issue markers: if R2 files a one-off CRITICAL
 before it becomes chronic, R1 reuses that issue. Where both issue markers
@@ -40,33 +41,33 @@ then enable its timer. Record the live start timestamp and both summaries on
 #1312. R1 limits new issues to five per invocation (growth comments are separate), so a second run may
 legitimately file the next five deferred keys; it must never re-file an open key.
 
-R1 is classified DENY by `smoke-audit-timers.sh`: the audit checks its last run
+Both routines are classified DENY by `smoke-audit-timers.sh`: the audit checks their last runs
 and wiring but does not force additional filings with `--run`.
 
-## Evidence required before R2
+## Supervised R2 activation
 
-After at least 168 elapsed hours from the first successful R1 live invocation:
-
-1. Inspect `engine/repeat_alert_killer.log` and the user service journal for the
-   whole interval. Require a successful live run on every scheduled UTC date,
-   no failed or missing runs, no truncated input, and zero reported errors or
-   collisions. Investigate any failure and start a fresh clean-week interval
-   after its fix. Dry-run and disabled/skipped invocations do not count.
-2. Fetch issue bodies directly (including closed issues created during the
-   interval) and verify that no key was duplicated while its earlier issue
-   remained open. Do not use GitHub full-text search for HTML markers.
-3. Run R2 with `--dry-run` under the same intended-host credential, review its
-   actual candidate list, and select a real overlapping R1 case. Its action
-   must be a comment on R1's issue, never a new R2 issue.
-4. Land the R2 activation manifest change through review and the git deploy
-   plane. Set `CRITICAL_ALERT_PROMOTER_LIVE=1` in the host-local
-   `~/.config/ralph/alert-triage.env` only after the evidence above is
-   recorded. Verify two live runs, bounded writes, acknowledged-key skips,
-   unique markers, and exactly one critical-note comment on the overlapping
-   R1 issue. Classify R2 for history-only timer smoke auditing when arming it.
-5. Verify `smoke-audit-timers.sh live` and service/timer state before closing
-   #1312. Document unrelated smoke failures separately; do not claim a clean
-   audit if its exit code is nonzero.
+1. Run R2 with `--dry-run` under the intended-host credential and review its
+   actual candidates. Select a real overlapping R1 case: the planned action
+   must be a comment on R1's issue, never a second issue.
+2. Land the R2 activation manifest change through complete-diff independent
+   review and dedicated security review, then pull merged main on ralph-live.
+   The manifest enables scheduling; the host-local flag still defaults to zero.
+3. Start the tracked service in dry-run mode before setting
+   `CRITICAL_ALERT_PROMOTER_LIVE=1` in the protected credential file. Run two
+   consecutive live invocations, verify unique issue markers and the default
+   five-write limit. For a bounded real overlap test, temporarily narrow the
+   service's candidates with an `ExecStart` systemd drop-in appending the
+   existing exclusion flags to the wrapper, run twice, and
+   verify exactly one critical-note comment on the existing R1 issue. Remove
+   temporary overrides before leaving the timer active.
+4. Verify acknowledged-key exclusion with real SQL. A transaction-local
+   temporary `alert_dedup` table can test a real candidate's acknowledgement
+   without changing persistent production acknowledgements; roll back and
+   close the connection afterward. Existing regression tests also cover caps
+   and failures.
+5. Verify service/timer state and the routine's history-only checks in
+   `smoke-audit-timers.sh live`. Record timestamps and actual GitHub receipts on
+   #1312 before closing it. Report unrelated fleet smoke failures separately.
 
 For a failure or unwanted filing, stop and disable the affected timer, then
 mask it (`systemctl --user mask ralph-repeat-alert-killer.timer` for R1).
@@ -84,5 +85,5 @@ intended-host, read-only production dry runs with zero errors:
 | R1 | 97 | 5 | 92 | 35,589 rows; input not truncated; zero collisions |
 | R2 | 102 | 5 | 97 | zero existing tracked keys or notes |
 
-These previews do not establish the clean week or live overlap acceptance.
+These previews alone do not establish live overlap acceptance.
 Subsequent live receipts belong on #1312, with the actual timestamps.
