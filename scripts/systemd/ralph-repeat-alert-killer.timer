@@ -1,7 +1,7 @@
-# Nightly R1 triage on ralph-live (#1311), activated for #1312's live-week evidence.
+# Nightly R1 triage on ralph-live (#1311), active with scoped credentials for #1312.
 # The wrapper defaults to dry-run; the host-local alert-triage.env must explicitly
 # set REPEAT_ALERT_KILLER_LIVE=1 after an intended-host dry-run is reviewed.
-# See docs/ALERT_TRIAGE_ROLLOUT.md for verification and the R2 clean-week gate.
+# See docs/ALERT_TRIAGE_ROLLOUT.md for verification and supervised R2 activation.
 [Unit]
 Description=Ralph repeat-alert killer — chronic alerts become tracked issues (#1311)
 
