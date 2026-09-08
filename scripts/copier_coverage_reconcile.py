@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ElementTree
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
@@ -106,6 +107,7 @@ class ExclusionEvidence:
     source: str
     entries: tuple[CopierExclusion, ...] = ()
     declared: bool = True
+    attested_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,11 @@ def build_desired_state(
         raise ValueError("deliberate exclusion evidence is required")
     if not isinstance(exclusions.source, str) or not exclusions.source.strip():
         raise ValueError("deliberate exclusion evidence has no source")
+    attested_at = exclusions.attested_at
+    if not isinstance(attested_at, datetime) or attested_at.tzinfo is None:
+        raise ValueError("fresh exclusion attestation is required")
+    if (datetime.now(timezone.utc) - attested_at.astimezone(timezone.utc)).total_seconds() > 300:
+        raise ValueError("exclusion attestation is stale")
 
     if not isinstance(current_contracts, Mapping):
         raise ValueError("authoritative current contract evidence is required")
@@ -251,10 +258,26 @@ def build_desired_state(
         )):
             raise ValueError(f"seat {seat.live_strategy_id} has blank route identity")
         root = seat.instrument_root
+        for exclusion in normalized_exclusions:
+            if (
+                normalize_account(exclusion.master) == normalize_account(seat.master)
+                and exclusion.instrument_root == root
+                and exclusion.follower.strip().casefold() == seat.follower.strip().casefold()
+                and exclusion.master != seat.master.strip()
+            ):
+                raise ValueError("exclusion identity mismatch: master spelling is not exact")
         if not root:
             raise ValueError(f"seat {seat.live_strategy_id} has blank instrument root")
         contract_value = current_contracts.get((seat.master.strip(), root))
         contract = _route_contract(contract_value, root, "authoritative current contract")
+        for exclusion in normalized_exclusions:
+            if (
+                exclusion.master == seat.master.strip()
+                and exclusion.instrument_root == root
+                and exclusion.follower.strip().casefold() == seat.follower.strip().casefold()
+                and exclusion.resolved_contract != contract
+            ):
+                raise ValueError("exclusion attestation is stale for the current contract")
         route = CopierRoute(
             seat.master.strip(), root, contract, seat.follower.strip(), seat.firm.strip(),
             seat.live_strategy_id, seat.pfa_id,
@@ -315,6 +338,16 @@ def plan_copier_state(
             if tab.master.strip() == route.master.strip()
             and symbol_root_from_copier_instrument(tab.instrument) == route.instrument_root
         ]
+        normalized_matching = [
+            tab for tab in tabs
+            if normalize_account(tab.master) == normalize_account(route.master)
+            and symbol_root_from_copier_instrument(tab.instrument) == route.instrument_root
+        ]
+        if not matching and normalized_matching:
+            diffs.append(CopierRouteDiff(
+                route, "identity_mismatch", "observed master spelling is a normalized near-miss", "manual_review",
+            ))
+            continue
         if len(matching) > 1:
             raise ValueError(f"ambiguous copier tabs for {route.key}")
         if not matching:
@@ -337,6 +370,33 @@ def plan_copier_state(
             diffs.append(CopierRouteDiff(route, "missing_follower", "follower is absent", "add_follower"))
         elif not followers[0].on:
             diffs.append(CopierRouteDiff(route, "follower_off", "exact follower is disarmed", "arm_follower"))
+    for exclusion in desired.exclusions:
+        matching = [
+            tab for tab in tabs
+            if tab.master.strip() == exclusion.master
+            and symbol_root_from_copier_instrument(tab.instrument) == exclusion.instrument_root
+            and _same_contract(tab.instrument, exclusion.resolved_contract)
+        ]
+        if len(matching) > 1:
+            raise ValueError(f"ambiguous excluded copier tabs for {_route_exclusion_key(exclusion)}")
+        if not matching:
+            near = [
+                tab for tab in tabs
+                if normalize_account(tab.master) == normalize_account(exclusion.master)
+                and symbol_root_from_copier_instrument(tab.instrument) == exclusion.instrument_root
+            ]
+            if near:
+                route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
+                                    exclusion.follower, "", "", "")
+                diffs.append(CopierRouteDiff(route, "identity_mismatch", "excluded master spelling is a normalized near-miss", "manual_review"))
+            continue
+        followers = [f for f in matching[0].followers if f.account.strip().casefold() == exclusion.follower.strip().casefold()]
+        if len(followers) > 1:
+            raise ValueError(f"ambiguous excluded followers for {_route_exclusion_key(exclusion)}")
+        if followers and followers[0].on:
+            route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
+                                exclusion.follower, "", "", "")
+            diffs.append(CopierRouteDiff(route, "excluded_route_armed", "deliberately excluded follower is armed", "disarm_follower"))
     return CopierStatePlan(tuple(diffs), desired.exclusions)
 
 
