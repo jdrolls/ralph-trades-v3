@@ -108,6 +108,33 @@ assert source.index("emit_canary_evaluation(") < source.index("# Issue #343")
 source = inspect.getsource(StrategyExecutor.execute_signal)
 assert "emit_canary_selfcheck" in source
 assert source.index("emit_canary_selfcheck") < source.index("signal.pop")
+
+# Execute the real dispatch wrapper: evidence enrichment and its failure must
+# both preserve the original order call, while live seats never gain a receipt.
+import asyncio
+from unittest.mock import patch
+import src.live.executor as executor_module
+async def exercise():
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor.feature_router = router
+    sent = []
+    async def send(strategy, signal, mode):
+        sent.append((strategy.id, signal, mode))
+    executor._send_order_now = send
+    payload = {"action": "Buy", "_candidate_decision_evidence": {"decision_fingerprint": "a" * 64}}
+    with patch.object(executor_module, "exercised_signal_context", return_value={"target_commit": "b" * 40}):
+        await executor.execute_signal(canary_seat, payload)
+    assert sent[-1][1]["_candidate_decision_evidence"]["_canary_exercise"]["target_commit"] == "b" * 40
+    payload = {"action": "Buy", "_candidate_decision_evidence": {}}
+    with patch.object(executor_module, "exercised_signal_context", side_effect=RuntimeError("evidence unavailable")):
+        await executor.execute_signal(canary_seat, payload)
+    assert sent[-1][1] is payload and "_canary_exercise" not in payload["_candidate_decision_evidence"]
+    payload = {"action": "Buy", "_candidate_decision_evidence": {}}
+    with patch.object(executor_module, "exercised_signal_context") as context:
+        await executor.execute_signal(real_seat, payload)
+        context.assert_not_called()
+    assert len(sent) == 3
+asyncio.run(exercise())
 '''
     result = subprocess.run(
         [sys.executable, "-c", script],

@@ -1,0 +1,116 @@
+"""Disposable Postgres integration; requires an explicit local test database."""
+import os
+from pathlib import Path
+import sys
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_canary_session_observations import inputs
+import canary_session_observations as producer
+from canary_rollout_common import canonical_json, insert_executor_event
+from canary_slo_verify import evaluate_slo
+
+URL = os.environ.get('CANARY_TEST_DATABASE_URL')
+pytestmark = pytest.mark.skipif(not URL, reason='explicit disposable Postgres URL required')
+
+
+@pytest.fixture
+def database():
+    url = make_url(URL)
+    assert url.host in {'127.0.0.1', 'localhost'} and url.database == 'canary_1097_test'
+    engine = create_engine(url, isolation_level='SERIALIZABLE')
+    schema = '''
+    DROP TABLE IF EXISTS executor_feature_flags, live_strategies, sim_accounts, live_orders, nt_executions, executor_canary_events, live_signal_decisions;
+    CREATE TABLE live_signal_decisions(id serial primary key, live_strategy_id int, candidate_time timestamp,
+      action text, signal_reason text, decision_fingerprint text, source_bars jsonb, source_window jsonb,
+      strategy_snapshot jsonb, candidate jsonb, captured_at timestamptz default now(),
+      UNIQUE(live_strategy_id,candidate_time,action,decision_fingerprint));
+    CREATE TABLE executor_feature_flags(feature_name text, phase text, target_commit text, updated_at timestamptz);
+    CREATE TABLE sim_accounts(id int primary key, broker_account_name text);
+    CREATE TABLE live_strategies(id int primary key, role text, executor_revision text, sim_account_id int);
+    CREATE TABLE live_orders(id int primary key, live_strategy_id int, effective_account text, contract_symbol text,
+      action text, quantity int, status text, decision_fingerprint text, created_at timestamp);
+    CREATE TABLE nt_executions(id int primary key, execution_id text, order_id text, account text, price numeric,
+      instrument text, side text, quantity int, nt_time timestamptz, classification text,
+      reconciled_at timestamptz, matched_order_id int);
+    CREATE TABLE executor_canary_events(id serial primary key, event_hash text unique, feature_name text, phase text,
+      live_strategy_id int, executor_revision text, detail jsonb, created_at timestamptz default now());
+    '''
+    data=inputs()
+    with engine.begin() as conn:
+        conn.execute(text(schema))
+        conn.execute(text('INSERT INTO executor_feature_flags VALUES (:feature_name,:phase,:target_commit,:updated_at)'),data['feature'])
+        conn.execute(text("INSERT INTO sim_accounts VALUES (1,'SimRalph-1'); INSERT INTO live_strategies VALUES (1,'bench','canary',1)"))
+        conn.execute(text('''INSERT INTO live_orders VALUES (:id,:live_strategy_id,:effective_account,:contract_symbol,
+            :action,:quantity,:status,:decision_fingerprint,:created_at)'''),data['orders'][0])
+        conn.execute(text('''INSERT INTO nt_executions VALUES (:id,:execution_id,:order_id,:account,:price,:instrument,:side,
+            :quantity,:nt_time,:classification,:reconciled_at,:matched_order_id)'''),data['fills'][0])
+        insert_executor_event(conn, data['signals'][0])
+        conn.execute(text('UPDATE executor_canary_events SET created_at=:stamp'),{'stamp':data['signals'][0]['created_at']})
+    yield engine, data
+    engine.dispose()
+
+
+def emit(engine, data, complete=True, run_id='first'):
+    with Session(engine) as db:
+        result=producer.emit_observations(db,target_date=data['session_date'], categories={'A_MATCH':[{'id':1}]},
+            strategies={1:data['strategy']}, audit_complete=complete, audit_run_id=run_id,
+            audit_source_commit=data['audit']['source_commit'], now=data['now'])
+        db.commit()
+        return result
+
+
+def test_sql_producer_is_idempotent_and_preserves_source_evidence(database):
+    engine,data=database
+    assert emit(engine,data)=={'inserted':1,'blocked':[]}
+    assert emit(engine,data,run_id='retry')=={'inserted':0,'blocked':[]}
+    with engine.connect() as conn:
+        details=conn.execute(text("SELECT detail FROM executor_canary_events WHERE detail->>'action'='canary_session_observation'")).scalars().all()
+    assert len(details)==1
+    assert details[0]['source_native_fills'][0]['execution_id']=='export-5'
+    assert details[0]['matched_real_fills']==1
+
+
+def test_later_degraded_audit_invalidates_old_green(database):
+    engine,data=database
+    assert emit(engine,data)['inserted']==1
+    assert emit(engine,data,complete=False)['blocked']
+    with engine.connect() as conn:
+        events=[dict(r) for r in conn.execute(text('SELECT * FROM executor_canary_events')).mappings()]
+    # No previous green may rescue the later explicitly invalid observation.
+    result=evaluate_slo({'feature':data['feature'], 'canary_seats':[
+        {'live_strategy_id':1,'role':'bench','executor_revision':'canary'}],
+        'events':events,'defects':[]}, now=data['now'])
+    assert result['result']=='inconclusive'
+    assert 'malformed_canary_observation' in result['reasons']
+
+
+def test_ambiguous_physical_fill_blocks_even_with_distinct_export_ids(database):
+    engine,data=database
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO nt_executions SELECT 6,'different-export-id',order_id,account,price,instrument,side,quantity,nt_time,classification,reconciled_at,matched_order_id FROM nt_executions WHERE id=5"))
+    assert emit(engine,data)['blocked']
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM executor_canary_events WHERE detail->>'action'='canary_session_observation'")).scalar()==0
+
+
+def test_canary_insert_failure_preserves_existing_candidate_receipt(database, caplog):
+    from src.live.signal_evidence import persist_candidate_decision_evidence
+    engine,data=database
+    detail=data['signals'][0]['detail']
+    evidence={
+        'live_strategy_id':1, 'decision_fingerprint':detail['decision_fingerprint'],
+        'candidate':{'candidate_time':data['signals'][0]['created_at'],'action':'Buy','reason':'entry_long'},
+        'source_bars':detail['source_bars'],'source_window':detail['source_window'],
+        'strategy_snapshot':detail['strategy_snapshot'],'_canary_exercise':detail,
+    }
+    with engine.begin() as conn:
+        conn.execute(text('DROP TABLE executor_canary_events'))
+    assert persist_candidate_decision_evidence(lambda:Session(engine), evidence)
+    with engine.connect() as conn:
+        assert conn.execute(text('SELECT count(*) FROM live_signal_decisions')).scalar()==1
+    assert 'canary_signal_evidence_persist_failed' in caplog.text

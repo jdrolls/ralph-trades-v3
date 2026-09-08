@@ -25,6 +25,7 @@ import pandas as pd
 from src.database.connection import get_db
 from src.database.models import Winner, Instrument
 from src.live.feature_router import FeatureRouter, feature_enabled
+from src.live.canary_signal_evidence import exercised_signal_context
 from src.live.signal_evidence import (
     build_candidate_decision_evidence,
     persist_candidate_decision_evidence,
@@ -4542,7 +4543,14 @@ class StrategyExecutor:
         """
         # #1097 demonstration feature: log-only, no mutation or order-path
         # branch. Every future changed behavior must use the same router API.
-        emit_canary_selfcheck(getattr(self, "feature_router", None), strategy)
+        if emit_canary_selfcheck(getattr(self, "feature_router", None), strategy):
+            try:
+                context = exercised_signal_context(strategy)
+                evidence = signal.get("_candidate_decision_evidence")
+                if context is not None and isinstance(evidence, dict):
+                    evidence["_canary_exercise"] = context
+            except Exception as exc:
+                log.error("canary_signal_evidence_failed: strategy_id=%s error=%s", strategy.id, exc)
 
         # V4.1.12: Record signal bar time for deduplication BEFORE placing order.
         # This prevents re-entry on the same signal bar if the SL exits in seconds.

@@ -219,6 +219,15 @@ def persist_candidate_decision_evidence(
                 "strategy_snapshot": _canonical_json(evidence["strategy_snapshot"]),
                 "candidate": _canonical_json(evidence["candidate"]),
             })
+            if evidence.get("_canary_exercise") is not None:
+                try:
+                    # A missing canary migration must not discard the existing
+                    # candidate receipt. Missing canary proof still blocks SLOs.
+                    with session.begin_nested():
+                        from src.live.canary_signal_evidence import persist_signal_context
+                        persist_signal_context(session, evidence)
+                except Exception as exc:
+                    logger.error("canary_signal_evidence_persist_failed: %s", exc)
             try:
                 # SAVEPOINT isolation matters: a lock timeout or other purge
                 # failure must not abort the receipt INSERT's outer transaction.
