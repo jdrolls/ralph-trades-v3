@@ -109,4 +109,21 @@ actual_privileges="$(admin -tAq -c "SELECT concat_ws(',',has_table_privilege('$R
 # concat_ws otherwise renders bools t/f.
 expect_privileges='true,false,false,false,false,false,true,false,false,false,false,false,false,true,false,false,false,false'
 if [ "$actual_privileges" != "$expect_privileges" ]; then fail "privileges expected '$expect_privileges' — got '$actual_privileges'"; fi
+# Exercise the actual producer SQL with the INSERT-only login, including retry.
+# Direct INSERT fixtures above cannot detect conflict-inference SELECT requirements.
+PORT="$(docker port "$C" 5432/tcp | sed 's/.*://')"
+PYTHONPATH="$ROOT/scripts" \
+CAMPAIGN_REVERSE_CHECK_WRITER_HOST=127.0.0.1 \
+CAMPAIGN_REVERSE_CHECK_WRITER_PORT="$PORT" \
+CAMPAIGN_REVERSE_CHECK_WRITER_DB="$DB" \
+CAMPAIGN_REVERSE_CHECK_WRITER_USER="$PRODUCER" \
+CAMPAIGN_REVERSE_CHECK_WRITER_PASSWORD="$PRODUCER_PW" \
+python3 - <<'PYTEST'
+from campaign_reverse_checks import append_receipt
+payload = {"fixture": "restricted-writer-real-producer"}
+first = append_receipt("healthy", None, [], payload)
+assert append_receipt("healthy", None, [], payload) == first
+PYTEST
+actual_rows="$(admin -tAq -c "SELECT count(*) FROM evidence_velocity_campaign_reverse_check_results WHERE payload->>'fixture'='restricted-writer-real-producer'")"
+if [ "$actual_rows" != 1 ]; then fail "real producer retry created $actual_rows receipts, expected 1"; fi
 echo 'PASS: #1100 campaign reverse-check receipt migration contract'

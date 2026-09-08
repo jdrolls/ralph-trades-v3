@@ -902,10 +902,12 @@ def append_receipt(
                "payload": receipt_payload, "producer_version": PRODUCER_VERSION}
     receipt_hash = "sha256:" + hashlib.sha256(canonical_json(receipt).encode()).hexdigest()
     env, command = database_connection("WRITER")
+    # Omitting conflict inference avoids SELECT privilege on receipt_hash. The
+    # producer owns neither IDs nor sequence state; retries conflict on the hash.
     query = """INSERT INTO evidence_velocity_campaign_reverse_check_results
       (receipt_hash,status,plan_id,checks,payload,producer_version)
       VALUES (:'receipt_hash',:'status',NULLIF(:'plan_id','')::bigint,:'checks'::jsonb,:'payload'::jsonb,:'producer_version')
-      ON CONFLICT (receipt_hash) DO NOTHING;"""
+      ON CONFLICT DO NOTHING;"""
     command[2:2] = ["-q"]
     command.extend([
         "-v", f"receipt_hash={receipt_hash}", "-v", f"status={status}", "-v", f"plan_id={plan_id or ''}",
