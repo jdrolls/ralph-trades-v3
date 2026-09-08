@@ -148,6 +148,7 @@ class Run(Base):
     phase3_score: Mapped[Optional[float]] = mapped_column(Float)
     optimization_score: Mapped[Optional[float]] = mapped_column(Float)
     dsr_confidence: Mapped[Optional[float]] = mapped_column(Float)
+    metric_version: Mapped[Optional[str]] = mapped_column(String)  # session-return-v1 contract tag; NULL = legacy pre-#1712 scores
     phase_weights: Mapped[Optional[dict]] = mapped_column(JSONB)
 
     # V3.4 Additional Apex metrics for scoring
@@ -269,6 +270,7 @@ class Winner(Base):
     net_profit: Mapped[Optional[float]] = mapped_column(Float)
     sharpe_ratio: Mapped[Optional[float]] = mapped_column(Float)
     deflated_sharpe: Mapped[Optional[float]] = mapped_column(Float)
+    metric_version: Mapped[Optional[str]] = mapped_column(String)  # session-return-v1 contract tag; NULL = legacy pre-#1712 scores
     trials_at_discovery: Mapped[Optional[int]] = mapped_column(Integer)
 
     # Apex Metrics

@@ -87,6 +87,7 @@ router.get('/api/leaderboard', async (c) => {
   const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
   const status = c.req.query('status'); // refinement_status filter (pending, refining, refined)
   const winnerMode = c.req.query('mode'); // V5.1: 'eval' or 'pa'
+  const metricVersion = c.req.query('metric_version');
   const includeLegacy = c.req.query('include_legacy') === 'true';
   const sort = c.req.query('sort') || 'optimization_score';
   const order = c.req.query('order') || 'desc';
@@ -181,6 +182,7 @@ router.get('/api/leaderboard', async (c) => {
           w.name,
           w.net_profit,
           w.sharpe_ratio,
+          w.metric_version AS winner_metric_version,
           w.apex_phase,
           w.apex_pass_rate,
           COALESCE(w.refinement_status, 'pending') as refinement_status,
@@ -192,6 +194,7 @@ router.get('/api/leaderboard', async (c) => {
           r.total_trades,
           r.backtest_start,
           r.backtest_end,
+          r.metric_version AS run_metric_version,
           COALESCE(w.base_timeframe, r.base_timeframe, '1m') as base_timeframe,
           COALESCE(w.required_timeframes, r.required_timeframes, ARRAY['1m']) as required_timeframes,
           COALESCE(w.trades_per_tradeable_day, 
@@ -236,6 +239,7 @@ router.get('/api/leaderboard', async (c) => {
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
         ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
         ${winnerMode ? `AND w.winner_mode = '${winnerMode.replace(/'/g, "''")}'` : ''}
+        ${metricVersion ? `AND w.metric_version = '${metricVersion.replace(/'/g, "''")}'` : ''}
         ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
         ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
         ${minScore !== null ? `AND r.apex_potential_score >= ${minScore}` : ''}
@@ -265,11 +269,13 @@ router.get('/api/leaderboard', async (c) => {
           w.apex_pass_rate,
           r.apex_potential_score,
           w.net_profit,
+          w.metric_version AS winner_metric_version,
           r.max_drawdown,
           r.profit_factor,
           r.total_trades,
           r.backtest_start,
           r.backtest_end,
+          r.metric_version AS run_metric_version,
           COALESCE(w.trades_per_tradeable_day,
             CASE 
               WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
@@ -290,6 +296,7 @@ router.get('/api/leaderboard', async (c) => {
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
         ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
         ${winnerMode ? `AND w.winner_mode = '${winnerMode.replace(/'/g, "''")}'` : ''}
+        ${metricVersion ? `AND w.metric_version = '${metricVersion.replace(/'/g, "''")}'` : ''}
         ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
         ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
         ${minScore !== null ? `AND r.apex_potential_score >= ${minScore}` : ''}
