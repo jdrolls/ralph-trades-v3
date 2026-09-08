@@ -11,14 +11,25 @@ import re
 import sys
 import tempfile
 import time
+from ctypes import wintypes
 
 FREE, AGENT_OWNED, HUMAN_OWNED = "FREE", "AGENT_OWNED", "HUMAN_OWNED"
 STATES = {FREE, AGENT_OWNED, HUMAN_OWNED}
 DEFAULT_ROOT = pathlib.Path(os.environ.get("PROGRAMDATA", tempfile.gettempdir())) / "RalphSharedConsole"
 OWNER_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
+CONTROL_CENTER_TITLE_RE = re.compile(r"\AControl Center(?:\s+-\s+\S.*)?\Z")
 
 class ProbeError(RuntimeError): pass
 class LeaseError(RuntimeError): pass
+
+
+def _is_control_center_window(title, class_name, process_basename):
+    """Accept only a real NinjaTrader-owned Control Center window."""
+    del class_name  # WPF class names are version-dependent; retain for evidence.
+    return (isinstance(process_basename, str)
+            and process_basename.casefold() == "ninjatrader.exe"
+            and isinstance(title, str)
+            and bool(CONTROL_CENTER_TITLE_RE.fullmatch(title)))
 
 
 def _windows_reparse_point(path):
@@ -65,6 +76,26 @@ class WindowsProbe:
             if protocol == 2: return True
         return False
 
+    @staticmethod
+    def _process_basename(kernel, pid):
+        """Resolve a process image name without trusting window text/class."""
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle: return None
+        try:
+            image = ctypes.create_unicode_buffer(32768)
+            length = ctypes.c_uint32(len(image))
+            if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+                return None
+            return image.value.rsplit("\\", 1)[-1]
+        finally:
+            kernel.CloseHandle(handle)
+
     def console_ready(self):
         """Prove this monitor is in the active VPS virtual console, RDP is inactive, and Control Center shares that session."""
         if os.name != "nt": raise ProbeError("virtual-console readiness probe is only available on Windows")
@@ -84,8 +115,8 @@ class WindowsProbe:
             if not kernel.ProcessIdToSessionId(pid.value, ctypes.byref(window_session)) or window_session.value != active: return True
             title, klass = ctypes.create_unicode_buffer(512), ctypes.create_unicode_buffer(256)
             user.GetWindowTextW(hwnd, title, len(title)); user.GetClassNameW(hwnd, klass, len(klass))
-            text, class_name = title.value.lower(), klass.value.lower()
-            if ("ninjatrader" in text and "control center" in text) or ("ninjatrader" in class_name and "controlcenter" in class_name): found.append(True)
+            process_basename = self._process_basename(kernel, pid.value)
+            if _is_control_center_window(title.value, klass.value, process_basename): found.append(True)
             return True
         if not user.EnumWindows(CALLBACK(visit), None): raise ProbeError("EnumWindows failed")
         return bool(found)

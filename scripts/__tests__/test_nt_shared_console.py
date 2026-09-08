@@ -3,7 +3,7 @@ import pytest
 sys.path.insert(0,str(pathlib.Path(__file__).parents[1]/"ninjatrader-console"))
 import nt_ui_lease
 import record_computer_use
-from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED
+from nt_ui_lease import LeaseStore,LeaseError,FREE,AGENT_OWNED,HUMAN_OWNED,_is_control_center_window
 from record_computer_use import ComputerUseRecorder,RecordingError,RETENTION_DAYS
 class Probe:
  def __init__(self): self.human=self.rdp=False; self.ready=True; self.monitor_in_active_console=True; self.fail=False
@@ -141,6 +141,13 @@ def test_vps_virtual_console_topology_is_explicit_and_has_no_legacy_wording():
  assert "macos or iphone rustdesk client" in text
  assert "wtsgetactiveconsolesessionid" in text and "monitor_session" in text
  assert "physical" + "-console" not in text and "physical" + " console" not in text
+
+def test_recorded_control_center_window_requires_ninjatrader_owner_and_anchored_title():
+ actual={"title":"Control Center - Accounts","class_name":"HwndWrapper[NinjaTrader.exe;UI thread 0;740aa23d-35de-4819-9c6f-ac66e738abda]","process_basename":"NinjaTrader.exe"}
+ assert _is_control_center_window(**actual)
+ assert not _is_control_center_window("Control Center - Accounts",actual["class_name"],"explorer.exe")
+ assert not _is_control_center_window("Control Center spoof",actual["class_name"],"NinjaTrader.exe")
+ assert not _is_control_center_window("Accounts - Control Center",actual["class_name"],"NinjaTrader.exe")
 
 def test_runbook_stages_reviewed_artifacts_without_windows_github_access_and_prompts_for_secrets():
  root=pathlib.Path(__file__).parents[2]
