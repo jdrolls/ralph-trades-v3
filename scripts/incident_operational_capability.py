@@ -322,6 +322,13 @@ class DurableIntentStore(Protocol):
         """Append a receipt only for the exact durable execution claim."""
 
 
+class CopierObservationStore(Protocol):
+    """Durable observer binding required before a copier writer can run."""
+
+    def claim(self, binding: Any, execution_claim_id: uuid.UUID, owner_id: str) -> None:
+        """Atomically claim the exact observation for the exact capability claim."""
+
+
 class RiskGate(Protocol):
     """Trusted live-state verifier for risk, position, and kill-switch evidence."""
 
@@ -416,6 +423,8 @@ def execute_typed_capability(
     intent_store: DurableIntentStore,
     risk_gate: RiskGate | None = None,
     executor: TypedOperationalExecutor | None = None,
+    copier_observation_store: CopierObservationStore | None = None,
+    copier_observation: Any | None = None,
     now: datetime | None = None,
 ) -> ExecutionReceipt:
     """Validate one action and return a typed receipt.
@@ -453,6 +462,11 @@ def execute_typed_capability(
     # not consume an intent. A reviewed adapter must be installed first.
     if executor is None or isinstance(executor, UnavailableOperationalExecutor):
         return _receipt(request, CapabilityResult.UNAVAILABLE)
+    if request.operation is CapabilityOperation.COPIER_REPAIR and (
+        copier_observation_store is None or copier_observation is None
+        or not hasattr(copier_observation_store, "claim")
+    ):
+        return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.PREREQUISITE_INCOMPLETE)
 
     # Re-read trusted risk and durable predecessor evidence immediately before
     # consuming the one-shot intent. The store's guarded routine repeats the
@@ -519,6 +533,16 @@ def execute_typed_capability(
         return _abort_consumed_intent(
             intent_store, request, CapabilityDenial.EXECUTION_FENCE_FAILED,
         )
+
+    if request.operation is CapabilityOperation.COPIER_REPAIR:
+        try:
+            copier_observation_store.claim(
+                copier_observation, execution_claim_id, request.owner_id,
+            )
+        except Exception:
+            return _abort_consumed_intent(
+                intent_store, request, CapabilityDenial.PRECONDITION_EVIDENCE_INVALID,
+            )
 
     # The reviewed executor contract is synchronous and cancellation-safe. Its
     # own transport/UI deadline must complete before returning; detached work is
