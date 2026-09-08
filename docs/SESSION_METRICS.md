@@ -44,3 +44,12 @@ Input schema:
 `evaluated_bars` is optional, but omitting it cannot establish flat-session inclusion or DSR eligibility. The output records versioned old and new metrics, both rankings, and `ranking_changed`. The entrypoint opens no database connection, authenticates nowhere, and performs no network operation.
 
 No private historical export is included in source, fixtures, or this document. A coordinator must execute the replay against the supplied representative historical export, retain the output artifact, and review ranking changes before allocation changes. That operational replay remains required evidence; unit fixtures are not historical-impact proof.
+
+## Consumer boundaries
+
+`runs.metric_version` and `winners.metric_version` carry the metric contract tag.
+`NULL` means legacy scores computed with the old per-trade convention.
+The leaderboard surfaces them as `winner_metric_version` and `run_metric_version`,
+and `/api/leaderboard` accepts a `metric_version` filter (matches the winner tag).
+`/api/live/winners-available` surfaces `metric_version`. Never rank or compare
+scores across versions without separating them first.
