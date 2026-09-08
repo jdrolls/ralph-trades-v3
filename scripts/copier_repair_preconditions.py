@@ -399,17 +399,6 @@ def bind_copier_repair_precondition(
     exclusion_age = (now_utc - attested_at).total_seconds()
     if exclusion_age < 0 or exclusion_age > _MAX_EXCLUSION_AGE_SECONDS:
         raise ValueError("exclusion attestation is stale")
-    if not hasattr(observer_verifier, "verify"):
-        raise ValueError("authenticated observer verifier is required")
-    try:
-        verified = observer_verifier.verify(
-            copier_id=copier_id.strip(), observation=observation, tabs=tuple(tabs),
-            durable_intent_id=durable_intent_id.strip(),
-        )
-    except Exception as exc:
-        raise ValueError("authenticated observer receipt verification failed") from exc
-    if type(verified) is not bool or verified is not True:
-        raise ValueError("authenticated observer receipt verification failed")
     recomputed_plan = _recompute_plan(desired, tabs)
     if plan_digest(plan) != plan_digest(recomputed_plan):
         raise ValueError("repair plan does not match observed topology")
@@ -422,6 +411,17 @@ def bind_copier_repair_precondition(
         raise ValueError("desired exclusions do not match attestation")
     if type(plan) is not CopierStatePlan or plan.excluded != desired.exclusions:
         raise ValueError("repair plan exclusions do not match desired state")
+    if not hasattr(observer_verifier, "verify"):
+        raise ValueError("authenticated observer verifier is required")
+    try:
+        verified = observer_verifier.verify(
+            copier_id=copier_id.strip(), observation=observation, tabs=tuple(tabs),
+            durable_intent_id=durable_intent_id.strip(),
+        )
+    except Exception as exc:
+        raise ValueError("authenticated observer receipt verification failed") from exc
+    if type(verified) is not bool or verified is not True:
+        raise ValueError("authenticated observer receipt verification failed")
     for digest in (desired_digest, exclusion_digest, repair_digest):
         if not _HEX.fullmatch(digest):
             raise ValueError("computed copier evidence digest is malformed")
