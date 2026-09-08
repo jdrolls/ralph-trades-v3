@@ -132,7 +132,11 @@ def observe(*, root, claim_id, duration=60):
         # Revoke the current acknowledgement on every exit. Already relayed
         # copies expire within two seconds and cannot authorize another claim.
         write_fixed(root, "attendance.json", canonical(seal({"revoked": True, "observer_run_id": run_id}, observer_key, purpose="attendance")))
-        manifest = {"observer_run_id": run_id, "claim_id": claim_id, "mode": "attended_rdp", "scrub_verdict": "clean" if clean else "not_clean", "frames": entries}
+        frames = canonical(entries)
+        (records / "frames.json").write_bytes(frames)
+        # The signed manifest stays bounded even for long capture sequences;
+        # its digest binds the complete private frame/OCR coverage index.
+        manifest = {"observer_run_id": run_id, "claim_id": claim_id, "mode": "attended_rdp", "scrub_verdict": "clean" if clean else "not_clean", "frame_count": len(entries), "frames_sha256": hashlib.sha256(frames).hexdigest()}
         (records / "manifest.json").write_bytes(canonical(seal(manifest, observer_key, purpose="capture_manifest")))
     return {"observer_run_id": run_id, "scrub_verdict": "clean" if clean else "not_clean", "frame_count": len(entries)}
 
