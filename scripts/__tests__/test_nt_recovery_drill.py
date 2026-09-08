@@ -15,6 +15,7 @@ import nt_recovery_drill
 class FakeLease:
     def __init__(self, states):
         self.states = iter(states)
+        self.probe = SimpleNamespace(human_input_fresh=lambda: True, rdp_active=lambda: False)
 
     def status(self):
         return next(self.states)
@@ -46,6 +47,17 @@ def test_reacquisition_is_required_to_fail():
     assert_reacquisition_refused(RefusingRecorder(), "incident", "retry")
 
 
+def test_unexpected_reacquisition_is_a_failure():
+    class SuccessfulRecorder:
+        def session(self, *_args, **_kwargs):
+            class Session:
+                def __enter__(self): return self
+                def __exit__(self, *_args): return False
+            return Session()
+    with pytest.raises(LeaseError, match="unexpectedly succeeded"):
+        assert_reacquisition_refused(SuccessfulRecorder(), "incident", "retry")
+
+
 def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monkeypatch):
     class Image:
         def save(self, path, format=None):
@@ -56,7 +68,9 @@ def test_capture_is_continuous_and_liveness_tracks_capture_thread(tmp_path, monk
         def descendants(self): return []
     monkeypatch.setattr(nt_recovery_drill, "ImageGrab", SimpleNamespace(grab=lambda **_: Image()))
     monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: SimpleNamespace(windows=lambda: [Window()])))
-    handle = nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "capture.capture")
+    monkeypatch.setitem(sys.modules, "comtypes", SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None))
+    (tmp_path / "recordings").mkdir()
+    handle = nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "recordings" / "capture.capture")
     time.sleep(.18)
     assert handle.is_alive() and len(handle.frames) >= 2
     handle.stop()
@@ -72,5 +86,7 @@ def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
         def descendants(self): return []
     monkeypatch.setattr(nt_recovery_drill, "ImageGrab", SimpleNamespace(grab=lambda **_: Image()))
     monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: SimpleNamespace(windows=lambda: [Window()])))
+    monkeypatch.setitem(sys.modules, "comtypes", SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None))
+    (tmp_path / "recordings").mkdir()
     with pytest.raises(Exception, match="desktop screenshot capture failed"):
-        nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "capture.capture")
+        nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "recordings" / "capture.capture")

@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Callable
 
-from nt_ui_lease import HUMAN_OWNED, LeaseError, LeaseStore
+from nt_ui_lease import DEFAULT_ROOT, HUMAN_OWNED, LeaseError, LeaseStore, _windows_reparse_point
 from record_computer_use import ComputerUseRecorder, RecordingError
 
 try:
@@ -39,7 +39,7 @@ class ScreenshotCapture:
     a failed drill.
     """
 
-    def __init__(self, interval: float = 1.0):
+    def __init__(self, interval: float = 1.0, stimulus: str = "rustdesk"):
         if ImageGrab is None:
             raise RecordingError("Pillow is required for the Windows screenshot backend")
         try:
@@ -48,14 +48,17 @@ class ScreenshotCapture:
             raise RecordingError("pywinauto is required for Windows UI text coverage") from exc
         if not 0.1 <= interval <= 5:
             raise RecordingError("capture interval must be 0.1..5 seconds")
+        if stimulus not in ("rustdesk", "rdp"):
+            raise RecordingError("unsupported takeover stimulus")
+        self.stimulus = stimulus
         self.interval = interval
 
     def start(self, path: pathlib.Path):
-        return _ScreenshotHandle(path, self.interval)
+        return _ScreenshotHandle(path, self.interval, self.stimulus)
 
 
 class _ScreenshotHandle:
-    def __init__(self, path: pathlib.Path, interval: float):
+    def __init__(self, path: pathlib.Path, interval: float, stimulus: str = "rustdesk"):
         self.path, self.interval = path, interval
         self._alive = True
         self._error: Exception | None = None
@@ -64,7 +67,23 @@ class _ScreenshotHandle:
             raise RecordingError("capture frame directory already exists")
         self.frames_dir.mkdir()
         self.frames: list[pathlib.Path] = []
-        self.text_frames: list[str] = []
+        artifacts_root = path.parent.parent / "artifacts"
+        artifact_root = artifacts_root / path.stem
+        for directory in (artifacts_root, artifact_root):
+            if _windows_reparse_point(directory) or directory.is_symlink():
+                raise RecordingError("artifact directory is unsafe")
+        artifacts_root.mkdir(exist_ok=True)
+        if artifact_root.exists():
+            raise RecordingError("artifact session directory already exists")
+        artifact_root.mkdir()
+        self.metadata_path = artifact_root / "metadata.json"
+        self.logs_path = artifact_root / "lease.log"
+        self.text_path = artifact_root / "ui-text.txt"
+        self.metadata_path.write_text(json.dumps({"drill": "1631", "session_id": path.stem, "stimulus": stimulus}, sort_keys=True), encoding="utf-8")
+        self.logs_path.write_text("awaiting authenticated input; no UI action issued\n", encoding="utf-8")
+        self.text_path.touch()
+        self._frame_lock = threading.Lock()
+        self._last_success = time.monotonic()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._frame_count = 0
@@ -81,8 +100,10 @@ class _ScreenshotHandle:
         text = self._capture_ui_text()
         if SENSITIVE.search(text):
             raise RecordingError("UI text secret detector matched raw desktop text")
-        frame = self.frames_dir / (f"{self._frame_count:06d}.png")
-        temporary = self.frames_dir / (f".{self._frame_count:06d}.tmp")
+        with self._frame_lock:
+            frame_number = self._frame_count
+        frame = self.frames_dir / (f"{frame_number:06d}.png")
+        temporary = self.frames_dir / (f".{frame_number:06d}.tmp")
         image.save(temporary, format="PNG")
         os.replace(temporary, frame)
         # The .capture file is a bounded, append-only frame archive.  Each
@@ -92,27 +113,36 @@ class _ScreenshotHandle:
         with self.path.open("ab") as archive:
             archive.write(len(payload).to_bytes(8, "big"))
             archive.write(payload)
-        self.frames.append(frame)
-        self.text_frames.append(text)
-        self._frame_count += 1
+        with self._frame_lock:
+            with self.text_path.open("a", encoding="utf-8") as text_file:
+                text_file.write(text)
+                text_file.flush()
+            self.frames.append(frame)
+            self._frame_count += 1
+            self._last_success = time.monotonic()
 
     @staticmethod
     def _capture_ui_text() -> str:
         # UI Automation is the provisioned Windows-native text backend.  It
         # reports actual visible controls; there is no placeholder text path.
-        from pywinauto import Desktop
-        values = []
-        for window in Desktop(backend="uia").windows():
-            if not window.is_visible():
-                continue
-            values.append(window.window_text())
-            for child in window.descendants():
-                if child.is_visible():
-                    values.append(child.window_text())
-        text = "\n".join(value.strip() for value in values if isinstance(value, str) and value.strip())
-        if not text.strip():
-            raise RecordingError("Windows UI text coverage is empty")
-        return text + "\n"
+        import comtypes
+        comtypes.CoInitialize()
+        try:
+            from pywinauto import Desktop
+            values = []
+            for window in Desktop(backend="uia").windows():
+                if not window.is_visible():
+                    continue
+                values.append(window.window_text())
+                for child in window.descendants():
+                    if child.is_visible():
+                        values.append(child.window_text())
+            text = "\n".join(value.strip() for value in values if isinstance(value, str) and value.strip())
+            if not text.strip():
+                raise RecordingError("Windows UI text coverage is empty")
+            return text + "\n"
+        finally:
+            comtypes.CoUninitialize()
 
     def _capture_loop(self):
         while not self._stop.wait(self.interval):
@@ -124,8 +154,11 @@ class _ScreenshotHandle:
                 return
 
     def is_alive(self):
-        return bool(self._alive and self._thread is not None and self._thread.is_alive()
-                    and self.frames and self.path.is_file() and self.path.stat().st_size > 0)
+        with self._frame_lock:
+            fresh = time.monotonic() - self._last_success <= max(1.0, self.interval * 3)
+            frame_count = len(self.frames)
+        return bool(self._alive and self._error is None and self._thread is not None and self._thread.is_alive()
+                    and fresh and frame_count and self.path.is_file() and self.path.stat().st_size > 0)
 
     def stop(self):
         self._stop.set()
@@ -133,13 +166,18 @@ class _ScreenshotHandle:
             self._thread.join(timeout=max(1.0, self.interval * 2))
             if self._thread.is_alive():
                 self._alive = False
+                raise RecordingError("desktop capture worker did not stop")
+        failure = self._error
         self._alive = False
+        if failure is not None:
+            raise RecordingError("desktop capture worker failed") from failure
 
 
 def wait_for_human_takeover(
     lease: LeaseStore,
     timeout: float,
     poll_interval: float = 0.1,
+    stimulus: str = "rustdesk",
     sleep: Callable[[float], None] = time.sleep,
 ):
     """Wait only for the monitor/real input probe to persist HUMAN_OWNED."""
@@ -147,34 +185,40 @@ def wait_for_human_takeover(
         raise ValueError("timeout must be 1..300 seconds")
     if not 0.05 <= poll_interval <= 5:
         raise ValueError("poll interval must be 0.05..5 seconds")
+    if stimulus not in ("rustdesk", "rdp"):
+        raise ValueError("unsupported takeover stimulus")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = lease.status()
-        if state.get("state") == HUMAN_OWNED:
+        try:
+            fresh_input = bool(lease.probe.human_input_fresh())
+            rdp_active = bool(lease.probe.rdp_active())
+        except Exception as exc:
+            raise LeaseError("input takeover probe failed") from exc
+        valid_stimulus = (fresh_input and not rdp_active) if stimulus == "rustdesk" else (rdp_active and state.get("rdp_latched") is True)
+        if state.get("state") == HUMAN_OWNED and valid_stimulus:
             # A second read proves the persisted state, rather than a single
             # transient probe result from the caller.
             persisted = lease.status()
-            if persisted.get("state") == HUMAN_OWNED:
+            try:
+                second_fresh = bool(lease.probe.human_input_fresh())
+                second_rdp = bool(lease.probe.rdp_active())
+            except Exception as exc:
+                raise LeaseError("input takeover probe failed") from exc
+            second_valid = (second_fresh and not second_rdp) if stimulus == "rustdesk" else (second_rdp and persisted.get("rdp_latched") is True)
+            if persisted.get("state") == HUMAN_OWNED and second_valid:
                 return persisted
         sleep(poll_interval)
     raise LeaseError("timed out waiting for authenticated RustDesk input takeover")
 
 
-def _artifacts(root: pathlib.Path, capture: _ScreenshotHandle, session_id: str):
-    artifact_root = root / "artifacts" / session_id
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    metadata = artifact_root / "metadata.json"
-    logs = artifact_root / "lease.log"
-    ocr = artifact_root / "ocr.txt"
-    metadata.write_text(json.dumps({"drill": "1631", "session_id": session_id}, sort_keys=True), encoding="utf-8")
-    logs.write_text("awaiting authenticated human input; no UI action issued\n", encoding="utf-8")
-    if not capture.frames or len(capture.frames) != len(capture.text_frames):
-        raise RecordingError("capture/text coverage frame counts do not match")
-    ocr_text = "".join(capture.text_frames)
-    if not ocr_text.strip():
-        raise RecordingError("OCR produced empty coverage")
-    ocr.write_text(ocr_text, encoding="utf-8")
-    return {"metadata": [metadata], "logs": [logs], "ocr_text": [ocr]}
+def _artifacts(_root: pathlib.Path, capture: _ScreenshotHandle, _session_id: str):
+    paths = (capture.metadata_path, capture.logs_path, capture.text_path)
+    if any(_windows_reparse_point(path) or path.is_symlink() or not path.is_file() for path in paths):
+        raise RecordingError("immutable evidence artifact is unsafe or missing")
+    if not capture.frames or not capture.text_path.read_text(encoding="utf-8").strip():
+        raise RecordingError("capture produced empty text coverage")
+    return {"metadata": [capture.metadata_path], "logs": [capture.logs_path], "ocr_text": [capture.text_path]}
 
 
 def assert_console_ready(lease: LeaseStore):
@@ -185,6 +229,24 @@ def assert_console_ready(lease: LeaseStore):
         raise
     except Exception as exc:
         raise LeaseError("console readiness gate failed") from exc
+
+
+def assert_protected_root(args):
+    expected_raw = pathlib.Path(DEFAULT_ROOT)
+    candidates = (expected_raw, pathlib.Path(args.lease_root), pathlib.Path(args.evidence_root))
+    for candidate in candidates:
+        current = candidate
+        while True:
+            if _windows_reparse_point(current) or current.is_symlink():
+                raise RecordingError("provisioned RalphSharedConsole root is unsafe")
+            if current == current.parent:
+                break
+            current = current.parent
+    expected = pathlib.Path(os.path.abspath(expected_raw))
+    if any(pathlib.Path(os.path.abspath(candidate)) != expected for candidate in candidates[1:]):
+        raise RecordingError("drill roots must be the provisioned RalphSharedConsole root")
+    if not expected.is_dir():
+        raise RecordingError("provisioned RalphSharedConsole root is unavailable or unsafe")
 
 
 def assert_reacquisition_refused(recorder: ComputerUseRecorder, incident_id: str, session_id: str):
@@ -202,9 +264,18 @@ def assert_reacquisition_refused(recorder: ComputerUseRecorder, incident_id: str
     raise LeaseError("lease reacquisition unexpectedly succeeded")
 
 
+def assert_takeover_action_denied(session):
+    try:
+        session.action(lambda: None)
+    except RecordingError:
+        return
+    raise LeaseError("broker allowed an action after human takeover")
+
+
 def run(args) -> int:
     if sys.platform != "win32":
         raise RecordingError("the live drill must run in the active Windows console session")
+    assert_protected_root(args)
     root = pathlib.Path(args.evidence_root)
     lease = LeaseStore(args.lease_root)
     time.sleep(args.settle)
@@ -212,7 +283,7 @@ def run(args) -> int:
     current = lease.status()
     if current.get("state") != "FREE" or current.get("rdp_latched"):
         raise LeaseError("lease is not free after console readiness gate")
-    capture_backend = ScreenshotCapture(args.capture_interval)
+    capture_backend = ScreenshotCapture(args.capture_interval, args.stimulus)
     recorder = ComputerUseRecorder(root, lease, capture_backend, secret_patterns=[SENSITIVE.pattern])
     capture_handle: list[_ScreenshotHandle] = []
     def artifacts():
@@ -220,33 +291,51 @@ def run(args) -> int:
             raise RecordingError("capture handle unavailable")
         return _artifacts(root, capture_handle[0], args.session_id)
     session = recorder.session(args.incident_id, args.session_id, artifacts, True, heartbeat_interval=args.heartbeat)
-    session.__enter__()
-    capture_handle.append(session._session["handle"])
-    print(json.dumps({"phase": "AGENT_OWNED_WAIT", "session_id": args.session_id}, sort_keys=True), flush=True)
-    takeover = wait_for_human_takeover(lease, args.timeout, args.poll_interval)
-    # Make the observed takeover part of the broker's final verdict even if
-    # the heartbeat thread has not yet reached its next tick.
-    session._remember_failure(LeaseError("human takeover detected"))
-    print(json.dumps({"phase": "HUMAN_OWNED", "generation": takeover["generation"]}, sort_keys=True), flush=True)
-    assert_reacquisition_refused(recorder, args.incident_id, args.session_id + "-reacquire")
-    print(json.dumps({"phase": "REACQUIRE_REFUSED"}, sort_keys=True), flush=True)
+    body_error = finish_error = None
+    expected_takeover = denied = False
     try:
-        session.finish()
-    except RecordingError:
-        # A lease takeover is the expected negative result.  Any artifact,
-        # capture, or scrub failure remains a hard failure.
+        session.__enter__()
+        capture_handle.append(session._session["handle"])
+        print(json.dumps({"phase": "AGENT_OWNED_WAIT", "session_id": args.session_id}, sort_keys=True), flush=True)
+        takeover = wait_for_human_takeover(lease, args.timeout, args.poll_interval, args.stimulus)
+        expected_takeover = True
+        print(json.dumps({"phase": "HUMAN_OWNED", "generation": takeover["generation"]}, sort_keys=True), flush=True)
+        assert_takeover_action_denied(session)
+        denied = True
+        assert_reacquisition_refused(recorder, args.incident_id, args.session_id + "-reacquire")
+        print(json.dumps({"phase": "REACQUIRE_REFUSED"}, sort_keys=True), flush=True)
+    except BaseException as exc:
+        body_error = exc
+    finally:
+        if getattr(session, "_session", None) is not None and not session._finished:
+            try:
+                session.finish()
+            except BaseException as exc:
+                finish_error = exc
+    if body_error is not None:
+        raise body_error
+    if finish_error is not None:
         evidence = session.evidence or {}
-        if not (session._failure is not None and evidence.get("scrub_verdict") == "not_clean"
-                and evidence.get("capture_verified") is True
-                and evidence.get("recording_nonempty") is True
-                and evidence.get("scrub_coverage_supplied") is True):
-            raise
+        capture_stopped = bool(capture_handle and not capture_handle[0]._thread.is_alive())
+        valid_expected = (expected_takeover and denied and evidence.get("scrub_verdict") == "not_clean"
+                          and evidence.get("capture_verified") is True
+                          and evidence.get("recording_nonempty") is True
+                          and evidence.get("scrub_coverage_supplied") is True
+                          and evidence.get("capture_stopped") is True
+                          and evidence.get("artifacts_verified") is True
+                          and evidence.get("artifact_count", 0) >= 3 and capture_stopped
+                          and capture_handle[0]._error is None)
+        if not valid_expected:
+            raise finish_error
+    elif not expected_takeover or not denied:
+        raise LeaseError("takeover denial evidence was incomplete")
     return 0
 
 
 def recover(args) -> int:
     if sys.platform != "win32":
         raise RecordingError("recover-ready must run in the active Windows console session")
+    assert_protected_root(args)
     if not 0.1 <= args.settle <= 30:
         raise ValueError("settle must be 0.1..30 seconds")
     time.sleep(args.settle)
@@ -258,6 +347,7 @@ def recover(args) -> int:
 def preflight(args) -> int:
     if sys.platform != "win32":
         raise RecordingError("preflight must run in the active Windows console session")
+    assert_protected_root(args)
     lease = LeaseStore(args.lease_root)
     rdp_active = console_ready = False
     try:
@@ -279,6 +369,7 @@ def main(argv=None):
     parser.add_argument("--incident-id", default="issue-1631")
     parser.add_argument("--session-id", default="console-takeover")
     parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument("--stimulus", choices=["rustdesk", "rdp"], default="rustdesk")
     parser.add_argument("--poll-interval", type=float, default=0.1)
     parser.add_argument("--heartbeat", type=float, default=0.5)
     parser.add_argument("--capture-interval", type=float, default=1.0)
