@@ -86,7 +86,9 @@ export const KNOWN_CATALOG_BLOCKERS: ReadonlySet<string> = new Set([
   // archetype_catalog.py lifecycle blockers
   'no_supply', 'no_edge_validated', 'roll', 'enrollment_guard',
   // evidence_velocity_target_blockers (allocator plan) blockers
-  'candidate_supply', 'blocked_data', 'edge_legality', 'session_legality', 'stop_legality', 'lane_over_capacity',
+  'candidate_supply', 'capacity', 'research_cap', 'lane_over_capacity', 'firm_legality', 'instrument_legality',
+  'session_legality', 'roll_legality', 'stop_legality', 'enrollment_legality', 'edge_legality',
+  'zero_valid_candidate', 'inherited_same_fingerprint', 'certified_exact', 'blocked_data', 'lane_ledger_divergence',
   // derived by targetProjection from archetype_catalog_targets.identity_unavailable
   'identity_unavailable',
 ]);
@@ -261,7 +263,12 @@ function targetProjection(target: Record<string, any>, persisted: string[], now:
   const velocityPerDay = Math.max(0, number(target.velocity_per_day));
   const unitsRemaining = Object.values(remaining_gaps).reduce((sum, value) => sum + value, 0);
   const projected_days = unitsRemaining === 0 ? 0 : velocityPerDay ? Math.ceil(unitsRemaining / velocityPerDay) : null;
-  const baseLifecycle = lifecycle({ ...target, blockers: allBlockers });
+  // Allocation skip reasons are not certification defects and never grant a certificate.
+  // Only ignore these markers from the allocator; retain every catalog/provenance gate.
+  const lifecycleBlockers = [...array(target.blockers),
+    ...persisted.filter((blocker) => !['certified_exact', 'inherited_same_fingerprint'].includes(blocker)),
+    ...(target.identity_unavailable === true ? ['identity_unavailable'] : [])];
+  const baseLifecycle = lifecycle({ ...target, blockers: lifecycleBlockers });
   const grantedAt = asDate(target.certificate_granted_at);
   const latestSupersededAt = supersessionEvents.map((event) => asDate(event.created_at)).find((date) => date !== null) ?? null;
   // A superseded or undatable certificate is not current evidence, so it must leave every certified projection.
@@ -518,7 +525,11 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     trading_date: String(row.trading_date ?? ''), mutations: number(row.mutations),
   })).filter((row) => row.trading_date);
   const controllerMutationsWithinCap = mutationDays.every((row) => row.mutations <= MAX_CONTROLLER_MUTATIONS_PER_DAY);
-  const plannedAppliedAgreement = !!latestPlan && planned_count === applied_count;
+  const planModeKnown = ['observe', 'bounded_write', 'campaign'].includes(latestPlan?.mode);
+  const validMutationCounts = mutationActionCounts.every((row) =>
+    [row.count, row.applied_count].every((value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0));
+  const expected_applied_count = !planModeKnown ? null : observeOnly ? 0 : planned_count;
+  const plannedAppliedAgreement = planModeKnown && validMutationCounts && applied_count === expected_applied_count;
   const rawCertified = (input.targets ?? []).filter((target) => target.lifecycle_status === 'certified');
   const certificationCurrentFingerprintValid = rawCertified.every((target) =>
     target.current_status === 'archetype_verified' && target.latest_event_lifecycle === 'certified'
@@ -554,7 +565,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'controller_exactly_one_plan_per_mountain_cycle', blocking: true, ok: exactControllerCycles, evidence: { cycle_runs: Object.fromEntries(cycleCounts), duplicate_cycle: duplicateCycle } },
     { id: 'ledger_counters_zero', blocking: true, ok: auditTotal === 0, evidence: { counters: audit ?? null, total: auditTotal } },
     { id: 'controller_mutations_per_day_at_most_10', blocking: true, ok: controllerMutationsWithinCap, evidence: { daily_mutations: mutationDays, max: MAX_CONTROLLER_MUTATIONS_PER_DAY } },
-    { id: 'planned_applied_agreement', blocking: true, ok: plannedAppliedAgreement, evidence: { plan_id: latestPlan?.id ?? null, planned_count, applied_count } },
+    { id: 'planned_applied_agreement', blocking: true, ok: plannedAppliedAgreement, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null, planned_count, expected_applied_count, applied_count, valid_counts: validMutationCounts } },
     { id: 'certification_current_fingerprint_validity', blocking: true, ok: certificationCurrentFingerprintValid, evidence: { certified_targets: rawCertified.length, current_certified_keys: certifiedKeys.length } },
     { id: 'certification_current_fingerprint_evidence_provenance', blocking: true, ok: certificationEvidenceProvenanceValid,
       evidence: { certified_targets: rawCertified.length, unbacked_target_ids: unbackedCertifiedTargetIds } },
@@ -658,7 +669,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     controller: { latest: latestPlan ? { id: latestPlan.id, plan_hash: latestPlan.plan_hash, mode: latestPlan.mode,
       generated_at: latestPlan.generated_at, input_as_of: latestPlan.input_as_of, applied_at: latestPlan.applied_at,
       body_summary: latestPlan.body?.summary ?? latestPlan.body ?? null } : null,
-      producer_freshness: freshness, action_dispositions: actionCounts, planned_count, applied_count, duplicate_cycle: duplicateCycle,
+      producer_freshness: freshness, action_dispositions: actionCounts, planned_count, expected_applied_count, applied_count, duplicate_cycle: duplicateCycle,
       cycle_runs: Object.fromEntries(cycleCounts) },
     reverse_audit: { counters: audit ?? null, fresh_at_response_time: true },
     reverse_check: input.reverse_check ?? null,
