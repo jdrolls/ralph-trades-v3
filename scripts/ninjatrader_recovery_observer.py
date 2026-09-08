@@ -85,6 +85,12 @@ def observe(*, root, claim_id, duration=60):
     begin = time.monotonic()
     try:
         while time.monotonic() - begin < duration:
+            try:
+                stop = json.loads(read_fixed(root, "observer-stop.json"))
+            except FileNotFoundError:
+                stop = None
+            if type(stop) is dict and set(stop) == {"observer_run_id"} and stop["observer_run_id"] == run_id:
+                break
             validate_challenge(challenge, time.time())
             capture = records / (f"{len(entries):04d}.png")
             started = time.time()
