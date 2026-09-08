@@ -19,6 +19,10 @@ CopierFollower = MODULE.CopierFollower
 CopierTab = MODULE.CopierTab
 FirmInstrumentPolicy = MODULE.FirmInstrumentPolicy
 Seat = MODULE.Seat
+CopierExclusion = MODULE.CopierExclusion
+ExclusionEvidence = MODULE.ExclusionEvidence
+build_desired_state = MODULE.build_desired_state
+plan_copier_state = MODULE.plan_copier_state
 evaluate = MODULE.evaluate
 parse_copier_tabs = MODULE.parse_copier_tabs
 gate_evaluation = MODULE._gate_evaluation
@@ -43,6 +47,22 @@ def tab(
     followers: tuple[object, ...] = (CopierFollower("TDFY-1", True),),
 ) -> object:
     return CopierTab(master, instrument, followers)
+
+
+def eligible_seat(**kwargs: object) -> object:
+    values = {
+        "master": "SimCT-Tradeify-2",
+        "instrument_id": "GC.v.0",
+        "follower": "TDFY-1",
+        "firm": "tradeify",
+        "status": "eval_passed",
+        "eval_start_date": "2026-07-01",
+        "role": "live",
+        "execution_status": "execution_verified",
+        "account_active": True,
+    }
+    values.update(kwargs)
+    return Seat("1", pfa_id="33", **values)
 
 
 def codes(evaluation: object, severity: str) -> list[str]:
@@ -272,3 +292,76 @@ def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
 
     assert result.critical == ()
     assert result.seats == 1
+
+
+def test_desired_state_requires_attested_exclusion_evidence() -> None:
+    with pytest.raises(ValueError, match="exclusion evidence"):
+        build_desired_state(
+            [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"}, None,
+        )
+
+
+def test_desired_state_accepts_explicit_empty_exclusion_evidence() -> None:
+    desired = build_desired_state(
+        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        ExclusionEvidence("reviewed:1617:no-exclusions", ()),
+    )
+    assert len(desired.routes) == 1
+    assert desired.routes[0].resolved_contract == "GC 08-26"
+
+
+def test_desired_state_excludes_only_exact_route() -> None:
+    exclusion = CopierExclusion(
+        "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
+    )
+    desired = build_desired_state(
+        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        ExclusionEvidence("reviewed:1617", (exclusion,)),
+    )
+    assert desired.routes == ()
+    assert desired.exclusions[0].resolved_contract == "GC 08-26"
+    assert desired.exclusions[0].reason == exclusion.reason
+
+
+@pytest.mark.parametrize(
+    "observed,expected_status,expected_action",
+    [
+        ([], "missing_tab", "create_tab"),
+        ([tab(instrument="GC DEC26")], "wrong_contract", "repair_contract"),
+        ([tab(followers=(CopierFollower("TDFY-1", False),))], "follower_off", "arm_follower"),
+        ([tab(followers=(CopierFollower("OTHER", True),))], "missing_follower", "add_follower"),
+    ],
+)
+def test_plan_reports_exact_route_repair_needed(
+    observed: list[object], expected_status: str, expected_action: str,
+) -> None:
+    desired = build_desired_state(
+        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        ExclusionEvidence("reviewed:1617", ()),
+    )
+    plan = plan_copier_state(desired, observed or [tab(master="Other", instrument="MNQ SEP26")])
+    assert [(item.status, item.action) for item in plan.diffs] == [(expected_status, expected_action)]
+
+
+def test_plan_is_idempotently_converged_after_exact_repair() -> None:
+    desired = build_desired_state(
+        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        ExclusionEvidence("reviewed:1617", ()),
+    )
+    plan = plan_copier_state(desired, [tab(instrument="GC AUG26")])
+    assert plan.converged
+    assert plan.diffs == ()
+
+
+def test_plan_rejects_ambiguous_tabs_and_bad_contract_evidence() -> None:
+    with pytest.raises(ValueError, match="recent master contract"):
+        build_desired_state(
+            [eligible_seat()], {"SimCT-Tradeify-2": "GC"},
+            ExclusionEvidence("reviewed:1617", ()),
+        )
+    desired = build_desired_state(
+        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        ExclusionEvidence("reviewed:1617", ()),
+    )
+    with pytest.raises(ValueError, match="ambiguous copier tabs"):
+        plan_copier_state(desired, [tab(), tab()])

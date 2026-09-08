@@ -52,6 +52,9 @@ class Seat:
     firm: str
     status: str
     eval_start_date: Optional[object]
+    role: Optional[str] = None
+    execution_status: Optional[str] = None
+    account_active: Optional[bool] = None
 
     @property
     def instrument_root(self) -> str:
@@ -80,6 +83,74 @@ class Evaluation:
     tabs: int
 
 
+@dataclass(frozen=True)
+class CopierExclusion:
+    """One deliberate, exact route exclusion.
+
+    Exclusions are evidence, rather than a property inferred from the observed
+    XML.  The contract is included deliberately: excluding a rolled contract
+    must not suppress the next contract for the same master/follower pair.
+    """
+
+    master: str
+    instrument_root: str
+    resolved_contract: str
+    follower: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ExclusionEvidence:
+    """Attested source for deliberate exclusions, including an explicit empty set."""
+
+    source: str
+    entries: tuple[CopierExclusion, ...] = ()
+    declared: bool = True
+
+
+@dataclass(frozen=True)
+class CopierRoute:
+    master: str
+    instrument_root: str
+    resolved_contract: str
+    follower: str
+    firm: str
+    live_strategy_id: str
+    pfa_id: str
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (
+            normalize_account(self.master), self.instrument_root,
+            self.resolved_contract, self.follower.strip().casefold(),
+        )
+
+
+@dataclass(frozen=True)
+class DesiredCopierState:
+    routes: tuple[CopierRoute, ...]
+    exclusions: tuple[CopierExclusion, ...]
+    exclusion_source: str
+
+
+@dataclass(frozen=True)
+class CopierRouteDiff:
+    route: CopierRoute
+    status: str
+    detail: str
+    action: str
+
+
+@dataclass(frozen=True)
+class CopierStatePlan:
+    diffs: tuple[CopierRouteDiff, ...]
+    excluded: tuple[CopierExclusion, ...]
+
+    @property
+    def converged(self) -> bool:
+        return not self.diffs
+
+
 def normalize_account(name: str) -> str:
     """Normalize the deliberate NT spelling divergence (e.g. Apex3 vs Apex-3)."""
     return re.sub(r"[-_]", "", name.strip().lower())
@@ -98,6 +169,159 @@ def symbol_root_from_copier_instrument(value: str) -> str:
 
 def _is_on(value: Optional[str]) -> bool:
     return isinstance(value, str) and value.strip().lower() == _TRUE
+
+
+_ELIGIBLE_PFA_STATUSES = frozenset({
+    "eval", "eval_passed", "pa_pending", "pa_active", "funded", "payout_received",
+})
+_ELIGIBLE_EXECUTION_STATUSES = frozenset({"execution_verified", "grandfathered"})
+
+
+def _route_contract(value: object, root: str, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} is blank")
+    contract = canonical_nt_contract(value)
+    if not contract or not contract.startswith(f"{root} "):
+        raise ValueError(f"{label} is not a valid resolved {root} contract: {value!r}")
+    return contract
+
+
+def _route_exclusion_key(item: CopierExclusion) -> tuple[str, str, str, str]:
+    root = item.instrument_root.strip().upper()
+    return (
+        normalize_account(item.master), root,
+        _route_contract(item.resolved_contract, root, "exclusion contract"),
+        item.follower.strip().casefold(),
+    )
+
+
+def build_desired_state(
+    seats: Sequence[Seat],
+    master_recent_instruments: Mapping[str, str],
+    exclusions: ExclusionEvidence | None,
+) -> DesiredCopierState:
+    """Build exact desired routes from eligible Ralph seats.
+
+    ``exclusions`` is mandatory evidence.  A caller may attest that the set is
+    empty, but omission or an un-attested object can never mean "exclude none".
+    No observed XML value is consulted while deriving this state.
+    """
+    if not isinstance(exclusions, ExclusionEvidence) or not exclusions.declared:
+        raise ValueError("deliberate exclusion evidence is required")
+    if not isinstance(exclusions.source, str) or not exclusions.source.strip():
+        raise ValueError("deliberate exclusion evidence has no source")
+
+    recent = {
+        normalize_account(master): value
+        for master, value in master_recent_instruments.items()
+        if isinstance(master, str) and isinstance(value, str)
+    }
+    normalized_exclusions: list[CopierExclusion] = []
+    exclusion_keys: set[tuple[str, str, str, str]] = set()
+    for item in exclusions.entries:
+        if not isinstance(item, CopierExclusion):
+            raise ValueError("deliberate exclusion evidence contains a malformed entry")
+        if not all(isinstance(value, str) and value.strip() for value in (
+            item.master, item.instrument_root, item.follower, item.reason,
+        )):
+            raise ValueError("deliberate exclusion evidence contains blank identity/reason")
+        root = item.instrument_root.strip().upper()
+        contract = _route_contract(item.resolved_contract, root, "exclusion contract")
+        canonical = CopierExclusion(
+            item.master.strip(), root, contract, item.follower.strip(), item.reason.strip(),
+        )
+        key = _route_exclusion_key(canonical)
+        if key in exclusion_keys:
+            raise ValueError(f"duplicate deliberate exclusion for {key}")
+        exclusion_keys.add(key)
+        normalized_exclusions.append(canonical)
+
+    routes: list[CopierRoute] = []
+    route_keys: set[tuple[str, str, str, str]] = set()
+    for seat in seats:
+        if not isinstance(seat, Seat):
+            raise ValueError("desired-state input contains a malformed seat")
+        if seat.account_active is not True:
+            raise ValueError(f"seat {seat.live_strategy_id} is not on an active account")
+        if seat.role != "live":
+            raise ValueError(f"seat {seat.live_strategy_id} is not a live seat")
+        if seat.execution_status not in _ELIGIBLE_EXECUTION_STATUSES:
+            raise ValueError(f"seat {seat.live_strategy_id} is not execution-verified")
+        if seat.status.strip().lower() not in _ELIGIBLE_PFA_STATUSES:
+            raise ValueError(f"seat {seat.live_strategy_id} has ineligible follower status")
+        if not all(isinstance(value, str) and value.strip() for value in (
+            seat.master, seat.instrument_id, seat.follower, seat.firm,
+        )):
+            raise ValueError(f"seat {seat.live_strategy_id} has blank route identity")
+        root = seat.instrument_root
+        if not root:
+            raise ValueError(f"seat {seat.live_strategy_id} has blank instrument root")
+        recent_value = recent.get(normalize_account(seat.master))
+        contract = _route_contract(recent_value, root, "recent master contract")
+        route = CopierRoute(
+            seat.master.strip(), root, contract, seat.follower.strip(), seat.firm.strip(),
+            seat.live_strategy_id, seat.pfa_id,
+        )
+        if route.key in route_keys:
+            raise ValueError(f"duplicate desired copier route for {route.key}")
+        route_keys.add(route.key)
+        if route.key in exclusion_keys:
+            continue
+        routes.append(route)
+    return DesiredCopierState(
+        tuple(sorted(routes, key=lambda item: item.key)),
+        tuple(sorted(normalized_exclusions, key=_route_exclusion_key)),
+        exclusions.source.strip(),
+    )
+
+
+def plan_copier_state(
+    desired: DesiredCopierState,
+    tabs: Sequence[CopierTab],
+) -> CopierStatePlan:
+    """Compare exact desired routes with observed tabs; produce no side effects."""
+    if not isinstance(desired, DesiredCopierState):
+        raise ValueError("desired copier state is malformed")
+    if not tabs:
+        raise ValueError("cannot compare desired state with zero copier tabs")
+    for tab in tabs:
+        if not isinstance(tab, CopierTab):
+            raise ValueError("observed copier state contains a malformed tab")
+        if not tab.master.strip() or not tab.instrument.strip():
+            raise ValueError("observed copier state contains a blank master/instrument")
+        for follower in tab.followers:
+            if not isinstance(follower, CopierFollower) or not follower.account.strip():
+                raise ValueError("observed copier state contains a malformed follower")
+    diffs: list[CopierRouteDiff] = []
+    for route in desired.routes:
+        matching = [
+            tab for tab in tabs
+            if normalize_account(tab.master) == normalize_account(route.master)
+            and symbol_root_from_copier_instrument(tab.instrument) == route.instrument_root
+        ]
+        if len(matching) > 1:
+            raise ValueError(f"ambiguous copier tabs for {route.key}")
+        if not matching:
+            diffs.append(CopierRouteDiff(route, "missing_tab", "no exact master/instrument tab", "create_tab"))
+            continue
+        tab = matching[0]
+        if not _same_contract(tab.instrument, route.resolved_contract):
+            diffs.append(CopierRouteDiff(
+                route, "wrong_contract", f"observed={tab.instrument!r} expected={route.resolved_contract!r}",
+                "repair_contract",
+            ))
+            continue
+        followers = [
+            follower for follower in tab.followers
+            if follower.account.strip().casefold() == route.follower.strip().casefold()
+        ]
+        if len(followers) > 1:
+            raise ValueError(f"ambiguous follower entries for {route.key}")
+        if not followers:
+            diffs.append(CopierRouteDiff(route, "missing_follower", "follower is absent", "add_follower"))
+        elif not followers[0].on:
+            diffs.append(CopierRouteDiff(route, "follower_off", "exact follower is disarmed", "arm_follower"))
+    return CopierStatePlan(tuple(diffs), desired.exclusions)
 
 
 def parse_copier_tabs(xml_text: str) -> list[CopierTab]:
@@ -241,15 +465,19 @@ def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, s
     from src.database.connection import get_db
 
     seats_sql = text("""
-        SELECT ls.id AS ls_id, sa.name AS master, w.instrument_id,
+        SELECT ls.id AS ls_id, COALESCE(sa.broker_account_name, sa.name) AS master, w.instrument_id,
                pfa.id AS pfa_id, pfa.account_name AS follower, pfa.firm,
-               pfa.status, pfa.eval_start_date
+               pfa.status, pfa.eval_start_date, ls.role, ls.execution_status,
+               sa.is_active AS account_active
         FROM live_strategies ls
         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
         JOIN winners w ON w.id = ls.winner_id
         JOIN prop_farm_accounts pfa ON pfa.sim_account_id = sa.id
         WHERE ls.is_enabled
-          AND pfa.status IN ('eval', 'eval_passed', 'pa_active', 'funded')
+          AND sa.is_active = TRUE
+          AND ls.role = 'live'
+          AND ls.execution_status IN ('execution_verified', 'grandfathered')
+          AND pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
         ORDER BY sa.name
     """)
     policy_sql = text("""
@@ -279,6 +507,9 @@ def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, s
         firm=_required_text(row, "firm"),
         status=_required_text(row, "status"),
         eval_start_date=_row_value(row, "eval_start_date"),
+        role=_required_text(row, "role"),
+        execution_status=_required_text(row, "execution_status"),
+        account_active=_row_value(row, "account_active"),
     ) for row in seat_rows]
     policies = [FirmInstrumentPolicy(
         firm=_required_text(row, "firm"),
