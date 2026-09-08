@@ -4,8 +4,11 @@ The operator authorized completion using a scope grounded in the purpose of #109
 on September 8, 2026. The delivered allocator includes observe planning, stall
 classification, evidence prioritization, distinct lanes, repair budget, and guarded
 release/replacement/rollback primitives. The finite production acceptance test is
-one certified simulation bench release, executor configuration propagation, and
-restoration. It does not authorize fleet expansion or unattended full-campaign mode.
+one certified simulation bench release and guarded restoration. When a safe
+committed executor transition is unavailable, the two writes occur in one real
+production transaction; that proves the SQL contract without exposing the transient
+disable to the executor. A committed executor configuration canary remains an
+additional, separately labeled option. It does not authorize fleet expansion or unattended full-campaign mode.
 
 ## What the capacity proof means
 
@@ -23,7 +26,7 @@ only acknowledged SLO limitation may be the explicit capacity check; every other
 independent reverse check must be present, fresh and passing. The actual failed
 capacity verdict is retained in the activation transition evidence.
 
-## Attended production procedure
+## Attended committed-configuration procedure
 
 1. Independently review the complete diff and security/money path; run the Python,
    disposable PostgreSQL and campaign API tests. This adds an owner-operated write
@@ -77,5 +80,28 @@ safe-capacity receipts and cannot arm either gate.
 
 Attach the production plan/action IDs, linked enable/disarm transitions, source
 shadow verdict, before/released/restored inventories and audits, strict broker
-snapshots, and completed executor reload journal lines. This proves the allocator
-configuration canary; no claim of an executed broker-order canary is made.
+snapshots, and either completed executor reload journal lines (committed mode) or
+explicit transaction-only observation (atomic mode). Neither claims an executed
+broker-order canary.
+
+## Atomic production alternative
+
+`--transaction-only --execute` calls the same guarded release and rollback within
+one transaction. The intermediate inverse audit and exact N-1 inventory are real;
+the committed inventory is always N. Action/rollback/activation receipts persist
+with their true same-transaction timestamps. The receipt scope is
+`transactional-release-restore`, with `exposed_inventory_delta=0` and
+`executor_observation=no committed configuration transition`. It cannot masquerade
+as a completed executor reload or broker-order canary.
+
+The account must be flat in both the database and provider. Pre-existing pending
+orders may be preserved in this atomic mode only: the runner neither changes them
+nor exposes a disabled seat to their potential fills. It records their exact
+ID/instrument/state/quantity/filled inventory before and after and refuses a pass
+if that inventory changes. Normal committed mode still requires zero working orders.
+
+On September 8, a stale MGC order on SimRalph-21 remained CancelPending after an
+account-and-ID scoped cancellation. Acceptance of that cancel was not treated as
+terminal evidence. The atomic alternative avoids resetting an account or stopping
+other trading to satisfy an unrelated full-rollout gate. This is bounded SQL writer
+acceptance for #1099; live executor-order rollout remains owned by #1100.

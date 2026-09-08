@@ -104,7 +104,7 @@ def wait_reload(seat, kind, since, timeout=180):
     raise RuntimeError(f'executor did not complete {kind} reload for seat {seat}')
 
 
-async def broker_flat(account):
+async def broker_flat(account, *, preserve_orders=False):
     # Existing client performs strict provider reads; no order/flatten method is used.
     from src.crosstrade.client import CrossTradeClient
     from src.crosstrade.trading import CrossTradeTrader
@@ -123,9 +123,10 @@ async def broker_flat(account):
         for o in orders:
             if not isinstance(o,dict) or not isinstance(o.get('account'),str):
                 raise RuntimeError('unattributed broker order')
-            if o['account'] == account:
+            if o['account'] == account and not preserve_orders:
                 raise RuntimeError('selected simulation account has a working broker order')
-        return {'account': account, 'positions': 0, 'working_orders': 0, 'checked_at': datetime.now(timezone.utc).isoformat()}
+        pending = sorted([{'id':o['id'],'instrument':o['instrument'],'state':o['orderState'],'quantity':o['quantity'],'filled':o['filled']} for o in orders if o['account']==account],key=lambda o:o['id'])
+        return {'account': account, 'positions': 0, 'working_orders': len(pending), 'pending':pending, 'checked_at': datetime.now(timezone.utc).isoformat()}
     finally:
         await trader.client.close()
 
@@ -171,7 +172,7 @@ def transition(cur, enabled, actor, states, slo, linked=None):
 def apply(cur, source_id, seat, expected_hash, actor, run_id):
     # Keep every authority transition transaction-local; concurrent controllers see stage 2.
     cur.execute("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
-    cur.execute('SELECT pg_advisory_xact_lock(1163218053); SELECT pg_advisory_xact_lock(1163218054)')
+    cur.execute('SELECT pg_advisory_xact_lock(1163218054); SELECT pg_advisory_xact_lock(1163218053)')
     source,action,row,modes,slo,baseline_audit,before = preflight(cur,source_id,seat,expected_hash)
     body = copy.deepcopy(source['body'])
     body['operator_release_drill']={'source_plan_id':source_id,'run_id':run_id,'seat':seat,'actor':actor,'baseline_inventory':before}
@@ -206,14 +207,17 @@ def apply(cur, source_id, seat, expected_hash, actor, run_id):
         'baseline_audit':baseline_audit,'released_audit':after_audit,'enable_transition':dict(enable),'disable_transition':dict(disable)}
 
 
+def rollback_in_transaction(cur, plan, key):
+    cur.execute("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
+    r=query(cur,'SELECT * FROM rollback_evidence_velocity_action(%s,%s)',(plan,key))
+    if r['rolled_back'] is not True and r['detail'] != 'idempotent: already rolled back':
+        raise RuntimeError(f'rollback refused: {r["detail"]}')
+    return {'result':dict(r),'audit':audit(cur),'inventory':inventory(cur)}
+
+
 def rollback(conn, plan, key):
-    with conn:
-        with conn.cursor() as cur:
-            cur.execute("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
-            r=query(cur,'SELECT * FROM rollback_evidence_velocity_action(%s,%s)',(plan,key))
-            if r['rolled_back'] is not True and r['detail'] != 'idempotent: already rolled back':
-                raise RuntimeError(f'rollback refused: {r["detail"]}')
-            return {'result':dict(r),'audit':audit(cur),'inventory':inventory(cur)}
+    with conn,conn.cursor() as cur:
+        return rollback_in_transaction(cur,plan,key)
 
 
 def connect_owner(args):
@@ -265,7 +269,7 @@ def main():
     p.add_argument('--source-plan',type=int,required=True);p.add_argument('--seat',type=int,required=True)
     p.add_argument('--source-hash',required=True);p.add_argument('--expected-cluster',required=True)
     p.add_argument('--expected-database',default='ralph');p.add_argument('--actor',required=True);p.add_argument('--execute',action='store_true')
-    p.add_argument('--local-owner',action='store_true');p.add_argument('--recover-plan',type=int)
+    p.add_argument('--transaction-only',action='store_true');p.add_argument('--local-owner',action='store_true');p.add_argument('--recover-plan',type=int)
     args=p.parse_args()
     if not args.actor.strip():raise RuntimeError('actor required')
     conn=connect_owner(args)
@@ -284,11 +288,27 @@ def main():
             print(json.dumps(rollback(conn,args.recover_plan,recovered['action_key']),default=str));return
         from dotenv import load_dotenv
         load_dotenv(ROOT/'engine'/'.env')
-        flat=asyncio.run(broker_flat(row['account']))
+        flat=asyncio.run(broker_flat(row['account'],preserve_orders=args.transaction_only))
         # Existing deterministic shadow evaluator; a live run requires its real evidence.
         shadow=verify_shadow(args)
         if not args.execute:
             print(json.dumps({'preflight':'passed','seat':args.seat,'broker':flat,'scope':'one-seat release/restore; zero new orders'}));return
+        if args.transaction_only:
+            # The real release and guarded rollback COMMIT together. No other
+            # session can ever observe the disabled seat or elevated authority.
+            with conn,conn.cursor() as cur:
+                proof=apply(cur,args.source_plan,args.seat,args.source_hash,args.actor,str(uuid.uuid4()))
+                proof['restored']=rollback_in_transaction(cur,proof['plan_id'],proof['action_key'])
+                if proof['restored']['inventory']!=proof['baseline_inventory']:
+                    raise RuntimeError('transactional inventory restoration mismatch')
+            final=asyncio.run(broker_flat(row['account'],preserve_orders=True))
+            if final['pending']!=flat['pending']:raise RuntimeError('broker pending inventory changed during transactional canary')
+            proof.update(scope='transactional-release-restore',shadow=shadow,broker_before=flat,broker_restored=final,
+                executor_observation='no committed configuration transition',exposed_inventory_delta=0)
+            with conn,conn.cursor() as cur:
+                cur.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(proof)))
+            print(json.dumps({'outcome':'passed','proof':proof},default=str),flush=True)
+            return
         run_id=str(uuid.uuid4());proof=None;error=None
         since=datetime.now(timezone.utc).isoformat()
         try:
