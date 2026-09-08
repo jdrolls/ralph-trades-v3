@@ -535,6 +535,10 @@ def execute_typed_capability(
         )
 
     if request.operation is CapabilityOperation.COPIER_REPAIR:
+        if not _copier_observation_matches_request(copier_observation, request, trusted_clock()):
+            return _abort_consumed_intent(
+                intent_store, request, CapabilityDenial.PRECONDITION_EVIDENCE_INVALID,
+            )
         try:
             copier_observation_store.claim(
                 copier_observation, execution_claim_id, request.owner_id,
@@ -944,6 +948,28 @@ def _grant_valid(grant: CapabilityGrant, secret: bytes | None, now: datetime) ->
 def _fresh_observation(observed_at: Any, now: datetime) -> bool:
     timestamp = _utc(observed_at)
     return timestamp is not None and timestamp <= now and now - timestamp <= timedelta(seconds=60)
+
+
+def _copier_observation_matches_request(observation: Any, request: CapabilityRequest,
+                                        now: datetime | None) -> bool:
+    """Bind the durable observer record to this request immediately before dispatch."""
+    if now is None or observation is None:
+        return False
+    try:
+        observed_at = _utc(observation.observed_at)
+        durable_intent_id = observation.durable_intent_id
+        copier_id = observation.copier_id
+    except AttributeError:
+        return False
+    return (
+        observed_at is not None
+        and observed_at <= now
+        and now - observed_at <= timedelta(seconds=10)
+        and type(durable_intent_id) is str
+        and durable_intent_id == str(request.durable_intent.intent_id)
+        and type(copier_id) is str
+        and copier_id == request.scope.copier_id
+    )
 
 
 def _risk_evidence_matches(request: CapabilityRequest, risk: RiskAttestation, now: datetime) -> bool:

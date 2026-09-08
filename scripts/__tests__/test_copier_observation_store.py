@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 from pathlib import Path
 import sys
 import threading
@@ -43,8 +44,8 @@ class _Cursor:
     def execute(self, sql, args):
         with FakeDB.lock:
             if 'record_copier_observation' in sql:
-                key = (args[8], args[11])
-                if args[0] in FakeDB.observations or key in {(v[8], v[11]) for v in FakeDB.observations.values()} or args[1] in FakeDB.intents:
+                key = (args[9], args[12])
+                if args[0] in FakeDB.observations or key in {(v[9], v[12]) for v in FakeDB.observations.values()} or args[1] in FakeDB.intents:
                     self.row = (False,); return
                 FakeDB.observations[args[0]] = args
                 self.row = (True,); return
@@ -52,7 +53,10 @@ class _Cursor:
                 obs = FakeDB.observations.get(args[0])
                 intent = FakeDB.intents.get(args[1])
                 valid = bool(obs and intent and obs[1] == args[1] and obs[2] == args[3]
-                             and intent == (args[2], args[3], args[4]))
+                             and intent == (args[2], args[3], args[4])
+                             and tuple(obs[3:]) == (args[5], args[6], args[7], args[8], args[9], args[10],
+                                                    args[11], args[12], args[13], args[14], args[15], args[16],
+                                                    args[17], args[18]))
                 if valid and args[0] not in FakeDB.claims and args[2] not in FakeDB.claims.values():
                     FakeDB.claims[args[0]] = args[2]
                     self.row = (True,); return
@@ -107,7 +111,7 @@ def test_claim_is_one_shot_and_binds_exact_intent_after_restart():
 
 def test_tampered_binding_is_rejected_before_database_write():
     desired, plan, binding = _binding()
-    tampered = binding.__class__(**{**binding.as_dict(), 'repair_plan_digest': 'f' * 64})
+    tampered = replace(binding, repair_plan_digest='f' * 64)
     with pytest.raises(ValueError, match='binder revalidation'):
         store().record(tampered, desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=verifier(), now=NOW)
     assert not FakeDB.observations
@@ -122,6 +126,16 @@ def test_wrong_claim_scope_and_owner_fail_closed():
         store().claim(binding, claim, 'other-owner')
 
 
+def test_claim_rechecks_immutable_observer_binding_fields():
+    desired, plan, binding = _binding()
+    store().record(binding, desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=verifier(), now=NOW)
+    intent = UUID(binding.durable_intent_id); claim = uuid4()
+    FakeDB.intents[intent] = (claim, binding.copier_id, 'owner-1')
+    tampered = replace(binding, repair_plan_digest='f' * 64)
+    with pytest.raises(RuntimeError, match='claim rejected'):
+        store().claim(tampered, claim, 'owner-1')
+
+
 def test_migration_is_append_only_and_claim_is_atomic():
     sql = MIGRATION.read_text()
     assert 'UNIQUE (observer_id, observer_replay_key)' in sql
@@ -130,3 +144,5 @@ def test_migration_is_append_only_and_claim_is_atomic():
     assert 'ON CONFLICT DO NOTHING' in sql
     assert 'operation <> \'copier_repair\'' in sql
     assert 'production_capability_copier_claims_no_mutation' in sql
+    assert 'BEFORE TRUNCATE' in sql
+    assert 'production_capability_copier_observer_keys' in sql

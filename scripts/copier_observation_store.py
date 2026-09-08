@@ -21,9 +21,9 @@ from copier_repair_preconditions import (
 
 
 _RECORD_SQL = """SELECT public.production_capability_record_copier_observation(
-%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
 _CLAIM_SQL = """SELECT public.production_capability_claim_copier_observation(
-%s,%s,%s,%s,%s)"""
+%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
 
 
 def _aware(value: datetime) -> datetime:
@@ -61,12 +61,13 @@ class DurableCopierObservationStore:
             binding.observation_id, _uuid(binding.durable_intent_id), binding.copier_id,
             binding.desired_topology_digest, binding.exclusion_attestation_digest,
             binding.repair_plan_digest, binding.observed_topology_digest,
-            binding.observation_source, binding.observer_id, binding.observer_host,
+            binding.observation_source, binding.observer_key_id, binding.observer_id, binding.observer_host,
             binding.observer_session_id, binding.observer_replay_key,
             binding.observer_claim_id, binding.observer_signature,
+            binding.xml_sha256,
             _aware(binding.observed_at),
         )
-        if any(value is None for value in fields):
+        if any(value is None for value in fields[:15]) or fields[16] is None:
             raise ValueError("incomplete authenticated copier observation")
         return fields
 
@@ -113,7 +114,7 @@ class DurableCopierObservationStore:
         try:
             with connection.cursor() as cursor:
                 cursor.execute(_CLAIM_SQL, (
-                    args[0], args[1], execution_claim_id, args[2], owner_id.strip(),
+                    args[0], args[1], execution_claim_id, args[2], owner_id.strip(), *args[3:],
                 ))
                 claimed = _strict_bool(cursor.fetchone()[0])
             if not claimed:
