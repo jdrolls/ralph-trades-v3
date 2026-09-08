@@ -129,6 +129,16 @@ RDP is break-glass and immediately suspends automation. Disconnecting RDP does n
 
 Human takeover is authenticated keyboard or mouse input through a macOS or iPhone RustDesk client connected to the VPS. While agent-owned, that input must immediately persist `HUMAN_OWNED` and deny acquisition. It does not require an attached device.
 
+## Bounded console recovery drill helper (#1631)
+
+`scripts/ninjatrader-console/nt_recovery_drill.py` is an operator-invoked diagnostic. It does not transfer sessions, restart applications, or enable production UI automation. Stage it with the reviewed lease and recorder artifacts only after merge and provenance verification. The host must already have Pillow and pywinauto installed in the monitor's absolute Python environment.
+
+Run `preflight` inside the authenticated interactive session to report console readiness, active RDP, and lease availability. After the guarded same-session handoff and visible Control Center proof, run `recover-ready`; its input-settle delay does not bypass any readiness probe. Control Center identification checks the anchored `Control Center` title, verifies that its owning executable is `NinjaTrader.exe`, and retains visibility, active-console session, and inactive-RDP checks.
+
+Run `takeover --stimulus rustdesk --session-id <unique-safe-id>` only within the approved market-closed window. It obtains ownership through `ComputerUseRecorder.session(...)`, captures real desktop frames and extracted visible UI Automation text, and waits for external authenticated RustDesk input. Use a harmless mouse movement, never a trading control. The separate `--stimulus rdp` mode requires active RDP plus the persisted RDP latch and is used for the break-glass leg. Each mode must prove persisted `HUMAN_OWNED`, refusal of a broker-protected action, and refused broker reacquisition. Expected takeover produces interrupted-session evidence; capture, coverage, scrub, timeout, or cleanup failures still fail the drill. Keep screenshots and raw text in the protected host evidence root; publish only sanitized receipts.
+
+After the RDP break-glass leg, repeat the guarded console return, same-session proof, and readiness recovery. A successful helper run does not by itself prove session transfer or RustDesk continuity; record those separately. Any owner-authorized exception to attendance/manual transfer applies only to the explicitly authorized session and does not change the general runbook restriction.
+
 ## Required drills and evidence
 
 1. **macOS normal/default (first linkage proof):** after the client preflight, define `RUSTDESK_PEER_ID` from the approved non-secret endpoint record and run `"$RUSTDESK_BIN" --connect "$RUSTDESK_PEER_ID"`. The selector defaults to `Console`; do **not** select that empty session while NinjaTrader remains in RDP session 2. Select `RDP: Administrator (running)`, connect, and visibly prove NinjaTrader Control Center chrome in session ID 2. Confirm exactly one responsive NinjaTrader process remains in session 2.
