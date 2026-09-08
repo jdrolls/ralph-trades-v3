@@ -9,6 +9,7 @@ an explicit exercised-signal producer before they can earn SLO evidence.
 from __future__ import annotations
 
 from datetime import datetime, time, timezone
+from decimal import Decimal
 import re
 import math
 from zoneinfo import ZoneInfo
@@ -102,7 +103,8 @@ def build_observation(*, feature, seat, strategy, signals, orders, fills,
         for row in native:
             native_id = row.get('execution_id')
             identity = (row['account'], native_id)
-            physical = tuple(str(row.get(key)) for key in ('account', 'instrument', 'side', 'price', 'quantity', 'nt_time'))
+            physical = (row['account'], row['instrument'], row['side'],
+                        Decimal(str(row['price'])), row['quantity'], utc(row['nt_time']))
             if not native_id or identity in seen_native or physical in seen_physical:
                 raise ValueError('missing_or_duplicate_exported_fill_identity')
             seen_native.add(identity)
