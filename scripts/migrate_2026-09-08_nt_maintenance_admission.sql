@@ -131,7 +131,7 @@ BEGIN
   IF p_host IS NULL OR p_host = '' OR p_producer_id IS NULL OR p_producer_id = '' OR p_producer_role IS NULL
      OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = p_producer_role
                    AND rolsuper = false AND rolcreaterole = false AND rolcreatedb = false
-                   AND rolreplication = false AND rolbypassrls = false) THEN
+                   AND rolreplication = false AND rolbypassrls = false AND rolinherit = false) THEN
     RAISE EXCEPTION 'malformed or untrusted producer registration' USING ERRCODE = '22023';
   END IF;
   INSERT INTO public.nt_entry_producers(host, producer_id, producer_role, registered_by)
@@ -163,17 +163,23 @@ BEGIN
   RETURN true;
 END $$;
 
-CREATE OR REPLACE FUNCTION public.nt_finish_entry_admission(p_dispatch_id text, p_outcome text)
+CREATE OR REPLACE FUNCTION public.nt_finish_entry_admission(p_host text, p_producer_id text, p_dispatch_id text, p_outcome text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
   PERFORM public.nt_require_role('ralph_nt_entry_producer');
-  IF p_outcome NOT IN ('confirmed', 'rejected', 'cancelled', 'exited') THEN
-    -- Unknown/timeout is intentionally not a terminal outcome.  Leave the row open.
+  PERFORM public.nt_host_lock(p_host);
+  IF NOT EXISTS (SELECT 1 FROM public.nt_entry_producers
+                 WHERE host = p_host AND producer_id = p_producer_id AND producer_role = session_user) THEN
+    RAISE EXCEPTION 'producer is not registered for host' USING ERRCODE = '42501';
+  END IF;
+  IF p_outcome IS DISTINCT FROM 'rejected' THEN
+    -- Only definitive pre-dispatch rejection is producer-resolvable. Transport
+    -- acceptance and uncertain execution require independent reconciliation.
     RETURN false;
   END IF;
   UPDATE public.nt_entry_admissions SET state = 'resolved', outcome = p_outcome,
       resolved_at = clock_timestamp(), evidence_id = 'producer:' || session_user
-    WHERE dispatch_id = p_dispatch_id AND state = 'open';
+    WHERE dispatch_id = p_dispatch_id AND host = p_host AND producer_id = p_producer_id AND state = 'open';
   RETURN FOUND;
 END $$;
 
@@ -257,10 +263,10 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
 $$;
 
 REVOKE ALL ON FUNCTION public.nt_require_role(text), public.nt_host_lock(text), public.nt_register_producer(text,text,name),
-  public.nt_acquire_entry_admission(text,text,text), public.nt_finish_entry_admission(text,text), public.nt_reconcile_entry_admission(text,text,text),
+  public.nt_acquire_entry_admission(text,text,text), public.nt_finish_entry_admission(text,text,text,text), public.nt_reconcile_entry_admission(text,text,text),
   public.nt_request_maintenance_hold(text,text), public.nt_activate_after_drain(text,uuid), public.nt_record_release_readiness(text,uuid,text,timestamptz),
   public.nt_explicit_release(text,uuid,text), public.nt_read_hold(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text), public.nt_finish_entry_admission(text,text) TO ralph_nt_entry_producer;
+GRANT EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text), public.nt_finish_entry_admission(text,text,text,text) TO ralph_nt_entry_producer;
 GRANT EXECUTE ON FUNCTION public.nt_reconcile_entry_admission(text,text,text) TO ralph_nt_evidence_reconciler;
 GRANT EXECUTE ON FUNCTION public.nt_record_release_readiness(text,uuid,text,timestamptz) TO ralph_nt_evidence_reconciler;
 GRANT EXECUTE ON FUNCTION public.nt_register_producer(text,text,name) TO ralph_nt_maintenance_owner;

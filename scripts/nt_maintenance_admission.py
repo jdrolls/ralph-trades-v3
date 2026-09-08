@@ -24,9 +24,9 @@ class Hold:
     host: str
     state: str
     requested_by: str
-    requested_at: Any
-    activated_at: Any
-    released_at: Any
+    requested_at: datetime
+    activated_at: datetime | None
+    released_at: datetime | None
     release_evidence_id: str | None
 
 
@@ -50,6 +50,20 @@ def _call(connection: Any, sql: str, args: tuple[Any, ...], *, commit: bool = Tr
         raise
 
 
+def _hold_uuid(value: Any) -> UUID:
+    """Accept stock psycopg2 UUID text without installing global typecasters."""
+    if isinstance(value, UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = UUID(value)
+            if str(parsed) == value:
+                return parsed
+        except ValueError:
+            pass
+    raise RuntimeError("maintenance hold returned malformed id")
+
+
 def _strict_bool(value: Any) -> bool:
     if type(value) is not bool:
         raise RuntimeError("maintenance function returned malformed boolean")
@@ -67,14 +81,15 @@ def acquire_entry_admission(connection: Any, host: str, producer_id: str, dispat
     return dispatch_id
 
 
-def finish_entry_admission(connection: Any, dispatch_id: str, confirmed_outcome: str) -> bool:
-    """Finish only a confirmed terminal outcome.
+def finish_entry_admission(connection: Any, host: str, producer_id: str,
+                           dispatch_id: str, confirmed_outcome: str) -> bool:
+    """Finish only a definitive rejection before dispatch.
 
-    Unknown, malformed, or timeout outcomes return ``False`` and leave the
+    Accepted, unknown, malformed, or timeout outcomes return ``False`` and leave the
     admission open.  A trusted reconciler must later record proof explicitly.
     """
-    return _strict_bool(_call(connection, "SELECT public.nt_finish_entry_admission(%s,%s)",
-                              (dispatch_id, confirmed_outcome)))
+    return _strict_bool(_call(connection, "SELECT public.nt_finish_entry_admission(%s,%s,%s,%s)",
+                              (host, producer_id, dispatch_id, confirmed_outcome)))
 
 
 def reconcile_entry_admission(connection: Any, dispatch_id: str, confirmed_outcome: str,
@@ -88,9 +103,7 @@ def request_maintenance_hold(connection: Any, host: str, requested_by: str) -> U
     """Create or return the current durable requested hold for ``host``."""
     hold_id = _call(connection, "SELECT public.nt_request_maintenance_hold(%s,%s)",
                     (host, requested_by))
-    if not isinstance(hold_id, UUID):
-        raise RuntimeError("maintenance hold returned malformed id")
-    return hold_id
+    return _hold_uuid(hold_id)
 
 
 def activate_after_drain(connection: Any, host: str, hold_id: UUID) -> bool:
@@ -108,7 +121,10 @@ def register_producer(connection: Any, host: str, producer_id: str, producer_rol
 def record_release_readiness(connection: Any, host: str, hold_id: UUID, evidence_id: str,
                              evidence_at: datetime | None = None) -> bool:
     """Record independent trusted evidence that makes release eligible."""
-    when = evidence_at or datetime.now(timezone.utc)
+    when = datetime.now(timezone.utc) if evidence_at is None else evidence_at
+    if not isinstance(when, datetime) or when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError("readiness evidence timestamp must be timezone-aware")
+    when = when.astimezone(timezone.utc)
     return _strict_bool(_call(connection, "SELECT public.nt_record_release_readiness(%s,%s,%s,%s)",
                               (host, str(hold_id), evidence_id, when)))
 
@@ -133,7 +149,13 @@ def read_hold(connection: Any, host: str) -> Hold | None:
             return None
         if len(row) != 8:
             raise RuntimeError("maintenance hold returned malformed row")
-        hold = Hold(*row)
+        hold = Hold(_hold_uuid(row[0]), *row[1:])
+        for timestamp in (hold.requested_at, hold.activated_at, hold.released_at):
+            if timestamp is not None and (not isinstance(timestamp, datetime)
+                    or timestamp.tzinfo is None or timestamp.utcoffset() is None):
+                raise RuntimeError("maintenance hold returned malformed timestamp")
+        if hold.requested_at is None:
+            raise RuntimeError("maintenance hold missing request timestamp")
         if (not isinstance(hold.hold_id, UUID) or hold.state not in {"requested", "active", "released"}
                 or not isinstance(hold.host, str) or not hold.host
                 or not isinstance(hold.requested_by, str) or not hold.requested_by):

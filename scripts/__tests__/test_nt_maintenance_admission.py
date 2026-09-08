@@ -33,7 +33,7 @@ def pg_runtime():
                "-e", "POSTGRES_PASSWORD=postgres", "-e", "POSTGRES_DB=postgres",
                "postgres:16-alpine")
     except (OSError, RuntimeError) as exc:
-        pytest.skip(f"docker unavailable: {exc}")
+        pytest.fail(f"docker unavailable: {exc}")
     try:
         for _ in range(120):
             if subprocess.run(["docker", "exec", name, "pg_isready", "-U", "postgres"],
@@ -41,7 +41,7 @@ def pg_runtime():
                 break
             time.sleep(0.2)
         else:
-            pytest.skip("temporary PostgreSQL did not become ready")
+            pytest.fail("temporary PostgreSQL did not become ready")
         port = int(docker("port", name, "5432/tcp").stdout.rsplit(":", 1)[1].strip())
         for _ in range(30):
             try:
@@ -130,7 +130,7 @@ def test_unknown_stays_open_and_blocks_drain_without_timeout_release(pg_runtime)
         cur.execute("SELECT nt_activate_after_drain('nt-unknown', %s)", (hold_id,))
         assert cur.fetchone()[0] is False
     owner.commit()
-    assert finish_entry_admission(producer, "dispatch-unknown", "timeout") is False
+    assert finish_entry_admission(producer, "nt-unknown", "producer-a", "dispatch-unknown", "timeout") is False
     producer.commit()
     with admin.cursor() as cur:
         cur.execute("SELECT state FROM nt_entry_admissions WHERE dispatch_id='dispatch-unknown'")
@@ -231,6 +231,11 @@ def test_readiness_expires_at_release(pg_runtime):
     with admin.cursor() as cur:
         cur.execute("UPDATE nt_maintenance_readiness SET recorded_at = clock_timestamp() - interval '11 seconds' WHERE evidence_id='proof-expiry'")
     admin.commit()
+    # Reusing an evidence identity cannot refresh its original observation time.
+    with reconciler.cursor() as cur:
+        cur.execute("SELECT nt_record_release_readiness('nt-expiry', %s, 'proof-expiry', clock_timestamp())", (hold_id,))
+        assert cur.fetchone()[0] is False
+    reconciler.commit()
     with pytest.raises(psycopg2.errors.InsufficientPrivilege):
         with owner.cursor() as cur:
             cur.execute("SELECT nt_explicit_release('nt-expiry', %s, 'proof-expiry')", (hold_id,))
@@ -262,3 +267,80 @@ def test_migration_rejects_preexisting_public_table(pg_runtime):
         with admin.cursor() as cur:
             cur.execute(f"DROP DATABASE {dbname}")
         admin.close()
+
+
+def test_stock_psycopg2_adapter_hold_lifecycle_and_aware_evidence(pg_runtime):
+    from datetime import datetime, timedelta, timezone
+    from nt_maintenance_admission import (
+        request_maintenance_hold, read_hold, activate_after_drain,
+        record_release_readiness, explicit_release,
+    )
+    owner = conn(pg_runtime, 'ralph_nt_maintenance_owner', 'owner')
+    reconciler = conn(pg_runtime, 'ralph_nt_evidence_reconciler', 'reconciler')
+    try:
+        with owner.cursor() as cur:
+            cur.execute("SELECT '11111111-1111-1111-1111-111111111111'::uuid")
+            assert type(cur.fetchone()[0]) is str  # No register_uuid workaround.
+        assert read_hold(owner, 'adapter-roundtrip') is None
+        hold_id = request_maintenance_hold(owner, 'adapter-roundtrip', 'operator')
+        assert isinstance(hold_id, UUID)
+        assert request_maintenance_hold(owner, 'adapter-roundtrip', 'operator') == hold_id
+        hold = read_hold(owner, 'adapter-roundtrip')
+        assert hold.hold_id == hold_id and hold.state == 'requested'
+        assert hold.requested_at.utcoffset() is not None
+        assert activate_after_drain(owner, hold.host, hold_id)
+        assert read_hold(owner, hold.host).activated_at.utcoffset() is not None
+        with pytest.raises(ValueError, match='timezone-aware'):
+            record_release_readiness(reconciler, hold.host, hold_id, 'naive', datetime.now())
+        when = datetime.now(timezone(timedelta(hours=5)))
+        assert record_release_readiness(reconciler, hold.host, hold_id, 'aware', when)
+        assert not record_release_readiness(reconciler, hold.host, hold_id, 'aware', when)
+        assert explicit_release(owner, hold.host, hold_id, 'aware')
+        released = read_hold(owner, hold.host)
+        assert released.state == 'released'
+        assert released.released_at.utcoffset() is not None
+        assert released.release_evidence_id == 'aware'
+    finally:
+        owner.close(); reconciler.close()
+
+
+def test_finish_requires_exact_authenticated_registration(pg_runtime):
+    from nt_maintenance_admission import register_producer, acquire_entry_admission, finish_entry_admission
+    admin = conn(pg_runtime, 'postgres', 'postgres')
+    owner = conn(pg_runtime, 'ralph_nt_maintenance_owner', 'owner')
+    producers = []
+    try:
+        with admin.cursor() as cur:
+            for role in ('producer_a', 'producer_b', 'producer_unregistered'):
+                cur.execute(f"CREATE ROLE {role} LOGIN NOINHERIT PASSWORD 'local-test'")
+                cur.execute(f'GRANT ralph_nt_entry_producer TO {role}')
+                cur.execute(f'GRANT EXECUTE ON FUNCTION nt_acquire_entry_admission(text,text,text), nt_finish_entry_admission(text,text,text,text) TO {role}')
+            cur.execute("CREATE ROLE producer_inherit LOGIN INHERIT PASSWORD 'local-test'")
+        admin.commit()
+        with pytest.raises(psycopg2.errors.InvalidParameterValue):
+            register_producer(owner, 'host-unsafe', 'unsafe', 'producer_inherit')
+        for suffix in ('a', 'b'):
+            register_producer(owner, f'host-{suffix}', f'id-{suffix}', f'producer_{suffix}')
+        producers = [conn(pg_runtime, role, 'local-test') for role in
+                     ('producer_a', 'producer_b', 'producer_unregistered')]
+        a, b, unregistered = producers
+        acquire_entry_admission(a, 'host-a', 'id-a', 'owned-a')
+        acquire_entry_admission(b, 'host-b', 'id-b', 'owned-b')
+        for caller, host, producer_id in ((a, 'host-b', 'id-b'),
+                                          (unregistered, 'host-b', 'id-b'),
+                                          (a, 'host-a', 'id-b')):
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+                finish_entry_admission(caller, host, producer_id, 'owned-b', 'rejected')
+        # A legitimate registration cannot resolve a dispatch belonging elsewhere.
+        assert not finish_entry_admission(a, 'host-a', 'id-a', 'owned-b', 'rejected')
+        for outcome in ('confirmed', 'cancelled', 'exited', 'timeout', None):
+            assert not finish_entry_admission(b, 'host-b', 'id-b', 'owned-b', outcome)
+        with admin.cursor() as cur:
+            cur.execute("SELECT state FROM nt_entry_admissions WHERE dispatch_id='owned-b'")
+            assert cur.fetchone()[0] == 'open'
+        assert finish_entry_admission(b, 'host-b', 'id-b', 'owned-b', 'rejected')
+        assert not finish_entry_admission(b, 'host-b', 'id-b', 'owned-b', 'rejected')
+    finally:
+        for connection in producers:
+            connection.close()
+        admin.close(); owner.close()
