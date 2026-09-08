@@ -17,6 +17,7 @@ def test_only_current_process_restart_can_attest_signal(tmp_path, monkeypatch):
     monkeypatch.setattr(evidence, 'PROCESS_COMMIT', sha)
     def write(pid=os.getpid(), commit=sha, activation='restart'):
         marker.write_text(f'artifact_sha={commit}\ncheckout_sha={commit}\nmain_pid={pid}\nactivation={activation}\n')
+        marker.chmod(0o600)
     write()
     receipt=evidence.exercised_signal_context(seat(), marker_path=marker)
     assert receipt['target_commit']==sha
@@ -31,6 +32,13 @@ def test_only_current_process_restart_can_attest_signal(tmp_path, monkeypatch):
     assert evidence.exercised_signal_context(seat(), marker_path=marker) is None
     write(activation='hot_reload')
     assert evidence.exercised_signal_context(seat(), marker_path=marker) is None
+    write()
+    marker.chmod(0o666)
+    assert evidence.exercised_signal_context(seat(), marker_path=marker) is None
+    marker.chmod(0o600)
+    link=tmp_path/'symlink'
+    link.symlink_to(marker)
+    assert evidence.exercised_signal_context(seat(), marker_path=link) is None
     marker.unlink()
     assert evidence.exercised_signal_context(seat(), marker_path=marker) is None
 
@@ -46,3 +54,11 @@ def test_dirty_checkout_cannot_supply_process_commit(tmp_path):
     assert evidence.capture_process_commit(tmp_path)
     (tmp_path/'code').write_text('uncommitted')
     assert evidence.capture_process_commit(tmp_path) is None
+
+
+def test_receipt_helper_import_never_changes_module_search_path():
+    import sys
+    before=list(sys.path)
+    evidence._receipt_helpers.cache_clear()
+    assert evidence._receipt_helpers().executor_event_receipt
+    assert sys.path==before

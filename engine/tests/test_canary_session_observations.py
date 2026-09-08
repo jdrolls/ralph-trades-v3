@@ -105,3 +105,14 @@ def test_equivalent_price_and_time_encoding_cannot_hide_duplicate_fill():
     kwargs['fills'].append(duplicate)
     with pytest.raises(ValueError, match='duplicate_exported_fill_identity'):
         producer.build_observation(**kwargs)
+
+
+def test_fractional_contract_scale_preserves_decimal_database_identity():
+    from decimal import Decimal
+    from canary_rollout_common import content_hash
+    kwargs=inputs()
+    kwargs['strategy']['contract_size']=Decimal('0.1')
+    event=kwargs['signals'][0]
+    event['detail']['contract_size']=0.1
+    event['event_hash']=content_hash({k:event[k] for k in ('feature_name','phase','live_strategy_id','executor_revision','detail')})
+    assert producer.build_observation(**kwargs)['detail']['matched_real_fills']==1

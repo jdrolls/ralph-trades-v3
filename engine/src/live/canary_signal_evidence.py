@@ -6,6 +6,9 @@ changed process provenance omits evidence rather than attributing it to HEAD.
 from __future__ import annotations
 
 import logging
+import importlib.util
+from functools import lru_cache
+import stat
 import os
 from pathlib import Path
 import re
@@ -46,7 +49,16 @@ def exercised_signal_context(strategy, *, feature_name='canary_selfcheck', marke
     if not re.fullmatch(r'SimRalph-[1-9][0-9]*', strategy.broker_account_name or ''):
         return None
     try:
-        marker = dict(line.split('=', 1) for line in marker_path.read_text().splitlines() if '=' in line)
+        # The deploy marker is owner-written in /tmp. Refuse symlinks, foreign
+        # ownership and writable-by-others files rather than trusting the path.
+        with os.fdopen(os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW), 'r') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError('unsafe process marker ownership or permissions')
+            raw_marker = source.read(4097)
+            if len(raw_marker) > 4096:
+                raise ValueError('oversized process marker')
+        marker = dict(line.split('=', 1) for line in raw_marker.splitlines() if '=' in line)
         if (not PROCESS_COMMIT or marker.get('artifact_sha') != PROCESS_COMMIT
                 or marker.get('checkout_sha') != PROCESS_COMMIT
                 or marker.get('main_pid') != str(os.getpid())
@@ -71,16 +83,23 @@ def exercised_signal_context(strategy, *, feature_name='canary_selfcheck', marke
         return None
 
 
+@lru_cache(maxsize=1)
+def _receipt_helpers():
+    # Import only the canonical helper file; never add scripts/ to the executor's
+    # module search path, where it could shadow a later broker/stdlib import.
+    spec = importlib.util.spec_from_file_location('ralph_canary_receipts', ROOT / 'scripts/canary_rollout_common.py')
+    if spec is None or spec.loader is None:
+        raise ImportError('canonical canary receipt helpers unavailable')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def persist_signal_context(session, evidence):
     context = evidence.get('_canary_exercise')
     if context is None:
         return
-    # Import the canonical append-only event helpers without a second writer contract.
-    import sys
-    script_dir = str(ROOT / 'scripts')
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
-    from canary_rollout_common import executor_event_receipt, insert_executor_event
+    helpers = _receipt_helpers()
     detail = {
         **context,
         'decision_fingerprint': evidence['decision_fingerprint'],
@@ -89,8 +108,8 @@ def persist_signal_context(session, evidence):
         'source_bars': evidence['source_bars'],
         'strategy_snapshot': evidence['strategy_snapshot'],
     }
-    receipt = executor_event_receipt(
+    receipt = helpers.executor_event_receipt(
         feature_name=context['feature_name'], phase='canary',
         live_strategy_id=evidence['live_strategy_id'], executor_revision='canary', detail=detail,
     )
-    insert_executor_event(session, receipt)
+    helpers.insert_executor_event(session, receipt)

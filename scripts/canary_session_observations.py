@@ -9,7 +9,7 @@ an explicit exercised-signal producer before they can earn SLO evidence.
 from __future__ import annotations
 
 from datetime import datetime, time, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import re
 import math
 from zoneinfo import ZoneInfo
@@ -31,6 +31,16 @@ def utc(value):
 
 def positive_int(value):
     return type(value) is int and value > 0
+
+
+def contract_scale(value):
+    try:
+        scale = Decimal(str(value))
+        if not scale.is_finite() or scale <= 0:
+            raise ValueError('invalid_contract_scale')
+        return scale
+    except InvalidOperation as exc:
+        raise ValueError('invalid_contract_scale') from exc
 
 
 def build_observation(*, feature, seat, strategy, signals, orders, fills,
@@ -70,7 +80,7 @@ def build_observation(*, feature, seat, strategy, signals, orders, fills,
                 or detail.get('winner_id') != str(strategy['winner_id'])
                 or detail.get('instrument_id') != strategy['instrument_id']
                 or detail.get('strategy_type_id') != strategy['strategy_type_id']
-                or detail.get('contract_size') != strategy['contract_size']
+                or contract_scale(detail.get('contract_size')) != contract_scale(strategy['contract_size'])
                 or detail.get('strategy_snapshot', {}).get('parameters') != strategy['parameters']
                 or detail.get('role') != seat['role'] or not positive_int(detail.get('process_id'))):
             raise ValueError('exercise_identity_or_version_mismatch')

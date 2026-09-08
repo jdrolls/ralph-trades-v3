@@ -37,7 +37,7 @@ transactions protect the consistent snapshot. Observations pin `canary_started_a
 the SLO verifier refuses an absent or different rollout epoch, even on the same
 commit. Feature flags remain SELECT-only for the collector. Retries preserve one observation
 per feature/commit/seat/session, irrespective of audit run ID. Changed evidence
-or a later degraded audit appends an invalidation that makes the unchanged SLO
+or a later degraded audit appends an invalidation that makes the SLO
 verifier inconclusive; it cannot silently retain an earlier green.
 
 The actual `canary_selfcheck` signal call site is instrumented. Future feature
@@ -49,7 +49,8 @@ whole-fleet executor restart into an isolated canary.
 ## Activation and acceptance
 
 Deploy code through merged main and restart the executor with an exact
-process-bound restart marker. The next existing scheduled audit loads the new
+process-bound restart marker, owned by the service user with mode `0600`
+(symlinks and writable-by-others markers are refused). The next existing scheduled audit loads the new
 collector. Historical sessions cannot be backfilled because their missing
 process/signal evidence cannot be recovered honestly.
 
