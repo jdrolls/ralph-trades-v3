@@ -91,3 +91,29 @@ def test_observed_reversal_is_not_excused_by_short_exit_lag():
     assert episode.state == "follower_early_exit"
     assert episode.causal_classification == "follower_exited_while_source_open_then_reversed"
     assert tracker.is_halted(route)
+
+
+def test_normal_copy_preserves_supplied_exit_identity():
+    tracker = CopyEpisodeTracker()
+    route = CopyRoute("source", "follower", "MYM.v.0", "source-order")
+    start = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
+    tracker.observe(route, source_position=1, follower_position=1, observed_at=start)
+    episode = tracker.observe(route, source_position=0, follower_position=0,
+                              observed_at=start + timedelta(minutes=2),
+                              follower_order_id="normal-follower-exit")
+    assert episode.state == "copy_pass"
+    assert episode.follower_exit_id == "normal-follower-exit"
+
+
+def test_forced_reload_cannot_erase_newer_pending_exit():
+    from src.live.copy_episode import CopyEpisode
+
+    tracker = CopyEpisodeTracker()
+    route = CopyRoute("source", "follower", "MYM.v.0", "source-order")
+    start = datetime(2026, 9, 2, 14, tzinfo=timezone.utc)
+    tracker.observe(route, source_position=1, follower_position=1, observed_at=start)
+    current = tracker.observe(route, source_position=1, follower_position=0,
+                              observed_at=start + timedelta(minutes=2))
+    tracker.restore_episodes([CopyEpisode(route=route, source_entry_at=start)])
+    assert tracker.episode(route) is current
+    assert current.pending_follower_exit_at == start + timedelta(minutes=2)
