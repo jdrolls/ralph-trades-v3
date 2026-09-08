@@ -1,0 +1,35 @@
+name: Campaign capacity probe safety
+on:
+  pull_request:
+    paths:
+      - 'scripts/campaign_capacity_probe.py'
+      - 'scripts/copier_coverage_reconcile.py'
+      - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
+      - 'scripts/__tests__/test_campaign_capacity_probe.py'
+      - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
+      - '.github/workflows/campaign-capacity-probe.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/campaign_capacity_probe.py'
+      - 'scripts/copier_coverage_reconcile.py'
+      - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
+      - 'scripts/__tests__/test_campaign_capacity_probe.py'
+      - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
+      - '.github/workflows/campaign-capacity-probe.yml'
+permissions:
+  contents: read
+jobs:
+  simulation-probe-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest
+      - name: Verify isolated cohort, native proof, and failure cleanup
+        run: python -m pytest -q scripts/__tests__/test_campaign_capacity_probe.py
+      - name: Verify database assignment guard and concurrent lease acquisition
+        run: bash scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh
