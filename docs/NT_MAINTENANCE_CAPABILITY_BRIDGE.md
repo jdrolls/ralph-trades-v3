@@ -100,15 +100,18 @@ incidents, revocation, replay, renewal, expiry and immutable history. Its incide
 table uses the existing incident migration's actual DDL. Other provider/host
 observations in tests are fixtures, not live containment evidence.
 
-The final typed order-lifecycle reconciler must be integrated and reviewed before
-this schema is deployed. The earlier provider schema's free-form reconciler IDs
-cannot establish accepted-entry drainage safely by themselves. Actual complete
+The typed order-lifecycle reconciler is integrated in this branch and must be
+reviewed together with the bridge before deployment. The combined PostgreSQL
+test proves that free-form reconciliation is denied and an exact bound terminal
+receipt permits drainage before bridge publication. Lifecycle payload hashing
+uses built-in `pg_catalog.sha256`, avoiding an assumption that the separately
+protected `pgcrypto` extension lives in `public`. Actual complete
 inventory, persistent external/native entry enforcement, deployed SHA and process
 identity evidence, protected verifier provisioning, clock synchronization and an
 attended console recording remain prerequisites. No production database or host
 was touched during this work.
 
-The combined bridge, maintenance admission and launch/outage suites passed
-37 tests with no skips using PostgreSQL 16 and stock psycopg2. The run used an
-isolated local virtual environment for the provider's HTTP/Pydantic dependencies;
-three existing deprecation warnings were emitted.
+Run the PostgreSQL script suites separately from engine test collection: the
+engine's database guard rejects the disposable script fixtures' database names.
+Do not disable the guard globally. The local provider dependencies are installed
+in an isolated test virtual environment, and existing deprecation warnings remain.

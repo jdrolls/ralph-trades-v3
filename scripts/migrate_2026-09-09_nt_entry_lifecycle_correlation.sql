@@ -138,7 +138,7 @@ BEGIN
       canonical_contract, action, quantity, terminal_state, observed_at, payload_digest, payload)
     SELECT p_dispatch_id, p_account, p_custom_order_id, p_native_order_id, p_contract, p_action,
       p_quantity, p_terminal_state, p_observed_at,
-      'sha256:' || encode(public.digest(convert_to(p_payload::text, 'UTF8'), 'sha256'), 'hex'), p_payload
+      'sha256:' || encode(pg_catalog.sha256(convert_to(p_payload::text, 'UTF8')), 'hex'), p_payload
     WHERE EXISTS (SELECT 1 FROM public.nt_entry_admissions a WHERE a.dispatch_id = p_dispatch_id
       AND a.state = 'open' AND a.account = p_account AND a.custom_order_id = p_custom_order_id
       AND a.canonical_contract = p_contract AND a.requested_action = p_action
@@ -148,12 +148,12 @@ BEGIN
   IF rid IS NULL THEN
     SELECT receipt_id INTO rid FROM public.nt_entry_lifecycle_receipts
       WHERE dispatch_id = p_dispatch_id
-        AND payload_digest = 'sha256:' || encode(public.digest(convert_to(p_payload::text, 'UTF8'), 'sha256'), 'hex');
+        AND payload_digest = 'sha256:' || encode(pg_catalog.sha256(convert_to(p_payload::text, 'UTF8')), 'hex');
     IF rid IS NULL THEN RAISE EXCEPTION 'lifecycle receipt does not match open admission' USING ERRCODE = '22023'; END IF;
   END IF;
   UPDATE public.nt_entry_admissions SET state='resolved', outcome = CASE WHEN p_terminal_state = 'Filled' THEN 'confirmed' ELSE 'cancelled' END,
       resolved_at = clock_timestamp(), evidence_id = 'lifecycle:' || rid::text,
-      lifecycle_evidence_digest = 'sha256:' || encode(public.digest(convert_to(p_payload::text, 'UTF8'), 'sha256'), 'hex')
+      lifecycle_evidence_digest = 'sha256:' || encode(pg_catalog.sha256(convert_to(p_payload::text, 'UTF8')), 'hex')
     WHERE dispatch_id = p_dispatch_id AND state = 'open';
   RETURN rid;
 END $$;

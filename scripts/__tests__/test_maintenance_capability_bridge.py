@@ -40,12 +40,12 @@ def bridge_pg():
             return _docker('exec','-i',name,'psql','-X','-U','postgres','-d','ralph','-v','ON_ERROR_STOP=1',input_text=value)
         sql("CREATE ROLE ralph LOGIN; CREATE ROLE ralph_production_capability NOLOGIN NOINHERIT; CREATE ROLE ralph_production_executor NOLOGIN NOINHERIT;")
         _docker('exec','-i',name,'psql','-X','-U','postgres','-d','ralph','-v','ON_ERROR_STOP=1','-v','expected_database=ralph','-v','capability_owner_role=postgres','-v','runtime_role=ralph',input_text=(ROOT/'scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql').read_text())
-        for migration in ('migrate_2026-09-08_terminate_fallback.sql','migrate_2026-09-08_attended_launch.sql','migrate_2026-09-08_nt_maintenance_admission.sql'):
+        for migration in ('migrate_2026-09-08_terminate_fallback.sql','migrate_2026-09-08_attended_launch.sql','migrate_2026-09-08_nt_maintenance_admission.sql','migrate_2026-09-09_nt_entry_lifecycle_correlation.sql'):
             sql((ROOT/'scripts'/migration).read_text())
         incident=(ROOT/'scripts/migrate_2026-08-13_incident_observer.sql').read_text()
         sql(incident[incident.index('CREATE TABLE IF NOT EXISTS incidents ('):incident.index('CREATE INDEX IF NOT EXISTS incidents_open_sla_idx')])
         sql((ROOT/'scripts/migrate_2026-09-08_maintenance_capability_bridge.sql').read_text())
-        sql("ALTER ROLE ralph_nt_containment_verifier LOGIN PASSWORD 'verifier'; CREATE ROLE bridge_entry LOGIN NOINHERIT PASSWORD 'entry';")
+        sql("ALTER ROLE ralph_nt_containment_verifier LOGIN PASSWORD 'verifier'; ALTER ROLE ralph_nt_evidence_reconciler LOGIN PASSWORD 'reconciler'; CREATE ROLE bridge_entry LOGIN NOINHERIT PASSWORD 'entry';")
         yield port
     finally:
         _docker('rm','-f',name)  # Exact owned container only.
@@ -187,3 +187,24 @@ def test_coordinator_and_outage_guard_use_real_bridge(case):
     assert case['query']('SELECT production_capability_outage_hold_matches(%s)',(Json(payload),))
     payload['generation']='2'
     assert not case['query']('SELECT production_capability_outage_hold_matches(%s)',(Json(payload),))
+
+
+def test_only_bound_lifecycle_receipt_allows_drain_and_bridge(case):
+    from test_nt_lifecycle_receipts import payload
+    marker=str(uuid.uuid4());dispatch=str(uuid.uuid4())
+    case['query']("UPDATE nt_maintenance_holds SET state='requested',activated_at=NULL")
+    case['query']("INSERT INTO nt_entry_admissions(dispatch_id,host,producer_id,account,canonical_contract,requested_action,requested_quantity,custom_order_id) VALUES(%s,'nt-windows','ralph-live-entry','Sim-1','ES 09-26','Buy',2,%s)",(dispatch,marker))
+    assert not case['query']("SELECT nt_activate_after_drain('nt-windows',%s)",(case['proof']['hold_id'],))
+    assert not case['send']()
+    reconciler=psycopg2.connect(case['admin'].dsn,user='ralph_nt_evidence_reconciler',password='reconciler');reconciler.autocommit=True
+    try:
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            case['query']("SELECT nt_reconcile_entry_admission(%s,'confirmed','invented')",(dispatch,),connection=reconciler)
+        data=payload(marker)
+        params=(dispatch,'Sim-1',marker,'native-'+marker,'ES 09-26','Buy',2,'Filled',datetime.now(timezone.utc),Json(data))
+        receipt=case['query']('SELECT nt_record_entry_lifecycle_receipt(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',params,connection=reconciler)
+        assert receipt
+    finally: reconciler.close()
+    assert case['query']("SELECT nt_activate_after_drain('nt-windows',%s)",(case['proof']['hold_id'],))
+    assert case['send']()
+    assert case['read']()['entry_state']=='blocked'
