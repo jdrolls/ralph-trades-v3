@@ -11,11 +11,11 @@ from src.core.firm_configs import ALL_FIRM_CONFIGS, run_pa_sim_firm
 
 
 def _synthetic_winning_trades(daily_profit: float, huge_day_profit: float = 0.0):
-    """Build 45 weekday sessions with two all-winning trades per session."""
-    dates = pd.date_range("2025-01-06", periods=45, freq="B", tz="UTC")
+    """Build 120 calendar sessions with two all-winning trades per session."""
+    dates = pd.date_range("2025-01-06", periods=120, freq="D", tz="UTC")
     rows = []
     for index, date in enumerate(dates):
-        profit = huge_day_profit if index == 0 else daily_profit
+        profit = huge_day_profit if index == 30 else daily_profit
         for hour in (10, 14):
             rows.append(
                 {

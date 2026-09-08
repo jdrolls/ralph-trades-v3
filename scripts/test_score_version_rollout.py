@@ -142,7 +142,17 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         self.assertIn("CURRENT_SCORE_VERSION", source)
         self.assertIn('"ver": CURRENT_SCORE_VERSION', source)
 
-    def test_error_upsert_preserves_existing_score_version_for_pure_error(self):
+    def test_manual_winner_score_failure_invalidates_prior_candidate_row(self):
+        source = (SCRIPTS_DIR / "score_winners_for_firms.py").read_text()
+        helper = source[source.index("def _invalidate_firm_score"):source.index("def _demote_stale_losers")]
+        self.assertIn("error_message = EXCLUDED.error_message", helper)
+        self.assertIn("score_version = EXCLUDED.score_version", helper)
+        self.assertIn("contract_compatible = false", helper)
+        self.assertIn("session_calendar_id = NULL", helper)
+        self.assertIn("simulation_contract_version = NULL", helper)
+        self.assertIn("_invalidate_firm_score(", source)
+
+    def test_error_upsert_invalidates_existing_score_version_for_pure_error(self):
         worker = import_firm_worker()
         captured_calls = []
 
@@ -161,7 +171,7 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         conflict_clause = statement.split("ON CONFLICT", 1)[1]
         self.assertNotIn("eval_pass_rate", insert_columns)
         self.assertIn("score_version", insert_columns)
-        self.assertNotIn("score_version = EXCLUDED.score_version", conflict_clause)
+        self.assertIn("score_version = EXCLUDED.score_version", conflict_clause)
         self.assertEqual(parameters["ver"], worker.UNSCORED_SCORE_VERSION)
         self.assertNotEqual(parameters["ver"], worker.CURRENT_SCORE_VERSION)
         self.assertNotIn("epr", parameters)
@@ -187,7 +197,7 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         conflict_clause = statement.split("ON CONFLICT", 1)[1]
         self.assertNotIn("eval_pass_rate", insert_columns)
         self.assertIn("score_version", insert_columns)
-        self.assertNotIn("score_version = EXCLUDED.score_version", conflict_clause)
+        self.assertIn("score_version = EXCLUDED.score_version", conflict_clause)
         self.assertEqual(parameters["ver"], worker.UNSCORED_SCORE_VERSION)
         self.assertNotIn("epr", parameters)
         self.assertNotIn("cc", parameters)

@@ -275,8 +275,29 @@ def upsert_score(
                 (:wid, :firm, :acct, false, :err, :ver, :dur, NOW())
             ON CONFLICT (winner_id, firm, account_size)
             DO UPDATE SET
+                eval_pass_rate = NULL,
+                eval_avg_days = NULL,
+                eval_score = NULL,
+                pa_survival_rate = NULL,
+                pa_avg_cycles = NULL,
+                pa_avg_extracted = NULL,
+                pa_score = NULL,
+                pa_consistency_violation_rate = NULL,
+                contract_compatible = false,
+                data_end_timestamp = NULL,
+                score_version = EXCLUDED.score_version,
                 error_message = EXCLUDED.error_message,
                 scoring_duration_ms = EXCLUDED.scoring_duration_ms,
+                session_calendar_id = NULL,
+                session_calendar_version = NULL,
+                simulation_contract_version = NULL,
+                entry_window_version = NULL,
+                early_closes_version = NULL,
+                evaluation_expiry_version = NULL,
+                evaluation_expiry_days = NULL,
+                payout_qualifying_rule_version = NULL,
+                payout_qualifying_days = NULL,
+                payout_min_day_profit = NULL,
                 scored_at = NOW()
         """), {
             "wid": winner_id, "firm": firm, "acct": account_size,
