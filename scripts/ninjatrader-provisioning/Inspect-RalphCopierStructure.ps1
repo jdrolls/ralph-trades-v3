@@ -24,11 +24,14 @@ try {
     $stage = 'window'
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
-    # Cache immutable identity/display properties for the whole raw subtree.
-    # UIA Current access otherwise performs a cross-process request for every
-    # property on every node and can consume the bounded walk before 512 nodes.
+    # Cache the bounded element snapshot properties explicitly. Cached values
+    # are a snapshot and may become stale; final root/process fences below use
+    # Current deliberately. TreeWalker methods require the CacheRequest
+    # overload; Activate alone does not cache TreeWalker results.
     $cache = New-Object System.Windows.Automation.CacheRequest
     $cache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+    $cache.TreeScope = [System.Windows.Automation.TreeScope]::Element
+    $cache.TreeFilter = [System.Windows.Automation.AutomationElement]::RawViewCondition
     @([System.Windows.Automation.AutomationElement]::ProcessIdProperty,
       [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
       [System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty,
@@ -79,39 +82,39 @@ try {
         if ($rows.Count -ge 512) { throw 'node_bound_exceeded' }
         $item = $queue.Dequeue()
         $element = $item.element
-        $current = $element.Current
-        if ($current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
+        $cached = $element.Cached
+        if ($cached.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
         $runtimeId = [string]::Join(',', [int[]]$element.GetRuntimeId())
         if (-not $seen.Add($runtimeId)) { throw 'ambiguous_repeated_element' }
         $index = $rows.Count
         $patterns = @($element.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
         if ($patterns.Count -gt 32) { throw 'pattern_bound_exceeded' }
         $knownLabel = $null
-        if (-not $current.IsPassword -and $current.Name -cin @('Apex Copier','Apex Trade Copier','Control Center','ON','OFF')) { $knownLabel = $current.Name }
+        if (-not $cached.IsPassword -and $cached.Name -cin @('Apex Copier','Apex Trade Copier','Control Center','ON','OFF')) { $knownLabel = $cached.Name }
         $nameToken = $null; $idToken = $null; $classToken = $null
         $automationId = $null; $className = $null
-        if (-not $current.IsPassword) {
-            $nameToken = Token $current.Name
-            $idToken = Token $current.AutomationId
-            $classToken = Token $current.ClassName
-            $automationId = SafeIdentifier $current.AutomationId
-            $className = SafeIdentifier $current.ClassName
+        if (-not $cached.IsPassword) {
+            $nameToken = Token $cached.Name
+            $idToken = Token $cached.AutomationId
+            $classToken = Token $cached.ClassName
+            $automationId = SafeIdentifier $cached.AutomationId
+            $className = SafeIdentifier $cached.ClassName
         }
-        $bounds = if ([bool]$current.IsOffscreen) { $null } else { SafeBounds $current.BoundingRectangle }
+        $bounds = if ([bool]$cached.IsOffscreen) { $null } else { SafeBounds $cached.BoundingRectangle }
         $rows.Add([ordered]@{ index=$index; parent=$item.parent; depth=$item.depth;
-            process_id=$current.ProcessId; control_type=$current.ControlType.ProgrammaticName;
+            process_id=$cached.ProcessId; control_type=$cached.ControlType.ProgrammaticName;
             known_label=$knownLabel; name_token=$nameToken; automation_id_token=$idToken;
             class_token=$classToken; automation_id=$automationId; class_name=$className; bounds=$bounds;
-            password=[bool]$current.IsPassword;
-            enabled=[bool]$current.IsEnabled; offscreen=[bool]$current.IsOffscreen; patterns=$patterns })
-        $child = $walker.GetFirstChild($element)
+            password=[bool]$cached.IsPassword;
+            enabled=[bool]$cached.IsEnabled; offscreen=[bool]$cached.IsOffscreen; patterns=$patterns })
+        $child = $walker.GetFirstChild($element, $cache)
         if ($child -and $item.depth -ge 16) { throw 'depth_bound_exceeded' }
         while ($child) {
             if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
             if (($queue.Count + $rows.Count) -ge 512) { throw 'node_bound_exceeded' }
-            if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
+            if ($child.Cached.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
             $queue.Enqueue(@{ element=$child; parent=$index; depth=($item.depth + 1) })
-            $child = $walker.GetNextSibling($child)
+            $child = $walker.GetNextSibling($child, $cache)
         }
     }
     Assert-Identity

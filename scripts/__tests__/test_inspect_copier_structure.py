@@ -118,9 +118,14 @@ def test_powershell_has_only_passive_uia_method_allowlist():
     # Explicit list means introducing a new UIA method requires test review.
     calls = set(re.findall(r'\$(?:root|element|child|walker)\.([A-Za-z]+)\(', source))
     assert calls == {'GetRuntimeId', 'GetSupportedPatterns', 'GetFirstChild', 'GetNextSibling'}
-    assert '$current.ProcessId -ne $ExpectedProcessId' in source
-    assert '$child.Current.ProcessId -ne $ExpectedProcessId' in source
+    assert '$cached.ProcessId -ne $ExpectedProcessId' in source
+    assert '$child.Cached.ProcessId -ne $ExpectedProcessId' in source
     assert 'CacheRequest' in source
+    assert 'GetFirstChild($element, $cache)' in source
+    assert 'GetNextSibling($child, $cache)' in source
+    assert 'TreeScope]::Element' in source
+    assert 'CachedChildren' not in source
+    assert '$element.Current' not in source and '$child.Current' not in source
     assert 'inspection_time_bound' in source and 'node_bound_exceeded' in source
     assert 'depth_bound_exceeded' in source and 'pattern_bound_exceeded' in source
     assert 'Assert-Identity' in source and 'UserInteractive' in source
