@@ -31,7 +31,7 @@ try {
     $cache = New-Object System.Windows.Automation.CacheRequest
     $cache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
     $cache.TreeScope = [System.Windows.Automation.TreeScope]::Element
-    $cache.TreeFilter = [System.Windows.Automation.AutomationElement]::RawViewCondition
+    $cache.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition
     @([System.Windows.Automation.AutomationElement]::ProcessIdProperty,
       [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
       [System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty,
