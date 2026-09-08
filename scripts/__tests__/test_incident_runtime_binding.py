@@ -75,7 +75,7 @@ def test_store_calls_only_guarded_routines_and_rejects_bad_fence_uuid():
     sql, params = connection.cursor_obj.calls[-1]
     assert "production_capability_execution_fence" in sql
     assert "production_capability_intents" not in sql
-    assert params[0] == intent.intent_id
+    assert params[0] == str(intent.intent_id)
 
 
 def test_store_decodes_postgres_jsonb_timestamp_string():
@@ -104,6 +104,16 @@ def test_abort_maps_denial_to_sql_reconciliation_code():
     intent = type("Intent", (), {"intent_id": uuid.uuid4(), "owner_id": "owner"})()
     assert store.abort_pending(intent, object(), CapabilityDenial.EXECUTION_FENCE_FAILED) == claim
     assert connection.cursor_obj.calls[-1][1][2] == "reconciliation_execution_fence_failed"
+
+
+def test_recover_claim_uses_guarded_capability_routine_and_owner():
+    connection = Connection(True)
+    store = PostgresDurableIntentStore(connection, executor_connection=Connection(None))
+    intent = type("Intent", (), {"intent_id": uuid.uuid4(), "owner_id": "owner"})()
+    assert store.recover_execution_claim(intent) is True
+    sql, params = connection.cursor_obj.calls[-1]
+    assert "production_capability_recover_execution_claim" in sql
+    assert params == (str(intent.intent_id), "owner")
 
 
 class Broker:

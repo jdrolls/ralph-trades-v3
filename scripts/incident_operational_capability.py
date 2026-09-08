@@ -321,6 +321,9 @@ class DurableIntentStore(Protocol):
     ) -> bool:
         """Append a receipt only for the exact durable execution claim."""
 
+    def recover_execution_claim(self, intent: DurableOperationIntent) -> bool:
+        """Close an expired claim as UNKNOWN through the guarded recovery routine."""
+
 
 class PostgresDurableIntentStore:
     """Production adapter for the guarded capability SQL routines.
@@ -430,7 +433,7 @@ class PostgresDurableIntentStore:
                      request: CapabilityRequest) -> bool:
         result = self._call(
             "SELECT public.production_capability_consume_intent(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (intent.intent_id, intent.grant_id, lease.lease_id, intent.owner_id,
+            (str(intent.intent_id), str(intent.grant_id), str(lease.lease_id), intent.owner_id,
              intent.operation.value, intent.scope_digest, intent.replay_key,
              intent.source_intent_id, request.risk.evidence_id,
              list(request.completed_step_idempotency_keys)),
@@ -441,7 +444,7 @@ class PostgresDurableIntentStore:
                         request: CapabilityRequest) -> uuid.UUID | None:
         result = self._call(
             "SELECT public.production_capability_execution_fence(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (intent.intent_id, intent.grant_id, lease.lease_id, intent.owner_id,
+            (str(intent.intent_id), str(intent.grant_id), str(lease.lease_id), intent.owner_id,
              intent.operation.value, intent.scope_digest, intent.replay_key,
              intent.source_intent_id, request.risk.evidence_id,
              list(request.completed_step_idempotency_keys)),
@@ -461,7 +464,7 @@ class PostgresDurableIntentStore:
             return None
         result = self._call(
             "SELECT public.production_capability_abort_pending_intent(%s,%s,%s)",
-            (intent.intent_id, intent.owner_id, f"reconciliation_{detail.value}"),
+            (str(intent.intent_id), intent.owner_id, f"reconciliation_{detail.value}"),
         )
         if isinstance(result, uuid.UUID):
             return result
@@ -479,10 +482,18 @@ class PostgresDurableIntentStore:
         observation = receipt.observation.as_dict() if receipt.observation is not None else None
         result = self._call(
             "SELECT public.production_capability_record_receipt(%s,%s,%s,%s,%s,%s,%s::jsonb)",
-            (receipt.receipt_id, intent.intent_id, claim_id, intent.owner_id,
+            (receipt.receipt_id, str(intent.intent_id), str(claim_id), intent.owner_id,
              "success" if receipt.result is CapabilityResult.SUCCESS else "unknown",
              receipt.detail, json.dumps(observation, separators=(",", ":")) if observation is not None else None),
             executor=True,
+        )
+        return type(result) is bool and result
+
+    def recover_execution_claim(self, intent: DurableOperationIntent) -> bool:
+        """Recover only this owner's claim after the SQL liveness window expires."""
+        result = self._call(
+            "SELECT public.production_capability_recover_execution_claim(%s,%s)",
+            (str(intent.intent_id), intent.owner_id),
         )
         return type(result) is bool and result
 

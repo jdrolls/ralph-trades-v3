@@ -27,7 +27,9 @@ from crosstrade_global_evidence import (
 NT_HOST = "nt-windows"
 RALPH_LIVE = "ralph-live"
 ADDON_CHECK = Path(__file__).resolve().with_name("nt_addon_loaded_check.sh")
-HEARTBEAT_RECEIVED_WINDOW_SECONDS = 120.0
+# The exporter schedules every ~15 seconds; two cadence intervals (30s) allow
+# one delayed POST while keeping preflight evidence bounded.
+HEARTBEAT_RECEIVED_WINDOW_SECONDS = 30.0
 HEARTBEAT_SOURCE = "nt_marketdata"
 HEARTBEAT_PROVIDER = "IBKR"
 
@@ -79,7 +81,7 @@ def _heartbeat_evidence(connection: Any, *, now: datetime, expected_contracts: t
     sql = """
             SELECT instrument, last_tick_utc, received_at, provider, source
             FROM nt_tick_heartbeats
-            WHERE received_at >= NOW() - INTERVAL '120 seconds'
+            WHERE received_at >= NOW() - INTERVAL '30 seconds'
             ORDER BY received_at DESC
             """
     if callable(getattr(connection, "execute", None)):
