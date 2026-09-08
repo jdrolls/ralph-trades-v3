@@ -8,8 +8,31 @@ DO $$ BEGIN
   END IF;
 END $$;
 
-CREATE TABLE IF NOT EXISTS public.production_capability_observer_keys (observer_id text PRIMARY KEY, observer_secret bytea NOT NULL CHECK (octet_length(observer_secret) >= 32), configured_at timestamptz NOT NULL DEFAULT clock_timestamp());
-CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_close_attempts (
+-- This one-time forward migration must not adopt unknown objects or privileges.
+DO $$
+DECLARE object_name text;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles
+    WHERE rolname='ralph_production_observer' AND NOT rolsuper AND NOT rolinherit
+      AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls)
+  THEN RAISE EXCEPTION 'unsafe preexisting production observer role'; END IF;
+  FOREACH object_name IN ARRAY ARRAY[
+    'production_capability_observer_keys', 'production_capability_lifecycle_close_attempts',
+    'production_capability_lifecycle_observer_proofs', 'production_capability_lifecycle_fallbacks'
+  ] LOOP
+    IF to_regclass('public.' || object_name) IS NOT NULL THEN
+      RAISE EXCEPTION 'refusing preexisting lifecycle object public.%', object_name;
+    END IF;
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace
+    AND proname = ANY(ARRAY['production_capability_publish_close_attempt',
+      'production_capability_publish_observer_proof',
+      'production_capability_record_lifecycle_fallback', 'production_capability_terminate_fence']))
+  THEN RAISE EXCEPTION 'refusing preexisting lifecycle function'; END IF;
+END $$;
+
+CREATE TABLE public.production_capability_observer_keys (observer_id text PRIMARY KEY, observer_secret bytea NOT NULL CHECK (octet_length(observer_secret) >= 32), configured_at timestamptz NOT NULL DEFAULT clock_timestamp());
+CREATE TABLE public.production_capability_lifecycle_close_attempts (
   close_intent_id uuid PRIMARY KEY REFERENCES public.production_capability_intents(intent_id),
   incident_id uuid NOT NULL,
   owner_id text NOT NULL,
@@ -22,7 +45,7 @@ CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_close_attempts
   signature bytea NOT NULL CHECK (octet_length(signature) = 32),
   published_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_observer_proofs (
+CREATE TABLE public.production_capability_lifecycle_observer_proofs (
   proof_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   close_intent_id uuid NOT NULL REFERENCES public.production_capability_lifecycle_close_attempts(close_intent_id),
   terminate_intent_id uuid NOT NULL UNIQUE REFERENCES public.production_capability_intents(intent_id),
@@ -41,7 +64,7 @@ CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_observer_proof
   signature bytea NOT NULL CHECK (octet_length(signature) = 32),
   published_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_fallbacks (
+CREATE TABLE public.production_capability_lifecycle_fallbacks (
   terminate_intent_id uuid PRIMARY KEY REFERENCES public.production_capability_intents(intent_id),
   close_intent_id uuid NOT NULL UNIQUE REFERENCES public.production_capability_intents(intent_id),
   proof_id uuid NOT NULL UNIQUE REFERENCES public.production_capability_lifecycle_observer_proofs(proof_id),
@@ -54,11 +77,20 @@ CREATE TABLE IF NOT EXISTS public.production_capability_lifecycle_fallbacks (
   observed_at timestamptz NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE TRIGGER production_capability_observer_keys_immutable BEFORE UPDATE OR DELETE ON public.production_capability_observer_keys
+  FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
+CREATE TRIGGER production_capability_lifecycle_close_attempts_immutable BEFORE UPDATE OR DELETE ON public.production_capability_lifecycle_close_attempts
+  FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
+CREATE TRIGGER production_capability_lifecycle_observer_proofs_immutable BEFORE UPDATE OR DELETE ON public.production_capability_lifecycle_observer_proofs
+  FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
+CREATE TRIGGER production_capability_lifecycle_fallbacks_immutable BEFORE UPDATE OR DELETE ON public.production_capability_lifecycle_fallbacks
+  FOR EACH ROW EXECUTE FUNCTION public.production_capability_append_only();
+
 ALTER TABLE public.production_capability_lifecycle_close_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.production_capability_lifecycle_observer_proofs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.production_capability_lifecycle_fallbacks ENABLE ROW LEVEL SECURITY;
 
-CREATE OR REPLACE FUNCTION public.production_capability_publish_close_attempt(
+CREATE FUNCTION public.production_capability_publish_close_attempt(
   p_close_intent_id uuid, p_host text, p_process_id bigint,
   p_process_started_at timestamptz, p_observer_evidence_id text,
   p_observed_at timestamptz, p_issuer_id text, p_signature bytea
@@ -85,7 +117,7 @@ BEGIN
   RETURN FOUND;
 END $$;
 
-CREATE OR REPLACE FUNCTION public.production_capability_publish_observer_proof(
+CREATE FUNCTION public.production_capability_publish_observer_proof(
   p_close_intent_id uuid, p_terminate_intent_id uuid, p_host text,
   p_process_id bigint, p_process_started_at timestamptz, p_observer_evidence_id text,
   p_observed_at timestamptz, p_maintenance_clear boolean, p_global_flat boolean,
@@ -117,7 +149,7 @@ BEGIN
   RETURN FOUND;
 END $$;
 
-CREATE OR REPLACE FUNCTION public.production_capability_record_lifecycle_fallback(
+CREATE FUNCTION public.production_capability_record_lifecycle_fallback(
   p_close_intent_id uuid, p_terminate_intent_id uuid
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE c public.production_capability_intents%ROWTYPE; t public.production_capability_intents%ROWTYPE;
@@ -143,7 +175,7 @@ BEGIN
 END $$;
 
 -- The wrapper is the only runtime fence entry point after this migration.
-CREATE OR REPLACE FUNCTION public.production_capability_terminate_fence(
+CREATE FUNCTION public.production_capability_terminate_fence(
   p_intent_id uuid, p_grant_id uuid, p_lease_id uuid, p_owner_id text, p_operation text,
   p_scope_digest text, p_replay_key text, p_source_intent_id text,
   p_risk_attestation_id text, p_required_predecessor_keys text[]

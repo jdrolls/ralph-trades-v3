@@ -34,7 +34,7 @@ def pg_runtime():
         _docker("run", "--rm", "-d", "--name", container, "-p", "127.0.0.1::5432",
                 "-e", "POSTGRES_PASSWORD=postgres", "-e", "POSTGRES_DB=postgres", "postgres:16-alpine")
     except (OSError, subprocess.CalledProcessError) as exc:
-        pytest.fail(f"docker unavailable: {exc}")
+        pytest.fail(f"required Docker PostgreSQL unavailable: {exc}")
     try:
         ready = False
         for _ in range(120):
@@ -45,7 +45,7 @@ def pg_runtime():
                 break
             time.sleep(0.2)
         if ready is not True:
-            pytest.fail("temporary PostgreSQL did not become ready")
+            pytest.fail("required temporary PostgreSQL did not become ready")
         port = int(_docker("port", container, "5432/tcp").stdout.rsplit(":", 1)[1].strip())
         for _ in range(30):
             try:
@@ -58,9 +58,9 @@ def pg_runtime():
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "postgres", "-c",
                 "CREATE ROLE ralph LOGIN PASSWORD 'runtime'; CREATE ROLE ralph_production_capability NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; CREATE ROLE ralph_production_executor NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;")
         _docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "ralph",
-                "-v", "expected_database=ralph", "-v", "capability_owner_role=postgres", "-v", "runtime_role=ralph",
+                "-v", "ON_ERROR_STOP=1", "-v", "expected_database=ralph", "-v", "capability_owner_role=postgres", "-v", "runtime_role=ralph",
                 input_text=MIGRATION.read_text())
-        _docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "ralph",
+        _docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-v", "ON_ERROR_STOP=1",
                 input_text=FORWARD_MIGRATION.read_text())
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-c", "INSERT INTO production_capability_observer_keys(observer_id,observer_secret) VALUES ('observer1', repeat('x',32)::bytea)")
         _docker("exec", container, "psql", "-X", "-U", "postgres", "-d", "ralph", "-c",
@@ -172,4 +172,51 @@ def test_real_postgres_authenticated_lifecycle_fallback_cases(pg_runtime):
     with capability.cursor() as c:
         c.execute("SELECT production_capability_record_lifecycle_fallback(%s,%s)", (close_id,term_id)); assert c.fetchone()[0] is True
         c.execute("SELECT production_capability_record_lifecycle_fallback(%s,%s)", (close_id,term_id)); assert c.fetchone()[0] is False
+    capability.commit()
     capability.close(); observer.close(); admin.close()
+
+
+def test_forward_migration_rejects_unsafe_role_and_adoption(pg_runtime):
+    connection = psycopg2.connect(host="127.0.0.1", port=pg_runtime, dbname="ralph", user="postgres", password="postgres")
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER ROLE ralph_production_observer SUPERUSER")
+            with pytest.raises(psycopg2.errors.RaiseException, match="unsafe preexisting production observer role"):
+                cursor.execute(FORWARD_MIGRATION.read_text())
+        connection.rollback()
+        with connection.cursor() as cursor:
+            with pytest.raises(psycopg2.errors.RaiseException, match="refusing preexisting lifecycle object"):
+                cursor.execute(FORWARD_MIGRATION.read_text())
+        connection.rollback()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT rolsuper FROM pg_roles WHERE rolname='ralph_production_observer'")
+            assert cursor.fetchone() == (False,)
+            cursor.execute("SELECT count(*) FROM production_capability_observer_keys WHERE observer_id='observer1'")
+            assert cursor.fetchone() == (1,)
+    finally:
+        connection.close()
+
+
+def test_lifecycle_evidence_is_immutable_even_to_owner(pg_runtime):
+    connection = psycopg2.connect(host="127.0.0.1", port=pg_runtime, dbname="ralph", user="postgres", password="postgres")
+    try:
+        # Existing key fixture gives a real mutation attempt, not a catalog-only assertion.
+        for statement in ("UPDATE production_capability_observer_keys SET observer_secret=repeat('z',32)::bytea WHERE observer_id='observer1'",
+                          "DELETE FROM production_capability_observer_keys WHERE observer_id='observer1'"):
+            with connection.cursor() as cursor:
+                with pytest.raises(psycopg2.errors.RaiseException, match="append-only"):
+                    cursor.execute(statement)
+            connection.rollback()
+        for table in ("production_capability_lifecycle_close_attempts", "production_capability_lifecycle_observer_proofs", "production_capability_lifecycle_fallbacks"):
+            with connection.cursor() as cursor:
+                cursor.execute(f"SELECT count(*) FROM public.{table}")
+                assert cursor.fetchone()[0] > 0
+                with pytest.raises(psycopg2.errors.RaiseException, match="append-only"):
+                    cursor.execute(f"UPDATE public.{table} SET process_id=process_id+1")
+            connection.rollback()
+            with connection.cursor() as cursor:
+                with pytest.raises(psycopg2.errors.RaiseException, match="append-only"):
+                    cursor.execute(f"DELETE FROM public.{table}")
+            connection.rollback()
+    finally:
+        connection.close()
