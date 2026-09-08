@@ -28,7 +28,7 @@ def root():
 def endpoint(action, packet, *, run_id=None, incoming=None):
     directory = root()
     windows = os.name == "nt"
-    allowed_read = {"challenge", "dispatch-report"} if windows else {"attendance", "manifest"}
+    allowed_read = {"challenge", "dispatch-report", "startup-report"} if windows else {"attendance", "manifest"}
     allowed_write = {"permit", "attendance"} if windows else {"challenge", "observer-stop"}
     if action == "write" and packet in allowed_write:
         if type(incoming) is not bytes or not 0 < len(incoming) <= MAX_PACKET_BYTES:
@@ -54,7 +54,7 @@ def endpoint(action, packet, *, run_id=None, incoming=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("read", "write"))
-    parser.add_argument("packet", choices=("challenge", "permit", "attendance", "dispatch-report", "manifest", "observer-stop"))
+    parser.add_argument("packet", choices=("challenge", "permit", "attendance", "dispatch-report", "startup-report", "manifest", "observer-stop"))
     parser.add_argument("--run-id")
     args = parser.parse_args()
     try:

@@ -144,10 +144,10 @@ class InteractiveWindowsProbe:
                 raise TransportError("process creation evidence unavailable")
             ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
             actual = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ticks // 10)
-            if actual != started:
+            if started is not None and actual != started:
                 raise TransportError("process identity changed")
             verified = True
-            return handle if retain else None
+            return handle if retain else actual
         finally:
             if not retain or not verified:
                 kernel.CloseHandle(handle)
@@ -207,10 +207,52 @@ def dispatch_once(permit, *, probe, custody, assert_safe):
                 accepted = kernel.WaitForSingleObject(handle, 1000) == 0
         finally:
             kernel.CloseHandle(handle)
-    else:
+    elif permit["operation"] == "ninjatrader_launch":
+        if probe.process_ids() != []:
+            raise TransportError("process appeared before launch")
         assert_safe()
         accepted = platform.launch_normal()
+    else:
+        raise TransportError("operation not allowed")
     return {"dispatch_state": "requested" if accepted else "unknown", "claim_id": permit["claim_id"], "operation": permit["operation"]}
+
+
+def observe_startup(permit, probe, custody):
+    deadline = time.monotonic()+20
+    while time.monotonic() < deadline:
+        if probe.custody() != custody:
+            raise TransportError("custody changed during startup observation")
+        pids = probe.process_ids()
+        if len(pids) > 1: raise TransportError("ambiguous startup")
+        if len(pids) == 1:
+            pid = pids[0]
+            started = probe.process_identity(pid, None, custody[0])
+            if started.timestamp() < permit["issued_at"]:
+                raise TransportError("startup process predates launch")
+            try:
+                hwnd = discover_control_center(pid)
+                owner = wintypes.DWORD()
+                probe.user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+                probe.user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                probe.user.IsWindowVisible.argtypes = [wintypes.HWND]
+                if owner.value != pid or not probe.user.IsWindowVisible(hwnd):
+                    raise TransportError("startup window owner mismatch")
+                result = ctypes.c_size_t()
+                probe.user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+                probe.user.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+                # WM_NULL only: responsiveness observation, never close/input.
+                if not probe.user.SendMessageTimeoutW(hwnd, 0, 0, 0, 3, 1000, ctypes.byref(result)):
+                    raise TransportError("startup window unresponsive")
+                probe.process_identity(pid, started, custody[0])
+                probe.user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if owner.value != pid or not probe.user.IsWindowVisible(hwnd) or probe.custody() != custody:
+                    raise TransportError("startup window or custody changed")
+                return {"claim_id": permit["claim_id"], "pid": pid, "started_at": started.isoformat(),
+                        "session_id": custody[0], "hwnd": hwnd, "window_state": "visible_responsive", "observed_at": time.time()}
+            except TransportError:
+                pass
+        time.sleep(.2)
+    raise TransportError("startup window not observed within bound")
 
 
 def run_once():
@@ -274,6 +316,12 @@ def run_once():
         report["claim_consumed_locally"] = consumed
         report["reported_at"] = time.time()
         write_fixed(ROOT, "dispatch-report.json", canonical(seal(report, transport_key, purpose="dispatch_report")))
+    if consumed and permit["operation"] == "ninjatrader_launch":
+        try:
+            startup = observe_startup(permit, probe, custody)
+        except Exception:
+            startup = {"claim_id": permit["claim_id"], "window_state": "unknown", "observed_at": time.time()}
+        write_fixed(ROOT, "startup-report.json", canonical(seal(startup, transport_key, purpose="startup_report")))
     return report
 
 

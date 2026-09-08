@@ -127,6 +127,8 @@ class ResponderActionRequest:
     durable_intent: Any = None
     completed_step_idempotency_keys: Any = ()
     position_is_open: Any = False
+    # Reference only: capability SQL must independently verify the signed proof.
+    lifecycle_absence_proof_id: Any = None
 
     def __post_init__(self) -> None:
         scope = self.affected_scope
@@ -263,6 +265,8 @@ def _decision_key(request: Any) -> str:
         "requested_quantity": _identity_value(request.requested_quantity),
         "step_key": _identity_value(request.step_idempotency_key),
     }
+    if request.lifecycle_absence_proof_id is not None:
+        payload["lifecycle_absence_proof_id"] = _identity_value(request.lifecycle_absence_proof_id)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"{DECISION_NAMESPACE}:{hashlib.sha256(encoded).hexdigest()}"
 
@@ -440,7 +444,19 @@ def evaluate_responder_authority(request: Any) -> AuthorityDecision:
     )
     if destructive and step.idempotency_key in request.completed_step_idempotency_keys:
         return _denied(request, DenialReason.DUPLICATE_DESTRUCTIVE_ACTION, proposal.remediation_class, step.kind, scope)
-    if not _preceding_steps_are_complete(proposal, step, request.completed_step_idempotency_keys):
+    absence_alternative = False
+    if request.lifecycle_absence_proof_id is not None:
+        proof = request.lifecycle_absence_proof_id
+        proof_valid = (type(proof) is str and len(proof) == 36
+                       and all(proof[i] == '-' for i in (8,13,18,23))
+                       and all(c in '0123456789abcdef' for i,c in enumerate(proof) if i not in (8,13,18,23)))
+        if (not proof_valid or request.action is not AuthorityAction.NINJATRADER_LAUNCH
+                or step.kind is not StepKind.NORMAL_LAUNCH or request.completed_step_idempotency_keys != ()):
+            return _denied(request, DenialReason.INVALID_REQUEST, proposal.remediation_class, step.kind, scope)
+        # Absence reconciles the close attempt and makes the conditional forced
+        # termination unnecessary. Neither predecessor is claimed successful.
+        absence_alternative = True
+    if not absence_alternative and not _preceding_steps_are_complete(proposal, step, request.completed_step_idempotency_keys):
         return _denied(request, DenialReason.PREREQUISITE_STEP_INCOMPLETE, proposal.remediation_class, step.kind, scope)
     if typed_step is not None and request.action not in {
         AuthorityAction.BROKER_PLACE_ORDER, AuthorityAction.BROKER_CLOSE_ORDER, AuthorityAction.BROKER_FLATTEN,

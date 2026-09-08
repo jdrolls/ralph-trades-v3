@@ -1162,6 +1162,9 @@ def _precondition_evidence_matches(
         or "|" in evidence.evidence_id
     ):
         return False
+    absence = request.authority_request.lifecycle_absence_proof_id
+    if absence is not None and evidence.evidence_id != "absence:" + absence:
+        return False
     broker_operations = {
         CapabilityOperation.BROKER_PLACE_ORDER,
         CapabilityOperation.BROKER_CLOSE_ORDER,

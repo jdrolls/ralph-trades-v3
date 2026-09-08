@@ -29,12 +29,12 @@ def _docker(*args, input_text=None):
 
 @pytest.fixture(scope="module")
 def pg_runtime():
-    container = f"ralph-runtime-binding-{os.getpid()}"
+    container = f"ralph-attended-outage-pg-{os.getpid()}"
     try:
         _docker("run", "--rm", "-d", "--name", container, "-p", "127.0.0.1::5432",
                 "-e", "POSTGRES_PASSWORD=postgres", "-e", "POSTGRES_DB=postgres", "postgres:16-alpine")
     except (OSError, subprocess.CalledProcessError) as exc:
-        pytest.skip(f"docker unavailable: {exc}")
+        pytest.fail(f"docker unavailable: {exc}")
     try:
         ready = False
         for _ in range(120):
@@ -45,7 +45,7 @@ def pg_runtime():
                 break
             time.sleep(0.2)
         if ready is not True:
-            pytest.skip("temporary PostgreSQL did not become ready")
+            pytest.fail("temporary PostgreSQL did not become ready")
         port = int(_docker("port", container, "5432/tcp").stdout.rsplit(":", 1)[1].strip())
         for _ in range(30):
             try:

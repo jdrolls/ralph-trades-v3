@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Manual, close-only attended coordinator. Default mode is read-only preflight.
+"""Manual attended close/launch coordinator. Default mode is read-only preflight.
 
 This process is not the monitoring responder and is never installed as a service.
-It has no terminate, launch, order, global cancel, or resumption command. A missing
+It has no terminate, order, global cancel, or resumption command. A missing
 trusted entry-hold acknowledgement is NOT_READY, including before any DB writes.
 """
 from __future__ import annotations
@@ -21,6 +21,10 @@ import subprocess
 import sys
 import time
 import uuid
+
+# Keep the CLI and the launch module on one coordinator class identity.
+if __name__ == "__main__":
+    sys.modules["ninjatrader_recovery_coordinator"] = sys.modules[__name__]
 
 from crosstrade_global_evidence import CrossTradeGlobalEvidenceReader
 from incident_operational_capability import (
@@ -104,7 +108,7 @@ class FixedRelay:
         return ["ssh", *SSH_OPTIONS, "ralph-live", remote]
 
     def _packet_command(self, host, action, packet, run_id=None):
-        allowed = {("windows", "read", "challenge"), ("windows", "read", "dispatch-report"),
+        allowed = {("windows", "read", "challenge"), ("windows", "read", "dispatch-report"), ("windows", "read", "startup-report"),
                    ("windows", "write", "permit"), ("windows", "write", "attendance"),
                    ("mac", "write", "challenge"), ("mac", "write", "observer-stop"),
                    ("mac", "read", "attendance"), ("mac", "read", "manifest")}
@@ -222,35 +226,40 @@ class Registry:
         fresh(value.get("observed_at"), maximum=5)
         return value
 
-    def issue(self, proposal, gate, incident_id):
-        step = next(s for s in proposal.steps if s.kind is StepKind.VISIBLE_CLOSE)
-        authority = ResponderActionRequest(proposal, step, proposal.affected_scope.as_affected_scope(), proposal.idempotency_key, step.idempotency_key, AuthorityAction.NINJATRADER_CLOSE)
+    def issue(self, proposal, gate, incident_id, *, absence_proof_id=None):
+        operation = OPERATION if absence_proof_id is None else CapabilityOperation.NINJATRADER_LAUNCH
+        action = AuthorityAction.NINJATRADER_CLOSE if absence_proof_id is None else AuthorityAction.NINJATRADER_LAUNCH
+        kind = StepKind.VISIBLE_CLOSE if absence_proof_id is None else StepKind.NORMAL_LAUNCH
+        step = next(s for s in proposal.steps if s.kind is kind)
+        authority = ResponderActionRequest(proposal, step, proposal.affected_scope.as_affected_scope(), proposal.idempotency_key, step.idempotency_key, action, lifecycle_absence_proof_id=absence_proof_id)
         decision = evaluate_responder_authority(authority)
         if not decision.would_authorize: raise NotReady("canonical_authority_refused")
         now = utcnow()
         exact_uuid(incident_id)
         unsigned = CapabilityGrant(uuid.uuid4(), incident_id, proposal.idempotency_key, step.idempotency_key,
-                                   OPERATION, scope_digest(SCOPE), self.config["owner_id"], now, now+timedelta(seconds=90),
+                                   operation, scope_digest(SCOPE), self.config["owner_id"], now, now+timedelta(seconds=90),
                                    self.config["issuer_id"], b"", None, decision.decision_idempotency_key)
         grant = replace(unsigned, signature=sign_grant(unsigned, self.keys["issuer"]))
         lease = CapabilityLease(uuid.uuid4(), grant.grant_id, incident_id, grant.owner_id, now+timedelta(seconds=60), True)
         intent = DurableOperationIntent(uuid.uuid4(), grant.grant_id, lease.lease_id, incident_id,
-                                       proposal.idempotency_key, step.idempotency_key, OPERATION, scope_digest(SCOPE),
-                                       f"attended-close:{incident_id}:{uuid.uuid4()}", grant.owner_id)
+                                       proposal.idempotency_key, step.idempotency_key, operation, scope_digest(SCOPE),
+                                       f"attended-{operation.value}:{incident_id}:{uuid.uuid4()}", grant.owner_id)
         require_true(self.issuer, "SELECT production_capability_register_authorization(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
                      (decision.decision_idempotency_key, incident_id, proposal.idempotency_key, step.idempotency_key,
-                      OPERATION.value, scope_digest(SCOPE), grant.owner_id, None, json.dumps(asdict(SCOPE))))
+                      operation.value, scope_digest(SCOPE), grant.owner_id, None, json.dumps(asdict(SCOPE))))
         require_true(self.capability, "SELECT production_capability_issue_grant(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                     (str(grant.grant_id), incident_id, proposal.idempotency_key, step.idempotency_key, OPERATION.value,
+                     (str(grant.grant_id), incident_id, proposal.idempotency_key, step.idempotency_key, operation.value,
                       scope_digest(SCOPE), grant.owner_id, grant.issued_at, grant.expires_at, grant.issuer_id, grant.signature,
                       None, decision.decision_idempotency_key))
         require_true(self.capability, "SELECT production_capability_acquire_or_takeover_lease(%s,%s,%s,%s)",
                      (str(lease.lease_id), str(grant.grant_id), grant.owner_id, lease.expires_at))
         require_true(self.issuer, "SELECT production_capability_record_preconditions(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                     (proposal.idempotency_key, step.idempotency_key, grant.owner_id, [], "attended-preconditions:"+str(intent.intent_id), now,
+                     (proposal.idempotency_key, step.idempotency_key, grant.owner_id, [], ("attended-preconditions:"+str(intent.intent_id)) if absence_proof_id is None else "absence:"+absence_proof_id, now,
                       None, None, None, None, None, None))
-        risk = gate.observe()  # SQL requires evidence observed after lease acquisition.
-        request = CapabilityRequest(OPERATION, AuthorityAction.NINJATRADER_CLOSE, decision, authority,
+        if absence_proof_id is not None:
+            gate.bind_grant(grant, absence_proof_id)
+        risk = gate.observe()  # Launch keeps original pre-stop time through guarded outage binding.
+        request = CapabilityRequest(operation, action, decision, authority,
                                     incident_id, proposal.idempotency_key, step.idempotency_key, grant.owner_id,
                                     SCOPE, grant, lease, intent, risk, ())
         self.publish_risk(request)
@@ -273,10 +282,10 @@ class Registry:
           JOIN production_capability_leases l ON l.lease_id=i.lease_id AND l.grant_id=i.grant_id
           JOIN production_capability_grants g ON g.grant_id=i.grant_id
           WHERE i.intent_id=%s AND i.grant_id=%s AND i.lease_id=%s
-          AND i.operation='ninjatrader_close' AND i.scope_digest=%s AND i.owner_id=%s
+          AND i.operation=%s AND i.scope_digest=%s AND i.owner_id=%s
           AND l.lease_state='active' AND g.grant_state='active'
           AND l.expires_at>clock_timestamp() AND g.expires_at>clock_timestamp()""",
-          (str(request.durable_intent.intent_id), str(request.grant.grant_id), str(request.lease.lease_id), scope_digest(SCOPE), request.owner_id))
+          (str(request.durable_intent.intent_id), str(request.grant.grant_id), str(request.lease.lease_id), request.operation.value, scope_digest(SCOPE), request.owner_id))
         if row[0] != "claimed" or str(row[1]) != str(claim_id) or row[3] != request.owner_id:
             raise NotReady("durable_dispatch_claim_mismatch")
         fresh(row[2], maximum=20)
@@ -339,11 +348,12 @@ class AttendedCloseExecutor:
     """
     def __init__(self, registry, gate, relay, challenge, request):
         self.registry, self.gate, self.relay, self.challenge, self.request = registry, gate, relay, challenge, request
+        self.operation = request.operation if hasattr(request, "operation") else OPERATION
         self.reconciliation = {"physical_close": "unverified"}
 
     def execute(self, operation, scope, replay_key, execution_claim_id):
         request = self.request
-        if operation is not OPERATION or scope != SCOPE or replay_key != request.durable_intent.replay_key or type(execution_claim_id) is not uuid.UUID:
+        if operation is not self.operation or scope != SCOPE or replay_key != request.durable_intent.replay_key or type(execution_claim_id) is not uuid.UUID:
             raise OperationalExecutorError("close-only executor binding mismatch")
         observer = None
         observer_run = None
@@ -351,7 +361,9 @@ class AttendedCloseExecutor:
         custody_packet = None
         claim = str(execution_claim_id)
         try:
-            self.registry.claim_current(request, execution_claim_id)
+            claimed_at = self.registry.claim_current(request, execution_claim_id)
+            self.effect_deadline = claimed_at.timestamp() + 16
+            self.observation_deadline = claimed_at.timestamp() + 18
             validate_challenge(self.challenge, time.time())
             # This relay writes only a signed challenge data file on the Mac.
             self.relay.packet("mac", "write", "challenge", canonical(seal(self.challenge, self.registry.keys["challenge"], purpose="challenge")))
@@ -383,22 +395,16 @@ class AttendedCloseExecutor:
             validate_attendance(ack, self.challenge,
                                 {"claim_id": claim, "observer_run_id": observer_run}, time.time())
             custody_packet = json.loads(ack_raw)
-            if not self.registry.publisher.publish_close_attempt(
-                close_intent_id=str(request.durable_intent.intent_id), incident_id=request.incident_id,
-                owner_id=request.owner_id, host="nt-windows", process_id=target["pid"],
-                process_started_at=datetime.fromisoformat(target["started_at"]),
-                evidence_id="custody:"+ack["capture_sha256"], observed_at=fresh(snapshot["observed_at"]),
-            ):
-                raise NotReady("durable_preclose_identity_refused")
+            self.publish_before_dispatch(request, target, snapshot, ack, execution_claim_id)
             # Obtain a new frame after DB/probe work; a previous two-second
             # acknowledgement must not be extended to cover this dispatch.
             ack_raw = self.relay.packet("mac", "read", "attendance")
             ack = open_packet(ack_raw, self.registry.keys["observer"], purpose="attendance")
             now = time.time()
-            permit_expires = min(now+8, request.lease.expires_at.timestamp(), request.grant.expires_at.timestamp())
+            permit_expires = min(now+8, request.lease.expires_at.timestamp(), request.grant.expires_at.timestamp(), self.effect_deadline)
             permit = {"claim_id": claim, "intent_id": str(request.durable_intent.intent_id),
                       "grant_id": str(request.grant.grant_id), "lease_id": str(request.lease.lease_id),
-                      "operation": OPERATION.value, "host": "nt-windows", "process_id": target["pid"],
+                      "operation": self.operation.value, "host": "nt-windows", "process_id": target["pid"],
                       "process_started_at": target["started_at"], "session_id": self.challenge["session_id"],
                       "nonce": self.challenge["nonce"], "gate_evidence_id": request.risk.evidence_id,
                       "observer_run_id": observer_run, "issued_at": now, "expires_at": permit_expires}
@@ -406,12 +412,12 @@ class AttendedCloseExecutor:
             validate_attendance(ack, self.challenge, permit, now)
             # Verify continued containment and claim before the only permit
             # publication. The packet endpoint has no command execution route.
-            self.registry.hold(request.incident_id)
+            self.gate.observe()
             self.registry.claim_current(request, execution_claim_id)
             self.relay.packet("windows", "write", "attendance", ack_raw)
             self.relay.packet("windows", "write", "permit", canonical(seal(permit, self.registry.keys["transport"], purpose="dispatch")))
             report = None
-            end = time.monotonic() + 10
+            end = time.monotonic() + max(0, min(10, self.observation_deadline-time.time()))
             while time.monotonic() < end:
                 self.registry.hold(request.incident_id)
                 if observer.poll() is not None:
@@ -435,7 +441,7 @@ class AttendedCloseExecutor:
                 raise NotReady("dispatch_outcome_unknown")
             # Read actual process state through SSH, not the worker's requested
             # acknowledgement. No CT flatness is inferred after NT is absent.
-            after = self.relay.process_snapshot()
+            after = self.after_dispatch()
             self.reconciliation = {"physical_close": "observed_absent" if after["processes"] == [] else "process_remains",
                                    "process_observed_at": after["observed_at"], "worker_dispatch_state": report.get("dispatch_state"),
                                    "host": "nt-windows", "claim_id": claim, "hold_release": "not_permitted"}
@@ -448,32 +454,56 @@ class AttendedCloseExecutor:
             if permit_expires is not None:
                 while time.time() <= permit_expires + 1.5:
                     time.sleep(.1)
-            if observer_run is not None:
-                try:
-                    self.relay.packet("mac", "write", "observer-stop", canonical({"observer_run_id": observer_run}))
-                    stop_deadline = time.monotonic() + 5
-                    while observer is not None and observer.poll() is None and time.monotonic() < stop_deadline:
-                        time.sleep(.1)
-                    manifest_raw = self.relay.packet("mac", "read", "manifest", run_id=observer_run)
-                    manifest = open_packet(manifest_raw, self.registry.keys["observer"], purpose="capture_manifest")
-                    if (manifest.get("claim_id") != claim or manifest.get("observer_run_id") != observer_run
-                            or manifest.get("scrub_verdict") != "clean"
-                            or type(manifest.get("frame_count")) is not int or manifest["frame_count"] <= 0
-                            or type(manifest.get("frames_sha256")) is not str or not re.fullmatch(r"[0-9a-f]{64}", manifest["frames_sha256"])):
-                        raise NotReady("capture_not_clean")
-                    self.reconciliation["capture_manifest"] = json.loads(manifest_raw)
-                except Exception:
-                    self.reconciliation["capture_verdict"] = "not_clean_or_unavailable"
-            if custody_packet is not None:
-                self.reconciliation["preclose_custody"] = custody_packet
-            if observer is not None and observer.poll() is None:
-                # The remote observer is read-only and independently bounded to
-                # 60 seconds. It can no longer authorize this expired permit.
-                observer.terminate()
-                try: observer.communicate(timeout=1)
-                except subprocess.TimeoutExpired:
-                    observer.kill(); observer.communicate()
+            self.observer_cleanup = (observer, observer_run, custody_packet, claim)
         return OperationalOutcome(CapabilityResult.UNKNOWN, operation, scope_digest(scope))
+
+    def finalize(self):
+        """Collect read-only capture evidence after the durable UNKNOWN receipt.
+
+        Permit expiry has already been awaited by execute. Slow observer shutdown
+        cannot spend the execution claim's remaining receipt budget.
+        """
+        observer, observer_run, custody_packet, claim = getattr(self, "observer_cleanup", (None, None, None, None))
+        if observer_run is not None:
+            try:
+                self.relay.packet("mac", "write", "observer-stop", canonical({"observer_run_id": observer_run}))
+                stop_deadline = time.monotonic() + 1
+                while observer is not None and observer.poll() is None and time.monotonic() < stop_deadline:
+                    time.sleep(.1)
+                manifest_raw = self.relay.packet("mac", "read", "manifest", run_id=observer_run)
+                manifest = open_packet(manifest_raw, self.registry.keys["observer"], purpose="capture_manifest")
+                if (manifest.get("claim_id") != claim or manifest.get("observer_run_id") != observer_run
+                        or manifest.get("scrub_verdict") != "clean"
+                        or type(manifest.get("frame_count")) is not int or manifest["frame_count"] <= 0
+                        or type(manifest.get("frames_sha256")) is not str or not re.fullmatch(r"[0-9a-f]{64}", manifest["frames_sha256"])):
+                    raise NotReady("capture_not_clean")
+                self.reconciliation["capture_manifest"] = json.loads(manifest_raw)
+            except Exception:
+                self.reconciliation["capture_verdict"] = "not_clean_or_unavailable"
+        if custody_packet is not None:
+            self.reconciliation["preclose_custody"] = custody_packet
+        if observer is not None and observer.poll() is None:
+            # The remote observer is read-only and independently bounded to
+            # 60 seconds. It can no longer authorize this expired permit.
+            observer.terminate()
+            try: observer.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                observer.kill(); observer.communicate()
+
+    def publish_before_dispatch(self, request, target, snapshot, ack, execution_claim_id):
+        if not self.registry.publisher.publish_close_attempt(
+            close_intent_id=str(request.durable_intent.intent_id), incident_id=request.incident_id,
+            owner_id=request.owner_id, host="nt-windows", process_id=target["pid"],
+            process_started_at=datetime.fromisoformat(target["started_at"]),
+            evidence_id="custody:"+ack["capture_sha256"], observed_at=fresh(snapshot["observed_at"]),
+        ):
+            raise NotReady("durable_preclose_identity_refused")
+
+        from ninjatrader_launch_outage import publish_context
+        publish_context(self.registry, request, execution_claim_id, target, self.gate.hold_identity)
+
+    def after_dispatch(self):
+        return self.relay.process_snapshot()
 
 
 def load_configuration():
@@ -518,7 +548,8 @@ def connect_registry(config, keys):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incident-id", required=True)
-    parser.add_argument("--execute", action="store_true", help="manually execute one attended close after all gates pass")
+    parser.add_argument("--launch-after", help="exact reconciled close intent; launch remains UNKNOWN until full readiness")
+    parser.add_argument("--execute", action="store_true", help="manually execute the selected attended lifecycle step after all gates pass")
     args = parser.parse_args()
     connections = []
     broker = None
@@ -531,30 +562,39 @@ def main():
         # Check the trusted hold before broker setup, remote writes or grant
         # issuance. Missing installed containment is an explicit physical gate.
         registry.hold(incident_id)
-        engine_root = str(Path(__file__).resolve().parents[1] / "engine")
-        if engine_root not in sys.path: sys.path.insert(0, engine_root)
-        from src.crosstrade.auth import CrossTradeAuth
-        from src.crosstrade.client import CrossTradeClient
-        broker = CrossTradeGlobalEvidenceReader(CrossTradeClient(CrossTradeAuth()))
         relay = FixedRelay()
         challenge = validate_challenge(open_packet(relay.packet("windows", "read", "challenge"), keys["challenge"], purpose="challenge"), time.time())
-        gate = LiveCloseGate(registry, broker, relay, incident_id)
-        risk = gate.observe()
+        if args.launch_after:
+            from ninjatrader_launch_outage import LaunchGate, AttendedLaunchExecutor
+            gate = LaunchGate(registry, relay, incident_id, exact_uuid(args.launch_after))
+            executor_type = AttendedLaunchExecutor
+            selected_operation = CapabilityOperation.NINJATRADER_LAUNCH
+        else:
+            engine_root = str(Path(__file__).resolve().parents[1] / "engine")
+            if engine_root not in sys.path: sys.path.insert(0, engine_root)
+            from src.crosstrade.auth import CrossTradeAuth
+            from src.crosstrade.client import CrossTradeClient
+            broker = CrossTradeGlobalEvidenceReader(CrossTradeClient(CrossTradeAuth()))
+            gate = LiveCloseGate(registry, broker, relay, incident_id)
+            executor_type = AttendedCloseExecutor
+            selected_operation = OPERATION
+        gate.observe()
         gate.target(challenge)
         if not args.execute:
-            print(json.dumps({"mode": "preflight", "verdict": "ready_for_attended_close", "incident_id": incident_id,
-                              "operation": OPERATION.value, "host": "nt-windows", "would_execute": False}))
+            print(json.dumps({"mode": "preflight", "verdict": "ready_for_attended_dispatch", "incident_id": incident_id,
+                              "operation": selected_operation.value, "host": "nt-windows", "would_execute": False}))
             return 0
         # Evidence root must exist before any authority mutation or physical
         # dispatch, ensuring a local reconciliation artifact can be retained.
         state = safe_root(STATE_ROOT)
         if state.stat().st_uid != os.geteuid() or state.stat().st_mode & 0o077:
             raise NotReady("private_reconciliation_root_required")
-        request = registry.issue(proposal, gate, incident_id)
-        executor = AttendedCloseExecutor(registry, gate, relay, challenge, request)
+        request = registry.issue(proposal, gate, incident_id, absence_proof_id=str(uuid.uuid4()) if args.launch_after else None)
+        executor = executor_type(registry, gate, relay, challenge, request)
         receipt = execute_typed_capability(request, issuer_secret=keys["issuer"],
                                            kill_switch_active=registry.kill_switch(), intent_store=registry.store,
                                            risk_gate=gate, executor=executor)
+        executor.finalize()
         evidence = {"receipt": receipt.as_dict(), "reconciliation": executor.reconciliation,
                     "incident_id": incident_id, "intent_id": str(request.durable_intent.intent_id)}
         path = state / (str(request.durable_intent.intent_id)+".json")
@@ -562,9 +602,9 @@ def main():
         with os.fdopen(descriptor, "wb") as output:
             output.write(canonical(evidence)); output.flush(); os.fsync(output.fileno())
         print(json.dumps({"mode": "execute", "verdict": receipt.result.value, "incident_id": incident_id,
-                          "intent_id": str(request.durable_intent.intent_id), "physical_close": executor.reconciliation["physical_close"],
+                          "intent_id": str(request.durable_intent.intent_id), "physical_state": executor.reconciliation.get("physical_launch", executor.reconciliation.get("physical_close")),
                           "hold_release": "not_permitted"}))
-        return 1  # Close-only always retains unknown pending outage reconciliation.
+        return 1  # Process lifecycle evidence never releases the readiness hold.
     except NotReady as exc:
         print(json.dumps({"verdict": "NOT_READY", "reason": str(exc), "mode": "execute" if args.execute else "preflight"}))
         return 2

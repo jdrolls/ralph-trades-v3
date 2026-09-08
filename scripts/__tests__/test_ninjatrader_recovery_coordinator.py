@@ -130,6 +130,8 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
     claim, run = str(uuid.uuid4()), str(uuid.uuid4())
     keys = {"challenge": b"c"*32, "transport": b"t"*32, "observer": b"o"*32}
     events = []
+    import ninjatrader_launch_outage
+    monkeypatch.setattr(ninjatrader_launch_outage, "publish_context", lambda *args: events.append("persist_containment"))
     challenge = {"nonce": "1"*32, "session_id": 3, "worker_pid": 900, "issued_at": clock.value-1, "expires_at": clock.value+100, "host": "nt-windows", "mode": "attended_rdp"}
     request = SimpleNamespace(durable_intent=SimpleNamespace(replay_key="replay", intent_id=uuid.uuid4()),
                               grant=SimpleNamespace(grant_id=uuid.uuid4(), expires_at=coordinator.utcnow()+timedelta(seconds=60)),
@@ -139,7 +141,7 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
         def publish_close_attempt(self, **kwargs): events.append("persist_identity"); return True
     class Registry:
         publisher = Publisher()
-        def claim_current(self, *_): events.append("verify_claim")
+        def claim_current(self, *_): events.append("verify_claim"); return coordinator.utcnow()
         def hold(self, *_): return {"hold_id": "h", "generation": 1}
     registry = Registry(); registry.keys = keys
     class Observer:
@@ -169,12 +171,14 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
             pytest.fail("unexpected route")
         def process_snapshot(self): return {"processes": [], "observed_at": coordinator.utcnow().isoformat()}
     class Gate:
+        hold_identity = ("h", 1)
         def observe(self): events.append("global_broker_read")
         def target(self, _):
             target = {"pid": 700, "session_id": 3, "started_at": (coordinator.utcnow()-timedelta(seconds=30)).isoformat()}
             return {"observed_at": coordinator.utcnow().isoformat()}, target
     executor = coordinator.AttendedCloseExecutor(registry, Gate(), Relay(), challenge, request)
     result = executor.execute(coordinator.OPERATION, coordinator.SCOPE, "replay", uuid.UUID(claim))
+    executor.finalize()
     assert events.index("persist_identity") < events.index("permit")
     assert result.result is coordinator.CapabilityResult.UNKNOWN
     assert executor.reconciliation["physical_close"] == "observed_absent"
