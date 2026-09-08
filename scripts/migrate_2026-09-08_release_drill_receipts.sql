@@ -64,7 +64,11 @@ BEGIN
  OR jsonb_typeof(NEW.evidence->'executor_restored') IS DISTINCT FROM 'array'
  OR jsonb_array_length(NEW.evidence->'executor_restored')<>2
  THEN RAISE EXCEPTION 'owner-observed completed executor reload evidence absent'; END IF;
- IF NEW.evidence->>'scope' IS DISTINCT FROM 'one-seat-release-restore'
+ IF jsonb_typeof(NEW.evidence->'executor_removed'->0) IS DISTINCT FROM 'string'
+ OR jsonb_typeof(NEW.evidence->'executor_removed'->1) IS DISTINCT FROM 'string'
+ OR jsonb_typeof(NEW.evidence->'executor_restored'->0) IS DISTINCT FROM 'string'
+ OR jsonb_typeof(NEW.evidence->'executor_restored'->1) IS DISTINCT FROM 'string'
+ OR NEW.evidence->>'scope' IS DISTINCT FROM 'one-seat-release-restore'
  OR NEW.evidence->'new_orders' IS DISTINCT FROM '0'::jsonb
  OR (NEW.evidence->'executor_removed'->>0) !~ ('removed=\['||a.old_live_strategy_id||'\]')
  OR (NEW.evidence->'executor_restored'->>0) !~ ('added=\['||a.old_live_strategy_id||'\]')
