@@ -112,10 +112,9 @@ def test_long_sl_gap_through_fills_at_gapped_open():
     assert on[4][0] == pytest.approx(90.0 * (1.0 - IMPACT), abs=1e-9)
     assert on[4][0] < off[4][0]              # worse fill
     assert on[6][0] < off[6][0]              # bigger realized loss (the tail we were truncating)
-    # MAE tracks the true gapped excursion (to the bar low) under the switch,
-    # while OFF stays anchored to sl_dist.
+    # MAE ends at the gapped-open stop fill; the later bar low is post-exit.
     assert off[7][0] == pytest.approx(SL_DIST * POINT_VALUE, abs=1e-9)
-    assert on[7][0] == pytest.approx((entry - 88.0) * POINT_VALUE, abs=1e-6)
+    assert on[7][0] == pytest.approx((entry - 90.0) * POINT_VALUE, abs=1e-6)
     assert on[7][0] > off[7][0]
 
 
@@ -146,8 +145,7 @@ def test_non_gap_sl_fill_and_profit_identical():
     """When the bar OPENS at/above the stop (no gap), the FILL and PROFIT are
     flag-invariant — the fill anchors to the stop regardless of the switch.
 
-    (MAE is a separate axis: under the switch it tracks the true adverse
-    excursion to the bar low, which is asserted below.)
+    (MAE ends at the stop fill, so the post-exit bar low is excluded.)
     """
     # bar2 opens at 100 (above the ~95.1 stop) but the low pierces the stop → NOT a gap.
     opens = [100.0, 100.0, 100.0, 100.0]
@@ -166,9 +164,9 @@ def test_non_gap_sl_fill_and_profit_identical():
     assert on[4][0] == pytest.approx(stop * (1.0 - IMPACT), abs=1e-9)
     assert off[4][0] == on[4][0]             # exit price identical
     assert off[6][0] == on[6][0]             # profit identical
-    # MAE: OFF anchors to sl_dist; ON tracks the true excursion to the low (90).
+    # MAE ends at the same resting-stop fill under both settings.
     assert off[7][0] == pytest.approx(SL_DIST * POINT_VALUE, abs=1e-9)
-    assert on[7][0] == pytest.approx((entry - 90.0) * POINT_VALUE, abs=1e-6)
+    assert on[7][0] == pytest.approx(SL_DIST * POINT_VALUE, abs=1e-9)
 
 
 # ── Round-trip fee correction (__init__) ─────────────────────────────────────

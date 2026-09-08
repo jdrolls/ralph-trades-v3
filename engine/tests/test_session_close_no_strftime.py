@@ -83,14 +83,27 @@ def _capture_isc(df: pd.DataFrame, monkeypatch, forbid_strftime: bool) -> np.nda
     """Run the backtester with a no-trade numba stub that captures is_session_close_arr."""
     captured: dict = {}
 
-    def fake_numba(opens, highs, lows, closes, el, es, isc, *rest):
-        captured["isc"] = np.asarray(isc).copy()
-        empty_i = np.array([], dtype=np.int64)
-        empty_f = np.array([], dtype=np.float64)
-        # (entry_idx, exit_idx, directions, entry_px, exit_px, exit_reasons, profits, maes, count)
-        return (empty_i, empty_i, empty_i, empty_f, empty_f, empty_i, empty_f, empty_f, 0)
+    def fake_equity_path_numba(opens, highs, lows, closes, entry_long, entry_short, is_session_close, *rest):
+        captured["isc"] = np.asarray(is_session_close).copy()
+        empty_indices = np.array([], dtype=np.int64)
+        empty_values = np.array([], dtype=np.float64)
+        empty_ambiguous = np.array([], dtype=bool)
+        return (
+            empty_indices,
+            empty_indices,
+            empty_indices,
+            empty_values,
+            empty_values,
+            empty_indices,
+            empty_values,
+            empty_values,
+            0,
+            empty_values,
+            np.array([0], dtype=np.int64),
+            empty_ambiguous,
+        )
 
-    monkeypatch.setattr(V, "run_backtest_numba", fake_numba)
+    monkeypatch.setattr(V, "run_backtest_equity_path_numba", fake_equity_path_numba)
 
     if forbid_strftime:
         def boom(self, *a, **k):  # noqa: ANN001

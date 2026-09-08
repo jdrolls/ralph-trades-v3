@@ -59,9 +59,7 @@ def _fake_settings(**overrides):
 def _make_1m(n_bars: int, start="2026-01-05 00:00", price=5000.0, seed=7):
     """Deterministic 1m OHLCV frame with a mild random walk (UTC index)."""
     rng = np.random.default_rng(seed)
-    # Real 1m parquet + the vectorized backtester work in tz-naive UTC (EntryTime
-    # is emitted tz-naive); match that so boundary comparisons stay consistent.
-    idx = pd.date_range(start=start, periods=n_bars, freq="1min")
+    idx = pd.date_range(start=start, periods=n_bars, freq="1min", tz="UTC")
     steps = rng.normal(0, 1.0, n_bars).cumsum()
     close = price + steps
     open_ = np.concatenate([[price], close[:-1]])
@@ -443,6 +441,62 @@ def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital
     assert v5_calls[0][0] is base_trades
     assert v5_calls[0][2]["account_size"] == 75_000
     assert v5_calls[0][2]["evaluated_session_labels"] == labels
+
+
+def test_robust_backtest_scales_each_jittered_contract_and_retains_calendar(monkeypatch):
+    eng = _engine(_make_1m(10), ralph_apex_account_size=75_000)
+    base_trades = pd.DataFrame([
+        {"CloseTime": "2026-01-05T20:00:00Z", "Profit": 100.0},
+        {"CloseTime": "2026-01-06T20:00:00Z", "Profit": -50.0},
+    ])
+    labels = ["2026-01-05", "2026-01-06"]
+    base_result = {
+        "sharpe_ratio": 1.0,
+        "net_profit": 50.0,
+        "trades": base_trades,
+        "evaluated_session_labels": labels,
+    }
+    jitter_result = {
+        "sharpe_ratio": 0.5,
+        "net_profit": 25.0,
+        "trades": base_trades.copy(),
+        "evaluated_session_labels": labels,
+    }
+    run_calls = []
+    v5_calls = []
+
+    def fake_run_backtest(*args, **kwargs):
+        run_calls.append((args, kwargs))
+        return [base_result, jitter_result, jitter_result][len(run_calls) - 1]
+
+    def fake_evaluate(trades_df, instrument, **kwargs):
+        v5_calls.append((trades_df, instrument, kwargs))
+        return {"v5_score": 1.0}
+
+    eng.run_backtest = fake_run_backtest
+    monkeypatch.setattr(main_mod, "evaluate_strategy_v5", fake_evaluate)
+
+    eng.run_robust_backtest(
+        ST,
+        INST,
+        {
+            "base_timeframe": "1m",
+            "tp_ticks": 20,
+            "sl_ticks": 20,
+            "contract_size": 2.0,
+        },
+    )
+
+    assert [call[2]["base_contracts"] for call in v5_calls] == pytest.approx(
+        [2.0, 2.1, 1.9]
+    )
+    np.testing.assert_allclose(
+        [call[0]["Profit"].to_numpy() for call in v5_calls],
+        [[200.0, -100.0], [210.0, -105.0], [190.0, -95.0]],
+    )
+    assert all(
+        call[2]["evaluated_session_labels"] == labels for call in v5_calls
+    )
 
 
 def test_leaky_overfit_rejected_by_oos(monkeypatch):

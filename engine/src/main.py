@@ -123,7 +123,7 @@ def convert_numpy_types(obj: Any) -> Any:
             return None
         return float(obj)
     elif isinstance(obj, np.ndarray):
-        return obj.tolist()
+        return convert_numpy_types(obj.tolist())
     elif isinstance(obj, dict):
         return {k: convert_numpy_types(v) for k, v in obj.items()}
     elif isinstance(obj, float):  # Catch standard python float('nan')
@@ -937,8 +937,8 @@ class RalphEngine:
             return base_result
 
         # 2. Jitter Runs
-        p_up = params.copy()
-        p_down = params.copy()
+        jitter_params_up = params.copy()
+        jitter_params_down = params.copy()
 
         has_jitter = False
         for k, v in params.items():
@@ -948,20 +948,20 @@ class RalphEngine:
                     has_jitter = True
                     if isinstance(v, int):
                         delta = max(1, int(abs(v) * 0.05))
-                        p_up[k] = v + delta
-                        p_down[k] = v - delta
+                        jitter_params_up[k] = v + delta
+                        jitter_params_down[k] = v - delta
                     else:
-                        p_up[k] = v * 1.05
-                        p_down[k] = v * 0.95
+                        jitter_params_up[k] = v * 1.05
+                        jitter_params_down[k] = v * 0.95
 
         if not has_jitter:
             return base_result
 
         res_up = self.run_backtest(
-            strategy_type, instrument, p_up, holdout_boundary=holdout_boundary
+            strategy_type, instrument, jitter_params_up, holdout_boundary=holdout_boundary
         )
         res_down = self.run_backtest(
-            strategy_type, instrument, p_down, holdout_boundary=holdout_boundary
+            strategy_type, instrument, jitter_params_down, holdout_boundary=holdout_boundary
         )
 
         # 3. Average Metrics
@@ -972,19 +972,27 @@ class RalphEngine:
         robust_sharpe = (s_base + s_up + s_down) / 3.0
 
         # Also average profit to avoid "stable loser" bias
-        p_base = base_result.get("net_profit", 0)
-        p_up = res_up.get("net_profit", 0) if res_up else 0
-        p_down = res_down.get("net_profit", 0) if res_down else 0
-        robust_profit = (p_base + p_up + p_down) / 3.0
+        profit_base = base_result.get("net_profit", 0)
+        profit_up = res_up.get("net_profit", 0) if res_up else 0
+        profit_down = res_down.get("net_profit", 0) if res_down else 0
+        robust_profit = (profit_base + profit_up + profit_down) / 3.0
 
         # V5.0: Robust V5 Score
         # Evaluate V5 on all 3 jittered results and average
-        def get_v5_score(res, inst_id):
+        def get_v5_score(res, inst_id, score_params):
             if res and "trades" in res and not res["trades"].empty:
                 try:
+                    contract_size = float(score_params.get("contract_size", 1.0))
+                    scaled_trades = res["trades"]
+                    if contract_size != 1.0:
+                        scaled_trades = scale_trades_for_contract_size(
+                            scaled_trades, contract_size, inst_id,
+                            base_contract_size=1.0,
+                        )
                     v5_res = evaluate_strategy_v5(
-                        res["trades"],
+                        scaled_trades,
                         inst_id,
+                        base_contracts=contract_size,
                         account_size=self.settings.ralph_apex_account_size,
                         drawdown_type=self.settings.ralph_apex_drawdown_type,
                         evaluated_session_labels=res.get("evaluated_session_labels"),
@@ -994,9 +1002,9 @@ class RalphEngine:
                     return 0.0
             return 0.0
 
-        score_base = get_v5_score(base_result, instrument["id"])
-        score_up = get_v5_score(res_up, instrument["id"])
-        score_down = get_v5_score(res_down, instrument["id"])
+        score_base = get_v5_score(base_result, instrument["id"], params)
+        score_up = get_v5_score(res_up, instrument["id"], jitter_params_up)
+        score_down = get_v5_score(res_down, instrument["id"], jitter_params_down)
 
         robust_v5_score = (score_base + score_up + score_down) / 3.0
 
@@ -1367,15 +1375,7 @@ class RalphEngine:
                 and hasattr(trades_df, "to_dict")
                 and len(trades_df) > 0
             ):
-                # Convert timestamps to ISO strings for JSON serialization
-                trades_list = trades_df.to_dict(orient="records")
-                for trade in trades_list:
-                    for key, val in trade.items():
-                        if hasattr(val, "isoformat"):  # pd.Timestamp
-                            trade[key] = val.isoformat()
-                        elif hasattr(val, "item"):  # numpy scalar
-                            trade[key] = val.item()
-                trades_for_db = trades_list
+                trades_for_db = convert_numpy_types(trades_df.to_dict(orient="records"))
 
         # Remove trades DataFrame from result before serialization (stored separately)
         result_for_db = {k: v for k, v in result.items() if k != "trades"}
@@ -2421,7 +2421,8 @@ class RalphEngine:
                         contract_size = float(params.get("contract_size", 1.0))
                         if contract_size != 1.0:
                             trades_df = scale_trades_for_contract_size(
-                                trades_df, contract_size, instrument["id"]
+                                trades_df, contract_size, instrument["id"],
+                                base_contract_size=1.0,
                             )
 
                         evaluated_session_labels = result.get("evaluated_session_labels")
@@ -2441,6 +2442,10 @@ class RalphEngine:
 
                         result["v5"] = v5_results
                         result["market_edge"] = v5_results["market_edge"]
+                        result["equity_path_metrics_version"] = v5_results.get("equity_path_metrics_version")
+                        result["equity_path_verified"] = bool(v5_results.get("equity_path_verified", False))
+                        result["eval_equity_path_verified"] = bool(v5_results.get("eval_equity_path_verified", False))
+                        result["pa_equity_path_verified"] = bool(v5_results.get("pa_equity_path_verified", False))
                         result["session_metrics"] = session_metrics
                         result["evaluated_session_labels"] = session_metrics["session_dates"]
                         result["metric_contract"] = metric_contract()
@@ -2593,7 +2598,15 @@ class RalphEngine:
 
                 if v5 is not None:
                     # V5.1: Mode-specific pass criteria
-                    if net_profit <= 0:
+                    path_eligible = bool(
+                        v5.get("eval_equity_path_verified", v5.get("equity_path_verified", False))
+                        if self.mode == "eval"
+                        else v5.get("pa_equity_path_verified", False)
+                    )
+                    if not path_eligible:
+                        passed = False
+                        failure_reason = "Ineligible equity-path data"
+                    elif net_profit <= 0:
                         passed = False
                         failure_reason = f"Negative Profit: ${net_profit:,.0f}"
                     elif profit_factor < self.settings.winner_min_profit_factor:
@@ -3038,9 +3051,14 @@ class RalphEngine:
                     score = 0.0
                     if "trades" in result and not result["trades"].empty:
                         try:
+                            scaled_trades = scale_trades_for_contract_size(
+                                result["trades"], float(params.get("contract_size", 1.0)), instrument["id"],
+                                base_contract_size=1.0,
+                            )
                             v5_ref = evaluate_strategy_v5(
-                                result["trades"],
+                                scaled_trades,
                                 instrument["id"],
+                                base_contracts=float(params.get("contract_size", 1.0)),
                                 account_size=self.settings.ralph_apex_account_size,
                                 drawdown_type=self.settings.ralph_apex_drawdown_type,
                                 evaluated_session_labels=result.get("evaluated_session_labels"),
