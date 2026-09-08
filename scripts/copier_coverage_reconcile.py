@@ -201,6 +201,8 @@ def build_desired_state(
     seats: Sequence[Seat],
     current_contracts: Mapping[tuple[str, str], str],
     exclusions: ExclusionEvidence | None,
+    *,
+    observed_at: Optional[datetime] = None,
 ) -> DesiredCopierState:
     """Build exact desired routes from eligible Ralph seats.
 
@@ -215,7 +217,11 @@ def build_desired_state(
     attested_at = exclusions.attested_at
     if not isinstance(attested_at, datetime) or attested_at.tzinfo is None:
         raise ValueError("fresh exclusion attestation is required")
-    if (datetime.now(timezone.utc) - attested_at.astimezone(timezone.utc)).total_seconds() > 300:
+    now = observed_at if observed_at is not None else datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("observation time must be timezone-aware")
+    age_seconds = (now.astimezone(timezone.utc) - attested_at.astimezone(timezone.utc)).total_seconds()
+    if age_seconds < 0 or age_seconds > 300:
         raise ValueError("exclusion attestation is stale")
 
     if not isinstance(current_contracts, Mapping):
@@ -343,7 +349,7 @@ def plan_copier_state(
             if normalize_account(tab.master) == normalize_account(route.master)
             and symbol_root_from_copier_instrument(tab.instrument) == route.instrument_root
         ]
-        if not matching and normalized_matching:
+        if any(tab.master.strip() != route.master.strip() for tab in normalized_matching):
             diffs.append(CopierRouteDiff(
                 route, "identity_mismatch", "observed master spelling is a normalized near-miss", "manual_review",
             ))
@@ -364,6 +370,16 @@ def plan_copier_state(
             follower for follower in tab.followers
             if follower.account.strip().casefold() == route.follower.strip().casefold()
         ]
+        normalized_followers = [
+            follower for follower in tab.followers
+            if normalize_account(follower.account) == normalize_account(route.follower)
+        ]
+        if any(follower.account.strip().casefold() != route.follower.strip().casefold()
+               for follower in normalized_followers):
+            diffs.append(CopierRouteDiff(
+                route, "identity_mismatch", "observed follower spelling is a normalized near-miss", "manual_review",
+            ))
+            continue
         if len(followers) > 1:
             raise ValueError(f"ambiguous follower entries for {route.key}")
         if not followers:
@@ -371,6 +387,16 @@ def plan_copier_state(
         elif not followers[0].on:
             diffs.append(CopierRouteDiff(route, "follower_off", "exact follower is disarmed", "arm_follower"))
     for exclusion in desired.exclusions:
+        normalized_matching = [
+            tab for tab in tabs
+            if normalize_account(tab.master) == normalize_account(exclusion.master)
+            and symbol_root_from_copier_instrument(tab.instrument) == exclusion.instrument_root
+        ]
+        if any(tab.master.strip() != exclusion.master for tab in normalized_matching):
+            route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
+                                exclusion.follower, "", "", "")
+            diffs.append(CopierRouteDiff(route, "identity_mismatch", "excluded master spelling is a normalized near-miss", "manual_review"))
+            continue
         matching = [
             tab for tab in tabs
             if tab.master.strip() == exclusion.master
@@ -380,17 +406,22 @@ def plan_copier_state(
         if len(matching) > 1:
             raise ValueError(f"ambiguous excluded copier tabs for {_route_exclusion_key(exclusion)}")
         if not matching:
-            near = [
-                tab for tab in tabs
-                if normalize_account(tab.master) == normalize_account(exclusion.master)
-                and symbol_root_from_copier_instrument(tab.instrument) == exclusion.instrument_root
-            ]
-            if near:
+            if normalized_matching:
                 route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
                                     exclusion.follower, "", "", "")
                 diffs.append(CopierRouteDiff(route, "identity_mismatch", "excluded master spelling is a normalized near-miss", "manual_review"))
             continue
         followers = [f for f in matching[0].followers if f.account.strip().casefold() == exclusion.follower.strip().casefold()]
+        normalized_followers = [
+            follower for follower in matching[0].followers
+            if normalize_account(follower.account) == normalize_account(exclusion.follower)
+        ]
+        if any(follower.account.strip().casefold() != exclusion.follower.strip().casefold()
+               for follower in normalized_followers):
+            route = CopierRoute(exclusion.master, exclusion.instrument_root, exclusion.resolved_contract,
+                                exclusion.follower, "", "", "")
+            diffs.append(CopierRouteDiff(route, "identity_mismatch", "excluded follower spelling is a normalized near-miss", "manual_review"))
+            continue
         if len(followers) > 1:
             raise ValueError(f"ambiguous excluded followers for {_route_exclusion_key(exclusion)}")
         if followers and followers[0].on:

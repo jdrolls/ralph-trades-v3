@@ -446,3 +446,29 @@ def test_old_exclusion_attestation_cannot_silently_rearm_route() -> None:
         build_desired_state(
             [eligible_seat()], current_contracts(), exclusion_evidence(attested_at=old),
         )
+
+
+def test_future_exclusion_attestation_is_rejected_with_injected_observation_time() -> None:
+    future = datetime(2026, 9, 8, 12, 5, tzinfo=timezone.utc)
+    observed = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+    evidence = exclusion_evidence(attested_at=future)
+    with pytest.raises(ValueError, match="exclusion attestation is stale"):
+        build_desired_state([eligible_seat()], current_contracts(), evidence, observed_at=observed)
+
+
+def test_exact_and_alias_master_tabs_require_manual_review() -> None:
+    desired = build_desired_state([eligible_seat()], current_contracts(), exclusion_evidence())
+    plan = plan_copier_state(
+        desired,
+        [tab(), tab(master="SimCT_Tradeify-2")],
+    )
+    assert [(item.status, item.action) for item in plan.diffs] == [("identity_mismatch", "manual_review")]
+
+
+def test_follower_dash_underscore_near_miss_requires_manual_review() -> None:
+    desired = build_desired_state([eligible_seat()], current_contracts(), exclusion_evidence())
+    plan = plan_copier_state(
+        desired,
+        [tab(followers=(CopierFollower("TDFY_1", True),))],
+    )
+    assert [(item.status, item.action) for item in plan.diffs] == [("identity_mismatch", "manual_review")]
