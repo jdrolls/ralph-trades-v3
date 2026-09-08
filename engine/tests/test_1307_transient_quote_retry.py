@@ -86,6 +86,9 @@ def _result(status, error=""):
 def _make_strategy(sid=1307):
     return SimpleNamespace(
         id=sid,
+        tradovate_account_id=12,
+        contract_id=34,
+        contract_symbol="MNQU6",
         live_quantity=1,
         contract_size=1,
         parameters={"tp_ticks": 8, "sl_ticks": 4},

@@ -159,6 +159,59 @@ class TradovateClient:
         """HTTP POST."""
         return await self._request("POST", path, **kwargs)
 
+    async def post_entry_once(self, path: str, *, json: dict) -> dict:
+        """Send exactly once. A caller marker is correlation, not idempotency.
+
+        This deliberately never enters the general HTTP retry/auth-refresh loop.
+        Timeouts, 401/429/5xx and malformed responses leave admission unresolved.
+        Other POST operations (including exits/cancels) retain their behavior.
+        """
+        from src.live.maintenance_admission import validate_attempt_marker
+        marker_field = {"/order/placeorder": "clOrdId",
+                        "/orderstrategy/startorderstrategy": "uuid"}.get(path)
+        if marker_field is None:
+            raise ValueError("unsupported entry endpoint")
+        validate_attempt_marker(json.get(marker_field))
+        await self._rate_limit()
+        token = await self.auth.get_token()
+        client = await self._get_client()
+        response = await client.request(
+            "POST", f"{self.auth.base_url}{path}", json=json,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise TradovateAPIError("malformed entry response")
+        return result
+
+    async def get_entry_evidence(self, path: str, **params) -> Any:
+        """Bounded fixed native evidence GET; no raw payload/error-body logging."""
+        import json
+        allowed = {"/command/list": None, "/orderVersion/deps": "masterid",
+                   "/executionReport/deps": "masterid", "/order/item": "id"}
+        if path not in allowed:
+            raise ValueError("unsupported evidence endpoint")
+        key = allowed[path]
+        if (set(params) != ({key} if key else set())
+                or any(type(v) is not int or v <= 0 for v in params.values())):
+            raise ValueError("invalid native evidence parameters")
+        await self._rate_limit()
+        token = await self.auth.get_token()
+        client = await self._get_client()
+        async with client.stream(
+            "GET", f"{self.auth.base_url}{path}", params=params,
+            headers={"Authorization": f"Bearer {token}"}, timeout=5, follow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > 262144:
+                    raise TradovateAPIError("native evidence exceeds byte bound")
+        return json.loads(data)
+
     # -- Convenience methods --
 
     async def get_accounts(self) -> list[dict]:

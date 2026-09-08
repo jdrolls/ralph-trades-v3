@@ -5200,9 +5200,18 @@ class StrategyExecutor:
                         error=getattr(result, "error", None),
                     )
             else:
-                from src.live.maintenance_admission import MaintenanceAdmissionDenied
+                from src.live.maintenance_admission import EntryKind, EntryProvider, MaintenanceAdmissionDenied
                 try:
-                    entry_admission = await asyncio.to_thread(self._entry_admission_gate.acquire)
+                    entry_admission = await asyncio.to_thread(
+                        self._entry_admission_gate.acquire,
+                        provider=EntryProvider.TRADOVATE,
+                        account=str(strategy.tradovate_account_id),
+                        canonical_contract=strategy.contract_symbol,
+                        requested_action=action, requested_quantity=quantity,
+                        native_account_id=strategy.tradovate_account_id,
+                        native_contract_id=strategy.contract_id,
+                        entry_kind=EntryKind.BRACKET if tp_ticks > 0 and sl_ticks > 0 else EntryKind.SINGLE,
+                    )
                 except MaintenanceAdmissionDenied:
                     log.warning("nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s", strategy.id, instrument)
                     if execution_ledger is not None and shadow_intent is not None:
@@ -5219,19 +5228,12 @@ class StrategyExecutor:
                         )
                         execution_ledger.resolve_live_order(shadow_intent, None)
                     return
-                result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
-                if getattr(result, "status", "") == "Rejected":
-                    try:
-                        await asyncio.to_thread(
-                            self._entry_admission_gate.finish,
-                            entry_admission,
-                            "rejected",
-                        )
-                    except Exception as exc:
-                        log.critical(
-                            "nt_entry_admission_completion_failed: strategy_id=%s error=%s",
-                            strategy.id, type(exc).__name__,
-                        )
+                result = await self._execute_tradovate(
+                    strategy, action, quantity, tp_ticks, sl_ticks,
+                    attempt_marker=entry_admission.custom_order_id,
+                )
+                # No HTTP acknowledgement/rejection can drain a Tradovate
+                # admission. Only independently correlated native evidence can.
 
             if getattr(result, "status", "") != "Rejected":
                 break
@@ -5470,7 +5472,10 @@ class StrategyExecutor:
             execution_ledger.resolve_live_order(shadow_intent, order_db_id)
 
         # Track pending order for fill checking
-        order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
+        # Legacy Tradovate polling column stores strategy IDs for brackets.
+        # Keep that behavior explicit; never use it as maintenance evidence.
+        order_id = (getattr(result, "native_order_strategy_id", 0)
+                    or getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0))
         # #1379: for an UNKNOWN (timed-out) send the fill may have landed up to
         # `timeout` seconds BEFORE we got control back. `placed_at` seeds the
         # forward-only nt_executions lookup, so stamping it "now" would put the real
@@ -11056,7 +11061,7 @@ class StrategyExecutor:
 
     async def _execute_tradovate(
         self, strategy: LiveStrategy, action: str, quantity: int,
-        tp_ticks: int, sl_ticks: int,
+        tp_ticks: int, sl_ticks: int, *, attempt_marker: str,
     ):
         """Execute via Tradovate API. Converts ticks to points."""
         if strategy.contract_id is None:
@@ -11079,6 +11084,7 @@ class StrategyExecutor:
                 take_profit_points=tp_points,
                 stop_loss_points=sl_points,
                 symbol=strategy.contract_symbol,
+                attempt_marker=attempt_marker,
             )
         else:
             return await self.trader.place_order(
@@ -11088,6 +11094,7 @@ class StrategyExecutor:
                 order_type="Market",
                 quantity=quantity,
                 symbol=strategy.contract_symbol,
+                attempt_marker=attempt_marker,
             )
 
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
@@ -11225,9 +11232,9 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
-        order_id = getattr(result, "order_id", 0) or getattr(
-            result, "entry_order_id", 0
-        )
+        # Existing DB column is overloaded for legacy strategy polling.
+        order_id = (getattr(result, "native_order_strategy_id", 0)
+                    or getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0))
         status = getattr(result, "status", "Unknown")
 
         error_msg = getattr(result, "error", None) or ""

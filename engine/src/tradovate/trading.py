@@ -34,6 +34,7 @@ class BracketOrderResult:
     sl_order_id: int
     status: str
     error: Optional[str] = None
+    native_order_strategy_id: int = 0
 
 
 @dataclass
@@ -65,6 +66,7 @@ class TradovateTrader:
         stop_price: Optional[float] = None,
         is_automated: bool = True,
         symbol: Optional[str] = None,
+        attempt_marker: Optional[str] = None,
     ) -> OrderResult:
         """Place a single order.
 
@@ -98,7 +100,12 @@ class TradovateTrader:
         payload["contractId"] = contract_id
 
         try:
-            result = await self.client.post("/order/placeorder", json=payload)
+            if attempt_marker is not None:
+                from src.live.maintenance_admission import validate_attempt_marker
+                payload["clOrdId"] = validate_attempt_marker(attempt_marker)
+                result = await self.client.post_entry_once("/order/placeorder", json=payload)
+            else:
+                result = await self.client.post("/order/placeorder", json=payload)
 
             order_id = result.get("orderId", 0)
             status = result.get("orderStatus", {}).get("status", "Unknown")
@@ -130,6 +137,7 @@ class TradovateTrader:
         take_profit_points: float = 0,
         stop_loss_points: float = 0,
         symbol: Optional[str] = None,
+        attempt_marker: Optional[str] = None,
     ) -> BracketOrderResult:
         """Place a bracket order (entry + TP + SL) via Tradovate's startOrderStrategy.
 
@@ -192,7 +200,12 @@ class TradovateTrader:
         )
 
         try:
-            result = await self.client.post("/orderstrategy/startorderstrategy", json=payload)
+            if attempt_marker is not None:
+                from src.live.maintenance_admission import validate_attempt_marker
+                payload["uuid"] = validate_attempt_marker(attempt_marker)
+                result = await self.client.post_entry_once("/orderstrategy/startorderstrategy", json=payload)
+            else:
+                result = await self.client.post("/orderstrategy/startorderstrategy", json=payload)
 
             # Response is nested: {"orderStrategy": {"id": ..., "status": ...}}
             strategy_data = result.get("orderStrategy", result)
@@ -205,7 +218,9 @@ class TradovateTrader:
             )
 
             return BracketOrderResult(
-                entry_order_id=strategy_id,
+                # Strategy response does not identify the native entry order.
+                entry_order_id=0,
+                native_order_strategy_id=strategy_id,
                 tp_order_id=0,
                 sl_order_id=0,
                 status=status,

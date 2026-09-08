@@ -266,12 +266,12 @@ class CrossTradeTrader:
         """
         if order_id is not None:
             if (not isinstance(order_id, str) or not order_id.strip()
-                    or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
+                    or any(c.isspace() or c in ";=" for c in order_id)):
                 raise ValueError("order_id must be a nonblank protocol-safe string")
         instrument = self._instrument_for_nt(instrument_id)
-        order_id = order_id or f"ralph-{uuid.uuid4()}"
+        order_id = f"ralph-{uuid.uuid4()}" if order_id is None else order_id
         if (not isinstance(order_id, str) or not order_id.strip()
-                or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
+                or any(c.isspace() or c in ";=" for c in order_id)):
             raise ValueError("order_id must be a nonblank protocol-safe string")
 
         signal_params = {
@@ -423,9 +423,9 @@ class CrossTradeTrader:
     ) -> OrderResult:
         """Place a single order (no bracket) via CrossTrade webhook."""
         instrument = self._instrument_for_nt(instrument_id)
-        order_id = order_id or f"ralph-{uuid.uuid4()}"
+        order_id = f"ralph-{uuid.uuid4()}" if order_id is None else order_id
         if (not isinstance(order_id, str) or not order_id.strip()
-                or any(delimiter in order_id for delimiter in (";", "=", "\r", "\n"))):
+                or any(c.isspace() or c in ";=" for c in order_id)):
             raise ValueError("order_id must be a nonblank protocol-safe string")
 
         signal_params = {
