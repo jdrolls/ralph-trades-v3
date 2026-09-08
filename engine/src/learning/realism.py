@@ -20,6 +20,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from src.data.loader import DataLoader, resample_to_timeframe
+from src.data.resampling import filter_selection_eligible
 from src.database.connection import get_db
 from src.database.models import Instrument
 
@@ -158,7 +159,9 @@ def compute_bar_range_realism_score(
             return None, "no_bars_in_lookback"
 
         if base_timeframe != "1m":
-            bars = resample_to_timeframe(df, base_timeframe)
+            bars = filter_selection_eligible(
+                resample_to_timeframe(df, base_timeframe)
+            )
         else:
             bars = df
     except Exception as exc:

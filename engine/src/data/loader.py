@@ -33,6 +33,12 @@ from typing import Optional, Dict, List, Union
 import structlog
 import pytz
 
+from src.data.resampling import (
+    SYNTHETIC_SOURCE_BAR,
+    attach_cme_coverage_provenance,
+    filter_selection_eligible,
+    resample_ohlcv_with_coverage,
+)
 from src.utils.research_provenance import (
     DatasetRevisionChanged,
     SOURCE_CONTRACT_POLICY,
@@ -218,6 +224,13 @@ def resample_to_continuous(df: pd.DataFrame, freq: str = "1min") -> pd.DataFrame
     )
 
     df_continuous = df.reindex(full_range)
+    # Preserve provenance for downstream timeframe resampling.  The prices
+    # below are intentionally retained for legacy display/indicator callers,
+    # but they must never count as source coverage or selection evidence.
+    original_slots = pd.DatetimeIndex(df.index).floor("min").unique()
+    df_continuous[SYNTHETIC_SOURCE_BAR] = ~df_continuous.index.floor("min").isin(
+        original_slots
+    )
 
     # Forward-fill prices (OHLC)
     df_continuous["Close"] = df_continuous["Close"].ffill()
@@ -239,7 +252,7 @@ def resample_to_continuous(df: pd.DataFrame, freq: str = "1min") -> pd.DataFrame
         else 0,
     )
 
-    return df_continuous[required]
+    return df_continuous[required + [SYNTHETIC_SOURCE_BAR]]
 
 
 def resample_to_timeframe(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
@@ -274,51 +287,28 @@ def resample_to_timeframe(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     if df.empty:
         return df
 
-    freq = TIMEFRAME_TO_FREQ[timeframe]
-
-    # Proper OHLCV aggregation.
-    #
-    # #827 (look-ahead fix): label the aggregated bar at the RIGHT edge of its
-    # window — its CLOSE boundary — instead of the pandas default left edge.
-    # A 15m bar covering [09:00, 09:15) only becomes *knowable* at 09:15:00,
-    # when the bucket closes. With the default ``label='left'`` it is stamped
-    # 09:00; downstream, the backtest reindexes base_tf signals onto the 1m
-    # index (main.py ~729) and enters at ``opens[i+1]`` (vectorized.py ~195),
-    # so a left-labelled 15m signal was entered at ~09:01 — up to 14 minutes
-    # BEFORE its data existed. The same left label fed ``trend_mtf``'s HTF
-    # ffill (trend_mtf.py ~128) forward-filled a bar's trend state onto the 1m
-    # bars that PRECEDED its close. Stamping at the right edge makes both paths
-    # causal: the signal lands on the 1m bar at/after the bucket close, so the
-    # ``opens[i+1]`` entry and the ffill only see completed HTF bars.
-    #
-    # ``closed='left'`` is kept deliberately (NOT closed='right'): it preserves
-    # the exact bucket membership — minutes [09:00..09:14] — used by the live
-    # executor's own resample (``df.resample(offset).agg(...)`` at
-    # executor.py:2280/2306, pandas defaults). So after this change the backtest
-    # and live see byte-identical HTF bar OHLC; only the timestamp moves. Using
-    # closed='right' would regroup minutes ([09:01..09:15]) and REINTRODUCE a
-    # backtest<->live divergence — the opposite of the goal. The live executor
-    # is already causal by a different mechanism (#578 partial-bucket drop +
-    # acting on the last complete bar at wall-clock), so it is left untouched:
-    # this is an engine/backtest-only change. See test_827_lookahead_bias.py.
-    resampled = df.resample(freq, label="right", closed="left").agg(
-        {
-            "Open": "first",
-            "High": "max",
-            "Low": "min",
-            "Close": "last",
-            "Volume": "sum",
-        }
+    # #827 (look-ahead fix): the shared helper keeps the aggregated bar at the
+    # RIGHT edge of its [start, end) window while preserving the old closed-left
+    # membership.  It also records source coverage rather than allowing
+    # ``dropna()`` to mistake a partial source bucket for complete evidence.
+    provenance = getattr(df, "attrs", {})
+    resampled = resample_ohlcv_with_coverage(
+        df,
+        timeframe,
+        freq=TIMEFRAME_TO_FREQ[timeframe],
+        label="right",
+        closed="left",
+        session_windows=provenance.get("coverage_session_windows"),
+        known_feed_gaps=provenance.get("known_feed_gaps"),
+        known_no_trade_intervals=provenance.get("known_no_trade_intervals"),
     )
-
-    # Drop incomplete bars (NaN from missing data at edges)
-    resampled = resampled.dropna()
 
     log.debug(
         "resampled_to_timeframe",
         source_bars=len(df),
         target_timeframe=timeframe,
         target_bars=len(resampled),
+        coverage=resampled.attrs.get("coverage_summary", {}),
     )
 
     return resampled
@@ -659,6 +649,7 @@ class DataLoader:
                 self._source_manifests.pop(base_symbol, None)
             else:
                 df = self._data_cache[base_symbol]
+                df = attach_cme_coverage_provenance(df, base_symbol)
                 if base_symbol not in self._source_manifests:
                     cached_manifest = DataLoader._global_cache_provenance.get(base_symbol)
                     if cached_manifest is not None:
@@ -673,6 +664,7 @@ class DataLoader:
         # 1. Try NinjaTrader export (primary source)
         df = self._load_from_nt_exports(base_symbol)
         if not df.empty:
+            df = attach_cme_coverage_provenance(df, base_symbol)
             # Cache it for future use
             self._data_cache[base_symbol] = df
             DataLoader._global_cache_signatures[base_symbol] = source_signature(
@@ -692,6 +684,7 @@ class DataLoader:
         )
         df = self._load_from_parquet_cache(base_symbol)
         if not df.empty:
+            df = attach_cme_coverage_provenance(df, base_symbol)
             # Cache it for future use
             self._data_cache[base_symbol] = df
             DataLoader._global_cache_signatures[base_symbol] = source_signature(
@@ -947,14 +940,39 @@ class DataLoader:
             # Return empty DataFrames for all requested timeframes
             return {tf: pd.DataFrame() for tf in timeframes}
 
+        # ``resample=True`` is a legacy display/compatibility option that may
+        # insert forward-filled 1m rows. Multi-timeframe loading is a strategy-
+        # selection path, so its 1m member must expose only real source bars.
+        df_1m_evidence = df_1m
+        if SYNTHETIC_SOURCE_BAR in df_1m.columns:
+            df_1m_evidence = df_1m.loc[
+                ~df_1m[SYNTHETIC_SOURCE_BAR].fillna(False).astype(bool)
+            ].copy()
+            df_1m_evidence.attrs.update(df_1m.attrs)
+
         # Build result dict
         result: Dict[str, pd.DataFrame] = {}
 
         for tf in timeframes:
             if tf == "1m":
-                result["1m"] = df_1m
+                result["1m"] = df_1m_evidence
             else:
-                result[tf] = resample_to_timeframe(df_1m, tf)
+                # Research/selection consumers must never score a partial
+                # aggregate as valid evidence.  Keep the rejected-bar counts
+                # in DataFrame.attrs so a thin-data verdict is explainable;
+                # direct resample_to_timeframe callers still receive all rows
+                # with their explicit coverage status for diagnostics.
+                raw_resampled = resample_to_timeframe(df_1m, tf)
+                result[tf] = filter_selection_eligible(raw_resampled)
+                rejected = int(len(raw_resampled) - len(result[tf]))
+                if rejected:
+                    log.warning(
+                        "resample_selection_coverage_rejected",
+                        instrument=instrument_id,
+                        timeframe=tf,
+                        rejected_bars=rejected,
+                        coverage=raw_resampled.attrs.get("coverage_summary", {}),
+                    )
 
         log.info(
             "multi_timeframe_data_loaded",
