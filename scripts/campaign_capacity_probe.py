@@ -94,7 +94,7 @@ def choose_cohort(roster, provider, size):
         if (row['role'] == 'bench' and row['is_active'] is True and ACCOUNT.fullmatch(row['account'])
                 and row['account'] in enabled and all(isinstance(v,str) and v for v in row['symbols'])
                 and not FAMILY.intersection(row['symbols'])
-                and not row['has_non_bench_actor']):
+                and not row['has_non_bench_actor'] and not row['has_canary_actor']):
             selected.append(row)
     selected.sort(key=lambda r: (bool(r['symbols']), r['id']))
     require(len(selected) >= size, f'only {len(selected)} isolated eligible accounts for requested {size}')
@@ -161,7 +161,8 @@ def read_roster(conn):
     return [dict(r) for r in query(conn, """
       SELECT sa.id,COALESCE(sa.broker_account_name,sa.name) AS account,sa.role,sa.is_active,
         COALESCE(array_agg(DISTINCT i.symbol) FILTER (WHERE ls.is_enabled),ARRAY[]::text[]) AS symbols,
-        COALESCE(bool_or(ls.role <> 'bench') FILTER (WHERE ls.is_enabled),false) AS has_non_bench_actor
+        COALESCE(bool_or(ls.role <> 'bench') FILTER (WHERE ls.is_enabled),false) AS has_non_bench_actor,
+        COALESCE(bool_or(COALESCE(ls.executor_revision,'unknown') <> 'stable') FILTER (WHERE ls.is_enabled),false) AS has_canary_actor
       FROM sim_accounts sa LEFT JOIN live_strategies ls ON ls.sim_account_id=sa.id
       LEFT JOIN winners w ON w.id=ls.winner_id LEFT JOIN instruments i ON i.id=w.instrument_id
       GROUP BY sa.id ORDER BY sa.id

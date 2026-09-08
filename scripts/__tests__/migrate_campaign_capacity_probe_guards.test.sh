@@ -19,10 +19,10 @@ docker exec "$CONTAINER" psql -X -U postgres -v ON_ERROR_STOP=1 -c 'CREATE DATAB
 admin >/dev/null <<'SQL'
 CREATE ROLE fixture_runtime;
 CREATE TABLE sim_accounts(id bigint PRIMARY KEY,name text,broker_account_name text,role text,is_active boolean);
-CREATE TABLE live_strategies(id bigint PRIMARY KEY,sim_account_id bigint REFERENCES sim_accounts(id),winner_id bigint,role text,is_enabled boolean,state jsonb);
+CREATE TABLE live_strategies(id bigint PRIMARY KEY,sim_account_id bigint REFERENCES sim_accounts(id),winner_id bigint,role text,is_enabled boolean,state jsonb,executor_revision text DEFAULT 'stable');
 CREATE TABLE copy_path_canary_leases(run_id text PRIMARY KEY,account text,symbol_root text,acquired_at timestamptz DEFAULT now(),expires_at timestamptz,released_at timestamptz,release_note text);
 INSERT INTO sim_accounts VALUES(1,'SimRalph-1',NULL,'bench',true),(2,'SimRalph-2',NULL,'bench',true),(3,'SimCT-Master',NULL,'live',true);
-INSERT INTO live_strategies VALUES(1,1,1,'bench',true,'{}'),(2,2,2,'bench',true,'{}'),(3,3,3,'live',true,'{}');
+INSERT INTO live_strategies VALUES(1,1,1,'bench',true,'{}','stable'),(2,2,2,'bench',true,'{}','stable'),(3,3,3,'live',true,'{}','stable');
 GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA public TO fixture_runtime;
 SQL
 admin < "$ROOT/scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql" >/dev/null
@@ -30,10 +30,11 @@ admin < "$ROOT/scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql" >/
 runtime -c "INSERT INTO copy_path_canary_leases(run_id,account,symbol_root,expires_at) VALUES('capacity-probe:fixture','SimRalph-1','MES',now()+interval '10 minutes')" >/dev/null
 for sql in \
  "UPDATE live_strategies SET winner_id=99 WHERE id=1" \
+ "UPDATE live_strategies SET executor_revision='canary' WHERE id=1" \
  "UPDATE live_strategies SET role='live' WHERE id=1" \
  "UPDATE live_strategies SET sim_account_id=2 WHERE id=1" \
  "UPDATE live_strategies SET sim_account_id=1 WHERE id=2" \
- "INSERT INTO live_strategies VALUES(4,1,4,'bench',true,'{}')" \
+ "INSERT INTO live_strategies VALUES(4,1,4,'bench',true,'{}','stable')" \
  "UPDATE sim_accounts SET name='Other' WHERE id=1" \
  "UPDATE sim_accounts SET broker_account_name='Other' WHERE id=1" \
  "UPDATE sim_accounts SET role='live' WHERE id=1"; do
@@ -45,7 +46,7 @@ UPDATE live_strategies SET state='{"exit":"persisted"}',is_enabled=is_enabled WH
 UPDATE live_strategies SET is_enabled=false WHERE id=1;
 UPDATE sim_accounts SET is_active=false WHERE id=1;
 UPDATE live_strategies SET winner_id=10 WHERE id=3;
-INSERT INTO live_strategies VALUES(4,1,4,'bench',false,'{}');
+INSERT INTO live_strategies VALUES(4,1,4,'bench',false,'{}','stable');
 SQL
 if runtime -c 'UPDATE live_strategies SET is_enabled=true WHERE id=1' >/dev/null 2>&1; then fail 'reenabled leased strategy'; fi
 if runtime -c 'UPDATE sim_accounts SET is_active=true WHERE id=1' >/dev/null 2>&1; then fail 'reactivated leased account'; fi

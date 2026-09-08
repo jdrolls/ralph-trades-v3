@@ -13,11 +13,12 @@ migration installs two simulation-account assignment guards; it adds no grants,
 account provisioning, unattended job, or deploy trigger. Runtime writes from the
 manual CLI are confined to exact short-lived `copy_path_canary_leases` rows.
 
-Run from the deployed checkout with its existing engine environment and Python:
+Run from the deployed engine directory so its existing `.env` is loaded:
 
 ```bash
-engine/.venv/bin/python scripts/campaign_capacity_probe.py --size 1 --output /tmp/capacity-plan-1.json
-engine/.venv/bin/python scripts/campaign_capacity_probe.py --size 1 --execute --output /tmp/capacity-run-1.json
+cd ~/live/ralph-trades-v3/engine
+.venv/bin/python ../scripts/campaign_capacity_probe.py --size 1 --output /tmp/capacity-plan-1.json
+.venv/bin/python ../scripts/campaign_capacity_probe.py --size 1 --execute --output /tmp/capacity-run-1.json
 ```
 
 Only after a passing one-account report, repeat planning/execution at 10 accounts;
@@ -27,7 +28,8 @@ so the actual fills fit one bucket. No threshold or account count is changed.
 The CLI submits at most four requests concurrently, one MES contract per account,
 with ten-tick native TP and SL, a 90-second dispatch deadline, and no unknown-outcome
 retry. CrossTrade account inventory must agree with the DB and report Enabled.
-A cohort account must have bench role and no enabled ES/MES or non-bench actor.
+A cohort account must have bench role and no enabled ES/MES, non-bench, or canary
+actor. Existing attended canary pilots are excluded.
 Copier masters and enabled followers are excluded; only explicitly disabled
 follower slots are accepted. Other instruments on these accounts keep running.
 
@@ -41,7 +43,9 @@ probe alone does not mean capacity or campaign activation has passed.
 
 Every possibly submitted account is saved to the report before its request. On
 failure, submission stops and in-flight tasks settle before exact-MES cleanup.
-Cleanup never uses account-wide flatten. Unknown native entry outcomes or failed
+Cleanup uses `closeposition` and account-and-instrument-scoped `cancelorders`.
+It never calls the misleading `cancel_all_orders` helper, which is global.
+The scoped command follows the [CrossTrade command reference](https://crosstrade.io/docs/webhooks/examples-and-use-cases). Unknown native entry outcomes or failed
 cleanup retain the probe's leases until their bounded ten-minute expiry; the
 report cannot claim success. Risk-reducing disables and executor state/exit
 persistence stay available under a lease. Assignment, re-enable, or account

@@ -9,7 +9,7 @@ import campaign_capacity_probe as probe
 
 
 def roster(account='SimRalph-2', **extra):
-    return dict(id=2,account=account,role='bench',is_active=True,symbols=[],has_non_bench_actor=False,**extra)
+    return dict(id=2,account=account,role='bench',is_active=True,symbols=[],has_non_bench_actor=False,has_canary_actor=False,**extra)
 
 
 def test_numbered_simulation_only_and_no_probe_instrument_actor():
@@ -17,7 +17,7 @@ def test_numbered_simulation_only_and_no_probe_instrument_actor():
     provider=[dict(name='SimRalph-2',status='Enabled')]
     assert probe.choose_cohort([base],provider,1)==[base]
     for field,value in [('account','SimCT-master'),('account','SimRalph-Test'),('role','live'),('is_active',False),
-                        ('symbols',['ES']),('symbols',['MES']),('symbols',[None]),('has_non_bench_actor',True)]:
+                        ('symbols',['ES']),('symbols',['MES']),('symbols',[None]),('has_non_bench_actor',True),('has_canary_actor',True)]:
         row={**base,field:value}
         with pytest.raises(probe.Refusal): probe.choose_cohort([row],[dict(name=row['account'],status='Enabled')],1)
 

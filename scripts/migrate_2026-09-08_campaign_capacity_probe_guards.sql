@@ -18,6 +18,7 @@ BEGIN
     IF NEW.sim_account_id IS NOT DISTINCT FROM OLD.sim_account_id
        AND NEW.winner_id IS NOT DISTINCT FROM OLD.winner_id
        AND NEW.role IS NOT DISTINCT FROM OLD.role
+       AND NEW.executor_revision IS NOT DISTINCT FROM OLD.executor_revision
        AND (NEW.is_enabled IS NOT DISTINCT FROM OLD.is_enabled OR NEW.is_enabled=false) THEN
       RETURN NEW;
     END IF;
@@ -42,7 +43,7 @@ BEGIN
 END $$;
 DROP TRIGGER IF EXISTS campaign_capacity_probe_assignment_guard ON public.live_strategies;
 CREATE TRIGGER campaign_capacity_probe_assignment_guard
-  BEFORE INSERT OR UPDATE OF sim_account_id,winner_id,role,is_enabled ON public.live_strategies
+  BEFORE INSERT OR UPDATE OF sim_account_id,winner_id,role,is_enabled,executor_revision ON public.live_strategies
   FOR EACH ROW EXECUTE FUNCTION public.guard_campaign_capacity_probe_assignment();
 
 CREATE OR REPLACE FUNCTION public.guard_campaign_capacity_probe_account()
