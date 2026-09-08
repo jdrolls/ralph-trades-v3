@@ -84,7 +84,8 @@ def _save_structure(path, raw):
 
 def _complete(session, digest):
     session._session['passive_structure_sha256'] = digest
-    session._session['passive_result'] = 'complete'
+    session._session['passive_result'] = 'diagnostic_sample'
+    session._session['passive_coverage'] = 'bounded_prefix'
 
 
 def collect(identity):
@@ -135,7 +136,7 @@ def collect(identity):
     if (not evidence or evidence.get('scrub_verdict') != 'clean' or evidence.get('capture_stopped') is not True
             or evidence.get('artifacts_verified') is not True or evidence.get('passive_structure_sha256') != digest):
         raise RecordingError('recorded discovery did not finalize cleanly')
-    return {'verdict':'recorded_discovery_only', 'session_id':run_id,
+    return {'verdict':'recorded_diagnostic_sample', 'session_id':run_id,
             'structure_sha256':digest, 'evidence_hmac_sha256':evidence['evidence_hmac_sha256'],
             'authoritative_topology':False}
 
