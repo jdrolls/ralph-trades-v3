@@ -1,0 +1,131 @@
+"""Bounded passive Windows UIA discovery; no copier state or write authority."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+from pathlib import Path
+import subprocess
+import threading
+
+MAX_BYTES = 262144
+DEADLINE_SECONDS = 12
+CHILD = Path(__file__).resolve().parent / 'ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
+POWERSHELL = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+
+
+def command(process_id: int, session_id: int, start_ticks: str, window_handle: int) -> list[str]:
+    for value, limit in ((process_id, 2147483647), (session_id, 2147483647),
+                         (window_handle, 9223372036854775807)):
+        if type(value) is not int or not 1 <= value <= limit:
+            raise ValueError('invalid process/session/window identity')
+    if not isinstance(start_ticks, str) or not start_ticks.isascii() or not start_ticks.isdigit() or not 16 <= len(start_ticks) <= 19:
+        raise ValueError('invalid process start ticks')
+    return [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-File', str(CHILD),
+            '-ExpectedProcessId', str(process_id), '-ExpectedSessionId', str(session_id),
+            '-ExpectedStartTicks', start_ticks, '-WindowHandle', str(window_handle)]
+
+
+def read_child(process_id: int, session_id: int, start_ticks: str, window_handle: int) -> bytes:
+    """Drain at most MAX_BYTES+1; kill/reap on timeout or oversized output."""
+    argv = command(process_id, session_id, start_ticks, window_handle)
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, shell=False) as child:
+        output = []
+        def drain():
+            output.append(child.stdout.read(MAX_BYTES + 1))
+            if len(output[0]) > MAX_BYTES:
+                child.kill()
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            child.wait(timeout=DEADLINE_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=3)
+            raise RuntimeError('passive inspection timed out') from None
+        finally:
+            reader.join(timeout=3)
+        if reader.is_alive() or child.returncode != 0 or not output or len(output[0]) > MAX_BYTES:
+            raise RuntimeError('passive inspection failed or exceeded bounds')
+        return output[0]
+
+
+def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, window_handle: int) -> dict:
+    if len(raw) > MAX_BYTES:
+        raise ValueError('output bound exceeded')
+    data = json.loads(raw)
+    if (type(data) is not dict or data.get('version') != 1 or data.get('status') != 'discovery_only'
+            or data.get('authoritative_topology') is not False or data.get('complete') is not True
+            or data.get('process_id') != process_id or data.get('session_id') != session_id
+            or data.get('process_start_ticks') != start_ticks or data.get('window_handle') != window_handle):
+        raise ValueError('inspection identity or completeness mismatch')
+    if set(data) != {'version', 'status', 'authoritative_topology', 'complete', 'process_id',
+                     'session_id', 'process_start_ticks', 'window_handle', 'captured_at', 'nodes'}:
+        raise ValueError('unexpected inspection fields')
+    nodes = data.get('nodes')
+    if type(nodes) is not list or not 1 <= len(nodes) <= 512:
+        raise ValueError('invalid node count')
+    for index, node in enumerate(nodes):
+        if (type(node) is not dict or node.get('index') != index or node.get('process_id') != process_id
+                or type(node.get('depth')) is not int or not 0 <= node['depth'] <= 16
+                or type(node.get('parent')) is not int
+                or (index == 0 and (node['parent'] != -1 or node['depth'] != 0))
+                or (index > 0 and (not 0 <= node['parent'] < index
+                    or node['depth'] != nodes[node['parent']]['depth'] + 1))):
+            raise ValueError('invalid or ambiguous UI structure')
+        if set(node) != {'index', 'parent', 'depth', 'process_id', 'control_type', 'known_label',
+                         'name_token', 'automation_id_token', 'class_token', 'password',
+                         'enabled', 'offscreen', 'patterns'}:
+            raise ValueError('unexpected node fields')
+        if node['known_label'] not in (None, 'Apex Copier', 'Apex Trade Copier', 'Control Center', 'ON', 'OFF'):
+            raise ValueError('unexpected plaintext label')
+        for key in ('password', 'enabled', 'offscreen'):
+            if type(node[key]) is not bool:
+                raise ValueError('invalid UI flag')
+        for key in ('name_token', 'automation_id_token', 'class_token'):
+            value = node[key]
+            if node['password']:
+                if value is not None or node['known_label'] is not None:
+                    raise ValueError('password metadata must be omitted')
+            elif not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+                raise ValueError('invalid redacted token')
+        if not isinstance(node['control_type'], str) or not re.fullmatch(r'ControlType\.[A-Za-z]{1,40}', node['control_type']):
+            raise ValueError('invalid control type')
+        if (type(node['patterns']) is not list or len(node['patterns']) > 32 or
+                any(not isinstance(p, str) or not re.fullmatch(r'[A-Za-z]{1,40}PatternIdentifiers\.Pattern', p)
+                    for p in node['patterns'])):
+            raise ValueError('invalid supported patterns')
+    return data
+
+
+def require_private_pipe(fd: int = 1) -> None:
+    if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        raise RuntimeError('redirect discovery output to the private evidence collector pipe')
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--process-id', type=int, required=True)
+    parser.add_argument('--session-id', type=int, required=True)
+    parser.add_argument('--start-ticks', required=True)
+    parser.add_argument('--window-handle', type=int, required=True)
+    args = parser.parse_args()
+    if os.name != 'nt':
+        parser.error('must run in the attended Windows interactive session')
+    identity = (args.process_id, args.session_id, args.start_ticks, args.window_handle)
+    # Only redacted machine-readable structure goes to a private parent pipe.
+    # Refuse a terminal to discourage accidentally logging even that structure.
+    require_private_pipe()
+    data = validate(read_child(*identity), *identity)
+    print(json.dumps(data, separators=(',', ':')))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (ValueError, RuntimeError, OSError):
+        raise SystemExit('passive inspection failed; no topology established') from None
