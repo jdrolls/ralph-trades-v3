@@ -16,6 +16,14 @@ on:
       - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
       - 'scripts/__tests__/test_campaign_capacity_probe.py'
       - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
+      - 'scripts/__tests__/test_recorded_copier_collector.py'
+      - 'scripts/ninjatrader-console/collect_copier_structure.py'
+      - 'scripts/ninjatrader-console/Test-RalphPassiveCollector.ps1'
+      - 'scripts/ninjatrader-console/nt_ui_lease.py'
+      - 'scripts/ninjatrader-console/record_computer_use.py'
+      - 'scripts/ninjatrader-console/nt_recovery_drill.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
       - '.github/workflows/campaign-capacity-probe.yml'
   push:
     branches: [main]
@@ -34,6 +42,14 @@ on:
       - 'scripts/migrate_2026-09-08_campaign_capacity_probe_guards.sql'
       - 'scripts/__tests__/test_campaign_capacity_probe.py'
       - 'scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh'
+      - 'scripts/__tests__/test_recorded_copier_collector.py'
+      - 'scripts/ninjatrader-console/collect_copier_structure.py'
+      - 'scripts/ninjatrader-console/Test-RalphPassiveCollector.ps1'
+      - 'scripts/ninjatrader-console/nt_ui_lease.py'
+      - 'scripts/ninjatrader-console/record_computer_use.py'
+      - 'scripts/ninjatrader-console/nt_recovery_drill.py'
+      - 'scripts/inspect_copier_structure.py'
+      - 'scripts/ninjatrader-provisioning/Inspect-RalphCopierStructure.ps1'
       - '.github/workflows/campaign-capacity-probe.yml'
 permissions:
   contents: read
@@ -53,3 +69,5 @@ jobs:
         run: bash scripts/__tests__/migrate_campaign_capacity_probe_guards.test.sh
       - name: Verify copier topology and signed repair preconditions
         run: PYTHONPATH=engine:scripts python -m pytest -q scripts/__tests__/test_copier_repair_preconditions.py engine/tests/test_copier_coverage_reconcile.py scripts/__tests__/test_inspect_copier_structure.py
+      - name: Verify recorded passive copier collector
+        run: PYTHONPATH=engine:scripts/ninjatrader-console:scripts python -m pytest -q scripts/__tests__/test_recorded_copier_collector.py
