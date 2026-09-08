@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -27,9 +25,10 @@ from crosstrade_global_evidence import (
 
 NT_HOST = "nt-windows"
 RALPH_LIVE = "ralph-live"
-ADDON_CHECK = Path("/home/ralph/live/ralph-trades-v3/scripts/nt_addon_loaded_check.sh")
-HEARTBEAT_MAX_AGE_SECONDS = 10.0
-_EXACT_CONTRACT = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,19} [0-9]{2}-[0-9]{2}$")
+ADDON_CHECK = Path(__file__).resolve().with_name("nt_addon_loaded_check.sh")
+HEARTBEAT_RECEIVED_WINDOW_SECONDS = 120.0
+HEARTBEAT_SOURCE = "nt_marketdata"
+HEARTBEAT_PROVIDER = "IBKR"
 
 
 @dataclass(frozen=True)
@@ -46,24 +45,19 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _safe_detail(value: Any) -> str:
-    text = str(value).replace("\r", " ").replace("\n", " ")
-    return text[:240]
-
-
 def _addon_probe() -> dict[str, Any]:
     """Run the fixed deployed read-only probe and parse only its JSON object."""
     try:
         completed = subprocess.run(
             ["bash", str(ADDON_CHECK), "--json"],
-            cwd="/home/ralph/live/ralph-trades-v3",
+            cwd=str(ADDON_CHECK.parent.parent),
             capture_output=True,
             text=True,
             timeout=20,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"_error": _safe_detail(exc)}
+        return {"_error": "Windows AddOn probe unavailable"}
     try:
         payload = json.loads(completed.stdout.strip())
     except (TypeError, ValueError):
@@ -73,38 +67,50 @@ def _addon_probe() -> dict[str, Any]:
     return payload
 
 
-def _heartbeat_evidence(connection: Any, *, now: datetime) -> tuple[dict[str, Any], ...]:
+def _heartbeat_evidence(connection: Any, *, now: datetime, expected_contracts: tuple[str, ...],
+                        max_age_seconds: float) -> tuple[dict[str, Any], ...]:
     """Read exact contract rows; caller owns and closes the connection."""
-    cursor = connection.cursor()
-    try:
-        cursor.execute(
-            """
-            SELECT instrument, last_tick_utc, received_at, provider
+    sql = """
+            SELECT instrument, last_tick_utc, received_at, provider, source
             FROM nt_tick_heartbeats
-            WHERE received_at >= NOW() - INTERVAL '30 seconds'
+            WHERE received_at >= NOW() - INTERVAL '120 seconds'
             ORDER BY received_at DESC
             """
-        )
-        rows = cursor.fetchall()
-    finally:
-        cursor.close()
+    if callable(getattr(connection, "execute", None)):
+        from sqlalchemy import text
+        rows = connection.execute(text(sql)).fetchall()
+    else:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(sql)
+            rows = cursor.fetchall()
+        finally:
+            cursor.close()
+    by_contract: dict[str, dict[str, Any]] = {}
     evidence: list[dict[str, Any]] = []
     for row in rows:
-        if not isinstance(row, (tuple, list)) or len(row) != 4:
-            evidence.append({"state": "unknown", "detail": "malformed heartbeat row"})
+        if not isinstance(row, (tuple, list)) or len(row) != 5:
             continue
-        instrument, tick_at, received_at, provider = row
-        if (type(instrument) is not str or _EXACT_CONTRACT.fullmatch(instrument) is None
-                or type(provider) is not str or not provider.strip()
+        instrument, tick_at, received_at, provider, source = row
+        try:
+            from src.live.stale_tick_detector import canonical_nt_contract
+            contract = canonical_nt_contract(instrument)
+        except Exception:
+            contract = ""
+        if (not contract or type(provider) is not str or provider != HEARTBEAT_PROVIDER
+                or type(source) is not str or source != HEARTBEAT_SOURCE
                 or type(tick_at) is not datetime or tick_at.tzinfo is None
                 or type(received_at) is not datetime or received_at.tzinfo is None):
-            evidence.append({"state": "unknown", "detail": "heartbeat lacks exact contract fields"})
             continue
         age = (now - tick_at).total_seconds()
         received_age = (now - received_at).total_seconds()
-        state = "fresh" if 0 <= age <= HEARTBEAT_MAX_AGE_SECONDS and 0 <= received_age <= HEARTBEAT_MAX_AGE_SECONDS else "stale"
-        evidence.append({"instrument": instrument, "provider": provider, "state": state,
-                         "tick_age_seconds": round(age, 3), "received_age_seconds": round(received_age, 3)})
+        if contract not in expected_contracts or contract in by_contract:
+            continue
+        state = "fresh" if 0 <= age <= max_age_seconds and 0 <= received_age <= HEARTBEAT_RECEIVED_WINDOW_SECONDS else "stale"
+        by_contract[contract] = {"instrument": instrument, "contract": contract, "provider": provider, "source": HEARTBEAT_SOURCE, "state": state,
+                         "tick_age_seconds": round(age, 3), "received_age_seconds": round(received_age, 3)}
+    for contract in expected_contracts:
+        evidence.append(by_contract.get(contract, {"contract": contract, "state": "missing"}))
     return tuple(evidence)
 
 
@@ -115,7 +121,7 @@ def run_preflight(*, addon: dict[str, Any], broker_reader: Any,
     if "_error" in addon:
         assertions["addon_loaded"] = "unknown"
         assertions["process_loaded"] = "unknown"
-        blockers.append(Blocker("windows_probe_unavailable", "unknown", _safe_detail(addon["_error"])))
+        blockers.append(Blocker("windows_probe_unavailable", "unknown", "read-only Windows probe unavailable"))
     else:
         raw_assertions = addon.get("assertions")
         if type(raw_assertions) is not dict:
@@ -142,10 +148,10 @@ def run_preflight(*, addon: dict[str, Any], broker_reader: Any,
         blockers.append(Blocker("ninjatrader_process_absent", "unknown", "NT process probe reported no process"))
     except CrossTradeEvidenceError as exc:
         assertions["broker_state"] = "unknown"
-        blockers.append(Blocker("broker_read_degraded", "unknown", _safe_detail(exc)))
+        blockers.append(Blocker("broker_read_degraded", "unknown", "CrossTrade global read unavailable"))
     except Exception as exc:
         assertions["broker_state"] = "unknown"
-        blockers.append(Blocker("broker_read_degraded", "unknown", _safe_detail(exc)))
+        blockers.append(Blocker("broker_read_degraded", "unknown", "CrossTrade global read unavailable"))
     else:
         assertions["broker_state"] = "flat_and_orders_clear" if broker.all_accounts_flat and broker.working_orders_clear else "open_or_working"
         if assertions["broker_state"] != "flat_and_orders_clear":
@@ -172,26 +178,35 @@ def main() -> int:
     if not args.json:
         parser.error("--json is required")
     addon = _addon_probe()
-    connection = None
+    engine_root = str(Path(__file__).resolve().parents[1] / "engine")
+    if engine_root not in sys.path:
+        sys.path.insert(0, engine_root)
     try:
-        import psycopg2  # type: ignore
-        connection = psycopg2.connect(
-            host="127.0.0.1", port=5432,
-            dbname=os.environ.get("POSTGRES_DB", "ralph"),
-            user=os.environ.get("POSTGRES_USER", "ralph"),
-            password=os.environ.get("POSTGRES_PASSWORD"),
-            connect_timeout=5,
-        )
-        heartbeat = _heartbeat_evidence(connection, now=_now())
-    except Exception as exc:
-        heartbeat = ({"state": "unknown", "detail": _safe_detail(exc)},)
-    finally:
-        if connection is not None:
-            connection.close()
+        from sqlalchemy import text
+        from src.config import get_settings
+        from src.crosstrade.trading import _get_front_month_mmyy
+        from src.database.connection import get_db
+        from src.live.stale_tick_detector import canonical_nt_contract
+        settings = get_settings()
+        with get_db() as db:
+            seat_rows = db.execute(text("""
+                SELECT DISTINCT i.symbol
+                FROM live_strategies ls
+                JOIN winners w ON w.id = ls.winner_id
+                JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                JOIN instruments i ON i.id = w.instrument_id
+                WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
+                  AND (ls.role <> 'live' OR ls.execution_status IN ('execution_verified', 'grandfathered'))
+            """)).fetchall()
+            expected = tuple(sorted({canonical_nt_contract(f"{row[0]} {_get_front_month_mmyy(row[0])}")
+                                     for row in seat_rows if isinstance(row[0], str)} - {""}))
+            heartbeat = _heartbeat_evidence(
+                db, now=_now(), expected_contracts=expected,
+                max_age_seconds=float(settings.ralph_canonical_feed_nt_tick_max_age_seconds),
+            )
+    except Exception:
+        heartbeat = ({"state": "unknown", "detail": "PostgreSQL heartbeat read unavailable"},)
     try:
-        engine_root = "/home/ralph/live/ralph-trades-v3/engine"
-        if engine_root not in sys.path:
-            sys.path.insert(0, engine_root)
         from src.crosstrade.auth import CrossTradeAuth
         from src.crosstrade.client import CrossTradeClient
         client = CrossTradeClient(CrossTradeAuth())
@@ -199,13 +214,11 @@ def main() -> int:
         raw_reasons = addon.get("reasons", [])
         process_absent = (raw_assertions.get("process_loaded") == "fail"
                           and any("no NinjaTrader process" in str(reason) for reason in raw_reasons))
-        process_probe = (lambda: False) if process_absent else None
-        reader = CrossTradeGlobalEvidenceReader(client, process_probe=process_probe)
-    except Exception as exc:
-        error_detail = _safe_detail(exc)
+        reader = CrossTradeGlobalEvidenceReader(client, process_probe=(lambda: False) if process_absent else None)
+    except Exception:
         class UnavailableReader:
             def read(self):
-                raise CrossTradeEvidenceError(error_detail)
+                raise CrossTradeEvidenceError("CrossTrade client unavailable")
         reader = UnavailableReader()
     result = run_preflight(addon=addon, broker_reader=reader, heartbeat_rows=heartbeat)
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))

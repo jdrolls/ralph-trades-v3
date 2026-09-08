@@ -8,6 +8,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPTS.parent / "engine"))
 
 from ninjatrader_recovery_preflight import _heartbeat_evidence, run_preflight  # noqa: E402
 
@@ -47,14 +48,13 @@ class Broker:
 
 def test_heartbeat_requires_exact_contract_and_fresh_received_clock():
     rows = [
-        ("ES 09-26", NOW - timedelta(seconds=2), NOW - timedelta(seconds=1), "IBKR"),
-        ("ES", NOW - timedelta(seconds=1), NOW - timedelta(seconds=1), "IBKR"),
-        ("NQ 09-26", NOW - timedelta(seconds=1), NOW - timedelta(seconds=20), "IBKR"),
+        ("ES SEP26", NOW - timedelta(seconds=2), NOW - timedelta(seconds=1), "IBKR", "nt_marketdata"),
+        ("ES", NOW - timedelta(seconds=1), NOW - timedelta(seconds=1), "IBKR", "nt_marketdata"),
+        ("NQ 09-26", NOW - timedelta(seconds=90), NOW - timedelta(seconds=20), "IBKR", "nt_marketdata"),
     ]
-    evidence = _heartbeat_evidence(Connection(rows), now=NOW)
+    evidence = _heartbeat_evidence(Connection(rows), now=NOW, expected_contracts=("ES 09-26", "NQ 09-26"), max_age_seconds=60)
     assert evidence[0]["state"] == "fresh"
-    assert evidence[1]["state"] == "unknown"
-    assert evidence[2]["state"] == "stale"
+    assert evidence[1]["state"] == "stale"
 
 
 def test_preflight_keeps_ui_unavailable_and_broker_unknown_as_blockers():
