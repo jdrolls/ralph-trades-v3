@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from copier_coverage_reconcile import (
+    CopierExclusion,
+    CopierFollower,
+    CopierTab,
+    ExclusionEvidence,
+    Seat,
+    build_desired_state,
+    plan_copier_state,
+)
+from copier_repair_preconditions import (
+    CopierObservationProvenance,
+    bind_copier_repair_precondition,
+    desired_topology_digest,
+    validate_copier_repair_precondition,
+)
+
+NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+
+
+def seat() -> Seat:
+    return Seat(
+        "1", "SimCT-Tradeify-2", "GC.v.0", "33", "TDFY-1", "tradeify", "eval_passed", "2026-07-01",
+        role="live", execution_status="execution_verified", account_active=True,
+    )
+
+
+def evidence(entries: tuple[CopierExclusion, ...] = ()) -> ExclusionEvidence:
+    return ExclusionEvidence("reviewed:1617", entries, attested_at=NOW - timedelta(seconds=10))
+
+
+def desired_and_plan(entries: tuple[CopierExclusion, ...] = ()):
+    desired = build_desired_state(
+        [seat()], {("SimCT-Tradeify-2", "GC"): "GC AUG26"}, evidence(entries), observed_at=NOW,
+    )
+    plan = plan_copier_state(
+        desired,
+        [CopierTab("SimCT-Tradeify-2", "GC AUG26", (CopierFollower("TDFY-1", True),))],
+    )
+    return desired, plan
+
+
+def valid_binding():
+    desired, plan = desired_and_plan()
+    binding = bind_copier_repair_precondition(
+        copier_id="sim-topology-a",
+        durable_intent_id="intent-1617-1",
+        desired=desired,
+        exclusions=evidence(),
+        plan=plan,
+        observation=CopierObservationProvenance(
+            "cross_trade_snapshot", "obs-1", NOW - timedelta(seconds=5), "a" * 64, "b" * 64,
+        ),
+        evidence_id="copier-evidence-1",
+        now=NOW,
+    )
+    return desired, plan, binding
+
+
+def test_binding_carries_exact_digests_and_identities() -> None:
+    desired, plan, binding = valid_binding()
+    assert binding.desired_topology_digest == desired_topology_digest(desired)
+    assert binding.copier_id == "sim-topology-a"
+    assert binding.durable_intent_id == "intent-1617-1"
+    assert binding.repair_plan_digest
+    assert binding.exclusion_attestation_digest
+    assert binding.as_dict()["xml_sha256"] == "b" * 64
+    assert validate_copier_repair_precondition(
+        binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
+        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+    )
+
+
+def test_xml_only_observation_is_rejected() -> None:
+    desired, plan = desired_and_plan()
+    with pytest.raises(ValueError, match="XML is corroboration only"):
+        bind_copier_repair_precondition(
+            copier_id="sim-topology-a", durable_intent_id="intent-1", desired=desired,
+            exclusions=evidence(), plan=plan,
+            observation=CopierObservationProvenance("xml", "obs-1", NOW, "a" * 64),
+            evidence_id="evidence-1", now=NOW,
+        )
+
+
+@pytest.mark.parametrize("field", ["desired_topology_digest", "exclusion_attestation_digest", "repair_plan_digest"])
+def test_forged_binding_digest_is_rejected(field: str) -> None:
+    desired, plan, binding = valid_binding()
+    forged = replace(binding, **{field: "f" * 64})
+    assert not validate_copier_repair_precondition(
+        forged, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
+        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+    )
+
+
+def test_changed_desired_route_is_rejected_even_with_original_binding() -> None:
+    desired, plan, binding = valid_binding()
+    altered = replace(desired, routes=())
+    assert not validate_copier_repair_precondition(
+        binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-1",
+        desired=altered, exclusions=evidence(), plan=plan, now=NOW,
+    )
+
+
+def test_changed_durable_intent_or_copier_scope_is_rejected() -> None:
+    desired, plan, binding = valid_binding()
+    assert not validate_copier_repair_precondition(
+        binding, copier_id="sim-topology-b", durable_intent_id="intent-1617-1",
+        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+    )
+    assert not validate_copier_repair_precondition(
+        binding, copier_id="sim-topology-a", durable_intent_id="intent-1617-2",
+        desired=desired, exclusions=evidence(), plan=plan, now=NOW,
+    )
+
+
+def test_stale_or_future_observation_is_rejected() -> None:
+    desired, plan = desired_and_plan()
+    for observed_at in (NOW - timedelta(seconds=61), NOW + timedelta(seconds=1)):
+        with pytest.raises(ValueError, match="copier observation is stale"):
+            bind_copier_repair_precondition(
+                copier_id="sim-topology-a", durable_intent_id="intent-1", desired=desired,
+                exclusions=evidence(), plan=plan,
+                observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", observed_at, "a" * 64),
+                evidence_id="evidence-1", now=NOW,
+            )
+
+
+def test_stale_or_future_exclusion_attestation_is_rejected() -> None:
+    desired, plan = desired_and_plan()
+    for attested_at in (NOW - timedelta(seconds=301), NOW + timedelta(seconds=1)):
+        stale = ExclusionEvidence("reviewed:1617", (), attested_at=attested_at)
+        with pytest.raises(ValueError, match="exclusion attestation is stale"):
+            bind_copier_repair_precondition(
+                copier_id="sim-topology-a", durable_intent_id="intent-1", desired=desired,
+                exclusions=stale, plan=plan,
+                observation=CopierObservationProvenance("cross_trade_snapshot", "obs-1", NOW, "a" * 64),
+                evidence_id="evidence-1", now=NOW,
+            )
