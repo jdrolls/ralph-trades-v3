@@ -91,7 +91,10 @@ def journal_witness(text, seat, kind):
     return None
 
 
-def wait_reload(seat, kind, since, timeout=180):
+# A production evaluation cycle took over five minutes on 2026-09-08.
+# Observe completion for a bounded ten minutes; never substitute elapsed time
+# for the exact-seat change followed by a completed reload witness (#1145).
+def wait_reload(seat, kind, since, timeout=600):
     deadline = time.monotonic()+timeout
     while time.monotonic() < deadline:
         subprocess.run(['systemctl','is-active','--quiet','ralph-live.service'], check=True, timeout=10)

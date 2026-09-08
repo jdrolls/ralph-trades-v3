@@ -1,0 +1,91 @@
+{
+  "schema_version": "evidence-velocity-shadow-gate/v1",
+  "evaluated_at_input": "2026-09-08 17:39:38.162774+00",
+  "required_sessions": 3,
+  "clean_sessions": [
+    "2026-08-31",
+    "2026-09-01",
+    "2026-09-02",
+    "2026-09-03",
+    "2026-09-04",
+    "2026-09-07"
+  ],
+  "unclean_sessions": [
+    "2026-08-10",
+    "2026-08-11",
+    "2026-08-12",
+    "2026-08-13",
+    "2026-08-14",
+    "2026-08-17",
+    "2026-08-18",
+    "2026-08-19",
+    "2026-08-20",
+    "2026-08-21",
+    "2026-08-24",
+    "2026-08-25",
+    "2026-08-26",
+    "2026-08-27",
+    "2026-08-28"
+  ],
+  "gate_met": true,
+  "blockers": [],
+  "plans": [
+    {
+      "plan_id": 43,
+      "plan_hash": "ba46f2c38c01c41301942e3de53e568940f9d751eb430f40fb169219061fd17c",
+      "mode": "observe",
+      "input_as_of": "2026-09-01 00:04:34+00",
+      "session_date": "2026-08-31",
+      "clean": true,
+      "violations": []
+    },
+    {
+      "plan_id": 44,
+      "plan_hash": "10a6ff82f8411b57d8ed38b33a5317d2b20151b3ab9c5484063936d6b46ae154",
+      "mode": "observe",
+      "input_as_of": "2026-09-02 00:03:49+00",
+      "session_date": "2026-09-01",
+      "clean": true,
+      "violations": []
+    },
+    {
+      "plan_id": 45,
+      "plan_hash": "db4f9d3aba872aca8fdc07c2a22e08a7b43b9bbf549a383e5212732ed5219e13",
+      "mode": "observe",
+      "input_as_of": "2026-09-03 00:04:44+00",
+      "session_date": "2026-09-02",
+      "clean": true,
+      "violations": []
+    },
+    {
+      "plan_id": 46,
+      "plan_hash": "05bb6ee885002d9a2f4d46b4d69d23c1da2f065469c384b5b42e9b6f3253a8eb",
+      "mode": "observe",
+      "input_as_of": "2026-09-04 00:03:48+00",
+      "session_date": "2026-09-03",
+      "clean": true,
+      "violations": []
+    },
+    {
+      "plan_id": 47,
+      "plan_hash": "128b175b0ec898244cb6484fded035a761094201bb26136cf643fd047aa707d7",
+      "mode": "observe",
+      "input_as_of": "2026-09-05 00:04:30+00",
+      "session_date": "2026-09-04",
+      "clean": true,
+      "violations": []
+    }
+  ],
+  "verification": {
+    "source": "production PostgreSQL, read-only export of evidence_velocity_daily_plans and live_bars; evaluated locally with deployed evaluator",
+    "live_head": "0b3ecd11e9573548e1a7ff0f285258ac8243ca2e",
+    "evaluator_head": "d9e29389061da4c53d5317bc6ec9f365dec5c1d2",
+    "holiday_independent_dates": [
+      "2026-08-31",
+      "2026-09-01",
+      "2026-09-02",
+      "2026-09-03",
+      "2026-09-04"
+    ]
+  }
+}
