@@ -1356,6 +1356,8 @@ class StrategyExecutor:
             return False, "copy_episode_halt_state_unavailable"
         route = CopyRouteKey(source, followers[0], canonical_contract)
         tracker = self._copy_episode_state()
+        if tracker.has_pending_exit(route):
+            return False, "copy_episode_episode_pending"
         # A failed armed halt write is route-local only after a strict reload
         # proves durable halt state is still readable. If that reload fails,
         # containment must fail closed for every route rather than silently
@@ -1441,7 +1443,13 @@ class StrategyExecutor:
         # distinct source routes.  Never invent a missing source identity.
         identity_key = (getattr(strategy, "id", None), source_account, follower, canonical_contract)
         source_trade_id = identities.get(identity_key)
-        if source_trade_id is None:
+        current_intent = getattr(strategy, "current_execution_intent_id", None)
+        if source_position != 0 and isinstance(current_intent, str) and current_intent.strip():
+            # A live source intent is authoritative over any stale rehydrated
+            # episode left by an earlier source trade.
+            source_trade_id = current_intent
+            identities[identity_key] = source_trade_id
+        elif source_trade_id is None:
             restored = self._copy_episode_state().open_episode_for_route(
                 source_account, follower, canonical_contract,
             )
@@ -1449,7 +1457,7 @@ class StrategyExecutor:
                 source_trade_id = restored.route.source_trade_id
                 identities[identity_key] = source_trade_id
         if source_position != 0 and source_trade_id is None:
-            candidate = getattr(strategy, "current_execution_intent_id", None)
+            candidate = current_intent
             if isinstance(candidate, str) and candidate.strip():
                 # Set immediately after the source execution intent is created.
                 # It is a durable Ralph identity, never an invented NT identity.

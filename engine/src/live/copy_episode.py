@@ -231,6 +231,14 @@ class CopyEpisodeTracker:
         ]
         return matches[0] if len(matches) == 1 else None
 
+    def has_pending_exit(self, key: CopyRouteKey) -> bool:
+        """Whether this exact route has an open episode awaiting flat settle."""
+        return any(
+            episode.state == "open" and episode.source_exit_at is not None
+            and episode.route.halt_key == key
+            for episode in self._episodes.values()
+        )
+
     def observe(
         self,
         route: CopyRoute,
