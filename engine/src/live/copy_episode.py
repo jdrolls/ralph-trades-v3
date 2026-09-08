@@ -92,6 +92,7 @@ class CopyEpisode:
     follower_window_end: datetime | None = None
     pending_source_exit_at: datetime | None = None
     pending_follower_exit_at: datetime | None = None
+    pending_follower_exit_id: str | None = None
     state: EpisodeState = "open"
     causal_classification: str | None = None
     observations: list[dict[str, Any]] = field(default_factory=list)
@@ -111,6 +112,7 @@ class CopyEpisode:
             },
             "pending_source_exit_at": _iso(self.pending_source_exit_at),
             "pending_follower_exit_at": _iso(self.pending_follower_exit_at),
+            "pending_follower_exit_id": self.pending_follower_exit_id,
             "observations": self.observations[-32:],
         }
 
@@ -259,7 +261,7 @@ class CopyEpisodeTracker:
             )
             self._episodes[route] = episode
             self._record(episode, at, source_position, follower_position)
-            if follower_position != 0:
+            if follower_position != 0 and follower_position * source_position > 0:
                 episode.follower_entry_at = at
                 episode.follower_entry_id = follower_order_id
                 episode.follower_entry_position = follower_position
@@ -281,7 +283,7 @@ class CopyEpisodeTracker:
             episode.source_exit_id = None
             if episode.source_entry_id is None and source_order_id:
                 episode.source_entry_id = source_order_id
-            if follower_position != 0 and episode.follower_entry_at is None:
+            if follower_position != 0 and episode.follower_entry_at is None and follower_position * source_position > 0:
                 episode.follower_entry_at = at
                 episode.follower_entry_id = follower_order_id
                 episode.follower_entry_position = follower_position
@@ -292,18 +294,29 @@ class CopyEpisodeTracker:
                     episode.pending_follower_exit_at = None
                 elif episode.follower_exit_at is None:
                     episode.follower_exit_at = episode.pending_follower_exit_at
-                    episode.follower_exit_id = follower_order_id
+                    episode.follower_exit_id = episode.pending_follower_exit_id
             elif episode.follower_entry_at is not None and follower_position == 0 and episode.pending_follower_exit_at is None:
                 # A follower that goes flat while the source remains open is
                 # an early exit candidate. Keep it provisional until the
                 # source closes so a short copier lead does not halt a route.
                 episode.pending_follower_exit_at = at
+                episode.pending_follower_exit_id = follower_order_id
+                self._save(episode)
+                return episode
+            elif (
+                follower_position != 0 and episode.follower_entry_at is not None
+                and episode.follower_entry_position is not None
+                and follower_position * episode.follower_entry_position < 0
+                and episode.pending_follower_exit_at is None
+            ):
+                episode.pending_follower_exit_at = at
+                episode.pending_follower_exit_id = follower_order_id
                 self._save(episode)
                 return episode
             elif episode.pending_follower_exit_at is not None and follower_position == 0:
                 if at - episode.pending_follower_exit_at >= self.exit_debounce:
                     episode.follower_exit_at = episode.pending_follower_exit_at
-                    episode.follower_exit_id = follower_order_id
+                    episode.follower_exit_id = episode.pending_follower_exit_id
             episode.follower_window_end = at
             self._save(episode)
             return episode
@@ -354,7 +367,7 @@ class CopyEpisodeTracker:
             if episode.pending_follower_exit_at is not None:
                 episode.follower_exit_at = episode.pending_follower_exit_at
                 episode.follower_exit_id = follower_order_id
-                gap = at - episode.follower_exit_at
+                gap = episode.source_exit_at - episode.follower_exit_at
                 if gap > self.exit_debounce:
                     episode.follower_window_end = at
                     episode.state = "follower_early_exit"
@@ -363,7 +376,7 @@ class CopyEpisodeTracker:
                     return episode
             else:
                 episode.follower_exit_at = at
-                episode.follower_exit_id = follower_order_id
+                episode.follower_exit_id = episode.pending_follower_exit_id
             episode.follower_window_end = at
             episode.state = "copy_pass"
             episode.causal_classification = "follower_entry_observed"
@@ -663,6 +676,7 @@ def load_open_copy_episodes(
                 causal_classification=row[17], observations=observations,
                 pending_source_exit_at=parse_time(evidence.get("pending_source_exit_at")),
                 pending_follower_exit_at=parse_time(evidence.get("pending_follower_exit_at")),
+                pending_follower_exit_id=evidence.get("pending_follower_exit_id"),
             ))
         return episodes
     except Exception as exc:

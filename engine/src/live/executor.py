@@ -1382,6 +1382,9 @@ class StrategyExecutor:
         of equality only when that read succeeded; otherwise this method does
         nothing rather than manufacturing a follower fill/pass.
         """
+        if self._copy_episode_halts_enabled(strategy) and not getattr(self, "_copy_episode_halts_hydrated", False):
+            if not self._hydrate_copy_episode_halts():
+                return
         if getattr(self, "_last_follower_check_ok", False) is not True:
             return
         source_position = getattr(self, "_last_follower_check_sim_net", None)
