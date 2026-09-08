@@ -1198,6 +1198,15 @@ def score_winner_for_firm(
     # scoring run so the writer can keep winner_firm_scores.data_end_timestamp
     # fresh on every rescore (FindStrategy's freshness gate reads this column).
     data_end_timestamp = df_1m.index.max()
+    calendar_contracts = {
+        f"{firm}:{size}": trading_session_contract(
+            configs[(firm, size)].session_calendar_id
+        )
+        for firm, size in valid_pairs
+    }
+    calendar_ids = {
+        contract["calendar_id"] for contract in calendar_contracts.values()
+    }
 
     # Generate signals
     try:
@@ -1470,6 +1479,9 @@ def score_winner_all_firms_batched(
             exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
             results[p] = {
                 **empty,
+                "session_calendar_contract": trading_session_contract(
+                    configs[p].session_calendar_id
+                ),
                 "news_safe": (
                     bool(exposure["news_safe"]) if exposure is not None else None
                 ),
@@ -1483,7 +1495,14 @@ def score_winner_all_firms_batched(
                 ),
             }
         results["__meta__"] = {
-            "data_end_timestamp": data_end_timestamp, "trade_count": 0,
+            "data_end_timestamp": data_end_timestamp,
+            "trade_count": 0,
+            "session_calendar_contract": (
+                next(iter(calendar_contracts.values()))
+                if len(calendar_ids) == 1 and calendar_contracts
+                else None
+            ),
+            "session_calendar_contracts": calendar_contracts,
         }
         return results
 
@@ -1504,6 +1523,9 @@ def score_winner_all_firms_batched(
     # Per (firm, size): check compatibility, then run eval + PA sims
     for (firm, size) in valid_pairs:
         firm_config = configs[(firm, size)]
+        session_calendar_contract = trading_session_contract(
+            firm_config.session_calendar_id
+        )
         compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
         news_safe = None
         news_pct_pnl = None
@@ -1527,6 +1549,7 @@ def score_winner_all_firms_batched(
                 "news_safe": news_safe,
                 "news_pct_pnl": news_pct_pnl,
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
+                "session_calendar_contract": session_calendar_contract,
             }
             continue
 
@@ -1555,6 +1578,7 @@ def score_winner_all_firms_batched(
                     "contract_compatible": True,
                     "apex_score": apex_score,
                     "winner_mode": winner_mode,
+                    "session_calendar_contract": session_calendar_contract,
                 }
                 continue
             eval_score = score_for_eval(
@@ -1586,6 +1610,7 @@ def score_winner_all_firms_batched(
                 "news_safe": news_safe,
                 "news_pct_pnl": news_pct_pnl,
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
+                "session_calendar_contract": session_calendar_contract,
             }
         except Exception as e:
             results[(firm, size)] = {"error": f"Sim: {e}"}
@@ -1593,8 +1618,13 @@ def score_winner_all_firms_batched(
     results["__meta__"] = {
         "data_end_timestamp": data_end_timestamp,
         "trade_count": int(len(trades_df)),
-        "session_calendar_contract": trading_session_contract(
-            get_firm_config(*firm_size_pairs[0]).session_calendar_id
-        ) if firm_size_pairs else None,
+        # A scalar is retained for homogeneous callers. Mixed-calendar batches
+        # must consume the per-pair map instead of silently trusting pair[0].
+        "session_calendar_contract": (
+            next(iter(calendar_contracts.values()))
+            if len(calendar_ids) == 1 and calendar_contracts
+            else None
+        ),
+        "session_calendar_contracts": calendar_contracts,
     }
     return results

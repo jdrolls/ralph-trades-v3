@@ -13,6 +13,8 @@ from src.core.apex import (
 from src.core import apex
 from src.backtest.vectorized import apex_session_dates, get_session_close_time
 from src.utils.trading_calendar import (
+    APEX_EARLY_CLOSES_VERSION,
+    APEX_ENTRY_WINDOW_VERSION,
     DEFAULT_TRADING_SESSION_CALENDAR_ID,
     TRADING_SESSION_CALENDARS,
     TRADING_SESSION_CALENDAR_VERSION,
@@ -20,6 +22,7 @@ from src.utils.trading_calendar import (
     get_trading_session_calendar,
     is_trading_day,
     trading_session_contract,
+    apex_entry_window_contract,
     trading_session_date,
     trading_session_dates,
     trading_session_ordinals,
@@ -184,6 +187,9 @@ def test_full_cme_closure_remains_distinct_from_session_id_assignment():
 
 def test_early_close_is_entry_window_rule_not_a_session_boundary():
     assert get_session_close_time("2026-07-02") == (13, 0)
+    entry_contract = apex_entry_window_contract()
+    assert entry_contract["version"] == APEX_ENTRY_WINDOW_VERSION
+    assert entry_contract["early_closes_version"] == APEX_EARLY_CLOSES_VERSION
     before_close = trading_session_date("2026-07-02T16:59:00Z")
     after_close = trading_session_date("2026-07-02T18:00:00Z")
     assert before_close == after_close == pd.Timestamp("2026-07-02")

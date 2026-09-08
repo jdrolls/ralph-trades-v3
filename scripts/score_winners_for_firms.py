@@ -355,6 +355,7 @@ def main():
                 # Persist to DB (upsert). Issue #1232: omitting score_version mislabeled
                 # fresh rows, making them invisible to or needlessly re-queued by nightly
                 # version-mismatch scoring.
+                session_contract = result.get("session_calendar_contract") or {}
                 if not args.dry_run:
                     try:
                         db.execute(
@@ -365,11 +366,13 @@ def main():
                                      pa_avg_cycles, pa_avg_extracted, pa_score,
                                      pa_consistency_violation_rate,
                                      contract_compatible, data_end_timestamp, score_version,
+                                     session_calendar_id, session_calendar_version,
                                      news_safe, news_pct_pnl,
                                      news_n_trades_in_lockout, scored_at)
                                 VALUES
                                     (:wid, :firm, :acct, :epr, :ead, :es,
                                      :psr, :pac, :pae, :ps, :pvr, :cc, :det, :ver,
+                                     :session_calendar_id, :session_calendar_version,
                                      :news_safe, :news_pct_pnl, :news_n, NOW())
                                 ON CONFLICT (winner_id, firm, account_size)
                                 DO UPDATE SET
@@ -384,6 +387,8 @@ def main():
                                     contract_compatible = EXCLUDED.contract_compatible,
                                     data_end_timestamp = EXCLUDED.data_end_timestamp,
                                     score_version = EXCLUDED.score_version,
+                                    session_calendar_id = EXCLUDED.session_calendar_id,
+                                    session_calendar_version = EXCLUDED.session_calendar_version,
                                     news_safe = EXCLUDED.news_safe,
                                     news_pct_pnl = EXCLUDED.news_pct_pnl,
                                     news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
@@ -407,6 +412,8 @@ def main():
                                 # freshness gate reads a column that actually moves.
                                 "det": result.get("data_end_timestamp"),
                                 "ver": CURRENT_SCORE_VERSION,
+                                "session_calendar_id": session_contract.get("calendar_id"),
+                                "session_calendar_version": session_contract.get("version"),
                                 # News-exposure columns: V4.1.33 / issue #186.
                                 # Only firm='bulenox' populates these; other
                                 # firms return None and store NULL.

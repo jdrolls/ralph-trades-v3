@@ -291,10 +291,12 @@ def upsert_score(
              eval_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
              pa_score, pa_consistency_violation_rate, contract_compatible, data_end_timestamp,
              score_version, error_message, scoring_duration_ms,
+             session_calendar_id, session_calendar_version,
              news_safe, news_pct_pnl, news_n_trades_in_lockout, scored_at)
         VALUES
             (:wid, :firm, :acct, :epr, :ead, :es, :psr, :pac, :pae, :ps, :pvr,
              :cc, :det, :ver, NULL, :dur,
+             :session_calendar_id, :session_calendar_version,
              :news_safe, :news_pct_pnl, :news_n, NOW())
         ON CONFLICT (winner_id, firm, account_size)
         DO UPDATE SET
@@ -311,6 +313,8 @@ def upsert_score(
             score_version = EXCLUDED.score_version,
             error_message = NULL,
             scoring_duration_ms = EXCLUDED.scoring_duration_ms,
+            session_calendar_id = EXCLUDED.session_calendar_id,
+            session_calendar_version = EXCLUDED.session_calendar_version,
             news_safe = EXCLUDED.news_safe,
             news_pct_pnl = EXCLUDED.news_pct_pnl,
             news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
@@ -323,6 +327,12 @@ def upsert_score(
         "ps": result["pa_score"], "pvr": result.get("pa_violation_rate", 0.0),
         "cc": bool(result["contract_compatible"]),
         "det": data_end_ts, "ver": CURRENT_SCORE_VERSION, "dur": duration_ms,
+        "session_calendar_id": (
+            result.get("session_calendar_contract") or {}
+        ).get("calendar_id"),
+        "session_calendar_version": (
+            result.get("session_calendar_contract") or {}
+        ).get("version"),
         # News-exposure columns: only populated for firm='bulenox' by the
         # scorer (V4.1.33 / issue #186). For all other firms the result dict
         # carries None — we pass through unchanged so the row stores NULL.

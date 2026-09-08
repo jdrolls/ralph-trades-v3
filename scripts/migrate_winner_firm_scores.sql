@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS winner_firm_scores (
     pa_avg_extracted FLOAT,
     pa_score FLOAT,
     contract_compatible BOOLEAN DEFAULT true,
+    session_calendar_id TEXT,
+    session_calendar_version TEXT,
     scored_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(winner_id, firm, account_size)
 );

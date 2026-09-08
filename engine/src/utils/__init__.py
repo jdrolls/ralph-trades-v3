@@ -3,6 +3,10 @@
 from .hashing import hash_params, hash_run, normalize_params
 from .logging import configure_logging, get_logger, RunContext
 from .trading_calendar import (
+    APEX_EARLY_CLOSES_VERSION,
+    APEX_ENTRY_WINDOW_VERSION,
+    APEX_HOLIDAY_EARLY_CLOSES,
+    apex_entry_window_contract,
     CME_HOLIDAYS,
     DEFAULT_TRADING_SESSION_CALENDAR_ID,
     TRADING_SESSION_CALENDAR_VERSION,
@@ -33,6 +37,10 @@ __all__ = [
     "RunContext",
     # Trading calendar
     "DEFAULT_TRADING_SESSION_CALENDAR_ID",
+    "APEX_ENTRY_WINDOW_VERSION",
+    "APEX_EARLY_CLOSES_VERSION",
+    "APEX_HOLIDAY_EARLY_CLOSES",
+    "apex_entry_window_contract",
     "TRADING_SESSION_CALENDAR_VERSION",
     "TRADING_SESSION_TIMEZONE",
     "TRADING_SESSION_REOPEN_HOUR",

@@ -29,6 +29,7 @@ from src.utils.trading_calendar import (
     get_trading_days,
     get_trading_session_calendar,
     estimate_calendar_days_for_trading_days,
+    apex_entry_window_contract,
     TRADING_SESSION_TIMEZONE,
     trading_session_contract,
     trading_session_ordinals,
@@ -1643,12 +1644,7 @@ def apex_simulation_contract(account_config: ApexAccountConfig) -> dict:
     return {
         "simulation_contract_version": APEX_SIMULATION_CONTRACT_VERSION,
         "session_calendar": trading_session_contract(account_config.session_calendar_id),
-        "entry_window": {
-            "version": "apex-entry-window-v1",
-            "timezone": TRADING_SESSION_TIMEZONE,
-            "session_close": "16:59",
-            "overnight_holds_allowed": False,
-        },
+        "entry_window": apex_entry_window_contract(),
         "evaluation_expiry": {
             "version": "apex-eval-expiry-v1",
             "days": APEX_EVAL_ACCESS_DAYS,

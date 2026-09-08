@@ -65,6 +65,30 @@ DEFAULT_TRADING_SESSION_CALENDAR_ID = "cme-globex"
 TRADING_SESSION_CALENDAR_VERSION = "cme-globex-session-v1"
 TRADING_SESSION_TIMEZONE = "America/New_York"
 TRADING_SESSION_REOPEN_HOUR = 18
+APEX_ENTRY_WINDOW_VERSION = "apex-entry-window-v1"
+APEX_EARLY_CLOSES_VERSION = "apex-early-closes-v1"
+APEX_SESSION_CLOSE_HOUR = 16
+APEX_SESSION_CLOSE_MINUTE = 59
+
+# Entry-window overrides are part of the same explicit contract as the session
+# ID, but remain a separate rule from session ownership and expiry. This table
+# is the shared source used by the vectorized backtester and its persisted
+# simulation contract. Product-specific export completeness continues to use
+# ``get_early_close`` below, which is intentionally a separate contract.
+APEX_HOLIDAY_EARLY_CLOSES: dict[str, tuple[int, int]] = {
+    "2025-01-20": (13, 0),
+    "2025-05-23": (13, 0),
+    "2025-07-03": (13, 0),
+    "2025-11-28": (13, 0),
+    "2025-12-24": (13, 0),
+    "2025-12-31": (13, 0),
+    "2026-01-19": (13, 0),
+    "2026-05-22": (13, 0),
+    "2026-07-02": (13, 0),
+    "2026-11-27": (13, 0),
+    "2026-12-24": (13, 0),
+    "2026-12-31": (13, 0),
+}
 
 
 @dataclass(frozen=True)
@@ -166,6 +190,18 @@ def trading_session_contract(
         boundary=f"{calendar.reopen_hour:02d}:00 local time",
     )
     return contract
+
+
+def apex_entry_window_contract() -> dict[str, Any]:
+    """Return the versioned Apex entry/close-window contract."""
+    return {
+        "version": APEX_ENTRY_WINDOW_VERSION,
+        "timezone": TRADING_SESSION_TIMEZONE,
+        "session_close": f"{APEX_SESSION_CLOSE_HOUR:02d}:{APEX_SESSION_CLOSE_MINUTE:02d}",
+        "overnight_holds_allowed": False,
+        "early_closes_version": APEX_EARLY_CLOSES_VERSION,
+        "early_close_count": len(APEX_HOLIDAY_EARLY_CLOSES),
+    }
 
 
 # Hardcoded seed used ONLY as a fallback when ``pandas_market_calendars`` is

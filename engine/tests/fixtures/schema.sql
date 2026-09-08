@@ -3850,7 +3850,9 @@ CREATE TABLE public.winner_firm_scores (
     news_safe boolean,
     news_pct_pnl double precision,
     news_n_trades_in_lockout integer,
-    pa_consistency_violation_rate double precision
+    pa_consistency_violation_rate double precision,
+    session_calendar_id text,
+    session_calendar_version text
 );
 
 
