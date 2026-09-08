@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sys
 import uuid
+import ctypes
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,6 +16,8 @@ from incident_operational_capability import CapabilityOperation, OperationScope 
 from ninjatrader_recovery_executor import (  # noqa: E402
     LifecycleSnapshot,
     NinjaTraderRecoveryExecutor,
+    WindowsNinjaTraderPlatform,
+    NT_EXECUTABLE,
 )
 
 
@@ -172,3 +176,121 @@ def test_pid_reuse_after_visible_close_attempt_is_rejected():
     with pytest.raises(Exception, match="PID identity changed"):
         run(executor, CapabilityOperation.NINJATRADER_TERMINATE)
     assert not any(call[0] == "terminate" for call in platform.calls)
+
+
+class NativeCall:
+    def __init__(self, callback):
+        self.callback = callback
+        self.argtypes = None
+        self.restype = None
+    def __call__(self, *args):
+        return self.callback(*args)
+
+
+def native_process_filetime(value=NOW):
+    ticks = int((value - datetime(1601, 1, 1, tzinfo=timezone.utc)).total_seconds() * 10_000_000)
+    filetime = wintypes.FILETIME()
+    filetime.dwLowDateTime = ticks & 0xffffffff
+    filetime.dwHighDateTime = ticks >> 32
+    return filetime
+
+
+class FakeUser32:
+    def __init__(self, *, match=True):
+        self.sent = []
+        self.match = match
+        self.EnumWindows = NativeCall(self.enum_windows)
+        self.IsWindowVisible = NativeCall(lambda hwnd: 1)
+        self.GetWindowThreadProcessId = NativeCall(self.pid)
+        self.GetClassNameW = NativeCall(self.class_name)
+        self.SendMessageTimeoutW = NativeCall(self.send_close)
+    def enum_windows(self, callback, _):
+        callback(100, 0)
+        return 1
+    def pid(self, hwnd, output):
+        output._obj.value = 42
+        return 1
+    def class_name(self, hwnd, output, _):
+        output.value = "ControlCenter" if self.match else "OtherWindow"
+        return len(output.value)
+    def send_close(self, *args):
+        self.sent.append(args)
+        return 1
+
+
+class FakeKernel32:
+    def __init__(self, *, image=NT_EXECUTABLE, started=NOW, wait=0):
+        self.terminated = []
+        self.closed = []
+        self.image = image
+        self.started = started
+        self.wait = wait
+        self.OpenProcess = NativeCall(lambda *_: 99)
+        self.QueryFullProcessImageNameW = NativeCall(self.query_image)
+        self.GetProcessTimes = NativeCall(self.times)
+        self.TerminateProcess = NativeCall(self.terminate)
+        self.WaitForSingleObject = NativeCall(lambda *_: self.wait)
+        self.CloseHandle = NativeCall(lambda handle: self.closed.append(handle) or 1)
+    def query_image(self, _handle, _flags, output, size):
+        output.value = self.image
+        size._obj.value = len(self.image)
+        return 1
+    def times(self, _handle, creation, *_):
+        value = native_process_filetime(self.started)
+        creation._obj.dwLowDateTime = value.dwLowDateTime
+        creation._obj.dwHighDateTime = value.dwHighDateTime
+        return 1
+    def terminate(self, handle, code):
+        self.terminated.append((handle, code))
+        return 1
+
+
+def windows_platform_for_test(monkeypatch, user32, kernel32):
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=True: user32 if name == "user32" else kernel32, raising=False)
+    return object.__new__(WindowsNinjaTraderPlatform)
+
+
+def test_native_close_targets_only_visible_control_center_and_uses_typed_message(monkeypatch):
+    user32 = FakeUser32()
+    platform = windows_platform_for_test(monkeypatch, user32, FakeKernel32())
+    assert platform.close_visible(42, 45) is True
+    assert user32.sent and user32.sent[0][0] == 100
+    assert user32.SendMessageTimeoutW.argtypes[0] is wintypes.HWND
+    assert user32.SendMessageTimeoutW.argtypes[2] is wintypes.WPARAM
+
+
+def test_native_close_rejects_non_control_center_without_sending(monkeypatch):
+    user32 = FakeUser32(match=False)
+    platform = windows_platform_for_test(monkeypatch, user32, FakeKernel32())
+    assert platform.close_visible(42, 45) is False
+    assert user32.sent == []
+
+
+def test_native_terminate_rechecks_image_and_start_identity_before_kill(monkeypatch):
+    kernel32 = FakeKernel32()
+    platform = windows_platform_for_test(monkeypatch, FakeUser32(), kernel32)
+    assert platform.terminate_exact(42, NOW, 15) is True
+    assert kernel32.terminated == [(99, 1)]
+    assert kernel32.closed == [99]
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"image": r"C:\Windows\System32\not-nt.exe"}, "approved NinjaTrader"),
+    ({"started": datetime(2026, 9, 8, 19, 59, tzinfo=timezone.utc)}, "identity changed"),
+])
+def test_native_terminate_rejects_wrong_target_before_terminate(monkeypatch, kwargs, message):
+    kernel32 = FakeKernel32(**kwargs)
+    platform = windows_platform_for_test(monkeypatch, FakeUser32(), kernel32)
+    with pytest.raises(Exception, match=message):
+        platform.terminate_exact(42, NOW, 15)
+    assert kernel32.terminated == []
+    assert kernel32.closed == [99]
+
+
+def test_native_terminate_timeout_closes_handle_and_fails(monkeypatch):
+    kernel32 = FakeKernel32(wait=0x102)
+    platform = windows_platform_for_test(monkeypatch, FakeUser32(), kernel32)
+    with pytest.raises(Exception, match="did not complete"):
+        platform.terminate_exact(42, NOW, 15)
+    assert kernel32.terminated == [(99, 1)]
+    assert kernel32.closed == [99]

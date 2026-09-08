@@ -98,7 +98,8 @@ class WindowsNinjaTraderPlatform:
         try:
             user32 = ctypes.WinDLL("user32", use_last_error=True)
             HWND = wintypes.HWND
-            user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM), wintypes.LPARAM]
+            winfunctype = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+            user32.EnumWindows.argtypes = [winfunctype(wintypes.BOOL, HWND, wintypes.LPARAM), wintypes.LPARAM]
             user32.EnumWindows.restype = wintypes.BOOL
             user32.IsWindowVisible.argtypes = [HWND]
             user32.IsWindowVisible.restype = wintypes.BOOL
@@ -107,7 +108,7 @@ class WindowsNinjaTraderPlatform:
             user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
             user32.GetClassNameW.restype = ctypes.c_int
             found = []
-            @ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM)
+            @winfunctype(wintypes.BOOL, HWND, wintypes.LPARAM)
             def visit(hwnd, _):
                 if not user32.IsWindowVisible(hwnd):
                     return True
@@ -130,7 +131,7 @@ class WindowsNinjaTraderPlatform:
                 wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                 wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
             ]
-            user32.SendMessageTimeoutW.restype = wintypes.LRESULT
+            user32.SendMessageTimeoutW.restype = getattr(wintypes, "LRESULT", ctypes.c_ssize_t)
             result = ctypes.c_size_t()
             sent = user32.SendMessageTimeoutW(
                 found[0], 0x0010, 0, 0, 0x0002 | 0x0001,
@@ -167,9 +168,10 @@ class WindowsNinjaTraderPlatform:
             if not kernel.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_time), ctypes.byref(wintypes.FILETIME()), ctypes.byref(wintypes.FILETIME())):
                 raise OperationalExecutorError("NinjaTrader process start time could not be verified")
             ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
-            actual = datetime(1601, 1, 1, tzinfo=timezone.utc).fromtimestamp(ticks / 10_000_000, timezone.utc)
+            epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
             expected = expected_started_at.astimezone(timezone.utc)
-            if abs((actual - expected).total_seconds()) > 1.0:
+            expected_ticks = int((expected - epoch).total_seconds() * 10_000_000)
+            if abs(ticks - expected_ticks) > 10_000_000:
                 raise OperationalExecutorError("NinjaTrader process identity changed before termination")
             kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
             kernel.TerminateProcess.restype = wintypes.BOOL
