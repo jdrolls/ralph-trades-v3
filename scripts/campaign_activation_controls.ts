@@ -1,4 +1,5 @@
 /** #1240 deterministic, append-only campaign activation-control registry. */
+import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 
 export const CAMPAIGN_ACTIVATION_MODES = [
@@ -72,10 +73,13 @@ export function armedStage(states: ReadonlyMap<CampaignActivationMode, boolean>)
   return armed;
 }
 
+export const activationDisabledMessage = (mode: CampaignActivationMode): string =>
+  `activation mode ${mode} is disabled; enable it via scripts/campaign_activation_controls.ts enable`;
+
 export function assertActivationEnabled(states: readonly ActivationState[], mode: string): void {
   const knownMode = assertKnownActivationMode(mode);
   if (!activationStateMap(states).get(knownMode)) {
-    throw new Error(`activation mode ${knownMode} is disabled; enable it via scripts/campaign_activation_controls.ts enable`);
+    throw new Error(activationDisabledMessage(knownMode));
   }
 }
 
@@ -339,25 +343,104 @@ async function campaignHealth(sql: postgres.Sql): Promise<Record<string, unknown
   return { id: row.id, plan_hash: row.plan_hash, mode: row.mode, input_as_of: row.input_as_of, applied_at: row.applied_at };
 }
 async function evidenceSnapshot(
-  sql: postgres.Sql, states: ActivationState[], slo: SloSnapshot,
+  sql: postgres.Sql, states: ActivationState[], slo: SloSnapshot, disarming = false,
 ): Promise<Record<string, unknown>> {
+  let health: Record<string, unknown> | null;
+  try { health = await campaignHealth(sql); }
+  catch (error) { if (!disarming) throw error; health = null; }
   return {
     captured_at: new Date().toISOString(), git_head: gitHead(), states_before: states,
-    campaign_health: await campaignHealth(sql), slo_snapshot: slo,
+    campaign_health: health, slo_snapshot: slo,
   };
 }
 
 type TransitionResult = { transition_id: string | number | null; mode: string; previous_enabled: boolean; new_enabled: boolean; changed: boolean };
-async function mutate(
+type ActivationPause = { pause_token: string };
+export type CampaignControllerRunLease = {
+  leaseToken: string;
+  bindPlan: (planId: number) => Promise<void>;
+  release: () => Promise<void>;
+};
+
+/** Serializes activation/revocation against controller writes. The database pause
+ * remains authoritative; this helper only binds its opaque token to this session. */
+export async function withCampaignControllerPaused<T>(
+  sql: postgres.Sql, actor: string, reason: string, operation: () => Promise<T>,
+  options: { recoverAbandoned?: boolean; canResume?: () => Promise<boolean> } = {},
+): Promise<T> {
+  let pauses: ActivationPause[];
+  try {
+    pauses = await sql<ActivationPause[]>`SELECT * FROM pause_campaign_activation_controller(${actor},${reason})`;
+  } catch (error) {
+    if (!options.recoverAbandoned) throw error;
+    pauses = await sql<ActivationPause[]>`SELECT * FROM recover_abandoned_campaign_activation_pause(${actor},${reason})`;
+  }
+  if (pauses.length !== 1 || typeof pauses[0]?.pause_token !== 'string' || !pauses[0].pause_token) {
+    throw new Error('invalid campaign controller pause receipt');
+  }
+  const token = pauses[0].pause_token;
+  try {
+    await sql`SELECT set_config('campaign.activation_pause_token',${token},false)`;
+    return await operation();
+  } finally {
+    // A drill may have committed an enable but lost its rollback or receipt. In that
+    // state resuming turns an incomplete proof into a live controller race. Clear the
+    // session-local token either way, but resume only after its authoritative verifier
+    // proves the exact baseline has returned.
+    let mayResume = false;
+    try { mayResume = options.canResume === undefined || await options.canResume(); }
+    finally {
+      await sql`SELECT set_config('campaign.activation_pause_token','',false)`;
+      if (mayResume) await sql`SELECT resume_campaign_activation_controller(${token},${actor})`;
+    }
+  }
+}
+
+/** Bind one allocator apply run to the activation state it is allowed to mutate.
+ * The database owns exclusion against a simultaneous activation drill; this helper
+ * carries the opaque lease through the single Postgres.js session and always releases it. */
+export async function acquireCampaignControllerRun(
+  sql: postgres.Sql, plannerMode: string, runId: string,
+): Promise<CampaignControllerRunLease> {
+  if (plannerMode !== 'bounded_write' && plannerMode !== 'campaign') throw new Error(`controller run requires write mode; got ${plannerMode}`);
+  if (!runId.trim()) throw new Error('controller run id must be non-empty');
+  const leaseToken = randomUUID();
+  await sql`SELECT acquire_campaign_activation_controller_run(${plannerMode},${runId},${leaseToken})`;
+  await sql`SELECT set_config('campaign.controller_lease_token',${leaseToken},false)`;
+  let released = false;
+  return {
+    leaseToken,
+    bindPlan: async (planId: number) => {
+      if (released) throw new Error('controller activation lease already released');
+      if (!Number.isSafeInteger(planId) || planId <= 0) throw new Error('controller activation lease requires a positive plan id');
+      await sql`SELECT bind_campaign_activation_controller_run(${leaseToken},${planId})`;
+    },
+    release: async () => {
+      if (released) return;
+      released = true;
+      try { await sql`SELECT set_config('campaign.controller_lease_token','',false)`; }
+      finally { await sql`SELECT release_campaign_activation_controller_run(${leaseToken})`; }
+    },
+  };
+}
+
+export async function mutateActivationMode(
   sql: postgres.Sql, mode: string, enabled: boolean, actor: string, reason: string, rollbackProcedure: string,
   rolledBackFrom: number | null = null, acknowledgeSlo: string | null = null,
+  additionalEvidence: Record<string, unknown> = {},
 ): Promise<TransitionResult> {
   const states = await loadActivationStates(sql);
   const evaluation = evaluateActivationTransition(states, mode, enabled);
   if (!evaluation.allowed) throw new Error(`activation transition refused: ${evaluation.blockers.join(',')}`);
   const direction = transitionDirection(evaluation.changed, enabled);
+  let snapshot: SloSnapshot;
+  try { snapshot = await loadSloSnapshot(sql); }
+  catch (error) {
+    if (direction !== 'disarm') throw error;
+    snapshot = unavailableSnapshot('reverse_check_receipt_read_failed');
+  }
   const gate = evaluateEvidenceGate(
-    direction, await loadSloSnapshot(sql), acknowledgeSlo ? { actor, reason: acknowledgeSlo } : null,
+    direction, snapshot, acknowledgeSlo ? { actor, reason: acknowledgeSlo } : null,
   );
   if (!gate.allowed) {
     throw new Error(
@@ -365,12 +448,34 @@ async function mutate(
       ' — re-run with --acknowledge-slo "<why arming anyway is correct>" to record the override',
     );
   }
-  const evidence = await evidenceSnapshot(sql, states, gate.snapshot);
+  // Caller metadata (such as the server-issued drill nonce) cannot override
+  // the freshly read state or independent SLO provenance.
+  const evidence = { ...additionalEvidence, ...await evidenceSnapshot(sql, states, gate.snapshot, direction === 'disarm') };
   assertActivationEvidenceComplete(evidence);
   const rows = await sql<TransitionResult[]>`SELECT * FROM set_campaign_activation_mode(${evaluation.mode},${enabled},${actor},${reason},${rollbackProcedure},${sql.json(evidence)},${rolledBackFrom})`;
   if (rows.length !== 1 || typeof rows[0].mode !== 'string' || typeof rows[0].previous_enabled !== 'boolean' ||
       typeof rows[0].new_enabled !== 'boolean' || typeof rows[0].changed !== 'boolean') throw new Error('invalid activation transition receipt');
   return rows[0];
+}
+
+async function latestUnrevertedEnableTransition(sql: postgres.Sql, mode: string): Promise<number | null> {
+  const rows = await sql<{ id: unknown }[]>`
+    SELECT enable_transition.id
+    FROM campaign_activation_transitions enable_transition
+    WHERE enable_transition.mode=${mode}
+      AND enable_transition.previous_enabled=false
+      AND enable_transition.new_enabled=true
+      AND NOT EXISTS (
+        SELECT 1 FROM campaign_activation_transitions rollback_transition
+        WHERE rollback_transition.rolled_back_from=enable_transition.id
+      )
+    ORDER BY enable_transition.id DESC
+    LIMIT 1
+  `;
+  if (!rows.length) return null;
+  const id = Number(rows[0]?.id);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('invalid unreverted activation transition');
+  return id;
 }
 
 async function main(): Promise<void> {
@@ -399,10 +504,20 @@ async function main(): Promise<void> {
       process.stdout.write(JSON.stringify({ slo_snapshot: await loadSloSnapshot(sql) }, null, 2) + '\n');
       return;
     }
-    if (verb === 'enable' || verb === 'disable') {
-      const receipt = await mutate(sql, requiredOption('--mode'), verb === 'enable', requiredOption('--actor'), requiredOption('--reason'), requiredOption('--rollback-procedure'),
-        null, option('--acknowledge-slo') ?? null);
-      process.stdout.write(JSON.stringify({ receipt }, null, 2) + '\n');
+    if (verb === 'enable' || verb === 'disable' || verb === 'revoke') {
+      const actor = requiredOption('--actor'); const reason = requiredOption('--reason');
+      const mode = requiredOption('--mode');
+      const enabled = verb === 'enable';
+      // Every activation and emergency revocation first persists a controller pause.
+      // `revoke` deliberately does not require an old transition receipt: it is the
+      // recovery path after an enable call commits but its response is lost.
+      const receipt = await withCampaignControllerPaused(sql, actor, reason, async () => {
+        const rolledBackFrom = verb === 'revoke' ? await latestUnrevertedEnableTransition(sql, mode) : null;
+        return mutateActivationMode(sql, mode, enabled, actor, reason,
+          verb === 'revoke' ? `emergency revoke ${mode}; inspect campaign activation transition history` : requiredOption('--rollback-procedure'),
+          rolledBackFrom, verb === 'revoke' ? null : option('--acknowledge-slo') ?? null);
+      }, { recoverAbandoned: verb === 'revoke' });
+      process.stdout.write(JSON.stringify({ receipt, recovery: verb === 'revoke' }, null, 2) + '\n');
       return;
     }
     if (verb === 'rollback') {
@@ -411,13 +526,14 @@ async function main(): Promise<void> {
       const transitionId = Number(rawTransition);
       const prior = await sql<{ mode: unknown; previous_enabled: unknown }[]>`SELECT mode,previous_enabled FROM campaign_activation_transitions WHERE id=${transitionId}`;
       if (prior.length !== 1 || typeof prior[0].mode !== 'string' || typeof prior[0].previous_enabled !== 'boolean') throw new Error(`unknown activation transition ${transitionId}`);
-      const receipt = await mutate(sql, assertKnownActivationMode(prior[0].mode), prior[0].previous_enabled,
-        requiredOption('--actor'), requiredOption('--reason'), `restore transition ${transitionId} by applying its previous_enabled state`, transitionId,
-        option('--acknowledge-slo') ?? null);
+      const actor = requiredOption('--actor'); const reason = requiredOption('--reason');
+      const receipt = await withCampaignControllerPaused(sql, actor, reason, () => mutateActivationMode(sql, assertKnownActivationMode(prior[0].mode), prior[0].previous_enabled,
+        actor, reason, `restore transition ${transitionId} by applying its previous_enabled state`, transitionId,
+        option('--acknowledge-slo') ?? null));
       process.stdout.write(JSON.stringify({ rolled_back_transition: transitionId, receipt }, null, 2) + '\n');
       return;
     }
-    throw new Error('verb must be status|slo|enable|disable|rollback|history');
+    throw new Error('verb must be status|slo|enable|disable|revoke|rollback|history');
   } finally { await sql.end({ timeout: 5 }); }
 }
 if (import.meta.main) main().catch((error: Error) => { console.error(`campaign_activation_controls: ${error.message}`); process.exit(1); });

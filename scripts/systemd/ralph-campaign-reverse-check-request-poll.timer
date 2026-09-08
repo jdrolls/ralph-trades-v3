@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll pending independent campaign drill-canary requests (#1511)
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Persistent=false
+Unit=ralph-campaign-reverse-check-request-poll.service
+
+[Install]
+WantedBy=timers.target

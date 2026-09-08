@@ -33,6 +33,7 @@ one that admits a gap:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -41,6 +42,7 @@ import subprocess
 import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -86,6 +88,14 @@ class ManifestRowError(ValueError):
     """A non-comment UNITS_MANIFEST.tsv row that could not be parsed."""
 
 PRODUCER_VERSION = "campaign-reverse-check/v1"
+# The 15-second unattended request poll must report a dead reader, but an
+# absent credential file or unavailable database is one persistent incident,
+# not 240 CRITICAL pages per hour. This state exists only for that poll path;
+# daily reverse checks retain their immediate alert behavior.
+REQUEST_POLL_ALERT_STATE_FILE_ENV = "CAMPAIGN_REVERSE_CHECK_REQUEST_POLL_STATE_FILE"
+REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV = "CAMPAIGN_REVERSE_CHECK_REQUEST_POLL_FALLBACK_STATE_FILE"
+REQUEST_POLL_ALERT_INITIAL_BACKOFF_SECONDS = 300
+REQUEST_POLL_ALERT_MAX_BACKOFF_SECONDS = 3600
 
 # #1100 AC-7 — mirrors ACTIVATION_EVIDENCE_REQUIRED_KEYS in
 # scripts/campaign_activation_controls.ts. The CLI validates its own writes; this is the
@@ -333,9 +343,18 @@ def evaluate_checks(
     freshness_ok = controller_fresh and producer_fresh
 
     ledger = database.get("ledger") if isinstance(database.get("ledger"), dict) else {}
-    planned = int(ledger.get("planned_count") or 0)
-    applied = int(ledger.get("applied_count") or 0)
-    ledger_ok = bool(plan.get("id")) and planned == applied
+    planned = ledger.get("planned_count")
+    applied = ledger.get("applied_count")
+    counts_valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                       for value in (planned, applied))
+    mode = plan.get("mode")
+    # Observe plans contain proposals, never an obligation to execute them.
+    # A write in observe mode is still an invariant violation, even when its
+    # count happens to equal the number of proposed actions.
+    expected_applied = 0 if mode == "observe" else planned
+    ledger_ok = (bool(plan.get("id")) and counts_valid
+                 and mode in {"observe", "bounded_write", "campaign"}
+                 and applied == expected_applied)
 
     accounts = database.get("accounts") if isinstance(database.get("accounts"), dict) else {}
     expected = accounts.get("ralph_names") if isinstance(accounts.get("ralph_names"), list) else []
@@ -490,7 +509,8 @@ def evaluate_checks(
          "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
                       "expected_producers": sorted(EXPECTED_PRODUCERS), "producers": freshness}},
         {"id": "allocator_planned_writes_equal_applied_writes", "blocking": True, "ok": ledger_ok,
-         "evidence": {"plan_id": plan.get("id"), "planned_count": planned, "applied_count": applied}},
+         "evidence": {"plan_id": plan.get("id"), "mode": mode, "planned_count": planned,
+                      "expected_applied_count": expected_applied, "applied_count": applied}},
         {"id": "nt_crosstrade_ralph_account_namespace_reconciled", "blocking": True, "ok": accounts_ok,
          "evidence": {"ralph_expected_count": len(set(expected)), "ralph": ralph, "crosstrade": crosstrade, "nt": nt}},
         {"id": "canary_expected_commit_and_canary_first_verified", "blocking": True, "ok": deploy_ok,
@@ -668,10 +688,32 @@ def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def database_connection(kind: str) -> tuple[dict[str, str], list[str]]:
+    """Return an explicit read or append-writer connection, never a shared fallback.
+
+    The process may read as the ordinary runtime role, but receipt insertion must
+    use the separately provisioned independent producer credential. Missing writer
+    material is an operational failure, not a fallback to `ralph`.
+    """
+    prefix = f"CAMPAIGN_REVERSE_CHECK_{kind}_"
+    required = ("HOST", "PORT", "DB", "USER", "PASSWORD")
+    values = {key: os.environ.get(prefix + key, "").strip() for key in required}
+    missing = [prefix + key for key, value in values.items() if not value]
+    if missing:
+        raise RuntimeError(f"campaign reverse-check {kind.lower()} database configuration missing: {', '.join(missing)}")
+    if kind == "WRITER" and values["USER"] in {"ralph", os.environ.get("CAMPAIGN_REVERSE_CHECK_READER_USER", "").strip()}:
+        raise RuntimeError("campaign reverse-check writer identity must be distinct from the runtime/read role")
+    env = os.environ.copy()
+    env["PGPASSWORD"] = values["PASSWORD"]
+    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+               "-h", values["HOST"], "-p", values["PORT"], "-U", values["USER"], "-d", values["DB"]]
+    return env, command
+
+
 def read_database_payload() -> dict[str, Any]:
     query = r"""
 WITH latest_plan AS (
-  SELECT id,input_as_of,generated_at FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1
+  SELECT id,mode,input_as_of,generated_at FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1
 ), mutation_actions AS (
   SELECT a.* FROM evidence_velocity_actions a JOIN latest_plan p ON p.id=a.plan_id
   WHERE a.disposition IN ('release_certified','replace_candidate')
@@ -724,7 +766,7 @@ WITH latest_plan AS (
   WHERE e.event_type IN ('certified', 'recertified') AND e.resulting_lifecycle = 'certified'
 )
 SELECT jsonb_build_object(
-  'plan', COALESCE((SELECT jsonb_build_object('id',id,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
+  'plan', COALESCE((SELECT jsonb_build_object('id',id,'mode',mode,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
   'freshness', COALESCE((SELECT jsonb_agg(jsonb_build_object('producer',f.producer,'observed_at',f.observed_at,'is_fresh',f.is_fresh,'blockers',f.blockers) ORDER BY f.producer)
     FROM evidence_velocity_producer_freshness f JOIN latest_plan p ON p.id=f.plan_id), '[]'::jsonb),
   'ledger', jsonb_build_object('planned_count',COALESCE((SELECT count(*) FROM mutation_actions),0),
@@ -797,12 +839,8 @@ SELECT jsonb_build_object(
   )
 )::text;
 """
-    env = os.environ.copy()
-    if not env.get("PGPASSWORD") and env.get("POSTGRES_PASSWORD"):
-        env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
-    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
-               "-h", env.get("POSTGRES_HOST", "127.0.0.1"), "-p", env.get("POSTGRES_PORT", "5432"),
-               "-U", env.get("POSTGRES_USER", "ralph"), "-d", env.get("POSTGRES_DB", "ralph"), "-c", query]
+    env, command = database_connection("READER")
+    command.extend(["-c", query])
     completed = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
     if completed.returncode != 0:
         raise RuntimeError(f"database reverse-check query failed: {completed.stderr.strip()}")
@@ -834,32 +872,264 @@ def fetch_crosstrade_names() -> list[str]:
     return [row.get("name") for row in accounts if isinstance(row, dict) and isinstance(row.get("name"), str)]
 
 
-def append_receipt(status: str, plan_id: object, checks: list[dict[str, Any]], payload: dict[str, Any]) -> str:
+def pending_drill_canary_requests() -> list[str]:
+    """Read pending drill requests through the read-only connection.
+
+    Starting this independent service while a request is open is the explicit
+    handshake: the drill only waits; this producer alone runs checks and signs
+    the receipt with its append-only writer credential.
+    """
+    env, command = database_connection("READER")
+    query = """SELECT session_token FROM campaign_activation_drill_canary_requests
+      WHERE expires_at > clock_timestamp() ORDER BY requested_at ASC"""
+    completed = subprocess.run([*command, "-c", query], env=env, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"reverse-check drill request read failed: {completed.stderr.strip()}")
+    tokens = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if len(tokens) != len(set(tokens)):
+        raise RuntimeError("reverse-check drill request read returned duplicate session tokens")
+    return tokens
+
+
+def append_receipt(
+    status: str, plan_id: object, checks: list[dict[str, Any]], payload: dict[str, Any], drill_session_token: str | None = None,
+) -> str:
     # One receipt per scheduler day makes a stalled controller observable on
     # every subsequent run while keeping same-day retries idempotent.
     run_day = utc_now().date().isoformat()
+    receipt_payload = {**payload, **({"activation_drill_session_token": drill_session_token} if drill_session_token else {})}
     receipt = {"run_day": run_day, "status": status, "plan_id": plan_id, "checks": checks,
-               "payload": payload, "producer_version": PRODUCER_VERSION}
+               "payload": receipt_payload, "producer_version": PRODUCER_VERSION}
     receipt_hash = "sha256:" + hashlib.sha256(canonical_json(receipt).encode()).hexdigest()
-    env = os.environ.copy()
-    if not env.get("PGPASSWORD") and env.get("POSTGRES_PASSWORD"):
-        env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
+    env, command = database_connection("WRITER")
     query = """INSERT INTO evidence_velocity_campaign_reverse_check_results
       (receipt_hash,status,plan_id,checks,payload,producer_version)
       VALUES (:'receipt_hash',:'status',NULLIF(:'plan_id','')::bigint,:'checks'::jsonb,:'payload'::jsonb,:'producer_version')
       ON CONFLICT (receipt_hash) DO NOTHING;"""
-    command = [env.get("RALPH_PSQL_BIN", "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1",
-               "-v", f"receipt_hash={receipt_hash}", "-v", f"status={status}", "-v", f"plan_id={plan_id or ''}",
-               "-v", f"checks={canonical_json(checks)}", "-v", f"payload={canonical_json(payload)}",
-               "-v", f"producer_version={PRODUCER_VERSION}", "-h", env.get("POSTGRES_HOST", "127.0.0.1"),
-               "-p", env.get("POSTGRES_PORT", "5432"), "-U", env.get("POSTGRES_USER", "ralph"),
-               "-d", env.get("POSTGRES_DB", "ralph")]
+    command[2:2] = ["-q"]
+    command.extend([
+        "-v", f"receipt_hash={receipt_hash}", "-v", f"status={status}", "-v", f"plan_id={plan_id or ''}",
+        "-v", f"checks={canonical_json(checks)}", "-v", f"payload={canonical_json(receipt_payload)}",
+        "-v", f"producer_version={PRODUCER_VERSION}",
+    ])
     # psql does NOT apply :'var' interpolation to -c command strings; feed the
     # statement on stdin (script context) so the -v variables are substituted.
     completed = subprocess.run(command, env=env, input=query, text=True, capture_output=True, check=False)
     if completed.returncode != 0:
         raise RuntimeError(f"reverse-check receipt insert failed: {completed.stderr.strip()}")
     return receipt_hash
+
+
+def request_poll_alert_state_files() -> tuple[Path, ...]:
+    """Return independent persistent state paths for the unattended poller only.
+
+    The systemd unit supplies separate StateDirectory and CacheDirectory paths.
+    Cache is a durable fallback if the primary state directory is unreadable or
+    unwritable, preserving bounded alerts across fresh oneshot processes.
+    """
+    primary_configured = os.environ.get(REQUEST_POLL_ALERT_STATE_FILE_ENV, "").strip()
+    primary = (
+        Path(primary_configured)
+        if primary_configured
+        else Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+        / "ralph" / "campaign-reverse-check-request-poll-alert.json"
+    )
+    fallback_configured = os.environ.get(REQUEST_POLL_ALERT_FALLBACK_STATE_FILE_ENV, "").strip()
+    fallback = (
+        Path(fallback_configured)
+        if fallback_configured
+        else Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        / "ralph" / "campaign-reverse-check-request-poll-alert.json"
+    )
+    return (primary,) if fallback == primary else (primary, fallback)
+
+
+def _read_request_poll_alert_state(path: Path) -> dict[str, Any]:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        print(f"campaign_reverse_checks: request-poll alert state unreadable at {path}: {error}", file=sys.stderr)
+        raise
+    except json.JSONDecodeError as error:
+        print(f"campaign_reverse_checks: request-poll alert state malformed at {path}: {error}", file=sys.stderr)
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _write_request_poll_alert_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(canonical_json(state), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def request_poll_failure_key(error: Exception) -> str:
+    """Group volatile reader errors into one independently actionable incident."""
+    message = str(error)
+    if message.startswith("campaign reverse-check reader database configuration missing:"):
+        return "reader_credentials_missing"
+    if message.startswith("reverse-check drill request read failed:"):
+        return "drill_request_reader_failure"
+    if message.startswith("database reverse-check query failed:"):
+        return "reverse_check_reader_failure"
+    return type(error).__name__
+
+
+def request_poll_failure_state_decision(
+    state: dict[str, Any], failure_key: str, now: datetime,
+) -> tuple[bool, dict[str, Any]]:
+    """Return whether this incident needs a page and its durable next state."""
+    previous_key = state.get("failure_key")
+    previous_at = parse_timestamp(state.get("notified_at"))
+    previous_backoff = state.get("backoff_seconds")
+    backoff_seconds = (
+        previous_backoff
+        if isinstance(previous_backoff, int) and not isinstance(previous_backoff, bool)
+        and REQUEST_POLL_ALERT_INITIAL_BACKOFF_SECONDS <= previous_backoff <= REQUEST_POLL_ALERT_MAX_BACKOFF_SECONDS
+        else REQUEST_POLL_ALERT_INITIAL_BACKOFF_SECONDS
+    )
+    if previous_key == failure_key and previous_at is not None:
+        if now - previous_at < timedelta(seconds=backoff_seconds):
+            return False, state
+        backoff_seconds = min(backoff_seconds * 2, REQUEST_POLL_ALERT_MAX_BACKOFF_SECONDS)
+    return True, {
+        "version": 1,
+        "failure_key": failure_key,
+        "notified_at": now.isoformat(),
+        "backoff_seconds": backoff_seconds,
+    }
+
+
+def claim_request_poll_failure_notification(error: Exception, now: datetime | None = None) -> bool:
+    """Claim one bounded alert, reconciling primary and durable fallback state.
+
+    The first CRITICAL alert is attempted even if every state path is unavailable.
+    A fallback claim remains authoritative while the primary StateDirectory
+    recovers empty, preventing a recovery-edge duplicate page.
+    """
+    now = now or utc_now()
+    failure_key = hashlib.sha256(request_poll_failure_key(error).encode()).hexdigest()
+    state_paths = request_poll_alert_state_files()
+    primary_path, fallback_paths = state_paths[0], state_paths[1:]
+    primary_state: dict[str, Any] | None = None
+    primary_next_state: dict[str, Any] | None = None
+    primary_recovered_empty = False
+    fallback_authoritative_next_state: tuple[Path, dict[str, Any]] | None = None
+    try:
+        primary_state = _read_request_poll_alert_state(primary_path)
+        primary_recovered_empty = not primary_state
+        primary_should_notify, primary_next_state = request_poll_failure_state_decision(
+            primary_state, failure_key, now,
+        )
+        if not primary_should_notify:
+            return False
+    except OSError as state_error:
+        print(
+            f"campaign_reverse_checks: request-poll alert state unavailable at {primary_path}; trying fallback: {state_error}",
+            file=sys.stderr,
+        )
+
+    fallback_next_states: list[tuple[Path, dict[str, Any]]] = []
+    for fallback_path in fallback_paths:
+        try:
+            fallback_state = _read_request_poll_alert_state(fallback_path)
+            fallback_should_notify, fallback_next_state = request_poll_failure_state_decision(
+                fallback_state, failure_key, now,
+            )
+            fallback_matches_current_incident = (
+                fallback_state.get("failure_key") == failure_key
+                and parse_timestamp(fallback_state.get("notified_at")) is not None
+            )
+            if not fallback_should_notify:
+                # The fallback may have recorded a claim while StateDirectory was
+                # down. Hydrate a recovered primary when possible, but the
+                # fallback's active claim is sufficient to suppress this page.
+                if primary_state is not None:
+                    try:
+                        _write_request_poll_alert_state(primary_path, fallback_state)
+                    except OSError as state_error:
+                        print(
+                            f"campaign_reverse_checks: could not reconcile request-poll alert state to {primary_path}: {state_error}",
+                            file=sys.stderr,
+                        )
+                return False
+            if primary_recovered_empty and fallback_matches_current_incident:
+                # The fallback's window expired, so this invocation must page;
+                # still advance from its stored backoff rather than reset a capped
+                # incident to the empty primary's five-minute default.
+                fallback_authoritative_next_state = (fallback_path, fallback_next_state)
+            else:
+                fallback_next_states.append((fallback_path, fallback_next_state))
+        except OSError as state_error:
+            print(
+                f"campaign_reverse_checks: request-poll alert state unavailable at {fallback_path}: {state_error}",
+                file=sys.stderr,
+            )
+
+    if fallback_authoritative_next_state is not None:
+        fallback_path, fallback_next_state = fallback_authoritative_next_state
+        try:
+            _write_request_poll_alert_state(fallback_path, fallback_next_state)
+        except OSError as state_error:
+            print(
+                f"campaign_reverse_checks: request-poll alert state unavailable at {fallback_path}: {state_error}",
+                file=sys.stderr,
+            )
+        else:
+            # Fallback is durable evidence of the earlier incident. Hydration is
+            # best-effort because the fallback update alone preserves its cadence.
+            try:
+                _write_request_poll_alert_state(primary_path, fallback_next_state)
+            except OSError as state_error:
+                print(
+                    f"campaign_reverse_checks: could not reconcile request-poll alert state to {primary_path}: {state_error}",
+                    file=sys.stderr,
+                )
+            return True
+        # If fallback write failed but the recovered primary is writable, retain
+        # the fallback-derived progression there instead of resetting to 300s.
+        primary_next_state = fallback_next_state
+
+    if primary_state is not None and primary_next_state is not None:
+        try:
+            _write_request_poll_alert_state(primary_path, primary_next_state)
+            return True
+        except OSError as state_error:
+            print(
+                f"campaign_reverse_checks: request-poll alert state unavailable at {primary_path}; trying fallback: {state_error}",
+                file=sys.stderr,
+            )
+    for fallback_path, fallback_next_state in fallback_next_states:
+        try:
+            _write_request_poll_alert_state(fallback_path, fallback_next_state)
+            return True
+        except OSError as state_error:
+            print(
+                f"campaign_reverse_checks: request-poll alert state unavailable at {fallback_path}: {state_error}",
+                file=sys.stderr,
+            )
+    print(
+        "campaign_reverse_checks: every request-poll alert state path is unavailable; notification will be attempted",
+        file=sys.stderr,
+    )
+    return True
+
+
+def clear_request_poll_failure_notification_backoff() -> None:
+    """Make a recovered poll failure immediately page again if it recurs."""
+    for state_path in request_poll_alert_state_files():
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"campaign_reverse_checks: could not clear request-poll alert state at {state_path}: {error}", file=sys.stderr)
 
 
 def telegram_failure(message: str) -> bool:
@@ -892,8 +1162,22 @@ def telegram_failure(message: str) -> bool:
     return True
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Independent campaign reverse-check producer")
+    parser.add_argument("--consume-drill-requests", action="store_true",
+                        help="run checks only when an active server-issued drill request is pending")
+    args = parser.parse_args(argv)
     try:
+        # The daily producer predates the drill-request schema and must remain
+        # runnable before that migration. Only the explicit poller consumes its
+        # queue, where an absent table is deliberately a loud, non-zero failure.
+        drill_requests: list[str] = []
+        if args.consume_drill_requests:
+            drill_requests = pending_drill_canary_requests()
+            if not drill_requests:
+                clear_request_poll_failure_notification_backoff()
+                print(canonical_json({"status": "idle", "drill_requests_acknowledged": []}))
+                return 0
         database = read_database_payload()
         crosstrade_names = fetch_crosstrade_names()
         deploy_verification = run_canary_deploy_verification()
@@ -901,16 +1185,34 @@ def main() -> int:
         checks = evaluate_checks(database, crosstrade_names, utc_now(), deploy_verification, scheduler)
         status = "healthy" if all(check["ok"] for check in checks) else "degraded"
         payload = receipt_payload(database, crosstrade_names, checks, deploy_verification, scheduler)
-        receipt_hash = append_receipt(status, database.get("plan", {}).get("id"), checks, payload)
-        print(canonical_json({"status": status, "receipt_hash": receipt_hash, "checks": checks}))
+        # Recheck immediately before append. Final acceptance also joins the
+        # request and receipt timestamps in the database, so expiry cannot be
+        # raced into a valid drill by a slow producer run.
+        if args.consume_drill_requests:
+            active_requests = set(pending_drill_canary_requests())
+            drill_requests = [token for token in drill_requests if token in active_requests]
+            if not drill_requests:
+                clear_request_poll_failure_notification_backoff()
+                print(canonical_json({"status": "expired", "drill_requests_acknowledged": []}))
+                return 0
+        receipt_hashes = [append_receipt(status, database.get("plan", {}).get("id"), checks, payload, token)
+                          for token in (drill_requests or [None])]
+        if args.consume_drill_requests:
+            clear_request_poll_failure_notification_backoff()
+        print(canonical_json({"status": status, "receipt_hashes": receipt_hashes,
+                              "drill_requests_acknowledged": drill_requests, "checks": checks}))
         if status == "degraded":
             failed = ", ".join(check["id"] for check in checks if not check["ok"])
-            telegram_failure(f"🚨 <b>Campaign reverse check DEGRADED</b>\nFailed: <code>{failed}</code>\nReceipt: <code>{receipt_hash}</code>")
+            telegram_failure(f"🚨 <b>Campaign reverse check DEGRADED</b>\nFailed: <code>{failed}</code>\nReceipts: <code>{', '.join(receipt_hashes)}</code>")
             return 2
         return 0
     except Exception as error:
         print(f"campaign_reverse_checks: FAILED: {error}", file=sys.stderr)
-        telegram_failure(f"🚨 <b>Campaign reverse check FAILED</b>\n<code>{error}</code>")
+        message = f"🚨 <b>Campaign reverse check FAILED</b>\n<code>{error}</code>"
+        if not args.consume_drill_requests or claim_request_poll_failure_notification(error):
+            telegram_failure(message)
+        else:
+            print("campaign_reverse_checks: request-poll failure alert suppressed by bounded backoff", file=sys.stderr)
         return 1
 
 

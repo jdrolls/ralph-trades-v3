@@ -36,6 +36,7 @@ ralph-nt-csv-pull.timer	live	direct nt-windows→ralph-live Grid CSV pull for th
 ralph-overnight-follower-heartbeat.timer	live	P3-E overnight follower-propagation heartbeat pager, enabled on ralph-live (#645)
 ralph-ft-funnel.timer	discovery	daily FT funnel surface; ran on ralph-discovery through 2026-07-23 then went dark with the timer disabled (#489)
 ralph-campaign-reverse-checks.timer	discovery	daily independent campaign reverse checks incl. producer/controller freshness, 15:00 UTC (#1100)
+ralph-campaign-reverse-check-request-poll.timer	discovery	15-second independent producer poll for pending activation-drill canary requests (#1511)
 ralph-execution-verify.timer	none	superseded by the nightly-batch exec-verify job on discovery (#535); standalone timer enabled on no box
 ralph-coordinator-schedule.timer	none	discovery market-hours pause retired default-off (#1046); disabled on both boxes by design
 ralph-edge-validate-all.timer	none	never armed; pre-split /home/administrator paths repaired to %h by #1421, but the full-universe re-score stays an explicit manual arm (#729)

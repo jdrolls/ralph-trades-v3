@@ -27,7 +27,7 @@ router.get('/api/forward-test/campaign', async (c) => {
     if (snapshots.length !== 1) throw new Error(`expected exactly one current catalog snapshot, found ${snapshots.length}`);
     const snapshot = snapshots[0];
     const [targets, history, plans, actionCounts, dailyMutations, freshness, persistedBlockers, auditRows, capacityRows, reverseCheckRows,
-      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows] = await Promise.all([
+      canaryConfigRows, canaryLatestEventRows, activationModeRows, activationTransitionRows, activationDrillRows] = await Promise.all([
       sql`SELECT t.archetype_key AS key,t.target_id,t.target_identity,t.strategy_type_id,t.instrument_id,t.identity_unavailable,
         st.category AS strategy_category,t.execution_fingerprint,t.fingerprint_schema_version,t.lifecycle_status,t.lane,t.blockers,
         t.candidate_supply,t.edge_validated_supply,
@@ -132,12 +132,32 @@ router.get('/api/forward-test/campaign', async (c) => {
         FROM campaign_activation_modes ORDER BY stage`,
       sql`SELECT id,mode,previous_enabled,new_enabled,actor,reason,rollback_procedure,transitioned_at,rolled_back_from
         FROM campaign_activation_transitions ORDER BY transitioned_at DESC,id DESC LIMIT 50`,
+      // Join transition facts at the read boundary. A pair of numeric foreign keys is
+      // not proof that the rows enabled, then revoked, this exact drilled mode.
+      sql`SELECT d.id,d.started_at::text,d.actor,d.git_head,d.drilled_mode,d.drilled_stage,d.outcome,d.finished_at::text,d.steps,
+        d.enable_transition_id,d.rollback_transition_id,d.canary_evidence,d.failure_reason,
+        enable_transition.mode AS enable_transition_mode,
+        enable_transition.previous_enabled AS enable_previous_enabled,
+        enable_transition.new_enabled AS enable_new_enabled,
+        enable_transition.actor AS enable_transition_actor,
+        enable_transition.transitioned_at::text AS enable_transitioned_at,
+        rollback_transition.mode AS rollback_transition_mode,
+        rollback_transition.previous_enabled AS rollback_previous_enabled,
+        rollback_transition.new_enabled AS rollback_new_enabled,
+        rollback_transition.actor AS rollback_transition_actor,
+        rollback_transition.transitioned_at::text AS rollback_transitioned_at,
+        rollback_transition.rolled_back_from AS rollback_rolled_back_from
+        FROM campaign_activation_drill_runs d
+        LEFT JOIN campaign_activation_transitions enable_transition ON enable_transition.id=d.enable_transition_id
+        LEFT JOIN campaign_activation_transitions rollback_transition ON rollback_transition.id=d.rollback_transition_id
+        ORDER BY d.finished_at DESC NULLS LAST,d.id DESC LIMIT 1`,
     ]) as any[];
     return c.json(buildEvidenceVelocityCampaign({ snapshot, targets, fingerprint_history: history, plans, action_counts: actionCounts,
       daily_mutations: dailyMutations, producer_freshness: freshness, persisted_blockers: persistedBlockers,
       audit: auditRows[0], capacity: capacityRows[0], reverse_check: reverseCheckRows[0],
       canary_config: canaryConfigRows[0], canary_latest_events: canaryLatestEventRows,
-      activation_modes: activationModeRows, activation_transitions: activationTransitionRows }, { limit, offset }));
+      activation_modes: activationModeRows, activation_transitions: activationTransitionRows,
+      activation_drill: activationDrillRows[0] }, { limit, offset }));
   } catch (error) {
     console.error('Evidence velocity campaign projection error:', error);
     return c.json({ error: 'evidence velocity campaign data-contract failure' }, 500);
