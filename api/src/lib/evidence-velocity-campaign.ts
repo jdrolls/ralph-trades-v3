@@ -528,9 +528,14 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   // A once-proven ceiling must not stay green after its measuring producer dies.
   const safeCapacityCeiling = number(observedCapacity.safe_capacity_ceiling);
   const capacityEvidenceFresh = ageIsFresh(observedCapacity.measured_at, now);
+  // Cold spares are inventory, not dispatch load. Compare the same enabled-seat
+  // population measured by measure_campaign_capacity.py; missing demand is unsafe.
+  const occupiedCapacity = observedCapacity.occupied_active_bench_seats;
+  const capacityDemandValid = typeof occupiedCapacity === 'number' && Number.isSafeInteger(occupiedCapacity) && occupiedCapacity >= 0;
   const capacityReason = safeCapacityCeiling <= 0 ? 'ceiling_unmeasured'
     : !capacityEvidenceFresh ? 'ceiling_evidence_stale'
-      : number(observedCapacity.active_bench_accounts) > safeCapacityCeiling ? 'ceiling_exceeded' : 'ok';
+      : !capacityDemandValid ? 'enabled_capacity_unavailable'
+        : occupiedCapacity > safeCapacityCeiling ? 'ceiling_exceeded' : 'ok';
   const capacityMeasured = safeCapacityCeiling > 0 && capacityEvidenceFresh;
   const observeOnly = latestPlan?.mode === 'observe';
   const activation = activationProjection(input);
@@ -605,6 +610,7 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
         reason: capacityReason, evidence_fresh: capacityEvidenceFresh, max_age_hours: MAX_FRESHNESS_HOURS } },
     { id: 'safe_capacity_ceiling_exceeded', blocking: true, ok: capacityReason === 'ok',
       evidence: { active_bench_accounts: number(observedCapacity.active_bench_accounts),
+        occupied_active_bench_seats: capacityDemandValid ? occupiedCapacity : null, demand_basis: 'enabled_bench_seats',
         safe_capacity_ceiling: observedCapacity.safe_capacity_ceiling ?? null, measured_at: observedCapacity.measured_at ?? null,
         reason: capacityReason, evidence_fresh: capacityEvidenceFresh, max_age_hours: MAX_FRESHNESS_HOURS } },
     { id: 'issue_1097_remediation_or_canary_required', blocking: true, ok: remediation.available,
