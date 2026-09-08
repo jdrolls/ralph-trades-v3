@@ -2,6 +2,7 @@
 -- request.  Apply after migrate_2026-09-08_nt_maintenance_admission.sql.
 \set ON_ERROR_STOP on
 SET search_path TO public;
+BEGIN;
 
 ALTER TABLE public.nt_entry_admissions
   ADD COLUMN IF NOT EXISTS account text,
@@ -39,6 +40,7 @@ ALTER TABLE public.nt_entry_lifecycle_receipts
   ADD COLUMN IF NOT EXISTS payload jsonb;
 
 REVOKE ALL ON public.nt_entry_lifecycle_receipts FROM PUBLIC, ralph, ralph_nt_entry_producer, ralph_nt_evidence_reconciler;
+GRANT SELECT ON public.nt_entry_admissions TO ralph_nt_evidence_reconciler;
 
 CREATE OR REPLACE FUNCTION public.nt_acquire_entry_admission(
   p_host text, p_producer_id text, p_dispatch_id text, p_account text,
@@ -85,7 +87,8 @@ BEGIN
      OR p_native_order_id IS NULL OR p_native_order_id = '' OR p_native_order_id = p_custom_order_id
      OR p_contract IS NULL OR p_contract = '' OR p_action IS NULL OR p_action NOT IN ('Buy', 'Sell')
      OR p_quantity IS NULL OR p_quantity <= 0 OR p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object'
-     OR p_payload->>'success' <> 'true' OR p_payload->>'account' IS DISTINCT FROM p_account
+     OR jsonb_typeof(p_payload->'success') <> 'boolean' OR p_payload->>'success' IS DISTINCT FROM 'true'
+     OR p_payload->>'account' IS DISTINCT FROM p_account
      OR p_payload->>'originalOrderId' IS DISTINCT FROM p_custom_order_id
      OR p_payload->>'orderId' IS DISTINCT FROM p_native_order_id
      OR jsonb_typeof(p_payload->'events') <> 'array'
@@ -95,7 +98,16 @@ BEGIN
      OR (p_payload->'events'->-1)->>'orderId' IS DISTINCT FROM p_native_order_id
      OR (p_payload->'events'->-1)->>'instrument' IS DISTINCT FROM p_contract
      OR (p_payload->'events'->-1)->>'orderAction' IS DISTINCT FROM p_action
-     OR (p_payload->'events'->-1)->>'quantity' IS DISTINCT FROM p_quantity::text
+     OR (p_terminal_state = 'Filled' AND NOT (p_payload->'events' @> jsonb_build_array(jsonb_build_object(
+          'source', 'order_update', 'orderState', p_terminal_state,
+          'account', p_account, 'originalOrderId', p_custom_order_id,
+          'orderId', p_native_order_id, 'instrument', p_contract,
+          'orderAction', p_action, 'quantity', p_quantity, 'filled', p_quantity))))
+     OR (p_terminal_state <> 'Filled' AND NOT (p_payload->'events' @> jsonb_build_array(jsonb_build_object(
+          'source', 'order_update', 'orderState', p_terminal_state,
+          'account', p_account, 'originalOrderId', p_custom_order_id,
+          'orderId', p_native_order_id, 'instrument', p_contract,
+          'orderAction', p_action, 'quantity', p_quantity))))
      OR p_terminal_state NOT IN ('Filled', 'Cancelled', 'Canceled', 'Rejected', 'Expired')
      OR p_observed_at IS NULL OR p_observed_at > clock_timestamp()
      OR p_observed_at < clock_timestamp() - interval '10 seconds' THEN
@@ -131,3 +143,5 @@ REVOKE EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text,text
 REVOKE EXECUTE ON FUNCTION public.nt_record_entry_lifecycle_receipt(text,text,text,text,text,text,integer,text,timestamptz,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.nt_acquire_entry_admission(text,text,text,text,text,text,integer,text) TO ralph_nt_entry_producer;
 GRANT EXECUTE ON FUNCTION public.nt_record_entry_lifecycle_receipt(text,text,text,text,text,text,integer,text,timestamptz,jsonb) TO ralph_nt_evidence_reconciler;
+
+COMMIT;

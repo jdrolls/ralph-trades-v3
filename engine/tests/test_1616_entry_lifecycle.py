@@ -13,8 +13,8 @@ def _payload(**event):
     return {
         "success": True, "account": "Sim-1", "originalOrderId": "ralph-marker-1",
         "orderId": "native-7", "events": [{"source": "order_update", "orderState": "Filled", "account": "Sim-1",
-            "originalOrderId": "ralph-marker-1", "orderId": "native-7", "instrument": "ES 09-26", "orderAction": "buy",
-            "quantity": 2, **event}],
+        "originalOrderId": "ralph-marker-1", "orderId": "native-7", "instrument": "ES 09-26", "orderAction": "buy",
+            "quantity": 2, "filled": 2, "timestamp": 1000, **event}],
     }
 
 

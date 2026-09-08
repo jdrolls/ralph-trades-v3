@@ -23,3 +23,11 @@ by the new contextual adapter.
 The CrossTrade lifecycle endpoint requires Add-On v1.13.2 or later. Its
 `api_received` event is an API receipt, while `order_update` and `execution`
 events are the broker-side evidence used by the verifier.
+
+The endpoint's documented lifecycle contract is the official
+[Get Order Lifecycle](https://crosstrade.io/docs/api/orders/get-order-lifecycle)
+page. Its account URL segment is not a server-side filter, so the verifier
+requires the account on the response event itself. Execution rows are
+synthesized read-time fill records and are not final order state; only a
+terminal `order_update` is accepted. The bounded reader rejects a response at
+its 200-event limit because truncation would make “latest” ambiguous.

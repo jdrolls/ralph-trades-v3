@@ -80,6 +80,25 @@ def _event_quantity(event: Mapping[str, Any]) -> int | None:
         return None
 
 
+def _event_filled(event: Mapping[str, Any]) -> int | None:
+    value = event.get("filled")
+    try:
+        parsed = Decimal(str(value))
+        if parsed != parsed.to_integral_value() or parsed < 0:
+            return None
+        return int(parsed)
+    except Exception:
+        return None
+
+
+def _event_epoch(event: Mapping[str, Any]) -> float | None:
+    value = event.get("timestamp")
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def verify_lifecycle(
     context: AdmissionContext,
     payload: Mapping[str, Any],
@@ -98,6 +117,9 @@ def verify_lifecycle(
     events = payload.get("events")
     if not isinstance(events, list) or not events:
         raise LifecycleUnresolved("lifecycle has no events")
+    count = payload.get("count")
+    if isinstance(count, int) and count >= 200:
+        raise LifecycleUnresolved("lifecycle response may be truncated at the reader limit")
     response_account = payload.get("account")
     if response_account is None or str(response_account) != context.account:
         raise LifecycleUnresolved("lifecycle account mismatch")
@@ -108,24 +130,23 @@ def verify_lifecycle(
     if response_native is None or str(response_native) == context.custom_order_id:
         raise LifecycleUnresolved("lifecycle native order id missing or conflated with caller marker")
 
-    candidates: list[Mapping[str, Any]] = []
+    relevant: list[Mapping[str, Any]] = []
     for event in events:
         if not isinstance(event, Mapping):
             continue
         source = str(event.get("source", "")).lower()
         state = str(event.get("orderState") or "")
-        if source == "order_update" and state in TERMINAL_STATES:
-            candidates.append(event)
-        elif source == "execution":
-            # A fill is terminal only when the execution quantity equals the
-            # requested quantity; partial fills remain unresolved.
-            candidates.append(event)
-    if not candidates:
+        if source == "order_update":
+            relevant.append(event)
+    if not relevant:
         raise LifecycleUnresolved("lifecycle has no terminal broker event")
-    relevant = [e for e in events if isinstance(e, Mapping) and str(e.get("source", "")).lower() in {"order_update", "execution"}]
-    if not relevant or relevant[-1] is not candidates[-1]:
+    epochs = [_event_epoch(e) for e in relevant]
+    if len(relevant) > 1 and any(epoch is None for epoch in epochs):
+        raise LifecycleUnresolved("lifecycle event ordering is not authoritative")
+    event = max(relevant, key=lambda e: _event_epoch(e) or 0.0)
+    state = str(event.get("orderState") or "")
+    if state not in TERMINAL_STATES:
         raise LifecycleUnresolved("latest lifecycle event is not terminal")
-    event = candidates[-1]
     if event.get("account") is None or str(event.get("account")) != context.account:
         raise LifecycleUnresolved("terminal event account mismatch")
     if event.get("originalOrderId") is None or str(event.get("originalOrderId")) != context.custom_order_id:
@@ -137,16 +158,11 @@ def verify_lifecycle(
     quantity = _event_quantity(event)
     if contract != context.canonical_contract or action != context.requested_action or quantity != context.requested_quantity:
         raise LifecycleUnresolved("terminal lifecycle event does not match admission")
-    native = _first(event, "nativeOrderId", "orderId") or response_native
+    native = event.get("orderId") or response_native
     if native is None or str(native) == context.custom_order_id:
         raise LifecycleUnresolved("terminal lifecycle event has no native order id")
-    state = str(event.get("orderState") or "Filled")
-    if str(event.get("source", "")).lower() == "execution":
-        if quantity != context.requested_quantity:
-            raise LifecycleUnresolved("partial execution is not terminal")
-        state = "Filled"
-    elif state not in TERMINAL_STATES:
-        raise LifecycleUnresolved("order update is not terminal")
+    if state == "Filled" and _event_filled(event) != context.requested_quantity:
+        raise LifecycleUnresolved("filled lifecycle quantity does not match admission")
     now = observed_at or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
