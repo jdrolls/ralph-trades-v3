@@ -4,22 +4,45 @@
 SET search_path TO public;
 BEGIN;
 
+-- One-time forward migration: refuse unrelated objects rather than adopting
+-- their ownership, grants, columns or constraints. A failed attempt rolls back.
+DO $guard$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid=to_regclass('public.nt_entry_admissions')
+                 AND relkind='r' AND pg_get_userbyid(relowner)=current_user)
+     OR NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('public.nt_acquire_entry_admission(text,text,text)')
+                    AND prosecdef AND pg_get_userbyid(proowner)=current_user) THEN
+    RAISE EXCEPTION 'reviewed owned maintenance admission prerequisite required';
+  END IF;
+  IF to_regclass('public.nt_entry_lifecycle_receipts') IS NOT NULL
+     OR to_regclass('public.nt_entry_admissions_custom_order_id') IS NOT NULL
+     OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='public.nt_entry_admissions'::regclass
+                AND NOT attisdropped AND attname IN ('account','canonical_contract','requested_action',
+                    'requested_quantity','custom_order_id','lifecycle_evidence_digest'))
+     OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace
+                AND (proname='nt_record_entry_lifecycle_receipt'
+                     OR proname='nt_acquire_entry_admission'
+                        AND oid<>'public.nt_acquire_entry_admission(text,text,text)'::regprocedure)) THEN
+    RAISE EXCEPTION 'preexisting lifecycle objects require inspection; refusing adoption or rerun';
+  END IF;
+END $guard$;
+
 ALTER TABLE public.nt_entry_admissions
-  ADD COLUMN IF NOT EXISTS account text,
-  ADD COLUMN IF NOT EXISTS canonical_contract text,
-  ADD COLUMN IF NOT EXISTS requested_action text,
-  ADD COLUMN IF NOT EXISTS requested_quantity integer,
-  ADD COLUMN IF NOT EXISTS custom_order_id text,
-  ADD COLUMN IF NOT EXISTS lifecycle_evidence_digest text;
+  ADD COLUMN account text,
+  ADD COLUMN canonical_contract text,
+  ADD COLUMN requested_action text,
+  ADD COLUMN requested_quantity integer,
+  ADD COLUMN custom_order_id text,
+  ADD COLUMN lifecycle_evidence_digest text;
 
 -- Existing open rows from the previous adapter may predate correlation fields;
 -- leave them auditable but never admit a new unbound row through the overload.
 
-CREATE UNIQUE INDEX IF NOT EXISTS nt_entry_admissions_custom_order_id
+CREATE UNIQUE INDEX nt_entry_admissions_custom_order_id
   ON public.nt_entry_admissions(host, custom_order_id)
   WHERE custom_order_id IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS public.nt_entry_lifecycle_receipts (
+CREATE TABLE public.nt_entry_lifecycle_receipts (
   receipt_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   dispatch_id text NOT NULL REFERENCES public.nt_entry_admissions(dispatch_id),
   account text NOT NULL,
@@ -36,13 +59,10 @@ CREATE TABLE IF NOT EXISTS public.nt_entry_lifecycle_receipts (
   UNIQUE (dispatch_id, payload_digest)
 );
 
-ALTER TABLE public.nt_entry_lifecycle_receipts
-  ADD COLUMN IF NOT EXISTS payload jsonb;
-
 REVOKE ALL ON public.nt_entry_lifecycle_receipts FROM PUBLIC, ralph, ralph_nt_entry_producer, ralph_nt_evidence_reconciler;
 GRANT SELECT ON public.nt_entry_admissions TO ralph_nt_evidence_reconciler;
 
-CREATE OR REPLACE FUNCTION public.nt_acquire_entry_admission(
+CREATE FUNCTION public.nt_acquire_entry_admission(
   p_host text, p_producer_id text, p_dispatch_id text, p_account text,
   p_contract text, p_action text, p_quantity integer, p_custom_order_id text
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
@@ -69,7 +89,7 @@ EXCEPTION WHEN unique_violation THEN
   RAISE EXCEPTION 'dispatch_id or custom_order_id already used' USING ERRCODE = '23505';
 END $$;
 
-CREATE OR REPLACE FUNCTION public.nt_record_entry_lifecycle_receipt(
+CREATE FUNCTION public.nt_record_entry_lifecycle_receipt(
   p_dispatch_id text, p_account text, p_custom_order_id text, p_native_order_id text,
   p_contract text, p_action text, p_quantity integer, p_terminal_state text,
   p_observed_at timestamptz, p_payload jsonb

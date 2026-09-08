@@ -160,3 +160,53 @@ def test_production_gate_blocks_real_crosstrade_dispatch_and_keeps_sent_open(lif
     admin.close()
 
 
+
+
+@pytest.mark.parametrize('unexpected',[
+    'CREATE TABLE public.nt_entry_lifecycle_receipts(bogus text)',
+    'CREATE INDEX nt_entry_admissions_custom_order_id ON public.nt_entry_admissions(dispatch_id)',
+    'ALTER TABLE public.nt_entry_admissions ADD COLUMN account text',
+    "CREATE FUNCTION public.nt_record_entry_lifecycle_receipt() RETURNS boolean LANGUAGE sql AS 'SELECT true'",
+    "CREATE FUNCTION public.nt_acquire_entry_admission(text,text,text,text) RETURNS boolean LANGUAGE sql AS 'SELECT true'",
+])
+def test_migration_refuses_preexisting_objects_without_adoption(pg_runtime,unexpected):
+    name='lifecycle_guard_'+uuid.uuid4().hex
+    bootstrap=conn(pg_runtime,'postgres','postgres');bootstrap.autocommit=True
+    with bootstrap.cursor() as cur: cur.execute('CREATE DATABASE '+name)
+    db=conn(pg_runtime,'postgres','postgres',name)
+    try:
+        with db.cursor() as cur:
+            cur.execute((ROOT/'scripts/migrate_2026-09-08_nt_maintenance_admission.sql').read_text().replace('\\set ON_ERROR_STOP on',''))
+            cur.execute(unexpected)
+        db.commit()
+        with db.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_attribute WHERE attrelid='public.nt_entry_admissions'::regclass AND attnum>0 AND NOT attisdropped")
+            columns=cur.fetchone()[0]
+        db.commit()
+        with pytest.raises(psycopg2.errors.RaiseException,match='refusing adoption'):
+            with db.cursor() as cur:
+                cur.execute((ROOT/'scripts/migrate_2026-09-09_nt_entry_lifecycle_correlation.sql').read_text().replace('\\set ON_ERROR_STOP on',''))
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_attribute WHERE attrelid='public.nt_entry_admissions'::regclass AND attnum>0 AND NOT attisdropped")
+            assert cur.fetchone()[0]==columns
+            cur.execute("SELECT to_regprocedure('public.nt_acquire_entry_admission(text,text,text,text,text,text,integer,text)')")
+            assert cur.fetchone()[0] is None
+    finally:
+        db.close()
+        with bootstrap.cursor() as cur: cur.execute('DROP DATABASE '+name+' WITH (FORCE)')
+        bootstrap.close()
+
+
+def test_successful_lifecycle_migration_is_not_rerunnable(lifecycle_runtime):
+    db=conn(lifecycle_runtime,'postgres','postgres','lifecycle')
+    query="SELECT pg_get_functiondef('public.nt_record_entry_lifecycle_receipt(text,text,text,text,text,text,integer,text,timestamptz,jsonb)'::regprocedure)"
+    try:
+        with db.cursor() as cur: cur.execute(query);before=cur.fetchone()[0]
+        db.commit()
+        with pytest.raises(psycopg2.errors.RaiseException,match='refusing adoption'):
+            with db.cursor() as cur:
+                cur.execute((ROOT/'scripts/migrate_2026-09-09_nt_entry_lifecycle_correlation.sql').read_text().replace('\\set ON_ERROR_STOP on',''))
+        db.rollback()
+        with db.cursor() as cur: cur.execute(query);assert cur.fetchone()[0]==before
+    finally: db.close()

@@ -44,3 +44,11 @@ The real PostgreSQL tests in `scripts/__tests__/test_nt_lifecycle_receipts.py`
 exercise the actual CLI and receipt routine with isolated broker fixtures. Run
 that suite separately from engine tests so the engine's production-database
 guard does not reject the disposable fixture's historical database name.
+
+The migration is an atomic, one-time forward change. It refuses preexisting
+receipt objects, correlation columns or unexpected admission overloads instead
+of adopting their owners, grants or constraints. It also refuses a rerun after
+successful installation. Inspect an incomplete installation explicitly; do not
+remove existing data or silently replace its functions to make a retry pass.
+Payload hashing uses PostgreSQL's built-in SHA256 function, so the capability
+registry's protected pgcrypto schema does not break receipt publication.
