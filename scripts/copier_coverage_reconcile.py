@@ -121,7 +121,7 @@ class CopierRoute:
     @property
     def key(self) -> tuple[str, str, str, str]:
         return (
-            normalize_account(self.master), self.instrument_root,
+            self.master.strip(), self.instrument_root,
             self.resolved_contract, self.follower.strip().casefold(),
         )
 
@@ -189,7 +189,7 @@ def _route_contract(value: object, root: str, label: str) -> str:
 def _route_exclusion_key(item: CopierExclusion) -> tuple[str, str, str, str]:
     root = item.instrument_root.strip().upper()
     return (
-        normalize_account(item.master), root,
+        item.master.strip(), root,
         _route_contract(item.resolved_contract, root, "exclusion contract"),
         item.follower.strip().casefold(),
     )
@@ -197,7 +197,7 @@ def _route_exclusion_key(item: CopierExclusion) -> tuple[str, str, str, str]:
 
 def build_desired_state(
     seats: Sequence[Seat],
-    master_recent_instruments: Mapping[str, str],
+    current_contracts: Mapping[tuple[str, str], str],
     exclusions: ExclusionEvidence | None,
 ) -> DesiredCopierState:
     """Build exact desired routes from eligible Ralph seats.
@@ -206,16 +206,13 @@ def build_desired_state(
     empty, but omission or an un-attested object can never mean "exclude none".
     No observed XML value is consulted while deriving this state.
     """
-    if not isinstance(exclusions, ExclusionEvidence) or not exclusions.declared:
+    if not isinstance(exclusions, ExclusionEvidence) or exclusions.declared is not True:
         raise ValueError("deliberate exclusion evidence is required")
     if not isinstance(exclusions.source, str) or not exclusions.source.strip():
         raise ValueError("deliberate exclusion evidence has no source")
 
-    recent = {
-        normalize_account(master): value
-        for master, value in master_recent_instruments.items()
-        if isinstance(master, str) and isinstance(value, str)
-    }
+    if not isinstance(current_contracts, Mapping):
+        raise ValueError("authoritative current contract evidence is required")
     normalized_exclusions: list[CopierExclusion] = []
     exclusion_keys: set[tuple[str, str, str, str]] = set()
     for item in exclusions.entries:
@@ -256,8 +253,8 @@ def build_desired_state(
         root = seat.instrument_root
         if not root:
             raise ValueError(f"seat {seat.live_strategy_id} has blank instrument root")
-        recent_value = recent.get(normalize_account(seat.master))
-        contract = _route_contract(recent_value, root, "recent master contract")
+        contract_value = current_contracts.get((seat.master.strip(), root))
+        contract = _route_contract(contract_value, root, "authoritative current contract")
         route = CopierRoute(
             seat.master.strip(), root, contract, seat.follower.strip(), seat.firm.strip(),
             seat.live_strategy_id, seat.pfa_id,
@@ -290,13 +287,32 @@ def plan_copier_state(
         if not tab.master.strip() or not tab.instrument.strip():
             raise ValueError("observed copier state contains a blank master/instrument")
         for follower in tab.followers:
-            if not isinstance(follower, CopierFollower) or not follower.account.strip():
+            if (
+                not isinstance(follower, CopierFollower)
+                or not follower.account.strip()
+                or type(follower.on) is not bool
+            ):
                 raise ValueError("observed copier state contains a malformed follower")
+    for route in desired.routes:
+        if not isinstance(route, CopierRoute):
+            raise ValueError("desired copier state contains a malformed route")
+        if not all(isinstance(value, str) and value.strip() for value in (
+            route.master, route.instrument_root, route.follower, route.firm,
+            route.live_strategy_id, route.pfa_id,
+        )):
+            raise ValueError("desired copier state contains blank route identity")
+        if route.instrument_root != route.instrument_root.strip().upper():
+            raise ValueError("desired copier state contains a noncanonical instrument root")
+        _route_contract(route.resolved_contract, route.instrument_root, "desired contract")
+    for exclusion in desired.exclusions:
+        if not isinstance(exclusion, CopierExclusion):
+            raise ValueError("desired copier state contains a malformed exclusion")
+        _route_exclusion_key(exclusion)
     diffs: list[CopierRouteDiff] = []
     for route in desired.routes:
         matching = [
             tab for tab in tabs
-            if normalize_account(tab.master) == normalize_account(route.master)
+            if tab.master.strip() == route.master.strip()
             and symbol_root_from_copier_instrument(tab.instrument) == route.instrument_root
         ]
         if len(matching) > 1:
@@ -477,7 +493,7 @@ def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, s
           AND sa.is_active = TRUE
           AND ls.role = 'live'
           AND ls.execution_status IN ('execution_verified', 'grandfathered')
-          AND pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
+          AND pfa.status IN ('eval', 'eval_passed', 'pa_active', 'funded')
         ORDER BY sa.name
     """)
     policy_sql = text("""

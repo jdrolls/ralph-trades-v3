@@ -65,6 +65,10 @@ def eligible_seat(**kwargs: object) -> object:
     return Seat("1", pfa_id="33", **values)
 
 
+def current_contracts(value: str = "GC AUG26") -> dict[tuple[str, str], str]:
+    return {("SimCT-Tradeify-2", "GC"): value}
+
+
 def codes(evaluation: object, severity: str) -> list[str]:
     return [finding.code for finding in getattr(evaluation, severity)]
 
@@ -297,13 +301,18 @@ def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
 def test_desired_state_requires_attested_exclusion_evidence() -> None:
     with pytest.raises(ValueError, match="exclusion evidence"):
         build_desired_state(
-            [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"}, None,
+            [eligible_seat()], current_contracts(), None,
+        )
+    with pytest.raises(ValueError, match="exclusion evidence"):
+        build_desired_state(
+            [eligible_seat()], current_contracts(),
+            ExclusionEvidence("reviewed:1617", (), declared=1),
         )
 
 
 def test_desired_state_accepts_explicit_empty_exclusion_evidence() -> None:
     desired = build_desired_state(
-        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        [eligible_seat()], current_contracts(),
         ExclusionEvidence("reviewed:1617:no-exclusions", ()),
     )
     assert len(desired.routes) == 1
@@ -315,7 +324,7 @@ def test_desired_state_excludes_only_exact_route() -> None:
         "SimCT-Tradeify-2", "GC", "GC AUG26", "TDFY-1", "temporary test isolation",
     )
     desired = build_desired_state(
-        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        [eligible_seat()], current_contracts(),
         ExclusionEvidence("reviewed:1617", (exclusion,)),
     )
     assert desired.routes == ()
@@ -336,7 +345,7 @@ def test_plan_reports_exact_route_repair_needed(
     observed: list[object], expected_status: str, expected_action: str,
 ) -> None:
     desired = build_desired_state(
-        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        [eligible_seat()], current_contracts(),
         ExclusionEvidence("reviewed:1617", ()),
     )
     plan = plan_copier_state(desired, observed or [tab(master="Other", instrument="MNQ SEP26")])
@@ -345,7 +354,7 @@ def test_plan_reports_exact_route_repair_needed(
 
 def test_plan_is_idempotently_converged_after_exact_repair() -> None:
     desired = build_desired_state(
-        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        [eligible_seat()], current_contracts(),
         ExclusionEvidence("reviewed:1617", ()),
     )
     plan = plan_copier_state(desired, [tab(instrument="GC AUG26")])
@@ -354,14 +363,30 @@ def test_plan_is_idempotently_converged_after_exact_repair() -> None:
 
 
 def test_plan_rejects_ambiguous_tabs_and_bad_contract_evidence() -> None:
-    with pytest.raises(ValueError, match="recent master contract"):
+    with pytest.raises(ValueError, match="authoritative current contract"):
         build_desired_state(
-            [eligible_seat()], {"SimCT-Tradeify-2": "GC"},
+            [eligible_seat()], current_contracts("GC"),
             ExclusionEvidence("reviewed:1617", ()),
         )
     desired = build_desired_state(
-        [eligible_seat()], {"SimCT-Tradeify-2": "GC AUG26"},
+        [eligible_seat()], current_contracts(),
         ExclusionEvidence("reviewed:1617", ()),
     )
     with pytest.raises(ValueError, match="ambiguous copier tabs"):
         plan_copier_state(desired, [tab(), tab()])
+
+
+def test_plan_rejects_alias_master_and_nonboolean_armed_state() -> None:
+    desired = build_desired_state(
+        [eligible_seat(master="SimCT-Apex-3")],
+        {("SimCT-Apex-3", "GC"): "GC AUG26"},
+        ExclusionEvidence("reviewed:1617", ()),
+    )
+    with pytest.raises(ValueError, match="malformed follower"):
+        plan_copier_state(
+            desired,
+            [CopierTab("SimCT-Apex-3", "GC AUG26", (CopierFollower("TDFY-1", "false"),))],
+        )
+    alias = CopierTab("SimCT_Apex-3", "GC AUG26", (CopierFollower("TDFY-1", True),))
+    plan = plan_copier_state(desired, [alias])
+    assert plan.diffs[0].status == "missing_tab"
