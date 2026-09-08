@@ -54,7 +54,7 @@ def test_place_bracket_includes_protocol_safe_caller_marker_only_when_provided()
 
 # ── A. place_limit_bracket — marketable-limit pricing + delegation ────────────────────────────
 class _NoopGate:
-    def acquire(self):
+    def acquire(self, **kwargs):
         return SimpleNamespace(dispatch_id="test-dispatch")
 
     def finish(self, admission, outcome):

@@ -22,6 +22,11 @@ class EntryAdmission:
     host: str
     producer_id: str
     dispatch_id: str
+    account: str | None = None
+    canonical_contract: str | None = None
+    requested_action: str | None = None
+    requested_quantity: int | None = None
+    custom_order_id: str | None = None
 
 
 class EntryAdmissionGate:
@@ -60,12 +65,29 @@ class EntryAdmissionGate:
         finally:
             connection.close()
 
-    def acquire(self) -> EntryAdmission:
+    def acquire(
+        self, *, account: str | None = None, canonical_contract: str | None = None,
+        requested_action: str | None = None, requested_quantity: int | None = None,
+        custom_order_id: str | None = None,
+    ) -> EntryAdmission:
         dispatch_id = str(uuid.uuid4())
+        custom_order_id = custom_order_id or f"ralph-{dispatch_id}"
+        fields = (account, canonical_contract, requested_action, requested_quantity, custom_order_id)
+        if any(value is None for value in fields):
+            raise ValueError("entry admission requires account, contract, action, quantity and custom_order_id")
+        if not isinstance(requested_quantity, int) or requested_quantity <= 0:
+            raise ValueError("entry admission quantity must be positive")
+        if requested_action not in {"Buy", "Sell"}:
+            raise ValueError("entry admission action must be Buy or Sell")
+        for value in (account, canonical_contract, custom_order_id):
+            if not isinstance(value, str) or not value.strip() or any(c in value for c in ";=\r\n"):
+                raise ValueError("entry admission identity is not protocol-safe")
         try:
             admitted = self._call(
-                "SELECT public.nt_acquire_entry_admission(%s,%s,%s)",
-                (AUTHORITATIVE_HOST, AUTHORITATIVE_PRODUCER, dispatch_id), expected_type=bool,
+                "SELECT public.nt_acquire_entry_admission(%s,%s,%s,%s,%s,%s,%s,%s)",
+                (AUTHORITATIVE_HOST, AUTHORITATIVE_PRODUCER, dispatch_id, account,
+                 canonical_contract, requested_action, requested_quantity, custom_order_id),
+                expected_type=bool,
             )
         except Exception as exc:
             raise RuntimeError("entry admission unavailable; refusing provider dispatch") from exc
@@ -73,7 +95,10 @@ class EntryAdmissionGate:
             raise RuntimeError("malformed entry admission result; refusing provider dispatch")
         if not admitted:
             raise MaintenanceAdmissionDenied(AUTHORITATIVE_HOST)
-        return EntryAdmission(AUTHORITATIVE_HOST, AUTHORITATIVE_PRODUCER, dispatch_id)
+        return EntryAdmission(
+            AUTHORITATIVE_HOST, AUTHORITATIVE_PRODUCER, dispatch_id, account,
+            canonical_contract, requested_action, requested_quantity, custom_order_id,
+        )
 
     def finish(self, admission: EntryAdmission, outcome: str) -> bool:
         if not isinstance(admission, EntryAdmission) or not isinstance(admission.dispatch_id, str):
