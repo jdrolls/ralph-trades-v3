@@ -5,7 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; C="ft1100_reverse_ch
 cleanup(){ docker rm -f "$C" >/dev/null 2>&1 || true; }; trap cleanup EXIT
 fail(){ echo "FAIL: $1" >&2; exit 1; }
 docker run -d --name "$C" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB="$DB" postgres:16 >/dev/null
-until docker exec "$C" pg_isready -U postgres -d "$DB" >/dev/null 2>&1; do sleep 1; done
+# Ignore the temporary initialization server, which starts before POSTGRES_DB exists.
+until docker exec "$C" pg_isready -h 127.0.0.1 -U postgres -d "$DB" >/dev/null 2>&1; do sleep 1; done
 admin(){ docker exec -e PGPASSWORD="$PW" -i "$C" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
 role_psql(){ docker exec -e PGPASSWORD="$ROLE_PW" -i "$C" psql -h 127.0.0.1 -U "$ROLE" -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
 producer_psql(){ docker exec -e PGPASSWORD="$PRODUCER_PW" -i "$C" psql -h 127.0.0.1 -U "$PRODUCER" -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
@@ -109,21 +110,41 @@ actual_privileges="$(admin -tAq -c "SELECT concat_ws(',',has_table_privilege('$R
 # concat_ws otherwise renders bools t/f.
 expect_privileges='true,false,false,false,false,false,true,false,false,false,false,false,false,true,false,false,false,false'
 if [ "$actual_privileges" != "$expect_privileges" ]; then fail "privileges expected '$expect_privileges' — got '$actual_privileges'"; fi
-# Exercise the actual producer SQL with the INSERT-only login, including retry.
-# Direct INSERT fixtures above cannot detect conflict-inference SELECT requirements.
-PORT="$(docker port "$C" 5432/tcp | sed 's/.*://')"
-PYTHONPATH="$ROOT/scripts" \
-CAMPAIGN_REVERSE_CHECK_WRITER_HOST=127.0.0.1 \
-CAMPAIGN_REVERSE_CHECK_WRITER_PORT="$PORT" \
-CAMPAIGN_REVERSE_CHECK_WRITER_DB="$DB" \
-CAMPAIGN_REVERSE_CHECK_WRITER_USER="$PRODUCER" \
-CAMPAIGN_REVERSE_CHECK_WRITER_PASSWORD="$PRODUCER_PW" \
-python3 - <<'PYTEST'
-from campaign_reverse_checks import append_receipt
-payload = {"fixture": "restricted-writer-real-producer"}
-first = append_receipt("healthy", None, [], payload)
-assert append_receipt("healthy", None, [], payload) == first
-PYTEST
-actual_rows="$(admin -tAq -c "SELECT count(*) FROM evidence_velocity_campaign_reverse_check_results WHERE payload->>'fixture'='restricted-writer-real-producer'")"
-if [ "$actual_rows" != 1 ]; then fail "real producer retry created $actual_rows receipts, expected 1"; fi
+
+# Reproduce the production failure: naming an arbiter column requires SELECT,
+# even for DO NOTHING. The fixture above intentionally grants no such authority.
+arbiter_error="$(producer_psql -c "INSERT INTO evidence_velocity_campaign_reverse_check_results(receipt_hash,status,checks,payload) VALUES ('sha256:arbiter','healthy','[]','{}') ON CONFLICT (receipt_hash) DO NOTHING" 2>&1)" && fail 'named arbiter unexpectedly accepted INSERT-only role'
+[[ "$arbiter_error" == *'permission denied for table evidence_velocity_campaign_reverse_check_results'* ]] || fail 'named arbiter failed for an unexpected reason'
+
+# Execute the actual Python producer against the isolated database, not a SQL
+# approximation. Both its insert and independent verification use the real ACLs.
+PORT="$(docker port "$C" 5432/tcp | sed -E 's/.*:([0-9]+)$/\1/')"
+[[ "$PORT" =~ ^[0-9]+$ && "$PORT" != 5432 ]] || fail 'expected isolated non-default fixture port'
+export CAMPAIGN_REVERSE_CHECK_READER_HOST=127.0.0.1 CAMPAIGN_REVERSE_CHECK_WRITER_HOST=127.0.0.1
+export CAMPAIGN_REVERSE_CHECK_READER_PORT="$PORT" CAMPAIGN_REVERSE_CHECK_WRITER_PORT="$PORT"
+export CAMPAIGN_REVERSE_CHECK_READER_DB="$DB" CAMPAIGN_REVERSE_CHECK_WRITER_DB="$DB"
+export CAMPAIGN_REVERSE_CHECK_READER_USER="$ROLE" CAMPAIGN_REVERSE_CHECK_READER_PASSWORD="$ROLE_PW"
+export CAMPAIGN_REVERSE_CHECK_WRITER_USER="$PRODUCER" CAMPAIGN_REVERSE_CHECK_WRITER_PASSWORD="$PRODUCER_PW"
+export RALPH_PSQL_BIN=psql
+PYTHONPATH="$ROOT/scripts" python3 - <<'PY'
+import campaign_reverse_checks as producer
+instant = producer.utc_now()
+producer.utc_now = lambda: instant
+first = producer.append_receipt('healthy', None, [], {'fixture': 'real-producer'})
+assert producer.append_receipt('healthy', None, [], {'fixture': 'real-producer'}) == first
+PY
+[[ "$(admin -tAq -c 'SELECT count(*) FROM evidence_velocity_campaign_reverse_check_results')" == 2 ]] || fail 'producer retry did not persist exactly one additional receipt'
+
+# A different unique-key failure must not be mistaken for successful delivery.
+admin -c "SELECT setval('evidence_velocity_campaign_reverse_check_results_id_seq',1,false)" >/dev/null
+PYTHONPATH="$ROOT/scripts" python3 - <<'PY'
+import campaign_reverse_checks as producer
+try:
+    producer.append_receipt('healthy', None, [], {'fixture': 'colliding-primary-key'})
+except RuntimeError as error:
+    assert 'expected receipt was not persisted' in str(error), error
+else:
+    raise AssertionError('unrelated primary-key conflict was silently acknowledged')
+PY
+[[ "$(admin -tAq -c 'SELECT count(*) FROM evidence_velocity_campaign_reverse_check_results')" == 2 ]] || fail 'collision changed receipt population'
 echo 'PASS: #1100 campaign reverse-check receipt migration contract'
