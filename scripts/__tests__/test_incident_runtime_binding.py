@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,7 +60,8 @@ class Connection:
 
 def test_store_calls_only_guarded_routines_and_rejects_bad_fence_uuid():
     connection = Connection("not-a-uuid")
-    store = PostgresDurableIntentStore(connection)
+    executor = Connection(None)
+    store = PostgresDurableIntentStore(connection, executor_connection=executor)
     intent = DurableOperationIntent(
         uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "00000000-0000-0000-0000-000000000001",
         "proposal", "step", CapabilityOperation.NINJATRADER_CLOSE,
@@ -76,10 +78,29 @@ def test_store_calls_only_guarded_routines_and_rejects_bad_fence_uuid():
     assert params[0] == intent.intent_id
 
 
+def test_store_decodes_postgres_jsonb_timestamp_string():
+    connection = Connection({
+        "proposal_idempotency_key": "proposal",
+        "step_idempotency_key": "step",
+        "completed_step_idempotency_keys": [],
+        "evidence_id": "evidence-1",
+        "verified_at": "2026-09-08T12:00:00+00:00",
+        "source_intent": None,
+    })
+    store = PostgresDurableIntentStore(connection, executor_connection=Connection(None))
+    request = SimpleNamespace(
+        proposal_idempotency_key="proposal", step_idempotency_key="step", owner_id="owner",
+        durable_intent=SimpleNamespace(source_intent_id=None),
+    )
+    evidence = store.verify_preconditions(request)
+    assert evidence is not None
+    assert evidence.verified_at == datetime(2026, 9, 8, 12, tzinfo=timezone.utc)
+
+
 def test_abort_maps_denial_to_sql_reconciliation_code():
     claim = uuid.uuid4()
     connection = Connection(claim)
-    store = PostgresDurableIntentStore(connection)
+    store = PostgresDurableIntentStore(connection, executor_connection=Connection(None))
     intent = type("Intent", (), {"intent_id": uuid.uuid4(), "owner_id": "owner"})()
     assert store.abort_pending(intent, object(), CapabilityDenial.EXECUTION_FENCE_FAILED) == claim
     assert connection.cursor_obj.calls[-1][1][2] == "reconciliation_execution_fence_failed"

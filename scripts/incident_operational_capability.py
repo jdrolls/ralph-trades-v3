@@ -330,20 +330,28 @@ class PostgresDurableIntentStore:
     the SECURITY DEFINER routine from the production capability migration.
     """
 
-    def __init__(self, connection: Any):
-        if connection is None or not callable(getattr(connection, "cursor", None)):
-            raise TypeError("a DB-API connection is required")
-        self._connection = connection
+    def __init__(self, capability_connection: Any, *, executor_connection: Any):
+        if (capability_connection is None
+                or not callable(getattr(capability_connection, "cursor", None))
+                or executor_connection is None
+                or not callable(getattr(executor_connection, "cursor", None))):
+            raise TypeError("separate capability and executor DB-API connections are required")
+        if capability_connection is executor_connection:
+            raise ValueError("capability and executor connections must be distinct")
+        self._capability_connection = capability_connection
+        self._executor_connection = executor_connection
 
-    def _call(self, sql: str, params: tuple[Any, ...], *, decode_json: bool = False) -> Any:
-        cursor = self._connection.cursor()
+    def _call(self, sql: str, params: tuple[Any, ...], *, decode_json: bool = False,
+              executor: bool = False) -> Any:
+        connection = self._executor_connection if executor else self._capability_connection
+        cursor = connection.cursor()
         try:
             cursor.execute(sql, params)
             row = cursor.fetchone()
-            self._connection.commit()
+            connection.commit()
         except Exception:
             try:
-                self._connection.rollback()
+                connection.rollback()
             finally:
                 cursor.close()
             raise
@@ -373,6 +381,11 @@ class PostgresDurableIntentStore:
             return None
         keys = payload.get("completed_step_idempotency_keys")
         verified_at = payload.get("verified_at")
+        if isinstance(verified_at, str):
+            try:
+                verified_at = datetime.fromisoformat(verified_at.replace("Z", "+00:00"))
+            except ValueError:
+                verified_at = None
         evidence_id = payload.get("evidence_id")
         if (not isinstance(evidence_id, str) or not evidence_id
                 or not isinstance(keys, list)
@@ -469,6 +482,7 @@ class PostgresDurableIntentStore:
             (receipt.receipt_id, intent.intent_id, claim_id, intent.owner_id,
              "success" if receipt.result is CapabilityResult.SUCCESS else "unknown",
              receipt.detail, json.dumps(observation, separators=(",", ":")) if observation is not None else None),
+            executor=True,
         )
         return type(result) is bool and result
 
