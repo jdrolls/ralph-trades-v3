@@ -1641,6 +1641,11 @@ class StrategyExecutor:
         # dispatch (execute_signal) is batched, so behavior is identical except
         # that the N webhook round-trips overlap instead of laying end-to-end.
         self.concurrent_dispatch = concurrent_dispatch
+        # #1616: all provider entries use a dedicated producer connection. The
+        # adapter connects lazily, so startup does not silently fall back to the
+        # broad application DB role. Exits and protective orders never call it.
+        from src.live.maintenance_admission import EntryAdmissionGate
+        self._entry_admission_gate = EntryAdmissionGate()
 
         # Broker clients — initialize based on selected broker
         if self.broker == "crosstrade":
@@ -5105,6 +5110,15 @@ class StrategyExecutor:
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
+                from src.live.maintenance_admission import MaintenanceAdmissionDenied
+                try:
+                    entry_admission = await asyncio.to_thread(self._entry_admission_gate.acquire)
+                except MaintenanceAdmissionDenied:
+                    log.warning("nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s", strategy.id, instrument)
+                    return
+                except Exception as exc:
+                    log.critical("nt_entry_admission_unavailable: strategy_id=%s instrument=%s error=%s", strategy.id, instrument, type(exc).__name__)
+                    return
                 # Persist the entry gate BEFORE the fire-and-forget webhook.
                 # A process crash after an accepted send must restart into a
                 # quarantined seat rather than treat the broker outcome as flat.
@@ -5155,6 +5169,18 @@ class StrategyExecutor:
                         )
                         execution_ledger.resolve_live_order(shadow_intent, None)
                     raise
+                if getattr(result, "status", "") in ("Sent", "Rejected"):
+                    try:
+                        await asyncio.to_thread(
+                            self._entry_admission_gate.finish,
+                            entry_admission,
+                            "confirmed" if getattr(result, "status", "") == "Sent" else "rejected",
+                        )
+                    except Exception as exc:
+                        log.critical(
+                            "nt_entry_admission_completion_failed: strategy_id=%s error=%s",
+                            strategy.id, type(exc).__name__,
+                        )
                 if execution_ledger is not None and shadow_intent is not None:
                     execution_ledger.record_transport(
                         shadow_intent,
@@ -5162,7 +5188,34 @@ class StrategyExecutor:
                         error=getattr(result, "error", None),
                     )
             else:
+                from src.live.maintenance_admission import MaintenanceAdmissionDenied
+                try:
+                    entry_admission = await asyncio.to_thread(self._entry_admission_gate.acquire)
+                except MaintenanceAdmissionDenied:
+                    log.warning(
+                        "nt_maintenance_hold_entry_denied: strategy_id=%s instrument=%s",
+                        strategy.id, instrument,
+                    )
+                    return
+                except Exception as exc:
+                    log.critical(
+                        "nt_entry_admission_unavailable: strategy_id=%s instrument=%s error=%s",
+                        strategy.id, instrument, type(exc).__name__,
+                    )
+                    return
                 result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
+                if getattr(result, "status", "") in ("Sent", "Rejected"):
+                    try:
+                        await asyncio.to_thread(
+                            self._entry_admission_gate.finish,
+                            entry_admission,
+                            "confirmed" if getattr(result, "status", "") == "Sent" else "rejected",
+                        )
+                    except Exception as exc:
+                        log.critical(
+                            "nt_entry_admission_completion_failed: strategy_id=%s error=%s",
+                            strategy.id, type(exc).__name__,
+                        )
 
             if getattr(result, "status", "") != "Rejected":
                 break
