@@ -343,9 +343,18 @@ def evaluate_checks(
     freshness_ok = controller_fresh and producer_fresh
 
     ledger = database.get("ledger") if isinstance(database.get("ledger"), dict) else {}
-    planned = int(ledger.get("planned_count") or 0)
-    applied = int(ledger.get("applied_count") or 0)
-    ledger_ok = bool(plan.get("id")) and planned == applied
+    planned = ledger.get("planned_count")
+    applied = ledger.get("applied_count")
+    counts_valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                       for value in (planned, applied))
+    mode = plan.get("mode")
+    # Observe plans contain proposals, never an obligation to execute them.
+    # A write in observe mode is still an invariant violation, even when its
+    # count happens to equal the number of proposed actions.
+    expected_applied = 0 if mode == "observe" else planned
+    ledger_ok = (bool(plan.get("id")) and counts_valid
+                 and mode in {"observe", "bounded_write", "campaign"}
+                 and applied == expected_applied)
 
     accounts = database.get("accounts") if isinstance(database.get("accounts"), dict) else {}
     expected = accounts.get("ralph_names") if isinstance(accounts.get("ralph_names"), list) else []
@@ -500,7 +509,8 @@ def evaluate_checks(
          "evidence": {"plan_id": plan.get("id"), "controller_input_as_of": plan.get("input_as_of"),
                       "expected_producers": sorted(EXPECTED_PRODUCERS), "producers": freshness}},
         {"id": "allocator_planned_writes_equal_applied_writes", "blocking": True, "ok": ledger_ok,
-         "evidence": {"plan_id": plan.get("id"), "planned_count": planned, "applied_count": applied}},
+         "evidence": {"plan_id": plan.get("id"), "mode": mode, "planned_count": planned,
+                      "expected_applied_count": expected_applied, "applied_count": applied}},
         {"id": "nt_crosstrade_ralph_account_namespace_reconciled", "blocking": True, "ok": accounts_ok,
          "evidence": {"ralph_expected_count": len(set(expected)), "ralph": ralph, "crosstrade": crosstrade, "nt": nt}},
         {"id": "canary_expected_commit_and_canary_first_verified", "blocking": True, "ok": deploy_ok,
@@ -703,7 +713,7 @@ def database_connection(kind: str) -> tuple[dict[str, str], list[str]]:
 def read_database_payload() -> dict[str, Any]:
     query = r"""
 WITH latest_plan AS (
-  SELECT id,input_as_of,generated_at FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1
+  SELECT id,mode,input_as_of,generated_at FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 1
 ), mutation_actions AS (
   SELECT a.* FROM evidence_velocity_actions a JOIN latest_plan p ON p.id=a.plan_id
   WHERE a.disposition IN ('release_certified','replace_candidate')
@@ -756,7 +766,7 @@ WITH latest_plan AS (
   WHERE e.event_type IN ('certified', 'recertified') AND e.resulting_lifecycle = 'certified'
 )
 SELECT jsonb_build_object(
-  'plan', COALESCE((SELECT jsonb_build_object('id',id,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
+  'plan', COALESCE((SELECT jsonb_build_object('id',id,'mode',mode,'input_as_of',input_as_of,'generated_at',generated_at) FROM latest_plan), '{}'::jsonb),
   'freshness', COALESCE((SELECT jsonb_agg(jsonb_build_object('producer',f.producer,'observed_at',f.observed_at,'is_fresh',f.is_fresh,'blockers',f.blockers) ORDER BY f.producer)
     FROM evidence_velocity_producer_freshness f JOIN latest_plan p ON p.id=f.plan_id), '[]'::jsonb),
   'ledger', jsonb_build_object('planned_count',COALESCE((SELECT count(*) FROM mutation_actions),0),
