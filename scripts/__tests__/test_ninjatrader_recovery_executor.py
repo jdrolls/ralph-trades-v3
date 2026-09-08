@@ -277,6 +277,7 @@ def test_native_terminate_rechecks_image_and_start_identity_before_kill(monkeypa
 @pytest.mark.parametrize("kwargs, message", [
     ({"image": r"C:\Windows\System32\not-nt.exe"}, "approved NinjaTrader"),
     ({"started": datetime(2026, 9, 8, 19, 59, tzinfo=timezone.utc)}, "identity changed"),
+    ({"started": datetime(2026, 9, 8, 20, 0, 0, 500000, tzinfo=timezone.utc)}, "identity changed"),
 ])
 def test_native_terminate_rejects_wrong_target_before_terminate(monkeypatch, kwargs, message):
     kernel32 = FakeKernel32(**kwargs)

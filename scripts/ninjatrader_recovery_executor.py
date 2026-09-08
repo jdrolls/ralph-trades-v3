@@ -170,8 +170,17 @@ class WindowsNinjaTraderPlatform:
             ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
             epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
             expected = expected_started_at.astimezone(timezone.utc)
-            expected_ticks = int((expected - epoch).total_seconds() * 10_000_000)
-            if abs(ticks - expected_ticks) > 10_000_000:
+            delta = expected - epoch
+            expected_ticks = (
+                delta.days * 86400 * 10_000_000
+                + delta.seconds * 10_000_000
+                + delta.microseconds * 10
+            )
+            # Python datetimes carry microseconds; FILETIME carries 100ns.
+            # Compare only the representable microsecond prefix.  A one-second
+            # tolerance would authorize a different process instance after a
+            # fast PID reuse and is therefore forbidden.
+            if ticks // 10 != expected_ticks // 10:
                 raise OperationalExecutorError("NinjaTrader process identity changed before termination")
             kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
             kernel.TerminateProcess.restype = wintypes.BOOL
