@@ -219,6 +219,7 @@ BEGIN
          OR (r.raw_results->'v5'->'simulation_contract'->'evaluation_expiry'->>'days')::integer IS DISTINCT FROM 30
          OR r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'version' IS DISTINCT FROM 'apex-pa-qualifying-day-v1'
          OR (r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'days')::integer <= 0
+         OR (r.raw_results->'v5'->'simulation_contract'->'payout_qualifying_rule'->>'minimum_profit')::double precision < 0
          ))
       OR (cl.firm <> 'apex' AND (
          wfs.score_version IS DISTINCT FROM 8
