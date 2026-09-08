@@ -50,6 +50,54 @@ from src.core.honest_floor import (
     DEFAULT_MIN_FRESH_SCORE,
 )
 
+UNSCORED_SCORE_VERSION = 0
+
+
+def _invalidate_firm_score(
+    db, winner_id: str, firm: str, account_size: int, error: str, duration_ms: int,
+) -> None:
+    """Persist a fail-closed result so a prior valid score cannot survive failure."""
+    db.execute(text("""
+        INSERT INTO winner_firm_scores
+            (winner_id, firm, account_size, contract_compatible,
+             error_message, score_version, scoring_duration_ms, scored_at)
+        VALUES
+            (:wid, :firm, :acct, false, :err, :ver, :dur, NOW())
+        ON CONFLICT (winner_id, firm, account_size)
+        DO UPDATE SET
+            eval_pass_rate = NULL,
+            eval_avg_days = NULL,
+            eval_score = NULL,
+            pa_survival_rate = NULL,
+            pa_avg_cycles = NULL,
+            pa_avg_extracted = NULL,
+            pa_score = NULL,
+            pa_consistency_violation_rate = NULL,
+            contract_compatible = false,
+            data_end_timestamp = NULL,
+            score_version = EXCLUDED.score_version,
+            error_message = EXCLUDED.error_message,
+            scoring_duration_ms = EXCLUDED.scoring_duration_ms,
+            session_calendar_id = NULL,
+            session_calendar_version = NULL,
+            simulation_contract_version = NULL,
+            entry_window_version = NULL,
+            early_closes_version = NULL,
+            evaluation_expiry_version = NULL,
+            evaluation_expiry_days = NULL,
+            payout_qualifying_rule_version = NULL,
+            payout_qualifying_days = NULL,
+            payout_min_day_profit = NULL,
+            scored_at = NOW()
+    """), {
+        "wid": winner_id,
+        "firm": firm,
+        "acct": account_size,
+        "err": str(error)[:500],
+        "ver": UNSCORED_SCORE_VERSION,
+        "dur": duration_ms,
+    })
+
 
 def _demote_stale_losers(db, firms_to_score, args) -> int:
     """Remove winner_firm_scores rows for winners that now FAIL the honest floor.
@@ -316,6 +364,13 @@ def main():
                 except Exception as e:
                     print(f"  {firm}: ERROR - {e}")
                     summary[firm]["errors"] += 1
+                    if not args.dry_run:
+                        try:
+                            _invalidate_firm_score(
+                                db, wid, firm, args.account_size, e, int((time.time() - t0) * 1000)
+                            )
+                        except Exception as invalidate_error:
+                            print(f"    DB failure invalidation failed: {invalidate_error}")
                     continue
 
                 elapsed = time.time() - t0
@@ -323,6 +378,13 @@ def main():
                 if result.get("error"):
                     print(f"  {firm}: ERROR - {result['error']} ({elapsed:.1f}s)")
                     summary[firm]["errors"] += 1
+                    if not args.dry_run:
+                        try:
+                            _invalidate_firm_score(
+                                db, wid, firm, args.account_size, result["error"], int(elapsed * 1000)
+                            )
+                        except Exception as invalidate_error:
+                            print(f"    DB failure invalidation failed: {invalidate_error}")
                     continue
 
                 summary[firm]["scored"] += 1

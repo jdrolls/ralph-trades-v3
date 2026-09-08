@@ -280,6 +280,41 @@ def test_simulation_wrappers_reject_unverified_path_metadata(column, value):
     assert run_pa_sim_firm(trades, "NQ.v.0", TRADEIFY_SELECT_ACCOUNTS[50000])["equity_path_verified"] is False
 
 
+def test_firm_wrappers_apply_complete_follow_up_horizons(monkeypatch):
+    trades = make_verified_trades([500.0] * 120)
+    captured = {}
+
+    def fake_eval_kernel(*args):
+        captured["eval_follow_up_days"] = args[-1]
+        count = len(args[3])
+        return np.ones(count), np.ones(count), np.zeros(count)
+
+    def fake_pa_kernel(*args):
+        captured["pa_follow_up_days"] = args[-1]
+        count = len(args[3])
+        return (
+            np.ones(count), np.ones(count), np.ones(count), np.zeros(count)
+        )
+
+    monkeypatch.setattr(firm_configs, "run_equity_path_eval_batch", fake_eval_kernel)
+    monkeypatch.setattr(firm_configs, "run_equity_path_pa_batch", fake_pa_kernel)
+
+    eval_result = run_eval_sim_firm(
+        trades, "NQ.v.0", TRADEIFY_SELECT_ACCOUNTS[50000], lookback_days=90
+    )
+    pa_result = run_pa_sim_firm(
+        trades, "NQ.v.0", TRADEIFY_SELECT_ACCOUNTS[50000], lookback_days=90
+    )
+
+    assert captured == {"eval_follow_up_days": 30, "pa_follow_up_days": 90}
+    assert eval_result["complete_count"] > 0
+    assert eval_result["censored_count"] > 0
+    assert eval_result["pass_rate"] == 1.0
+    assert pa_result["complete_count"] > 0
+    assert pa_result["censored_count"] > 0
+    assert pa_result["survival_rate"] == 1.0
+
+
 def test_path_array_boundary_rejects_unsigned_wraparound_and_bad_shapes():
     profits = np.array([100.0, 100.0], dtype=np.float64)
     mae = np.zeros(2, dtype=np.float64)

@@ -31,6 +31,8 @@ from src.core.apex import (
     ApexAccountConfig,
     APEX_V4_ACCOUNTS,
     APEX_EVAL_ACCESS_DAYS,
+    _bounded_start_indices,
+    _horizon_result,
     run_eval_sim_batch,
     run_pa_sim_batch,
     run_equity_path_eval_batch,
@@ -863,7 +865,11 @@ def run_eval_sim_firm(
     Returns dict matching _run_eval_simulation output format.
     """
     if trades_df is None or trades_df.empty or len(trades_df) < 10:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False, "equity_path_verified": False}
+        return {
+            "pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False,
+            "equity_path_verified": False,
+            **_horizon_result(0, APEX_EVAL_ACCESS_DAYS),
+        }
 
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
@@ -880,11 +886,24 @@ def run_eval_sim_firm(
     sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
 
     if sim_data.empty:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False,
+            **_horizon_result(0, APEX_EVAL_ACCESS_DAYS),
+        }
 
     unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
     if len(unique_dates) == 0:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {
+            "pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False,
+            **_horizon_result(0, APEX_EVAL_ACCESS_DAYS),
+        }
+
+    start_indices, censored_count, complete_mask = _bounded_start_indices(
+        sim_data["DateInt"].values.astype(np.int64),
+        unique_dates.astype(np.int64),
+        int(sim_data["DateInt"].max()),
+        APEX_EVAL_ACCESS_DAYS,
+    )
 
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
@@ -892,11 +911,11 @@ def run_eval_sim_firm(
     transaction_costs = _transaction_costs_for_eval(sim_data)
     path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
     if not paths_verified or transaction_costs is None:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False, "equity_path_verified": False}
-
-    start_indices = np.array(
-        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
-    )
+        return {
+            "pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False,
+            "equity_path_verified": False,
+            **_horizon_result(censored_count, APEX_EVAL_ACCESS_DAYS),
+        }
 
     dd_type = 0 if firm_config.drawdown_type == "intraday" else 1
 
@@ -910,6 +929,7 @@ def run_eval_sim_firm(
         transaction_costs,
         path_values,
         path_offsets,
+        APEX_EVAL_ACCESS_DAYS,
     )
 
     # Post-check: eval consistency rule (e.g., Tradeify 40%)
@@ -920,13 +940,13 @@ def run_eval_sim_firm(
             firm_config.eval_consistency_threshold,
         )
 
-    passes = int(np.sum(successes))
-    count = len(unique_dates)
+    passes = int(np.sum(successes[complete_mask]))
+    count = int(np.sum(complete_mask))
     pass_rate = passes / count if count > 0 else 0.0
 
     avg_days = 0.0
     if passes > 0:
-        passed_mask = successes > 0
+        passed_mask = (successes > 0) & complete_mask
         avg_days = float(np.mean(durations[passed_mask]))
 
     return {
@@ -934,6 +954,10 @@ def run_eval_sim_firm(
         "avg_days_to_pass": avg_days,
         "passes_eval": pass_rate >= 0.50,
         "equity_path_verified": True,
+        "observation_days": APEX_EVAL_ACCESS_DAYS,
+        "complete_count": count,
+        "censored_count": censored_count,
+        "expiry_days": APEX_EVAL_ACCESS_DAYS,
     }
 
 
@@ -961,6 +985,7 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0,
+            **_horizon_result(0, lookback_days),
         }
 
     df = trades_df.copy()
@@ -982,6 +1007,7 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0,
+            **_horizon_result(0, lookback_days),
         }
 
     unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
@@ -990,7 +1016,15 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0,
+            **_horizon_result(0, lookback_days),
         }
+
+    start_indices, censored_count, complete_mask = _bounded_start_indices(
+        sim_data["DateInt"].values.astype(np.int64),
+        unique_dates.astype(np.int64),
+        int(sim_data["DateInt"].max()),
+        lookback_days,
+    )
 
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
@@ -1002,11 +1036,8 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            **_horizon_result(censored_count, lookback_days),
         }
-
-    start_indices = np.array(
-        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
-    )
 
     # Contract scaling ratios
     pa_max = firm_config.pa_max_contracts
@@ -1042,15 +1073,16 @@ def run_pa_sim_firm(
         transaction_costs,
         path_values,
         path_offsets,
+        lookback_days,
     )
 
-    count = len(unique_dates)
-    survival_rate = float(np.sum(survived_arr)) / count if count > 0 else 0.0
-    avg_cycles = float(np.mean(cycles_arr))
-    avg_extracted = float(np.mean(extracted_arr))
+    count = int(np.sum(complete_mask))
+    survival_rate = float(np.sum(survived_arr[complete_mask])) / count if count > 0 else 0.0
+    avg_cycles = float(np.mean(cycles_arr[complete_mask])) if count > 0 else 0.0
+    avg_extracted = float(np.mean(extracted_arr[complete_mask])) if count > 0 else 0.0
 
-    total_violations = float(np.sum(violations_arr))
-    total_cycles_attempted = float(np.sum(cycles_arr)) + total_violations
+    total_violations = float(np.sum(violations_arr[complete_mask]))
+    total_cycles_attempted = float(np.sum(cycles_arr[complete_mask])) + total_violations
     violation_rate = (
         total_violations / total_cycles_attempted
         if total_cycles_attempted > 0
@@ -1070,6 +1102,9 @@ def run_pa_sim_firm(
         "consistency_violation_rate": violation_rate,
         "pa_score": pa_score,
         "equity_path_verified": True,
+        "observation_days": lookback_days,
+        "complete_count": count,
+        "censored_count": censored_count,
     }
 
 
