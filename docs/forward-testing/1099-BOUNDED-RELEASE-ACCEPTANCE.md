@@ -47,7 +47,8 @@ capacity verdict is retained in the activation transition evidence.
 
    `--local-owner` runs as root and opens its database connection with the postgres
    peer identity, then restores the root identity to read system journal evidence.
-   The existing engine environment supplies read-only shadow/broker client access;
+   The shadow check pins the same database/cluster; the existing engine environment
+   supplies credentials for read-only broker queries;
    no secret values are logged. Supply `BUN_BIN` when Bun is not on PATH.
 4. `--execute` commits exactly one release. Stage 3 is enabled and disabled inside
    that **same transaction**, using normal activation/pause/lease functions and

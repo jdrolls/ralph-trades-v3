@@ -216,14 +216,7 @@ def rollback(conn, plan, key):
             return {'result':dict(r),'audit':audit(cur),'inventory':inventory(cur)}
 
 
-def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--source-plan',type=int,required=True);p.add_argument('--seat',type=int,required=True)
-    p.add_argument('--source-hash',required=True);p.add_argument('--expected-cluster',required=True)
-    p.add_argument('--expected-database',default='ralph');p.add_argument('--actor',required=True);p.add_argument('--execute',action='store_true')
-    p.add_argument('--local-owner',action='store_true');p.add_argument('--recover-plan',type=int)
-    args=p.parse_args()
-    if not args.actor.strip():raise RuntimeError('actor required')
+def connect_owner(args):
     if args.local_owner:
         uid=os.geteuid()
         if uid!=0:raise RuntimeError('--local-owner requires root')
@@ -237,6 +230,47 @@ def main():
         with conn,conn.cursor() as cur:
             identity=query(cur,"SELECT current_database() database,current_user=pg_get_userbyid(datdba) owner,(pg_control_system()).system_identifier::text cluster FROM pg_database WHERE datname=current_database()")
             if not identity['owner'] or identity['cluster']!=args.expected_cluster or identity['database']!=args.expected_database:raise RuntimeError('owner/cluster identity mismatch')
+    except BaseException:
+        conn.close();raise
+    return conn
+
+
+def verify_shadow(args):
+    env=os.environ.copy()
+    env.update(DRILL_LOCAL_OWNER='1' if args.local_owner else '0',
+        DRILL_EXPECTED_CLUSTER=args.expected_cluster,DRILL_EXPECTED_DATABASE=args.expected_database)
+    code="""
+      import postgres from './api/node_modules/postgres/src/index.js';
+      import {loadPersistedPlans,loadRthSessionDates,evaluateShadowGate} from './scripts/evidence_velocity_shadow_gate.ts';
+      const sql=process.env.DRILL_LOCAL_OWNER==='1'
+        ? postgres({host:'/var/run/postgresql',username:'postgres',database:'ralph',max:1})
+        : postgres(process.env.DATABASE_URL,{max:1});
+      try {
+        const [identity]=await sql`SELECT current_database() db,(pg_control_system()).system_identifier::text cluster`;
+        if(identity.db!==process.env.DRILL_EXPECTED_DATABASE || identity.cluster!==process.env.DRILL_EXPECTED_CLUSTER) throw Error('shadow database identity mismatch');
+        const now=new Date().toISOString();
+        const gate=evaluateShadowGate(await loadPersistedPlans(sql,now,30),await loadRthSessionDates(sql,now,30),now);
+        if(!gate.gate_met) throw Error('shadow gate not met');
+        console.log(JSON.stringify({gate_met:gate.gate_met,clean_sessions:gate.clean_sessions,required_sessions:gate.required_sessions}));
+      } finally {await sql.end();}
+    """
+    kwargs={'user':'postgres','group':'postgres','extra_groups':[]} if args.local_owner else {}
+    r=subprocess.run([os.environ.get('BUN_BIN','bun'),'-e',code],cwd=ROOT,env=env,
+        check=True,capture_output=True,text=True,timeout=60,**kwargs)
+    return json.loads(r.stdout)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--source-plan',type=int,required=True);p.add_argument('--seat',type=int,required=True)
+    p.add_argument('--source-hash',required=True);p.add_argument('--expected-cluster',required=True)
+    p.add_argument('--expected-database',default='ralph');p.add_argument('--actor',required=True);p.add_argument('--execute',action='store_true')
+    p.add_argument('--local-owner',action='store_true');p.add_argument('--recover-plan',type=int)
+    args=p.parse_args()
+    if not args.actor.strip():raise RuntimeError('actor required')
+    conn=connect_owner(args)
+    try:
+        with conn,conn.cursor() as cur:
             if args.recover_plan:
                 recovered=query(cur,"""SELECT a.action_key FROM evidence_velocity_plans p
                     JOIN evidence_velocity_plans s ON s.id=(p.body->'operator_release_drill'->>'source_plan_id')::bigint
@@ -252,8 +286,7 @@ def main():
         load_dotenv(ROOT/'engine'/'.env')
         flat=asyncio.run(broker_flat(row['account']))
         # Existing deterministic shadow evaluator; a live run requires its real evidence.
-        env=os.environ.copy()
-        subprocess.run([os.environ.get('BUN_BIN','bun'),'scripts/evidence_velocity_shadow_gate.ts','--assert'],cwd=ROOT,env=env,check=True,stdout=subprocess.DEVNULL,timeout=60)
+        shadow=verify_shadow(args)
         if not args.execute:
             print(json.dumps({'preflight':'passed','seat':args.seat,'broker':flat,'scope':'one-seat release/restore; zero new orders'}));return
         run_id=str(uuid.uuid4());proof=None;error=None
@@ -266,7 +299,9 @@ def main():
         except BaseException as exc:error=exc
         finally:
             # Resolve even an ambiguous COMMIT acknowledgement by its unique run ID.
-            conn.rollback()
+            try:conn.rollback()
+            except psycopg2.Error:
+                conn.close();conn=connect_owner(args)
             with conn,conn.cursor() as cur:
                 actual=query(cur,"SELECT id FROM evidence_velocity_plans WHERE body->'operator_release_drill'->>'run_id'=%s",(run_id,))
             if actual:
@@ -278,6 +313,7 @@ def main():
                     proof['restored']=restoration;proof['executor_restored']=restored
         if error:raise error
         if not proof or proof['restored']['inventory']!=proof['baseline_inventory']:raise RuntimeError('inventory restoration mismatch')
+        proof['shadow']=shadow
         proof['broker_restored']=asyncio.run(broker_flat(row['account']))
         with conn,conn.cursor() as cur:
             cur.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(proof)))

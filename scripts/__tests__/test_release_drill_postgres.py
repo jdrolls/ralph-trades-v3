@@ -70,6 +70,9 @@ def test_real_release_rollback_and_owner_evidence(db):
         restored=d.rollback(conn,proof['plan_id'],proof['action_key'])
         assert restored['inventory']==proof['baseline_inventory']
         proof.update(restored=restored,executor_removed=['strategy_change_detected: added=none removed=[1]','strategies_reloaded: total=8'],executor_restored=['strategy_change_detected: added=[1] removed=none','strategies_reloaded: total=9'],broker_after_release={'account':'SimRalph-1','positions':0,'working_orders':0},broker_restored={'account':'SimRalph-1','positions':0,'working_orders':0})
+        malformed={**proof,'executor_removed':[None,None],'executor_restored':[None,None]}
+        with pytest.raises(psycopg2.Error):
+            with conn,conn.cursor() as c:c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(malformed)))
         with conn,conn.cursor() as c:c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(proof)))
         with observer,observer.cursor() as c:
             assert d.query(c,'SELECT count(*) n FROM evidence_velocity_daily_plans WHERE id=%s',(proof['plan_id'],))['n']==0
