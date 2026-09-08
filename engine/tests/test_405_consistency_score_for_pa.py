@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -21,6 +22,10 @@ def _synthetic_winning_trades(daily_profit: float, huge_day_profit: float = 0.0)
                     "CloseTime": date + pd.Timedelta(hours=hour),
                     "Profit": profit / 2.0,
                     "MAE": 0.0,
+                    "TransactionCost": 1.77,
+                    "EquityPath": np.asarray([-1.77, profit / 2.0], dtype=np.float64),
+                    "EquityPathVersion": 1,
+                    "EquityPathAmbiguous": False,
                 }
             )
     return pd.DataFrame(rows)
@@ -86,6 +91,10 @@ def test_firm_threshold_parameterizes_score():
     assert score_for_pa(_score_input(bulenox_result)) < score_for_pa(
         _score_input(no_rule_result)
     )
+    path_missing_result = run_pa_sim_firm(
+        df.drop(columns=["EquityPath"]), "SI", bulenox_cfg, strategy_contracts=1.0
+    )
+    assert path_missing_result["equity_path_verified"] is False
 
 
 def test_qualifying_day_gate():

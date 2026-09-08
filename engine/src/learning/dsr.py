@@ -10,12 +10,16 @@ Backtest Overfitting, and Non-Normality" by Marcos Lopez de Prado (2014)
 V3.4 Update: Added apply_dsr_confidence() for continuous scoring.
 """
 
+from dataclasses import dataclass
+from numbers import Real
+from typing import Optional
+
 import numpy as np
 from scipy import stats
-from typing import Optional
-from dataclasses import dataclass
 
 import structlog
+
+from src.core.session_metrics import MINIMUM_DSR_OBSERVATIONS
 
 log = structlog.get_logger()
 
@@ -31,6 +35,9 @@ def apply_dsr_confidence(
     observed_sharpe: float,
     sharpe_std: float = 1.0,
     n_observations: int = 252,
+    *,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
 ) -> float:
     """
     Apply DSR as a confidence multiplier instead of a rejection gate.
@@ -49,17 +56,23 @@ def apply_dsr_confidence(
     Returns:
         DSR-adjusted score (raw_score * confidence)
     """
-    if n_trials <= 1:
-        # With only 1 trial, give benefit of the doubt
-        return raw_score
+    if not _finite_real(raw_score):
+        return 0.0
 
     # Calculate probability of skill using existing DSR function
     dsr_result = deflated_sharpe_ratio(
         observed_sharpe=observed_sharpe,
         n_trials=n_trials,
         sharpe_std=sharpe_std,
+        skewness=skewness,
+        kurtosis=kurtosis,
         n_observations=n_observations,
     )
+
+    if not dsr_result.eligible:
+        return 0.0
+    if dsr_result.n_trials <= 1:
+        return raw_score
 
     # probability_of_skill ranges 0-1
     # We use it as a confidence multiplier with floor at 0.3
@@ -86,6 +99,9 @@ def get_dsr_confidence(
     observed_sharpe: float,
     sharpe_std: float = 1.0,
     n_observations: int = 252,
+    *,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
 ) -> float:
     """
     Get the DSR confidence multiplier without applying it to a score.
@@ -101,16 +117,18 @@ def get_dsr_confidence(
     Returns:
         Confidence multiplier (0.3-1.0)
     """
-    if n_trials <= 1:
-        return 1.0
-
     dsr_result = deflated_sharpe_ratio(
         observed_sharpe=observed_sharpe,
         n_trials=n_trials,
         sharpe_std=sharpe_std,
+        skewness=skewness,
+        kurtosis=kurtosis,
         n_observations=n_observations,
     )
-
+    if not dsr_result.eligible:
+        return 0.0
+    if dsr_result.n_trials <= 1:
+        return 1.0
     return max(0.3, min(1.0, dsr_result.probability_of_skill))
 
 
@@ -124,6 +142,60 @@ class DSRResult:
     n_trials: int
     is_significant: bool
     probability_of_skill: float
+    eligible: bool = True
+
+
+def _ineligible_dsr_result() -> DSRResult:
+    return DSRResult(
+        observed_sharpe=0.0,
+        deflated_sharpe=0.0,
+        minimum_required=0.0,
+        n_trials=1,
+        is_significant=False,
+        probability_of_skill=0.0,
+        eligible=False,
+    )
+
+
+def _finite_real(value: object) -> bool:
+    return isinstance(value, Real) and not isinstance(value, (bool, np.bool_)) and np.isfinite(value)
+
+
+def _valid_dsr_inputs(
+    observed_sharpe: float,
+    n_trials: int,
+    sharpe_std: float,
+    skewness: float,
+    kurtosis: float,
+    n_observations: int,
+) -> bool:
+    if isinstance(n_trials, bool) or isinstance(n_observations, bool):
+        return False
+    if not isinstance(n_trials, (int, np.integer)) or not isinstance(n_observations, (int, np.integer)):
+        return False
+    maximum_count = np.iinfo(np.int64).max
+    if n_trials > maximum_count or n_observations > maximum_count:
+        return False
+    values = (observed_sharpe, sharpe_std, skewness, kurtosis)
+    if not all(_finite_real(value) for value in values):
+        return False
+    observed_sharpe = float(observed_sharpe)
+    sharpe_std = float(sharpe_std)
+    skewness = float(skewness)
+    kurtosis = float(kurtosis)
+    with np.errstate(over="ignore", invalid="ignore"):
+        pearson_lower_bound = skewness * skewness + 1.0
+    if not np.isfinite(pearson_lower_bound):
+        return False
+    if (
+        n_trials < 1
+        or n_observations < MINIMUM_DSR_OBSERVATIONS
+        or sharpe_std < 0.0
+        or kurtosis < 1.0
+        or kurtosis < np.nextafter(pearson_lower_bound, -np.inf)
+    ):
+        return False
+    return True
 
 
 def deflated_sharpe_ratio(
@@ -149,6 +221,21 @@ def deflated_sharpe_ratio(
     Returns:
         DSRResult with deflated metrics
     """
+    if not _valid_dsr_inputs(
+        observed_sharpe,
+        n_trials,
+        sharpe_std,
+        skewness,
+        kurtosis,
+        n_observations,
+    ):
+        return _ineligible_dsr_result()
+
+    observed_sharpe = float(observed_sharpe)
+    sharpe_std = float(sharpe_std)
+    skewness = float(skewness)
+    kurtosis = float(kurtosis)
+
     if n_trials <= 1:
         return DSRResult(
             observed_sharpe=observed_sharpe,
@@ -166,18 +253,22 @@ def deflated_sharpe_ratio(
         np.sqrt(2 * log_n)
         - (np.log(log_n) + np.log(4 * np.pi)) / (2 * np.sqrt(2 * log_n))
     )
+    if not np.isfinite(expected_max):
+        return _ineligible_dsr_result()
 
     # Standard error of Sharpe ratio
     # SE(SR) = sqrt((1 + 0.5*SR^2 - γ3*SR + (γ4-3)/4 * SR^2) / (T-1))
-    se_sharpe = np.sqrt(
-        (
+    with np.errstate(over="ignore", invalid="ignore"):
+        observed_sharpe_squared = observed_sharpe * observed_sharpe
+        variance_term = (
             1
-            + 0.5 * observed_sharpe**2
+            + 0.5 * observed_sharpe_squared
             - skewness * observed_sharpe
-            + ((kurtosis - 3) / 4) * observed_sharpe**2
-        )
-        / max(n_observations - 1, 1)
-    )
+            + ((kurtosis - 3) / 4) * observed_sharpe_squared
+        ) / (n_observations - 1)
+    if not np.isfinite(variance_term) or variance_term < 0.0:
+        return _ineligible_dsr_result()
+    se_sharpe = np.sqrt(variance_term)
 
     # Probability that observed Sharpe exceeds expected max under null
     # This is the "Probabilistic Sharpe Ratio" deflated for multiple testing
@@ -193,6 +284,8 @@ def deflated_sharpe_ratio(
     # Minimum required Sharpe for significance at 95% confidence
     min_required = expected_max + 1.645 * se_sharpe
 
+    if not all(np.isfinite(value) for value in (se_sharpe, prob_skill, deflated, min_required)):
+        return _ineligible_dsr_result()
     is_significant = observed_sharpe > min_required and prob_skill > 0.95
 
     log.debug(
@@ -216,7 +309,14 @@ def deflated_sharpe_ratio(
 
 
 def dsr_gate_verdict(
-    enabled: bool, observed_sharpe: float, cell_trials: int
+    enabled: bool,
+    observed_sharpe: float,
+    cell_trials: int,
+    *,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
+    n_observations: int = 252,
+    eligible: bool = True,
 ) -> Optional[DSRResult]:
     """Issue #833 (H7): the multiplicity REJECTION decision for a winner.
 
@@ -243,10 +343,18 @@ def dsr_gate_verdict(
     if not enabled:
         return None
 
+    if eligible is not True:
+        return _ineligible_dsr_result()
+    if isinstance(cell_trials, bool) or not isinstance(cell_trials, (int, np.integer)):
+        return _ineligible_dsr_result()
     res = deflated_sharpe_ratio(
-        observed_sharpe=observed_sharpe, n_trials=max(int(cell_trials), 1)
+        observed_sharpe=observed_sharpe,
+        n_trials=max(cell_trials, 1),
+        skewness=skewness,
+        kurtosis=kurtosis,
+        n_observations=n_observations,
     )
-    return res if res.deflated_sharpe <= 0 else None
+    return res if not res.eligible or res.deflated_sharpe <= 0 else None
 
 
 def minimum_sharpe_required(

@@ -32,6 +32,12 @@ from src.core.apex import (
     APEX_V4_ACCOUNTS,
     run_eval_sim_batch,
     run_pa_sim_batch,
+    run_equity_path_eval_batch,
+    run_equity_path_pa_batch,
+    _equity_paths_for_simulation,
+    _session_date_ordinals,
+    _transaction_costs_for_eval,
+    scale_trades_for_contract_size,
     calculate_market_edge,
     score_for_eval,
     score_for_pa,
@@ -47,7 +53,7 @@ from src.backtest.signal_align import align_signals_to_1m
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 6  # V5.2 (issue #405) — consistency-aware score_for_pa; pa_consistency_violation_rate persisted
+CURRENT_SCORE_VERSION = 7
 
 
 # ==============================================================================
@@ -829,12 +835,12 @@ def run_eval_sim_firm(
     Returns dict matching _run_eval_simulation output format.
     """
     if trades_df is None or trades_df.empty or len(trades_df) < 10:
-        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False, "equity_path_verified": False}
 
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
-    df = df.sort_values("CloseTime")
-    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+    df = df.sort_values("CloseTime", kind="stable")
+    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -853,6 +859,10 @@ def run_eval_sim_firm(
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
+    transaction_costs = _transaction_costs_for_eval(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    if not paths_verified or transaction_costs is None:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False, "equity_path_verified": False}
 
     start_indices = np.array(
         [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
@@ -860,13 +870,16 @@ def run_eval_sim_firm(
 
     dd_type = 0 if firm_config.drawdown_type == "intraday" else 1
 
-    successes, durations, _ = run_eval_sim_batch(
+    successes, durations, _ = run_equity_path_eval_batch(
         profits_arr, dates_arr, mae_arr, start_indices,
         float(firm_config.account_size),
         firm_config.profit_target,
         firm_config.trailing_drawdown,
         dd_type,
         firm_config.daily_loss_limit,
+        transaction_costs,
+        path_values,
+        path_offsets,
     )
 
     # Post-check: eval consistency rule (e.g., Tradeify 40%)
@@ -890,6 +903,7 @@ def run_eval_sim_firm(
         "pass_rate": pass_rate,
         "avg_days_to_pass": avg_days,
         "passes_eval": pass_rate >= 0.50,
+        "equity_path_verified": True,
     }
 
 
@@ -921,8 +935,8 @@ def run_pa_sim_firm(
 
     df = trades_df.copy()
     df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
-    df = df.sort_values("CloseTime")
-    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+    df = df.sort_values("CloseTime", kind="stable")
+    df["DateInt"] = _session_date_ordinals(df["CloseTime"])
 
     if "MAE" not in df.columns:
         df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
@@ -949,6 +963,14 @@ def run_pa_sim_firm(
     profits_arr = sim_data["Profit"].values.astype(np.float64)
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
+    transaction_costs = _transaction_costs_for_eval(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    if not paths_verified or transaction_costs is None:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0, "equity_path_verified": False,
+        }
 
     start_indices = np.array(
         [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
@@ -973,7 +995,7 @@ def run_pa_sim_firm(
         # No consistency rule — use 1.0 so the check never triggers
         pa_consistency = 1.0
 
-    survived_arr, cycles_arr, extracted_arr, violations_arr = run_pa_sim_batch(
+    survived_arr, cycles_arr, extracted_arr, violations_arr = run_equity_path_pa_batch(
         profits_arr, dates_arr, mae_arr, start_indices,
         float(firm_config.account_size),
         firm_config.trailing_drawdown,
@@ -985,6 +1007,9 @@ def run_pa_sim_firm(
         firm_config.payout_min_day_profit,
         dd_type,
         firm_config.daily_loss_limit,
+        transaction_costs,
+        path_values,
+        path_offsets,
     )
 
     count = len(unique_dates)
@@ -1012,6 +1037,7 @@ def run_pa_sim_firm(
         "avg_total_extracted": avg_extracted,
         "consistency_violation_rate": violation_rate,
         "pa_score": pa_score,
+        "equity_path_verified": True,
     }
 
 
@@ -1219,12 +1245,11 @@ def score_winner_for_firm(
             ),
         }
 
-    # Scale trades by contract size
     if contract_size != 1.0:
-        trades_df = trades_df.copy()
-        trades_df["Profit"] = trades_df["Profit"] * contract_size
-        if "MAE" in trades_df.columns:
-            trades_df["MAE"] = trades_df["MAE"] * contract_size
+        try:
+            trades_df = scale_trades_for_contract_size(trades_df, contract_size, instrument_id)
+        except (TypeError, ValueError) as error:
+            return {"error": f"Contract scaling: {error}"}
 
     # Run firm-specific eval simulation
     eval_result = run_eval_sim_firm(
@@ -1237,8 +1262,21 @@ def score_winner_for_firm(
         strategy_contracts=contract_size, lookback_days=90,
     )
 
+    if not eval_result.get("equity_path_verified", False) or not pa_result.get("equity_path_verified", False):
+        return {
+            "error": "Ineligible equity-path data",
+            "contract_compatible": compatible,
+            "apex_score": apex_score,
+            "winner_mode": winner_mode,
+            "data_end_timestamp": data_end_timestamp,
+        }
+
     # Compute market edge for eval scoring
-    market_edge = calculate_market_edge(trades_df)
+    market_edge = calculate_market_edge(
+        trades_df,
+        evaluated_bars=df_1m,
+        capital_denominator=float(firm_config.account_size),
+    )
     news_exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
 
     # Compute scores using the standard scoring functions
@@ -1435,14 +1473,15 @@ def score_winner_all_firms_batched(
         }
         return results
 
-    # Scale trades once by the winner's contract_size
     if contract_size != 1.0:
-        trades_df = trades_df.copy()
-        trades_df["Profit"] = trades_df["Profit"] * contract_size
-        if "MAE" in trades_df.columns:
-            trades_df["MAE"] = trades_df["MAE"] * contract_size
+        try:
+            trades_df = scale_trades_for_contract_size(trades_df, contract_size, instrument_id)
+        except (TypeError, ValueError) as error:
+            for pair in valid_pairs:
+                results[pair] = {"error": f"Contract scaling: {error}"}
+            return results
 
-    market_edge = calculate_market_edge(trades_df)
+    market_edges_by_account_size = {}
     bulenox_exposure = compute_news_exposure(trades_df, "bulenox")
 
     # Per (firm, size): check compatibility, then run eval + PA sims
@@ -1475,11 +1514,27 @@ def score_winner_all_firms_batched(
             continue
 
         try:
+            market_edge = market_edges_by_account_size.get(firm_config.account_size)
+            if market_edge is None:
+                market_edge = calculate_market_edge(
+                    trades_df,
+                    evaluated_bars=df_1m,
+                    capital_denominator=float(firm_config.account_size),
+                )
+                market_edges_by_account_size[firm_config.account_size] = market_edge
             eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
             pa_result = run_pa_sim_firm(
                 trades_df, instrument_id, firm_config,
                 strategy_contracts=contract_size, lookback_days=90,
             )
+            if not eval_result.get("equity_path_verified", False) or not pa_result.get("equity_path_verified", False):
+                results[(firm, size)] = {
+                    "error": "Ineligible equity-path data",
+                    "contract_compatible": True,
+                    "apex_score": apex_score,
+                    "winner_mode": winner_mode,
+                }
+                continue
             eval_score = score_for_eval(
                 {"pass_rate_90d": eval_result["pass_rate"],
                  "avg_days_to_pass": eval_result["avg_days_to_pass"]},
