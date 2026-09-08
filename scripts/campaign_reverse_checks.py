@@ -413,13 +413,17 @@ def evaluate_checks(
     ceiling_value = capacity.get("safe_capacity_ceiling")
     safe_capacity_ceiling = ceiling_value if isinstance(ceiling_value, int) and not isinstance(ceiling_value, bool) else None
     active_value = capacity.get("active_bench_accounts")
-    active_bench_accounts = active_value if isinstance(active_value, int) and not isinstance(active_value, bool) else 0
+    active_bench_accounts = active_value if isinstance(active_value, int) and not isinstance(active_value, bool) else None
+    occupied = capacity.get("occupied_active_bench_seats")
+    demand_valid = isinstance(occupied, int) and not isinstance(occupied, bool) and occupied >= 0
     measured_at = capacity.get("measured_at")
     if safe_capacity_ceiling is None or safe_capacity_ceiling <= 0:
         capacity_reason = "ceiling_unmeasured"
     elif not is_fresh(measured_at, now):
         capacity_reason = "ceiling_evidence_stale"
-    elif active_bench_accounts > safe_capacity_ceiling:
+    elif not demand_valid:
+        capacity_reason = "enabled_capacity_unavailable"
+    elif occupied > safe_capacity_ceiling:
         capacity_reason = "ceiling_exceeded"
     else:
         capacity_reason = "ok"
@@ -525,6 +529,7 @@ def evaluate_checks(
                       "max_age_hours": MAX_FRESHNESS_HOURS, "reason": digest_reason}},
         {"id": "configured_capacity_within_measured_safe_ceiling", "blocking": True, "ok": capacity_reason == "ok",
          "evidence": {"active_bench_accounts": active_bench_accounts, "safe_capacity_ceiling": safe_capacity_ceiling,
+                      "occupied_active_bench_seats": occupied if demand_valid else None, "demand_basis": "enabled_bench_seats",
                       "measured_at": measured_at, "max_age_hours": MAX_FRESHNESS_HOURS, "reason": capacity_reason}},
         {"id": "certificate_grants_backed_by_current_fingerprint_evidence", "blocking": True,
          "ok": certificate_reason == "ok", "evidence": certificate_evidence},
@@ -724,7 +729,10 @@ WITH latest_plan AS (
   SELECT DISTINCT ON (account_name) account_name FROM nt_account_snapshots
   WHERE account_name ~ '^SimRalph-[0-9]+$' ORDER BY account_name,received_at DESC,id DESC
 ), capacity_counts AS (
-  SELECT count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts FROM sim_accounts
+  SELECT count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts,
+    count(*) FILTER (WHERE role='bench' AND is_active AND EXISTS (
+      SELECT 1 FROM live_strategies ls WHERE ls.sim_account_id=sa.id AND ls.role='bench' AND ls.is_enabled
+    ))::int AS occupied_active_bench_seats FROM sim_accounts sa
 ), proven_ceiling AS (
   SELECT safe_capacity_ceiling, measured_at FROM campaign_safe_capacity_measurements
   WHERE verdict='proven' AND safe_capacity_ceiling IS NOT NULL
@@ -775,6 +783,7 @@ SELECT jsonb_build_object(
     'nt_names',COALESCE((SELECT jsonb_agg(account_name ORDER BY account_name) FROM nt_current),'[]'::jsonb)),
   'capacity', jsonb_build_object(
     'active_bench_accounts',(SELECT active_bench_accounts FROM capacity_counts),
+    'occupied_active_bench_seats',(SELECT occupied_active_bench_seats FROM capacity_counts),
     'safe_capacity_ceiling',(SELECT safe_capacity_ceiling FROM proven_ceiling),
     'measured_at',(SELECT measured_at FROM proven_ceiling)),
   'digest', COALESCE((SELECT jsonb_build_object(

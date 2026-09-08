@@ -395,6 +395,25 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(unproven.slo.stop_conditions).toContain('simultaneous_safe_capacity_required');
   });
 
+  test('compares measured dispatch capacity with enabled seats rather than cold inventory', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 160, active_bench_accounts: 160,
+      occupied_active_bench_seats: 90, cold_spares: 70, safe_capacity_ceiling: 90, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.capacity.cold_spares).toBe(70);
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({
+      ok: true, evidence: { active_bench_accounts: 160, occupied_active_bench_seats: 90, demand_basis: 'enabled_bench_seats' },
+    });
+  });
+
+  test.each([undefined, null, true, -1, 1.5, '2'])('fails closed on malformed enabled capacity %p', async (demand) => {
+    responses = healthyResponses({ capacity: [{ active_bench_accounts: 160, occupied_active_bench_seats: demand,
+      safe_capacity_ceiling: 90, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({
+      ok: false, evidence: { reason: 'enabled_capacity_unavailable' },
+    });
+  });
+
   test('blocks campaign scaling when active benches exceed the latest proven ceiling', async () => {
     responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 8, active_bench_accounts: 8,
       occupied_active_bench_seats: 8, cold_spares: 0, safe_capacity_ceiling: 7, measured_at: now.toISOString() }] });
