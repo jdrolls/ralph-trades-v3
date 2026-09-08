@@ -21,7 +21,7 @@ def healthy_payload(now: str):
                       ("catalog", "archetype_verifier", "seat_evidence")],
         "ledger": {"planned_count": 2, "applied_count": 2},
         "accounts": {"ralph_names": ["SimRalph-1", "SimRalph-2"], "nt_names": ["SimRalph-1", "SimRalph-2"]},
-        "capacity": {"active_bench_accounts": 2, "safe_capacity_ceiling": 3, "measured_at": now},
+        "capacity": {"active_bench_accounts": 2, "occupied_active_bench_seats": 2, "safe_capacity_ceiling": 3, "measured_at": now},
         "digest": {"trading_date": "2026-07-18", "delivered_at": now, "part_count": 1,
                    "actionable_signals": [], "actionable_new_count": 0,
                    "actionable_carried_count": 0},
@@ -464,7 +464,7 @@ def test_capacity_above_fresh_ceiling_fails_closed():
     module = load_module()
     now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
     payload = healthy_payload(now.isoformat())
-    payload["capacity"]["active_bench_accounts"] = 4
+    payload["capacity"]["occupied_active_bench_seats"] = 4
     check = next(check for check in module.evaluate_checks(
         payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion()
     ) if check["id"] == "configured_capacity_within_measured_safe_ceiling")
@@ -1372,3 +1372,26 @@ def test_the_whole_real_manifest_parses_with_no_row_rejected():
     for box in ("discovery", "live"):
         units = module.read_declared_timers(str(manifest), box)
         assert units, box
+
+
+def test_capacity_cold_spares_do_not_count_as_enabled_dispatch_load():
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["capacity"]["active_bench_accounts"] = 160
+    check = next(c for c in module.evaluate_checks(payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion())
+                 if c["id"] == "configured_capacity_within_measured_safe_ceiling")
+    assert check["ok"]
+    assert check["evidence"]["occupied_active_bench_seats"] == 2
+
+
+@pytest.mark.parametrize("demand", [None, True, -1, 1.5, "2"])
+def test_capacity_invalid_enabled_count_fails_closed(demand):
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["capacity"]["occupied_active_bench_seats"] = demand
+    check = next(c for c in module.evaluate_checks(payload, ["SimRalph-1", "SimRalph-2"], now, no_promotion())
+                 if c["id"] == "configured_capacity_within_measured_safe_ceiling")
+    assert not check["ok"]
+    assert check["evidence"]["reason"] == "enabled_capacity_unavailable"

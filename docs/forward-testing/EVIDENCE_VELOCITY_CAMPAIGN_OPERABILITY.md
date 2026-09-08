@@ -29,3 +29,19 @@ evidence, write-capable modes, applied weekend plans, and inconsistent dates fai
 closed. Weekday duplicate cycles still block, and weekend history alone cannot
 prove a trading cycle ran. Holiday handling is unchanged. This does not alter
 the separate completed-RTH three-session shadow gate or any capacity threshold.
+
+## Capacity demand and cold spares (#1100)
+
+The safe execution ceiling constrains `occupied_active_bench_seats`: distinct active
+bench accounts with an enabled bench strategy. This is the enabled-seat population
+used by the capacity sampler. `active_bench_accounts` remains the available bench
+inventory, including cold spares; the dashboard labels that inventory separately.
+Adding idle inventory neither demonstrates execution capacity nor consumes an
+execution slot. Missing/malformed enabled-seat demand fails closed. A missing,
+unproven, or stale measurement still blocks, and enabled demand above a fresh proven
+ceiling still blocks. The fill coverage threshold and concurrency bucket are unchanged.
+
+Deployment requires the independent reverse-check reader to read only
+`live_strategies(sim_account_id, role, is_enabled)` in addition to its existing source
+permissions. It receives no write permission. Grant those columns before running
+the new producer, then verify its receipt reports the same enabled demand as the API.
