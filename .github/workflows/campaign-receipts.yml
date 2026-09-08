@@ -6,6 +6,12 @@ on:
       - 'scripts/campaign_reverse_checks.py'
       - 'scripts/migrate_2026-07-18_campaign_reverse_check_results.sql'
       - 'scripts/__tests__/migrate_campaign_reverse_check_results.test.sh'
+      - 'scripts/__tests__/migrate_campaign_activation_drills.test.sh'
+      - 'scripts/migrate_2026-08-05_campaign_activation_drills.sql'
+      - 'scripts/migrate_2026-07-27_campaign_activation_controls.sql'
+      - 'scripts/campaign_activation_controls.ts'
+      - 'api/package.json'
+      - 'api/bun.lock'
       - '.github/workflows/campaign-receipts.yml'
   push:
     branches: [main, deploy/research-worker-recovery]
@@ -13,6 +19,12 @@ on:
       - 'scripts/campaign_reverse_checks.py'
       - 'scripts/migrate_2026-07-18_campaign_reverse_check_results.sql'
       - 'scripts/__tests__/migrate_campaign_reverse_check_results.test.sh'
+      - 'scripts/__tests__/migrate_campaign_activation_drills.test.sh'
+      - 'scripts/migrate_2026-08-05_campaign_activation_drills.sql'
+      - 'scripts/migrate_2026-07-27_campaign_activation_controls.sql'
+      - 'scripts/campaign_activation_controls.ts'
+      - 'api/package.json'
+      - 'api/bun.lock'
       - '.github/workflows/campaign-receipts.yml'
 
 permissions:
@@ -28,3 +40,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Verify migration and restricted producer retries
         run: bash scripts/__tests__/migrate_campaign_reverse_check_results.test.sh
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.3.6'
+      - name: Install activation CLI dependencies
+        working-directory: api
+        run: bun install --frozen-lockfile
+      - name: Make script dependencies available
+        run: ln -s api/node_modules node_modules
+      - name: Verify activation drill leases, receipts, and recovery
+        run: bash scripts/__tests__/migrate_campaign_activation_drills.test.sh
