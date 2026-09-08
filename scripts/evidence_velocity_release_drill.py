@@ -258,7 +258,9 @@ def verify_shadow(args):
         console.log(JSON.stringify({gate_met:gate.gate_met,clean_sessions:gate.clean_sessions,required_sessions:gate.required_sessions}));
       } finally {await sql.end();}
     """
-    kwargs={'user':'postgres','group':'postgres','extra_groups':[]} if args.local_owner else {}
+    # Give only this child the checkout group so it can traverse the owner's
+    # private home; PostgreSQL peer authentication still uses the postgres UID.
+    kwargs={'user':'postgres','group':os.stat(ROOT).st_gid,'extra_groups':[]} if args.local_owner else {}
     r=subprocess.run([os.environ.get('BUN_BIN','bun'),'-e',code],cwd=ROOT,env=env,
         check=True,capture_output=True,text=True,timeout=60,**kwargs)
     return json.loads(r.stdout)
