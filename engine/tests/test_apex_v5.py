@@ -45,7 +45,7 @@ def make_trades(profits, days_between=1, start_date="2025-01-01", dates=None):
         "CloseTime": dates,
         "Profit": profits,
         "MAE": [abs(p) if p < 0 else 0.0 for p in profits],
-        "EquityPath": [np.array([float(profit)], dtype=np.float64) for profit in profits],
+        "EquityPath": [np.array([0.0, float(profit)], dtype=np.float64) for profit in profits],
         "EquityPathVersion": np.ones(len(profits), dtype=np.int64),
         "EquityPathAmbiguous": np.zeros(len(profits), dtype=bool),
         "TransactionCost": np.zeros(len(profits), dtype=np.float64),

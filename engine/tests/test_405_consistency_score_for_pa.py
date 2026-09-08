@@ -23,7 +23,7 @@ def _synthetic_winning_trades(daily_profit: float, huge_day_profit: float = 0.0)
                     "Profit": profit / 2.0,
                     "MAE": 0.0,
                     "TransactionCost": 1.77,
-                    "EquityPath": np.asarray([profit / 2.0], dtype=np.float64),
+                    "EquityPath": np.asarray([-1.77, profit / 2.0], dtype=np.float64),
                     "EquityPathVersion": 1,
                     "EquityPathAmbiguous": False,
                 }

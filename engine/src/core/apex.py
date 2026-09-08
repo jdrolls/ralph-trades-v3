@@ -2076,6 +2076,29 @@ def score_for_pa(pa_result: dict) -> float:
 
 
 EQUITY_PATH_METRICS_VERSION = "equity-path-v1"
+EQUITY_PATH_FLOAT_TOLERANCE = 1e-9
+FLOAT64_MAXIMUM = np.finfo(np.float64).max
+
+
+def _finite_float64_array(values: np.ndarray) -> Optional[np.ndarray]:
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            normalized_values = values.astype(np.float64, copy=False)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not np.all(np.isfinite(normalized_values)):
+        return None
+    return normalized_values
+
+
+def _path_matches_declared_trade(path: np.ndarray, profit: float, mae: float, cost: float) -> bool:
+    if not np.isclose(path[0], -cost, rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE):
+        return False
+    if not np.isclose(path[-1], profit, rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE):
+        return False
+    if mae > FLOAT64_MAXIMUM - cost:
+        return False
+    return bool(np.min(path) <= -(mae + cost))
 
 
 def _session_date_ordinals(close_times: pd.Series) -> np.ndarray:
@@ -2100,10 +2123,10 @@ def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, n
     raw_costs = trades_df["TransactionCost"].to_numpy()
     if any(not _is_real_numeric_array(values) for values in (raw_profits, raw_maes, raw_costs)):
         return empty_values, empty_offsets, False
-    profits = raw_profits.astype(np.float64, copy=False)
-    maes = raw_maes.astype(np.float64, copy=False)
-    costs = raw_costs.astype(np.float64, copy=False)
-    if not np.all(np.isfinite(profits)) or not np.all(np.isfinite(maes)) or not np.all(np.isfinite(costs)):
+    profits = _finite_float64_array(raw_profits)
+    maes = _finite_float64_array(raw_maes)
+    costs = _finite_float64_array(raw_costs)
+    if profits is None or maes is None or costs is None:
         return empty_values, empty_offsets, False
     if np.any(maes < 0.0) or np.any(costs < 0.0):
         return empty_values, empty_offsets, False
@@ -2125,8 +2148,10 @@ def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, n
             return empty_values, empty_offsets, False
         if raw_path.ndim != 1 or len(raw_path) == 0 or raw_path.dtype.kind not in "fiu":
             return empty_values, empty_offsets, False
-        numeric_path = raw_path.astype(np.float64, copy=False)
-        if not np.all(np.isfinite(numeric_path)) or not np.isclose(numeric_path[-1], profits[row_index], rtol=0.0, atol=1e-9):
+        numeric_path = _finite_float64_array(raw_path)
+        if numeric_path is None or not _path_matches_declared_trade(
+            numeric_path, profits[row_index], maes[row_index], costs[row_index]
+        ):
             return empty_values, empty_offsets, False
         flattened_values.extend(numeric_path.tolist())
         offsets[row_index + 1] = len(flattened_values)
@@ -2238,7 +2263,14 @@ def _invalid_path_result(start_indices) -> tuple[np.ndarray, np.ndarray, np.ndar
 
 
 def _is_finite_real_scalar(value) -> bool:
-    return not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, float, np.integer, np.floating)) and bool(np.isfinite(value))
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            normalized_value = np.float64(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return bool(np.isfinite(normalized_value))
 
 
 def _is_real_numeric_array(array) -> bool:
@@ -2268,9 +2300,13 @@ def _validated_path_arrays(profits, dates, mae, start_indices, start_balance, ta
     trade_count = len(profits)
     if trade_count == 0 or len(dates) != trade_count or len(mae) != trade_count or len(transaction_costs) != trade_count or len(path_offsets) != trade_count + 1 or len(start_indices) == 0:
         return False
-    if not np.all(np.isfinite(profits)) or not np.all(np.isfinite(mae)) or not np.all(np.isfinite(transaction_costs)) or not np.all(np.isfinite(path_values)):
+    normalized_profits = _finite_float64_array(profits)
+    normalized_mae = _finite_float64_array(mae)
+    normalized_costs = _finite_float64_array(transaction_costs)
+    normalized_path_values = _finite_float64_array(path_values)
+    if normalized_profits is None or normalized_mae is None or normalized_costs is None or normalized_path_values is None:
         return False
-    if np.any(mae < 0.0) or np.any(transaction_costs < 0.0):
+    if np.any(normalized_mae < 0.0) or np.any(normalized_costs < 0.0):
         return False
     if int(dates[0]) <= 0:
         return False
@@ -2290,7 +2326,12 @@ def _validated_path_arrays(profits, dates, mae, start_indices, start_balance, ta
         path_end = int(path_offsets[trade_index + 1])
         if path_start < 0 or path_end <= path_start or path_end > len(path_values):
             return False
-        if not np.isclose(path_values[path_end - 1], profits[trade_index], rtol=0.0, atol=1e-9):
+        if not _path_matches_declared_trade(
+            normalized_path_values[path_start:path_end],
+            normalized_profits[trade_index],
+            normalized_mae[trade_index],
+            normalized_costs[trade_index],
+        ):
             return False
     return True
 
