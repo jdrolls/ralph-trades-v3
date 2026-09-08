@@ -48,16 +48,27 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _market_session_state(now: datetime) -> str:
-    """Return the repository calendar result, preserving unknown as fail-closed."""
+def _contract_session_state(contract: str, now: datetime) -> tuple[str, str]:
+    """Return exact known session state for products with an approved schedule.
+
+    ZS follows CME's published soybean schedule: Sun-Fri 19:00-07:45 CT and
+    Mon-Fri 08:30-13:20 CT. Other products remain unknown here; a global
+    maintenance envelope cannot prove their product session state.
+    """
+    if not contract.startswith("ZS "):
+        return "unknown", ""
     try:
+        from datetime import time
         from zoneinfo import ZoneInfo
-        from src.live.session import cme_globex_open
-        et = now.astimezone(ZoneInfo("America/New_York"))
-        result = cme_globex_open(et)
-    except (ImportError, ModuleNotFoundError, TypeError, ValueError, AttributeError):
-        return "unknown"
-    return "open" if type(result) is bool and result else "closed" if result is False else "unknown"
+        local = now.astimezone(ZoneInfo("America/Chicago"))
+    except (TypeError, ValueError, ModuleNotFoundError):
+        return "unknown", ""
+    weekday, wall = local.weekday(), local.time()
+    overnight = (weekday == 6 and wall >= time(19)) or (0 <= weekday <= 4 and wall < time(7, 45))
+    day = weekday <= 4 and time(8, 30) <= wall < time(13, 20)
+    if overnight or day:
+        return "open", "cme_zs_schedule_v1"
+    return "closed", "cme_zs_schedule_v1"
 
 
 def _addon_probe() -> dict[str, Any]:
@@ -135,10 +146,11 @@ def _heartbeat_evidence(connection: Any, *, now: datetime, expected_contracts: t
     for contract in expected_contracts:
         item = by_contract.get(contract, {"contract": contract, "state": "missing"})
         if item["state"] in {"missing", "stale"}:
-            session = _market_session_state(now)
-            item = dict(item, session_state=session)
-            if session == "closed":
-                item["state"] = "deferred"
+            session, schedule = _contract_session_state(contract, now)
+            if session != "unknown":
+                item = dict(item, session_state=session, session_source=schedule)
+                if session == "closed":
+                    item["state"] = "deferred"
         evidence.append(item)
     return tuple(evidence)
 
@@ -189,8 +201,11 @@ def run_preflight(*, addon: dict[str, Any], broker_reader: Any,
     if not heartbeat_rows:
         assertions["exact_feed_heartbeat"] = "unknown"
         blockers.append(Blocker("heartbeat_missing", "unknown", "no exact-contract heartbeat rows"))
-    elif all(row.get("state") in {"fresh", "deferred"} for row in heartbeat_rows):
+    elif all(row.get("state") == "fresh" for row in heartbeat_rows):
         assertions["exact_feed_heartbeat"] = "pass"
+    elif all(row.get("state") in {"fresh", "deferred"} for row in heartbeat_rows):
+        assertions["exact_feed_heartbeat"] = "deferred"
+        blockers.append(Blocker("heartbeat_deferred", "unknown", "exact product session is closed; feed freshness remains unproven"))
     else:
         assertions["exact_feed_heartbeat"] = "unknown"
         blockers.append(Blocker("heartbeat_unproven", "unknown", "one or more heartbeat rows are stale or malformed"))

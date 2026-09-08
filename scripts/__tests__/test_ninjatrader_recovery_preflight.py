@@ -10,8 +10,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS.parent / "engine"))
 
-import ninjatrader_recovery_preflight as preflight  # noqa: E402
-from ninjatrader_recovery_preflight import _heartbeat_evidence, run_preflight  # noqa: E402
+from ninjatrader_recovery_preflight import _contract_session_state, _heartbeat_evidence, run_preflight  # noqa: E402
 
 NOW = datetime(2026, 9, 8, 12, tzinfo=timezone.utc)
 
@@ -58,25 +57,17 @@ def test_heartbeat_requires_exact_contract_and_fresh_received_clock():
     assert evidence[1]["state"] == "stale"
 
 
-def test_missing_contract_is_deferred_only_when_authoritative_calendar_is_closed(monkeypatch):
-    monkeypatch.setattr(preflight, "_market_session_state", lambda now: "closed")
-    evidence = _heartbeat_evidence(Connection([]), now=NOW,
+def test_zs_closed_session_is_explicitly_deferred_but_still_blocks_readiness():
+    closed = datetime(2026, 9, 8, 20, 40, tzinfo=timezone.utc)
+    assert _contract_session_state("ZS 11-26", closed) == ("closed", "cme_zs_schedule_v1")
+    evidence = _heartbeat_evidence(Connection([]), now=closed,
                                    expected_contracts=("ZS 11-26",), max_age_seconds=60)
-    assert evidence == ({"contract": "ZS 11-26", "state": "deferred", "session_state": "closed"},)
+    assert evidence[0]["state"] == "deferred"
+    assert evidence[0]["session_source"] == "cme_zs_schedule_v1"
     result = run_preflight(addon={"assertions": {"process_loaded": "pass", "assembly_compiled": "pass"}},
                            broker_reader=Broker(), heartbeat_rows=evidence)
-    assert result["assertions"]["exact_feed_heartbeat"] == "pass"
-    assert not any(item["code"] == "heartbeat_unproven" for item in result["blockers"])
-
-
-def test_missing_contract_remains_blocked_when_calendar_is_unknown(monkeypatch):
-    monkeypatch.setattr(preflight, "_market_session_state", lambda now: "unknown")
-    evidence = _heartbeat_evidence(Connection([]), now=NOW,
-                                   expected_contracts=("ZS 11-26",), max_age_seconds=60)
-    assert evidence[0]["state"] == "missing"
-    result = run_preflight(addon={"assertions": {"process_loaded": "pass", "assembly_compiled": "pass"}},
-                           broker_reader=Broker(), heartbeat_rows=evidence)
-    assert any(item["code"] == "heartbeat_unproven" for item in result["blockers"])
+    assert result["assertions"]["exact_feed_heartbeat"] == "deferred"
+    assert any(item["code"] == "heartbeat_deferred" for item in result["blockers"])
 
 
 def test_preflight_keeps_ui_unavailable_and_broker_unknown_as_blockers():
