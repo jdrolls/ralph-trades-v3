@@ -95,9 +95,11 @@ def test_child_timeout_and_output_cap_kill_and_reap(monkeypatch):
 
 @pytest.mark.parametrize('exit_code,classification', [
     (10, 'child_identity'), (20, 'child_window'), (30, 'child_bounds'),
-    (40, 'child_walk_bound'), (41, 'child_foreign_process'),
+    (40, 'child_time_bound'), (41, 'child_foreign_process'),
     (42, 'child_repeated_element'), (43, 'child_text_bound'),
-    (44, 'child_walk_failure'), (50, 'child_output_bound'),
+    (44, 'child_walk_failure'), (45, 'child_node_bound'),
+    (46, 'child_depth_bound'), (47, 'child_pattern_bound'),
+    (50, 'child_output_bound'),
     (51, 'child_output_failure'), (1, 'child_failure'),
 ])
 def test_fixed_child_exit_codes_are_sanitized(monkeypatch,exit_code,classification):
@@ -116,8 +118,16 @@ def test_powershell_has_only_passive_uia_method_allowlist():
     # Explicit list means introducing a new UIA method requires test review.
     calls = set(re.findall(r'\$(?:root|element|child|walker)\.([A-Za-z]+)\(', source))
     assert calls == {'GetRuntimeId', 'GetSupportedPatterns', 'GetFirstChild', 'GetNextSibling'}
-    assert '$current.ProcessId -ne $ExpectedProcessId' in source
-    assert '$child.Current.ProcessId -ne $ExpectedProcessId' in source
+    assert '$cached.ProcessId -ne $ExpectedProcessId' in source
+    assert '$child.Cached.ProcessId -ne $ExpectedProcessId' in source
+    assert 'CacheRequest' in source
+    assert 'GetFirstChild($element, $cache)' in source
+    assert 'GetNextSibling($child, $cache)' in source
+    assert 'TreeScope]::Element' in source
+    assert 'CachedChildren' not in source
+    assert '$element.Current' not in source and '$child.Current' not in source
+    assert 'inspection_time_bound' in source and 'node_bound_exceeded' in source
+    assert 'depth_bound_exceeded' in source and 'pattern_bound_exceeded' in source
     assert 'Assert-Identity' in source and 'UserInteractive' in source
 
 

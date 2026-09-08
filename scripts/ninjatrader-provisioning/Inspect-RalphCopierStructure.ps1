@@ -24,6 +24,26 @@ try {
     $stage = 'window'
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
+    # Cache the bounded element snapshot properties explicitly. Cached values
+    # are a snapshot and may become stale; final root/process fences below use
+    # Current deliberately. TreeWalker methods require the CacheRequest
+    # overload; Activate alone does not cache TreeWalker results.
+    $cache = New-Object System.Windows.Automation.CacheRequest
+    $cache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+    $cache.TreeScope = [System.Windows.Automation.TreeScope]::Element
+    $cache.TreeFilter = [System.Windows.Automation.AutomationElement]::RawViewCondition
+    @([System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty,
+      [System.Windows.Automation.AutomationElement]::IsPasswordProperty,
+      [System.Windows.Automation.AutomationElement]::NameProperty,
+      [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+      [System.Windows.Automation.AutomationElement]::ClassNameProperty,
+      [System.Windows.Automation.AutomationElement]::BoundingRectangleProperty,
+      [System.Windows.Automation.AutomationElement]::IsOffscreenProperty,
+      [System.Windows.Automation.AutomationElement]::IsEnabledProperty) | ForEach-Object { $cache.Add($_) }
+    $cacheScope = $cache.Activate()
+    try {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
     if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
         $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window_identity_mismatch' }
@@ -58,41 +78,43 @@ try {
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($queue.Count -gt 0) {
-        if ($watch.Elapsed.TotalSeconds -gt 8 -or $rows.Count -ge 512) { throw 'inspection_bound_exceeded' }
+        if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
+        if ($rows.Count -ge 512) { throw 'node_bound_exceeded' }
         $item = $queue.Dequeue()
         $element = $item.element
-        $current = $element.Current
-        if ($current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
+        $cached = $element.Cached
+        if ($cached.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
         $runtimeId = [string]::Join(',', [int[]]$element.GetRuntimeId())
         if (-not $seen.Add($runtimeId)) { throw 'ambiguous_repeated_element' }
         $index = $rows.Count
         $patterns = @($element.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
         if ($patterns.Count -gt 32) { throw 'pattern_bound_exceeded' }
         $knownLabel = $null
-        if (-not $current.IsPassword -and $current.Name -cin @('Apex Copier','Apex Trade Copier','Control Center','ON','OFF')) { $knownLabel = $current.Name }
+        if (-not $cached.IsPassword -and $cached.Name -cin @('Apex Copier','Apex Trade Copier','Control Center','ON','OFF')) { $knownLabel = $cached.Name }
         $nameToken = $null; $idToken = $null; $classToken = $null
         $automationId = $null; $className = $null
-        if (-not $current.IsPassword) {
-            $nameToken = Token $current.Name
-            $idToken = Token $current.AutomationId
-            $classToken = Token $current.ClassName
-            $automationId = SafeIdentifier $current.AutomationId
-            $className = SafeIdentifier $current.ClassName
+        if (-not $cached.IsPassword) {
+            $nameToken = Token $cached.Name
+            $idToken = Token $cached.AutomationId
+            $classToken = Token $cached.ClassName
+            $automationId = SafeIdentifier $cached.AutomationId
+            $className = SafeIdentifier $cached.ClassName
         }
-        $bounds = if ([bool]$current.IsOffscreen) { $null } else { SafeBounds $current.BoundingRectangle }
+        $bounds = if ([bool]$cached.IsOffscreen) { $null } else { SafeBounds $cached.BoundingRectangle }
         $rows.Add([ordered]@{ index=$index; parent=$item.parent; depth=$item.depth;
-            process_id=$current.ProcessId; control_type=$current.ControlType.ProgrammaticName;
+            process_id=$cached.ProcessId; control_type=$cached.ControlType.ProgrammaticName;
             known_label=$knownLabel; name_token=$nameToken; automation_id_token=$idToken;
             class_token=$classToken; automation_id=$automationId; class_name=$className; bounds=$bounds;
-            password=[bool]$current.IsPassword;
-            enabled=[bool]$current.IsEnabled; offscreen=[bool]$current.IsOffscreen; patterns=$patterns })
-        $child = $walker.GetFirstChild($element)
+            password=[bool]$cached.IsPassword;
+            enabled=[bool]$cached.IsEnabled; offscreen=[bool]$cached.IsOffscreen; patterns=$patterns })
+        $child = $walker.GetFirstChild($element, $cache)
         if ($child -and $item.depth -ge 16) { throw 'depth_bound_exceeded' }
         while ($child) {
-            if ($watch.Elapsed.TotalSeconds -gt 8 -or ($queue.Count + $rows.Count) -ge 512) { throw 'inspection_bound_exceeded' }
-            if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
+            if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
+            if (($queue.Count + $rows.Count) -ge 512) { throw 'node_bound_exceeded' }
+            if ($child.Cached.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
             $queue.Enqueue(@{ element=$child; parent=$index; depth=($item.depth + 1) })
-            $child = $walker.GetNextSibling($child)
+            $child = $walker.GetNextSibling($child, $cache)
         }
     }
     Assert-Identity
@@ -107,6 +129,9 @@ try {
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
     [Console]::Out.Write($json)
     $hmac.Dispose()
+    } finally {
+        $cacheScope.Dispose()
+    }
 } catch {
     # Never print exception strings or partial UI data.
     [Console]::Error.Write('passive_inspection_failed')
@@ -116,7 +141,10 @@ try {
         'window' { 20 }
         'walk' {
             if ($failureMessage -eq 'invalid_screen_bounds') { 30 }
-            elseif ($failureMessage -in @('inspection_bound_exceeded', 'depth_bound_exceeded', 'pattern_bound_exceeded')) { 40 }
+            elseif ($failureMessage -eq 'inspection_time_bound') { 40 }
+            elseif ($failureMessage -eq 'node_bound_exceeded') { 45 }
+            elseif ($failureMessage -eq 'depth_bound_exceeded') { 46 }
+            elseif ($failureMessage -eq 'pattern_bound_exceeded') { 47 }
             elseif ($failureMessage -eq 'foreign_process_descendant') { 41 }
             elseif ($failureMessage -eq 'ambiguous_repeated_element') { 42 }
             elseif ($failureMessage -eq 'text_bound_exceeded') { 43 }
