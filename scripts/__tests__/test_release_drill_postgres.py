@@ -83,6 +83,40 @@ def test_real_release_rollback_and_owner_evidence(db):
     finally:observer.close()
 
 
+def test_atomic_release_restore_never_exposes_disabled_seat(db):
+    conn,source,port=db
+    observer=psycopg2.connect(host='127.0.0.1',port=port,user='postgres',password='fixture',dbname='ft1099_release',cursor_factory=RealDictCursor)
+    try:
+        with conn,conn.cursor() as c:
+            proof=d.apply(c,source,1,'source','fixture-atomic',str(uuid.uuid4()))
+            assert d.query(c,'SELECT is_enabled FROM live_strategies WHERE id=1')['is_enabled'] is False
+            with observer,observer.cursor() as oc:
+                assert d.query(oc,'SELECT is_enabled FROM live_strategies WHERE id=1')['is_enabled'] is True
+                assert d.query(oc,'SELECT enabled FROM campaign_activation_modes WHERE stage=3')['enabled'] is False
+            proof['restored']=d.rollback_in_transaction(c,proof['plan_id'],proof['action_key'])
+        pending=[{'id':'fixture-pending','instrument':'MGC fixture','state':'CancelPending','quantity':1,'filled':0}]
+        broker={'account':'SimRalph-1','positions':0,'working_orders':1,'pending':pending}
+        proof.update(scope='transactional-release-restore',broker_before=broker,broker_restored=broker,
+            executor_observation='no committed configuration transition',exposed_inventory_delta=0)
+        with observer,observer.cursor() as oc:
+            assert d.query(oc,'SELECT is_enabled FROM live_strategies WHERE id=1')['is_enabled'] is True
+            assert d.query(oc,'SELECT applied_at=rolled_back_at same_tx FROM evidence_velocity_applied_actions WHERE plan_id=%s',(proof['plan_id'],))['same_tx'] is True
+        for delta in [
+            {'exposed_inventory_delta':1},
+            {'broker_restored':{**broker,'pending':[]}},
+            {'broker_before':{**broker,'account':'wrong-account'}},
+            {'broker_restored':{**broker,'working_orders':0}},
+            {'broker_before':{**broker,'positions':None}},
+        ]:
+            with pytest.raises(psycopg2.Error):
+                with conn,conn.cursor() as c:
+                    c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json({**proof,**delta})))
+        with conn,conn.cursor() as c:
+            c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(proof)))
+            assert d.query(c,'SELECT count(*) n FROM evidence_velocity_daily_plans WHERE id=%s',(proof['plan_id'],))['n']==0
+    finally:observer.close()
+
+
 def test_failed_apply_rolls_back_authority_and_plan(db):
     conn,source,_=db
     with conn,conn.cursor() as c:

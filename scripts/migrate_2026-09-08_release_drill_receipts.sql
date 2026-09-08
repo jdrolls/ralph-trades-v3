@@ -1,4 +1,4 @@
--- #1099 owner-only evidence for a committed release followed by guarded rollback.
+-- #1099 owner-only evidence for an exact guarded release and rollback.
 -- No scheduled writer, grant of campaign authority, or capacity-ceiling change.
 \set ON_ERROR_STOP on
 SELECT set_config('release_drill.expected_cluster', :'expected_cluster', false);
@@ -59,6 +59,29 @@ BEGIN
  AND de.mode=en.mode AND de.previous_enabled=true AND de.new_enabled=false
  AND en.transitioned_at=de.transitioned_at AND en.actor=p.body->'operator_release_drill'->>'actor')
  THEN RAISE EXCEPTION 'transaction-local authority receipt pair absent'; END IF;
+ SELECT COALESCE(sa.broker_account_name,sa.name) INTO account_name FROM public.sim_accounts sa WHERE sa.id=a.old_sim_account_id;
+ IF NEW.evidence->>'scope'='transactional-release-restore' THEN
+  IF a.applied_at IS DISTINCT FROM a.rolled_back_at
+  OR NEW.evidence->'exposed_inventory_delta' IS DISTINCT FROM '0'::jsonb
+  OR NEW.evidence->'new_orders' IS DISTINCT FROM '0'::jsonb
+  OR NEW.evidence->>'executor_observation' IS DISTINCT FROM 'no committed configuration transition'
+  OR NEW.evidence->'broker_before'->'positions' IS DISTINCT FROM '0'::jsonb
+  OR NEW.evidence->'broker_restored'->'positions' IS DISTINCT FROM '0'::jsonb
+  OR jsonb_typeof(NEW.evidence->'broker_before'->'pending') IS DISTINCT FROM 'array'
+  OR NEW.evidence->'broker_before'->'pending' IS DISTINCT FROM NEW.evidence->'broker_restored'->'pending'
+  THEN RAISE EXCEPTION 'atomic production transaction/broker preservation proof absent'; END IF;
+  FOREACH field IN ARRAY ARRAY['broker_before','broker_restored'] LOOP
+   IF NEW.evidence->field->>'account' IS DISTINCT FROM account_name
+   OR NEW.evidence->field->'working_orders' IS DISTINCT FROM to_jsonb(jsonb_array_length(NEW.evidence->field->'pending'))
+   OR EXISTS(SELECT 1 FROM jsonb_array_elements(NEW.evidence->field->'pending') o
+     WHERE jsonb_typeof(o->'id') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(o->'instrument') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(o->'state') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(o->'quantity') IS DISTINCT FROM 'number'
+        OR jsonb_typeof(o->'filled') IS DISTINCT FROM 'number')
+   THEN RAISE EXCEPTION 'atomic broker account/order inventory proof invalid'; END IF;
+  END LOOP;
+ ELSE
  IF jsonb_typeof(NEW.evidence->'executor_removed') IS DISTINCT FROM 'array'
  OR jsonb_array_length(NEW.evidence->'executor_removed')<>2
  OR jsonb_typeof(NEW.evidence->'executor_restored') IS DISTINCT FROM 'array'
@@ -82,6 +105,7 @@ BEGIN
   OR NEW.evidence->field->>'account' IS DISTINCT FROM account_name
   THEN RAISE EXCEPTION 'broker flat/zero-working proof absent'; END IF;
  END LOOP;
+ END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER evidence_velocity_release_drill_receipt_guard BEFORE INSERT OR UPDATE OR DELETE ON evidence_velocity_release_drill_receipts
