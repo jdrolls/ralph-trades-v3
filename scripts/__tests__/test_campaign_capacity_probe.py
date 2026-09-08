@@ -54,14 +54,18 @@ def events_and_fills():
     return event,fill
 
 
+def dispatch_window():
+    stamp=datetime(2026,9,8,16,tzinfo=timezone.utc)
+    return dict(started_at=stamp-timedelta(seconds=1),completed_at=stamp+timedelta(seconds=1))
+
 def test_capacity_requires_native_correlated_entry_not_webhook_ack():
     event,fill=events_and_fills()
-    assert probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[fill])['fill_latency_ms']==50
-    for ev,fs in [([],[]),([event],[]),([event],[fill,fill]),([{**event,'order_name':'other'}],[fill]),
+    assert probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])['fill_latency_ms']==50
+    for ev,fs in [([],[]),([event],[]),([event],[fill,fill]),([{**event,'nt_time':event['nt_time']-timedelta(seconds=3)}],[fill]),
                   ([event],[{**fill,'account':'SimCT-Master'}]),([event],[{**fill,'quantity':2}]),
                   ([event],[{**fill,'nt_time':event['nt_time']+timedelta(seconds=3)}]),
                   ([event],[{**fill,'nt_time':event['nt_time']-timedelta(seconds=1)}])]:
-        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2','marker','MES 09-26',ev,fs)
+        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',ev,fs)
 
 
 def test_scope_does_not_include_other_account_or_instrument():
@@ -73,7 +77,7 @@ def test_scope_does_not_include_other_account_or_instrument():
 
 def test_native_protective_oco_and_prices_are_required():
     event,fill=events_and_fills()
-    entry=probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[fill])
+    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])
     child={**event,'order_action':'Sell','quantity':1,'nt_time':fill['nt_time'], 'oco_id':'oco'}
     tp={**child,'id':2,'order_id':'tp','order_type':'Limit','limit_price':6502.5}
     sl={**child,'id':3,'order_id':'sl','order_type':'StopMarket','stop_price':6497.5}
@@ -85,7 +89,7 @@ def test_native_protective_oco_and_prices_are_required():
     assert probe.protective_evidence(entry,'MES 09-26',[tp,sl,{**tp,'id':4,'order_state':'Filled'}])
 
 
-@pytest.mark.parametrize('fault',[None,'reject','missing_native','cleanup'])
+@pytest.mark.parametrize('fault',[None,'reject','missing_native','cleanup','lingering_position','lingering_orders'])
 def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_path,fault):
     import asyncio
     from types import SimpleNamespace
@@ -98,6 +102,7 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
     monkeypatch.setattr(probe.asyncio,'sleep',quick_sleep)
     monkeypatch.setattr(probe,'read_copier',lambda:xml())
     monkeypatch.setattr(probe,'read_roster',lambda c:cohort)
+    monkeypatch.setattr(probe,'now',lambda:dispatch_window()['started_at'])
     class Conn:
         def commit(self): pass
     def query(c,sql,params=None):
@@ -116,8 +121,12 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
     clock=Clock()
     monkeypatch.setattr(probe.asyncio,'get_running_loop',lambda:clock)
     class Client:
-        async def get_positions(self,**kw): return [dict(account='SimCT-Master',instrument='MES 09-26')]
-        async def get_orders(self,**kw): return [dict(account='SimRalph-1',instrument='GC 12-26')]
+        async def get_positions(self,**kw):
+            if fault=='lingering_position' and submitted:return [dict(account='SimRalph-1',instrument='MES SEP26',quantity=1)]
+            return [dict(account='SimCT-Master',instrument='MES 09-26')]
+        async def get_orders(self,**kw):
+            if fault=='lingering_orders' and submitted:return [dict(account='SimRalph-1',instrument='MES SEP26',quantity=1)]
+            return [dict(account='SimRalph-1',instrument='GC 12-26')]
         async def get_accounts(self): return provider
     class Trader:
         async def place_bracket(self,**kw):
@@ -141,13 +150,6 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
             longs=[f for f in fills if f['account']==a and f['side']=='Long']
             if longs: fills.append({**longs[0],'id':len(fills)+1,'side':'Short','nt_time':longs[0]['nt_time']+timedelta(seconds=1)})
             return fault!='cleanup'
-        def _build_signal(self,**kw):
-            assert kw['command']=='cancelorders' and kw['instrument']=='MES 09-26'
-            return kw
-        @property
-        def client(self): return self
-        async def send_webhook(self,signal,**kw):
-            cancelled.append(signal['account']);return {'success':True}
     report=dict(run_id='fixture',result='pending')
     async def task():
         await probe.exercise(Conn(),Client(),Trader(),cohort,'MES 09-26',report,tmp_path/'result.json')
@@ -160,7 +162,7 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
     assert set(closed)==set(submitted)
     assert all(probe.ACCOUNT.fullmatch(a) for a in closed)
     released=[p for sql,p in writes if sql.startswith('UPDATE')]
-    if fault in {'reject','missing_native','cleanup'}:assert not released
+    if fault in {'reject','missing_native','cleanup','lingering_position','lingering_orders'}:assert not released
     else:assert len(released)==1 and len(released[0]['runs'])==len(cohort)
     if fault=='reject':assert len(submitted)<=4
 
@@ -168,26 +170,12 @@ def test_exercise_faults_are_bounded_and_cannot_claim_success(monkeypatch,tmp_pa
 def test_postgres_numeric_entry_price_is_supported_and_nonfinite_is_rejected():
     from decimal import Decimal
     event,fill=events_and_fills()
-    assert probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[{**fill,'price':Decimal('6500.25')}])['price']==6500.25
+    assert probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[{**fill,'price':Decimal('6500.25')}])['price']==6500.25
     for price in [True,'6500',None,Decimal('NaN'),float('inf'),-1]:
-        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2','marker','MES 09-26',[event],[{**fill,'price':price}])
+        with pytest.raises(probe.Refusal): probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[{**fill,'price':price}])
 
 
-def test_scoped_cancel_payload_cannot_use_global_or_account_only_command():
-    import asyncio
-    class Trader:
-        def __init__(self):self.calls=[];self.client=self
-        def _build_signal(self,**kw):return kw
-        async def send_webhook(self,payload,**kw):self.calls.append(payload);return {'success':True}
-    trader=Trader()
-    assert asyncio.run(probe.cancel_probe_orders(trader,'SimRalph-2','MES 09-26'))
-    assert trader.calls==[dict(command='cancelorders',account='SimRalph-2',instrument='MES 09-26')]
-    for account,contract in [('SimCT-Master','MES 09-26'),('SimRalph-2',''),('SimRalph-2','GC 12-26'),('SimRalph-2','MES 09-26;command=cancelallorders')]:
-        with pytest.raises(probe.Refusal):asyncio.run(probe.cancel_probe_orders(trader,account,contract))
-    assert len(trader.calls)==1
-
-
-def test_actual_trader_sends_scoped_bracket_close_and_cancel(monkeypatch):
+def test_actual_trader_sends_scoped_bracket_and_close(monkeypatch):
     import asyncio
     from types import ModuleType,SimpleNamespace
     # Exercise actual trader signal construction with only its network dependency
@@ -209,10 +197,22 @@ def test_actual_trader_sends_scoped_bracket_close_and_cancel(monkeypatch):
     async def run():
         await trader.place_bracket('SimRalph-2','MES.v.0','Buy',1,tp_ticks=10,sl_ticks=10,order_id='fixture-marker')
         await trader.flatten_position('SimRalph-2','MES.v.0')
-        await probe.cancel_probe_orders(trader,'SimRalph-2',contract)
     asyncio.run(run())
     payloads=[dict(kv.split('=',1) for kv in raw.rstrip(';').split(';')) for raw in client.payloads]
-    assert [p['command'] for p in payloads]==['place','closeposition','cancelorders']
+    assert [p['command'] for p in payloads]==['place','closeposition']
     assert all(p['account']=='SimRalph-2' and p['instrument']==contract for p in payloads)
     assert payloads[0]['qty']=='1' and payloads[0]['take_profit']==payloads[0]['stop_loss']=='10ticks'
     assert payloads[0]['order_id']=='fixture-marker'
+
+
+def test_named_contract_and_empty_order_name_still_require_one_native_entry():
+    event,fill=events_and_fills()
+    event={**event,'order_name':''}
+    fill={**fill,'instrument':'MES SEP26'}
+    entry=probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[fill])
+    assert entry['execution_row_id']==10
+    assert entry['identity_basis']=='exclusive_account_contract_native_dispatch_window'
+    assert probe.broker_scope([dict(account='SimRalph-2',instrument='MES SEP26')],{'SimRalph-2'},'MES 09-26')
+    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event,{**event,'order_id':'other'}],[fill])
+    with pytest.raises(probe.Refusal):probe.broker_scope([dict(account='SimRalph-2',instrument='MES')],{'SimRalph-2'},'MES 09-26')
+    with pytest.raises(probe.Refusal):probe.entry_evidence('SimRalph-2',dispatch_window(),'MES 09-26',[event],[{**fill,'instrument':'MES DEC26'}])

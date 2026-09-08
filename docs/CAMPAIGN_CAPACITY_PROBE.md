@@ -33,8 +33,8 @@ actor. Existing attended canary pilots are excluded.
 Copier masters and enabled followers are excluded; only explicitly disabled
 follower slots are accepted. Other instruments on these accounts keep running.
 
-A passing report requires native marker-to-order-to-fill correlation within two
-seconds, both protective orders with matching OCO and prices, unchanged copier
+A passing report requires exactly one native account/contract entry within the
+dispatch interval and native acceptance-to-fill latency within two seconds, both protective orders with matching OCO and prices, unchanged copier
 and roster, an exact native round trip per account, and two empty MES broker-book
 reads. The report records source SHA, watermarks, exact cohort and native IDs.
 After the run, use the existing capacity measurement service and independent
@@ -43,9 +43,10 @@ probe alone does not mean capacity or campaign activation has passed.
 
 Every possibly submitted account is saved to the report before its request. On
 failure, submission stops and in-flight tasks settle before exact-MES cleanup.
-Cleanup uses `closeposition` and account-and-instrument-scoped `cancelorders`.
-It never calls the misleading `cancel_all_orders` helper, which is global.
-The scoped command follows the [CrossTrade command reference](https://crosstrade.io/docs/webhooks/examples-and-use-cases). Unknown native entry outcomes or failed
+Cleanup uses exact-instrument `closeposition` and waits for native OCO teardown.
+It does not issue cancellation after close: that can cancel the closing market
+order itself. Any residual position or order fails the report and retains leases.
+The global `cancel_all_orders` helper is never used. Unknown native entry outcomes or failed
 cleanup retain the probe's leases until their bounded ten-minute expiry; the
 report cannot claim success. Risk-reducing disables and executor state/exit
 persistence stay available under a lease. Assignment, re-enable, or account
@@ -57,3 +58,27 @@ through the existing exact-instrument operator path. Confirm no delayed entry an
 flat/zero orders before retrying. Lease expiry is not proof of a flat book. Never
 clear unrelated canary ownership, flatten another instrument, send orders to a
 funded/master account, or classify probe fills as strategy-fidelity evidence.
+
+## Native contract and identity boundary
+
+The attended first run on 2026-09-08 exposed `MES 09-26` order-event names versus
+`MES SEP26` execution/broker-book names. All joins now use the existing exact
+contract canonicalizer; different delivery months and malformed cohort contracts
+cannot disappear into a false empty-book result.
+
+That installed CrossTrade/NT build did not retain the caller's webhook marker in
+Order.Name or AutomatedTradingOrderId. The marker remains a diagnostic label;
+it is not asserted to be a native identifier. Entry identity instead requires the
+exclusive leased account and exact contract, native pre-dispatch watermarks,
+exactly one new accepted Buy/Market/one-contract native order, acceptance inside
+the recorded HTTP dispatch interval (plus two seconds for asynchronous delivery),
+and exactly one matching native Long fill. Another native entry is an ambiguity
+and fails the run. This capacity-only isolation proof is not a canary/fidelity
+session observation or a substitute for that separate evidence contract.
+
+The first run is preserved as failed. Its falsely empty broker-book result was
+caught by independent inspection; one outstanding simulated MES contract was
+closed through an attended, exact-account/exact-instrument, long-only one-contract
+recovery order. Native exit row 40373 and two empty broker-book reads confirmed
+recovery. No larger stage was attempted with the defective reader. Always verify
+both the named/numeric contract aliases and native exit proof before advancing.
