@@ -16,7 +16,7 @@ def load_module():
 
 def healthy_payload(now: str):
     return {
-        "plan": {"id": 11, "input_as_of": now},
+        "plan": {"id": 11, "mode": "bounded_write", "input_as_of": now},
         "freshness": [{"producer": producer, "observed_at": now, "is_fresh": True} for producer in
                       ("catalog", "archetype_verifier", "seat_evidence")],
         "ledger": {"planned_count": 2, "applied_count": 2},
@@ -238,6 +238,31 @@ def test_reverse_checks_fail_loud_for_stale_ledger_and_account_disagreement():
         "nt_crosstrade_ralph_account_namespace_reconciled",
         "daily_digest_delivered_within_26h",
     }
+
+
+@pytest.mark.parametrize("mode,planned,applied,ok", [
+    ("observe", 2, 0, True),
+    ("observe", 2, 2, False),
+    ("observe", 0, 1, False),
+    ("observe", None, 0, False),
+    ("observe", 2, None, False),
+    ("observe", 2, False, False),
+    (None, 0, 0, False),
+    ("unknown", 0, 0, False),
+    ("bounded_write", 2, 1, False),
+    ("campaign", 2, 2, True),
+])
+def test_allocator_write_audit_respects_persisted_plan_mode(mode, planned, applied, ok):
+    module = load_module()
+    now = datetime(2026, 7, 18, 15, 0, tzinfo=timezone.utc)
+    payload = healthy_payload(now.isoformat())
+    payload["plan"]["mode"] = mode
+    payload["ledger"] = {"planned_count": planned, "applied_count": applied}
+    checks = module.evaluate_checks(payload, ["SimRalph-1", "SimRalph-2"], now,
+                                    no_promotion(), healthy_scheduler())
+    check = next(c for c in checks if c["id"] == "allocator_planned_writes_equal_applied_writes")
+    assert check["ok"] is ok
+    assert check["evidence"]["mode"] == mode
 
 
 def test_canary_deploy_verification_is_blocking_after_a_promotion():
