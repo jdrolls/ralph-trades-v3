@@ -5,7 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; C="ft1100_reverse_ch
 cleanup(){ docker rm -f "$C" >/dev/null 2>&1 || true; }; trap cleanup EXIT
 fail(){ echo "FAIL: $1" >&2; exit 1; }
 docker run -d --name "$C" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB="$DB" postgres:16 >/dev/null
-until docker exec "$C" pg_isready -U postgres -d "$DB" >/dev/null 2>&1; do sleep 1; done
+# The image's initialization server accepts Unix-socket connections before it
+# creates POSTGRES_DB. Wait for the final TCP listener before probing the DB.
+until docker exec "$C" pg_isready -h 127.0.0.1 -U postgres -d "$DB" >/dev/null 2>&1; do sleep 1; done
 admin(){ docker exec -e PGPASSWORD="$PW" -i "$C" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
 role_psql(){ docker exec -e PGPASSWORD="$ROLE_PW" -i "$C" psql -h 127.0.0.1 -U "$ROLE" -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
 producer_psql(){ docker exec -e PGPASSWORD="$PRODUCER_PW" -i "$C" psql -h 127.0.0.1 -U "$PRODUCER" -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
