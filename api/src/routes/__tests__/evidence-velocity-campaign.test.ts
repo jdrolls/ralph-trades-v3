@@ -410,6 +410,7 @@ describe('authenticated evidence-velocity campaign projection', () => {
 
   test('counts planned and applied mutations from only mutation dispositions while exposing all actions', async () => {
     responses = healthyResponses({
+      plans: [{ id: 11, mode: 'bounded_write', generated_at: now.toISOString(), input_as_of: now.toISOString() }],
       actions: [
         { plan_id: 11, disposition: 'release_certified', count: 2, applied_count: 2 },
         { plan_id: 11, disposition: 'keep', count: 45, applied_count: 45 },
@@ -431,6 +432,38 @@ describe('authenticated evidence-velocity campaign projection', () => {
     expect(body.slo.checks.find((check: any) => check.id === 'controller_mutations_per_day_at_most_10')).toMatchObject({
       ok: true, evidence: { daily_mutations: [], max: 10 },
     });
+  });
+
+  test.each([
+    ['observe', 2, 0, true], ['observe', 2, 2, false],
+    ['bounded_write', 2, 0, false], ['bounded_write', 2, 2, true],
+    ['campaign', 2, 2, true], ['unknown', 0, 0, false], [null, 0, 0, false],
+    ['observe', -1, 0, false], ['observe', null, 0, false], ['observe', 2, false, false],
+  ])('checks proposal accounting for mode %s counts %s/%s', async (mode, count, applied, ok) => {
+    const body = await campaign(healthyResponses({
+      plans: [{ id: 11, mode, generated_at: now.toISOString(), input_as_of: now.toISOString() }],
+      actions: [{ plan_id: 11, disposition: 'release_certified', count, applied_count: applied }],
+    }));
+    expect(body.slo.checks.find((check: any) => check.id === 'planned_applied_agreement').ok).toBe(ok);
+  });
+
+  test.each(['certified_exact', 'inherited_same_fingerprint'])('allocator %s never grants or revokes certification', async (marker) => {
+    const certified = { lifecycle_status: 'certified', current_status: 'archetype_verified',
+      latest_event_lifecycle: 'certified', certificate_granted_at: now.toISOString(), candidate_supply: 1 };
+    const body = await campaign(healthyResponses({
+      targets: [target('valid', certified), target('unproven', { candidate_supply: 1 }),
+        target('stale', { ...certified, certificate_evidence_current: false }),
+        target('hard', certified)],
+      persistedBlockers: ['valid', 'unproven', 'stale', 'hard'].map((key) => ({
+        target_id: `target-${key}`, blockers: key === 'hard' ? [marker, 'blocked_data'] : [marker],
+      })),
+    }));
+    expect(body.targets.items.map((row: any) => [row.key, row.lifecycle])).toEqual([
+      ['hard', 'blocked'], ['stale', 'certifying'], ['unproven', 'certifying'], ['valid', 'certified'],
+    ]);
+    expect(body.completion.unknown_blockers).toEqual([]);
+    expect(body.completion.external_blocker_allowlist).toEqual(['firm_unavailable']);
+    expect(body.completion.unresolved_keys).toBe(3);
   });
 
   test('returns on-demand reverse-audit counters and explicit capacity/#1097 stops', async () => {
@@ -653,7 +686,9 @@ describe('#1100 AC-9 completion claim gate', () => {
   // on the very first production response.
   test('classifies every blocker literal both live producers emit', async () => {
     const catalogLiterals = ['firm_unavailable', 'roll', 'no_supply', 'no_edge_validated', 'enrollment_guard'];
-    const persistedLiterals = ['candidate_supply', 'blocked_data', 'edge_legality', 'session_legality', 'stop_legality', 'lane_over_capacity'];
+    const persistedLiterals = ['candidate_supply', 'capacity', 'research_cap', 'lane_over_capacity', 'firm_legality', 'instrument_legality',
+      'session_legality', 'roll_legality', 'stop_legality', 'enrollment_legality', 'edge_legality', 'zero_valid_candidate',
+      'inherited_same_fingerprint', 'certified_exact', 'blocked_data', 'lane_ledger_divergence'];
     const body = await campaign(healthyResponses({
       targets: [target('vocab', { candidate_supply: 1, identity_unavailable: false, blockers: catalogLiterals })],
       persistedBlockers: [{ target_id: 'target-vocab', blockers: persistedLiterals }],
