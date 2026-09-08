@@ -1524,7 +1524,7 @@ class StrategyExecutor:
                 canonical_contract, source_trade_id,
             )
             tracker = self._copy_episode_state()
-            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state == "follower_missed_roundtrip")
+            was_missed = (tracker.episode(route) is not None and tracker.episode(route).state in ("follower_missed_roundtrip", "follower_early_exit"))
             halt_enabled = self._copy_episode_halts_enabled(strategy)
             episode = tracker.observe(
                 route, source_position=source_position, follower_position=follower_position,

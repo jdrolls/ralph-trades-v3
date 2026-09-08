@@ -190,7 +190,7 @@ class CopyEpisodeTracker:
         """Reload open episodes before the next settled broker observation."""
         for episode in episodes:
             if episode.state == "open":
-                self._episodes[episode.route] = episode
+                self._episodes.setdefault(episode.route, episode)
 
     def is_halted(self, route: CopyRoute | CopyRouteKey) -> bool:
         return (route.halt_key if isinstance(route, CopyRoute) else route) in self._halted_routes
@@ -405,7 +405,7 @@ class CopyEpisodeTracker:
                     return episode
             else:
                 episode.follower_exit_at = at
-                episode.follower_exit_id = episode.pending_follower_exit_id
+                episode.follower_exit_id = follower_order_id
             episode.follower_window_end = at
             episode.state = "copy_pass"
             episode.causal_classification = "follower_entry_observed"
@@ -695,6 +695,8 @@ def load_open_copy_episodes(
             route = CopyRoute(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
             evidence = row[18] if isinstance(row[18], dict) else {}
             observations = evidence.get("observations", []) if isinstance(evidence, dict) else []
+            if not isinstance(observations, list):
+                raise ValueError("copy episode observations must be a list")
             from datetime import datetime
             parse_time = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
             episodes.append(CopyEpisode(
