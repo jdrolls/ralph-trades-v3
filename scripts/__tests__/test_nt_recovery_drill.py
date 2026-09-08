@@ -3,6 +3,7 @@ import sys
 from itertools import repeat
 from types import SimpleNamespace
 import time
+import threading
 
 import pytest
 
@@ -103,3 +104,30 @@ def test_capture_fails_closed_on_raw_sensitive_ui_text(tmp_path, monkeypatch):
     (tmp_path / "recordings").mkdir()
     with pytest.raises(Exception, match="desktop screenshot capture failed"):
         nt_recovery_drill.ScreenshotCapture(interval=.1).start(tmp_path / "recordings" / "capture.capture")
+
+
+def test_blocked_first_frame_times_out_and_cannot_write_late(tmp_path, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    class Image:
+        def save(self, path, format=None): pathlib.Path(path).write_bytes(b"late-frame")
+    def blocked_grab(**_):
+        entered.set()
+        release.wait(2)
+        return Image()
+    class Window:
+        def is_visible(self): return True
+        def window_text(self): return "NinjaTrader Control Center"
+        def descendants(self): return []
+    monkeypatch.setattr(nt_recovery_drill, "ImageGrab", SimpleNamespace(grab=blocked_grab))
+    monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: SimpleNamespace(windows=lambda: [Window()])))
+    monkeypatch.setitem(sys.modules, "comtypes", SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None))
+    (tmp_path / "recordings").mkdir()
+    path = tmp_path / "recordings" / "blocked.capture"
+    with pytest.raises(Exception, match="startup timed out"):
+        nt_recovery_drill.ScreenshotCapture(interval=.1, startup_timeout=.1).start(path)
+    assert entered.wait(.2)
+    release.set()
+    time.sleep(.1)
+    assert not path.exists() or path.stat().st_size == 0
+    assert not list((tmp_path / "recordings" / "blocked.frames").glob("*.png"))

@@ -10,6 +10,7 @@ after the console/RDP continuity proof.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import pathlib
@@ -39,27 +40,33 @@ class ScreenshotCapture:
     a failed drill.
     """
 
-    def __init__(self, interval: float = 1.0, stimulus: str = "rustdesk"):
+    def __init__(self, interval: float = 1.0, stimulus: str = "rustdesk", startup_timeout: float = 10.0):
         if ImageGrab is None:
             raise RecordingError("Pillow is required for the Windows screenshot backend")
         try:
-            import pywinauto  # noqa: F401 - dependency/readiness check
-        except ImportError as exc:
-            raise RecordingError("pywinauto is required for Windows UI text coverage") from exc
+            available = importlib.util.find_spec("pywinauto") is not None
+        except (ImportError, ValueError):
+            available = "pywinauto" in sys.modules
+        if not available:
+            raise RecordingError("pywinauto is required for Windows UI text coverage")
         if not 0.1 <= interval <= 5:
             raise RecordingError("capture interval must be 0.1..5 seconds")
         if stimulus not in ("rustdesk", "rdp"):
             raise RecordingError("unsupported takeover stimulus")
+        if not 0.1 <= startup_timeout <= 30:
+            raise RecordingError("startup timeout must be 0.1..30 seconds")
         self.stimulus = stimulus
         self.interval = interval
+        self.startup_timeout = startup_timeout
 
     def start(self, path: pathlib.Path):
-        return _ScreenshotHandle(path, self.interval, self.stimulus)
+        return _ScreenshotHandle(path, self.interval, self.stimulus, self.startup_timeout)
 
 
 class _ScreenshotHandle:
-    def __init__(self, path: pathlib.Path, interval: float, stimulus: str = "rustdesk"):
+    def __init__(self, path: pathlib.Path, interval: float, stimulus: str = "rustdesk", startup_timeout: float = 10.0):
         self.path, self.interval = path, interval
+        self.startup_timeout = startup_timeout
         self._alive = True
         self._error: Exception | None = None
         self.frames_dir = path.with_name(path.stem + ".frames")
@@ -85,21 +92,32 @@ class _ScreenshotHandle:
         self._frame_lock = threading.Lock()
         self._last_success = time.monotonic()
         self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._desktop = None
         self._thread: threading.Thread | None = None
         self._frame_count = 0
-        try:
-            self._write()
-            self._thread = threading.Thread(target=self._capture_loop, name="console-drill-capture", daemon=True)
-            self._thread.start()
-        except Exception as exc:
-            self._alive, self._error = False, exc
-            raise RecordingError("desktop screenshot capture failed") from exc
+        self._thread = threading.Thread(target=self._capture_loop, name="console-drill-capture", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(self.startup_timeout):
+            self._stop.set()
+            self._alive = False
+            self._thread.join(timeout=self.startup_timeout)
+            raise RecordingError("desktop screenshot startup timed out")
+        if self._error is not None:
+            self._alive = False
+            raise RecordingError("desktop screenshot capture failed") from self._error
 
     def _write(self):
+        if self._stop.is_set():
+            raise RecordingError("desktop capture cancelled")
         image = ImageGrab.grab(all_screens=True)
+        if self._stop.is_set():
+            raise RecordingError("desktop capture cancelled")
         text = self._capture_ui_text()
         if SENSITIVE.search(text):
             raise RecordingError("UI text secret detector matched raw desktop text")
+        if self._stop.is_set():
+            raise RecordingError("desktop capture cancelled")
         with self._frame_lock:
             frame_number = self._frame_count
         frame = self.frames_dir / (f"{frame_number:06d}.png")
@@ -121,37 +139,41 @@ class _ScreenshotHandle:
             self._frame_count += 1
             self._last_success = time.monotonic()
 
-    @staticmethod
-    def _capture_ui_text() -> str:
+    def _capture_ui_text(self) -> str:
         # UI Automation is the provisioned Windows-native text backend.  It
         # reports actual visible controls; there is no placeholder text path.
-        import comtypes
-        comtypes.CoInitialize()
-        try:
-            from pywinauto import Desktop
-            values = []
-            for window in Desktop(backend="uia").windows():
-                if not window.is_visible():
-                    continue
-                values.append(window.window_text())
-                for child in window.descendants():
-                    if child.is_visible():
-                        values.append(child.window_text())
-            text = "\n".join(value.strip() for value in values if isinstance(value, str) and value.strip())
-            if not text.strip():
-                raise RecordingError("Windows UI text coverage is empty")
-            return text + "\n"
-        finally:
-            comtypes.CoUninitialize()
+        values = []
+        for window in self._desktop.windows():
+            if not window.is_visible():
+                continue
+            values.append(window.window_text())
+            for child in window.descendants():
+                if child.is_visible():
+                    values.append(child.window_text())
+        text = "\n".join(value.strip() for value in values if isinstance(value, str) and value.strip())
+        if not text.strip():
+            raise RecordingError("Windows UI text coverage is empty")
+        return text + "\n"
 
     def _capture_loop(self):
-        while not self._stop.wait(self.interval):
-            try:
+        comtypes = None
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            from pywinauto import Desktop
+            self._desktop = Desktop(backend="uia")
+            self._write()
+            self._ready.set()
+            while not self._stop.wait(self.interval):
                 self._write()
-            except Exception as exc:
-                self._error = exc
-                self._alive = False
-                return
+        except Exception as exc:
+            self._error = exc
+            self._alive = False
+            self._ready.set()
+        finally:
+            self._desktop = None
+            if comtypes is not None:
+                comtypes.CoUninitialize()
 
     def is_alive(self):
         with self._frame_lock:
