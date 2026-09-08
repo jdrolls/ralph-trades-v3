@@ -354,7 +354,7 @@ class CopyEpisodeTracker:
             ):
                 if episode.pending_follower_exit_at is not None and episode.follower_exit_at is None:
                     episode.follower_exit_at = episode.pending_follower_exit_at
-                    episode.follower_exit_id = follower_order_id
+                    episode.follower_exit_id = episode.pending_follower_exit_id
                 episode.follower_window_end = at
                 episode.state = "follower_early_exit"
                 episode.causal_classification = "follower_exited_while_source_open_then_reversed"

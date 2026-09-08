@@ -28,6 +28,16 @@ ALTER TABLE public.follower_copy_episodes
                  'follower_exited_while_source_open_then_reversed'
              ))
     );
+ALTER TABLE public.follower_copy_route_halts
+    DROP CONSTRAINT IF EXISTS follower_copy_route_halts_reason_known;
+ALTER TABLE public.follower_copy_route_halts
+    ADD CONSTRAINT follower_copy_route_halts_reason_known CHECK (
+        reason IN (
+            'source_open_follower_flat_then_source_exit_without_follower_entry',
+            'follower_exited_while_source_open',
+            'follower_exited_while_source_open_then_reversed'
+        )
+    );
 COMMIT;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_follower_copy_episodes_early_exit_created
