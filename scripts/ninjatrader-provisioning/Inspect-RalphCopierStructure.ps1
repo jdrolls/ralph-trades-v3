@@ -24,6 +24,23 @@ try {
     $stage = 'window'
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
+    # Cache immutable identity/display properties for the whole raw subtree.
+    # UIA Current access otherwise performs a cross-process request for every
+    # property on every node and can consume the bounded walk before 512 nodes.
+    $cache = New-Object System.Windows.Automation.CacheRequest
+    $cache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+    @([System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty,
+      [System.Windows.Automation.AutomationElement]::IsPasswordProperty,
+      [System.Windows.Automation.AutomationElement]::NameProperty,
+      [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+      [System.Windows.Automation.AutomationElement]::ClassNameProperty,
+      [System.Windows.Automation.AutomationElement]::BoundingRectangleProperty,
+      [System.Windows.Automation.AutomationElement]::IsOffscreenProperty,
+      [System.Windows.Automation.AutomationElement]::IsEnabledProperty) | ForEach-Object { $cache.Add($_) }
+    $cacheScope = $cache.Activate()
+    try {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
     if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
         $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window_identity_mismatch' }
@@ -58,7 +75,8 @@ try {
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($queue.Count -gt 0) {
-        if ($watch.Elapsed.TotalSeconds -gt 8 -or $rows.Count -ge 512) { throw 'inspection_bound_exceeded' }
+        if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
+        if ($rows.Count -ge 512) { throw 'node_bound_exceeded' }
         $item = $queue.Dequeue()
         $element = $item.element
         $current = $element.Current
@@ -89,7 +107,8 @@ try {
         $child = $walker.GetFirstChild($element)
         if ($child -and $item.depth -ge 16) { throw 'depth_bound_exceeded' }
         while ($child) {
-            if ($watch.Elapsed.TotalSeconds -gt 8 -or ($queue.Count + $rows.Count) -ge 512) { throw 'inspection_bound_exceeded' }
+            if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
+            if (($queue.Count + $rows.Count) -ge 512) { throw 'node_bound_exceeded' }
             if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
             $queue.Enqueue(@{ element=$child; parent=$index; depth=($item.depth + 1) })
             $child = $walker.GetNextSibling($child)
@@ -107,6 +126,9 @@ try {
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
     [Console]::Out.Write($json)
     $hmac.Dispose()
+    } finally {
+        $cacheScope.Dispose()
+    }
 } catch {
     # Never print exception strings or partial UI data.
     [Console]::Error.Write('passive_inspection_failed')
@@ -116,7 +138,10 @@ try {
         'window' { 20 }
         'walk' {
             if ($failureMessage -eq 'invalid_screen_bounds') { 30 }
-            elseif ($failureMessage -in @('inspection_bound_exceeded', 'depth_bound_exceeded', 'pattern_bound_exceeded')) { 40 }
+            elseif ($failureMessage -eq 'inspection_time_bound') { 40 }
+            elseif ($failureMessage -eq 'node_bound_exceeded') { 45 }
+            elseif ($failureMessage -eq 'depth_bound_exceeded') { 46 }
+            elseif ($failureMessage -eq 'pattern_bound_exceeded') { 47 }
             elseif ($failureMessage -eq 'foreign_process_descendant') { 41 }
             elseif ($failureMessage -eq 'ambiguous_repeated_element') { 42 }
             elseif ($failureMessage -eq 'text_bound_exceeded') { 43 }

@@ -99,11 +99,11 @@ def test_child_error_stops_capture_releases_and_records_failure(harness,monkeypa
 
 def test_sanitized_child_failure_code_is_signed_without_private_error(harness,monkeypatch):
     def fail(_):
-        raise collector.inspector.PassiveInspectionError('child_walk_bound')
+        raise collector.inspector.PassiveInspectionError('child_time_bound')
     monkeypatch.setattr(collector,'_inspect',fail)
     with pytest.raises(RecordingError): collector.collect(IDENTITY)
     receipt=json.loads(next(harness.root.glob('*.evidence.json')).read_text())
-    assert receipt['passive_failure_code']=='child_walk_bound'
+    assert receipt['passive_failure_code']=='child_time_bound'
     assert 'exception' not in receipt and 'stderr' not in receipt
 
 
