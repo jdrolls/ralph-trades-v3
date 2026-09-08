@@ -498,13 +498,30 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
   const freshness = input.producer_freshness ?? [];
   const producerFresh = !!latestPlan && freshness.length === 3 && freshness.every((row) => row.is_fresh === true && ageIsFresh(row.observed_at, now));
   const cycleCounts = new Map<string, number>();
+  const weekendObservePlanIds: number[] = [];
+  const invalidCyclePlanIds: number[] = [];
   for (const plan of plans) {
-    const cycleDate = String(plan.cycle_date ?? mountainCycleDate(plan.input_as_of) ?? '');
-    if (cycleDate) cycleCounts.set(cycleDate, (cycleCounts.get(cycleDate) ?? 0) + 1);
+    const cycleDate = mountainCycleDate(plan.input_as_of);
+    if (!cycleDate || (plan.cycle_date != null && plan.cycle_date !== cycleDate)) {
+      invalidCyclePlanIds.push(Number(plan.id));
+      continue;
+    }
+    const weekday = new Date(`${cycleDate}T00:00:00Z`).getUTCDay();
+    if (weekday === 0 || weekday === 6) {
+      // The daily chain also records weekend observations. They are not trading
+      // cycles, but only DB-proven, unapplied observe plans may be advisory.
+      // Keep rollback history in the write count: a reverted write is still a write.
+      if (plan.mode === 'observe' && plan.applied_at === null && plan.recorded_write_count === 0) {
+        weekendObservePlanIds.push(Number(plan.id));
+      } else invalidCyclePlanIds.push(Number(plan.id));
+      continue;
+    }
+    cycleCounts.set(cycleDate, (cycleCounts.get(cycleDate) ?? 0) + 1);
   }
   const duplicateCycle = [...cycleCounts.values()].some((count) => count > 1);
   const exactControllerCycles = plans.length > 0 && cycleCounts.size > 0
-    && [...cycleCounts.values()].every((count) => count === 1) && cycleCounts.size === plans.length;
+    && invalidCyclePlanIds.length === 0 && [...cycleCounts.values()].every((count) => count === 1)
+    && cycleCounts.size + weekendObservePlanIds.length === plans.length;
   const audit = input.audit;
   const auditTotal = audit ? Object.values(audit).reduce((sum, value) => sum + Math.max(0, number(value)), 0) : Number.POSITIVE_INFINITY;
   const observedCapacity = input.capacity ?? {};
@@ -562,7 +579,8 @@ export function buildEvidenceVelocityCampaign(input: CampaignInput, pagination =
     { id: 'producer_freshness_max_age_26h', blocking: true, ok: producerFresh, evidence: { producers: freshness, max_age_hours: MAX_FRESHNESS_HOURS } },
     { id: 'campaign_reverse_check_producer_fresh', blocking: true, ok: reverseCheckProducerLiveness.ok,
       evidence: reverseCheckProducerLiveness.evidence },
-    { id: 'controller_exactly_one_plan_per_mountain_cycle', blocking: true, ok: exactControllerCycles, evidence: { cycle_runs: Object.fromEntries(cycleCounts), duplicate_cycle: duplicateCycle } },
+    { id: 'controller_exactly_one_plan_per_mountain_cycle', blocking: true, ok: exactControllerCycles, evidence: { cycle_runs: Object.fromEntries(cycleCounts), duplicate_cycle: duplicateCycle,
+      weekend_observe_plan_ids: weekendObservePlanIds, invalid_cycle_plan_ids: invalidCyclePlanIds } },
     { id: 'ledger_counters_zero', blocking: true, ok: auditTotal === 0, evidence: { counters: audit ?? null, total: auditTotal } },
     { id: 'controller_mutations_per_day_at_most_10', blocking: true, ok: controllerMutationsWithinCap, evidence: { daily_mutations: mutationDays, max: MAX_CONTROLLER_MUTATIONS_PER_DAY } },
     { id: 'planned_applied_agreement', blocking: true, ok: plannedAppliedAgreement, evidence: { plan_id: latestPlan?.id ?? null, mode: latestPlan?.mode ?? null, planned_count, expected_applied_count, applied_count, valid_counts: validMutationCounts } },
