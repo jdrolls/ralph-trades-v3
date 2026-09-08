@@ -919,6 +919,18 @@ def append_receipt(
     completed = subprocess.run(command, env=env, input=query, text=True, capture_output=True, check=False)
     if completed.returncode != 0:
         raise RuntimeError(f"reverse-check receipt insert failed: {completed.stderr.strip()}")
+    # Naming the conflict column requires SELECT privilege, which the independent
+    # writer deliberately lacks. Untargeted conflict handling preserves that ACL;
+    # verify through the separate reader so a different unique-key conflict (for
+    # example, a drifted id sequence) cannot masquerade as an idempotent retry.
+    read_env, read_command = database_connection("READER")
+    read_command.extend(["-v", f"receipt_hash={receipt_hash}"])
+    verified = subprocess.run(read_command, env=read_env, text=True, capture_output=True, check=False,
+                              input="SELECT receipt_hash FROM evidence_velocity_campaign_reverse_check_results WHERE receipt_hash=:'receipt_hash';")
+    if verified.returncode != 0:
+        raise RuntimeError(f"reverse-check receipt verification failed: {verified.stderr.strip()}")
+    if verified.stdout.strip() != receipt_hash:
+        raise RuntimeError("reverse-check receipt verification failed: expected receipt was not persisted")
     return receipt_hash
 
 
