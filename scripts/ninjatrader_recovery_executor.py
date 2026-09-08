@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Typed, simulation-only NinjaTrader lifecycle executor (#1616).
+
+This is the adapter seam for ``execute_typed_capability``.  It deliberately
+accepts only the three lifecycle operations and an exact ``nt-windows`` scope.
+The durable capability layer remains the authority for grants, leases, replay,
+kill-switch, market and risk evidence; this adapter adds the host-side safety
+fences that cannot be proved by a generic executor.
+
+There is no CLI or automatic binding here.  A reviewed service must construct
+the adapter with a concrete Windows platform and pass it to the existing typed
+capability boundary.  The platform protocol is also the seam for attended UI
+tests without touching a host during unit tests.
+"""
+from __future__ import annotations
+
+import socket
+import subprocess
+import time
+import uuid
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Protocol
+
+from incident_operational_capability import (
+    CapabilityOperation,
+    CapabilityResult,
+    OperationScope,
+    OperationalExecutorError,
+    OperationalOutcome,
+    scope_digest,
+)
+
+NT_HOST = "nt-windows"
+NT_EXECUTABLE = r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.exe"
+MAX_CLOSE_SECONDS = 45
+MAX_TERMINATE_SECONDS = 15
+MAX_LAUNCH_SECONDS = 90
+MAX_SNAPSHOT_AGE_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class LifecycleSnapshot:
+    """Independently observed state used by every lifecycle fence."""
+
+    observed_at: datetime
+    process_ids: tuple[int, ...]
+    control_center_visible: bool
+    control_center_responsive: bool
+    all_accounts_flat: bool
+    working_orders_clear: bool
+    market_closed: bool
+    process_started_at: tuple[tuple[int, datetime], ...] = ()
+    blocking_dialogs: tuple[str, ...] = ()
+
+    @property
+    def process_present(self) -> bool:
+        return bool(self.process_ids)
+
+
+class NinjaTraderPlatform(Protocol):
+    """Bound, typed host operations; implementations must be synchronous."""
+
+    def snapshot(self) -> LifecycleSnapshot: ...
+
+    def close_visible(self, process_id: int, timeout_seconds: int) -> bool: ...
+
+    def terminate_exact(self, process_id: int, timeout_seconds: int) -> bool: ...
+
+    def launch_normal(self) -> bool: ...
+
+
+class WindowsNinjaTraderPlatform:
+    """Concrete Windows UI/process adapter.
+
+    The authoritative evidence reader is supplied by the deployment because
+    all-account broker flatness is not a property of the NT process itself.
+    UI close, exact-PID termination, and normal launch are fixed operations;
+    no arbitrary command text is accepted by this class.
+    """
+
+    def __init__(self, *, evidence_reader):
+        if socket.gethostname().lower() not in {NT_HOST, "ninjatrader-jdr"}:
+            raise OperationalExecutorError("NinjaTrader adapter must run on nt-windows")
+        if not callable(evidence_reader):
+            raise OperationalExecutorError("authoritative NT evidence reader is required")
+        self._evidence_reader = evidence_reader
+
+    def snapshot(self) -> LifecycleSnapshot:
+        snapshot = self._evidence_reader()
+        if type(snapshot) is not LifecycleSnapshot:
+            raise OperationalExecutorError("authoritative NT evidence reader returned invalid state")
+        return snapshot
+
+    def close_visible(self, process_id: int, timeout_seconds: int) -> bool:
+        try:
+            from pywinauto import Desktop
+            windows = Desktop(backend="uia").windows()
+            center = next(
+                (window for window in windows
+                 if window.element_info.class_name == "ControlCenter"
+                 and window.is_visible() and window.process_id() == process_id),
+                None,
+            )
+            if center is None:
+                return False
+            # WM_CLOSE through SendMessageTimeout is the same visible window
+            # close request, with an OS-enforced deadline.  pywinauto's
+            # click_input has no cancellation guarantee and could leave an
+            # executor blocked while the lifecycle request remains live.
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SendMessageTimeoutW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            user32.SendMessageTimeoutW.restype = wintypes.LRESULT
+            result = ctypes.c_size_t()
+            sent = user32.SendMessageTimeoutW(
+                int(center.handle), 0x0010, 0, 0, 0x0002 | 0x0001,
+                max(1, int(timeout_seconds * 1000)), ctypes.byref(result),
+            )
+            return bool(sent)
+        except Exception as exc:
+            raise OperationalExecutorError(f"visible Control Center close failed: {exc}") from exc
+
+    def terminate_exact(self, process_id: int, timeout_seconds: int) -> bool:
+        if type(process_id) is not int or process_id <= 0:
+            raise OperationalExecutorError("invalid NinjaTrader PID")
+        try:
+            subprocess.run(
+                ["taskkill.exe", "/PID", str(process_id), "/T", "/F"],
+                check=True, capture_output=True, text=True, timeout=timeout_seconds,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise OperationalExecutorError(f"exact NinjaTrader termination failed: {exc}") from exc
+        return True
+
+    def launch_normal(self) -> bool:
+        try:
+            subprocess.Popen([NT_EXECUTABLE], cwd=NT_EXECUTABLE.rsplit("\\", 1)[0])
+        except OSError as exc:
+            raise OperationalExecutorError(f"normal NinjaTrader launch failed: {exc}") from exc
+        return True
+
+
+class NinjaTraderRecoveryExecutor:
+    """Fail-closed executor for exact, simulation-only NT lifecycle actions."""
+
+    def __init__(self, platform: NinjaTraderPlatform, *, session_id: str, clock=None, sleeper=None, monotonic=None):
+        if not isinstance(session_id, str) or not session_id or any(c in session_id for c in ":|\r\n"):
+            raise ValueError("recovery session_id must be a nonempty delimiter-safe token")
+        self._platform = platform
+        self._session_id = session_id
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._sleep = sleeper or time.sleep
+        self._monotonic = monotonic or time.monotonic
+        self._close_claim: uuid.UUID | None = None
+        self._close_attempt: tuple[uuid.UUID, str, int, datetime] | None = None
+        self._terminated_claim: uuid.UUID | None = None
+
+    def execute(
+        self,
+        operation: CapabilityOperation,
+        scope: OperationScope,
+        replay_key: str,
+        execution_claim_id: uuid.UUID,
+    ) -> OperationalOutcome:
+        if type(operation) is not CapabilityOperation or operation not in {
+            CapabilityOperation.NINJATRADER_CLOSE,
+            CapabilityOperation.NINJATRADER_TERMINATE,
+            CapabilityOperation.NINJATRADER_LAUNCH,
+        }:
+            raise OperationalExecutorError("unsupported NinjaTrader lifecycle operation")
+        self._validate_scope(scope)
+        if type(execution_claim_id) is not uuid.UUID or not isinstance(replay_key, str) or not replay_key:
+            raise OperationalExecutorError("invalid execution claim")
+        before = self._snapshot()
+        self._require_global_fence(before)
+        if operation is CapabilityOperation.NINJATRADER_CLOSE:
+            return self._close(scope, execution_claim_id, before)
+        if operation is CapabilityOperation.NINJATRADER_TERMINATE:
+            return self._terminate(scope, execution_claim_id, before)
+        return self._launch(scope, execution_claim_id, before)
+
+    def _close(self, scope, claim_id, before):
+        pid = self._single_pid(before)
+        identity = self._process_start(before, pid)
+        self._close_claim = claim_id
+        self._close_attempt = (claim_id, scope.host, pid, identity)
+        if not self._platform.close_visible(pid, MAX_CLOSE_SECONDS):
+            raise OperationalExecutorError("visible NinjaTrader close failed")
+        after = self._wait_for(lambda s: not s.process_present, MAX_CLOSE_SECONDS)
+        if after is None:
+            raise OperationalExecutorError("NinjaTrader remained after visible close")
+        return self._success(CapabilityOperation.NINJATRADER_CLOSE, scope, claim_id, after, "ninjatrader_closed")
+
+    def _terminate(self, scope, claim_id, before):
+        if self._close_attempt is None:
+            raise OperationalExecutorError("bounded termination requires recorded visible close attempt")
+        pid = self._single_pid(before)
+        attempt_claim, attempt_host, attempt_pid, attempt_started = self._close_attempt
+        if attempt_host != scope.host or attempt_pid != pid or attempt_started != self._process_start(before, pid):
+            raise OperationalExecutorError("NinjaTrader PID identity changed after visible close")
+        if not self._platform.terminate_exact(pid, MAX_TERMINATE_SECONDS):
+            raise OperationalExecutorError("bounded exact-PID termination failed")
+        after = self._wait_for(lambda s: not s.process_present, MAX_TERMINATE_SECONDS)
+        if after is None:
+            raise OperationalExecutorError("NinjaTrader remained after bounded termination")
+        self._terminated_claim = claim_id
+        return self._success(CapabilityOperation.NINJATRADER_TERMINATE, scope, claim_id, after, "ninjatrader_terminated")
+
+    def _launch(self, scope, claim_id, before):
+        if self._close_claim is None and self._terminated_claim is None:
+            raise OperationalExecutorError("normal launch requires completed close or termination")
+        if before.process_present:
+            raise OperationalExecutorError("NinjaTrader is already running")
+        if not self._platform.launch_normal():
+            raise OperationalExecutorError("normal launch was refused")
+        after = self._wait_for(
+            lambda s: len(s.process_ids) == 1 and s.process_present and s.control_center_visible and s.control_center_responsive
+            and not s.blocking_dialogs,
+            MAX_LAUNCH_SECONDS,
+        )
+        if after is None:
+            raise OperationalExecutorError("NinjaTrader readiness did not complete")
+        self._single_pid(after)
+        self._process_start(after, after.process_ids[0])
+        return self._success(CapabilityOperation.NINJATRADER_LAUNCH, scope, claim_id, after, "ninjatrader_launched")
+
+    def _wait_for(self, predicate, timeout_seconds):
+        deadline = self._monotonic() + timeout_seconds
+        while True:
+            snapshot = self._snapshot()
+            if predicate(snapshot):
+                return snapshot
+            if self._monotonic() >= deadline:
+                return None
+            self._sleep(1)
+
+    def _snapshot(self) -> LifecycleSnapshot:
+        snapshot = self._platform.snapshot()
+        if type(snapshot) is not LifecycleSnapshot:
+            raise OperationalExecutorError("platform returned invalid lifecycle snapshot")
+        observed = snapshot.observed_at
+        now = self._clock()
+        if type(now) is not datetime or now.tzinfo is None or type(observed) is not datetime or observed.tzinfo is None:
+            raise OperationalExecutorError("lifecycle snapshot clock evidence is invalid")
+        age = (now.astimezone(timezone.utc) - observed.astimezone(timezone.utc)).total_seconds()
+        if age < 0 or age > MAX_SNAPSHOT_AGE_SECONDS:
+            raise OperationalExecutorError("lifecycle snapshot is stale")
+        return snapshot
+
+    @staticmethod
+    def _single_pid(snapshot: LifecycleSnapshot) -> int:
+        if len(snapshot.process_ids) != 1 or type(snapshot.process_ids[0]) is not int or snapshot.process_ids[0] <= 0:
+            raise OperationalExecutorError("expected exactly one NinjaTrader process")
+        return snapshot.process_ids[0]
+
+    @staticmethod
+    def _require_global_fence(snapshot: LifecycleSnapshot) -> None:
+        if any(type(value) is not bool for value in (
+            snapshot.control_center_visible, snapshot.control_center_responsive,
+            snapshot.all_accounts_flat, snapshot.working_orders_clear, snapshot.market_closed,
+        )):
+            raise OperationalExecutorError("global fence evidence types are invalid")
+        if not snapshot.market_closed:
+            raise OperationalExecutorError("NinjaTrader lifecycle action requires market closed")
+        if not snapshot.all_accounts_flat or not snapshot.working_orders_clear:
+            raise OperationalExecutorError("all-account flat and working-order evidence required")
+
+    @staticmethod
+    def _process_start(snapshot: LifecycleSnapshot, pid: int) -> datetime:
+        starts = dict(snapshot.process_started_at)
+        started = starts.get(pid)
+        if type(started) is not datetime or started.tzinfo is None:
+            raise OperationalExecutorError("process start identity evidence is missing")
+        return started
+
+    @staticmethod
+    def _validate_scope(scope: OperationScope) -> None:
+        if type(scope) is not OperationScope or scope.host != NT_HOST or any(
+            value is not None for value in (
+                scope.account_id, scope.instrument, scope.order_id, scope.copier_id,
+                scope.quantity, scope.feed, scope.side, scope.provider,
+            )
+        ):
+            raise OperationalExecutorError("scope must be exactly host=nt-windows")
+
+    def _success(self, operation, scope, claim_id, snapshot, postcondition):
+        return OperationalOutcome(
+            CapabilityResult.SUCCESS, operation, scope_digest(scope),
+            flat_after_action=snapshot.all_accounts_flat and snapshot.working_orders_clear,
+            observed_scope=scope, observation_id=f"nt-recovery:{claim_id}",
+            observed_at=snapshot.observed_at, postcondition=postcondition,
+        )
