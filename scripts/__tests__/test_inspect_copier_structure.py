@@ -14,7 +14,7 @@ IDENTITY = (42, 3, '638900000000000000', 123)
 
 
 def report():
-    return dict(version=1, status='discovery_only', authoritative_topology=False, complete=True,
+    return dict(version=2, traversal_view='control', status='discovery_only', authoritative_topology=False, complete=True,
                 process_id=42, session_id=3, process_start_ticks=IDENTITY[2], window_handle=123,
                 captured_at='2026-09-08T20:00:00Z', nodes=[dict(
                     index=0, parent=-1, depth=0, process_id=42, control_type='ControlType.Window',
@@ -37,7 +37,7 @@ def test_fixed_command_has_no_arbitrary_script_or_command():
 
 @pytest.mark.parametrize('field,value', [('process_id', 99), ('session_id', 4),
     ('process_start_ticks', '638900000000000001'), ('window_handle', 124),
-    ('complete', False), ('authoritative_topology', True)])
+    ('complete', False), ('authoritative_topology', True), ('version', 1), ('traversal_view', 'raw'), ('traversal_view', None)])
 def test_identity_and_partial_results_fail_closed(field, value):
     value_report = report(); value_report[field] = value
     with pytest.raises(ValueError):

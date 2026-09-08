@@ -31,7 +31,7 @@ try {
     $cache = New-Object System.Windows.Automation.CacheRequest
     $cache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
     $cache.TreeScope = [System.Windows.Automation.TreeScope]::Element
-    $cache.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition
+    $cache.TreeFilter = [System.Windows.Automation.Automation]::ControlViewCondition
     @([System.Windows.Automation.AutomationElement]::ProcessIdProperty,
       [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
       [System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty,
@@ -75,7 +75,9 @@ try {
     $rows = New-Object System.Collections.Generic.List[object]
     $queue = New-Object System.Collections.Generic.Queue[object]
     $queue.Enqueue(@{ element=$root; parent=-1; depth=0 })
-    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    # Completeness covers this control view only; raw implementation nodes and
+    # virtualized/unexposed controls are not an authoritative account topology.
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($queue.Count -gt 0) {
         if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
@@ -120,7 +122,7 @@ try {
     Assert-Identity
     if ($root.Current.ProcessId -ne $ExpectedProcessId -or $root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window_identity_changed' }
     $stage = 'output'
-    $result = [ordered]@{ version=1; status='discovery_only'; authoritative_topology=$false;
+    $result = [ordered]@{ version=2; traversal_view='control'; status='discovery_only'; authoritative_topology=$false;
         complete=$true; process_id=$ExpectedProcessId; session_id=$ExpectedSessionId;
         process_start_ticks=$ExpectedStartTicks; window_handle=$WindowHandle;
         captured_at=[DateTime]::UtcNow.ToString('o'); nodes=@($rows.ToArray()) }

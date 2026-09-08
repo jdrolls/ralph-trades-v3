@@ -93,12 +93,12 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         data = json.loads(raw)
     except (TypeError, ValueError, UnicodeDecodeError):
         raise PassiveInspectionError('validation_schema') from None
-    if (type(data) is not dict or data.get('version') != 1 or data.get('status') != 'discovery_only'
+    if (type(data) is not dict or data.get('version') != 2 or data.get('traversal_view') != 'control' or data.get('status') != 'discovery_only'
             or data.get('authoritative_topology') is not False or data.get('complete') is not True
             or data.get('process_id') != process_id or data.get('session_id') != session_id
             or data.get('process_start_ticks') != start_ticks or data.get('window_handle') != window_handle):
         raise PassiveInspectionError('validation_identity')
-    if set(data) != {'version', 'status', 'authoritative_topology', 'complete', 'process_id',
+    if set(data) != {'version', 'traversal_view', 'status', 'authoritative_topology', 'complete', 'process_id',
                      'session_id', 'process_start_ticks', 'window_handle', 'captured_at', 'nodes'}:
         raise PassiveInspectionError('validation_schema')
     nodes = data.get('nodes')
