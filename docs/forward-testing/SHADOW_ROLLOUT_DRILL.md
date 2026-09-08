@@ -269,8 +269,11 @@ Step reasons are `ok`, `registry_incomplete`, `drilled_mode_already_enabled`,
 `authority_still_granted_after_rollback`, `authority_refusal_misattributed`, and
 `no_capability_probe_for_mode`.
 
-The receipt records the actor, git head, drilled mode/stage, baseline and final state arrays, full step ledger,
+The receipt records the actor, drilled mode/stage, baseline and final state arrays, full step ledger,
 enable and rollback transition IDs, latest reverse-check context, outcome, and failure reason. It is append-only.
+New server-owned passed receipts leave `git_head` NULL rather than accepting a client claim;
+the independently verified executor commit is carried in the canary evidence. Historical
+client-written receipts retain their original `git_head` values.
 The campaign SLO's blocking `activation_reversibility_drill_proven` check requires the latest receipt to pass,
 be no more than 90 days old, prove at least the currently armed stage, and carry each of the six required step
 ids exactly once with `ok:true`. That last clause reads the receipt's own evidence ledger rather than a version

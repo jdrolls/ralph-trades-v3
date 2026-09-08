@@ -34,9 +34,10 @@ catalog's four certified distinct keys in the campaign numerator.
 ## Remaining gates
 
 1. PR #1511 remains held for independent complete-diff and dedicated security
-   review. Local Claude Code attempts failed with an expired OAuth session;
-   no review verdict was produced. A same-vendor proxy is not a substitute for
-   the repository's cross-vendor requirement.
+   review. Following the initial Claude OAuth failure, the operator selected
+   GLM 5.3 Flash through OpenCode. The Z.ai coding-plan route works. Its security
+   review identified an unsatisfiable drill evidence gate; drill transitions now
+   use the shared complete-evidence contract, with re-review required before merge.
 2. The old Actions billing failure is cleared: rerunning workflow 32833099425
    passed both API and dashboard dependency audits. A subsequent branch update
    still needs checks on its new head.
@@ -51,6 +52,14 @@ catalog's four certified distinct keys in the campaign numerator.
 5. Genuine current-fingerprint certification and the remaining acceptance
    evidence are still required. Neither merging this PR nor an activation
    boolean can close the campaign.
+
+A subsequent read of receipt 40 (2026-09-08 15:01 UTC) showed the discovery timer
+checks healthy. Its remaining failures were unmeasured capacity and two unapplied
+observe-only proposals. The latter is a gate defect: observe plans must not apply
+their proposals. The producer now reads persisted plan mode, expects zero writes
+in observe mode, and rejects missing mode/count evidence or any observe-mode write.
+A fresh read-only capacity probe observed 13 concurrent fillers among 90 enabled
+seats, below the unchanged 60% evidence floor, so capacity remains unproven.
 
 ## Verification of the held branch against current main
 
