@@ -80,6 +80,21 @@ class _FakeLoader:
     def get_data(self, symbol):
         return self._1m
 
+    def get_dataset_provenance(self, symbol, frame=None, timeframes=None):
+        source = self._1m if frame is None else frame
+        return {
+            "schema_version": "research-provenance/v1",
+            "source_contract_policy": "test-memory-v1",
+            "symbol": symbol,
+            "source_kind": "test_memory",
+            "timeframes": timeframes or ["1m"],
+            "files": [],
+            "rows": len(source),
+            "start": source.index[0].isoformat() if not source.empty else None,
+            "end": source.index[-1].isoformat() if not source.empty else None,
+            "dataset_hash": "d" * 64,
+        }
+
     def get_multi_timeframe_data(self, symbol, tfs):
         out = {"1m": self._1m}
         if self._15m is not None:

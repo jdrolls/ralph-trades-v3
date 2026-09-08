@@ -24,6 +24,7 @@ NinjaTrader data provides:
 - No forward-fill artifacts
 """
 
+import hashlib
 import json
 import pandas as pd
 import numpy as np
@@ -31,6 +32,13 @@ from pathlib import Path
 from typing import Optional, Dict, List, Union
 import structlog
 import pytz
+
+from src.utils.research_provenance import (
+    DatasetRevisionChanged,
+    SOURCE_CONTRACT_POLICY,
+    source_manifest,
+    source_signature,
+)
 
 log = structlog.get_logger()
 
@@ -337,6 +345,8 @@ class DataLoader:
 
     # V3.10: Class-level singleton cache (shared across all instances)
     _global_cache: Dict[str, pd.DataFrame] = {}
+    _global_cache_signatures: Dict[str, tuple] = {}
+    _global_cache_provenance: Dict[str, dict] = {}
     _cache_initialized: bool = False
     _cache_memory_mb: float = 0.0
 
@@ -381,9 +391,154 @@ class DataLoader:
             except Exception as e:
                 log.warning("cache_dir_creation_failed", error=str(e))
 
+        # A worker owns one immutable data epoch.  Source files changing under a
+        # live worker are a correctness failure, not a reason to silently mix
+        # bars from two revisions in one search cell.  The coordinator's forked
+        # workers inherit the same already-loaded global cache and epoch source.
+        self._pinned_source_signatures: Dict[str, tuple] = {}
+        self._source_manifests: Dict[str, dict] = {}
+        self._selected_source_paths: Dict[str, list[Path]] = {}
+        self._selected_source_kinds: Dict[str, str] = {}
+        self._identity_source_paths: Dict[str, list[Path]] = {}
+        self._identity_source_kinds: Dict[str, str] = {}
+        self.epoch_id = self._compute_epoch_id()
+
         # V3.10: Preload all instruments if requested
         if preload and not DataLoader._cache_initialized:
             self.preload_all_instruments()
+
+    def _matching_source_paths(self, symbol: str) -> list[Path]:
+        """Return all files that can contribute to ``symbol``'s dataset."""
+        paths = list(self.nt_exports_dir.glob(f"{symbol}_*_1min.txt"))
+        stitched = self.nt_exports_dir / "cache" / f"{symbol}_stitched.parquet"
+        if stitched.exists():
+            paths.append(stitched)
+        for name in (f"{symbol}.c.0.parquet", f"{symbol}.HOT.parquet", f"{symbol}.v.0.parquet"):
+            legacy = self.cache_dir / name
+            if legacy.exists():
+                paths.append(legacy)
+        return paths
+
+    def _record_selected_source(
+        self, symbol: str, kind: str, paths: List[Path], *,
+        identity_kind: Optional[str] = None,
+        identity_paths: Optional[List[Path]] = None,
+    ) -> None:
+        """Remember the exact decoder input (also supports legacy test loaders)."""
+        if not hasattr(self, "_selected_source_paths"):
+            self._selected_source_paths = {}
+        if not hasattr(self, "_selected_source_kinds"):
+            self._selected_source_kinds = {}
+        if not hasattr(self, "_identity_source_paths"):
+            self._identity_source_paths = {}
+        if not hasattr(self, "_identity_source_kinds"):
+            self._identity_source_kinds = {}
+        self._selected_source_paths[symbol] = list(paths)
+        self._selected_source_kinds[symbol] = kind
+        self._identity_source_paths[symbol] = list(
+            paths if identity_paths is None else identity_paths
+        )
+        self._identity_source_kinds[symbol] = identity_kind or kind
+
+    def _compute_epoch_id(self) -> str:
+        """Cheap process-epoch marker; byte hashes live in per-symbol manifests."""
+        all_paths = []
+        if self.nt_exports_dir.exists():
+            all_paths.extend(self.nt_exports_dir.glob("*_1min.txt"))
+            all_paths.extend((self.nt_exports_dir / "cache").glob("*_stitched.parquet"))
+        all_paths.extend(self.cache_dir.glob("*.parquet"))
+        signature = source_signature(
+            sorted(set(all_paths), key=lambda path: str(path))
+        )
+        return hashlib.sha256(
+            json.dumps(signature, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _assert_epoch_unchanged(self, symbol: str) -> None:
+        """Fail closed if a source revision changes after this worker pins it."""
+        if symbol not in self._pinned_source_signatures:
+            return
+        current = source_signature(self._matching_source_paths(symbol))
+        if current != self._pinned_source_signatures[symbol]:
+            raise DatasetRevisionChanged(
+                f"dataset source changed during pinned epoch {self.epoch_id} for {symbol}; "
+                "start a new worker epoch deliberately"
+            )
+
+    def start_new_epoch(self, *, clear_cache: bool = True) -> str:
+        """Deliberately adopt current source bytes after a refresh.
+
+        This is intentionally explicit; ordinary ``get_data`` calls never
+        switch epochs.  Callers should invoke it only between trials.
+        """
+        if clear_cache:
+            DataLoader.clear_cache()
+        self._pinned_source_signatures.clear()
+        self._source_manifests.clear()
+        self._selected_source_paths.clear()
+        self._selected_source_kinds.clear()
+        self._identity_source_paths.clear()
+        self._identity_source_kinds.clear()
+        self.epoch_id = self._compute_epoch_id()
+        return self.epoch_id
+
+    def get_source_manifest(
+        self, instrument_id: str, *, frame: Optional[pd.DataFrame] = None,
+        timeframes: Optional[List[str]] = None,
+    ) -> dict:
+        """Return the pinned, reconstructable manifest for an instrument."""
+        symbol = instrument_id.split(".")[0].upper()
+        self._assert_epoch_unchanged(symbol)
+        if symbol in self._source_manifests:
+            manifest = dict(self._source_manifests[symbol])
+        else:
+            # Record the bytes actually decoded, not every candidate on disk.
+            # A malformed NT export can legitimately fall back to legacy
+            # parquet; claiming the NT candidate would make reconstruction lie.
+            decoder_paths = getattr(self, "_selected_source_paths", {}).get(symbol, [])
+            decoder_kind = getattr(self, "_selected_source_kinds", {}).get(
+                symbol, "unavailable"
+            )
+            paths = getattr(self, "_identity_source_paths", {}).get(
+                symbol, decoder_paths
+            )
+            kind = getattr(self, "_identity_source_kinds", {}).get(
+                symbol, decoder_kind
+            )
+            manifest = source_manifest(
+                symbol=symbol,
+                source_kind=kind,
+                paths=paths,
+                rows=len(frame) if frame is not None else None,
+                start=frame.index[0] if frame is not None and not frame.empty else None,
+                end=frame.index[-1] if frame is not None and not frame.empty else None,
+                timeframes=timeframes or ["1m"],
+                source_contract_policy=SOURCE_CONTRACT_POLICY,
+                decoder_kind=decoder_kind,
+                decoder_paths=decoder_paths,
+            )
+            self._source_manifests[symbol] = manifest
+            self._pinned_source_signatures[symbol] = source_signature(
+                self._matching_source_paths(symbol)
+            )
+        # Bounds/row count are properties of the evaluated frame and may differ
+        # between train and holdout slices; they are not source identity.
+        if frame is not None and not frame.empty:
+            manifest["rows"] = len(frame)
+            manifest["start"] = frame.index[0].isoformat()
+            manifest["end"] = frame.index[-1].isoformat()
+        if timeframes is not None:
+            # Resampling requests are reconstruction metadata, not source-byte
+            # identity, so widening this list must not invalidate the dataset.
+            manifest["timeframes"] = sorted(
+                set(manifest.get("timeframes", [])) | set(timeframes)
+            )
+        return manifest
+
+    def get_dataset_provenance(self, instrument_id: str, frame: Optional[pd.DataFrame] = None,
+                               timeframes: Optional[List[str]] = None) -> dict:
+        """Compatibility alias used by the engine persistence layer."""
+        return self.get_source_manifest(instrument_id, frame=frame, timeframes=timeframes)
 
     def preload_all_instruments(self) -> None:
         """
@@ -411,6 +566,12 @@ class DataLoader:
                 df = self._load_from_nt_exports(symbol)
                 if not df.empty:
                     DataLoader._global_cache[symbol] = df
+                    DataLoader._global_cache_signatures[symbol] = source_signature(
+                        self._matching_source_paths(symbol)
+                    )
+                    DataLoader._global_cache_provenance[symbol] = self.get_source_manifest(
+                        symbol, frame=df
+                    )
                     loaded_count += 1
                     total_rows += len(df)
 
@@ -442,6 +603,8 @@ class DataLoader:
     def clear_cache(cls) -> None:
         """Clear the global cache (useful for testing)."""
         cls._global_cache.clear()
+        cls._global_cache_signatures.clear()
+        cls._global_cache_provenance.clear()
         cls._cache_initialized = False
         cls._cache_memory_mb = 0.0
         log.info("cache_cleared")
@@ -476,18 +639,48 @@ class DataLoader:
         # Normalize symbol (strip any suffix like .v.0)
         base_symbol = instrument_id.split(".")[0].upper()
 
-        # V3.8.1: Check in-memory cache first
+        self._assert_epoch_unchanged(base_symbol)
+
+        # V3.8.1: Check in-memory cache first.  The old symbol-only cache was
+        # unsafe after a refresh; compare the cheap source signature before
+        # reusing inherited/preloaded bytes.
         if base_symbol in self._data_cache:
-            df = self._data_cache[base_symbol]
-            if resample:
-                df = resample_to_continuous(df)
-            return df
+            cached_signature = DataLoader._global_cache_signatures.get(base_symbol)
+            current_signature = source_signature(self._matching_source_paths(base_symbol))
+            if cached_signature is not None and current_signature != cached_signature:
+                log.warning(
+                    "dataset_cache_revision_changed",
+                    symbol=base_symbol,
+                    epoch=self.epoch_id,
+                )
+                DataLoader._global_cache.pop(base_symbol, None)
+                DataLoader._global_cache_signatures.pop(base_symbol, None)
+                DataLoader._global_cache_provenance.pop(base_symbol, None)
+                self._source_manifests.pop(base_symbol, None)
+            else:
+                df = self._data_cache[base_symbol]
+                if base_symbol not in self._source_manifests:
+                    cached_manifest = DataLoader._global_cache_provenance.get(base_symbol)
+                    if cached_manifest is not None:
+                        self._source_manifests[base_symbol] = dict(cached_manifest)
+                        if cached_signature is not None:
+                            self._pinned_source_signatures[base_symbol] = cached_signature
+                if resample:
+                    df = resample_to_continuous(df)
+                self.get_source_manifest(base_symbol, frame=self._data_cache[base_symbol])
+                return df
 
         # 1. Try NinjaTrader export (primary source)
         df = self._load_from_nt_exports(base_symbol)
         if not df.empty:
             # Cache it for future use
             self._data_cache[base_symbol] = df
+            DataLoader._global_cache_signatures[base_symbol] = source_signature(
+                self._matching_source_paths(base_symbol)
+            )
+            DataLoader._global_cache_provenance[base_symbol] = self.get_source_manifest(
+                base_symbol, frame=df
+            )
             if resample:
                 df = resample_to_continuous(df)
             return df
@@ -501,11 +694,19 @@ class DataLoader:
         if not df.empty:
             # Cache it for future use
             self._data_cache[base_symbol] = df
+            DataLoader._global_cache_signatures[base_symbol] = source_signature(
+                self._matching_source_paths(base_symbol)
+            )
+            DataLoader._global_cache_provenance[base_symbol] = self.get_source_manifest(
+                base_symbol, frame=df
+            )
             if resample:
                 df = resample_to_continuous(df)
             return df
 
         log.error("data_not_found", symbol=instrument_id)
+        self._record_selected_source(base_symbol, "unavailable", [])
+        self.get_source_manifest(base_symbol)
         return pd.DataFrame()
 
     def _load_from_nt_exports(self, symbol: str) -> pd.DataFrame:
@@ -540,6 +741,7 @@ class DataLoader:
             if cache_path.exists():
                 try:
                     df = pd.read_parquet(cache_path)
+                    self._record_selected_source(symbol, "stitched_parquet", [cache_path])
                     log.info(
                         "parquet_cache_hit_no_source",
                         symbol=symbol,
@@ -563,6 +765,13 @@ class DataLoader:
                 if cache_mtime > newest_source:
                     # Cache is fresh - load it (fast path: ~300ms vs ~12s)
                     df = pd.read_parquet(cache_path)
+                    self._record_selected_source(
+                        symbol,
+                        "stitched_parquet",
+                        [cache_path],
+                        identity_kind="ninjatrader_exports",
+                        identity_paths=sorted(matches, key=lambda path: str(path)),
+                    )
                     log.info(
                         "parquet_cache_hit",
                         symbol=symbol,
@@ -612,6 +821,11 @@ class DataLoader:
                 end=str(combined.index[-1]),
             )
 
+        if not combined.empty:
+            self._record_selected_source(
+                symbol, "ninjatrader_exports", sorted(matches, key=lambda path: str(path))
+            )
+
         # V3.8.2: Save to parquet cache for next time
         # V3.9: Include pre-computed session close flags
         if not combined.empty:
@@ -657,6 +871,7 @@ class DataLoader:
 
         try:
             df = pd.read_parquet(file_path)
+            self._record_selected_source(symbol, "legacy_parquet", [file_path])
 
             # Normalize columns
             df.columns = [c.capitalize() for c in df.columns]
