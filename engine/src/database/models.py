@@ -179,9 +179,31 @@ class Run(Base):
     # V5.1 Dual-mode
     optimization_mode: Mapped[Optional[str]] = mapped_column(String(10))  # 'eval' or 'pa'
 
+    # Research provenance (#1686).  The legacy backtest_start/backtest_end
+    # fields remain for API compatibility; these fields are the exact bars and
+    # identities used by the trial.  NULL is retained only for pre-migration
+    # rows and must not be treated as compatible with a new optimizer state.
+    evaluated_start: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    evaluated_end: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    train_start: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    train_end: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    holdout_boundary: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    holdout_end: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    dataset_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    dataset_manifest: Mapped[Optional[dict]] = mapped_column(JSONB)
+    source_contract_policy: Mapped[Optional[str]] = mapped_column(String(100))
+    code_revision: Mapped[Optional[str]] = mapped_column(String(128))
+    fill_model_version: Mapped[Optional[str]] = mapped_column(String(100))
+    calendar_version: Mapped[Optional[str]] = mapped_column(String(100))
+    rule_version: Mapped[Optional[str]] = mapped_column(String(100))
+    random_seed: Mapped[Optional[int]] = mapped_column(Integer)
+    objective_identity: Mapped[Optional[str]] = mapped_column(String(64))
+    trial_identity: Mapped[Optional[str]] = mapped_column(String(64))
+    provenance: Mapped[Optional[dict]] = mapped_column(JSONB)
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
-    engine_version: Mapped[str] = mapped_column(String, default="5.1.0")
+    engine_version: Mapped[str] = mapped_column(String, default="6.0.0")
     raw_results: Mapped[Optional[dict]] = mapped_column(JSONB)
 
     # Relationships
@@ -224,6 +246,9 @@ class OptimizerState(Base):
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
     mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
+    # Research objective + source identity. NULL legacy checkpoints are
+    # intentionally incompatible and are ignored by the loader.
+    compatibility_key: Mapped[Optional[str]] = mapped_column(String(64))
 
     model_pickle: Mapped[Optional[bytes]] = mapped_column(LargeBinary, deferred=True)
     observation_count: Mapped[int] = mapped_column(Integer, default=0)
