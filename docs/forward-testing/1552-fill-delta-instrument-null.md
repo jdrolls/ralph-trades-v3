@@ -156,6 +156,41 @@ Whether that inequality should be corrected — and if so with what unit and wha
 the operator decision filed alongside this note. What this run establishes is that the fleet's
 current entry-tail distribution is **not** the evidence for it.
 
+## Policy resolution (2026-09-08)
+
+Relevance checked against main `c666e2f`: #1577 already enforces complete mapping, while the
+absolute thresholds remain in `scripts/execution_verify.py`. The August 25 triage exit condition
+allows explicit retention; there is no prerequisite issue to fix for that decision. The numerical
+evidence below remains the August 10 study, not a fresh September fleet measurement.
+
+The current gate is retained: an absolute 8-tick median band and 32-tick p95 tail threshold,
+with the existing evidence floors and fail-closed verdict path. This is an explicit retention
+decision using the corrected historical full-corpus differential above, not a claim that the absolute unit is
+economically equivalent across instruments.
+
+1. **Instrument-relative thresholds: rejected for now.** The corrected #1256 corpus contains
+   1,160 scored rows. The `k=1.0` and `k=2.0` counterfactuals respectively lose 13 and 48
+   `GENUINE_SLIPPAGE` detections while also changing `FRAME_OFFSET` behavior. Neither has an
+   acceptable false-negative profile under #1246, so no normalization is authorized.
+2. **Slow-instrument tightening: not shipped.** The low observed p95 on HG and the other slow
+   instruments is evidence about this scored sample only. It does not prove that bad fills are
+   missing or that a particular stricter cutoff is calibrated. No fail-closed tightening can be
+   justified here without evaluating labeled slow-instrument fills and the false-positive cost.
+3. **Certificate strictness metadata: retain the existing schema.** The 23x strictness range is a bounded property
+   of the current absolute check, not evidence of equal economic proof. No schema migration or
+   certificate field is added in this resolution; consumers should continue to interpret the
+   existing verdict as satisfying the stated absolute checks.
+4. **Entry-tail explanation: remains under research.** The instrument hypothesis fails its
+   seat-level null. #1574's later timestamp-permutation work finds within-session drift in the
+   tail, but its candidate basis models lose genuine-slippage detections on the labeled
+   corpus, so none is safe to put in the gate. This does not establish that the remaining slow
+   instruments have undetected bad fills; it establishes only that the tested remedies would
+   launder real slippage.
+
+This closes the policy decision for #1552 while retaining the current gate. Future changes must
+bring a complete labeled-corpus differential, false-negative analysis, and a new explicit policy
+decision before touching `execution_verify.py`.
+
 ## Reproducing
 
 ```bash
