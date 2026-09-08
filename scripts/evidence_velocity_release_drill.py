@@ -223,6 +223,32 @@ def rollback(conn, plan, key):
         return rollback_in_transaction(cur,plan,key)
 
 
+def recovery_proof(cur, plan):
+    # Recovery attests restoration, never a passed canary or a historical broker read.
+    row=query(cur,"""SELECT p.body->'operator_release_drill' meta,
+        a.old_live_strategy_id seat,a.rolled_back_at,
+        COALESCE(sa.broker_account_name,sa.name) account,
+        en.id enable_id,de.id disable_id
+        FROM evidence_velocity_plans p
+        JOIN evidence_velocity_applied_actions a ON a.plan_id=p.id
+        JOIN sim_accounts sa ON sa.id=a.old_sim_account_id
+        JOIN campaign_activation_transitions en ON en.transitioned_at=p.generated_at
+          AND en.actor=p.body->'operator_release_drill'->>'actor'
+          AND en.mode='controller_bounded_write' AND en.new_enabled
+        JOIN campaign_activation_transitions de ON de.rolled_back_from=en.id
+        WHERE p.id=%s AND a.rolled_back_at IS NOT NULL""",(plan,))
+    if not row:raise RuntimeError('restored drill/authority pair absent')
+    baseline=row['meta']['baseline_inventory']
+    restored={'inventory':inventory(cur),'audit':audit(cur)}
+    if restored['inventory']!=baseline:raise RuntimeError('recovery inventory differs from baseline')
+    return {'scope':'restored-only','outcome':'recovered_not_passed','new_orders':0,
+        'plan_id':plan,'seat':row['seat'],'account':row['account'],
+        'baseline_inventory':baseline,'released_inventory':[r for r in baseline if r['id']!=row['seat']],
+        'released_inventory_basis':'reconstructed from guarded action ledger, not a new observation',
+        'restored':restored,'restored_since':row['rolled_back_at'].isoformat(),
+        'enable_transition':{'transition_id':row['enable_id']},'disable_transition':{'transition_id':row['disable_id']}}
+
+
 def connect_owner(args):
     if args.local_owner:
         uid=os.geteuid()
@@ -244,6 +270,7 @@ def connect_owner(args):
 
 def verify_shadow(args):
     env=os.environ.copy()
+    env['NODE_PATH']=str(ROOT/'api'/'node_modules')
     env.update(DRILL_LOCAL_OWNER='1' if args.local_owner else '0',
         DRILL_EXPECTED_CLUSTER=args.expected_cluster,DRILL_EXPECTED_DATABASE=args.expected_database)
     code="""
@@ -274,9 +301,10 @@ def main():
     p.add_argument('--source-plan',type=int,required=True);p.add_argument('--seat',type=int,required=True)
     p.add_argument('--source-hash',required=True);p.add_argument('--expected-cluster',required=True)
     p.add_argument('--expected-database',default='ralph');p.add_argument('--actor',required=True);p.add_argument('--execute',action='store_true')
-    p.add_argument('--transaction-only',action='store_true');p.add_argument('--local-owner',action='store_true');p.add_argument('--recover-plan',type=int)
+    p.add_argument('--finalize-restored',action='store_true');p.add_argument('--transaction-only',action='store_true');p.add_argument('--local-owner',action='store_true');p.add_argument('--recover-plan',type=int)
     args=p.parse_args()
     if not args.actor.strip():raise RuntimeError('actor required')
+    if args.finalize_restored and not args.recover_plan:raise RuntimeError('--finalize-restored requires --recover-plan')
     conn=connect_owner(args)
     try:
         with conn,conn.cursor() as cur:
@@ -290,7 +318,18 @@ def main():
                 if not recovered:raise RuntimeError('recovery identity mismatch')
             else:source,action,row,*_=preflight(cur,args.source_plan,args.seat,args.source_hash)
         if args.recover_plan:
-            print(json.dumps(rollback(conn,args.recover_plan,recovered['action_key']),default=str));return
+            restoration=rollback(conn,args.recover_plan,recovered['action_key'])
+            if not args.finalize_restored:
+                print(json.dumps(restoration,default=str));return
+            from dotenv import load_dotenv
+            load_dotenv(ROOT/'engine'/'.env')
+            with conn,conn.cursor() as cur:
+                proof=recovery_proof(cur,args.recover_plan)
+            proof['executor_restored']=wait_reload(args.seat,'added',proof.pop('restored_since'),timeout=600)
+            proof['broker_restored']=asyncio.run(broker_flat(proof['account']))
+            with conn,conn.cursor() as cur:
+                cur.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(args.recover_plan,Json(proof)))
+            print(json.dumps({'outcome':'recovered_not_passed','proof':proof},default=str));return
         from dotenv import load_dotenv
         load_dotenv(ROOT/'engine'/'.env')
         flat=asyncio.run(broker_flat(row['account'],preserve_orders=args.transaction_only))

@@ -42,6 +42,7 @@ def db():
         migrate('migrate_2026-07-27_campaign_activation_controls.sql')
         migrate('migrate_2026-08-05_campaign_activation_drills.sql',pins)
         migrate('migrate_2026-09-08_release_drill_receipts.sql',['-v','expected_cluster='+cluster,'-v','expected_database=ft1099_release','-v','reader_role=fixture_reader'])
+        migrate('migrate_2026-09-08_release_drill_recovery.sql',['-v','expected_cluster='+cluster,'-v','expected_database=ft1099_release'])
         now=datetime.now(timezone.utc);action={'key':'release_certified:1','disposition':'release_certified','classification':'certified','live_strategy_id':1,'winner_id':'00000000-0000-0000-0000-000000000001','fingerprint':'fp1','reason':'certified','projected_days':0}
         body={'schema_version':'evidence-velocity-plan/v2','input_as_of':now.isoformat(),'freshness':{'fresh':True,'blockers':[]},'max_changes':1,'target_allocations':[],'actions':[action], 'summary':{'keep':0,'repair':0,'replace_candidate':0,'release_certified':1,'blocked':0}}
         with conn,conn.cursor() as c:
@@ -115,6 +116,22 @@ def test_atomic_release_restore_never_exposes_disabled_seat(db):
             c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(proof)))
             assert d.query(c,'SELECT count(*) n FROM evidence_velocity_daily_plans WHERE id=%s',(proof['plan_id'],))['n']==0
     finally:observer.close()
+
+
+def test_late_restoration_receipt_is_not_a_canary_pass(db):
+    conn,source,_=db
+    with conn,conn.cursor() as c:proof=d.apply(c,source,1,'source','fixture-late',str(uuid.uuid4()))
+    d.rollback(conn,proof['plan_id'],proof['action_key'])
+    with conn,conn.cursor() as c:proof=d.recovery_proof(c,proof['plan_id'])
+    proof.pop('restored_since')
+    proof.update(executor_restored=['strategy_change_detected: added=[1] removed=none','strategies_reloaded: total=9'],broker_restored={'account':'SimRalph-1','positions':0,'working_orders':0})
+    for delta in [{'outcome':'passed'},{'executor_restored':[None,None]},{'broker_restored':{'account':'wrong','positions':0,'working_orders':0}}]:
+        with pytest.raises(psycopg2.Error):
+            with conn,conn.cursor() as c:c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json({**proof,**delta})))
+    with conn,conn.cursor() as c:
+        c.execute('INSERT INTO evidence_velocity_release_drill_receipts(plan_id,evidence) VALUES(%s,%s)',(proof['plan_id'],Json(proof)))
+        assert d.query(c,'SELECT count(*) n FROM evidence_velocity_daily_plans WHERE id=%s',(proof['plan_id'],))['n']==0
+        assert d.query(c,'SELECT evidence->>\'outcome\' outcome FROM evidence_velocity_release_drill_receipts WHERE plan_id=%s',(proof['plan_id'],))['outcome']=='recovered_not_passed'
 
 
 def test_failed_apply_rolls_back_authority_and_plan(db):

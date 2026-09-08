@@ -4,6 +4,12 @@ on:
   pull_request:
     paths:
       - 'scripts/campaign_reverse_checks.py'
+      - 'scripts/evidence_velocity_release_drill.py'
+      - 'scripts/migrate_2026-09-08_release_drill*.sql'
+      - 'scripts/__tests__/test_evidence_velocity_release_drill.py'
+      - 'scripts/__tests__/test_release_drill_postgres.py'
+      - 'scripts/__tests__/migrate_evidence_velocity_allocator.test.sh'
+      - 'scripts/migrate_2026-07-15_evidence_velocity_allocator.sql'
       - 'scripts/migrate_2026-07-18_campaign_reverse_check_results.sql'
       - 'scripts/__tests__/migrate_campaign_reverse_check_results.test.sh'
       - 'scripts/__tests__/migrate_campaign_activation_drills.test.sh'
@@ -17,6 +23,12 @@ on:
     branches: [main, deploy/research-worker-recovery]
     paths:
       - 'scripts/campaign_reverse_checks.py'
+      - 'scripts/evidence_velocity_release_drill.py'
+      - 'scripts/migrate_2026-09-08_release_drill*.sql'
+      - 'scripts/__tests__/test_evidence_velocity_release_drill.py'
+      - 'scripts/__tests__/test_release_drill_postgres.py'
+      - 'scripts/__tests__/migrate_evidence_velocity_allocator.test.sh'
+      - 'scripts/migrate_2026-07-15_evidence_velocity_allocator.sql'
       - 'scripts/migrate_2026-07-18_campaign_reverse_check_results.sql'
       - 'scripts/__tests__/migrate_campaign_reverse_check_results.test.sh'
       - 'scripts/__tests__/migrate_campaign_activation_drills.test.sh'
@@ -50,3 +62,16 @@ jobs:
         run: ln -s api/node_modules node_modules
       - name: Verify activation drill leases, receipts, and recovery
         run: bash scripts/__tests__/migrate_campaign_activation_drills.test.sh
+
+  release-drill-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated test dependencies
+        run: python -m pip install pytest==8.3.5 psycopg2-binary==2.9.10
+      - name: Verify guarded release, atomic rollback, and late recovery
+        run: python -m pytest -q scripts/__tests__/test_evidence_velocity_release_drill.py scripts/__tests__/test_release_drill_postgres.py
