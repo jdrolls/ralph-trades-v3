@@ -1438,6 +1438,13 @@ class StrategyExecutor:
         # distinct source routes.  Never invent a missing source identity.
         identity_key = (getattr(strategy, "id", None), source_account, follower, canonical_contract)
         source_trade_id = identities.get(identity_key)
+        if source_trade_id is None:
+            restored = self._copy_episode_state().open_episode_for_route(
+                source_account, follower, canonical_contract,
+            )
+            if restored is not None:
+                source_trade_id = restored.route.source_trade_id
+                identities[identity_key] = source_trade_id
         if source_position != 0 and source_trade_id is None:
             candidate = getattr(strategy, "current_execution_intent_id", None)
             if isinstance(candidate, str) and candidate.strip():

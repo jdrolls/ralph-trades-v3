@@ -109,6 +109,8 @@ class CopyEpisode:
                 "window_start": _iso(self.follower_window_start),
                 "window_end": _iso(self.follower_window_end),
             },
+            "pending_source_exit_at": _iso(self.pending_source_exit_at),
+            "pending_follower_exit_at": _iso(self.pending_follower_exit_at),
             "observations": self.observations[-32:],
         }
 
@@ -215,6 +217,17 @@ class CopyEpisodeTracker:
 
     def episode(self, route: CopyRoute) -> CopyEpisode | None:
         return self._episodes.get(route)
+
+    def open_episode_for_route(self, source_account: str, follower_account: str, canonical_contract: str) -> CopyEpisode | None:
+        """Return one rehydrated/open episode for an exact route, if unambiguous."""
+        matches = [
+            episode for route, episode in self._episodes.items()
+            if episode.state == "open"
+            and route.source_account == source_account
+            and route.follower_account == follower_account
+            and route.canonical_contract == canonical_contract
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def observe(
         self,
@@ -640,12 +653,16 @@ def load_open_copy_episodes(
             route = CopyRoute(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
             evidence = row[18] if isinstance(row[18], dict) else {}
             observations = evidence.get("observations", []) if isinstance(evidence, dict) else []
+            from datetime import datetime
+            parse_time = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
             episodes.append(CopyEpisode(
                 route=route, source_entry_at=row[4], source_entry_position=row[5], source_entry_id=row[6],
                 source_exit_at=row[7], source_exit_id=row[8], follower_entry_at=row[9], follower_entry_id=row[10],
                 follower_entry_position=row[11], follower_exit_at=row[12], follower_exit_id=row[13],
                 follower_window_start=row[14], follower_window_end=row[15], state=row[16],
                 causal_classification=row[17], observations=observations,
+                pending_source_exit_at=parse_time(evidence.get("pending_source_exit_at")),
+                pending_follower_exit_at=parse_time(evidence.get("pending_follower_exit_at")),
             ))
         return episodes
     except Exception as exc:
