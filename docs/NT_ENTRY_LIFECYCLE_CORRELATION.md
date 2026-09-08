@@ -31,3 +31,16 @@ requires the account on the response event itself. Execution rows are
 synthesized read-time fill records and are not final order state; only a
 terminal `order_update` is accepted. The bounded reader rejects a response at
 its 200-event limit because truncation would make “latest” ambiguous.
+
+Final receipt validation selects the unique latest native `order_update` by the
+API's numeric millisecond `epoch`, independent of array order. It rejects
+ambiguous timestamps, partial fills claimed as Filled, missing or capped event
+counts, and events before the durable admission or after observation. The CLI
+requests `includeFills=false`; synthesized execution rows cannot resolve an
+admission. Python and SQL validate the same native identity and final state.
+Cross-host clock disagreement therefore leaves the admission unresolved.
+
+The real PostgreSQL tests in `scripts/__tests__/test_nt_lifecycle_receipts.py`
+exercise the actual CLI and receipt routine with isolated broker fixtures. Run
+that suite separately from engine tests so the engine's production-database
+guard does not reject the disposable fixture's historical database name.

@@ -6,15 +6,15 @@ from src.live.entry_lifecycle import AdmissionContext, LifecycleUnresolved, veri
 
 
 def _context():
-    return AdmissionContext("d-1", "Sim-1", "ES 09-26", "Buy", 2, "ralph-marker-1")
+    return AdmissionContext("d-1", "Sim-1", "ES 09-26", "Buy", 2, "ralph-marker-1", datetime(2026, 9, 8, 19, 59, tzinfo=timezone.utc))
 
 
 def _payload(**event):
     return {
         "success": True, "account": "Sim-1", "originalOrderId": "ralph-marker-1",
-        "orderId": "native-7", "events": [{"source": "order_update", "orderState": "Filled", "account": "Sim-1",
+        "orderId": "native-7", "count": 1, "events": [{"source": "order_update", "orderState": "Filled", "account": "Sim-1",
         "originalOrderId": "ralph-marker-1", "orderId": "native-7", "instrument": "ES 09-26", "orderAction": "buy",
-            "quantity": 2, "filled": 2, "timestamp": 1000, **event}],
+            "quantity": 2, "filled": 2, "timestamp": "2026-09-08T20:00:00Z", "epoch": 1788897600000.0, **event}],
     }
 
 
@@ -70,5 +70,40 @@ def test_later_nonterminal_event_stays_open():
         "originalOrderId": "ralph-marker-1", "orderId": "native-7",
         "instrument": "ES 09-26", "orderAction": "buy", "quantity": 2,
     })
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(_context(), payload)
+
+@pytest.mark.parametrize('overrides', [
+    {'filled': 1}, {'epoch': None}, {'epoch': float('nan')},
+    {'epoch': True}, {'epoch': -1}, {'epoch': 1000}, {'source': 'execution'},
+])
+def test_invalid_final_native_proof_is_rejected(overrides):
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(_context(), _payload(**overrides))
+
+
+def test_latest_native_state_uses_epoch_not_array_order_or_iso_float():
+    payload = _payload()
+    older = dict(payload['events'][0], orderState='Working', epoch=1788897599000.0)
+    payload['events'].append(older)
+    payload['count'] = 2
+    assert verify_lifecycle(_context(), payload).terminal_state == 'Filled'
+    older['epoch'] = 1788897601000.0
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(_context(), payload)
+
+
+def test_tied_latest_states_are_ambiguous():
+    payload = _payload()
+    payload['events'].append(dict(payload['events'][0], orderState='Working'))
+    payload['count'] = 2
+    with pytest.raises(LifecycleUnresolved):
+        verify_lifecycle(_context(), payload)
+
+
+@pytest.mark.parametrize('count', [None, True, 0, 2, 200])
+def test_count_must_prove_complete_bounded_response(count):
+    payload = _payload()
+    payload['count'] = count
     with pytest.raises(LifecycleUnresolved):
         verify_lifecycle(_context(), payload)

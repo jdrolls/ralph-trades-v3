@@ -31,7 +31,7 @@ def main() -> int:
         with db.cursor() as cur:
             cur.execute(
                 """SELECT dispatch_id, account, canonical_contract, requested_action,
-                          requested_quantity, custom_order_id
+                          requested_quantity, custom_order_id, admitted_at
                      FROM public.nt_entry_admissions
                     WHERE dispatch_id = %s AND state = 'open'""", (args.dispatch_id,)
             )
@@ -44,7 +44,7 @@ def main() -> int:
         client = CrossTradeClient(CrossTradeAuth())
         try:
             return await client.get_order_lifecycle(
-                context.account, context.custom_order_id, include_fills=True, limit=200,
+                context.account, context.custom_order_id, include_fills=False, limit=200,
             )
         finally:
             await client.close()

@@ -76,40 +76,61 @@ CREATE OR REPLACE FUNCTION public.nt_record_entry_lifecycle_receipt(
 ) RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE rid uuid;
 DECLARE admission_host text;
+DECLARE terminal_event jsonb;
+DECLARE latest_epoch numeric;
+DECLARE admitted_time timestamptz;
 BEGIN
   PERFORM public.nt_require_role('ralph_nt_evidence_reconciler');
-  SELECT host INTO admission_host FROM public.nt_entry_admissions WHERE dispatch_id = p_dispatch_id;
+  SELECT host, admitted_at INTO admission_host, admitted_time FROM public.nt_entry_admissions WHERE dispatch_id = p_dispatch_id;
   IF admission_host IS NULL THEN
     RAISE EXCEPTION 'admission does not exist' USING ERRCODE = '22023';
   END IF;
   PERFORM public.nt_host_lock(admission_host);
+  IF p_payload IS NULL OR jsonb_typeof(p_payload) IS DISTINCT FROM 'object'
+     OR p_payload->'success' IS DISTINCT FROM 'true'::jsonb
+     OR jsonb_typeof(p_payload->'events') IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'malformed lifecycle payload' USING ERRCODE = '22023';
+  END IF;
+  IF jsonb_typeof(p_payload->'count') IS DISTINCT FROM 'number'
+     OR (p_payload->>'count')::numeric IS DISTINCT FROM jsonb_array_length(p_payload->'events')::numeric
+     OR jsonb_array_length(p_payload->'events') NOT BETWEEN 1 AND 199 THEN
+    RAISE EXCEPTION 'incomplete lifecycle payload' USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_payload->'events') e
+             WHERE e->>'source' = 'order_update'
+             AND (jsonb_typeof(e->'epoch') IS DISTINCT FROM 'number')) THEN
+    RAISE EXCEPTION 'invalid lifecycle ordering' USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_payload->'events') e
+             WHERE e->>'source' = 'order_update' AND (e->>'epoch')::numeric <= 0) THEN
+    RAISE EXCEPTION 'invalid lifecycle ordering' USING ERRCODE = '22023';
+  END IF;
+  SELECT max((e->>'epoch')::numeric) INTO latest_epoch
+    FROM jsonb_array_elements(p_payload->'events') e WHERE e->>'source' = 'order_update';
+  IF latest_epoch IS NULL OR latest_epoch < extract(epoch FROM admitted_time) * 1000 OR (SELECT count(*) FROM jsonb_array_elements(p_payload->'events') e
+       WHERE e->>'source' = 'order_update' AND (e->>'epoch')::numeric = latest_epoch) <> 1 THEN
+    RAISE EXCEPTION 'ambiguous lifecycle ordering' USING ERRCODE = '22023';
+  END IF;
+  SELECT e INTO terminal_event FROM jsonb_array_elements(p_payload->'events') e
+    WHERE e->>'source' = 'order_update' AND (e->>'epoch')::numeric = latest_epoch;
   IF p_account IS NULL OR p_account = '' OR p_custom_order_id IS NULL OR p_custom_order_id = ''
      OR p_native_order_id IS NULL OR p_native_order_id = '' OR p_native_order_id = p_custom_order_id
      OR p_contract IS NULL OR p_contract = '' OR p_action IS NULL OR p_action NOT IN ('Buy', 'Sell')
-     OR p_quantity IS NULL OR p_quantity <= 0 OR p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object'
-     OR jsonb_typeof(p_payload->'success') <> 'boolean' OR p_payload->>'success' IS DISTINCT FROM 'true'
+     OR p_quantity IS NULL OR p_quantity <= 0
      OR p_payload->>'account' IS DISTINCT FROM p_account
      OR p_payload->>'originalOrderId' IS DISTINCT FROM p_custom_order_id
      OR p_payload->>'orderId' IS DISTINCT FROM p_native_order_id
-     OR jsonb_typeof(p_payload->'events') <> 'array'
-     OR jsonb_array_length(p_payload->'events') = 0
-     OR (p_payload->'events'->-1)->>'account' IS DISTINCT FROM p_account
-     OR (p_payload->'events'->-1)->>'originalOrderId' IS DISTINCT FROM p_custom_order_id
-     OR (p_payload->'events'->-1)->>'orderId' IS DISTINCT FROM p_native_order_id
-     OR (p_payload->'events'->-1)->>'instrument' IS DISTINCT FROM p_contract
-     OR (p_payload->'events'->-1)->>'orderAction' IS DISTINCT FROM p_action
-     OR (p_terminal_state = 'Filled' AND NOT (p_payload->'events' @> jsonb_build_array(jsonb_build_object(
-          'source', 'order_update', 'orderState', p_terminal_state,
-          'account', p_account, 'originalOrderId', p_custom_order_id,
-          'orderId', p_native_order_id, 'instrument', p_contract,
-          'orderAction', p_action, 'quantity', p_quantity, 'filled', p_quantity))))
-     OR (p_terminal_state <> 'Filled' AND NOT (p_payload->'events' @> jsonb_build_array(jsonb_build_object(
-          'source', 'order_update', 'orderState', p_terminal_state,
-          'account', p_account, 'originalOrderId', p_custom_order_id,
-          'orderId', p_native_order_id, 'instrument', p_contract,
-          'orderAction', p_action, 'quantity', p_quantity))))
-     OR p_terminal_state NOT IN ('Filled', 'Cancelled', 'Canceled', 'Rejected', 'Expired')
+     OR terminal_event->>'account' IS DISTINCT FROM p_account
+     OR terminal_event->>'originalOrderId' IS DISTINCT FROM p_custom_order_id
+     OR terminal_event->>'orderId' IS DISTINCT FROM p_native_order_id
+     OR terminal_event->>'instrument' IS DISTINCT FROM p_contract
+     OR lower(terminal_event->>'orderAction') IS DISTINCT FROM lower(p_action)
+     OR terminal_event->'quantity' IS DISTINCT FROM to_jsonb(p_quantity)
+     OR terminal_event->>'orderState' IS DISTINCT FROM p_terminal_state
+     OR p_terminal_state IS NULL OR p_terminal_state NOT IN ('Filled', 'Cancelled', 'Canceled', 'Rejected', 'Expired')
+     OR (p_terminal_state = 'Filled' AND terminal_event->'filled' IS DISTINCT FROM to_jsonb(p_quantity))
      OR p_observed_at IS NULL OR p_observed_at > clock_timestamp()
+     OR latest_epoch > extract(epoch FROM p_observed_at) * 1000
      OR p_observed_at < clock_timestamp() - interval '10 seconds' THEN
     RAISE EXCEPTION 'stale or malformed lifecycle receipt' USING ERRCODE = '22023';
   END IF;

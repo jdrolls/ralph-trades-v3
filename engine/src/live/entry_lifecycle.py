@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -27,6 +28,7 @@ class AdmissionContext:
     requested_action: str
     requested_quantity: int
     custom_order_id: str
+    admitted_at: datetime
 
 
 @dataclass(frozen=True)
@@ -91,12 +93,12 @@ def _event_filled(event: Mapping[str, Any]) -> int | None:
         return None
 
 
-def _event_epoch(event: Mapping[str, Any]) -> float | None:
-    value = event.get("timestamp")
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+def _event_epoch(event: Mapping[str, Any]) -> float:
+    # CrossTrade epoch is numeric milliseconds; timestamp is an ISO string.
+    value = event.get("epoch")
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise LifecycleUnresolved("lifecycle event epoch is invalid")
+    return value
 
 
 def verify_lifecycle(
@@ -107,7 +109,7 @@ def verify_lifecycle(
 ) -> LifecycleReceipt:
     """Verify one API lifecycle response against a pre-dispatch admission.
 
-    Only an ``execution`` event or a terminal ``order_update`` is accepted.
+    Only the latest native ``order_update`` can establish a terminal state.
     ``api_received``, HTTP ``Sent`` and unsupported/empty responses remain
     unresolved by design.  The raw response is digested for durable audit;
     callers should store the typed fields below rather than arbitrary text.
@@ -118,7 +120,7 @@ def verify_lifecycle(
     if not isinstance(events, list) or not events:
         raise LifecycleUnresolved("lifecycle has no events")
     count = payload.get("count")
-    if isinstance(count, int) and count >= 200:
+    if type(count) is not int or count != len(events) or not 0 < count < 200:
         raise LifecycleUnresolved("lifecycle response may be truncated at the reader limit")
     response_account = payload.get("account")
     if response_account is None or str(response_account) != context.account:
@@ -127,7 +129,7 @@ def verify_lifecycle(
     if response_marker is None or str(response_marker) != context.custom_order_id:
         raise LifecycleUnresolved("lifecycle caller marker missing or mismatched")
     response_native = payload.get("orderId")
-    if response_native is None or str(response_native) == context.custom_order_id:
+    if not isinstance(response_native, str) or not response_native or response_native == context.custom_order_id:
         raise LifecycleUnresolved("lifecycle native order id missing or conflated with caller marker")
 
     relevant: list[Mapping[str, Any]] = []
@@ -141,9 +143,12 @@ def verify_lifecycle(
     if not relevant:
         raise LifecycleUnresolved("lifecycle has no terminal broker event")
     epochs = [_event_epoch(e) for e in relevant]
-    if len(relevant) > 1 and any(epoch is None for epoch in epochs):
-        raise LifecycleUnresolved("lifecycle event ordering is not authoritative")
-    event = max(relevant, key=lambda e: _event_epoch(e) or 0.0)
+    latest = max(epochs)
+    if context.admitted_at.tzinfo is None or latest < context.admitted_at.timestamp() * 1000:
+        raise LifecycleUnresolved("lifecycle event predates this admission")
+    if epochs.count(latest) != 1:
+        raise LifecycleUnresolved("latest lifecycle event is ambiguous")
+    event = relevant[epochs.index(latest)]
     state = str(event.get("orderState") or "")
     if state not in TERMINAL_STATES:
         raise LifecycleUnresolved("latest lifecycle event is not terminal")
@@ -164,8 +169,8 @@ def verify_lifecycle(
     if state == "Filled" and _event_filled(event) != context.requested_quantity:
         raise LifecycleUnresolved("filled lifecycle quantity does not match admission")
     now = observed_at or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None or latest > now.timestamp() * 1000:
+        raise LifecycleUnresolved("invalid observation clock or future lifecycle event")
     return LifecycleReceipt(
         dispatch_id=context.dispatch_id,
         account=context.account,
