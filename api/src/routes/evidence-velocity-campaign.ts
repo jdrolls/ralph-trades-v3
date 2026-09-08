@@ -89,8 +89,10 @@ router.get('/api/forward-test/campaign', async (c) => {
         WHERE e.event_type IN ('reopened','recertified','superseded') AND EXISTS (
           SELECT 1 FROM archetype_catalog_targets t WHERE t.snapshot_id=${snapshot.id} AND t.archetype_key=e.archetype_key
         ) ORDER BY e.created_at DESC,e.id DESC LIMIT 200`,
-      sql`SELECT id,plan_hash,mode,generated_at,input_as_of,((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date,body,applied_at
-        FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 20`,
+      sql`SELECT p.id,p.plan_hash,p.mode,p.generated_at,p.input_as_of,((input_as_of AT TIME ZONE 'America/Denver')::date)::text AS cycle_date,p.body,p.applied_at,
+        ((SELECT count(*) FROM evidence_velocity_actions a WHERE a.plan_id=p.id AND a.applied_at IS NOT NULL)
+          + (SELECT count(*) FROM evidence_velocity_applied_actions a WHERE a.plan_id=p.id))::int AS recorded_write_count
+        FROM evidence_velocity_plans p ORDER BY p.generated_at DESC,p.id DESC LIMIT 20`,
       sql`SELECT a.plan_id,a.disposition,count(*)::int AS count,count(a.applied_at)::int AS applied_count
         FROM evidence_velocity_actions a JOIN (SELECT id FROM evidence_velocity_plans ORDER BY generated_at DESC,id DESC LIMIT 20) p ON p.id=a.plan_id
         GROUP BY a.plan_id,a.disposition ORDER BY a.plan_id,a.disposition`,

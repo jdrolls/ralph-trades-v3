@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test';
+import { afterEach, beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -19,7 +19,7 @@ mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
 let router: any;
 let catalogRouter: any;
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
-const now = new Date();
+const now = new Date('2026-09-08T16:00:00Z');
 function target(key: string, extra: Record<string, unknown> = {}) {
   return { key, target_id: `target-${key}`, target_identity: { strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0' },
     strategy_type_id: `s-${key}`, instrument_id: 'MNQ.v.0', strategy_category: 'breakout', identity_unavailable: false,
@@ -110,7 +110,10 @@ beforeAll(async () => {
   router = (await import('../evidence-velocity-campaign')).default;
   catalogRouter = (await import('../forward-test')).default;
 });
-beforeEach(() => { responses = []; queries.length = 0; queryValues.length = 0; });
+beforeEach(() => {
+  setSystemTime(now); responses = []; queries.length = 0; queryValues.length = 0;
+});
+afterEach(() => setSystemTime());
 
 describe('authenticated evidence-velocity campaign projection', () => {
   test('requires bearer authentication', async () => expect((await router.request('/api/forward-test/campaign')).status).toBe(401));
@@ -208,6 +211,40 @@ describe('authenticated evidence-velocity campaign projection', () => {
     ] });
     const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(body.controller.cycle_runs).toEqual({ '2026-01-15': 2 });
+    expect(body.slo.stop_conditions).toContain('controller_exactly_one_plan_per_mountain_cycle');
+  });
+
+  test('keeps proven weekend observations advisory without hiding their historical records', async () => {
+    responses = healthyResponses({ plans: [
+      { id: 50, input_as_of: now.toISOString(), mode: 'observe', applied_at: null },
+      { id: 41, input_as_of: '2026-08-30T05:28:57Z', mode: 'observe', applied_at: null, recorded_write_count: 0 },
+      { id: 40, input_as_of: '2026-08-30T00:04:45Z', mode: 'observe', applied_at: null, recorded_write_count: 0 },
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    const check = body.slo.checks.find((check: any) => check.id === 'controller_exactly_one_plan_per_mountain_cycle');
+    expect(check).toMatchObject({ ok: true, evidence: { weekend_observe_plan_ids: [41, 40], invalid_cycle_plan_ids: [] } });
+    expect(body.slo.stop_conditions).not.toContain('controller_exactly_one_plan_per_mountain_cycle');
+  });
+
+  for (const extra of [
+    { recorded_write_count: undefined }, { recorded_write_count: null }, { recorded_write_count: '0' },
+    { recorded_write_count: 1 }, { mode: 'bounded_write' }, { mode: 'campaign' },
+    { applied_at: '2026-08-30T05:30:00Z' }, { applied_at: undefined },
+    { cycle_date: '2026-08-28' }, { input_as_of: 'invalid' },
+  ]) test(`weekend plan fails closed with ${JSON.stringify(extra)}`, async () => {
+    responses = healthyResponses({ plans: [
+      { id: 50, input_as_of: now.toISOString(), mode: 'observe', applied_at: null },
+      { id: 41, input_as_of: '2026-08-30T05:28:57Z', mode: 'observe', applied_at: null, recorded_write_count: 0, ...extra },
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
+    expect(body.slo.stop_conditions).toContain('controller_exactly_one_plan_per_mountain_cycle');
+  });
+
+  test('weekend observations alone cannot prove a trading cycle ran', async () => {
+    responses = healthyResponses({ plans: [
+      { id: 41, input_as_of: '2026-08-30T05:28:57Z', mode: 'observe', applied_at: null, recorded_write_count: 0 },
+    ] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json() as any;
     expect(body.slo.stop_conditions).toContain('controller_exactly_one_plan_per_mountain_cycle');
   });
 
@@ -356,6 +393,25 @@ describe('authenticated evidence-velocity campaign projection', () => {
     const unproven = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
     expect(unproven.capacity).toMatchObject({ safe_capacity_ceiling: null, measured_at: null });
     expect(unproven.slo.stop_conditions).toContain('simultaneous_safe_capacity_required');
+  });
+
+  test('compares measured dispatch capacity with enabled seats rather than cold inventory', async () => {
+    responses = healthyResponses({ capacity: [{ configured_numbered_accounts: 160, active_bench_accounts: 160,
+      occupied_active_bench_seats: 90, cold_spares: 70, safe_capacity_ceiling: 90, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.capacity.cold_spares).toBe(70);
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({
+      ok: true, evidence: { active_bench_accounts: 160, occupied_active_bench_seats: 90, demand_basis: 'enabled_bench_seats' },
+    });
+  });
+
+  test.each([undefined, null, true, -1, 1.5, '2'])('fails closed on malformed enabled capacity %p', async (demand) => {
+    responses = healthyResponses({ capacity: [{ active_bench_accounts: 160, occupied_active_bench_seats: demand,
+      safe_capacity_ceiling: 90, measured_at: now.toISOString() }] });
+    const body = await (await router.request('/api/forward-test/campaign', { headers: auth })).json();
+    expect(body.slo.checks.find((check: any) => check.id === 'safe_capacity_ceiling_exceeded')).toMatchObject({
+      ok: false, evidence: { reason: 'enabled_capacity_unavailable' },
+    });
   });
 
   test('blocks campaign scaling when active benches exceed the latest proven ceiling', async () => {

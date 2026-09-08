@@ -17,3 +17,31 @@ Reverse checks are stop conditions, not soft health decoration: stale producer e
 `ralph-daily-digest.timer` runs at 18:10 America/Denver, Monday through Friday, after the 00:00 UTC controller cycle, with `Persistent=true` for missed-timer catch-up. A catch-up that starts on Saturday or Sunday resolves its digest date to the most recent weekday instead of publishing a weekend campaign day. In production the digest collects its existing evidence, then fetches the authenticated local campaign endpoint with `history_date=<digest Mountain date>`; that optional validated parameter returns all current-key certificate events for that Mountain day (the dashboard default remains the latest 200). It renders only fingerprint recertification/reopen events whose valid `created_at` falls on the digest's Mountain date, plus dynamic certified/target progress, next-five forecasts, planned/applied seat changes, and campaign blocker/SLO warnings.
 
 After a successful Telegram response only, the digest atomically records a SHA-256 fingerprint keyed by Mountain date in `engine/state/daily_digest_delivery.json` (or `RALPH_DAILY_DIGEST_STATE_PATH`). A retry with the identical date/fingerprint skips sending. Failed sends never acknowledge delivery. Fixtures and `--dry-run` are offline and never write this ledger.
+
+## Weekend observe history (#1099)
+
+The once-per-trading-day check retains Mountain cycle dates, matching the evening
+chain. Saturday/Sunday observe plans are advisory only when `applied_at` is NULL
+and the database reports zero writes across both action ledgers, including rolled
+back actions. Their IDs remain visible in the check's
+`weekend_observe_plan_ids`; historical rows are never deleted. Missing write
+evidence, write-capable modes, applied weekend plans, and inconsistent dates fail
+closed. Weekday duplicate cycles still block, and weekend history alone cannot
+prove a trading cycle ran. Holiday handling is unchanged. This does not alter
+the separate completed-RTH three-session shadow gate or any capacity threshold.
+
+## Capacity demand and cold spares (#1100)
+
+The safe execution ceiling constrains `occupied_active_bench_seats`: distinct active
+bench accounts with an enabled bench strategy. This is the enabled-seat population
+used by the capacity sampler. `active_bench_accounts` remains the available bench
+inventory, including cold spares; the dashboard labels that inventory separately.
+Adding idle inventory neither demonstrates execution capacity nor consumes an
+execution slot. Missing/malformed enabled-seat demand fails closed. A missing,
+unproven, or stale measurement still blocks, and enabled demand above a fresh proven
+ceiling still blocks. The fill coverage threshold and concurrency bucket are unchanged.
+
+Deployment requires the independent reverse-check reader to read only
+`live_strategies(sim_account_id, role, is_enabled)` in addition to its existing source
+permissions. It receives no write permission. Grant those columns before running
+the new producer, then verify its receipt reports the same enabled demand as the API.

@@ -189,7 +189,7 @@ export default async function CampaignPage({ searchParams }: { searchParams: Sea
 
     <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
       <Summary title="Certification progress" values={{ 'Certified / dynamic current': `${number(catalog.certified_unique_keys)} / ${number(catalog.current)}`, 'Dynamic completion': `${number(catalog.completion_percentage).toFixed(1)}%`, 'Historical baseline': number(catalog.baseline), 'Current denominator delta': number(catalog.delta), 'Exact targets': campaign.targets.total }} />
-      <Summary title="Capacity (observe-only)" values={{ Configured: number(capacity.configured_numbered_accounts), Active: number(capacity.active_bench_accounts), Occupied: number(capacity.occupied_active_bench_seats), 'Cold spares': number(capacity.cold_spares), 'Safe ceiling': text(capacity.safe_capacity_ceiling, 'MISSING — blocking') }} />
+      <Summary title="Capacity (observe-only)" values={{ Configured: number(capacity.configured_numbered_accounts), 'Available bench': number(capacity.active_bench_accounts), 'Enabled bench': number(capacity.occupied_active_bench_seats), 'Cold spares': number(capacity.cold_spares), 'Safe ceiling': text(capacity.safe_capacity_ceiling, 'MISSING — blocking') }} />
       <Summary title="Breadth" values={{ 'Strategy types': number(breadth.unique_strategy_types), Categories: number(breadth.unique_categories), Instruments: number(breadth.unique_instruments), 'Low-frequency share': `${percent(breadth.low_frequency_exact_target_share)} / 25.0%`, 'Low-frequency targets': number(breadth.low_frequency_exact_targets) }} />
       <section className="bg-ralph-card border border-ralph-border rounded-lg p-4">
         <h2 className="font-semibold text-ralph-text mb-3">Completion claim (AC-9)</h2>
