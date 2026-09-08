@@ -53,23 +53,26 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-08-08-issue1500-snapshot-seed-r2";
-        // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
+        private const string ADDON_VERSION   = "v2026-08-09-issue1500-provenance";
+        // Configure from RALPH_NT_WEBHOOK_TOKEN on the NT deployment host.
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
-        // Endpoints target ralph-live (money-path box since the dora split).
-        // The old dora hostnames/IP (100.82.174.29) point at the RETIRED box —
-        // deploying them would silently drop every fill/snapshot/order event
-        // (drift caught 2026-08-07, issue #1500).
-        private const string WEBHOOK_PRIMARY = "http://ralph-live:8900/fills";
-        private const string WEBHOOK_FALLBACK= "http://100.92.182.40:8900/fills";
+        // Receiver host, defined ONCE (PR #1504 review: the host was duplicated
+        // across six constants — one drift-prone copy per endpoint). Targets
+        // ralph-live (money-path box since the dora split); the old dora
+        // hostnames/IP (100.82.174.29) point at the RETIRED box — deploying
+        // them would silently drop every fill/snapshot/order event (#1500).
+        private const string HOST_PRIMARY  = "http://ralph-live:8900";
+        private const string HOST_FALLBACK = "http://100.92.182.40:8900"; // Tailscale IP if MagicDNS fails
+        private const string WEBHOOK_PRIMARY = HOST_PRIMARY  + "/fills";
+        private const string WEBHOOK_FALLBACK= HOST_FALLBACK + "/fills";
         // Account snapshot endpoints (issue #201) — same Bearer auth as /fills.
-        private const string SNAPSHOT_PRIMARY  = "http://ralph-live:8900/account_snapshot";
-        private const string SNAPSHOT_FALLBACK = "http://100.92.182.40:8900/account_snapshot";
+        private const string SNAPSHOT_PRIMARY  = HOST_PRIMARY  + "/account_snapshot";
+        private const string SNAPSHOT_FALLBACK = HOST_FALLBACK + "/account_snapshot";
         // Order-event endpoints (issue #752) — captures OrderUpdate state
         // transitions (submit/accept of the bracket stop/TP legs) so the
         // entry-fill → stop-placement gap is measured directly. Same Bearer auth.
-        private const string ORDER_PRIMARY   = "http://ralph-live:8900/order_update";
-        private const string ORDER_FALLBACK  = "http://100.92.182.40:8900/order_update";
+        private const string ORDER_PRIMARY   = HOST_PRIMARY  + "/order_update";
+        private const string ORDER_FALLBACK  = HOST_FALLBACK + "/order_update";
         // ───────────────────────────────────────────────────────────────────────
 
         // Session-end grid export at 16:05 ET
@@ -78,13 +81,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Account snapshot push cadence (issue #201) — every 60s, all subscribed accounts.
         private static readonly TimeSpan SNAPSHOT_INTERVAL = TimeSpan.FromSeconds(60);
 
-        // Per-account staleness guard (issue #253). If `AccountItemUpdate` stops
-        // firing for an account but the buffered values remain populated, the
-        // addon used to ship the same `observed_at` forever. Skip the POST and
-        // emit `SNAPSHOT_STALE` when `LastUpdateUtc` is older than this window;
-        // operator can grep `journalctl -u ralph-live` for the log line and the
-        // dashboard falls back to em-dash (graceful degradation per #240A).
-        private static readonly TimeSpan SNAPSHOT_STALE_THRESHOLD = TimeSpan.FromMinutes(5);
+        // Issue #253 frozen-feed detection now belongs downstream: each snapshot
+        // carries its source and event_observed_at, so consumers can apply a
+        // source-specific freshness policy using the full observed history.
 
         private struct ExecRow
         {
@@ -126,18 +125,32 @@ namespace NinjaTrader.NinjaScript.AddOns
             public double? UnrealizedPnL;
             public double? BuyingPower;
             public DateTime LastUpdateUtc;
-            // issue #1500: time of the last REAL AccountItemUpdate (never set by
-            // the Get()-driven refresh). The frozen-feed gate compares this
-            // against fill activity to keep the #253 staleness guard honest.
+            // Time of the last real AccountItemUpdate; Get()-refreshes never set it.
             public DateTime LastEventUtc;
+            // "event" for AccountItemUpdate values; "get_refresh" for Account.Get().
+            public string Source;
+            // Broker connection state sampled with Get(); event rows retain prior state.
+            public string ConnectionState;
+
+            public AccountSnapshot Clone()
+            {
+                return new AccountSnapshot
+                {
+                    CashValue = CashValue,
+                    NetLiquidation = NetLiquidation,
+                    RealizedPnL = RealizedPnL,
+                    UnrealizedPnL = UnrealizedPnL,
+                    BuyingPower = BuyingPower,
+                    LastUpdateUtc = LastUpdateUtc,
+                    LastEventUtc = LastEventUtc,
+                    Source = Source,
+                    ConnectionState = ConnectionState,
+                };
+            }
         }
-        // issue #1500 frozen-feed detection state: last fill time per account,
-        // once-per-account log dedupe sets, and the activity-vs-event grace.
-        private static readonly TimeSpan FROZEN_FEED_GRACE = TimeSpan.FromMinutes(2);
-        private readonly Dictionary<string, DateTime> _lastActivityUtc =
-            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _seedZeroLogged   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _frozenFeedLogged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Once-per-account zero-read log dedupe. Every access is protected by
+        // _snapshotLock because timer and NT event threads share snapshot state.
+        private readonly HashSet<string> _seedZeroLogged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, AccountSnapshot> _snapshots =
             new Dictionary<string, AccountSnapshot>(StringComparer.OrdinalIgnoreCase);
         private readonly object _snapshotLock = new object();
@@ -267,67 +280,44 @@ namespace NinjaTrader.NinjaScript.AddOns
             // any platform lock) owns all seeding and refreshing.
         }
 
-        // issue #1500 (rev 2, PR #1504 review): Get()-driven seed/refresh for
-        // accounts the event stream leaves dark — an account that never fires
-        // AccountItemUpdate never enters _snapshots and the 60s timer never
-        // posts it (observed: APEX 0059 dark 645 min on 2026-08-07 across three
-        // NT restarts while active peers resumed). Called ONLY from the snapshot
-        // timer tick. Guards, in order:
-        //   1. Connection gate: skip only when a connection EXISTS and reports
-        //      non-Connected. Null Connection is allowed through — blocking it
-        //      silently re-creates the idle-darkness this fix cures.
-        //   2. Frozen-feed gate (#253 preserved): fills advancing while
-        //      AccountItemUpdate stays silent is the provable frozen-feed tell
-        //      (the BX103090-04 mode) — do NOT refresh-stamp; let SNAPSHOT_STALE
-        //      fire. A truly idle account refreshes freely: with no activity its
-        //      Get() values cannot be meaningfully stale.
-        //   3. Zero gate: refuse only when cash AND netLiq BOTH read 0.0 (a
-        //      not-ready connection); a $0 snapshot on a funded account would
-        //      read as blown broker truth. Logged once per account.
-        //   4. CAS gate: the caller passes the LastUpdateUtc it observed; if an
-        //      event-driven update landed in between, the refresh yields —
-        //      older Get() reads must never overwrite fresher event values.
+        // Issue #1500: always refresh eligible accounts with Account.Get(), but
+        // label the resulting broker read. Consumers, not this exporter, decide
+        // whether event freshness or connected refresh freshness is acceptable.
         private void TrySeedSnapshot(Account acct, DateTime? observedLastUpdateUtc)
         {
             if (acct == null || string.IsNullOrEmpty(acct.Name)) return;
             try
             {
                 var connStatus = acct.Connection?.Status;
+                string connectionState = connStatus.HasValue
+                    ? connStatus.Value.ToString().ToLowerInvariant()
+                    : "unknown";
                 if (connStatus.HasValue && connStatus.Value != ConnectionStatus.Connected)
                     return;
 
-                DateTime lastEvent;
-                DateTime lastActivity;
-                lock (_snapshotLock)
+                // Never hold _snapshotLock while reading the NT account API.
+                double cash = acct.Get(AccountItem.CashValue, Currency.UsDollar);
+                double netLiq = acct.Get(AccountItem.NetLiquidation, Currency.UsDollar);
+                if (cash == 0.0 && netLiq == 0.0 && connectionState != "connected")
                 {
-                    lastEvent = _snapshots.TryGetValue(acct.Name, out AccountSnapshot cur)
-                        ? cur.LastEventUtc : DateTime.MinValue;
-                    _lastActivityUtc.TryGetValue(acct.Name, out lastActivity);
-                }
-                if (lastActivity != default(DateTime) && lastActivity > lastEvent + FROZEN_FEED_GRACE)
-                {
-                    if (_frozenFeedLogged.Add(acct.Name))
-                        Log($"SNAPSHOT_REFRESH_SUPPRESSED account={acct.Name} reason=fills_advancing_without_item_updates — leaving #253 staleness guard armed (issue #1500)");
+                    bool logZero;
+                    lock (_snapshotLock)
+                    {
+                        logZero = _seedZeroLogged.Add(acct.Name);
+                    }
+                    if (logZero)
+                        Log($"SNAPSHOT_SEED_ZERO account={acct.Name} — Get() reads 0/0 with unknown connection; retrying every tick (issue #1500)");
                     return;
                 }
 
-                double cash   = acct.Get(AccountItem.CashValue,      Currency.UsDollar);
-                double netLiq = acct.Get(AccountItem.NetLiquidation, Currency.UsDollar);
-                if (cash == 0.0 && netLiq == 0.0)
-                {
-                    if (_seedZeroLogged.Add(acct.Name))
-                        Log($"SNAPSHOT_SEED_ZERO account={acct.Name} — Get() reads 0/0 (connection not ready?); retrying every tick (issue #1500)");
-                    return;
-                }
-                double realized   = acct.Get(AccountItem.RealizedProfitLoss,   Currency.UsDollar);
+                double realized = acct.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
                 double unrealized = acct.Get(AccountItem.UnrealizedProfitLoss, Currency.UsDollar);
-                double buyingPwr  = acct.Get(AccountItem.BuyingPower,          Currency.UsDollar);
+                double buyingPwr = acct.Get(AccountItem.BuyingPower, Currency.UsDollar);
                 bool seededNew;
                 lock (_snapshotLock)
                 {
                     bool exists = _snapshots.TryGetValue(acct.Name, out AccountSnapshot snap);
-                    // CAS: yield to any event-driven update that landed after the
-                    // caller sampled LastUpdateUtc.
+                    // CAS: yield to an event update that landed after the caller's sample.
                     if (exists != observedLastUpdateUtc.HasValue) return;
                     if (exists && snap.LastUpdateUtc != observedLastUpdateUtc.Value) return;
                     seededNew = !exists;
@@ -336,20 +326,17 @@ namespace NinjaTrader.NinjaScript.AddOns
                         snap = new AccountSnapshot();
                         _snapshots[acct.Name] = snap;
                     }
-                    snap.CashValue      = cash;
+                    snap.CashValue = cash;
                     snap.NetLiquidation = netLiq;
-                    snap.RealizedPnL    = realized;
-                    snap.UnrealizedPnL  = unrealized;
-                    // Trusted once the zero gate passed — a genuine $0 buying
-                    // power must ship (PR #1504 review: the old falsy-zero guard
-                    // kept a stale non-zero value alive forever).
-                    snap.BuyingPower    = buyingPwr;
-                    snap.LastUpdateUtc  = DateTime.UtcNow;
-                    // LastEventUtc deliberately untouched — it tracks only real
-                    // AccountItemUpdate arrivals, which the frozen-feed gate reads.
+                    snap.RealizedPnL = realized;
+                    snap.UnrealizedPnL = unrealized;
+                    snap.BuyingPower = buyingPwr;
+                    snap.LastUpdateUtc = DateTime.UtcNow;
+                    snap.Source = "get_refresh";
+                    snap.ConnectionState = connectionState;
+                    // LastEventUtc deliberately remains the time of the last event.
+                    _seedZeroLogged.Remove(acct.Name);
                 }
-                // Log seeds (rare, diagnostic); refreshes are silent — they fire
-                // every tick for every idle account and would flood the log.
                 if (seededNew)
                     Log($"Seeded snapshot account={acct.Name} cash={cash} netLiq={netLiq} (issue #1500)");
             }
@@ -365,12 +352,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             Execution ex = e.Execution;
             if (ex == null) return;
-
-            // issue #1500: record per-account fill activity. Fills advancing while
-            // AccountItemUpdate stays silent is the provable frozen-feed tell the
-            // snapshot refresh uses to keep the #253 staleness guard armed.
-            if (ex.Account != null && !string.IsNullOrEmpty(ex.Account.Name))
-                lock (_snapshotLock) { _lastActivityUtc[ex.Account.Name] = DateTime.UtcNow; }
 
             string account   = ex.Account?.Name ?? "unknown";
             string instrument= ex.Instrument?.FullName ?? "unknown";  // e.g. "GC 06-26"
@@ -562,36 +543,40 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void OnAccountItemUpdate(object sender, AccountItemEventArgs e)
         {
-            if (e == null || e.Account == null) return;
-
-            string accountName = e.Account.Name ?? "unknown";
-            double value       = e.Value;
-            AccountItem item   = e.AccountItem;
-
-            lock (_snapshotLock)
+            try
             {
-                if (!_snapshots.TryGetValue(accountName, out AccountSnapshot snap))
+                if (e == null || e.Account == null) return;
+
+                string accountName = e.Account.Name ?? "unknown";
+                double value = e.Value;
+                AccountItem item = e.AccountItem;
+                lock (_snapshotLock)
                 {
-                    snap = new AccountSnapshot();
-                    _snapshots[accountName] = snap;
+                    if (!_snapshots.TryGetValue(accountName, out AccountSnapshot snap))
+                    {
+                        snap = new AccountSnapshot();
+                        _snapshots[accountName] = snap;
+                    }
+                    // Track only the fields the /account_snapshot endpoint expects.
+                    switch (item)
+                    {
+                        case AccountItem.CashValue: snap.CashValue = value; break;
+                        case AccountItem.NetLiquidation: snap.NetLiquidation = value; break;
+                        case AccountItem.RealizedProfitLoss: snap.RealizedPnL = value; break;
+                        case AccountItem.UnrealizedProfitLoss: snap.UnrealizedPnL = value; break;
+                        case AccountItem.BuyingPower: snap.BuyingPower = value; break;
+                        default: return;
+                    }
+                    snap.LastUpdateUtc = DateTime.UtcNow;
+                    snap.LastEventUtc = snap.LastUpdateUtc;
+                    snap.Source = "event";
+                    // Event rows retain the last Get()-observed connection state.
                 }
-                // Track only the fields the dora /account_snapshot endpoint
-                // expects. Other AccountItem updates are ignored.
-                switch (item)
-                {
-                    case AccountItem.CashValue:           snap.CashValue       = value; break;
-                    case AccountItem.NetLiquidation:      snap.NetLiquidation  = value; break;
-                    case AccountItem.RealizedProfitLoss:  snap.RealizedPnL     = value; break;
-                    case AccountItem.UnrealizedProfitLoss:snap.UnrealizedPnL   = value; break;
-                    case AccountItem.BuyingPower:         snap.BuyingPower     = value; break;
-                    default: return;
-                }
-                snap.LastUpdateUtc = DateTime.UtcNow;
-                // issue #1500: LastEventUtc records REAL item-update arrivals only
-                // (the refresh path never writes it); recovering events also
-                // re-arm the frozen-feed log for a future freeze.
-                snap.LastEventUtc  = snap.LastUpdateUtc;
-                _frozenFeedLogged.Remove(accountName);
+            }
+            catch (Exception ex)
+            {
+                // Never let snapshot collection failures escape onto the NT event thread.
+                Log($"SNAPSHOT_HANDLER_FAILED err={ex.Message}");
             }
         }
 
@@ -615,13 +600,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         // unrealized, and BuyingPower are nullable and may be omitted.
         private void FireAccountSnapshots()
         {
-            // issue #1500: before building rows, seed accounts that have never
-            // fired an AccountItemUpdate and refresh quiet accounts whose values
-            // are older than ~1.5 ticks. Active accounts stay event-driven; the
-            // #253 staleness skip below fires only when TrySeedSnapshot's own
-            // guards (frozen feed / disconnected / zero reads) keep refusing —
-            // a genuinely dead feed. The observed LastUpdateUtc rides along as
-            // a CAS token so a refresh can never clobber a fresher event update.
+            // Refresh quiet accounts, and also rows missing either required POST
+            // field. The observed LastUpdateUtc is a CAS token so Get() cannot
+            // clobber a fresher event update.
             List<Account> subscribedCopy;
             lock (_subscribed) { subscribedCopy = new List<Account>(_subscribed); }
             foreach (Account acct in subscribedCopy)
@@ -634,7 +615,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (_snapshots.TryGetValue(acct.Name, out AccountSnapshot s))
                     {
                         observed = s.LastUpdateUtc;
-                        needsSeedOrRefresh = (DateTime.UtcNow - s.LastUpdateUtc) > TimeSpan.FromSeconds(90);
+                        needsSeedOrRefresh = s.CashValue == null || s.NetLiquidation == null ||
+                            (DateTime.UtcNow - s.LastUpdateUtc) > TimeSpan.FromSeconds(90);
                     }
                     else
                     {
@@ -651,19 +633,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 rows = new List<KeyValuePair<string, AccountSnapshot>>(_snapshots.Count);
                 foreach (var kv in _snapshots)
                 {
-                    rows.Add(new KeyValuePair<string, AccountSnapshot>(
-                        kv.Key,
-                        // Shallow clone so subsequent updates don't mutate
-                        // the row mid-serialization.
-                        new AccountSnapshot
-                        {
-                            CashValue       = kv.Value.CashValue,
-                            NetLiquidation  = kv.Value.NetLiquidation,
-                            RealizedPnL     = kv.Value.RealizedPnL,
-                            UnrealizedPnL   = kv.Value.UnrealizedPnL,
-                            BuyingPower     = kv.Value.BuyingPower,
-                            LastUpdateUtc   = kv.Value.LastUpdateUtc,
-                        }));
+                    // Clone so subsequent updates cannot mutate a row mid-serialization.
+                    rows.Add(new KeyValuePair<string, AccountSnapshot>(kv.Key, kv.Value.Clone()));
                 }
             }
 
@@ -689,34 +660,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                     continue;
                 }
 
-                // Per-account staleness guard (issue #253). If NT silently stops
-                // firing AccountItemUpdate for one account (observed on
-                // BX103090-04 stalled 487 min while addon kept POSTing the same
-                // observed_at), the buffered values remain populated but
-                // LastUpdateUtc never advances. Skip the POST so the dashboard
-                // falls back to em-dash (graceful degradation per #240A) and
-                // operators get a greppable log line for triage. Operator
-                // workaround: restart NinjaTrader to force re-subscription via
-                // the State.Active block's Account.All enumeration.
-                TimeSpan staleness = DateTime.UtcNow - snap.LastUpdateUtc;
-                if (staleness > SNAPSHOT_STALE_THRESHOLD)
-                {
-                    Log($"SNAPSHOT_STALE account={accountName} staleness_min={staleness.TotalMinutes:F1} threshold_min={SNAPSHOT_STALE_THRESHOLD.TotalMinutes:F1} skipping_post");
-                    skipped++;
-                    continue;
-                }
-
                 string observedAtIso = DateTime.SpecifyKind(snap.LastUpdateUtc, DateTimeKind.Utc).ToString("o");
                 var payloadDict = new Dictionary<string, object>
                 {
-                    ["account"]         = accountName,
-                    ["cash_value"]      = snap.CashValue.Value,
+                    ["account"] = accountName,
+                    ["cash_value"] = snap.CashValue.Value,
                     ["net_liquidation"] = snap.NetLiquidation.Value,
-                    ["observed_at"]     = observedAtIso,
+                    // Event rows use event time; refresh rows use Get()-read time.
+                    ["observed_at"] = observedAtIso,
+                    ["source"] = snap.Source ?? "event",
                 };
-                if (snap.RealizedPnL    != null) payloadDict["realized_pnl"]   = snap.RealizedPnL.Value;
-                if (snap.UnrealizedPnL  != null) payloadDict["unrealized_pnl"] = snap.UnrealizedPnL.Value;
-                if (snap.BuyingPower    != null) payloadDict["buying_power"]   = snap.BuyingPower.Value;
+                if (snap.RealizedPnL != null) payloadDict["realized_pnl"] = snap.RealizedPnL.Value;
+                if (snap.UnrealizedPnL != null) payloadDict["unrealized_pnl"] = snap.UnrealizedPnL.Value;
+                if (snap.BuyingPower != null) payloadDict["buying_power"] = snap.BuyingPower.Value;
+                if (snap.LastEventUtc != DateTime.MinValue)
+                    payloadDict["event_observed_at"] = DateTime.SpecifyKind(snap.LastEventUtc, DateTimeKind.Utc).ToString("o");
+                if (snap.ConnectionState != null) payloadDict["connection_state"] = snap.ConnectionState;
 
                 string payload = JsonConvert.SerializeObject(payloadDict);
 
@@ -728,104 +687,85 @@ namespace NinjaTrader.NinjaScript.AddOns
             Log($"SNAPSHOT_TICK posted={posted} skipped={skipped} subscribed={rows.Count}");
         }
 
-        private async Task PostAccountSnapshotAsync(string json, string account, long startMs)
+        private Task PostAccountSnapshotAsync(string json, string account, long startMs)
         {
-            string url = SNAPSHOT_PRIMARY;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"SNAPSHOT_POSTED account={account} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "account_snapshot");
-                return;
-            }
-            catch (Exception ex)
-            {
-                Log($"SNAPSHOT_POST_RETRY account={account} primary_err={ex.Message} trying fallback");
-            }
-
-            url = SNAPSHOT_FALLBACK;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"SNAPSHOT_POSTED(fallback) account={account} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "account_snapshot");
-            }
-            catch (Exception ex)
-            {
-                Log($"SNAPSHOT_POST_FAILED account={account} err={ex.Message} — snapshot dropped");
-            }
+            return PostWithFallbackAsync(
+                json, SNAPSHOT_PRIMARY, SNAPSHOT_FALLBACK, "account_snapshot", startMs,
+                $"SNAPSHOT_POSTED account={account}",
+                $"SNAPSHOT_POSTED(fallback) account={account}",
+                $"SNAPSHOT_POST_RETRY account={account}",
+                $"SNAPSHOT_POST_FAILED account={account}",
+                " — snapshot dropped");
         }
 
         // ── HTTP POST (runs on threadpool) ────────────────────────────────────
 
-        private async Task PostFillAsync(string json, string account, string instrument, long startMs)
+        private Task PostFillAsync(string json, string account, string instrument, long startMs)
         {
-            string url = WEBHOOK_PRIMARY;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"POSTED account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "fills");
-                return;
-            }
-            catch (Exception ex)
-            {
-                Log($"POST_RETRY account={account} instrument={instrument} primary_err={ex.Message} trying fallback");
-            }
-
-            // Fallback: direct Tailscale IP (in case MagicDNS isn't routing on this machine)
-            url = WEBHOOK_FALLBACK;
-            try
-            {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"POSTED(fallback) account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "fills");
-            }
-            catch (Exception ex)
-            {
-                Log($"POST_FAILED account={account} instrument={instrument} err={ex.Message} — fill is in CSV only");
-            }
+            return PostWithFallbackAsync(
+                json, WEBHOOK_PRIMARY, WEBHOOK_FALLBACK, "fills", startMs,
+                $"POSTED account={account} instrument={instrument}",
+                $"POSTED(fallback) account={account} instrument={instrument}",
+                $"POST_RETRY account={account} instrument={instrument}",
+                $"POST_FAILED account={account} instrument={instrument}",
+                " — fill is in CSV only");
         }
 
         // ── Order-event POST (issue #752, runs on threadpool) ─────────────────
 
-        private async Task PostOrderEventAsync(string json, string account, string orderId, long startMs)
+        private Task PostOrderEventAsync(string json, string account, string orderId, long startMs)
         {
-            string url = ORDER_PRIMARY;
+            return PostWithFallbackAsync(
+                json, ORDER_PRIMARY, ORDER_FALLBACK, "order_update", startMs,
+                $"ORDER_POSTED account={account} order_id={orderId}",
+                $"ORDER_POSTED(fallback) account={account} order_id={orderId}",
+                $"ORDER_POST_RETRY account={account} order_id={orderId}",
+                $"ORDER_POST_FAILED account={account} order_id={orderId}",
+                " — order event dropped");
+        }
+
+        // One POST path for fills, snapshots, and orders. Prefix arguments preserve
+        // the existing greppable log formats while keeping auth checks and latency
+        // calculations exactly once per attempted response.
+        private async Task PostWithFallbackAsync(
+            string json, string primaryUrl, string fallbackUrl, string surface, long startMs,
+            string primaryPostedPrefix, string fallbackPostedPrefix, string retryPrefix,
+            string failurePrefix, string failureSuffix)
+        {
             try
             {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"ORDER_POSTED account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "order_update");
-                return;
+                var content = new StringContent(json, Encoding.UTF8, "application/json");
+                var response = await _http.PostAsync(primaryUrl, content).ConfigureAwait(false);
+                long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                int status = (int)response.StatusCode;
+                Log($"{primaryPostedPrefix} status={status} latency={ms}ms url={primaryUrl}");
+                WarnIfAuthFailure(status, surface);
+                // PR #1504 review: a non-2xx response is a delivery failure, not
+                // a success with a funny number (404 route rename, 422 schema
+                // mismatch, 500) — fall through to the fallback URL instead of
+                // silently dropping the event.
+                if (response.IsSuccessStatusCode) return;
+                Log($"{retryPrefix} primary_status={status} trying fallback");
             }
             catch (Exception ex)
             {
-                Log($"ORDER_POST_RETRY account={account} order_id={orderId} primary_err={ex.Message} trying fallback");
+                Log($"{retryPrefix} primary_err={ex.Message} trying fallback");
             }
 
-            url = ORDER_FALLBACK;
             try
             {
-                var content  = new StringContent(json, Encoding.UTF8, "application/json");
-                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
-                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
-                Log($"ORDER_POSTED(fallback) account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
-                WarnIfAuthFailure((int)response.StatusCode, "order_update");
+                var content = new StringContent(json, Encoding.UTF8, "application/json");
+                var response = await _http.PostAsync(fallbackUrl, content).ConfigureAwait(false);
+                long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                int status = (int)response.StatusCode;
+                Log($"{fallbackPostedPrefix} status={status} latency={ms}ms url={fallbackUrl}");
+                WarnIfAuthFailure(status, surface);
+                if (!response.IsSuccessStatusCode)
+                    Log($"{failurePrefix} fallback_status={status}{failureSuffix}");
             }
             catch (Exception ex)
             {
-                Log($"ORDER_POST_FAILED account={account} order_id={orderId} err={ex.Message} — order event dropped");
+                Log($"{failurePrefix} err={ex.Message}{failureSuffix}");
             }
         }
 

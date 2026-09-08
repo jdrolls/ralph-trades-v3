@@ -17,7 +17,7 @@ Auth: Bearer token in Authorization header.
 Required env:
     RALPH_NT_WEBHOOK_TOKEN   — shared secret (32-byte hex)
 Optional env:
-    RALPH_NT_WEBHOOK_HOST    — default 100.82.174.29 (dora tailscale IP)
+    RALPH_NT_WEBHOOK_HOST    — default 100.92.182.40 (ralph-live tailscale IP)
     RALPH_NT_WEBHOOK_PORT    — default 8900
     RALPH_DB_DSN             — default dbname=ralph user=ralph password=ralph host=localhost
 """
@@ -38,7 +38,10 @@ if not AUTH_TOKEN:
     sys.exit(1)
 
 DB_DSN = os.environ.get("RALPH_DB_DSN", "dbname=ralph user=ralph password=ralph host=localhost")
-BIND_HOST = os.environ.get("RALPH_NT_WEBHOOK_HOST", "100.82.174.29")
+# PR #1504 review: default was the RETIRED dora box's tailscale IP — a fresh
+# deploy without RALPH_NT_WEBHOOK_HOST set would crash-loop on bind
+# (cannot assign requested address). ralph-live's tailnet IP is the home.
+BIND_HOST = os.environ.get("RALPH_NT_WEBHOOK_HOST", "100.92.182.40")
 BIND_PORT = int(os.environ.get("RALPH_NT_WEBHOOK_PORT", "8900"))
 
 logging.basicConfig(
@@ -143,8 +146,9 @@ SNAPSHOT_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext(%s))"
 
 SNAPSHOT_INSERT_SQL = """
 INSERT INTO nt_account_snapshots
-    (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power, observed_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s)
+    (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power,
+     observed_at, source, event_observed_at, connection_state)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 RETURNING id
 """
 
@@ -413,6 +417,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"bad numeric field: {e}"})
             return
 
+        source = payload.get("source", "event")
+        if source not in ("event", "get_refresh"):
+            self._send(400, {"error": "bad source"})
+            return
+        event_observed_at = payload.get("event_observed_at")
+        connection_state = payload.get("connection_state")
+
         try:
             with psycopg2.connect(DB_DSN) as conn:
                 with conn.cursor() as cur:
@@ -430,6 +441,9 @@ class Handler(BaseHTTPRequestHandler):
                             unrealized_pnl,
                             buying_power,
                             payload["observed_at"],
+                            source,
+                            event_observed_at,
+                            connection_state,
                         ),
                     )
                     row = cur.fetchone()
