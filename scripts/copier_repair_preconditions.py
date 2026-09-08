@@ -141,13 +141,13 @@ def plan_digest(plan: CopierStatePlan) -> str:
     for diff in plan.diffs:
         if type(diff.route) is not CopierRoute or not all(type(value) is str for value in (diff.status, diff.detail, diff.action)):
             raise ValueError("copier state plan contains a malformed diff")
-        if diff.status == "excluded_route_armed" and diff.action == "disarm_follower":
+        if diff.status in {"excluded_route_armed", "orphan_armed_tab"} and diff.action in {"disarm_follower", "manual_review"}:
             route = {
                 "master": diff.route.master.strip(),
                 "instrument_root": diff.route.instrument_root.strip().upper(),
                 "resolved_contract": diff.route.resolved_contract.strip(),
                 "follower": diff.route.follower.strip(),
-                "kind": "excluded_route",
+                "kind": "excluded_route" if diff.status == "excluded_route_armed" else "orphan_route",
             }
             if not all(isinstance(route[key], str) and route[key] for key in route):
                 raise ValueError("excluded disarm route identity is malformed")
