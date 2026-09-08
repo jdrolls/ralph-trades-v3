@@ -23,6 +23,7 @@ from typing import Callable, Literal, Optional
 from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
 
 log = logging.getLogger(__name__)
+_DEFAULT_ENTRY_GATE = object()
 
 # NinjaTrader front-month resolution: month code to 2-digit month
 _MONTH_CODES = {
@@ -206,10 +207,11 @@ class CrossTradeTrader:
     REST API: JSON for querying positions, orders, accounts.
     """
 
-    def __init__(self, client: CrossTradeClient, entry_admission_gate=None):
+    def __init__(self, client: CrossTradeClient, entry_admission_gate=_DEFAULT_ENTRY_GATE):
         self.client = client
-        # Entry admission is opt-in because place_order is also used by
-        # emergency flattening and protective/exit paths.
+        if entry_admission_gate is _DEFAULT_ENTRY_GATE:
+            from src.live.maintenance_admission import EntryAdmissionGate
+            entry_admission_gate = EntryAdmissionGate()
         self._entry_admission_gate = entry_admission_gate
 
     async def _acquire_entry(self, enabled: bool):
@@ -312,7 +314,6 @@ class CrossTradeTrader:
                 entry_order_id=0, tp_order_id=0, sl_order_id=0,
                 status="Sent",
             )
-            await self._finish_entry(admission, "confirmed")
             return response
         except CrossTradeTimeoutError as e:
             log.critical(
@@ -402,6 +403,7 @@ class CrossTradeTrader:
         quantity: int = 1,
         price: Optional[float] = None,
         admit_entry: bool = True,
+        reduce_only: bool = False,
     ) -> OrderResult:
         """Place a single order (no bracket) via CrossTrade webhook."""
         instrument = self._instrument_for_nt(instrument_id)
@@ -415,6 +417,8 @@ class CrossTradeTrader:
             "order_type": order_type.lower(),
             "tif": "day",
         }
+        if reduce_only:
+            signal_params["reduce_only"] = "true"
 
         if price is not None:
             if order_type.upper() == "LIMIT":
@@ -437,7 +441,6 @@ class CrossTradeTrader:
                 await self._finish_entry(admission, "rejected")
                 return response
             response = OrderResult(order_id=0, status="Sent")
-            await self._finish_entry(admission, "confirmed")
             return response
         except CrossTradeTimeoutError as e:
             log.critical(
@@ -480,7 +483,19 @@ class CrossTradeTrader:
         quantity: int = 1,
         price: Optional[float] = None,
     ) -> OrderResult:
-        """Place a typed reduction/flatten order outside new-entry admission."""
+        """Place a position-bound reduce-only order outside entry admission."""
+        try:
+            positions = await self.get_positions(account_name=account_name, raise_on_degraded=True)
+        except Exception as exc:
+            return OrderResult(order_id=0, status="Unknown", error=f"position validation failed: {exc}")
+        instrument = self._instrument_for_nt(instrument_id)
+        matching = [p for p in positions if p.instrument == instrument]
+        if len(matching) != 1 or matching[0].net_pos == 0:
+            return OrderResult(order_id=0, status="Rejected", error="no unique live position to reduce")
+        position = matching[0].net_pos
+        expected_action = "Sell" if position > 0 else "Buy"
+        if action != expected_action or quantity <= 0 or quantity > abs(position):
+            return OrderResult(order_id=0, status="Rejected", error="reduction is not bound to current position")
         return await self._place_order(
             account_name=account_name,
             instrument_id=instrument_id,
@@ -489,6 +504,7 @@ class CrossTradeTrader:
             quantity=quantity,
             price=price,
             admit_entry=False,
+            reduce_only=True,
         )
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:

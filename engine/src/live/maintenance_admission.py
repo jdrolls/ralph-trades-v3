@@ -19,6 +19,8 @@ class MaintenanceAdmissionDenied(RuntimeError):
 
 @dataclass(frozen=True)
 class EntryAdmission:
+    host: str
+    producer_id: str
     dispatch_id: str
 
 
@@ -71,14 +73,14 @@ class EntryAdmissionGate:
             raise RuntimeError("malformed entry admission result; refusing provider dispatch")
         if not admitted:
             raise MaintenanceAdmissionDenied(AUTHORITATIVE_HOST)
-        return EntryAdmission(dispatch_id)
+        return EntryAdmission(AUTHORITATIVE_HOST, AUTHORITATIVE_PRODUCER, dispatch_id)
 
     def finish(self, admission: EntryAdmission, outcome: str) -> bool:
         if not isinstance(admission, EntryAdmission) or not isinstance(admission.dispatch_id, str):
             raise RuntimeError("malformed entry admission handle")
         result = self._call(
-            "SELECT public.nt_finish_entry_admission(%s,%s)",
-            (admission.dispatch_id, outcome), expected_type=bool,
+            "SELECT public.nt_finish_entry_admission(%s,%s,%s,%s)",
+            (admission.host, admission.producer_id, admission.dispatch_id, outcome), expected_type=bool,
         )
         if type(result) is not bool:
             raise RuntimeError("malformed entry completion result")

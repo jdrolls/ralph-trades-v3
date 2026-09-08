@@ -49,5 +49,5 @@ def test_unknown_completion_is_never_coerced_or_finished():
     conn = Connection("not-a-bool")
     gate = EntryAdmissionGate(lambda: conn)
     with pytest.raises(RuntimeError):
-        gate.finish(EntryAdmission("d"), "confirmed")
+        gate.finish(EntryAdmission(AUTHORITATIVE_HOST, AUTHORITATIVE_PRODUCER, "d"), "confirmed")
     assert conn.rollbacks == 1

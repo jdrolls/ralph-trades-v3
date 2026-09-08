@@ -55,7 +55,7 @@ def test_place_bracket_includes_protocol_safe_caller_marker_only_when_provided()
 def _trader():
     client = MagicMock()
     client.auth.secret_key = "SEKRIT"
-    return CrossTradeTrader(client)
+    return CrossTradeTrader(client, None)
 
 
 def test_flatten_account_strict_degraded_positions_fails_closed_without_close_signals():

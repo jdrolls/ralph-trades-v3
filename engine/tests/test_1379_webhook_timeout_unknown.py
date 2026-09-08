@@ -65,7 +65,7 @@ async def test_place_bracket_timeout_and_transport_error_are_unknown():
         auth=SimpleNamespace(secret_key="key"),
         send_webhook=AsyncMock(side_effect=CrossTradeTimeoutError("ReadTimeout")),
     )
-    trader = CrossTradeTrader(client)
+    trader = CrossTradeTrader(client, None)
     unknown = await trader.place_bracket("acct", "NQ.v.0", "Buy", 1)
     assert unknown.status == "Unknown"
     assert unknown.status != "Rejected"
@@ -109,12 +109,12 @@ async def test_direct_entry_methods_admit_and_finish_only_authoritative_results(
     order = await trader.place_order("acct", "NQ.v.0", "Buy")
     assert [r.status for r in (bracket, limit, order)] == ["Sent", "Sent", "Sent"]
     assert gate.acquired == 3
-    assert gate.finished == [("dispatch-1", "confirmed")] * 3
+    assert gate.finished == [], "webhook acceptance is not terminal broker evidence"
 
     client.send_webhook.side_effect = ValueError("transport disconnected")
     unknown = await trader.place_order("acct", "NQ.v.0", "Buy")
     assert unknown.status == "Unknown"
-    assert len(gate.finished) == 3, "transport uncertainty must remain open"
+    assert len(gate.finished) == 0, "transport uncertainty must remain open"
 
 
 @pytest.mark.asyncio
@@ -122,6 +122,10 @@ async def test_direct_entry_denial_suppresses_webhook_and_exit_path_is_ungated()
     client = SimpleNamespace(
         auth=SimpleNamespace(secret_key="key"),
         send_webhook=AsyncMock(return_value={"ok": True}),
+        get_positions=AsyncMock(return_value=[{
+            "account": "acct", "instrument": "NQ 09-26", "marketPosition": "Long",
+            "quantity": 1, "averagePrice": 100.0, "unrealizedProfitLoss": 0.0,
+        }]),
     )
     gate = _AdmissionGate(denied=True)
     trader = CrossTradeTrader(client, gate)
@@ -135,10 +139,40 @@ async def test_direct_entry_denial_suppresses_webhook_and_exit_path_is_ungated()
         await trader.place_order("acct", "NQ.v.0", "Buy", admit_entry=False)
 
     # place_order is also the typed emergency/protective path; it remains
-    # ungated unless the caller explicitly marks it as an entry.
+    # position-bound and emits a reduce-only order after fresh validation.
     exit_result = await trader.place_exit_order("acct", "NQ.v.0", "Sell")
     assert exit_result.status == "Sent"
     assert client.send_webhook.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_real_executor_dispatcher_suppresses_webhook_on_default_gate_denial():
+    executor = _unknown_executor()
+    strategy = _strategy()
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    from src.crosstrade.trading import CrossTradeTrader
+    executor.ct_trader = CrossTradeTrader(client, _AdmissionGate(denied=True))
+    executor._execute_crosstrade = StrategyExecutor._execute_crosstrade.__get__(executor)
+
+    await executor._send_order_now(strategy, {"action": "Buy", "reason": "hold-test"})
+
+    assert client.send_webhook.await_count == 0
+    assert executor._record_order.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_default_constructor_cannot_dispatch_without_admission_config():
+    client = SimpleNamespace(
+        auth=SimpleNamespace(secret_key="key"),
+        send_webhook=AsyncMock(return_value={"ok": True}),
+    )
+    trader = CrossTradeTrader(client)
+    with pytest.raises(RuntimeError, match="entry admission unavailable"):
+        await trader.place_order("acct", "NQ.v.0", "Buy")
+    assert client.send_webhook.await_count == 0
 
 
 def _bar(price=100.0):
@@ -189,6 +223,7 @@ def _strategy():
         winner_name="webhook-timeout-test",
         follower_accounts=[],
         orphan_quarantined_at=None,
+        broker_account_name="acct",
     )
 
 

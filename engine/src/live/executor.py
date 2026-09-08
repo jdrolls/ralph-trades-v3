@@ -5219,12 +5219,12 @@ class StrategyExecutor:
                         execution_ledger.resolve_live_order(shadow_intent, None)
                     return
                 result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
-                if getattr(result, "status", "") in ("Sent", "Rejected"):
+                if getattr(result, "status", "") == "Rejected":
                     try:
                         await asyncio.to_thread(
                             self._entry_admission_gate.finish,
                             entry_admission,
-                            "confirmed" if getattr(result, "status", "") == "Sent" else "rejected",
+                            "rejected",
                         )
                     except Exception as exc:
                         log.critical(
