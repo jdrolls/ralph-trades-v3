@@ -303,10 +303,11 @@ Receipts `id=1..3` predate the capability steps, so the current SLO check report
 bounded_write_authority_revoked]`. They are retained, not rewritten — an older receipt is weaker evidence, not
 false evidence.
 
-Every run finished with `controller_bounded_write` disabled and the registry map byte-identical to
-its baseline; `armed_stage` returned to 2. The append-only guarantee is enforced twice — `ralph`
-holds only `SELECT, INSERT`, and an owner `UPDATE`/`DELETE` raises
-`campaign activation drill runs are append-only`.
+Every historical run finished with `controller_bounded_write` disabled and the registry map
+byte-identical to its baseline; `armed_stage` returned to 2. At that time `ralph` held
+`SELECT, INSERT`. The hardened migration now leaves it `SELECT` only on drill receipts;
+new receipts are written through the session-bound server functions. An owner
+`UPDATE`/`DELETE` still raises `campaign activation drill runs are append-only`.
 
 The first receipt is the point of the artifact: a manual checklist would have been ticked "passed"
 on a drill whose proof step could not succeed for any input. The failing run is preserved because
