@@ -1534,17 +1534,18 @@ class StrategyExecutor:
                 await notify_missed_roundtrip(
                     episode,
                     lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
-                    record_drop=lambda alert_type, subject, reason: record_fire(
-                        alert_type,
-                        subject,
-                        severity=SEVERITY_CRITICAL,
-                        delivery_action=ACTION_DROP,
-                        delivered=False,
-                        message=reason,
-                    ),
+                    record_drop=self._record_copy_episode_drop,
                 )
         except Exception as exc:
             log.warning("copy_episode_observation_failed: %s", type(exc).__name__)
+
+    @staticmethod
+    def _record_copy_episode_drop(alert_type: str, subject: str, reason: str) -> None:
+        """Keep the audit adapter explicit for the alert binding safety guard."""
+        record_fire(
+            alert_type, subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_DROP, delivered=False, message=reason,
+        )
 
     def rearm_copy_episode_route(
         self, strategy, *, follower_account: str, canonical_contract: str,
