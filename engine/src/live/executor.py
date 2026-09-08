@@ -129,6 +129,30 @@ def emit_canary_selfcheck(router: object, strategy: object) -> bool:
     return True
 
 
+
+def emit_canary_evaluation(router: object, strategy: object, bar_time: object, signal_rows: int) -> bool:
+    """Receipt real bar evaluation without claiming a trade or canary SLO pass.
+
+    A quiet strategy still exercises routing. This diagnostic is restricted to
+    designated sim seats and is deliberately distinct from execution evidence.
+    """
+    if getattr(strategy, "role", None) not in {"bench", "test"}:
+        return False
+    if getattr(strategy, "executor_revision", None) != "canary":
+        return False
+    if not isinstance(signal_rows, int) or isinstance(signal_rows, bool) or signal_rows <= 0:
+        return False
+    if not feature_enabled(router, "canary_selfcheck", strategy):
+        return False
+    log.info(
+        "executor_canary_evaluation: strategy_id=%s role=%s executor_revision=canary "
+        "bar_time=%s signal_rows=%d evidence_kind=evaluation_only",
+        getattr(strategy, "id", "unknown"), getattr(strategy, "role", "unknown"),
+        bar_time, signal_rows,
+    )
+    return True
+
+
 def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
     """Normalize a Timestamp to tz-naive UTC for safe comparison with IBKR bars."""
     if ts.tzinfo is not None:
@@ -4060,6 +4084,11 @@ class StrategyExecutor:
                 str(e),
             )
             return None
+
+        # #1095: prove the designated sim route evaluates actual bars even when
+        # no entry fires. The receipt grants no execution/certification evidence.
+        emit_canary_evaluation(getattr(self, "feature_router", None), strategy,
+                               df.index[-1], len(signals))
 
         # Issue #343: log input-window shape whenever a signal fires so we can
         # empirically confirm the bb_squeeze input-window bug (500 1m bars →

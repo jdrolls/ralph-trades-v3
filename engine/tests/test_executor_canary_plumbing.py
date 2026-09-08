@@ -42,7 +42,7 @@ for module_name in (
     sys.modules.setdefault(module_name, MagicMock())
 sys.modules["src.config"].MINI_INSTRUMENT_MAP = {}
 
-from src.live.executor import LiveStrategy, StrategyExecutor, emit_canary_selfcheck
+from src.live.executor import LiveStrategy, StrategyExecutor, emit_canary_selfcheck, emit_canary_evaluation
 from src.live.feature_router import FeatureRouter
 
 def strategy(strategy_id, role, executor_revision):
@@ -80,6 +80,30 @@ assert "strategy_id=109702" in receipt
 assert "role=bench" in receipt
 assert "executor_revision=canary" in receipt
 assert "109701" not in receipt
+
+stream.seek(0); stream.truncate(0)
+logger.addHandler(handler)
+try:
+    assert emit_canary_evaluation(router, canary_seat, "2026-09-08 16:50:00", 50)
+    assert not emit_canary_evaluation(router, real_seat, "bar", 50)
+    assert not emit_canary_evaluation(FeatureRouter({"canary_selfcheck": "stable"}),
+                                     strategy(109703, "live", "canary"), "bar", 50)
+    assert not emit_canary_evaluation(router, strategy(109704, "bench", "stable"), "bar", 50)
+    assert not emit_canary_evaluation(FeatureRouter({}), canary_seat, "bar", 50)
+    for bad_rows in (0, -1, True, None, "50"):
+        assert not emit_canary_evaluation(router, canary_seat, "bar", bad_rows)
+finally:
+    logger.removeHandler(handler)
+receipt = stream.getvalue()
+assert receipt.count("executor_canary_evaluation:") == 1
+assert "evidence_kind=evaluation_only" in receipt
+assert "strategy_id=109702" in receipt
+assert "bar_time=2026-09-08 16:50:00 signal_rows=50" in receipt
+assert "executor_canary_selfcheck:" not in receipt
+# No entry/order call is needed to prove the evaluation-only route.
+source = inspect.getsource(StrategyExecutor.generate_signal)
+assert source.index("module.generate_signals(") < source.index("emit_canary_evaluation(")
+assert source.index("emit_canary_evaluation(") < source.index("# Issue #343")
 
 source = inspect.getsource(StrategyExecutor.execute_signal)
 assert "emit_canary_selfcheck" in source
