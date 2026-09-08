@@ -40,3 +40,5 @@ Compile `scripts/ninjatrader-console/Observe-RalphRecovery.swift` to the sibling
 6. The coordinator must independently verify the physical outcome and final clean observer manifest before recording success, then follow the full readiness and stabilization contract before exact-scope resumption. No receipt is minted by the worker or observer.
 
 No physical drill is established by protocol tests or a successful macOS compilation. Current globally pending simulation orders still block any host-wide process operation. The complete #1616 vertical remains open until its SQL/coordinator binding and physical drills are proved.
+
+Validation: the complete integrated Python suite passed 133 tests, including a real temporary PostgreSQL adapter exercise with separate capability/executor roles. The updated Swift helper compiled successfully with the actual macOS SDK. The helper was not executed; neither compilation nor these tests establish installed custody, screen capture, or physical NT execution.
