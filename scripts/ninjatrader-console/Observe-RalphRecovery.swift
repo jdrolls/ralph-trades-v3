@@ -21,7 +21,7 @@ func privateText(_ name: String) -> String {
           let value = try? String(contentsOf: path, encoding: .utf8) else { fail("private_observer_config_unavailable") }
     return value
 }
-let expectedTitle = privateText("windows-app-title.txt").trimmingCharacters(in: .newlines)
+let expectedTitle = privateText("rustdesk-peer-title.txt").trimmingCharacters(in: .newlines)
 guard !expectedTitle.isEmpty else { fail("window_title_unconfigured") }
 let detectorText = privateText("secret-patterns.json")
 guard let detectors = try? JSONDecoder().decode([String].self, from: Data(detectorText.utf8)), !detectors.isEmpty else { fail("secret_detectors_unconfigured") }
@@ -40,7 +40,7 @@ struct Foreground {
 func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 func front() -> Foreground {
     guard let app = NSWorkspace.shared.frontmostApplication,
-          app.bundleIdentifier == "com.microsoft.rdc.macos",
+          app.bundleIdentifier == "com.carriez.rustdesk",
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
           let top = windows.first(where: { ($0[kCGWindowLayer as String] as? Int) == 0 }),
           top[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier,
@@ -109,7 +109,7 @@ do { try ocrData.write(to: output.deletingPathExtension().appendingPathExtension
 catch { fail("coverage_write_failed") }
 let result: [String: Any] = ["started_at": started, "finished_at": Date().timeIntervalSince1970,
     "foreground_pid": before.pid, "foreground_window_id": before.window,
-    "window_title_sha256": before.titleDigest, "foreground_bundle": "com.microsoft.rdc.macos",
+    "window_title_sha256": before.titleDigest, "foreground_bundle": "com.carriez.rustdesk",
     "input_counters": inputs, "ocr_sha256": digest(ocrData)]
 do {
     let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])

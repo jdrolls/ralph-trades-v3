@@ -146,7 +146,7 @@ def test_real_pg_signed_file_relay_launch_and_unknown_receipt(launch_runtime, mo
     monkeypatch.setattr(io,'root',lambda:tmp_path)
     monkeypatch.setattr(io,'os',SimpleNamespace(name='nt'))
     journal=ClaimJournal(tmp_path)
-    challenge={'nonce':'1'*32,'session_id':3,'worker_pid':900,'issued_at':c.time.time()-1,'expires_at':c.time.time()+110,'host':'nt-windows','mode':'attended_rdp'}
+    challenge={'nonce':'1'*32,'session_id':3,'worker_pid':900,'issued_at':c.time.time()-1,'expires_at':c.time.time()+110,'host':'nt-windows','mode':'attended_console'}
     class Observer:
         stopped=False
         def poll(self): return 0 if self.stopped else None
@@ -157,14 +157,19 @@ def test_real_pg_signed_file_relay_launch_and_unknown_receipt(launch_runtime, mo
         def start_observer(self,claim): self.claim=claim; return observer
         def packet(self,host,action,name,data=None,run_id=None):
             if host=='windows':
+                if action=='write' and name=='recording-finish':
+                    from test_ninjatrader_console_recording import recording_evidence
+                    write_fixed(tmp_path,'recording-report.json',canonical(seal(recording_evidence(self.claim,challenge['nonce'],self.permit['intent_id'],'ninjatrader_launch'),registry.keys['transport'],purpose='console_recording')))
                 result=io.endpoint(action,name,incoming=data)
                 if action=='write' and name=='permit':
                     permit=validate_permit(open_packet(data,registry.keys['transport'],purpose='dispatch'),challenge,c.time.time())
+                    self.permit=permit
                     ack=open_packet((tmp_path/'attendance.json').read_bytes(),registry.keys['observer'],purpose='attendance')
                     def safe(): validate_attendance(ack,challenge,permit,c.time.time())
                     journal.consume(permit,c.time.time())
                     probe=SimpleNamespace(process_ids=lambda: [p['pid'] for p in self.processes])
                     report=worker.dispatch_once(permit,probe=probe,custody=(3,1),assert_safe=safe)
+                    report.update(recording_session_id='nt-recovery-'+'a'*32,console_lease_generation=12)
                     write_fixed(tmp_path,'dispatch-report.json',canonical(seal(report,registry.keys['transport'],purpose='dispatch_report')))
                     process=self.processes[0]
                     startup={'claim_id':permit['claim_id'],'pid':process['pid'],'session_id':3,'started_at':process['started_at'],
@@ -177,7 +182,7 @@ def test_real_pg_signed_file_relay_launch_and_unknown_receipt(launch_runtime, mo
             if name=='attendance':
                 now=c.time.time()
                 ack={'nonce':challenge['nonce'],'session_id':3,'worker_pid':900,'claim_id':self.claim,'issued_at':now,'expires_at':now+2,
-                     'capture_sha256':'a'*64,'observer_run_id':self.run,'foreground_pid':5,'foreground_window_id':6,'window_title_sha256':'b'*64,'mode':'attended_rdp'}
+                     'capture_sha256':'a'*64,'observer_run_id':self.run,'foreground_pid':5,'foreground_window_id':6,'window_title_sha256':'b'*64,'mode':'attended_console'}
                 return canonical(seal(ack,registry.keys['observer'],purpose='attendance'))
             if name=='manifest':
                 return canonical(seal({'claim_id':self.claim,'observer_run_id':self.run,'scrub_verdict':'clean','frame_count':1,'frames_sha256':'d'*64},registry.keys['observer'],purpose='capture_manifest'))
@@ -196,6 +201,7 @@ def test_real_pg_signed_file_relay_launch_and_unknown_receipt(launch_runtime, mo
             intent_store=registry.store,risk_gate=gate,executor=executor)
         executor.finalize()
         assert relay.launches==1
+        assert executor.reconciliation['console_recording']['payload']['recovery_claim_id']==relay.claim
         assert executor.reconciliation['physical_launch']=='process_and_window_observed'
         assert executor.reconciliation['broker_account_copier_feed_readiness']=='unverified'
         assert executor.reconciliation['hold_release']=='not_permitted'
@@ -258,4 +264,4 @@ def test_readiness_probe_rejects_old_process_without_touching_window():
     probe=SimpleNamespace(custody=lambda:(3,1),process_ids=lambda:[700],
         process_identity=lambda *args:c.utcnow()-timedelta(seconds=10))
     with pytest.raises(worker.TransportError,match='predates'):
-        worker.observe_startup(permit,probe,(3,1))
+        worker.observe_startup(permit,probe,(3,1),lambda:None)

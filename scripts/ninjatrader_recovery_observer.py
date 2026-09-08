@@ -32,7 +32,7 @@ HELPER = Path(__file__).resolve().parent / "ninjatrader-console" / "Observe-Ralp
 def validate_frame(frame, *, started, now, baseline):
     if (type(frame) is not dict
             or set(frame) != {"started_at", "finished_at", "foreground_pid", "foreground_bundle", "input_counters", "ocr_sha256", "foreground_window_id", "window_title_sha256"}
-            or frame["foreground_bundle"] != "com.microsoft.rdc.macos"
+            or frame["foreground_bundle"] != "com.carriez.rustdesk"
             or type(frame["foreground_pid"]) is not int or frame["foreground_pid"] <= 0
             or type(frame["foreground_window_id"]) is not int or frame["foreground_window_id"] <= 0
             or any(type(frame[name]) is not str or not re.fullmatch(r"[0-9a-f]{64}", frame[name]) for name in ("ocr_sha256", "window_title_sha256"))
@@ -57,7 +57,7 @@ def observe(*, root, claim_id, duration=60):
     root = safe_root(root)
     if root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
         raise TransportError("observer root must be private to its owner")
-    for name in ("challenge.key", "observer.key", "secret-patterns.json", "windows-app-title.txt"):
+    for name in ("challenge.key", "observer.key", "secret-patterns.json", "rustdesk-peer-title.txt"):
         path = root / name
         read_fixed(root, name)
         if path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077:
@@ -68,9 +68,9 @@ def observe(*, root, claim_id, duration=60):
     observer_key = read_fixed(root, "observer.key")
     if challenge_key == observer_key:
         raise TransportError("observer and challenge keys must be distinct")
-    expected_title = read_fixed(root, "windows-app-title.txt").decode("utf-8").rstrip("\r\n")
+    expected_title = read_fixed(root, "rustdesk-peer-title.txt").decode("utf-8").rstrip("\r\n")
     if not expected_title:
-        raise TransportError("expected Windows App window title required")
+        raise TransportError("expected RustDesk window title required")
     patterns_raw = json.loads(read_fixed(root, "secret-patterns.json"))
     if type(patterns_raw) is not list or not patterns_raw or any(type(p) is not str or not p.strip() for p in patterns_raw):
         raise TransportError("nonempty secret detectors required")
@@ -130,7 +130,7 @@ def observe(*, root, claim_id, duration=60):
             entries.append({"capture": capture.name, "sha256": digest, "observed_at": frame["started_at"], "foreground_pid": frame["foreground_pid"], "foreground_window_id": frame["foreground_window_id"], "window_title_sha256": frame["window_title_sha256"], "ocr_sha256": frame["ocr_sha256"]})
             ack = {"nonce": challenge["nonce"], "session_id": challenge["session_id"], "worker_pid": challenge["worker_pid"],
                    "claim_id": claim_id, "issued_at": frame["started_at"], "expires_at": frame["started_at"] + MAX_ATTENDANCE_SECONDS,
-                   "capture_sha256": digest, "observer_run_id": run_id, "foreground_pid": frame["foreground_pid"], "foreground_window_id": frame["foreground_window_id"], "window_title_sha256": frame["window_title_sha256"], "mode": "attended_rdp"}
+                   "capture_sha256": digest, "observer_run_id": run_id, "foreground_pid": frame["foreground_pid"], "foreground_window_id": frame["foreground_window_id"], "window_title_sha256": frame["window_title_sha256"], "mode": "attended_console"}
             write_fixed(root, "attendance.json", canonical(seal(ack, observer_key, purpose="attendance")))
             time.sleep(0.1)
         clean = bool(entries)
@@ -142,7 +142,7 @@ def observe(*, root, claim_id, duration=60):
         (records / "frames.json").write_bytes(frames)
         # The signed manifest stays bounded even for long capture sequences;
         # its digest binds the complete private frame/OCR coverage index.
-        manifest = {"observer_run_id": run_id, "claim_id": claim_id, "mode": "attended_rdp", "scrub_verdict": "clean" if clean else "not_clean", "frame_count": len(entries), "frames_sha256": hashlib.sha256(frames).hexdigest()}
+        manifest = {"observer_run_id": run_id, "claim_id": claim_id, "mode": "attended_console", "scrub_verdict": "clean" if clean else "not_clean", "frame_count": len(entries), "frames_sha256": hashlib.sha256(frames).hexdigest()}
         (records / "manifest.json").write_bytes(canonical(seal(manifest, observer_key, purpose="capture_manifest")))
     return {"observer_run_id": run_id, "scrub_verdict": "clean" if clean else "not_clean", "frame_count": len(entries)}
 

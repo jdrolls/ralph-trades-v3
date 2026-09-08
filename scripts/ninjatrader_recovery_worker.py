@@ -2,7 +2,7 @@
 """Manually launched, one-claim, interactive Windows NT lifecycle worker.
 
 No scheduled task, service, shell dispatch, caller path, or unattended loop.
-Start this fixed script inside the authorized RDP session before the coordinator
+Start this fixed script inside the authorized console session before the coordinator
 issues a permit. It publishes a random visible challenge and accepts one sealed
 permit plus one fresh Mac custody acknowledgement from fixed protected files.
 PostgreSQL authority remains with the coordinator. A returned dispatch report is
@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 
+from ninjatrader_console_session import recorded_session
 from ninjatrader_recovery_executor import NT_EXECUTABLE, WindowsNinjaTraderPlatform
 from ninjatrader_recovery_transport import (
     ClaimJournal, TransportError, canonical, open_packet, read_fixed, safe_root,
@@ -96,12 +97,14 @@ class InteractiveWindowsProbe:
 
     def custody(self):
         session = self.session_of(os.getpid())
-        # WTSConnectState=8 (0 Active), WTSClientProtocolType=16 (2 RDP).
+        # WTSConnectState=8 (0 Active), WTSClientProtocolType=16 (0 console).
+        self.kernel.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
         if (self._query(session, 8, ctypes.c_int) != 0
-                or self._query(session, 16, ctypes.c_ushort) != 2
+                or self._query(session, 16, ctypes.c_ushort) != 0
+                or self.kernel.WTSGetActiveConsoleSessionId() != session
                 or self._query(session, 5, str).casefold() != "administrator"
                 or self._query(session, 7, str).casefold() != "ninjatrader-jdr"):
-            raise TransportError("exact active Administrator RDP session required")
+            raise TransportError("exact active Administrator console session required")
         class LastInput(ctypes.Structure):
             _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
         value = LastInput(ctypes.sizeof(LastInput), 0)
@@ -217,9 +220,10 @@ def dispatch_once(permit, *, probe, custody, assert_safe):
     return {"dispatch_state": "requested" if accepted else "unknown", "claim_id": permit["claim_id"], "operation": permit["operation"]}
 
 
-def observe_startup(permit, probe, custody):
+def observe_startup(permit, probe, custody, assert_recording):
     deadline = time.monotonic()+20
     while time.monotonic() < deadline:
+        assert_recording()
         if probe.custody() != custody:
             raise TransportError("custody changed during startup observation")
         pids = probe.process_ids()
@@ -255,10 +259,7 @@ def observe_startup(permit, probe, custody):
     raise TransportError("startup window not observed within bound")
 
 
-def run_once():
-    if os.name != "nt": raise TransportError("interactive Windows worker required")
-    safe_root(ROOT)
-    verify_root_acl()
+def _run_recorded(session):
     transport_key = read_fixed(ROOT, "transport.key")
     observer_key = read_fixed(ROOT, "observer.key")
     challenge_key = read_fixed(ROOT, "challenge.key")
@@ -268,61 +269,116 @@ def run_once():
     custody = probe.custody()
     journal = ClaimJournal(ROOT)
     now = time.time()
-    challenge = {"nonce": "".join(str(secrets.randbelow(10)) for _ in range(32)), "session_id": custody[0], "worker_pid": os.getpid(), "issued_at": now, "expires_at": now + 120, "host": "nt-windows", "mode": "attended_rdp"}
+    challenge = {"nonce": "".join(str(secrets.randbelow(10)) for _ in range(32)), "session_id": custody[0], "worker_pid": os.getpid(), "issued_at": now, "expires_at": now + 120, "host": "nt-windows", "mode": "attended_console"}
+    session._session["recovery_challenge_nonce"] = challenge["nonce"]
+    window = session.action(_show_challenge, challenge["nonce"])
+    session._session["recovery_result"] = "failed"
+    try:
+        write_fixed(ROOT, "challenge.json", canonical(seal(challenge, challenge_key, purpose="challenge")))
+        consumed = False
+        report = {"dispatch_state": "not_dispatched"}
+        try:
+            deadline = time.monotonic() + 110
+            while time.monotonic() < deadline:
+                session.action(window.update)
+                if probe.custody() != custody:
+                    raise TransportError("Windows desktop custody changed")
+                try:
+                    packet = read_fixed(ROOT, "permit.json")
+                    permit = validate_permit(open_packet(packet, transport_key, purpose="dispatch"), challenge, time.time())
+                except FileNotFoundError:
+                    time.sleep(0.05)
+                    continue
+                # A mismatched or expired file is a refusal, never a retry loop that
+                # could later act unexpectedly when someone replaces its contents.
+                def assert_safe():
+                    session.action(_no_effect)
+                    validate_challenge(challenge, time.time())
+                    validate_permit(permit, challenge, time.time())
+                    if permit["expires_at"] - time.time() < 1.2:
+                        raise TransportError("insufficient dispatch deadline")
+                    if probe.custody() != custody:
+                        raise TransportError("Windows desktop custody changed")
+                    ack = open_packet(read_fixed(ROOT, "attendance.json"), observer_key, purpose="attendance")
+                    validate_attendance(ack, challenge, permit, time.time())
+                assert_safe()
+                session._session["recovery_claim_id"] = permit["claim_id"]
+                session._session["recovery_intent_id"] = permit["intent_id"]
+                session._session["recovery_operation"] = permit["operation"]
+                journal.consume(permit, time.time())
+                consumed = True
+                report = {"dispatch_state": "unknown", "claim_id": permit["claim_id"], "operation": permit["operation"]}
+                report = session.action(dispatch_once, permit, probe=probe, custody=custody, assert_safe=assert_safe)
+                session.action(_no_effect)
+                break
+            else:
+                raise TransportError("attended worker request window expired")
+        finally:
+            # Signed transport report is dispatch evidence only. Never mint success
+            # or a full readiness receipt from this acknowledgement.
+            report["claim_consumed_locally"] = consumed
+            report["reported_at"] = time.time()
+            report["recording_session_id"] = session._session["session_id"]
+            report["console_lease_generation"] = session._session["lease_generation"]
+            write_fixed(ROOT, "dispatch-report.json", canonical(seal(report, transport_key, purpose="dispatch_report")))
+        if consumed and permit["operation"] == "ninjatrader_launch":
+            try:
+                startup = session.action(observe_startup, permit, probe, custody, lambda: session.action(_no_effect))
+                session.action(_no_effect)
+            except Exception:
+                startup = {"claim_id": permit["claim_id"], "window_state": "unknown", "observed_at": time.time()}
+            write_fixed(ROOT, "startup-report.json", canonical(seal(startup, transport_key, purpose="startup_report")))
+        # Keep the challenge visible until the independently recording Mac observer
+        # has finalized. No effect is possible here; the consumed claim is immutable.
+        finish_deadline = time.monotonic()+8
+        while time.monotonic()<finish_deadline:
+            session.action(window.update)
+            try:
+                finished = open_packet(read_fixed(ROOT,"recording-finish.json"),transport_key,purpose="recording_finish")
+            except FileNotFoundError:
+                time.sleep(.1); continue
+            expected = {"claim_id":permit["claim_id"],"nonce":challenge["nonce"],"recording_session_id":session._session["session_id"]}
+            if finished != expected: raise TransportError("recording finish binding mismatch")
+            session.action(_no_effect)
+            session._session["recovery_result"] = "complete"
+            return report
+        raise TransportError("recording finish acknowledgement unavailable")
+    finally:
+        # A refused broker action must not inject even cleanup UI. Destroy the
+        # challenge only while custody remains ours; process exit removes it.
+        try: session.action(window.destroy)
+        except Exception: pass
+
+
+def _no_effect():
+    return None
+
+
+def _show_challenge(nonce):
     import tkinter
     window = tkinter.Tk()
     window.title("Ralph attended recovery custody challenge")
     window.attributes("-topmost", True)
-    tkinter.Label(window, text="RALPH RECOVERY " + challenge["nonce"], font=("Consolas", 18)).pack(padx=12, pady=12)
+    tkinter.Label(window, text="RALPH RECOVERY " + nonce, font=("Consolas", 18)).pack(padx=12, pady=12)
     window.update()
-    write_fixed(ROOT, "challenge.json", canonical(seal(challenge, challenge_key, purpose="challenge")))
-    consumed = False
-    report = {"dispatch_state": "not_dispatched"}
+    return window
+
+
+def run_once():
+    if os.name != "nt": raise TransportError("interactive Windows worker required")
+    safe_root(ROOT)
+    verify_root_acl()
+    session = None
     try:
-        deadline = time.monotonic() + 110
-        while time.monotonic() < deadline:
-            window.update()
-            if probe.custody() != custody:
-                raise TransportError("Windows desktop custody changed")
-            try:
-                packet = read_fixed(ROOT, "permit.json")
-                permit = validate_permit(open_packet(packet, transport_key, purpose="dispatch"), challenge, time.time())
-            except FileNotFoundError:
-                time.sleep(0.05)
-                continue
-            # A mismatched or expired file is a refusal, never a retry loop that
-            # could later act unexpectedly when someone replaces its contents.
-            def assert_safe():
-                validate_challenge(challenge, time.time())
-                validate_permit(permit, challenge, time.time())
-                if permit["expires_at"] - time.time() < 1.2:
-                    raise TransportError("insufficient dispatch deadline")
-                if probe.custody() != custody:
-                    raise TransportError("Windows desktop custody changed")
-                ack = open_packet(read_fixed(ROOT, "attendance.json"), observer_key, purpose="attendance")
-                validate_attendance(ack, challenge, permit, time.time())
-            assert_safe()
-            journal.consume(permit, time.time())
-            consumed = True
-            report = {"dispatch_state": "unknown", "claim_id": permit["claim_id"], "operation": permit["operation"]}
-            report = dispatch_once(permit, probe=probe, custody=custody, assert_safe=assert_safe)
-            break
-        else:
-            raise TransportError("attended worker request window expired")
+        with recorded_session() as session:
+            return _run_recorded(session)
     finally:
-        window.destroy()
-        # Signed transport report is dispatch evidence only. Never mint success
-        # or a full readiness receipt from this acknowledgement.
-        report["claim_consumed_locally"] = consumed
-        report["reported_at"] = time.time()
-        write_fixed(ROOT, "dispatch-report.json", canonical(seal(report, transport_key, purpose="dispatch_report")))
-    if consumed and permit["operation"] == "ninjatrader_launch":
-        try:
-            startup = observe_startup(permit, probe, custody)
-        except Exception:
-            startup = {"claim_id": permit["claim_id"], "window_state": "unknown", "observed_at": time.time()}
-        write_fixed(ROOT, "startup-report.json", canonical(seal(startup, transport_key, purpose="startup_report")))
-    return report
+        if session is not None and session.evidence is not None:
+            # Final recording evidence is separately reconciled after the durable
+            # UNKNOWN receipt; capture shutdown may outlast the effect budget.
+            evidence = session.evidence
+            write_fixed(ROOT, "recording-report.json", canonical(seal(evidence,
+                read_fixed(ROOT, "transport.key"), purpose="console_recording")))
 
 
 def main():

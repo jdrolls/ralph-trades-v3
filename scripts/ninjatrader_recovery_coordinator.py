@@ -110,6 +110,7 @@ class FixedRelay:
     def _packet_command(self, host, action, packet, run_id=None):
         allowed = {("windows", "read", "challenge"), ("windows", "read", "dispatch-report"), ("windows", "read", "startup-report"),
                    ("windows", "write", "permit"), ("windows", "write", "attendance"),
+                   ("windows", "write", "recording-finish"), ("windows", "read", "recording-report"),
                    ("mac", "write", "challenge"), ("mac", "write", "observer-stop"),
                    ("mac", "read", "attendance"), ("mac", "read", "manifest")}
         if (host, action, packet) not in allowed:
@@ -439,6 +440,11 @@ class AttendedCloseExecutor:
                 time.sleep(.1)
             if report is None:
                 raise NotReady("dispatch_outcome_unknown")
+            if (type(report.get("recording_session_id")) is not str
+                    or not re.fullmatch(r"nt-recovery-[0-9a-f]{32}", report["recording_session_id"])
+                    or type(report.get("console_lease_generation")) is not int or report["console_lease_generation"]<=0):
+                raise NotReady("mandatory_console_recording_unbound")
+            self.console_recording_binding = report
             # Read actual process state through SSH, not the worker's requested
             # acknowledgement. No CT flatness is inferred after NT is absent.
             after = self.after_dispatch()
@@ -480,6 +486,38 @@ class AttendedCloseExecutor:
                 self.reconciliation["capture_manifest"] = json.loads(manifest_raw)
             except Exception:
                 self.reconciliation["capture_verdict"] = "not_clean_or_unavailable"
+        binding = getattr(self, "console_recording_binding", None)
+        if binding is not None:
+            try:
+                finish = {"claim_id":claim,"nonce":self.challenge["nonce"],"recording_session_id":binding["recording_session_id"]}
+                self.relay.packet("windows","write","recording-finish",canonical(seal(finish,self.registry.keys["transport"],purpose="recording_finish")))
+                # This is after the durable receipt, outside the effect deadline.
+                stop = time.monotonic()+5
+                while True:
+                    try:
+                        raw = self.relay.packet("windows","read","recording-report")
+                        recorded = open_packet(raw,self.registry.keys["transport"],purpose="console_recording")
+                        if recorded.get("recovery_claim_id")==claim: break
+                    except Exception:
+                        pass
+                    if time.monotonic()>=stop: raise NotReady("console_recording_unavailable")
+                    time.sleep(.1)
+                if (recorded.get("session_id")!=binding["recording_session_id"]
+                        or recorded.get("lease_generation")!=binding["console_lease_generation"]
+                        or recorded.get("recovery_challenge_nonce")!=self.challenge["nonce"]
+                        or recorded.get("recovery_intent_id")!=str(self.request.durable_intent.intent_id)
+                        or recorded.get("recovery_operation")!=self.operation.value
+                        or recorded.get("recovery_mode")!="attended_console" or recorded.get("recovery_result")!="complete"
+                        or recorded.get("scrub_verdict")!="clean" or recorded.get("capture_stopped") is not True
+                        or recorded.get("capture_verified") is not True or recorded.get("artifacts_verified") is not True
+                        or type(recorded.get("evidence_hmac_sha256")) is not str or not re.fullmatch(r"[0-9a-f]{64}",recorded["evidence_hmac_sha256"])
+                        or type(recorded.get("recording_sha256")) is not str or not re.fullmatch(r"[0-9a-f]{64}",recorded["recording_sha256"])):
+                    raise NotReady("console_recording_not_clean")
+                self.reconciliation["console_recording"] = json.loads(raw)
+            except Exception:
+                self.reconciliation["console_recording_verdict"] = "not_clean_or_unavailable"
+        else:
+            self.reconciliation["console_recording_verdict"] = "not_clean_or_unavailable"
         if custody_packet is not None:
             self.reconciliation["preclose_custody"] = custody_packet
         if observer is not None and observer.poll() is None:

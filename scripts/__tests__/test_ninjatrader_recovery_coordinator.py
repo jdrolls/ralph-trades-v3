@@ -132,7 +132,7 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
     events = []
     import ninjatrader_launch_outage
     monkeypatch.setattr(ninjatrader_launch_outage, "publish_context", lambda *args: events.append("persist_containment"))
-    challenge = {"nonce": "1"*32, "session_id": 3, "worker_pid": 900, "issued_at": clock.value-1, "expires_at": clock.value+100, "host": "nt-windows", "mode": "attended_rdp"}
+    challenge = {"nonce": "1"*32, "session_id": 3, "worker_pid": 900, "issued_at": clock.value-1, "expires_at": clock.value+100, "host": "nt-windows", "mode": "attended_console"}
     request = SimpleNamespace(durable_intent=SimpleNamespace(replay_key="replay", intent_id=uuid.uuid4()),
                               grant=SimpleNamespace(grant_id=uuid.uuid4(), expires_at=coordinator.utcnow()+timedelta(seconds=60)),
                               lease=SimpleNamespace(lease_id=uuid.uuid4(), expires_at=coordinator.utcnow()+timedelta(seconds=60)),
@@ -162,10 +162,13 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
                 payload = {"nonce": challenge["nonce"], "session_id": 3, "worker_pid": 900, "claim_id": claim,
                            "issued_at": clock.value, "expires_at": clock.value+2, "capture_sha256": "a"*64,
                            "observer_run_id": run, "foreground_pid": 5, "foreground_window_id": 6,
-                           "window_title_sha256": "b"*64, "mode": "attended_rdp"}
+                           "window_title_sha256": "b"*64, "mode": "attended_console"}
                 return canonical(seal(payload, keys["observer"], purpose="attendance"))
             if name == "dispatch-report":
-                return canonical(seal({"claim_id": claim, "dispatch_state": "requested"}, keys["transport"], purpose="dispatch_report"))
+                return canonical(seal({"claim_id": claim, "dispatch_state": "requested", "recording_session_id":"nt-recovery-"+"a"*32,"console_lease_generation":12}, keys["transport"], purpose="dispatch_report"))
+            if name == "recording-report":
+                from test_ninjatrader_console_recording import recording_evidence
+                return canonical(seal(recording_evidence(claim,challenge['nonce'],str(request.durable_intent.intent_id),'ninjatrader_close'),keys['transport'],purpose='console_recording'))
             if name == "manifest":
                 return canonical(seal({"claim_id": claim, "observer_run_id": run, "scrub_verdict": "clean", "frame_count": 1, "frames_sha256": "d"*64}, keys["observer"], purpose="capture_manifest"))
             pytest.fail("unexpected route")
@@ -184,3 +187,4 @@ def test_close_composition_publishes_identity_before_permit_and_retains_unknown(
     assert executor.reconciliation["physical_close"] == "observed_absent"
     assert executor.reconciliation["hold_release"] == "not_permitted"
     assert observer.stopped
+    assert executor.reconciliation["console_recording"]["payload"]["recovery_claim_id"]==claim

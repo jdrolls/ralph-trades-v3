@@ -28,8 +28,8 @@ def root():
 def endpoint(action, packet, *, run_id=None, incoming=None):
     directory = root()
     windows = os.name == "nt"
-    allowed_read = {"challenge", "dispatch-report", "startup-report"} if windows else {"attendance", "manifest"}
-    allowed_write = {"permit", "attendance"} if windows else {"challenge", "observer-stop"}
+    allowed_read = {"challenge", "dispatch-report", "startup-report", "recording-report"} if windows else {"attendance", "manifest"}
+    allowed_write = {"permit", "attendance", "recording-finish"} if windows else {"challenge", "observer-stop"}
     if action == "write" and packet in allowed_write:
         if type(incoming) is not bytes or not 0 < len(incoming) <= MAX_PACKET_BYTES:
             raise TransportError("packet size invalid")
@@ -51,12 +51,12 @@ def endpoint(action, packet, *, run_id=None, incoming=None):
     raise TransportError("packet route is not allowed")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("read", "write"))
-    parser.add_argument("packet", choices=("challenge", "permit", "attendance", "dispatch-report", "startup-report", "manifest", "observer-stop"))
+    parser.add_argument("packet", choices=("challenge", "permit", "attendance", "dispatch-report", "startup-report", "recording-report", "recording-finish", "manifest", "observer-stop"))
     parser.add_argument("--run-id")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         incoming = sys.stdin.buffer.read(MAX_PACKET_BYTES + 1) if args.action == "write" else None
         sys.stdout.buffer.write(endpoint(args.action, args.packet, run_id=args.run_id, incoming=incoming))

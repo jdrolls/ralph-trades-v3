@@ -20,7 +20,7 @@ NOW = 1800000000
 
 def challenge():
     return {"nonce": "12345678901234567890123456789012", "session_id": 3, "worker_pid": 999,
-            "issued_at": NOW - 1, "expires_at": NOW + 100, "host": "nt-windows", "mode": "attended_rdp"}
+            "issued_at": NOW - 1, "expires_at": NOW + 100, "host": "nt-windows", "mode": "attended_console"}
 
 
 def permit():
@@ -35,7 +35,7 @@ def ack(p):
     return {"nonce": challenge()["nonce"], "session_id": 3, "worker_pid": 999,
             "claim_id": p["claim_id"], "issued_at": NOW - 1, "expires_at": NOW + 1,
             "capture_sha256": "a" * 64, "observer_run_id": p["observer_run_id"],
-            "foreground_pid": 50, "foreground_window_id": 123, "window_title_sha256": "b" * 64, "mode": "attended_rdp"}
+            "foreground_pid": 50, "foreground_window_id": 123, "window_title_sha256": "b" * 64, "mode": "attended_console"}
 
 
 def test_exact_authenticated_binding_and_durable_one_shot(tmp_path):
@@ -84,7 +84,7 @@ def test_attendance_rejects_replay_staleness_and_custody_swap(changes):
 
 def frame():
     return {"started_at": NOW, "finished_at": NOW + .1, "foreground_pid": 99,
-            "foreground_bundle": "com.microsoft.rdc.macos", "input_counters": [0] * 9,
+            "foreground_bundle": "com.carriez.rustdesk", "input_counters": [0] * 9,
             "ocr_sha256": "a" * 64, "foreground_window_id": 123, "window_title_sha256": "b" * 64}
 
 

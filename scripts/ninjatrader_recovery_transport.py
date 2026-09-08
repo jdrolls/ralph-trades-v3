@@ -94,7 +94,7 @@ def validate_challenge(payload, now):
     if set(payload) != {"nonce", "session_id", "worker_pid", "issued_at", "expires_at", "host", "mode"}:
         raise TransportError("invalid challenge shape")
     _fresh(payload, now, 120)
-    if (payload["host"] != "nt-windows" or payload["mode"] != "attended_rdp"
+    if (payload["host"] != "nt-windows" or payload["mode"] != "attended_console"
             or type(payload["nonce"]) is not str or not re.fullmatch(r"[0-9]{32}", payload["nonce"])
             or any(type(payload[name]) is not int or payload[name] <= 0 for name in ("session_id", "worker_pid"))):
         raise TransportError("invalid challenge binding")
@@ -130,7 +130,7 @@ def validate_attendance(payload, challenge, permit, now):
     if set(payload) != required:
         raise TransportError("invalid attendance shape")
     _fresh(payload, now, MAX_ATTENDANCE_SECONDS)
-    if (payload["mode"] != "attended_rdp" or any(payload[name] != challenge[name] for name in ("nonce", "session_id", "worker_pid"))
+    if (payload["mode"] != "attended_console" or any(payload[name] != challenge[name] for name in ("nonce", "session_id", "worker_pid"))
             or payload["claim_id"] != permit["claim_id"]
             or any(type(payload[name]) is not int for name in ("session_id", "worker_pid"))
             or payload["observer_run_id"] != permit["observer_run_id"] or not _uuid(payload["observer_run_id"])

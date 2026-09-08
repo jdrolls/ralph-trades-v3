@@ -9,7 +9,7 @@ engine/.venv/bin/python scripts/ninjatrader_recovery_preflight.py --json
 
 Its nonzero exit means at least one gate is blocked or unproved. It intentionally cannot pass the UI/account/copier gates with the currently installed probes. No successful physical recovery, simulation drill, or automatic resumption is established by this command or by the simulation transcript registry. The monitoring service remains monitoring-only pending #1620/#1621.
 
-The Windows executor, PostgreSQL intent store, and simulation transcript registry are separate components. There is no complete attended recovery coordinator yet. The fixed one-action worker and macOS observation commands now exist in [the attended transport](NT_ATTENDED_TRANSPORT.md); they still require trusted coordinator signing, relay and SQL reconciliation. Do not bind them by replacing unknowns with operator-supplied booleans. Agent attendance through the authorized macOS Windows App session is valid attendance; an additional Jonathan-only observation requirement is unnecessary.
+The Windows executor, PostgreSQL intent store, and simulation transcript registry are separate components. The bounded manual close/absence/launch coordinator and signed relay now exist alongside [the attended transport](NT_ATTENDED_TRANSPORT.md). They still require independently verified maintenance containment, actual capture evidence and reviewed provisioning before execution. Process readiness alone is not complete recovery. Do not bind them by replacing unknowns with operator-supplied booleans. Agent attendance through the authorized macOS RustDesk console view is valid attendance; an additional Jonathan-only observation requirement is unnecessary.
 
 ## Integration defects corrected by this patch
 
