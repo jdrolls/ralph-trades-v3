@@ -119,6 +119,9 @@ MARKER_FIELD_PATTERN = r"[A-Za-z0-9._~%-]*"
 MARKER_RE = re.compile(
     rf"<!--\s*routine:repeat-alert:({MARKER_FIELD_PATTERN}):({MARKER_FIELD_PATTERN})\s*-->"
 )
+CRITICAL_TRACKING_MARKER_RE = re.compile(
+    rf"<!--\s*routine:critical-alert:({MARKER_FIELD_PATTERN}):({MARKER_FIELD_PATTERN})\s*-->"
+)
 
 HISTOGRAM_BAR_WIDTH = 24
 HISTOGRAM_MAX_ROWS = 45
@@ -701,6 +704,7 @@ def load_marker_index(
         return None
 
     index: dict[str, int] = {}
+    critical_index: dict[str, int] = {}
     for item in items:
         if not isinstance(item, Mapping):
             continue
@@ -710,6 +714,13 @@ def load_marker_index(
             continue
         for encoded_type, encoded_subject in MARKER_RE.findall(str(item.get("body") or "")):
             index.setdefault(_render_marker(encoded_type, encoded_subject), number)
+        for encoded_type, encoded_subject in CRITICAL_TRACKING_MARKER_RE.findall(str(item.get("body") or "")):
+            critical_index.setdefault(_render_marker(encoded_type, encoded_subject), number)
+    # R2 can file a one-off CRITICAL before it becomes chronic enough for R1.
+    # Reuse that tracking issue rather than creating a second one (#1312).
+    # If both already exist, R1's own marker wins regardless of API ordering.
+    for needle, number in critical_index.items():
+        index.setdefault(needle, number)
     return index
 
 

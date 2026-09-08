@@ -4,14 +4,14 @@
 #   1. this timer is not enabled anywhere by this change (it is only a repo
 #      file; `systemctl --user daemon-reload` never enables a unit), and
 #   2. the wrapper runs `--dry-run` unless CRITICAL_ALERT_PROMOTER_LIVE=1 is set
-#      in engine/.env, so even an accidentally-enabled timer files nothing.
+#      in ~/.config/ralph/alert-triage.env, so accidental enablement files nothing.
 #
 # Copy this unit, but do NOT enable the timer until:
 #   1. `alert_fires` (#1310) has at least 7 days of real rows, and
 #   2. #1311 (repeat-alert killer) has run cleanly for a week — this routine
 #      defers to its issues, so it must not go first, and
-#   3. an authenticated `gh` CLI exists on the host (ralph-live had none as of
-#      2026-07-28; the wrapper aborts loudly rather than filing nothing).
+#   3. gh is installed and ~/.config/ralph/alert-triage.env (0600) contains the
+#      scoped GH_TOKEN. See docs/ALERT_TRIAGE_ROLLOUT.md for current setup.
 #
 # Operator-activated arming, in this order (mirrors #1311's two-step arming):
 #   1. cp scripts/systemd/ralph-critical-alert-promoter.{service,timer} \
@@ -19,7 +19,7 @@
 #      systemctl --user enable --now ralph-critical-alert-promoter.timer
 #      (still dry-run — review the journal / engine/critical_alert_promoter.log);
 #   2. only after reviewing that dry-run against real data: set
-#      CRITICAL_ALERT_PROMOTER_LIVE=1 in engine/.env (read by EnvironmentFile
+#      CRITICAL_ALERT_PROMOTER_LIVE=1 in ~/.config/ralph/alert-triage.env (read by EnvironmentFile
 #      below), and flip UNITS_MANIFEST.tsv from `none` to `live`.
 [Unit]
 Description=Ralph CRITICAL alert promoter (#1312)
@@ -29,6 +29,10 @@ After=network.target postgresql.service
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+EnvironmentFile=%h/live/ralph-trades-v3/scripts/alert-triage-defaults.env
+# Required scoped identity shared with R1; this unit remains unarmed.
+EnvironmentFile=%h/.config/ralph/alert-triage.env
+ExecStartPre=/bin/bash -c 'test -n "$$GH_TOKEN"'
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/critical-alert-promoter-wrapper.sh
 # Outer backstop above the wrapper's CRITICAL_ALERT_PROMOTER_TIMEOUT default of 300s.
 TimeoutStartSec=360

@@ -504,6 +504,54 @@ class IdempotencyTests(unittest.TestCase):
         self.assertIn("--json", index_calls[0])
         self.assertIn("number,body", index_calls[0])
 
+    def test_critical_issue_is_reused_when_one_off_alert_becomes_chronic(self):
+        gh = FakeGh()
+        item = candidate(alert_type="unit:failure", subject_id="seat/1")
+        critical_marker = rak.marker(item.alert_type, item.subject_id).replace(
+            "routine:repeat-alert:", "routine:critical-alert:",
+        )
+        gh.issues[7] = {
+            "title": "Existing critical alert", "body": critical_marker,
+            "labels": [], "comments": [], "state": "open",
+        }
+        with mock.patch.object(rak, "_run_gh", gh):
+            for _ in range(2):
+                summary, _ = rak.process([item], now=NOW)
+                self.assertEqual(1, summary["existing"])
+                self.assertEqual(0, summary["filed"])
+                self.assertEqual(0, summary["errors"])
+        self.assertEqual(0, gh.count("issue create"))
+
+    def test_repeat_marker_wins_over_critical_marker_in_either_api_order(self):
+        item = candidate()
+        for critical_number, repeat_number in [(7, 9), (9, 7)]:
+            gh = FakeGh()
+            for number, body in [
+                (critical_number, rak.marker(item.alert_type, item.subject_id).replace(
+                    "routine:repeat-alert:", "routine:critical-alert:",
+                )),
+                (repeat_number, rak.marker(item.alert_type, item.subject_id)),
+            ]:
+                gh.issues[number] = {
+                    "title": "Tracked", "body": body, "labels": [],
+                    "comments": [], "state": "open",
+                }
+            with mock.patch.object(rak, "_run_gh", gh):
+                index = rak.load_marker_index("jdrolls/ralph-trades-v3")
+            self.assertEqual(repeat_number, index[rak.marker(item.alert_type, item.subject_id)])
+
+    def test_critical_note_marker_does_not_hide_an_untracked_alert(self):
+        gh = FakeGh()
+        item = candidate()
+        gh.issues[7] = {
+            "title": "Unrelated note", "body": rak.marker(item.alert_type, item.subject_id).replace(
+                "routine:repeat-alert:", "routine:critical-alert-note:",
+            ), "labels": [], "comments": [], "state": "open",
+        }
+        with mock.patch.object(rak, "_run_gh", gh):
+            summary, _ = rak.process([item], now=NOW)
+        self.assertEqual(1, summary["filed"])
+
     def test_untrustworthy_index_is_fail_closed_not_a_duplicate(self):
         gh = FakeGh()
         item = candidate(alert_type="a", subject_id="1")

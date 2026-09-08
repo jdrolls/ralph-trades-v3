@@ -1,19 +1,7 @@
-# SHIPS DISABLED (#1311) — deliberately inert, twice over:
-#   1. this timer is not enabled anywhere by this change (it is only a repo
-#      file; `systemctl --user daemon-reload` never enables a unit), and
-#   2. the wrapper runs `--dry-run` unless REPEAT_ALERT_KILLER_LIVE=1 is set in
-#      engine/.env, so even an accidentally-enabled timer files nothing.
-#
-# Arming is an operator decision, in this order (on ralph-live):
-#   1. apply scripts/migrate_v5-3_alert_fires.sql and let alert_fires
-#      accumulate >= 7 days of rows (#1310);
-#   2. install + authenticate `gh` for the service user;
-#   3. cp scripts/systemd/ralph-repeat-alert-killer.{service,timer} \
-#        ~/.config/systemd/user/ && systemctl --user daemon-reload
-#      systemctl --user enable --now ralph-repeat-alert-killer.timer
-#      (still dry-run — review the journal output);
-#   4. only after reviewing that dry-run: set REPEAT_ALERT_KILLER_LIVE=1 in
-#      engine/.env, and flip UNITS_MANIFEST.tsv from `none` to `live`.
+# Nightly R1 triage on ralph-live (#1311), activated for #1312's live-week evidence.
+# The wrapper defaults to dry-run; the host-local alert-triage.env must explicitly
+# set REPEAT_ALERT_KILLER_LIVE=1 after an intended-host dry-run is reviewed.
+# See docs/ALERT_TRIAGE_ROLLOUT.md for verification and the R2 clean-week gate.
 [Unit]
 Description=Ralph repeat-alert killer — chronic alerts become tracked issues (#1311)
 
