@@ -51,11 +51,16 @@ fi
 
 send_telegram() {
     local msg="$1"
+    # Issue #1781: RESOLVED pages classify themselves as lifecycle_resolved so
+    # R1/R2 stop counting them as unresolved failures. Default 'actionable' on
+    # the helper (gotcha #105): DIVERGENCE/TIMED OUT/FAILED/ABORTED keep paging.
+    local outcome="${2:-actionable}"
     if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
         TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
             "$SCRIPT_DIR/notify.sh" \
             --type overnight_follower_heartbeat_alert --subject funded_followers --severity CRITICAL \
             --source scripts/overnight-follower-heartbeat-wrapper.sh --message "$msg" \
+            --outcome "$outcome" \
             --parse-mode HTML --timeout 15 --silent-on-missing-creds \
             > /dev/null 2>&1 || true
     fi
@@ -134,7 +139,7 @@ if [[ -n "$RESOLVED" ]]; then
     send_telegram "✅ <b>Follower-Heartbeat (P3-E): RESOLVED</b>
 Follower-propagation incident(s) cleared.
 <pre>$(html_escape "$RESOLVED")</pre>
-Time: ${END_TS} · Host: $(hostname)"
+Time: ${END_TS} · Host: $(hostname)" 'lifecycle_resolved'
 fi
 
 if [ "$EXIT_CODE" -eq 0 ]; then

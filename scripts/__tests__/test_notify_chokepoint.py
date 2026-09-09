@@ -235,3 +235,126 @@ def test_a_test_that_exports_its_own_credentials_is_unaffected(tmp_path, monkeyp
     _REAL_LOAD_TELEGRAM_ENVIRONMENT()
 
     assert os.environ["TELEGRAM_BOT_TOKEN"] == "test-owned-token"
+
+
+# --- issue #1781: outcome classification on the alert_fires row ---------------
+
+
+def test_default_outcome_is_actionable_in_the_audit_row(monkeypatch):
+    rows = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
+
+    notify_module.notify("failure", "subject", "CRITICAL", "body", source="test")
+
+    assert rows[0]["outcome"] == "actionable"
+
+
+def test_explicit_outcome_is_persisted_in_row_and_envelope(monkeypatch):
+    rows = []
+    buzz_calls = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        notify_module,
+        "_send_buzz_alert",
+        lambda message, **kwargs: buzz_calls.append(kwargs),
+    )
+
+    assert (
+        notify_module.notify(
+            "winner_refresh", "subject", "INFO", "body", source="test",
+            outcome="lifecycle_success",
+        )
+        is True
+    )
+
+    assert rows[0]["outcome"] == "lifecycle_success"
+    # The envelope is the payload persisted on the row AND handed to Buzz, so
+    # the classification must ride in both copies.
+    assert rows[0]["payload"]["outcome"] == "lifecycle_success"
+    buzz_envelope = notify_module.parse_alert_envelope(buzz_calls[0]["envelope_json"])
+    assert buzz_envelope["outcome"] == "lifecycle_success"
+
+
+def test_invalid_outcome_fails_loud(monkeypatch):
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: None)
+    sent = []
+    monkeypatch.setattr(
+        notify_module, "send_telegram", lambda message, **kwargs: sent.append(message) or True
+    )
+
+    with pytest.raises(ValueError, match="invalid alert outcome"):
+        notify_module.notify("typo", "subject", "CRITICAL", "body", source="test", outcome="success")
+    assert sent == []
+
+    # CLI path: argparse rejects an unknown outcome with a non-zero exit before
+    # any delivery or audit write is attempted.
+    with pytest.raises(SystemExit) as exc:
+        notify_module.main(
+            [
+                "--type", "t", "--subject", "s", "--severity", "CRITICAL",
+                "--source", "test", "--message", "body", "--outcome", "success",
+            ]
+        )
+    assert exc.value.code != 0
+
+
+def test_log_only_path_carries_outcome(monkeypatch):
+    rows = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs) or True)
+
+    rc = notify_module.main(
+        [
+            "--type", "weekend_winner_refresh_alert", "--subject", "winner_refresh",
+            "--severity", "INFO", "--source", "test", "--message", "done",
+            "--log-only", "--delivered", "true", "--delivery-action", "immediate",
+            "--outcome", "lifecycle_success",
+        ]
+    )
+
+    assert rc == 0
+    assert rows[0]["outcome"] == "lifecycle_success"
+    assert rows[0]["payload"]["outcome"] == "lifecycle_success"
+
+
+def test_log_only_default_outcome_is_actionable(monkeypatch):
+    rows = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs) or True)
+
+    rc = notify_module.main(
+        [
+            "--type", "t", "--subject", "s", "--severity", "CRITICAL",
+            "--source", "test", "--message", "body",
+            "--log-only", "--delivered", "false", "--delivery-action", "immediate",
+        ]
+    )
+
+    assert rc == 0
+    assert rows[0]["outcome"] == "actionable"
+
+
+def test_log_only_supplied_envelope_gets_outcome_stamped(monkeypatch):
+    rows = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs) or True)
+    envelope_json = notify_module.serialize_alert_envelope(
+        notify_module.build_alert_envelope(
+            alert_type="overnight_follower_heartbeat_alert",
+            subject_id="funded_followers",
+            severity="CRITICAL",
+            source="test",
+        )
+    )
+
+    rc = notify_module.main(
+        [
+            "--type", "overnight_follower_heartbeat_alert", "--subject", "funded_followers",
+            "--severity", "CRITICAL", "--source", "test", "--message", "cleared",
+            "--log-only", "--delivered", "true", "--delivery-action", "immediate",
+            "--outcome", "lifecycle_resolved", "--envelope", envelope_json,
+        ]
+    )
+
+    assert rc == 0
+    assert rows[0]["outcome"] == "lifecycle_resolved"
+    assert rows[0]["payload"]["outcome"] == "lifecycle_resolved"

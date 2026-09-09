@@ -9,6 +9,9 @@
 #
 # flock + timeout are Linux-only — stubbed here so the harness runs on macOS.
 #
+# Hermetic (gotcha #119): keep the Buzz alert sink inert so running this
+# harness never publishes to the live #ralph-alerts channel.
+export RALPH_BUZZ_ALERT_ENV=/dev/null
 # Run: bash scripts/test_overnight_follower_heartbeat_wrapper.sh   (exit 0 = PASS)
 set -uo pipefail
 
@@ -20,6 +23,11 @@ FAIL_COUNT=0
 fail() { echo "  FAIL: $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 pass() { echo "  PASS: $1"; }
 
+# Issue #1781: the notify-py stub transcripts "ARGV: ..." / "STDIN: ..." per
+# notify.py --log-only call, so the tests can assert the --outcome each page
+# carries; the envelope-builder call stays silent (no envelope => payload branch).
+notify_outcome_argv() { awk -v needle="$1" '/^ARGV: /{argv=$0} index($0, "STDIN: ") && index($0, needle) {print argv; exit}' "$NOTIFY_PY_LOG"; }
+
 run_case() {
     local mode="$1"
     TEST_TMP="$(mktemp -d)"
@@ -27,6 +35,7 @@ run_case() {
     local fake_engine="$TEST_TMP/engine"
     local fake_scripts="$TEST_TMP/scripts"
     TRANSCRIPT="$TEST_TMP/transcript.log"
+    NOTIFY_PY_LOG="$TEST_TMP/notify-py.log"
     LOGFILE="$fake_engine/overnight_follower_heartbeat.log"
     mkdir -p "$stub_bin" "$fake_engine/.venv/bin" "$fake_scripts"
 
@@ -70,6 +79,15 @@ echo "SUMMARY: seats_checked=7 findings=0 ok=7 errors=0"
 exit 0
 EOF
             ;;
+        resolved)
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "✅ RESOLVED: follower-propagation STALE_PROPAGATION strategy_id=243 sim=SimCT-Apex-3 follower=APEX cleared"
+echo "SUMMARY: seats_checked=7 findings=0 ok=7 errors=0"
+exit 0
+EOF
+            ;;
         crash)
             cat > "$stub_bin/python3" <<EOF
 #!/bin/bash
@@ -94,6 +112,13 @@ EOF
 echo "curl \$@" >> "$TRANSCRIPT"
 EOF
     chmod +x "$stub_bin/curl"
+    cat > "$stub_bin/notify-py" <<EOF
+#!/bin/bash
+if [[ "\$*" == *alert_envelope.py* || "\$1" == "-c" ]]; then exit 0; fi
+{ printf 'ARGV: %s\n' "\$*"; printf 'STDIN: '; cat; printf '\n'; } >> "$NOTIFY_PY_LOG"
+exit 0
+EOF
+    chmod +x "$stub_bin/notify-py"
     cat > "$stub_bin/hostname" <<'EOF'
 #!/bin/bash
 echo "test-host"
@@ -123,7 +148,7 @@ EOF
     chmod +x "$stub_bin/timeout"
 
     RC=0
-    ( PATH="$stub_bin:$PATH" env ${CASE_ENV:-} bash "$fake_scripts/overnight-follower-heartbeat-wrapper.sh" ) \
+    ( PATH="$stub_bin:$PATH" RALPH_NOTIFY_PYTHON="$stub_bin/notify-py" env ${CASE_ENV:-} bash "$fake_scripts/overnight-follower-heartbeat-wrapper.sh" ) \
         > "$TEST_TMP/out" 2> "$TEST_TMP/err" || RC=$?
 }
 
@@ -202,6 +227,43 @@ run_case ctprobe_off
 CASE_ENV=""
 grep -q -- "--no-ct-probe" "$TRANSCRIPT" && pass "FOLLOWER_HEARTBEAT_CT_PROBE=0 -> --no-ct-probe kill-switch" \
     || fail "kill-switch did NOT pass --no-ct-probe"
+rm -rf "$TEST_TMP"
+
+echo "── CASE divergence outcome stays actionable (#1781) ──"
+run_case divergence
+argv="$(notify_outcome_argv 'DIVERGENCE')"
+[[ "$argv" == *'--outcome actionable'* ]] \
+    && pass "DIVERGENCE page reaches the audit writer as actionable" \
+    || fail "DIVERGENCE outcome wrong (argv=$argv)"
+[[ "$argv" != *'--outcome lifecycle'* ]] \
+    && pass "DIVERGENCE never classified as lifecycle" \
+    || fail "DIVERGENCE misclassified as lifecycle (argv=$argv)"
+rm -rf "$TEST_TMP"
+
+echo "── CASE resolved outcome is lifecycle_resolved (#1781) ──"
+run_case resolved
+[ "$RC" -eq 0 ] && pass "exit 0 on resolved run" || fail "exit was $RC, expected 0"
+grep -q "RESOLVED" "$TRANSCRIPT" && pass "RESOLVED page fired" || fail "RESOLVED page missing"
+argv="$(notify_outcome_argv 'RESOLVED')"
+[[ "$argv" == *'--outcome lifecycle_resolved'* ]] \
+    && pass "RESOLVED page reaches the audit writer as lifecycle_resolved" \
+    || fail "RESOLVED outcome wrong (argv=$argv)"
+grep -q "DIVERGENCE" "$TRANSCRIPT" && fail "DIVERGENCE page fired on a resolved run" \
+    || pass "no DIVERGENCE page on a resolved run"
+rm -rf "$TEST_TMP"
+
+echo "── CASE crash + timeout keep actionable outcome (#1781) ──"
+run_case crash
+argv="$(notify_outcome_argv 'FAILED')"
+[[ "$argv" == *'--outcome actionable'* ]] \
+    && pass "FAILED page on crash stays actionable" \
+    || fail "crash FAILED outcome wrong (argv=$argv)"
+rm -rf "$TEST_TMP"
+run_case timeout124
+argv="$(notify_outcome_argv 'TIMED OUT')"
+[[ "$argv" == *'--outcome actionable'* ]] \
+    && pass "TIMED OUT page stays actionable" \
+    || fail "TIMED OUT outcome wrong (argv=$argv)"
 rm -rf "$TEST_TMP"
 
 echo ""

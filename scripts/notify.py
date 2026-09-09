@@ -30,6 +30,25 @@ from alert_envelope import (  # noqa: E402
 )
 from notification_policy import DeliveryAction, Severity, decide_delivery  # noqa: E402
 
+# Outcome taxonomy (issue #1781). The sibling module is canonical; the literal
+# fallback keeps this chokepoint importable when it is distributed as a lone
+# script (systemd units and stub harnesses copy it without scripts/).
+try:
+    from alert_outcome import OUTCOME_ACTIONABLE, OUTCOME_CHOICES  # noqa: E402
+except ImportError:  # pragma: no cover - canonical module owned by #1781
+    OUTCOME_ACTIONABLE = "actionable"
+    OUTCOME_CHOICES = (
+        "actionable",
+        "lifecycle_start",
+        "lifecycle_progress",
+        "lifecycle_success",
+        "lifecycle_resolved",
+        "expected_suppression",
+        "benign_close_lag",
+    )
+
+DEFAULT_OUTCOME = OUTCOME_ACTIONABLE
+
 log = logging.getLogger("notify")
 
 
@@ -90,6 +109,21 @@ def describe_db_target() -> str:
 
 def _severity_text(severity: Severity | str) -> str:
     return severity.value if isinstance(severity, Severity) else str(severity).strip().upper()
+
+
+def validate_outcome(outcome: str) -> str:
+    """Reject anything outside the storable taxonomy — fail loud, not silent.
+
+    A misclassified lifecycle notification would either page R1/R2 as an
+    unresolved failure (defeating #1781) or, worse, a typo'd failure outcome
+    would silently suppress a real incident.
+    """
+    normalized = (outcome or "").strip()
+    if normalized not in OUTCOME_CHOICES:
+        raise ValueError(
+            f"invalid alert outcome {outcome!r}: expected one of {', '.join(OUTCOME_CHOICES)}"
+        )
+    return normalized
 
 
 def _load_telegram_environment() -> None:
@@ -203,6 +237,7 @@ def write_alert_fire(
     source: str,
     message_hash: str,
     payload: dict | None,
+    outcome: str = DEFAULT_OUTCOME,
 ) -> bool:
     """Append an audit row; this must never affect notification delivery.
 
@@ -216,8 +251,8 @@ def write_alert_fire(
                     """
                     INSERT INTO alert_fires
                         (alert_type, subject_id, severity, delivery_action, delivered,
-                         source, message_hash, payload)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                         source, message_hash, payload, outcome)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
                     """,
                     (
                         alert_type,
@@ -228,6 +263,7 @@ def write_alert_fire(
                         source,
                         message_hash,
                         json.dumps(payload) if payload is not None else None,
+                        outcome,
                     ),
                 )
         return True
@@ -300,9 +336,11 @@ def notify(
     reminder: bool = False,
     routine_success: bool = False,
     decision=None,
+    outcome: str = DEFAULT_OUTCOME,
     dry_run: bool = False,
 ) -> bool:
     """Apply policy/dedup, attempt transport, then append one audit row."""
+    outcome = validate_outcome(outcome)
     policy_decision = decision or decide_delivery(
         severity,
         first_detection=first_detection,
@@ -329,6 +367,9 @@ def notify(
         source=source,
         details=effective_payload,
     )
+    # The envelope is the persisted payload shared by Buzz and alert_fires, so
+    # the classification rides with it everywhere (#1781).
+    envelope["outcome"] = outcome
     delivered = False
     # Preserve Telegram's existing dedup scope (immediate alerts only), while
     # retaining the result for Buzz so a suppressed alert cannot reach either
@@ -375,6 +416,7 @@ def notify(
         source=source,
         message_hash=hashlib.sha256(message.encode()).hexdigest(),
         payload=envelope,
+        outcome=outcome,
     )
     return delivered
 
@@ -443,6 +485,12 @@ def main(argv: list[str] | None = None) -> int:
         "--delivery-action",
         choices=[action.value for action in DeliveryAction],
     )
+    parser.add_argument(
+        "--outcome",
+        choices=list(OUTCOME_CHOICES),
+        default=DEFAULT_OUTCOME,
+        help="Triage classification stored on the alert_fires row (issue #1781)",
+    )
     args = parser.parse_args(argv)
     message = _message_from_args(args)
 
@@ -462,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 source=args.source,
                 details=args.payload,
             )
+        envelope["outcome"] = args.outcome
         written = _append_alert_fire(
             alert_type=args.alert_type,
             subject_id=args.subject_id,
@@ -471,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
             source=args.source,
             message_hash=hashlib.sha256(message.encode()).hexdigest(),
             payload=envelope,
+            outcome=args.outcome,
         )
         # #1370: exit 3 means the audit row was not written.
         return 0 if written else 3
@@ -490,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
         first_detection=args.first_detection,
         reminder=args.reminder,
         routine_success=args.routine_success,
+        outcome=args.outcome,
         dry_run=args.dry_run,
     )
     return 0 if delivered or args.dry_run else 1
