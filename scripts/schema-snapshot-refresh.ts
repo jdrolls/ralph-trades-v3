@@ -10,8 +10,11 @@
  * noise — "phantom column" detection only works if the snapshot reflects reality.
  *
  * This script:
- *   1. Dumps live `information_schema.columns` from dora's public schema
- *      (locally if running on the box; via `ssh ralph-live` otherwise).
+ *   1. Dumps live `information_schema.columns` + pg_proc function identities
+ *      from dora's public schema as the `postgres` superuser (locally if
+ *      running on the box; via `ssh dora` otherwise). Superuser is REQUIRED:
+ *      role ralph is deliberately REVOKEd on the activation-gating tables, and
+ *      an as-ralph dump misreports them as removed drift (#1764).
  *   2. Diffs the live dump against the committed snapshot file.
  *   3. On drift: POSTs Telegram alert with summary (N added, M removed, samples)
  *      and exits 1.
@@ -26,7 +29,7 @@
  *         dump invocation — this script automates the same query.
  *
  * Resolution path on drift: operator runs the documented refresh command from
- * scripts/__tests__/schema_conformance.test.ts (lines 12-16) and opens a PR.
+ * scripts/__tests__/schema_conformance.test.ts header and opens a PR.
  * Auto-PR was rejected in scope per issue #263 ("Telegram preferred — simpler").
  */
 
@@ -128,7 +131,17 @@ export function parseSnapshot(blob: string): {
 function dumpLiveSchema(): string {
   // psql -A (unaligned), -F'|' (delim), -t (tuples-only), -c (both queries).
   // Returns blob exactly matching dora_schema_snapshot.txt format.
-  const psqlCmd = `PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -F'|' -t -c "${DUMP_SQL}" -c "${FUNCTION_DUMP_SQL}"`;
+  //
+  // MUST run as the `postgres` superuser (sudo -n -u postgres, peer auth over the
+  // unix socket — no password). Issue #1764: migrate_2026-08-05 deliberately
+  // REVOKEs ALL on campaign_activation_controller_runs / controller_state /
+  // drill_sessions from role ralph (activation gating is reachable only via
+  // SECURITY DEFINER functions). information_schema.columns filters out
+  // tables the calling role cannot see, so an as-ralph dump reports those
+  // tables as "removed" drift forever. The snapshot is defined as the full
+  // prod schema, which only the superuser view captures. If passwordless
+  // sudo is unavailable this fails loudly as exit 3 (psql dump failed).
+  const psqlCmd = `sudo -n -u postgres psql -d ralph -A -F'|' -t -c "${DUMP_SQL}" -c "${FUNCTION_DUMP_SQL}"`;
 
   const result = ON_DORA
     ? spawnSync('bash', ['-c', psqlCmd], { encoding: 'utf8' })
@@ -200,14 +213,21 @@ interface TgPostResult {
   detail: string;
 }
 
-export async function postTelegram(text: string): Promise<TgPostResult> {
+// notifierPath is injectable so tests can exercise the real stdin plumbing
+// against a stub script (#1764: a raw-string `stdin:` makes Bun.spawn throw
+// synchronously, so every drift alert since #1314 died as "network failure"
+// and every drift run compounded into a CRITICAL exit-4 FAILED alert).
+export async function postTelegram(
+  text: string,
+  notifierPath: string = join(__dirname, 'notify.sh'),
+): Promise<TgPostResult> {
   if (!TG_TOKEN || !TG_CHAT) {
     return { ok: false, status: 0, detail: 'missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID' };
   }
 
   try {
     const notifier = Bun.spawn([
-      join(__dirname, 'notify.sh'),
+      notifierPath,
       '--type', 'schema_snapshot_drift',
       '--subject', 'dora',
       '--severity', 'WARNING',
@@ -275,7 +295,7 @@ export function formatDriftMessage(
     lines.push('');
   }
 
-  lines.push('Refresh: see scripts/__tests__/schema_conformance.test.ts header (lines 12-16) for the one-liner.');
+  lines.push('Refresh: see the manual-refresh one-liner in the header of scripts/__tests__/schema_conformance.test.ts.');
   lines.push('Tracking: issues #263, #1303.');
   return lines.join('\n');
 }

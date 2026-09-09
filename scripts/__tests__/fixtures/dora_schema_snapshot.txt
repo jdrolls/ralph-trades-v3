@@ -13,6 +13,15 @@ alert_fires|payload|jsonb
 alert_fires|severity|text
 alert_fires|source|text
 alert_fires|subject_id|text
+alert_observations|activation_mode|text
+alert_observations|alert_event_id|uuid
+alert_observations|alert_fire_id|bigint
+alert_observations|created_at|timestamp with time zone
+alert_observations|envelope|jsonb
+alert_observations|incident_id|uuid
+alert_observations|ingestion_mode|text
+alert_observations|observation_id|uuid
+alert_observations|observed_at|timestamp with time zone
 apex_heatmap_phase1|avg_pass_rate|numeric
 apex_heatmap_phase1|best_pass_rate|numeric
 apex_heatmap_phase1|instrument_id|text
@@ -255,6 +264,10 @@ campaign_activation_controller_state|paused_backend_pid|integer
 campaign_activation_controller_state|paused_by|text
 campaign_activation_controller_state|paused_reason|text
 campaign_activation_controller_state|singleton|boolean
+campaign_activation_drill_canary_requests|enable_transition_id|bigint
+campaign_activation_drill_canary_requests|expires_at|timestamp with time zone
+campaign_activation_drill_canary_requests|requested_at|timestamp with time zone
+campaign_activation_drill_canary_requests|session_token|text
 campaign_activation_drill_runs|actor|text
 campaign_activation_drill_runs|baseline_states|jsonb
 campaign_activation_drill_runs|canary_evidence|jsonb
@@ -276,6 +289,9 @@ campaign_activation_drill_sessions|drilled_mode|text
 campaign_activation_drill_sessions|drilled_stage|smallint
 campaign_activation_drill_sessions|finalized_at|timestamp with time zone
 campaign_activation_drill_sessions|opened_at|timestamp with time zone
+campaign_activation_drill_sessions|origin_backend_pid|integer
+campaign_activation_drill_sessions|pause_backend_pid|integer
+campaign_activation_drill_sessions|pause_token|text
 campaign_activation_drill_sessions|session_token|text
 campaign_activation_drill_sessions|transition_floor_id|bigint
 campaign_activation_modes|enabled|boolean
@@ -364,6 +380,28 @@ candidate_leaderboard|trades_per_tradeable_day|double precision
 candidate_leaderboard|winner_id|uuid
 candidate_leaderboard|winner_mode|character varying
 candidate_leaderboard|winner_name|character varying
+canonical_contract_certifications|certified_at|timestamp with time zone
+canonical_contract_certifications|contract_symbol|text
+canonical_contract_certifications|created_at|timestamp with time zone
+canonical_contract_certifications|evidence|jsonb
+canonical_contract_certifications|id|bigint
+canonical_contract_certifications|live_strategy_id|integer
+canonical_contract_certifications|status|text
+canonical_feed_health_state|certification_observed_at|timestamp with time zone
+canonical_feed_health_state|evaluated_at|timestamp with time zone
+canonical_feed_health_state|fixed_delay_observed_at|timestamp with time zone
+canonical_feed_health_state|healthy_streak|integer
+canonical_feed_health_state|last_blocked_at|timestamp with time zone
+canonical_feed_health_state|last_recovered_at|timestamp with time zone
+canonical_feed_health_state|last_transition|text
+canonical_feed_health_state|maintenance_mode|boolean
+canonical_feed_health_state|nt_heartbeat_at|timestamp with time zone
+canonical_feed_health_state|nt_last_tick_at|timestamp with time zone
+canonical_feed_health_state|predicate_evidence|jsonb
+canonical_feed_health_state|ralph_ibkr_reference_at|timestamp with time zone
+canonical_feed_health_state|reasons|jsonb
+canonical_feed_health_state|singleton|boolean
+canonical_feed_health_state|updated_at|timestamp with time zone
 category_leaderboard|apex_pass_rate|real
 category_leaderboard|apex_phase|integer
 category_leaderboard|avg_score|numeric
@@ -472,6 +510,14 @@ category_summary_all|refined_count|bigint
 category_summary_all|strategy_type_id|text
 category_summary_all|timeframe|character varying
 category_summary_all|variant_count|bigint
+consequential_actions|action_id|uuid
+consequential_actions|action_kind|text
+consequential_actions|action_state|text
+consequential_actions|activation_mode|text
+consequential_actions|details|jsonb
+consequential_actions|idempotency_key|text
+consequential_actions|incident_id|uuid
+consequential_actions|requested_at|timestamp with time zone
 contract_preflight_validations|instrument|text
 contract_preflight_validations|resolved_contract|text
 contract_preflight_validations|validated_at|timestamp with time zone
@@ -576,6 +622,42 @@ evidence_velocity_campaign_reverse_check_results|producer_version|text
 evidence_velocity_campaign_reverse_check_results|receipt_hash|text
 evidence_velocity_campaign_reverse_check_results|run_at|timestamp with time zone
 evidence_velocity_campaign_reverse_check_results|status|text
+evidence_velocity_daily_plans|applied_at|timestamp with time zone
+evidence_velocity_daily_plans|body|jsonb
+evidence_velocity_daily_plans|generated_at|timestamp with time zone
+evidence_velocity_daily_plans|id|bigint
+evidence_velocity_daily_plans|input_as_of|timestamp with time zone
+evidence_velocity_daily_plans|mode|text
+evidence_velocity_daily_plans|plan_hash|text
+evidence_velocity_daily_plans|rollback_manifest|jsonb
+evidence_velocity_lane_reconciliation_decisions|after_state|jsonb
+evidence_velocity_lane_reconciliation_decisions|before_state|jsonb
+evidence_velocity_lane_reconciliation_decisions|bench_id|integer
+evidence_velocity_lane_reconciliation_decisions|decision_key|text
+evidence_velocity_lane_reconciliation_decisions|decision_type|text
+evidence_velocity_lane_reconciliation_decisions|live_strategy_id|integer
+evidence_velocity_lane_reconciliation_decisions|provenance|jsonb
+evidence_velocity_lane_reconciliation_decisions|repair_actor|name
+evidence_velocity_lane_reconciliation_decisions|repair_phase|text
+evidence_velocity_lane_reconciliation_decisions|repair_txid|bigint
+evidence_velocity_lane_reconciliation_decisions|repaired_at|timestamp with time zone
+evidence_velocity_lane_reconciliation_decisions|sim_account_id|integer
+evidence_velocity_lane_reconciliation_decisions|source_evidence|jsonb
+evidence_velocity_lane_reconciliation_decisions|winner_id|uuid
+evidence_velocity_ledger_reconciliation_decisions|after_state|jsonb
+evidence_velocity_ledger_reconciliation_decisions|before_state|jsonb
+evidence_velocity_ledger_reconciliation_decisions|bench_id|integer
+evidence_velocity_ledger_reconciliation_decisions|decision_key|text
+evidence_velocity_ledger_reconciliation_decisions|decision_type|text
+evidence_velocity_ledger_reconciliation_decisions|live_strategy_id|integer
+evidence_velocity_ledger_reconciliation_decisions|provenance|jsonb
+evidence_velocity_ledger_reconciliation_decisions|repair_actor|name
+evidence_velocity_ledger_reconciliation_decisions|repair_phase|text
+evidence_velocity_ledger_reconciliation_decisions|repair_txid|bigint
+evidence_velocity_ledger_reconciliation_decisions|repaired_at|timestamp with time zone
+evidence_velocity_ledger_reconciliation_decisions|sim_account_id|integer
+evidence_velocity_ledger_reconciliation_decisions|source_evidence|jsonb
+evidence_velocity_ledger_reconciliation_decisions|winner_id|uuid
 evidence_velocity_plans|applied_at|timestamp with time zone
 evidence_velocity_plans|body|jsonb
 evidence_velocity_plans|generated_at|timestamp with time zone
@@ -589,6 +671,9 @@ evidence_velocity_producer_freshness|is_fresh|boolean
 evidence_velocity_producer_freshness|observed_at|timestamp with time zone
 evidence_velocity_producer_freshness|plan_id|bigint
 evidence_velocity_producer_freshness|producer|text
+evidence_velocity_release_drill_receipts|evidence|jsonb
+evidence_velocity_release_drill_receipts|plan_id|bigint
+evidence_velocity_release_drill_receipts|recorded_at|timestamp with time zone
 evidence_velocity_repair_cycles|created_at|timestamp with time zone
 evidence_velocity_repair_cycles|defect_signature|text
 evidence_velocity_repair_cycles|durable_issue_reference|text
@@ -636,6 +721,33 @@ execution_fidelity_evidence_bundles|live_strategy_id|bigint
 execution_fidelity_evidence_bundles|session_semantics|text
 execution_fidelity_evidence_bundles|source_versions|jsonb
 execution_fidelity_evidence_bundles|winner_id|text
+execution_finality_events|created_at|timestamp with time zone
+execution_finality_events|evidence_fingerprint|text
+execution_finality_events|evidence_ids|jsonb
+execution_finality_events|execution_intent_id|uuid
+execution_finality_events|finality_state|text
+execution_finality_events|id|bigint
+execution_finality_events|native_reason|text
+execution_intents|canonical_contract|text
+execution_intents|created_at|timestamp with time zone
+execution_intents|finality_reason|text
+execution_intents|finality_state|text
+execution_intents|finalized_at|timestamp with time zone
+execution_intents|id|uuid
+execution_intents|live_order_id|integer
+execution_intents|native_order_id|text
+execution_intents|requested_action|text
+execution_intents|requested_quantity|integer
+execution_intents|source_account|text
+execution_transport_attempts|attempt_number|integer
+execution_transport_attempts|attempted_at|timestamp with time zone
+execution_transport_attempts|completed_at|timestamp with time zone
+execution_transport_attempts|execution_intent_id|uuid
+execution_transport_attempts|id|uuid
+execution_transport_attempts|transport_accepted_at|timestamp with time zone
+execution_transport_attempts|transport_name|text
+execution_transport_attempts|transport_response|jsonb
+execution_transport_attempts|transport_state|text
 executor_canary_events|created_at|timestamp with time zone
 executor_canary_events|detail|jsonb
 executor_canary_events|event_hash|text
@@ -718,6 +830,40 @@ firm_score_runs|skipped|integer
 firm_score_runs|started_at|timestamp without time zone
 firm_score_runs|time_budget_hit|boolean
 firm_score_runs|unscored_remaining|integer
+follower_copy_episodes|canonical_contract|text
+follower_copy_episodes|causal_classification|text
+follower_copy_episodes|created_at|timestamp with time zone
+follower_copy_episodes|evidence|jsonb
+follower_copy_episodes|follower_account|text
+follower_copy_episodes|follower_entry_at|timestamp with time zone
+follower_copy_episodes|follower_entry_id|text
+follower_copy_episodes|follower_entry_position|integer
+follower_copy_episodes|follower_exit_at|timestamp with time zone
+follower_copy_episodes|follower_exit_id|text
+follower_copy_episodes|follower_window_end|timestamp with time zone
+follower_copy_episodes|follower_window_start|timestamp with time zone
+follower_copy_episodes|id|bigint
+follower_copy_episodes|source_account|text
+follower_copy_episodes|source_entry_at|timestamp with time zone
+follower_copy_episodes|source_entry_id|text
+follower_copy_episodes|source_entry_position|integer
+follower_copy_episodes|source_exit_at|timestamp with time zone
+follower_copy_episodes|source_exit_id|text
+follower_copy_episodes|source_trade_id|text
+follower_copy_episodes|state|text
+follower_copy_episodes|updated_at|timestamp with time zone
+follower_copy_route_halts|canonical_contract|text
+follower_copy_route_halts|evidence|jsonb
+follower_copy_route_halts|follower_account|text
+follower_copy_route_halts|halted_at|timestamp with time zone
+follower_copy_route_halts|rearm_evidence|text
+follower_copy_route_halts|rearm_history|jsonb
+follower_copy_route_halts|rearmed_at|timestamp with time zone
+follower_copy_route_halts|rearmed_by|text
+follower_copy_route_halts|reason|text
+follower_copy_route_halts|source_account|text
+follower_copy_route_halts|source_entry_at|timestamp with time zone
+follower_copy_route_halts|source_trade_id|text
 forward_test_bench|backtest_eval_score_at_enrollment|numeric
 forward_test_bench|backtest_expectancy_per_trade|numeric
 forward_test_bench|backtest_pa_score_at_enrollment|numeric
@@ -784,6 +930,55 @@ health_check_runs|started_at|timestamp with time zone
 health_check_runs|status|text
 health_check_runs|summary|text
 health_check_runs|total_steps|integer
+incident_escalations|activation_mode|text
+incident_escalations|created_at|timestamp with time zone
+incident_escalations|escalation_id|uuid
+incident_escalations|escalation_level|text
+incident_escalations|escalation_state|text
+incident_escalations|github_issue_url|text
+incident_escalations|incident_id|uuid
+incident_intake_checkpoints|checkpoint_name|text
+incident_intake_checkpoints|last_alert_fire_id|bigint
+incident_intake_checkpoints|updated_at|timestamp with time zone
+incident_intake_runs|accepted_count|integer
+incident_intake_runs|activation_mode|text
+incident_intake_runs|completed_at|timestamp with time zone
+incident_intake_runs|intake_run_id|uuid
+incident_intake_runs|invalid_envelope_count|integer
+incident_intake_runs|legacy_unprocessable_count|integer
+incident_intake_runs|scanned_count|integer
+incident_intake_runs|started_at|timestamp with time zone
+incident_ownership_leases|acquired_at|timestamp with time zone
+incident_ownership_leases|activation_mode|text
+incident_ownership_leases|expires_at|timestamp with time zone
+incident_ownership_leases|incident_id|uuid
+incident_ownership_leases|lease_id|uuid
+incident_ownership_leases|lease_state|text
+incident_ownership_leases|owner_id|text
+incident_ownership_leases|released_at|timestamp with time zone
+incident_verification_evidence|activation_mode|text
+incident_verification_evidence|alert_event_id|uuid
+incident_verification_evidence|evidence|jsonb
+incident_verification_evidence|evidence_id|uuid
+incident_verification_evidence|evidence_kind|text
+incident_verification_evidence|incident_id|uuid
+incident_verification_evidence|recorded_at|timestamp with time zone
+incident_verification_evidence|verification_state|text
+incidents|activation_mode|text
+incidents|alert_type|text
+incidents|classification|text
+incidents|created_at|timestamp with time zone
+incidents|escalation_level|text
+incidents|fingerprint|text
+incidents|first_observed_at|timestamp with time zone
+incidents|github_issue_url|text
+incidents|hypothetical_route|text
+incidents|incident_id|uuid
+incidents|last_observed_at|timestamp with time zone
+incidents|lifecycle_state|text
+incidents|observation_count|integer
+incidents|sla_due_at|timestamp with time zone
+incidents|updated_at|timestamp with time zone
 instrument_roll_calendar|contract_month|character varying
 instrument_roll_calendar|created_at|timestamp with time zone
 instrument_roll_calendar|id|bigint
@@ -850,6 +1045,8 @@ live_orders|avg_fill_price|numeric
 live_orders|cancelled_at|timestamp without time zone
 live_orders|contract_symbol|character varying
 live_orders|created_at|timestamp without time zone
+live_orders|decision_fingerprint|character
+live_orders|effective_account|text
 live_orders|entry_timing_mode|text
 live_orders|error_message|text
 live_orders|filled_at|timestamp without time zone
@@ -868,6 +1065,7 @@ live_positions|close_reason|text
 live_positions|closed_at|timestamp without time zone
 live_positions|contract_symbol|character varying
 live_positions|current_price|numeric
+live_positions|effective_account|text
 live_positions|entry_suspect|boolean
 live_positions|entry_v0_mark|double precision
 live_positions|id|integer
@@ -884,6 +1082,17 @@ live_risk_block_events|last_blocked_at|timestamp without time zone
 live_risk_block_events|live_strategy_id|integer
 live_risk_block_events|reason|text
 live_risk_block_events|session_date|date
+live_signal_decisions|action|text
+live_signal_decisions|candidate|jsonb
+live_signal_decisions|candidate_time|timestamp with time zone
+live_signal_decisions|captured_at|timestamp with time zone
+live_signal_decisions|decision_fingerprint|character
+live_signal_decisions|id|bigint
+live_signal_decisions|live_strategy_id|bigint
+live_signal_decisions|signal_reason|text
+live_signal_decisions|source_bars|jsonb
+live_signal_decisions|source_window|jsonb
+live_signal_decisions|strategy_snapshot|jsonb
 live_strategies|archetype_key|text
 live_strategies|archetype_status|text
 live_strategies|contract_size|numeric
@@ -950,6 +1159,16 @@ nt_account_snapshots|observed_at|timestamp with time zone
 nt_account_snapshots|realized_pnl|numeric
 nt_account_snapshots|received_at|timestamp with time zone
 nt_account_snapshots|unrealized_pnl|numeric
+nt_account_snapshots_all|account_name|character varying
+nt_account_snapshots_all|buying_power|numeric
+nt_account_snapshots_all|cash_value|numeric
+nt_account_snapshots_all|id|bigint
+nt_account_snapshots_all|net_liquidation|numeric
+nt_account_snapshots_all|observed_at|timestamp with time zone
+nt_account_snapshots_all|realized_pnl|numeric
+nt_account_snapshots_all|received_at|timestamp with time zone
+nt_account_snapshots_all|storage_tier|text
+nt_account_snapshots_all|unrealized_pnl|numeric
 nt_executions|account|text
 nt_executions|classification|text
 nt_executions|entry_timing_mode|text
@@ -958,6 +1177,7 @@ nt_executions|id|integer
 nt_executions|instrument|text
 nt_executions|matched_order_id|integer
 nt_executions|matched_position_id|integer
+nt_executions|native_execution_id|text
 nt_executions|nt_time|timestamp with time zone
 nt_executions|order_id|text
 nt_executions|price|numeric
@@ -966,6 +1186,40 @@ nt_executions|raw_json|jsonb
 nt_executions|received_at|timestamp with time zone
 nt_executions|reconciled_at|timestamp with time zone
 nt_executions|side|text
+nt_latest_account_snapshots|account_name|character varying
+nt_latest_account_snapshots|buying_power|numeric
+nt_latest_account_snapshots|cash_value|numeric
+nt_latest_account_snapshots|id|bigint
+nt_latest_account_snapshots|net_liquidation|numeric
+nt_latest_account_snapshots|observed_at|timestamp with time zone
+nt_latest_account_snapshots|realized_pnl|numeric
+nt_latest_account_snapshots|received_at|timestamp with time zone
+nt_latest_account_snapshots|unrealized_pnl|numeric
+nt_latest_tick_heartbeats|id|bigint
+nt_latest_tick_heartbeats|instrument|character varying
+nt_latest_tick_heartbeats|last_tick_utc|timestamp with time zone
+nt_latest_tick_heartbeats|provider|character varying
+nt_latest_tick_heartbeats|raw_json|jsonb
+nt_latest_tick_heartbeats|received_at|timestamp with time zone
+nt_latest_tick_heartbeats|source|character varying
+nt_latest_tick_heartbeats|tick_count|bigint
+nt_order_events|account|character varying
+nt_order_events|decision_fingerprint|text
+nt_order_events|id|bigint
+nt_order_events|instrument|character varying
+nt_order_events|limit_price|double precision
+nt_order_events|native_reason|text
+nt_order_events|nt_time|timestamp with time zone
+nt_order_events|oco_id|character varying
+nt_order_events|order_action|character varying
+nt_order_events|order_id|character varying
+nt_order_events|order_name|character varying
+nt_order_events|order_state|character varying
+nt_order_events|order_type|character varying
+nt_order_events|quantity|integer
+nt_order_events|raw_json|jsonb
+nt_order_events|received_at|timestamp with time zone
+nt_order_events|stop_price|double precision
 nt_rejection_events|action_taken|text
 nt_rejection_events|detected_at|timestamp without time zone
 nt_rejection_events|event_type|text
@@ -980,21 +1234,35 @@ nt_rejection_events|strategy_id|integer
 nt_tick_heartbeats|id|bigint
 nt_tick_heartbeats|instrument|character varying
 nt_tick_heartbeats|last_tick_utc|timestamp with time zone
+nt_tick_heartbeats|provider|character varying
 nt_tick_heartbeats|raw_json|jsonb
 nt_tick_heartbeats|received_at|timestamp with time zone
 nt_tick_heartbeats|source|character varying
 nt_tick_heartbeats|tick_count|bigint
+nt_tick_heartbeats_all|id|bigint
+nt_tick_heartbeats_all|instrument|character varying
+nt_tick_heartbeats_all|last_tick_utc|timestamp with time zone
+nt_tick_heartbeats_all|provider|character varying
+nt_tick_heartbeats_all|raw_json|jsonb
+nt_tick_heartbeats_all|received_at|timestamp with time zone
+nt_tick_heartbeats_all|source|character varying
+nt_tick_heartbeats_all|storage_tier|text
+nt_tick_heartbeats_all|tick_count|bigint
 optimizer_state|best_params|jsonb
 optimizer_state|best_score|real
+optimizer_state|compatibility_key|character varying
 optimizer_state|exhausted|boolean
 optimizer_state|id|integer
 optimizer_state|instrument_id|text
 optimizer_state|last_updated|timestamp without time zone
+optimizer_state|last_worker_id|character varying
 optimizer_state|mode|character varying
 optimizer_state|model_pickle|bytea
 optimizer_state|observation_count|integer
 optimizer_state|regime_id|integer
+optimizer_state|seed|bigint
 optimizer_state|strategy_type_id|text
+optimizer_state|version|integer
 overall_leaderboard|dsr_confidence|double precision
 overall_leaderboard|id|uuid
 overall_leaderboard|instrument_id|text
@@ -1066,6 +1334,122 @@ phase3_leaderboard|phase3_score|double precision
 phase3_leaderboard|run_timestamp|timestamp without time zone
 phase3_leaderboard|sharpe_ratio|real
 phase3_leaderboard|strategy_type_id|text
+production_capability_audit|actor_id|text
+production_capability_audit|audit_id|uuid
+production_capability_audit|entity_id|uuid
+production_capability_audit|entity_kind|text
+production_capability_audit|event|text
+production_capability_audit|occurred_at|timestamp with time zone
+production_capability_audit|state|jsonb
+production_capability_authorizations|authority_decision_idempotency_key|text
+production_capability_authorizations|authorized_at|timestamp with time zone
+production_capability_authorizations|incident_id|uuid
+production_capability_authorizations|operation|text
+production_capability_authorizations|owner_id|text
+production_capability_authorizations|proposal_idempotency_key|text
+production_capability_authorizations|scope|jsonb
+production_capability_authorizations|scope_digest|text
+production_capability_authorizations|source_intent_id|text
+production_capability_authorizations|step_idempotency_key|text
+production_capability_execution_sources|canonical_contract|text
+production_capability_execution_sources|order_id|text
+production_capability_execution_sources|quantity|integer
+production_capability_execution_sources|recorded_at|timestamp with time zone
+production_capability_execution_sources|requested_action|text
+production_capability_execution_sources|side|text
+production_capability_execution_sources|source_account|text
+production_capability_execution_sources|source_intent_id|text
+production_capability_grants|authority_decision_idempotency_key|text
+production_capability_grants|expires_at|timestamp with time zone
+production_capability_grants|grant_id|uuid
+production_capability_grants|grant_state|text
+production_capability_grants|incident_id|uuid
+production_capability_grants|issued_at|timestamp with time zone
+production_capability_grants|issuer_id|text
+production_capability_grants|operation|text
+production_capability_grants|owner_id|text
+production_capability_grants|proposal_idempotency_key|text
+production_capability_grants|revoked_at|timestamp with time zone
+production_capability_grants|scope|jsonb
+production_capability_grants|scope_digest|text
+production_capability_grants|signature|bytea
+production_capability_grants|source_intent_id|text
+production_capability_grants|step_idempotency_key|text
+production_capability_intents|consumed_at|timestamp with time zone
+production_capability_intents|execution_claim_id|uuid
+production_capability_intents|execution_claim_owner|text
+production_capability_intents|execution_claimed_at|timestamp with time zone
+production_capability_intents|execution_state|text
+production_capability_intents|grant_id|uuid
+production_capability_intents|incident_id|uuid
+production_capability_intents|intent_id|uuid
+production_capability_intents|lease_id|uuid
+production_capability_intents|operation|text
+production_capability_intents|owner_id|text
+production_capability_intents|precondition_version_id|bigint
+production_capability_intents|proposal_idempotency_key|text
+production_capability_intents|replay_key|text
+production_capability_intents|required_predecessor_keys|ARRAY
+production_capability_intents|risk_attestation_id|text
+production_capability_intents|scope|jsonb
+production_capability_intents|scope_digest|text
+production_capability_intents|source_intent_id|text
+production_capability_intents|step_idempotency_key|text
+production_capability_issuer_config|configured_at|timestamp with time zone
+production_capability_issuer_config|issuer_id|text
+production_capability_issuer_config|issuer_secret|bytea
+production_capability_kill_switch|changed_at|timestamp with time zone
+production_capability_kill_switch|is_active|boolean
+production_capability_kill_switch|singleton|boolean
+production_capability_leases|acquired_at|timestamp with time zone
+production_capability_leases|expires_at|timestamp with time zone
+production_capability_leases|grant_id|uuid
+production_capability_leases|incident_id|uuid
+production_capability_leases|lease_id|uuid
+production_capability_leases|lease_state|text
+production_capability_leases|owner_id|text
+production_capability_leases|released_at|timestamp with time zone
+production_capability_preconditions|completed_step_idempotency_keys|ARRAY
+production_capability_preconditions|evidence_id|text
+production_capability_preconditions|owner_id|text
+production_capability_preconditions|precondition_version_id|bigint
+production_capability_preconditions|proposal_idempotency_key|text
+production_capability_preconditions|source_account_id|text
+production_capability_preconditions|source_instrument|text
+production_capability_preconditions|source_intended_quantity|integer
+production_capability_preconditions|source_intent_id|text
+production_capability_preconditions|source_order_id|text
+production_capability_preconditions|source_side|text
+production_capability_preconditions|step_idempotency_key|text
+production_capability_preconditions|verified_at|timestamp with time zone
+production_capability_receipt_outbox|intent_id|uuid
+production_capability_receipt_outbox|queued_at|timestamp with time zone
+production_capability_receipt_outbox|replay_key|text
+production_capability_receipts|detail_code|text
+production_capability_receipts|intent_id|uuid
+production_capability_receipts|observation|jsonb
+production_capability_receipts|receipt_id|text
+production_capability_receipts|recorded_at|timestamp with time zone
+production_capability_receipts|result|text
+production_capability_risk_attestations|copier_coverage_confirmed|boolean
+production_capability_risk_attestations|firm_risk_approved|boolean
+production_capability_risk_attestations|flatness_confirmed|boolean
+production_capability_risk_attestations|grant_id|uuid
+production_capability_risk_attestations|incident_id|uuid
+production_capability_risk_attestations|issuer_id|text
+production_capability_risk_attestations|lease_id|uuid
+production_capability_risk_attestations|market_window_open|boolean
+production_capability_risk_attestations|observed_at|timestamp with time zone
+production_capability_risk_attestations|owner_id|text
+production_capability_risk_attestations|position_quantity|integer
+production_capability_risk_attestations|position_side|text
+production_capability_risk_attestations|risk_attestation_id|text
+production_capability_risk_attestations|scope_digest|text
+production_capability_risk_attestations|signature|bytea
+production_capability_risk_attestations|slippage_within_limit|boolean
+production_capability_risk_attestations|source_intent_id|text
+production_capability_risk_attestations|working_order_count|integer
+production_capability_risk_attestations|working_orders_clear|boolean
 prop_farm_accounts|account_name|character varying
 prop_farm_accounts|account_size|integer
 prop_farm_accounts|activation_cost|numeric
@@ -1278,6 +1662,14 @@ regimes|id|integer
 regimes|name|text
 regimes|trend_direction|text
 regimes|volatility_range|text
+remediation_attempts|activation_mode|text
+remediation_attempts|attempt_id|uuid
+remediation_attempts|attempt_state|text
+remediation_attempts|details|jsonb
+remediation_attempts|incident_id|uuid
+remediation_attempts|observation_id|uuid
+remediation_attempts|proposed_at|timestamp with time zone
+remediation_attempts|route|text
 research_papers|abstract|text
 research_papers|analyzed_at|timestamp without time zone
 research_papers|authors|text
@@ -1294,6 +1686,15 @@ research_papers|url|text
 research_trigger|exhausted_spaces|bigint
 research_trigger|exhaustion_pct|numeric
 research_trigger|total_spaces|bigint
+run_trade_artifacts|byte_size|bigint
+run_trade_artifacts|checksum_sha256|text
+run_trade_artifacts|codec|text
+run_trade_artifacts|payload|bytea
+run_trade_artifacts|published_at|timestamp with time zone
+run_trade_artifacts|run_id|uuid
+run_trade_artifacts|schema_version|text
+run_trade_artifacts|source|text
+run_trade_artifacts|trade_count|integer
 runs|apex_best_phase|integer
 runs|apex_best_pr|real
 runs|apex_phase1_avg_days|real
@@ -1316,17 +1717,28 @@ runs|avg_trade_value|real
 runs|backtest_end|date
 runs|backtest_start|date
 runs|base_timeframe|character varying
+runs|calendar_version|character varying
+runs|code_revision|character varying
 runs|contract_size|real
+runs|dataset_hash|character varying
+runs|dataset_manifest|jsonb
 runs|dsr_confidence|double precision
 runs|engine_version|text
+runs|evaluated_end|timestamp with time zone
+runs|evaluated_start|timestamp with time zone
 runs|execution_time_ms|integer
 runs|failure_reason|text
+runs|fill_model_version|character varying
+runs|holdout_boundary|timestamp with time zone
+runs|holdout_end|timestamp with time zone
 runs|id|uuid
 runs|instrument_id|text
 runs|is_refinement|boolean
 runs|max_drawdown|real
 runs|max_drawdown_pct|real
+runs|metric_version|text
 runs|net_profit|real
+runs|objective_identity|character varying
 runs|optimization_mode|character varying
 runs|optimization_score|double precision
 runs|parameter_hash|text
@@ -1337,17 +1749,24 @@ runs|phase2_score|double precision
 runs|phase3_score|double precision
 runs|phase_weights|jsonb
 runs|profit_factor|real
+runs|provenance|jsonb
+runs|random_seed|integer
 runs|raw_results|jsonb
 runs|refinement_parent_id|uuid
 runs|regime_id|integer
 runs|required_timeframes|ARRAY
+runs|rule_version|character varying
 runs|run_timestamp|timestamp without time zone
 runs|sharpe_ratio|real
 runs|sortino_ratio|real
+runs|source_contract_policy|character varying
 runs|strategy_type_id|text
 runs|total_trades|integer
 runs|tradeable_days_in_backtest|integer
 runs|trades_per_tradeable_day|double precision
+runs|train_end|timestamp with time zone
+runs|train_start|timestamp with time zone
+runs|trial_identity|character varying
 runs|win_rate|real
 runs|worker_id|integer
 session_events|eligibility_window_end|timestamp with time zone
@@ -1387,6 +1806,62 @@ sim_accounts|name|character varying
 sim_accounts|role|character varying
 sim_accounts|tradovate_account_id|character varying
 sim_accounts|updated_at|timestamp without time zone
+sim_recovery_grants|account_id|text
+sim_recovery_grants|expires_at|timestamp with time zone
+sim_recovery_grants|grant_id|uuid
+sim_recovery_grants|grant_state|text
+sim_recovery_grants|incident_kind|text
+sim_recovery_grants|issued_at|timestamp with time zone
+sim_recovery_grants|issuer_id|text
+sim_recovery_grants|issuer_signature|bytea
+sim_recovery_grants|max_lease_seconds|integer
+sim_recovery_grants|revoked_at|timestamp with time zone
+sim_recovery_grants|scope_digest|text
+sim_recovery_grants|simulation_only|boolean
+sim_recovery_intents|consumed_at|timestamp with time zone
+sim_recovery_intents|created_at|timestamp with time zone
+sim_recovery_intents|grant_id|uuid
+sim_recovery_intents|idempotency_key|text
+sim_recovery_intents|intent_id|uuid
+sim_recovery_intents|lease_id|uuid
+sim_recovery_intents|scope_digest|text
+sim_recovery_intents|step|text
+sim_recovery_intents|step_idempotency_key|text
+sim_recovery_issuer_config|configured_at|timestamp with time zone
+sim_recovery_issuer_config|issuer_id|text
+sim_recovery_issuer_config|issuer_secret|bytea
+sim_recovery_kill_switch|changed_at|timestamp with time zone
+sim_recovery_kill_switch|is_active|boolean
+sim_recovery_kill_switch|singleton|boolean
+sim_recovery_leases|acquired_at|timestamp with time zone
+sim_recovery_leases|expires_at|timestamp with time zone
+sim_recovery_leases|grant_id|uuid
+sim_recovery_leases|holder_id|text
+sim_recovery_leases|lease_id|uuid
+sim_recovery_leases|lease_state|text
+sim_recovery_leases|released_at|timestamp with time zone
+sim_recovery_leases|scope_digest|text
+sim_recovery_receipts|artifact_refs|jsonb
+sim_recovery_receipts|grant_id|uuid
+sim_recovery_receipts|intent_id|uuid
+sim_recovery_receipts|lease_id|uuid
+sim_recovery_receipts|observed_at|timestamp with time zone
+sim_recovery_receipts|observer_id|text
+sim_recovery_receipts|readiness_proof|jsonb
+sim_recovery_receipts|receipt_id|uuid
+sim_recovery_receipts|recorded_at|timestamp with time zone
+sim_recovery_receipts|scope_digest|text
+sim_recovery_receipts|step_idempotency_key|text
+sim_recovery_transitions|actor_id|text
+sim_recovery_transitions|after_state|jsonb
+sim_recovery_transitions|before_state|jsonb
+sim_recovery_transitions|entity_id|uuid
+sim_recovery_transitions|entity_kind|text
+sim_recovery_transitions|grant_id|uuid
+sim_recovery_transitions|lease_id|uuid
+sim_recovery_transitions|occurred_at|timestamp with time zone
+sim_recovery_transitions|transition_id|uuid
+sim_recovery_transitions|transition_kind|text
 space_exhaustion|coverage_pct|real
 space_exhaustion|exhausted_at|timestamp without time zone
 space_exhaustion|id|integer
@@ -1416,6 +1891,18 @@ strategy_types|description|text
 strategy_types|id|text
 strategy_types|name|text
 strategy_types|parameter_schema|jsonb
+telemetry_archive_runs|batch_size|integer
+telemetry_archive_runs|candidate_count|integer
+telemetry_archive_runs|copied_count|integer
+telemetry_archive_runs|deleted_count|integer
+telemetry_archive_runs|error|text
+telemetry_archive_runs|finished_at|timestamp with time zone
+telemetry_archive_runs|hot_days|integer
+telemetry_archive_runs|id|bigint
+telemetry_archive_runs|mode|text
+telemetry_archive_runs|started_at|timestamp with time zone
+telemetry_archive_runs|status|text
+telemetry_archive_runs|table_name|text
 trading_day_entry_eligibility|bench_count|integer
 trading_day_entry_eligibility|cell_count|integer
 trading_day_entry_eligibility|evaluated_at|timestamp without time zone
@@ -1431,6 +1918,17 @@ trading_day_entry_eligibility|verdict|text
 trading_day_entry_eligibility|worst_dd_increase_usd|numeric
 trading_day_entry_eligibility|worst_headroom_consumed_pct|numeric
 trading_day_entry_eligibility|worst_net_profit_delta_pct|numeric
+trial_claims|claimed_at|timestamp with time zone
+trial_claims|completed_at|timestamp with time zone
+trial_claims|id|bigint
+trial_claims|instrument_id|character varying
+trial_claims|lease_expires_at|timestamp with time zone
+trial_claims|mode|character varying
+trial_claims|regime_id|integer
+trial_claims|run_id|uuid
+trial_claims|strategy_type_id|character varying
+trial_claims|trial_identity|character varying
+trial_claims|worker_id|character varying
 unvalidated_winners|apex_potential_score|double precision
 unvalidated_winners|created_at|timestamp without time zone
 unvalidated_winners|hours_waiting|numeric
@@ -1458,10 +1956,14 @@ verification_grant_events|winner_id|uuid
 winner_firm_scores|account_size|integer
 winner_firm_scores|contract_compatible|boolean
 winner_firm_scores|data_end_timestamp|timestamp without time zone
+winner_firm_scores|early_closes_version|text
+winner_firm_scores|entry_window_version|text
 winner_firm_scores|error_message|text
 winner_firm_scores|eval_avg_days|double precision
 winner_firm_scores|eval_pass_rate|double precision
 winner_firm_scores|eval_score|double precision
+winner_firm_scores|evaluation_expiry_days|integer
+winner_firm_scores|evaluation_expiry_version|text
 winner_firm_scores|firm|character varying
 winner_firm_scores|id|integer
 winner_firm_scores|news_n_trades_in_lockout|integer
@@ -1472,10 +1974,6 @@ winner_firm_scores|pa_avg_extracted|double precision
 winner_firm_scores|pa_consistency_violation_rate|double precision
 winner_firm_scores|pa_score|double precision
 winner_firm_scores|pa_survival_rate|double precision
-winner_firm_scores|entry_window_version|text
-winner_firm_scores|early_closes_version|text
-winner_firm_scores|evaluation_expiry_days|integer
-winner_firm_scores|evaluation_expiry_version|text
 winner_firm_scores|payout_min_day_profit|double precision
 winner_firm_scores|payout_qualifying_days|integer
 winner_firm_scores|payout_qualifying_rule_version|text
@@ -1620,6 +2118,7 @@ winners|fresh_win_rate|real
 winners|id|uuid
 winners|instrument_id|text
 winners|live_enabled|boolean
+winners|metric_version|text
 winners|metrics_entry_model|text
 winners|name|character varying
 winners|net_profit|real
@@ -1816,6 +2315,7 @@ FUNCTION|evidence_velocity_action_payload_classification|p_payload jsonb
 FUNCTION|evidence_velocity_applied_action_immutable|
 FUNCTION|evidence_velocity_baseline_audit_immutable|
 FUNCTION|evidence_velocity_campaign_reverse_check_immutable|
+FUNCTION|evidence_velocity_campaign_reverse_check_set_run_at|
 FUNCTION|evidence_velocity_deferred_plan_actions_bound|
 FUNCTION|evidence_velocity_immutable_plan|
 FUNCTION|evidence_velocity_lane_reconciliation_immutable|
@@ -1824,6 +2324,7 @@ FUNCTION|evidence_velocity_persist_plan_body|
 FUNCTION|evidence_velocity_rollback_manifest_immutable|
 FUNCTION|evidence_velocity_snapshot_immutable|
 FUNCTION|execution_fidelity_evidence_bundle_immutable|
+FUNCTION|execution_intents_finality_transition_guard|
 FUNCTION|executor_canary_events_immutable|
 FUNCTION|executor_feature_flags_stable_delete_guard|
 FUNCTION|executor_feature_flags_stamp_updated_at|
@@ -1836,6 +2337,8 @@ FUNCTION|gen_random_uuid|
 FUNCTION|gen_salt|text
 FUNCTION|gen_salt|text, integer
 FUNCTION|grant_bench_execution_verdict|p_winner_id uuid, p_target_sim_account_id integer, p_contract_size numeric, p_daily_loss_limit numeric, p_max_drawdown numeric, p_actor text, p_reason text, p_max_verdict_age_days integer
+FUNCTION|guard_campaign_capacity_probe_account|
+FUNCTION|guard_campaign_capacity_probe_assignment|
 FUNCTION|hmac|bytea, bytea, text
 FUNCTION|hmac|text, text, text
 FUNCTION|inherit_archetype_bench_strategy|p_id integer, p_archetype_key text, p_source_run_at timestamp without time zone, p_actor text
@@ -1848,6 +2351,8 @@ FUNCTION|live_strategies_verification_guard_fn|
 FUNCTION|lock_canary_rollout_config|
 FUNCTION|mark_winner_assignment_ineligible|p_winner_id uuid, p_reason text, p_actor text
 FUNCTION|money_account_statuses|
+FUNCTION|nt_latest_account_snapshots_upsert|
+FUNCTION|nt_latest_tick_heartbeats_upsert|
 FUNCTION|pause_campaign_activation_controller|p_actor text, p_reason text
 FUNCTION|pgp_armor_headers|text, OUT key text, OUT value text
 FUNCTION|pgp_key_id|bytea
@@ -1869,12 +2374,43 @@ FUNCTION|pgp_sym_encrypt|text, text
 FUNCTION|pgp_sym_encrypt|text, text, text
 FUNCTION|pgp_sym_encrypt_bytea|bytea, text
 FUNCTION|pgp_sym_encrypt_bytea|bytea, text, text
+FUNCTION|production_capability_abort_pending_intent|p_intent_id uuid, p_owner_id text, p_detail_code text
+FUNCTION|production_capability_acquire_or_takeover_lease|p_lease_id uuid, p_grant_id uuid, p_owner_id text, p_expires_at timestamp with time zone
+FUNCTION|production_capability_append_only|
+FUNCTION|production_capability_audit_event|p_kind text, p_entity_id uuid, p_event text, p_state jsonb
+FUNCTION|production_capability_consume_intent|p_intent_id uuid, p_grant_id uuid, p_lease_id uuid, p_owner_id text, p_operation text, p_scope_digest text, p_replay_key text, p_source_intent_id text, p_risk_attestation_id text, p_required_predecessor_keys text[]
+FUNCTION|production_capability_crypto_digest|p_data bytea
+FUNCTION|production_capability_crypto_hmac|p_data bytea, p_key bytea
+FUNCTION|production_capability_execution_fence|p_intent_id uuid, p_grant_id uuid, p_lease_id uuid, p_owner_id text, p_operation text, p_scope_digest text, p_replay_key text, p_source_intent_id text, p_risk_attestation_id text, p_required_predecessor_keys text[]
+FUNCTION|production_capability_expected_postcondition|p_operation text
+FUNCTION|production_capability_expire_lease|p_lease_id uuid, p_owner_id text
+FUNCTION|production_capability_intent_transition_guard|
+FUNCTION|production_capability_issue_grant|p_grant_id uuid, p_incident_id uuid, p_proposal_key text, p_step_key text, p_operation text, p_scope_digest text, p_owner_id text, p_issued_at timestamp with time zone, p_expires_at timestamp with time zone, p_issuer_id text, p_signature bytea, p_source_intent_id text, p_authority_key text
+FUNCTION|production_capability_record_preconditions|p_proposal_key text, p_step_key text, p_owner_id text, p_completed_step_keys text[], p_evidence_id text, p_verified_at timestamp with time zone, p_source_intent_id text, p_source_intended_quantity bigint, p_source_account_id text, p_source_instrument text, p_source_order_id text, p_source_side text
+FUNCTION|production_capability_record_receipt|p_receipt_id text, p_intent_id uuid, p_execution_claim_id uuid, p_owner_id text, p_result text, p_detail_code text, p_observation jsonb
+FUNCTION|production_capability_recover_execution_claim|p_intent_id uuid, p_owner_id text
+FUNCTION|production_capability_register_authorization|p_authority_key text, p_incident_id uuid, p_proposal_key text, p_step_key text, p_operation text, p_scope_digest text, p_owner_id text, p_source_intent_id text, p_scope jsonb
+FUNCTION|production_capability_register_execution_source|p_source_intent_id text, p_canonical_contract text, p_source_account text, p_requested_action text, p_quantity bigint, p_order_id text, p_side text
+FUNCTION|production_capability_register_issuer|p_issuer_id text, p_issuer_secret bytea
+FUNCTION|production_capability_register_risk_attestation|p_risk_attestation_id text, p_incident_id uuid, p_grant_id uuid, p_lease_id uuid, p_owner_id text, p_scope_digest text, p_source_intent_id text, p_market_window_open boolean, p_firm_risk_approved boolean, p_copier_coverage_confirmed boolean, p_slippage_within_limit boolean, p_flatness_confirmed boolean, p_working_orders_clear boolean, p_position_quantity integer, p_position_side text, p_working_order_count integer, p_observed_at timestamp with time zone, p_issuer_id text, p_signature bytea
+FUNCTION|production_capability_release_lease|p_lease_id uuid, p_owner_id text
+FUNCTION|production_capability_revoke_grant|p_grant_id uuid, p_actor_id text
+FUNCTION|production_capability_risk_is_current|p_risk_attestation_id text, p_incident_id uuid, p_grant_id uuid, p_lease_id uuid, p_owner_id text, p_scope_digest text, p_source_intent_id text, p_operation text, p_scope jsonb
+FUNCTION|production_capability_scope_digest|p_scope jsonb
+FUNCTION|production_capability_scope_is_canonical|p_scope jsonb
+FUNCTION|production_capability_scope_matches_operation|p_operation text, p_scope jsonb
+FUNCTION|production_capability_scope_string_is_safe|p_value text
+FUNCTION|production_capability_set_kill_switch|p_is_active boolean
+FUNCTION|production_capability_source_matches_operation|p_source_intent_id text, p_operation text, p_scope jsonb
+FUNCTION|production_capability_verify_preconditions|p_proposal_key text, p_step_key text, p_owner_id text, p_source_intent_id text
 FUNCTION|promote_live_strategy|p_target_ids integer[], p_winner_id uuid, p_max_rows integer, p_actor text
 FUNCTION|promotion_cap_block_reason|p_live_strategy_id integer, p_instrument_cap_fraction numeric, p_strategy_type_cap_fraction numeric
+FUNCTION|record_campaign_activation_drill_failure|p_session_token text, p_steps jsonb, p_enable_transition_id bigint, p_rollback_transition_id bigint, p_failure_reason text
 FUNCTION|record_campaign_activation_drill_run|p_session_token text, p_steps jsonb, p_enable_transition_id bigint, p_rollback_transition_id bigint, p_canary_receipt_id bigint
 FUNCTION|record_evidence_velocity_repair_cycle|p_plan_id bigint, p_live_strategy_id integer, p_fingerprint text, p_defect_signature text, p_outcome text, p_issue_reference text
 FUNCTION|recover_abandoned_campaign_activation_pause|p_actor text, p_reason text
 FUNCTION|release_campaign_activation_controller_run|p_lease_token text
+FUNCTION|request_campaign_activation_drill_canary|p_session_token text, p_enable_transition_id bigint, p_timeout_seconds integer
 FUNCTION|restore_winner_assignment_eligibility|p_winner_id uuid, p_actor text
 FUNCTION|resume_campaign_activation_controller|p_pause_token text, p_actor text
 FUNCTION|revoke_inherited_execution_provenance|
@@ -1882,5 +2418,23 @@ FUNCTION|rollback_evidence_velocity_action|p_plan_id bigint, p_action_key text
 FUNCTION|run_exists|p_parameter_hash text, p_regime_id integer
 FUNCTION|seed_prop_farm_account_balance|
 FUNCTION|set_campaign_activation_mode|p_mode text, p_enabled boolean, p_actor text, p_reason text, p_rollback_procedure text, p_evidence jsonb, p_rolled_back_from bigint
+FUNCTION|sim_recovery_acquire_lease|p_grant_id uuid, p_holder_id text, p_ttl_seconds integer
+FUNCTION|sim_recovery_append_only|
+FUNCTION|sim_recovery_audit_transition|
+FUNCTION|sim_recovery_authorize_active_grant|p_grant_id uuid
+FUNCTION|sim_recovery_consume_intent|p_intent_id uuid, p_grant_id uuid, p_lease_id uuid, p_holder_id text, p_step text
+FUNCTION|sim_recovery_intent_key|p_intent_id uuid, p_grant_id uuid, p_step text
+FUNCTION|sim_recovery_issue_grant|p_grant_id uuid, p_issuer_id text, p_issued_at timestamp with time zone, p_expires_at timestamp with time zone, p_incident_kind text, p_max_lease_seconds integer, p_signature bytea
+FUNCTION|sim_recovery_record_receipt|p_receipt_id uuid, p_grant_id uuid, p_lease_id uuid, p_observer_id text, p_step text, p_observed_at timestamp with time zone, p_artifact_refs jsonb, p_readiness_proof jsonb
+FUNCTION|sim_recovery_release_lease|p_lease_id uuid, p_holder_id text
+FUNCTION|sim_recovery_revoke_grant|p_grant_id uuid
+FUNCTION|sim_recovery_set_kill_switch|p_active boolean
+FUNCTION|sim_recovery_step_key|p_grant_id uuid, p_step text
+FUNCTION|sim_recovery_validate_intent|
+FUNCTION|sim_recovery_validate_lease|
+FUNCTION|sim_recovery_validate_receipt|
+FUNCTION|telemetry_restore_account_snapshots|p_ids bigint[]
+FUNCTION|telemetry_restore_tick_heartbeats|p_ids bigint[]
 FUNCTION|update_bandit_weight|p_strategy_type_id text, p_instrument_id text, p_regime_id integer, p_success boolean
+FUNCTION|validate_evidence_velocity_release_drill_receipt|
 FUNCTION|winners_sl_floor_verdict|
