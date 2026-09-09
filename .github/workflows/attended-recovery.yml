@@ -1,0 +1,142 @@
+name: Attended recovery contracts
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/attended-recovery.yml'
+      - 'scripts/requirements-attended-recovery-test.txt'
+      - 'engine/src/live/executor.py'
+      - 'engine/src/live/_flatten_recovery.py'
+      - 'engine/src/live/maintenance_admission.py'
+      - 'engine/src/live/entry_lifecycle.py'
+      - 'engine/src/live/tradovate_entry_lifecycle.py'
+      - 'engine/src/crosstrade/**'
+      - 'engine/src/tradovate/client.py'
+      - 'engine/src/tradovate/trading.py'
+      - 'engine/tests/test_1616_*.py'
+      - 'engine/tests/test_1307_transient_quote_retry.py'
+      - 'engine/tests/test_1379_webhook_timeout_unknown.py'
+      - 'engine/tests/test_crosstrade_order_format.py'
+      - 'scripts/ninjatrader*.py'
+      - 'scripts/ninjatrader-console/**'
+      - 'scripts/incident_*.py'
+      - 'scripts/crosstrade_global_evidence.py'
+      - 'scripts/lifecycle_observer_codec.py'
+      - 'scripts/maintenance_containment_proof.py'
+      - 'scripts/nt_maintenance_admission.py'
+      - 'scripts/reconcile_*entry_admission.py'
+      - 'scripts/migrate_2026-08-13_incident_observer.sql'
+      - 'scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql'
+      - 'scripts/migrate_2026-09-08_terminate_fallback.sql'
+      - 'scripts/migrate_2026-09-08_attended_launch.sql'
+      - 'scripts/migrate_2026-09-08_nt_maintenance_admission.sql'
+      - 'scripts/migrate_2026-09-08_maintenance_capability_bridge.sql'
+      - 'scripts/migrate_2026-09-09_nt_entry_lifecycle_correlation.sql'
+      - 'scripts/migrate_2026-09-10_tradovate_entry_admission.sql'
+      - 'scripts/__tests__/test_ninjatrader*.py'
+      - 'scripts/__tests__/test_*maintenance*.py'
+      - 'scripts/__tests__/test_tradovate_entry_admission.py'
+      - 'scripts/__tests__/test_nt_lifecycle_receipts.py'
+      - 'scripts/__tests__/test_postgres_runtime_binding.py'
+      - 'scripts/__tests__/test_incident_runtime_binding.py'
+      - 'scripts/__tests__/test_recovery_integration_evidence.py'
+      - 'scripts/__tests__/test_nt_shared_console.py'
+      - 'scripts/__tests__/test_nt_recovery_drill.py'
+      - 'scripts/__tests__/test_recorded_copier_collector.py'
+      - 'scripts/__tests__/test_inspect_copier_structure.py'
+      - 'scripts/__tests__/fixtures/nt_lifecycle_cancel_pending_anonymized.json'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/attended-recovery.yml'
+      - 'scripts/requirements-attended-recovery-test.txt'
+      - 'engine/src/live/executor.py'
+      - 'engine/src/live/_flatten_recovery.py'
+      - 'engine/src/live/maintenance_admission.py'
+      - 'engine/src/live/entry_lifecycle.py'
+      - 'engine/src/live/tradovate_entry_lifecycle.py'
+      - 'engine/src/crosstrade/**'
+      - 'engine/src/tradovate/client.py'
+      - 'engine/src/tradovate/trading.py'
+      - 'engine/tests/test_1616_*.py'
+      - 'engine/tests/test_1307_transient_quote_retry.py'
+      - 'engine/tests/test_1379_webhook_timeout_unknown.py'
+      - 'engine/tests/test_crosstrade_order_format.py'
+      - 'scripts/ninjatrader*.py'
+      - 'scripts/ninjatrader-console/**'
+      - 'scripts/incident_*.py'
+      - 'scripts/crosstrade_global_evidence.py'
+      - 'scripts/lifecycle_observer_codec.py'
+      - 'scripts/maintenance_containment_proof.py'
+      - 'scripts/nt_maintenance_admission.py'
+      - 'scripts/reconcile_*entry_admission.py'
+      - 'scripts/migrate_2026-08-13_incident_observer.sql'
+      - 'scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql'
+      - 'scripts/migrate_2026-09-08_terminate_fallback.sql'
+      - 'scripts/migrate_2026-09-08_attended_launch.sql'
+      - 'scripts/migrate_2026-09-08_nt_maintenance_admission.sql'
+      - 'scripts/migrate_2026-09-08_maintenance_capability_bridge.sql'
+      - 'scripts/migrate_2026-09-09_nt_entry_lifecycle_correlation.sql'
+      - 'scripts/migrate_2026-09-10_tradovate_entry_admission.sql'
+      - 'scripts/__tests__/test_ninjatrader*.py'
+      - 'scripts/__tests__/test_*maintenance*.py'
+      - 'scripts/__tests__/test_tradovate_entry_admission.py'
+      - 'scripts/__tests__/test_nt_lifecycle_receipts.py'
+      - 'scripts/__tests__/test_postgres_runtime_binding.py'
+      - 'scripts/__tests__/test_incident_runtime_binding.py'
+      - 'scripts/__tests__/test_recovery_integration_evidence.py'
+      - 'scripts/__tests__/test_nt_shared_console.py'
+      - 'scripts/__tests__/test_nt_recovery_drill.py'
+      - 'scripts/__tests__/test_recorded_copier_collector.py'
+      - 'scripts/__tests__/test_inspect_copier_structure.py'
+      - 'scripts/__tests__/fixtures/nt_lifecycle_cancel_pending_anonymized.json'
+
+permissions:
+  contents: read
+
+jobs:
+  attended-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated contract-test dependencies
+        run: python -m pip install -r scripts/requirements-attended-recovery-test.txt
+      - name: Verify durable SQL and recorded transport contracts
+        # Fixtures own disposable Docker PostgreSQL containers and fail if Docker
+        # is unavailable. No production credentials, service or host access.
+        run: >-
+          python -m pytest -q
+          scripts/__tests__/test_ninjatrader_console_recording.py
+          scripts/__tests__/test_nt_shared_console.py
+          scripts/__tests__/test_ninjatrader_recovery_coordinator.py
+          scripts/__tests__/test_ninjatrader_launch_outage.py
+          scripts/__tests__/test_ninjatrader_attended_transport.py
+          scripts/__tests__/test_nt_recovery_drill.py
+          scripts/__tests__/test_recorded_copier_collector.py
+          scripts/__tests__/test_inspect_copier_structure.py
+          scripts/__tests__/test_ninjatrader_recovery_executor.py
+          scripts/__tests__/test_ninjatrader_recovery_preflight.py
+          scripts/__tests__/test_recovery_integration_evidence.py
+          scripts/__tests__/test_incident_runtime_binding.py
+          scripts/__tests__/test_postgres_runtime_binding.py
+          scripts/__tests__/test_tradovate_entry_admission.py
+          scripts/__tests__/test_nt_lifecycle_receipts.py
+          scripts/__tests__/test_nt_maintenance_admission.py
+          scripts/__tests__/test_maintenance_capability_bridge.py
+      - name: Verify provider admission and entry dispatch contracts
+        # Keep engine collection separate: its DB guard must not be disabled to
+        # accommodate the script suite's disposable PostgreSQL database names.
+        working-directory: engine
+        run: >-
+          python -m pytest -q
+          tests/test_1616_tradovate_admission.py
+          tests/test_1616_maintenance_admission_adapter.py
+          tests/test_1616_entry_lifecycle.py
+          tests/test_1616_lifecycle_client.py
+          tests/test_1307_transient_quote_retry.py
+          tests/test_1379_webhook_timeout_unknown.py
+          tests/test_crosstrade_order_format.py

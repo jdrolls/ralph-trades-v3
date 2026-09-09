@@ -75,10 +75,17 @@ observation, or scrub failure cannot return a successful collector result. The
 existing broker finalizes capture and releases only its own lease generation on
 both normal and exceptional exits; takeover ownership is preserved. Failed
 inspection attempts carry `passive_result=failed`. A `clean` recording verdict
-alone is not successful copier discovery—require the collector result, complete
-passive result and bound structure digest together.
+alone is not a recorded diagnostic sample: require the collector's
+`verdict=recorded_diagnostic_sample`, its bound structure digest, and the validated
+schema-3 sample together. The sample carries `status=diagnostic_sample`,
+`traversal_view=control`, `coverage=bounded_prefix`, `sample_limit=128`,
+`complete=false` and `authoritative_topology=false`. `truncated` reports whether
+the bounded traversal reached a limit; even `truncated=false` does not turn this
+sample into complete account topology. Recording evidence retains
+`passive_result=diagnostic_sample` and `passive_coverage=bounded_prefix`.
 
-The collector proves only recorded discovery of one exposed UIA subtree. It does
+The collector records only a bounded diagnostic prefix of one exposed UIA
+Control View subtree. It does
 not establish complete topology, deliberate exclusions, correct arming semantics,
 writer authority, a simulated mirrored fill, or #1617 completion. Missing or
 virtualized controls require further independently reviewed observation, never

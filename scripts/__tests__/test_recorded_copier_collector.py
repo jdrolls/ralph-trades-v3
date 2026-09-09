@@ -12,6 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'ninjatrader-console')
 import collect_copier_structure as collector
 from nt_ui_lease import LeaseStore
 from record_computer_use import RecordingError
+from test_inspect_copier_structure import report
 
 IDENTITY=(42,3,'638900000000000000',123)
 
@@ -48,7 +49,7 @@ def harness(monkeypatch,tmp_path):
         assert lease.status()['state']=='AGENT_OWNED'
         assert handles[0].is_alive()
         events.append(('inspect',identity))
-        return b'{"status":"discovery_only","authoritative_topology":false}'
+        return json.dumps(report()).encode()
     monkeypatch.setattr(collector,'_inspect',inspect)
     return SimpleNamespace(root=tmp_path,probe=probe,lease=lease,handles=handles,events=events)
 
@@ -62,6 +63,10 @@ def test_real_broker_records_fixed_passive_action_and_releases(harness):
     assert not harness.handles[0].alive
     artifact=harness.root/'artifacts'/result['session_id']/'copier-structure.json'
     assert hashlib.sha256(artifact.read_bytes()).hexdigest()==result['structure_sha256']
+    sample=json.loads(artifact.read_bytes())
+    assert sample['version']==3 and sample['status']=='diagnostic_sample'
+    assert sample['complete'] is False and sample['sample_limit']==128
+    assert sample['coverage']=='bounded_prefix' and sample['authoritative_topology'] is False
     receipt=json.loads((harness.root/(result['session_id']+'.evidence.json')).read_text())
     assert receipt['passive_structure_sha256']==result['structure_sha256']
     assert receipt['capture_stopped'] and receipt['artifacts_verified']
@@ -123,7 +128,7 @@ def test_malformed_observation_date_is_classified_without_raw_value(monkeypatch)
 def test_takeover_during_child_prevents_structure_publication(harness,monkeypatch):
     def taken_over(_):
         harness.probe.takeover=True
-        return b'{"status":"discovery_only"}'
+        return json.dumps(report()).encode()
     monkeypatch.setattr(collector,'_inspect',taken_over)
     with pytest.raises(RecordingError): collector.collect(IDENTITY)
     assert not harness.handles[0].alive
@@ -197,7 +202,7 @@ def test_recording_hmac_binds_structure_and_exact_target(harness):
 def test_capture_loss_during_inspection_prevents_publication(harness,monkeypatch):
     def lost_capture(_):
         harness.handles[0].alive=False
-        return b'{"status":"discovery_only"}'
+        return json.dumps(report()).encode()
     monkeypatch.setattr(collector,'_inspect',lost_capture)
     with pytest.raises(RecordingError): collector.collect(IDENTITY)
     assert harness.lease.status()['state']=='FREE'
