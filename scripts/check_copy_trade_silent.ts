@@ -223,7 +223,7 @@ function fmtToday(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
+export function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
   const today = fmtToday();
   const home = process.env.HOME ?? '/home/administrator';
   const reportPath = `${home}/.pai/MEMORY/REPORTS/copy-trade-silent/${today}.md`;
@@ -237,10 +237,16 @@ function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
       '✅ Copy-trade silent-check: all active prop accounts have healthy fills.',
     );
   } else {
-    tgLines.push(
+    const footer = `Full report: <code>${reportPath}</code>`;
+    // Cap at 1500 chars by dropping whole account rows, never mid-tag: a
+    // raw slice through <b>/<code> makes Telegram reject the HTML with 400,
+    // notify.sh exits 1, and the wrapper fires copy_trade_silent_check_failed
+    // CRITICAL — the same operator-visible symptom as issue #1761.
+    const header = [
       `⚠️ <b>Copy-trade silent: ${rows.length} account(s) detected</b>`,
-    );
-    tgLines.push('');
+      '',
+    ];
+    const rowLines: string[] = [];
     for (const r of rows) {
       // Distinguish zero-fill (never fired) vs stale-fill (fired then stopped).
       const isZero = r.lifetime_fills === 0;
@@ -251,20 +257,32 @@ function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
         r.sim_master_fills_7d > 0
           ? `Linked sim <code>${r.sim_account}</code> fired ${r.sim_master_fills_7d} trade${r.sim_master_fills_7d === 1 ? '' : 's'} in last ${opts.staleDays}d.`
           : `Linked sim <code>${r.sim_account}</code> also fired 0 trades in last ${opts.staleDays}d (possibly inactive strategy).`;
-      tgLines.push(
+      rowLines.push(
         `• <b>${r.account_name}</b> (${r.firm}, ${r.status}): ${detail}. ${simInfo} Check CrossTrade follower config.`,
       );
     }
-    tgLines.push('');
-    tgLines.push(
-      `Full report: <code>${reportPath}</code>`,
-    );
+    const budget = 1500 - header.join('\n').length - footer.length - 80;
+    const kept: string[] = [];
+    let used = 0;
+    for (const line of rowLines) {
+      if (used + line.length + 1 > budget && kept.length > 0) break;
+      kept.push(line);
+      used += line.length + 1;
+    }
+    // Pathological guard: a lone first row over the whole budget is
+    // tag-stripped then sliced — plain text cannot break a tag mid-slice.
+    if (kept.length === 1 && used > budget) {
+      kept[0] = kept[0].replace(/<[^>]+>/g, '').slice(0, Math.max(0, budget)) + '…';
+    }
+    const dropped = rowLines.length - kept.length;
+    tgLines.push(...header, ...kept);
+    if (dropped > 0) {
+      tgLines.push(`…+${dropped} more silent account(s) omitted — see full report below`);
+    }
+    tgLines.push('', footer);
   }
 
-  let telegramHtml = tgLines.join('\n');
-  if (telegramHtml.length > 1500) {
-    telegramHtml = telegramHtml.slice(0, 1497) + '...';
-  }
+  const telegramHtml = tgLines.join('\n');
 
   // ---- Markdown (full report) ----
   const mdLines: string[] = [];
@@ -333,7 +351,7 @@ function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
 // TELEGRAM POST — mirrors forward_test_weekly_digest.ts pattern
 // ============================================================================
 
-async function postTelegram(
+export async function postTelegram(
   html: string,
 ): Promise<{ ok: boolean; reason?: string }> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -372,7 +390,10 @@ async function postTelegram(
       '--timeout', '10',
     ], {
       env: process.env,
-      stdin: html,
+      // Bun.spawn rejects a string stdin ("stdio must be an array of 'inherit',
+      // 'pipe', 'ignore'...") and throws synchronously — feed bytes instead,
+      // mirroring forward_test_weekly_digest.ts (issue #1761).
+      stdin: new TextEncoder().encode(html),
       stdout: 'ignore',
       stderr: 'inherit',
     });
@@ -447,7 +468,7 @@ async function main(): Promise<number> {
   return 0;
 }
 
-main()
+if (import.meta.main) main()
   .then((code) => process.exit(code))
   .catch((e) => {
     process.stderr.write(

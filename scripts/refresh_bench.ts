@@ -1987,7 +1987,9 @@ export async function postTelegram(
       '--timeout', '10',
     ], {
       env: process.env,
-      stdin: html,
+      // Bun.spawn rejects a string stdin and throws synchronously — feed bytes
+      // (same bug class as check_copy_trade_silent.ts, issue #1761).
+      stdin: new TextEncoder().encode(html),
       stdout: 'ignore',
       stderr: 'inherit',
     });
