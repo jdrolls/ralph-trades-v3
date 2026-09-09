@@ -75,30 +75,16 @@ export default function Overview() {
     },
   }), []);
 
-  const fetchDistribution = useCallback(async (
-    period: '7d' | '30d' | '90d' | 'all',
-    mode: 'eval' | 'pa',
-  ) => {
-    try {
-      const result = await api.scoreDistribution(period, mode);
-      setStats((previous) => previous ? applyDistribution(previous, result) : null);
-    } catch (error) {
-      console.error('Failed to fetch distribution:', error);
-    }
-  }, [applyDistribution]);
-
   const handlePeriodChange = useCallback((period: string) => {
-    const selectedPeriod = period as '7d' | '30d' | '90d' | 'all';
-    setHistogramPeriod(selectedPeriod);
-    fetchDistribution(selectedPeriod, histogramMode);
-  }, [fetchDistribution, histogramMode]);
+    setHistogramPeriod(period as '7d' | '30d' | '90d' | 'all');
+  }, []);
 
   const handleModeChange = useCallback((mode: 'eval' | 'pa') => {
     setHistogramMode(mode);
-    fetchDistribution(histogramPeriod, mode);
-  }, [fetchDistribution, histogramPeriod]);
+  }, []);
 
   useEffect(() => {
+    let cancelled = false;
     async function loadData() {
       try {
         const results = await Promise.allSettled([
@@ -107,6 +93,7 @@ export default function Overview() {
           fetch('/api/engine/status').then((response) => response.json()),
           api.scoreDistribution(histogramPeriod, histogramMode),
         ]);
+        if (cancelled) return;
         if (results[0].status === 'fulfilled') {
           const enhancedStats = results[0].value;
           if (results[3].status === 'fulfilled') {
@@ -120,12 +107,15 @@ export default function Overview() {
       } catch (error) {
         console.error('Failed to load data:', error);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     loadData();
     const interval = setInterval(loadData, 5000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [histogramPeriod, histogramMode, applyDistribution]);
 
   if (loading) {

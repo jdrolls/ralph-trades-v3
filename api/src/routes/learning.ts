@@ -265,7 +265,11 @@ router.get('/api/learning/regime-performance', async (c) => {
 
 router.get('/api/learning/activity', async (c) => {
   const limit = parseInt(c.req.query('limit') || '20');
-  const mode = parseMode(c.req.query('mode'));
+  const rawMode = c.req.query('mode');
+  const mode = rawMode ? parseMode(rawMode) : null;
+  if (rawMode && !mode) {
+    return c.json({ error: 'mode must be eval or pa' }, 400);
+  }
 
   try {
     const activity = await sql`

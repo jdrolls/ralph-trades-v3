@@ -191,6 +191,21 @@ describe('#1698 score-distribution mode contract', () => {
   });
 });
 
+describe('#1698 activity mode contract', () => {
+  test('omitted mode still queries and selects optimization_mode', async () => {
+    responses = [[{ run_id: '1', optimization_mode: 'eval' }]];
+    const response = await router.request('/api/learning/activity?limit=1');
+    expect(response.status).toBe(200);
+    expect(allSql()).toContain('optimization_mode');
+  });
+
+  test('invalid mode returns 400', async () => {
+    const response = await router.request('/api/learning/activity?mode=ALL');
+    expect(response.status).toBe(400);
+    expect(queries).toHaveLength(0);
+  });
+});
+
 describe('#1698 regime-performance mode contract', () => {
   test('missing mode returns 400 and does not query', async () => {
     const response = await router.request('/api/learning/regime-performance');
