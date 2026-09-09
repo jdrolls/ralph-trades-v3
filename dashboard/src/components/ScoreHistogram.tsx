@@ -111,15 +111,16 @@ export function buildHistogramSeries(
 
 function CustomTooltip({ active, payload, label, showPercentage, binWidth, isEval }: {
   active?: boolean;
-  payload?: Array<{ value: number; payload: ScoreDistributionItem }>;
-  label?: number;
+  payload?: ReadonlyArray<{ value?: unknown; payload?: ScoreDistributionItem }>;
+  label?: unknown;
   showPercentage?: boolean;
   binWidth: number;
   isEval: boolean;
 }) {
   if (!active || !payload || !payload.length) return null;
 
-  const data = payload[0].payload;
+  const data = payload[0]?.payload;
+  if (!data) return null;
   const start = Number(label);
   const end = start + binWidth;
   const rangeLabel = isEval ? getTierLabel(start) : 'extraction EV';
@@ -263,14 +264,13 @@ export default function ScoreHistogram({
             tickFormatter={(v) => showPercentage ? `${v}%` : v.toLocaleString()}
           />
           <Tooltip
-            content={(props) => (
+            content={
               <CustomTooltip
-                {...props}
                 showPercentage={showPercentage}
                 binWidth={binWidth}
                 isEval={isEval}
               />
-            )}
+            }
           />
 
           {showMedian && metadata?.median_score !== undefined && metadata.median_score > 0 && (
