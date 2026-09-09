@@ -165,17 +165,19 @@ function AccountHistory({ entries, accountName }: { entries: AccountHistoryEntry
 export default function StrategyDetailPage() {
   const params = useParams();
   const id = Number(params.id);
+  const idValid = Number.isFinite(id);
 
   const detailQuery = useQuery({
     queryKey: queryKeys.liveStrategyDetail(id),
     queryFn: ({ signal }) => api.liveStrategyDetail(id, { signal }),
     refetchInterval: POLL_POSITIONS_MS,
     refetchIntervalInBackground: false,
-    enabled: Number.isFinite(id),
+    enabled: idValid,
   });
   const detail: StrategyDetailResponse | undefined = detailQuery.data;
   const error = detailQuery.error ? String(detailQuery.error) : null;
 
+  if (!idValid) return <div className="text-red-400">Failed to load strategy: invalid id</div>;
   if (detailQuery.isPending && !detail) return <div className="text-ralph-muted">Loading strategy details...</div>;
   if (error && !detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
   if (!detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
