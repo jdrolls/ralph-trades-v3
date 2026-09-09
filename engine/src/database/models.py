@@ -21,6 +21,7 @@ from sqlalchemy import (
     LargeBinary,
     ARRAY,
     Numeric,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -216,6 +217,15 @@ class BanditWeight(Base):
     """Thompson Sampling weight for strategy selection."""
 
     __tablename__ = "bandit_weights"
+    __table_args__ = (
+        UniqueConstraint(
+            "strategy_type_id",
+            "instrument_id",
+            "regime_id",
+            "mode",
+            name="uq_bandit_weights_cell",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     strategy_type_id: Mapped[str] = mapped_column(
@@ -223,7 +233,7 @@ class BanditWeight(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
-    mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
+    mode: Mapped[str] = mapped_column(String(10), default="eval", nullable=False)  # V5.1: 'eval' or 'pa'
 
     alpha: Mapped[float] = mapped_column(Float, default=1.0)
     beta: Mapped[float] = mapped_column(Float, default=1.0)
