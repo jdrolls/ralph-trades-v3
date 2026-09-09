@@ -407,6 +407,18 @@ def _fmt_ts(value: Any) -> str:
     return str(value) if value is not None else "(unknown)"
 
 
+def _sql_str(value: str) -> str:
+    """Escape a string for interpolation into a single-quoted SQL literal."""
+    return value.replace("'", "''")
+
+
+def _sql_ts(value: Optional[datetime]) -> str:
+    """Render a timestamp as a SQL literal; ``now()`` when unknown."""
+    if isinstance(value, datetime):
+        return f"'{value.astimezone(timezone.utc).isoformat()}'"
+    return "now()"
+
+
 def _histogram(fired_at_list: Sequence) -> list:
     """Per-UTC-day fire counts, oldest first."""
     counter: Counter = Counter()
@@ -478,10 +490,16 @@ def build_issue_body(
         "acknowledgement so this routine stops selecting it:",
         "",
         "```sql",
-        "UPDATE alert_dedup SET ack_at = now()",
-        f" WHERE alert_type = '{candidate.alert_type}'",
-        f"   AND subject_id = '{candidate.subject_id}';",
+        "INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired, ack_at)",
+        f" VALUES ('{_sql_str(candidate.alert_type)}', '{_sql_str(candidate.subject_id)}',",
+        f"         {_sql_ts(candidate.first_fired)}, {_sql_ts(candidate.last_fired)}, now())",
+        " ON CONFLICT (alert_type, subject_id) DO UPDATE SET ack_at = now();",
         "```",
+        "",
+        "This is an upsert — not a bare `UPDATE` — because wrapper alert keys that "
+        "page without `--dedup-minutes` (e.g. `overnight_follower_heartbeat_alert`, "
+        "#1810) never create an `alert_dedup` row, and a bare `UPDATE` silently "
+        "no-ops (0 rows) so the acknowledgement can never stick.",
         "",
         "3. Otherwise fix it and close this issue. Closing is manual — resolution "
         "detection is deliberately out of scope (#1312 non-goals).",
