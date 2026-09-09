@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from src.database.connection import get_db
+from src.database.connection import get_db, get_db_bounded
 from src.database.models import Winner, Instrument
 from src.live.feature_router import FeatureRouter, feature_enabled
 from src.live.canary_signal_evidence import exercised_signal_context
@@ -1879,6 +1879,10 @@ class StrategyExecutor:
         # _update_position_prices. Cooldown keeps a stuck position to ~1 alert/hr.
         self._basis_drift_last_alert: dict[int, float] = {}
         self._basis_drift_tasks: set["asyncio.Task[None]"] = set()
+        # #1694: last bar timestamp that successfully wrote a mark for a
+        # position id. Skip-unchanged is keyed by bar timestamp, not price.
+        self._last_position_mark_bar_ts: dict[int, object] = {}
+        self._event_loop_lag_ms: float = 0.0
         # #516/#1580: strategies whose buffered net-liq triggered a protective
         # flatten and are waiting for a newer settled NT CashValue.  This is a
         # dedicated entry gate — never share ownership with RiskManager's
@@ -5261,7 +5265,7 @@ class StrategyExecutor:
                 # Persist the entry gate BEFORE the fire-and-forget webhook.
                 # A process crash after an accepted send must restart into a
                 # quarantined seat rather than treat the broker outcome as flat.
-                if not self._quarantine_unconfirmed_entry(strategy, instrument, 0):
+                if not await asyncio.to_thread(self._quarantine_unconfirmed_entry, strategy, instrument, 0):
                     log.critical(
                         "ct_entry_dispatch_blocked_unpersisted_gate: strategy_id=%d instrument=%s",
                         strategy.id, instrument,
@@ -12481,29 +12485,59 @@ class StrategyExecutor:
                 log.warning("bracket_ids_save_failed: strategy_id=%d error=%s", strategy.id, str(e))
             return
 
-    async def _update_position_prices(self) -> None:
-        """Update current prices and P&L for all open positions using IBKR market data."""
+    def _select_open_positions(self):
+        """Thread-bound SELECT of open live_positions (#1694)."""
         from sqlalchemy import text
 
-        # V4.1.14: Reset unrealized P&L for all strategies before recomputing.
-        # This ensures closed positions don't leave stale unrealized values that
-        # would false-trigger the mid-session daily_loss_limit force-flatten.
-        for s in self.strategies:
-            s.unrealized_pnl = 0.0
-
-        with get_db() as db:
-            open_positions = db.execute(
+        with get_db_bounded() as db:
+            return db.execute(
                 text("""
                     SELECT lp.id, lp.live_strategy_id, lp.quantity, lp.avg_entry_price,
-                           lp.contract_symbol, lp.entry_v0_mark, lp.opened_at
+                           lp.contract_symbol, lp.entry_v0_mark, lp.opened_at,
+                           lp.current_price, lp.unrealized_pnl
                     FROM live_positions lp
                     WHERE lp.closed_at IS NULL
                 """)
             ).fetchall()
 
+    def _batch_update_position_marks(self, marks: list) -> None:
+        """Thread-bound batched mark UPDATE in ONE get_db_bounded session (#1694)."""
+        from sqlalchemy import text
+
+        if not marks:
+            return
+        with get_db_bounded() as db:
+            for pos_id, current_price, unrealized_pnl, _bar_ts in marks:
+                db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET current_price = :cprice, unrealized_pnl = :upnl
+                        WHERE id = :id
+                    """),
+                    {"id": pos_id, "cprice": current_price, "upnl": unrealized_pnl},
+                )
+
+    async def _update_position_prices(self) -> None:
+        """Update current prices and P&L for all open positions using IBKR market data."""
+        try:
+            open_positions = await asyncio.to_thread(self._select_open_positions)
+        except Exception as e:
+            # A cancelled/timed-out SELECT must not abort fill-check, and must
+            # not zero unrealized P&L (that would hide a real daily-loss).
+            log.warning("position_price_select_failed: error=%s", e)
+            return
+
+        # V4.1.14: Reset unrealized P&L for all strategies before recomputing.
+        # This ensures closed positions don't leave stale unrealized values that
+        # would false-trigger the mid-session daily_loss_limit force-flatten.
+        # Done AFTER a successful SELECT so a DB failure cannot wipe marks.
+        for s in self.strategies:
+            s.unrealized_pnl = 0.0
+
         if not open_positions:
             return
 
+        pending_marks: list[tuple] = []
         for pos in open_positions:
             # Find the strategy to get instrument_id and point_value
             strategy = None
@@ -12549,16 +12583,8 @@ class StrategyExecutor:
                     (current_price - float(pos.avg_entry_price)) * quantity * strategy.point_value
                 )
 
-            with get_db() as db:
-                db.execute(
-                    text("""
-                        UPDATE live_positions
-                        SET current_price = :cprice, unrealized_pnl = :upnl
-                        WHERE id = :id
-                    """),
-                    {"id": pos.id, "cprice": current_price, "upnl": round(unrealized_pnl, 2)},
-                )
-            strategy.unrealized_pnl += round(unrealized_pnl, 2)  # V4.1.14: accumulate for risk check
+            rounded_pnl = round(unrealized_pnl, 2)
+            strategy.unrealized_pnl += rounded_pnl  # V4.1.14: accumulate for risk check
 
             # #472: tripwire — a material-basis (.v.0-offset, e.g. gold) position
             # that survived a session boundary breaks the #461 constant-basis
@@ -12603,12 +12629,36 @@ class StrategyExecutor:
                 # event would otherwise be invisible below the default threshold.
                 log.warning("basis_drift_guard_error: position_id=%s error=%s", pos.id, str(_e))
 
+            try:
+                bar_ts = bars.index[-1]
+            except Exception:
+                bar_ts = None
+            if (
+                bar_ts is not None
+                and self._last_position_mark_bar_ts.get(pos.id) == bar_ts
+            ):
+                continue
+            pending_marks.append((pos.id, current_price, rounded_pnl, bar_ts))
+
+        if pending_marks:
+            try:
+                await asyncio.to_thread(self._batch_update_position_marks, pending_marks)
+            except Exception as e:
+                log.warning("position_price_update_failed: error=%s", e)
+            else:
+                for pos_id, _cprice, _upnl, bar_ts in pending_marks:
+                    if bar_ts is not None:
+                        self._last_position_mark_bar_ts[pos_id] = bar_ts
+
         # #472: bound the basis-drift throttle map to currently-open positions so
         # it cannot grow unbounded over the long-lived executor process (a closed
         # position drops out of open_positions and its throttle key is pruned).
         _open_ids = {p.id for p in open_positions}
         self._basis_drift_last_alert = {
             k: v for k, v in self._basis_drift_last_alert.items() if k in _open_ids
+        }
+        self._last_position_mark_bar_ts = {
+            k: v for k, v in self._last_position_mark_bar_ts.items() if k in _open_ids
         }
 
     async def _fast_poll_after_send(self, pending: dict) -> None:
@@ -16848,7 +16898,11 @@ class StrategyExecutor:
         """
         while self.running:
             try:
+                loop = asyncio.get_running_loop()
+                scheduled = loop.time()
                 await asyncio.sleep(30)
+                lag_ms = max(0.0, (loop.time() - scheduled - 30.0) * 1000.0)
+                self._event_loop_lag_ms = lag_ms
 
                 # Heartbeat: touch IBKR bars (sync) to keep the event loop warm
                 # + log loop_age so the external #203 watchdog sees liveness.
@@ -16859,8 +16913,8 @@ class StrategyExecutor:
                         pass
                 stall_seconds = _time_mod.monotonic() - self._last_loop_iteration
                 log.info(
-                    "executor_heartbeat: strategies=%d loop_age=%.0fs",
-                    len(self.strategies), stall_seconds,
+                    "executor_heartbeat: strategies=%d loop_age=%.0fs event_loop_lag_ms=%.1f",
+                    len(self.strategies), stall_seconds, self._event_loop_lag_ms,
                 )
 
                 # PR #623: surface a feed-recovery loop that has itself hung. It

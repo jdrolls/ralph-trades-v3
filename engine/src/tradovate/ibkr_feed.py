@@ -15,7 +15,7 @@ import logging
 import math
 import os
 import time as _time
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -76,6 +76,10 @@ LIVE_BARS_WRITER_VERSION = "v5.2.4-live-bars-instr"
 # Allow operators to disable the writer at runtime without redeploying
 # (e.g. if PG load becomes a concern). Defaults to enabled.
 LIVE_BARS_WRITER_ENABLED = os.environ.get("LIVE_BARS_WRITER_ENABLED", "1") != "0"
+
+# Issue #1694: bounded audit-write queue so keepUpToDate callbacks never block
+# the event loop on Postgres. Overflow drops the oldest batch.
+LIVE_BARS_QUEUE_MAX = 64
 
 # 1m bars are the only granularity the IBKR feed produces directly. Higher
 # timeframes are derived via pandas resample at signal-eval time. The
@@ -215,6 +219,13 @@ class IBKRFeed:
         # legitimate sparse/no-trade minute.
         self._feed_gap_started_at: Optional[datetime] = None
         self._known_feed_gaps: list[tuple[datetime, datetime]] = []
+
+        # #1694: off-loop live_bars audit writer. Callbacks enqueue; a single
+        # drain task writes one batch at a time via asyncio.to_thread.
+        self._live_bars_queue: deque = deque()
+        self._live_bars_backlog: int = 0
+        self._live_bars_overflow_count: int = 0
+        self._live_bars_drain_task: Optional[asyncio.Task] = None
 
     def _begin_feed_gap(self) -> None:
         if self._feed_gap_started_at is None:
@@ -685,24 +696,109 @@ class IBKRFeed:
         executor. Log at ``log.error`` so the operator sees the gap, then
         return. Same for transient DB errors — the next bar arrival will
         retry, and historical replays on reconnect fill any gaps.
+
+        Issue #1694: when an event loop is running this enqueues onto a bounded
+        deque and a drain task writes via ``asyncio.to_thread``. Sync callers
+        (unit tests) still write inline so existing snapshot tests stay green.
         """
         if not LIVE_BARS_WRITER_ENABLED:
             return
         if not records:
             return
 
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush_live_bars_batch(instrument_id, records, source)
+            return
+
+        try:
+            self._enqueue_live_bars(instrument_id, records, source)
+        except Exception as e:
+            log.error(
+                "live_bars_write_failed: instrument=%s source=%s count=%d err=%s",
+                instrument_id, source, len(records), str(e),
+            )
+
+    def _enqueue_live_bars(
+        self, instrument_id: str, records: list[dict], source: str
+    ) -> None:
+        """Enqueue one audit batch; drop the oldest if the queue is full."""
+        batch = (instrument_id, list(records), source)
+        q = self._live_bars_queue
+        if len(q) >= LIVE_BARS_QUEUE_MAX:
+            dropped_id, dropped_recs, dropped_source = q.popleft()
+            self._live_bars_overflow_count += 1
+            q.append(batch)
+            self._live_bars_backlog = len(q)
+            log.warning(
+                "live_bars_audit_overflow: dropped=%d backlog=%d overflow_count=%d "
+                "instrument=%s source=%s",
+                len(dropped_recs),
+                self._live_bars_backlog,
+                self._live_bars_overflow_count,
+                dropped_id,
+                dropped_source,
+            )
+        else:
+            q.append(batch)
+            self._live_bars_backlog = len(q)
+        self._ensure_live_bars_drain_task()
+
+    def _ensure_live_bars_drain_task(self) -> None:
+        """Start the single in-flight drain task if it is not already running."""
+        task = getattr(self, "_live_bars_drain_task", None)
+        if task is not None and not task.done():
+            return
+        loop = asyncio.get_running_loop()
+        self._live_bars_drain_task = loop.create_task(self._drain_live_bars_queue())
+
+    async def _drain_live_bars_queue(self) -> None:
+        """Drain queued live_bars batches one at a time off the event loop."""
+        try:
+            while self._live_bars_queue:
+                instrument_id, records, source = self._live_bars_queue.popleft()
+                self._live_bars_backlog = len(self._live_bars_queue)
+                try:
+                    await asyncio.to_thread(
+                        self._flush_live_bars_batch, instrument_id, records, source
+                    )
+                except Exception as e:
+                    log.error(
+                        "live_bars_write_failed: instrument=%s source=%s count=%d err=%s",
+                        instrument_id, source, len(records), str(e),
+                    )
+        finally:
+            self._live_bars_drain_task = None
+            if self._live_bars_queue:
+                try:
+                    self._ensure_live_bars_drain_task()
+                except Exception as e:
+                    log.error(
+                        "live_bars_write_failed: instrument=%s source=%s count=%d err=%s",
+                        "queue", "drain-restart", len(self._live_bars_queue), str(e),
+                    )
+
+    def _flush_live_bars_batch(
+        self,
+        instrument_id: str,
+        records: list[dict],
+        source: str = "live",
+    ) -> None:
+        """Thread-bound live_bars write (intraday DO NOTHING)."""
+        if not records:
+            return
+
         # Import inside the method so unit tests can stub the IBKRFeed
         # without dragging the SQLAlchemy stack into the import graph.
         try:
-            from sqlalchemy import text
-
-            from src.database.connection import get_db
+            from src.database.connection import get_db_bounded
         except Exception as e:  # pragma: no cover — dev-only path
             log.error("live_bars_import_failed: err=%s", str(e))
             return
 
         try:
-            with get_db() as db:
+            with get_db_bounded() as db:
                 rows_attempted, rows_written, rows_malformed = self._write_live_bars_rows(
                     db,
                     instrument_id,

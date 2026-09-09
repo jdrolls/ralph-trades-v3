@@ -58,9 +58,16 @@ class _FakeDB:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
 
-    def execute(self, stmt, params):  # noqa: ANN001 - matches SQLAlchemy shape
+    def execute(self, stmt, params=None):  # noqa: ANN001 - matches SQLAlchemy shape
         # stmt is a SQLAlchemy TextClause; str() yields the SQL.
-        self.calls.append((str(stmt), params))
+        # #1694: get_db_bounded issues SET LOCAL timeouts with no bind params
+        # before the INSERT; keep those off the captured INSERT call list.
+        sql = str(stmt)
+        if params is None:
+            params = {}
+        if "SET LOCAL" in sql:
+            return _FakeResult(rowcount=0)
+        self.calls.append((sql, params))
         return _FakeResult(rowcount=1)
 
 
