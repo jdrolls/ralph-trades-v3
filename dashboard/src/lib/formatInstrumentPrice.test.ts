@@ -153,6 +153,11 @@ describe('formatInstrumentPrice — missing tick_size', () => {
   test('integer → 2 decimal places', () => {
     expect(formatInstrumentPrice(44820, null)).toBe('44820.00');
   });
+
+  test('scientific notation does not collapse to 0.00', () => {
+    expect(formatInstrumentPrice(1e-7, null)).toBe('0.0000001');
+    expect(formatInstrumentPrice(1.5e-7, null)).toBe('0.00000015');
+  });
 });
 
 describe('formatInstrumentPrice — string inputs', () => {

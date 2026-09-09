@@ -120,8 +120,18 @@ export function formatInstrumentPrice(
     return numPrice.toFixed(dp);
   }
 
-  // No valid tickSize — use number's own fraction digits, clamped [2, 8].
+  // No valid tickSize — use the value's own fraction digits, clamped [2, 8].
+  // Scientific notation (1e-7) has no '.', so count from the exponent.
   const str = String(numPrice);
+  const sci = str.match(/e([+-]?\d+)$/i);
+  if (sci) {
+    const exp = Number(sci[1]);
+    const mant = str.slice(0, str.length - sci[0].length);
+    const mantFrac = mant.includes('.') ? mant.length - mant.indexOf('.') - 1 : 0;
+    const digits = exp < 0 ? mantFrac - exp : mantFrac;
+    const clamped = Math.min(Math.max(digits, 2), 8);
+    return numPrice.toFixed(clamped);
+  }
   const dot = str.indexOf('.');
   if (dot === -1) return numPrice.toFixed(2);
   const fractionDigits = str.length - dot - 1;
