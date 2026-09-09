@@ -23,11 +23,11 @@
 #   off-host copy, and an isolated restore drill.
 #
 # READ-ONLY against prod — INTENTIONAL: pg_dump issues only SELECT/COPY, never
-#   DDL or writes, so `-h localhost` (prod) is the correct, safe target here.
-#   This is the OPPOSITE of the destructive `-h localhost` that caused #585;
-#   the DB-Safety rule forbids destructive DDL against the default port, which
-#   pg_dump never does. `--strict-names` makes a missing/renamed requested
-#   table a HARD ERROR (non-zero) rather than a silently-skipped subset.
+#   DDL or writes. Dump + counts run as `sudo -n -u postgres` because `ralph`
+#   cannot LOCK/SELECT owner-only tables (gotcha #101). This is the OPPOSITE of
+#   the destructive `-h localhost` that caused #585. `--strict-names` makes a
+#   missing/renamed requested table a HARD ERROR (non-zero) rather than a
+#   silently-skipped subset.
 #
 # RESTORE (operator): isolated docker drill only — see docs/BACKUP_RESTORE.md.
 #   Never gunzip | psql into the live `ralph` database on port 5432.
@@ -66,7 +66,8 @@ backup_psql() {
         # shellcheck disable=SC2086
         $RALPH_BACKUP_PSQL "$@"
     else
-        psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" "$@"
+        # Peer-auth as postgres: ralph cannot SELECT/LOCK owner-only tables (gotcha #101).
+        sudo -n -u postgres psql -d "$PGDATABASE" "$@"
     fi
 }
 
@@ -138,8 +139,13 @@ done
 # failure trap (gotcha #81); `EXIT_CODE=0; ... || EXIT_CODE=$?` is the fix.
 # --strict-names: a missing/renamed requested table is a HARD error, not a
 #   silently-skipped subset. --clean --if-exists: idempotently restorable.
+# Data dump as postgres by default — `ralph` cannot LOCK owner-only tables
+# (gotcha #101: production_capability_*, sim_recovery_*, evidence-velocity
+# reconciliation). Overridable so stub harnesses keep intercepting `pg_dump`.
+DUMP_CMD="${RALPH_BACKUP_DUMP_CMD:-sudo -n -u postgres pg_dump}"
 EXIT_CODE=0
-pg_dump -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" \
+# shellcheck disable=SC2086
+$DUMP_CMD -d "$PGDATABASE" \
     --no-owner --no-privileges --clean --if-exists --strict-names \
     "${TABLE_FLAGS[@]}" \
     > "$OUT_SQL" 2>> "$LOG_FILE" || EXIT_CODE=$?
@@ -168,26 +174,30 @@ if [ "$COMPLETE_OK" -eq 1 ]; then
     done
 fi
 
-if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ]; then
-    gzip -f "$OUT_SQL" || EXIT_CODE=$?
-fi
-
-# Per-table counts → JSON manifest. A failed count fails the backup.
-# Temp TSV, not `declare -A` — DryRunGate flags associative arrays as bash 4+
-# (macOS 3.2); this wrapper only runs on Ubuntu but the smoke must stay green.
+# Per-table counts from the dump's COPY blocks — not live SELECT count(*).
+# A row can land in alert_fires between COPY and count(*), which would make
+# the isolated restore fail an otherwise-good dump (observed #1707 drill).
 COUNTS_FILE="$(mktemp)"
-if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_GZ" ]; then
+if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_SQL" ]; then
     for t in "${MONEY_PATH_TABLES[@]}"; do
-        COUNT_RAW=""
-        COUNT_RAW="$(backup_psql -tAc "SELECT count(*) FROM ${t}" 2>> "$LOG_FILE")" || EXIT_CODE=$?
+        COUNT_RAW="$(awk -v t="$t" '
+            $0 ~ "^COPY public\\." t " " { copying = 1; next }
+            copying && $0 == "\\." { print n+0; found = 1; exit }
+            copying { n++ }
+            END { if (!found) print 0 }
+        ' "$OUT_SQL")"
         COUNT_RAW="$(printf '%s' "$COUNT_RAW" | tr -d '[:space:]')"
-        if [ "$EXIT_CODE" -ne 0 ] || ! [[ "$COUNT_RAW" =~ ^[0-9]+$ ]]; then
-            [ "$EXIT_CODE" -eq 0 ] && EXIT_CODE=1
+        if ! [[ "$COUNT_RAW" =~ ^[0-9]+$ ]]; then
+            EXIT_CODE=1
             echo "manifest count failed for $t (value='${COUNT_RAW}')" >> "$LOG_FILE" || true
             break
         fi
         printf '%s\t%s\n' "$t" "$COUNT_RAW" >> "$COUNTS_FILE"
     done
+fi
+
+if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ]; then
+    gzip -f "$OUT_SQL" || EXIT_CODE=$?
 fi
 
 if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ]; then
@@ -216,7 +226,7 @@ fi
 # Default uses peer-auth postgres to avoid ralph LOCK failures on owner-only
 # tables (gotcha #101).
 if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ]; then
-    SCHEMA_CMD="${RALPH_BACKUP_SCHEMA_DUMP_CMD:-sudo -n -u postgres pg_dump --schema-only -d ${PGDATABASE}}"
+    SCHEMA_CMD="${RALPH_BACKUP_SCHEMA_DUMP_CMD:-sudo -n -u postgres pg_dump --schema-only --no-owner --no-privileges -d ${PGDATABASE}}"
     # shellcheck disable=SC2086
     $SCHEMA_CMD > "$OUT_SCHEMA_SQL" 2>> "$LOG_FILE" || EXIT_CODE=$?
     if [ "$EXIT_CODE" -eq 0 ] && [ -s "$OUT_SCHEMA_SQL" ]; then

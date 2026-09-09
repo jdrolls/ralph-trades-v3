@@ -206,15 +206,52 @@ drill_psql_i() {
     "$DOCKER_BIN" exec -i "$CONTAINER" psql -X -U postgres -d ralph_restore_drill -v ON_ERROR_STOP=1 "$@"
 }
 
+# Schema dumps still emit RLS CREATE POLICY ... TO <role> even with
+# --no-owner --no-privileges. Pre-create those roles (and ralph) so the
+# isolated cluster does not need production pg_dumpall --roles-only.
+precreate_schema_roles() {
+    local schema="$1"
+    local roles
+    roles="$(gunzip -c "$schema" | awk '
+        /^CREATE POLICY / {
+            while (match($0, / TO [A-Za-z_][A-Za-z0-9_]*/)) {
+                r = substr($0, RSTART + 4, RLENGTH - 4)
+                if (r != "public" && r != "postgres") print r
+                $0 = substr($0, RSTART + RLENGTH)
+            }
+        }
+    ' | sort -u)"
+    {
+        echo "DO \$\$ BEGIN CREATE ROLE ralph LOGIN PASSWORD 'drill'; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;"
+        while IFS= read -r role; do
+            [[ -n "$role" ]] || continue
+            printf "DO \$\$ BEGIN CREATE ROLE %s NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;\n" "$role"
+        done <<< "$roles"
+    } | drill_psql_i >/dev/null || fail_loud "could not pre-create schema roles"
+}
+
 if [[ -n "$SCHEMA_FILE" ]]; then
     [[ -f "$SCHEMA_FILE" ]] || fail_loud "schema dump missing: $SCHEMA_FILE"
+    precreate_schema_roles "$SCHEMA_FILE"
     gunzip -c "$SCHEMA_FILE" | drill_psql_i >/dev/null \
         || fail_loud "schema restore failed"
 fi
 
+# session_replication_role=replica skips winners→runs FKs (runs is excluded).
+# When a full schema is already loaded, replay COPY only — the --clean dump's
+# DROP TABLE would fail on views/FKs from regenerable tables. Without a schema
+# file the dump's CREATE TABLE is required (fixture / table-only restore).
 {
     echo "SET session_replication_role = replica;"
-    gunzip -c "$DUMP_FILE"
+    if [[ -n "$SCHEMA_FILE" ]]; then
+        gunzip -c "$DUMP_FILE" | awk '
+            /^COPY / { copying = 1 }
+            copying { print }
+            copying && /^\\\.$/ { copying = 0 }
+        '
+    else
+        gunzip -c "$DUMP_FILE"
+    fi
     echo "SET session_replication_role = origin;"
 } | drill_psql_i >/dev/null || fail_loud "data restore failed"
 

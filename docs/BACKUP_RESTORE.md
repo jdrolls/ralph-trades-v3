@@ -26,10 +26,10 @@ bash scripts/inventory-money-path-state.sh --out /tmp/mp-inventory.json
 
 `ralph-db-backup.timer` (daily 06:00 UTC on ralph-live) runs `scripts/backup-money-path-tables.sh`:
 
-1. `pg_dump --strict-names --clean --if-exists --no-owner --no-privileges` of the sourced table list
+1. `sudo -n -u postgres pg_dump --strict-names --clean --if-exists --no-owner --no-privileges` of the sourced table list (gotcha #101 — `ralph` cannot LOCK owner-only capability/recovery tables)
 2. Structural CREATE+COPY + completion-marker guard
 3. JSON manifest with per-table `count(*)`
-4. Schema-only dump via `sudo -n -u postgres pg_dump --schema-only` (gotcha #101 — ralph cannot lock owner-only tables)
+4. Schema-only dump via `sudo -n -u postgres pg_dump --schema-only --no-owner --no-privileges` (gotcha #101 — ralph cannot lock owner-only tables; no-owner so the isolated cluster does not need production roles)
 5. Off-host copy of `ralph_moneypath_*.sql.gz` + matching `*.schema.sql.gz` + `*.manifest.json`
 
 Artifacts: `backups/money-path/ralph_moneypath_<UTC>.{sql.gz,schema.sql.gz,manifest.json}` plus a sibling `.offhost` marker after a successful copy.

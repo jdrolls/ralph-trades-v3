@@ -56,6 +56,7 @@ EOF
     RC=0
     PATH="$T/bin:$PATH" RALPH_BACKUP_PGHOST=test.invalid \
         RALPH_BACKUP_PSQL="$T/bin/psql" \
+        RALPH_BACKUP_DUMP_CMD="$T/bin/pg_dump" \
         RALPH_BACKUP_SCHEMA_DUMP_CMD="$T/bin/schema_dump" \
         bash "$T/repo/scripts/backup-money-path-tables.sh" >/dev/null 2>&1 || RC=$?
 }
