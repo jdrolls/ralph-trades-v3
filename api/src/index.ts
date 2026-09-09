@@ -14,6 +14,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 
+import { corsOptions } from './cors';
 import engineRouter from './routes/engine';
 import winnersRouter from './routes/winners';
 import leaderboardRouter from './routes/leaderboard';
@@ -30,15 +31,7 @@ import evidenceVelocityCampaignRouter from './routes/evidence-velocity-campaign'
 
 const app = new Hono();
 
-const allowedOrigins = [
-  'https://ralph.rhds.dev',
-  ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:3000'] : []),
-];
-app.use('*', cors({
-  origin: allowedOrigins,
-  credentials: true,
-  allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-}));
+app.use('*', cors(corsOptions));
 app.use('*', logger());
 
 // Mount feature routers. Order is informational — routes don't overlap.
