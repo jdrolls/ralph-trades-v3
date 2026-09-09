@@ -110,7 +110,7 @@ export async function loadFullBacktestHistory(id: string | number) {
            wft.trades AS fresh_trades,
            wft.computed_at AS fresh_computed_at,
            wft.data_end AS fresh_backtest_end,
-           rta.artifact_payload IS NOT NULL AS has_artifact,
+           rta.payload IS NOT NULL AS has_artifact,
            r.backtest_end AS discovery_backtest_end
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
@@ -129,11 +129,13 @@ export async function loadFullBacktestHistory(id: string | number) {
     return selectBacktestHistory(freshRow);
   }
   const discoveryRows = await sql`
-    SELECT rta.artifact_payload,
+    SELECT -- Lazy CASE: only the winning discovery source is ever detoasted —
+           -- the gzip artifact when present, else the legacy JSONB blob.
+           CASE WHEN rta.payload IS NOT NULL THEN rta.payload END AS artifact_payload,
            rta.checksum_sha256,
            rta.codec,
            rta.schema_version,
-           r.raw_results->'trades' AS discovery_trades
+           CASE WHEN rta.payload IS NULL THEN r.raw_results->'trades' END AS discovery_trades
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
     JOIN runs r ON r.id = w.run_id
@@ -166,14 +168,14 @@ export async function loadBacktestMetaOnly(id: string | number, scaledToContract
            (wft.trades IS NOT NULL AND jsonb_typeof(wft.trades) = 'array') AS fresh_trades_is_array,
            wft.computed_at AS fresh_computed_at,
            wft.data_end AS fresh_backtest_end,
-           rta.artifact_payload IS NOT NULL AS has_artifact,
+           rta.payload IS NOT NULL AS has_artifact,
            rta.trade_count AS artifact_trade_count,
            -- Lazy CASE: only the selected branch's blob is ever detoasted, so a
            -- usable fresh array never touches the gzip artifact or legacy JSONB.
            CASE
              WHEN wft.winner_id IS NOT NULL AND wft.trades IS NOT NULL AND jsonb_typeof(wft.trades) = 'array'
                THEN jsonb_array_length(wft.trades)
-             WHEN rta.artifact_payload IS NOT NULL
+             WHEN rta.payload IS NOT NULL
                THEN GREATEST(COALESCE(rta.trade_count, 0), 0)
              ELSE CASE WHEN jsonb_typeof(r.raw_results->'trades') = 'array'
                        THEN jsonb_array_length(r.raw_results->'trades')

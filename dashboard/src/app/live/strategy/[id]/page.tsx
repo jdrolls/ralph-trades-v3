@@ -1,7 +1,7 @@
 'use client';
 
-import { useState } from 'react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -188,6 +188,11 @@ export default function StrategyDetailPage() {
   // pattern); fetched on mount / page change + a slow refetch cadence, never on
   // the 5s poll. keepPreviousData keeps the current page visible while paging.
   const [historyOffset, setHistoryOffset] = useState(0);
+  // Cross-id guard: historyOffset must never leak between strategies (same page
+  // component instance re-renders on param change).
+  useEffect(() => {
+    setHistoryOffset(0);
+  }, [id]);
   const historyQuery = useQuery({
     queryKey: queryKeys.liveStrategyHistory(id, historyOffset),
     queryFn: ({ signal }) =>
@@ -195,7 +200,10 @@ export default function StrategyDetailPage() {
     enabled: idValid,
     refetchInterval: HISTORY_POLL_MS,
     refetchIntervalInBackground: false,
-    placeholderData: keepPreviousData,
+    // keepPreviousData only WITHIN one strategy id — navigating to a different
+    // strategy must never render the previous strategy's trades under its header.
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery && previousQuery.queryKey[1] === id ? previousData : undefined,
   });
   const history: StrategyHistoryResponse | null = historyQuery.data ?? null;
   const historyError = historyQuery.error ? String(historyQuery.error) : null;

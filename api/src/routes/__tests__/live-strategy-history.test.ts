@@ -284,7 +284,7 @@ describe('GET /api/live/strategies/:id/history', () => {
     expect(body.backtest_source).toBe('discovery');
     expect(body.backtest_trades[0]).toMatchObject({ pnl: 20, direction: 'Short' }); // 10 × contract_size 2
     expect(body.backtest_meta.source).toBe('discovery');
-    expect(allSql()).toContain("r.raw_results->'trades' AS discovery_trades");
+    expect(allSql()).toContain("r.raw_results->'trades' END AS discovery_trades");
   });
 
   test('prefers the gzip artifact over the legacy blob when fresh is absent (#1825)', async () => {
@@ -321,8 +321,8 @@ describe('GET /api/live/strategies/:id/history', () => {
     const body = await response.json();
     expect(body.backtest_source).toBe('discovery');
     expect(body.backtest_trades[0]).toMatchObject({ pnl: 20, direction: 'Short' }); // 10 × contract_size 2
-    // Query 2 selected the artifact columns (artifact-preferred discovery path).
-    expect(allSql()).toContain('rta.artifact_payload');
+    // Query 2 selected the artifact column (aliased from the DB's `payload`).
+    expect(allSql()).toContain('THEN rta.payload END AS artifact_payload');
   });
 
   test('clamps limit to 1000 and floors negative offsets at 0', async () => {
