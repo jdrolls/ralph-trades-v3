@@ -217,6 +217,8 @@ class TestHelpers1695:
             "15m": pd.DataFrame({"Close": [1.0]}, index=idx_15),
         }
         assert list(_eval_frame_index(mtf)) == list(idx_1m)
+        assert len(_eval_frame_index({"15m": df})) == 0
+        assert len(_eval_frame_index(None)) == 0
 
     def test_cache_key_excludes_seat_fields(self):
         sig = inspect.signature(_signal_feature_cache_key)

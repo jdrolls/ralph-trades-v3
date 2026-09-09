@@ -338,9 +338,17 @@ def _eval_frame_index(data) -> pd.DatetimeIndex:
 
     MTF dict → data['1m'].index (trend_mtf emits 1m-indexed signals).
     DataFrame → data.index (already resampled+dropped for base_tf != 1m).
+    Missing/empty frame → empty index (caller must not treat that as a
+    watermark skip; it is "cannot evaluate", not "unchanged input").
     """
-    frame = data["1m"] if isinstance(data, dict) else data
-    return pd.DatetimeIndex(frame.index)
+    if isinstance(data, dict):
+        frame = data.get("1m")
+        if frame is None:
+            return pd.DatetimeIndex([])
+        return pd.DatetimeIndex(frame.index)
+    if data is None:
+        return pd.DatetimeIndex([])
+    return pd.DatetimeIndex(data.index)
 
 
 def _completed_input_unchanged(eval_index, watermark) -> bool:
@@ -4222,6 +4230,8 @@ class StrategyExecutor:
         # #1695: skip unchanged completed input before the expensive rebuild.
         # Same-tick cache shares the rebuild across identical seats.
         eval_index = _eval_frame_index(data)
+        if len(eval_index) == 0:
+            return None
         if _completed_input_unchanged(eval_index, strategy._last_evaluated_bar_time):
             self._feature_watermark_skips = (
                 getattr(self, "_feature_watermark_skips", 0) + 1
