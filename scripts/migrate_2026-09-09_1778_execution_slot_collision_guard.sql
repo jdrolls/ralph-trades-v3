@@ -39,12 +39,17 @@
 -- Each enabled live_strategies row owns exactly one execution slot:
 -- (sim_account_id, execution base), where the base mirrors
 -- strategy_execution_base() / executor hydration:
---   * root = instrument_id up to the first '.', upper-cased ('SI.v.0' → 'SI');
---   * MINI_INSTRUMENT_MAP applies ONLY when contract_size < 1.0, and only when
---     the rounded micro quantity is positive (ES→MES, NQ→MNQ, YM→MYM, RTY→M2K,
---     GC→MGC, CL→MCL);
+--   * root = instrument_id up to the first '.', upper-cased, compact NT
+--     month/year suffix stripped ('SI.v.0' → 'SI', 'MYMU6' → 'MYM');
+--   * contract_size hydrates as float(size or 1.0): 0/0.0 are FALSY and
+--     execute as one full contract, only NULL falls back to 1.0;
+--   * MINI_INSTRUMENT_MAP (keyed on the raw instrument_id) applies ONLY when
+--     contract_size < 1.0, and only when int(round(size*10)) is positive —
+--     with CPython's banker's rounding on a float64 product (ES→MES, NQ→MNQ,
+--     YM→MYM, RTY→M2K, GC→MGC, CL→MCL);
 --   * a row with no positive dispatch quantity (int(contract_size) <= 0 on a
---     non-mapped instrument) owns NO slot and cannot collide.
+--     non-mapped instrument, or a rounded micro quantity of zero) owns NO slot
+--     and cannot collide.
 -- Two enabled rows may share an ACCOUNT on different bases (the fleet has
 -- several such pairs; the #708/#906 guards key on account+base) — same account
 -- AND same base is the collision.
@@ -110,9 +115,13 @@ IMMUTABLE
 AS $fn$
 DECLARE
     v_size       NUMERIC;
+    v_micro      TEXT;
+    v_execution  TEXT;
+    v_x          FLOAT8;
+    v_fl         FLOAT8;
+    v_frac       FLOAT8;
+    v_qty        FLOAT8;
     v_root       TEXT;
-    v_micro_root TEXT;
-    v_mini_qty   NUMERIC;
 BEGIN
     IF p_instrument_id IS NULL OR btrim(p_instrument_id) = '' THEN
         RETURN NULL;
@@ -123,37 +132,75 @@ BEGIN
     IF v_size IS NULL OR v_size <> v_size OR v_size IN ('Infinity'::numeric, '-Infinity'::numeric) THEN
         RETURN NULL;
     END IF;
+    -- The detector (and the executor it mirrors) hydrate float(size or 1.0):
+    -- 0 and 0.0 are FALSY and execute as one full contract. Only NULL falls
+    -- back via COALESCE above; an explicit zero must take the same path.
+    IF v_size = 0 THEN
+        v_size := 1.0;
+    END IF;
 
-    -- Ralph instrument IDs ('SI.v.0') normalize to the root symbol. (The
-    -- detector additionally strips NT contract suffixes; winners.instrument_id
-    -- is always a Ralph ID, so the root split is equivalent here.)
-    v_root := UPPER(SPLIT_PART(btrim(p_instrument_id), '.', 1));
-
-    -- MINI_INSTRUMENT_MAP (engine/src/config.py): fractional contract_size
-    -- translates onto the micro ONLY for mapped instruments, ONLY below 1.0,
-    -- and ONLY when the rounded micro quantity is positive.
+    -- MINI_INSTRUMENT_MAP (engine/src/config.py), keyed on the RAW
+    -- winners.instrument_id exactly as the detector does (no trim, no case
+    -- fold): fractional contract_size translates onto the micro ONLY for a
+    -- mapped instrument, ONLY below 1.0, and ONLY when
+    -- int(round(size * 10)) is positive.
+    v_execution := p_instrument_id;
     IF v_size < 1.0 THEN
-        v_micro_root := CASE v_root
-            WHEN 'ES'  THEN 'MES'
-            WHEN 'NQ'  THEN 'MNQ'
-            WHEN 'YM'  THEN 'MYM'
-            WHEN 'RTY' THEN 'M2K'
-            WHEN 'GC'  THEN 'MGC'
-            WHEN 'CL'  THEN 'MCL'
+        v_micro := CASE p_instrument_id
+            WHEN 'ES.v.0'  THEN 'MES.v.0'
+            WHEN 'NQ.v.0'  THEN 'MNQ.v.0'
+            WHEN 'YM.v.0'  THEN 'MYM.v.0'
+            WHEN 'RTY.v.0' THEN 'M2K.v.0'
+            WHEN 'GC.v.0'  THEN 'MGC.v.0'
+            WHEN 'CL.v.0'  THEN 'MCL.v.0'
             ELSE NULL
         END;
-        IF v_micro_root IS NOT NULL THEN
-            v_mini_qty := ROUND(v_size * 10);
-            IF v_mini_qty IS NULL OR v_mini_qty <= 0 THEN
+        IF v_micro IS NOT NULL THEN
+            -- Python int(round(size * 10)): the product is IEEE-754 double
+            -- (CPython float), and round() is banker's rounding — round(0.5)=0,
+            -- round(1.5)=2, round(2.5)=2 (locked by
+            -- engine/tests/test_post_market_audit_acct_collision.py). Postgres
+            -- ROUND(numeric) is half-away-from-zero, so reproduce the semantics
+            -- in float8 explicitly.
+            v_x    := v_size::float8 * 10.0::float8;
+            v_fl   := floor(v_x);
+            v_frac := v_x - v_fl;
+            IF v_frac < 0.5 THEN
+                v_qty := v_fl;
+            ELSIF v_frac > 0.5 THEN
+                v_qty := v_fl + 1.0;
+            ELSE
+                v_qty := v_fl + (MOD(v_fl::int, 2));  -- tie -> nearest even
+            END IF;
+            IF v_qty IS NULL OR v_qty <= 0 THEN
+                RETURN NULL;  -- zero rounded micro quantity owns no slot
+            END IF;
+            v_execution := v_micro;
+        ELSE
+            -- Unmapped instrument: a positive int(size) dispatch is required
+            -- (int(0.5) = 0 -> no slot; int(1.5) = 1 -> full-size slot).
+            IF FLOOR(v_size) < 1 THEN
                 RETURN NULL;
             END IF;
-            RETURN v_micro_root;
+        END IF;
+    ELSE
+        IF FLOOR(v_size) < 1 THEN
+            RETURN NULL;
         END IF;
     END IF;
 
-    -- No mapped micro: a positive int(quantity) dispatch is required to own a
-    -- slot (int(0.5) = 0 → no slot; int(1.5) = 1 → full-size slot).
-    IF FLOOR(v_size) < 1 THEN
+    -- Root-normalize the execution instrument exactly as
+    -- _instrument_contract_root: strip whitespace, take the FIRST WHITESPACE
+    -- TOKEN (a spaced NT contract like 'YM 09-26' roots to 'YM'), then the
+    -- part before '.', upper-cased, and drop a compact NT month/year suffix
+    -- (MYMU6 -> MYM). winners.instrument_id is a Ralph ID in practice, so the
+    -- whitespace and suffix handling are no-ops there; keeping them makes the
+    -- boundary exact, not approximately equal.
+    v_root := UPPER(SPLIT_PART(
+        SPLIT_PART(btrim(regexp_replace(v_execution, '[[:space:]]+', ' ', 'g')), ' ', 1),
+        '.', 1));
+    v_root := COALESCE(regexp_replace(v_root, '[FGHJKMNQUVXZ][0-9]{1,2}$', ''), '');
+    IF v_root = '' THEN
         RETURN NULL;
     END IF;
     RETURN v_root;
@@ -402,13 +449,27 @@ BEGIN
         RETURN NEW;
     END IF;
 
+    -- Serialize per seat BEFORE the collision scan: a BEFORE-trigger SELECT
+    -- alone runs in READ COMMITTED and two concurrent INSERTs could both see
+    -- zero occupants and both commit. Row-locking the sim_accounts row (the
+    -- same ordered-lock precedent as the #1100 campaign probe guard) makes the
+    -- second writer wait, then re-read with a fresh statement snapshot and see
+    -- the first committed row.
+    PERFORM 1 FROM sim_accounts sa WHERE sa.id = NEW.sim_account_id FOR UPDATE;
+
     SELECT string_agg(ls.id::text, ', ' ORDER BY ls.id)
       INTO v_others
       FROM live_strategies ls
       JOIN winners w ON w.id = ls.winner_id
      WHERE ls.sim_account_id = NEW.sim_account_id
        AND ls.is_enabled
+       -- Exclude THIS row by id, and exclude the row an INSERT ... ON CONFLICT
+       -- (winner_id, sim_account_id) would resolve into (the upsert fires the
+       -- BEFORE INSERT trigger before conflict resolution; that row becomes
+       -- NEW, it is not a sibling). At most one row can match the second arm —
+       -- uniq_live_strategies_winner_seat guarantees it.
        AND ls.id IS DISTINCT FROM NEW.id
+       AND NOT (ls.winner_id = NEW.winner_id AND ls.sim_account_id = NEW.sim_account_id)
        AND live_strategies_execution_base(w.instrument_id, ls.contract_size) = v_base;
 
     IF v_others IS NOT NULL THEN
@@ -493,10 +554,22 @@ BEGIN
     END IF;
 
     -- Positive test — the contract-size column is adjudicated, and the base
-    -- resolution matches the detector: a fractional size on a non-mapped
-    -- instrument owns NO slot (SI @ 0.5 → NULL), while a fractional size on a
-    -- mapped instrument re-bases onto the micro. Exercise the trigger's
-    -- UPDATE OF contract_size path with a value-preserving write on 1105.
+    -- resolution is exactly the detector's: a falsy size (0) hydrates to a
+    -- full contract (float(size or 1.0)), a sub-rounding fractional mapped
+    -- size owns NO slot (YM @ 0.05 -> int(round(0.5)) = 0), and a mapped
+    -- fractional size re-bases onto the micro (YM @ 0.15 -> MYM).
+    SELECT live_strategies_execution_base('YM.v.0', 0) INTO v_base;
+    IF v_base IS DISTINCT FROM 'YM' THEN
+        RAISE EXCEPTION '#1778 post-assert FAILED — falsy-size hydration drifted: YM @0 resolved to % (expected YM)', v_base;
+    END IF;
+    SELECT live_strategies_execution_base('YM.v.0', 0.05) INTO v_base;
+    IF v_base IS NOT NULL THEN
+        RAISE EXCEPTION '#1778 post-assert FAILED — banker''s rounding drifted: YM @0.05 resolved to % (expected NULL: round(0.5)=0 owns no slot)', v_base;
+    END IF;
+    SELECT live_strategies_execution_base('YM.v.0', 0.15) INTO v_base;
+    IF v_base IS DISTINCT FROM 'MYM' THEN
+        RAISE EXCEPTION '#1778 post-assert FAILED — micro translation drifted: YM @0.15 resolved to % (expected MYM)', v_base;
+    END IF;
     SELECT live_strategies_execution_base('SI.v.0', 0.5) INTO v_base;
     IF v_base IS NOT NULL THEN
         RAISE EXCEPTION '#1778 post-assert FAILED — base resolution drifted: SI @0.5 resolved to % (expected NULL: no dispatch slot)', v_base;

@@ -43,6 +43,13 @@
 # AC21 Part 2 REFUSES when the collided row's identity has drifted
 # AC22 uq_ev_enabled_bench_account is still load-bearing (bench+bench same seat,
 #      different bases → unique_violation from the index, not silenced)
+# AC23 falsy size hydrates full: YM @ 0.0 owns the YM slot (float(size or 1.0))
+# AC24 banker's rounding: YM @ 0.05 owns NO slot next to a MYM occupant; YM @
+#      0.15 re-bases to MYM and is rejected next to the same occupant
+# AC25 INSERT .. ON CONFLICT against the row's own (winner, seat) does not
+#      self-collide — the upsert resolves into the existing row
+# AC26 two concurrent INSERTs (different winners, same seat + base) cannot both
+#      commit — the seat row-lock serializes the collision scan
 #
 # Auto-removes the container on exit.
 # Requirements: a host with `docker`. Run as:
@@ -189,7 +196,10 @@ INSERT INTO winners (id, name, instrument_id) VALUES
     ('cdcdcdcd-0000-4000-8000-0000000000f2', 'ZN NoSlot-00f2',          'ZN.v.0'),
     ('12341234-0000-4000-8000-0000000001a1', 'NQ Dup-01a1',             'NQ.v.0'),
     ('43214321-0000-4000-8000-0000000001a2', 'NQ Dup-01a2',             'NQ.v.0'),
-    ('56785678-0000-4000-8000-0000000001a3', 'SI Dup-01a3',             'SI.v.0');
+    ('56785678-0000-4000-8000-0000000001a3', 'SI Dup-01a3',             'SI.v.0'),
+    ('e1e1e1e1-0000-4000-8000-0000000001b1', 'YM Zero-01b1',            'YM.v.0'),
+    ('e2e2e2e2-0000-4000-8000-0000000001b2', 'YM Frac-01b2',            'YM.v.0'),
+    ('e3e3e3e3-0000-4000-8000-0000000001b3', 'MYM Holder-01b3',         'MYM.v.0');
 
 -- The #1778 state, reproduced exactly: verified live SI row + verifying bench
 -- SI row + an enabled RTY row (different base — legal) all on seat 41.
@@ -489,6 +499,89 @@ if try "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, 
 else
     pass "the bench-seat unique index still forbids two enabled bench rows per seat (AC22)"
 fi
+
+echo "── AC23: falsy size hydrates to a full contract ──"
+seed_db base
+apply_migration
+if try "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9500, 'e1e1e1e1-0000-4000-8000-0000000001b1', 5, TRUE, 'live', 'verifying', 0);"; then
+    pass "a YM row with contract_size=0 lands on scratch seat 5 (AC23)"
+else
+    fail "fixture rejected the falsy-size YM row for an unrelated reason (AC23)"
+fi
+if try "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9501, 'e2e2e2e2-0000-4000-8000-0000000001b2', 5, TRUE, 'live', 'verifying', 1.0);"; then
+    fail "YM @ 1.0 was ACCEPTED alongside YM @ 0.0 — falsy size did not hydrate to a full slot (AC23)"
+else
+    pass "YM @ 0.0 owns the full YM slot; a second YM row is rejected (AC23)"
+fi
+f <<'SQL'
+DELETE FROM live_strategies WHERE id IN (9500, 9501);
+SQL
+
+echo "── AC24: banker's rounding on the micro-quantity gate ──"
+seed_db base
+apply_migration
+f <<'SQL'
+INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size) VALUES
+    (9510, 'e3e3e3e3-0000-4000-8000-0000000001b3', 5, TRUE, 'live', 'verifying', 1);
+SQL
+if try "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9511, 'e1e1e1e1-0000-4000-8000-0000000001b1', 5, TRUE, 'live', 'verifying', 0.05);"; then
+    pass "YM @ 0.05 (round(0.5)=0 → no slot) coexists with the MYM occupant (AC24)"
+else
+    fail "the guard over-claimed a micro slot the executor will not dispatch (AC24)"
+fi
+if try "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9512, 'e2e2e2e2-0000-4000-8000-0000000001b2', 5, TRUE, 'live', 'verifying', 0.15);"; then
+    fail "YM @ 0.15 (round(1.5)=2 → MYM) was ACCEPTED onto the MYM holder's seat (AC24)"
+else
+    pass "YM @ 0.15 re-bases to MYM and is rejected (AC24)"
+fi
+f <<'SQL'
+DELETE FROM live_strategies WHERE id IN (9510, 9511);
+SQL
+
+echo "── AC25: the upsert conflict target is not a sibling ──"
+seed_db base
+apply_migration
+if try "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9520, '6d8e9acb-281b-41bf-88a6-749ece1df07e', 2, TRUE, 'bench', 'verifying', 1)
+        ON CONFLICT (winner_id, sim_account_id)
+        DO UPDATE SET contract_size = EXCLUDED.contract_size, updated_at = now();"; then
+    pass "re-upserting an enabled row onto its own (winner, seat) passes (AC25)"
+else
+    fail "the guard self-collided on INSERT .. ON CONFLICT — the enroll upsert path is wedged (AC25)"
+fi
+GOT=$(q -c "SELECT count(*) FROM live_strategies WHERE winner_id='6d8e9acb-281b-41bf-88a6-749ece1df07e' AND sim_account_id=2;")
+[[ "$GOT" == "1" ]] \
+    && pass "the upsert resolved into exactly the existing row (AC25)" \
+    || fail "the upsert created a duplicate row ($GOT rows) (AC25)"
+
+echo "── AC26: concurrent INSERTs cannot both claim the slot ──"
+seed_db base
+apply_migration
+docker exec -i "$CONTAINER" psql -U postgres -d "$DB" -q -v ON_ERROR_STOP=1 \
+    -c "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9600, '12341234-0000-4000-8000-0000000001a1', 5, TRUE, 'live', 'verifying', 1);" >/dev/null 2>&1 &
+P1=$!
+docker exec -i "$CONTAINER" psql -U postgres -d "$DB" -q -v ON_ERROR_STOP=1 \
+    -c "INSERT INTO live_strategies (id, winner_id, sim_account_id, is_enabled, role, execution_status, contract_size)
+        VALUES (9601, '43214321-0000-4000-8000-0000000001a2', 5, TRUE, 'live', 'verifying', 1);" >/dev/null 2>&1 &
+P2=$!
+R1=0
+R2=0
+wait $P1 || R1=$?
+wait $P2 || R2=$?
+if [[ $((R1 + R2)) -eq 1 ]]; then
+    pass "two concurrent same-slot INSERTs: exactly one committed, one was refused (AC26)"
+else
+    fail "concurrent same-slot INSERTs ended rc1=$R1 rc2=$R2 (expected exactly one refusal) (AC26)"
+fi
+GOT=$(q -c "SELECT count(*) FROM live_strategies WHERE id IN (9600, 9601);")
+[[ "$GOT" == "1" ]] \
+    && pass "exactly one of the racing rows persists (AC26)" \
+    || fail "$GOT racing rows persisted (expected 1) (AC26)"
 
 echo
 if [[ $FAIL_COUNT -eq 0 ]]; then
