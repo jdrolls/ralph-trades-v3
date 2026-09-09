@@ -75,16 +75,6 @@ OUTCOME_ACTIONABLE = "actionable"
 OUTCOME_EXPECTED_SUPPRESSED = "expected_suppressed"  # forward-test rows (V4.1.40 #239)
 OUTCOME_BENIGN_CLOSE_LAG = "benign_close_lag"  # issue #783 suppress_telegram path
 
-#: `alert_fires.outcome` literals (#1781, written by the #1802 producer paths).
-#: They classify a fire so R1/R2 select actionable outcomes instead of severity
-#: alone. `expected_suppressed` and `benign_close_lag` are set ONLY on paths that
-#: dropped the page on purpose; `actionable` is the implicit default and is never
-#: written explicitly — absence (NULL) is the marker, so legacy rows and
-#: unclassified producers keep consumers treating the row as actionable (fail-open).
-OUTCOME_ACTIONABLE = "actionable"
-OUTCOME_EXPECTED_SUPPRESSED = "expected_suppressed"
-OUTCOME_BENIGN_CLOSE_LAG = "benign_close_lag"
-
 #: Hard ceiling on in-flight audit writes. Reached only when Postgres is stalled;
 #: past it, rows are dropped (logged) rather than queued, so a DB outage can never
 #: grow unbounded task state inside the executor process.

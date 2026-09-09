@@ -267,6 +267,43 @@ def test_notify_reconcile_mismatch_benign_close_lag_outcome(
     assert fires[0]["outcome"] == OUTCOME_BENIGN_CLOSE_LAG
 
 
+def test_notify_reconcile_mismatch_genuine_paths_stay_unclassified(
+    executor: StrategyExecutor,
+) -> None:
+    """Review guard (PR #1837): a copy-pasted outcome literal onto the
+    missing-credentials drop or the real Telegram page would hide genuine
+    pages from R1/R2 while every other test still passed. Both must stay
+    outcome-NULL (actionable, fail-open)."""
+    strat = _full_strat("APEX2573690000060")
+    fires = []
+
+    # Missing credentials: get_settings returns no token/chat_id.
+    bare_settings = SimpleNamespace(
+        ralph_trade_notify="realtime",
+        telegram_bot_token="",
+        telegram_chat_id="",
+    )
+    with patch("src.config.get_settings", return_value=bare_settings), \
+         patch("src.live.executor.record_fire", side_effect=lambda *a, **kw: fires.append(kw)):
+        asyncio.run(executor._notify_reconcile_mismatch(strat, "MES", db_pos=1, nt_pos=0))
+
+    # Real page: credentials present, transport succeeds.
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = AsyncMock()
+    fake_client.__aexit__.return_value = None
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live.executor.record_fire", side_effect=lambda *a, **kw: fires.append(kw)):
+        asyncio.run(executor._notify_reconcile_mismatch(strat, "MES", db_pos=1, nt_pos=0))
+
+    assert len(fires) == 2
+    assert fires[0]["delivery_action"] == "drop"
+    assert "outcome" not in fires[0]
+    assert fires[1]["delivery_action"] == "immediate"
+    assert fires[1]["delivered"] is True
+    assert "outcome" not in fires[1]
+
+
 def test_notify_follower_divergence_suppressed_on_simralph(
     executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
 ) -> None:
