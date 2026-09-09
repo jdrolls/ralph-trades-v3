@@ -251,6 +251,16 @@ The default remote-local diagnostic remains available:
 ssh ralph-live 'bash ~/live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh 2026-07-10'
 ```
 
+That ralph-live default path is what production preExec actually runs. As of
+issue [#1711](https://github.com/jdrolls/ralph-trades-v3/issues/1711) it is no
+longer look-only: if the local recheck is `absent`, the wrapper invokes Path A
+(`pull_nt_csv_from_windows.sh`) once and re-runs the consumer. A CSV that
+already exists on nt-windows therefore self-heals on the audit host even when
+the timer missed or was not installed. `absent-upstream` or a pull failure
+still emits the original `AUDIT_CSV_RECHECK=absent` (exit 0, stay PARTIAL) —
+exactly one verdict line either way. Mac `--recover` remains the Path B hop
+probe; it is not a substitute for this consumer-side pull.
+
 ### Deploy requirement
 
 After deploying, change the active Mac `post-market-audit` cron `preExec`: replace the

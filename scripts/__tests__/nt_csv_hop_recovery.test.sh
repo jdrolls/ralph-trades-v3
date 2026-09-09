@@ -433,5 +433,146 @@ chmod +x "$default_root/engine/.venv/bin/python3"
 out="$(bash "$default_root/scripts/run_nt_csv_recheck.sh" 2026-07-10 2>&1)"; rc=$?
 [[ $rc -eq 0 && "$out" == 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=0' ]] && ok default-local-execution || bad default-local-execution
 
+setup_default_path() {
+    local name="$1"
+    DEFAULT_ROOT="$WORK/$name"
+    mkdir -p "$DEFAULT_ROOT/scripts" "$DEFAULT_ROOT/engine/.venv/bin" "$DEFAULT_ROOT/calls"
+    cp "$RECOVER" "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh"
+    : > "$DEFAULT_ROOT/scripts/post_market_audit.py"
+    : > "$DEFAULT_ROOT/calls/python"
+    : > "$DEFAULT_ROOT/calls/pull"
+}
+
+echo "DEFAULT #1711: present first look does not invoke Path A"
+setup_default_path present-no-pull
+cat > "$DEFAULT_ROOT/engine/.venv/bin/python3" <<STUB
+#!/usr/bin/env bash
+echo python >> "$DEFAULT_ROOT/calls/python"
+echo 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=0'
+STUB
+chmod +x "$DEFAULT_ROOT/engine/.venv/bin/python3"
+cat > "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh" <<STUB
+#!/usr/bin/env bash
+echo pull >> "$DEFAULT_ROOT/calls/pull"
+echo 'NT_CSV_PULL=pulled date=2026-09-07'
+STUB
+chmod +x "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh"
+out="$(bash "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh" 2026-09-07 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=0' && ! -s "$DEFAULT_ROOT/calls/pull" ]]; then
+  ok default-present-skips-path-a
+else
+  bad default-present-skips-path-a
+fi
+
+echo "DEFAULT #1711: absent then Path A pulled upgrades to present (exactly one verdict)"
+setup_default_path absent-then-pull
+cat > "$DEFAULT_ROOT/engine/.venv/bin/python3" <<STUB
+#!/usr/bin/env bash
+n=\$(wc -l < "$DEFAULT_ROOT/calls/python" | tr -d ' ')
+echo python >> "$DEFAULT_ROOT/calls/python"
+[[ "\$1" == */post_market_audit.py && "\$2" == --nt-csv-recheck && "\$3" == --date && "\$4" == 2026-09-07 ]] || exit 9
+if [[ "\$n" -eq 0 ]]; then
+  echo 'NT CSV RECHECK — 2026-09-07'
+  echo '  no CSV for 2026-09-07 found (still absent) — staying PARTIAL'
+  echo 'AUDIT_CSV_RECHECK=absent'
+else
+  echo 'NT CSV RECHECK — 2026-09-07'
+  echo '  Source: /home/ubuntu/live/ninjatrader/backtests/NinjaTrader Grid 2026-09-07 04-05 PM.csv'
+  echo 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=1'
+fi
+STUB
+chmod +x "$DEFAULT_ROOT/engine/.venv/bin/python3"
+cat > "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$DEFAULT_ROOT/calls/pull"
+echo 'NT_CSV_PULL=pulled date=2026-09-07 file=NinjaTrader Grid 2026-09-07 04-05 PM.csv bytes=1692'
+STUB
+chmod +x "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh"
+out="$(bash "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh" 2026-09-07 2>&1)"; rc=$?
+verdict_count="$(printf '%s\n' "$out" | grep -cE '^AUDIT_CSV_RECHECK=' || true)"
+if [[ $rc -eq 0 && "$verdict_count" -eq 1 && "$out" == *'NT_CSV_PULL=pulled date=2026-09-07'* && "$out" == *'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=1'* && "$(cat "$DEFAULT_ROOT/calls/pull")" == '2026-09-07' ]]; then
+  ok default-absent-path-a-self-heal
+else
+  bad default-absent-path-a-self-heal
+fi
+
+echo "DEFAULT #1711: NT_CSV_PULL_BIN seam is used instead of the sibling script"
+setup_default_path pull-bin-seam
+cat > "$DEFAULT_ROOT/engine/.venv/bin/python3" <<STUB
+#!/usr/bin/env bash
+n=\$(wc -l < "$DEFAULT_ROOT/calls/python" | tr -d ' ')
+echo python >> "$DEFAULT_ROOT/calls/python"
+if [[ "\$n" -eq 0 ]]; then
+  echo 'AUDIT_CSV_RECHECK=absent'
+else
+  echo 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=0'
+fi
+STUB
+chmod +x "$DEFAULT_ROOT/engine/.venv/bin/python3"
+cat > "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh" <<STUB
+#!/usr/bin/env bash
+echo sibling >> "$DEFAULT_ROOT/calls/pull"
+echo 'NT_CSV_PULL=pulled'
+STUB
+chmod +x "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh"
+cat > "$DEFAULT_ROOT/calls/alt-pull.sh" <<STUB
+#!/usr/bin/env bash
+echo alt >> "$DEFAULT_ROOT/calls/pull"
+echo 'NT_CSV_PULL=already-present date=2026-09-07'
+STUB
+chmod +x "$DEFAULT_ROOT/calls/alt-pull.sh"
+out="$(NT_CSV_PULL_BIN="$DEFAULT_ROOT/calls/alt-pull.sh" bash "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh" 2026-09-07 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *'NT_CSV_PULL=already-present'* && "$out" == *'AUDIT_CSV_RECHECK=present'* && "$(cat "$DEFAULT_ROOT/calls/pull")" == 'alt' ]]; then
+  ok default-path-a-pull-bin-seam
+else
+  bad default-path-a-pull-bin-seam
+fi
+
+echo "DEFAULT #1711: absent-upstream stays absent (exactly one verdict, exit 0)"
+setup_default_path absent-upstream
+cat > "$DEFAULT_ROOT/engine/.venv/bin/python3" <<STUB
+#!/usr/bin/env bash
+echo python >> "$DEFAULT_ROOT/calls/python"
+echo 'AUDIT_CSV_RECHECK=absent'
+STUB
+chmod +x "$DEFAULT_ROOT/engine/.venv/bin/python3"
+cat > "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh" <<STUB
+#!/usr/bin/env bash
+echo pull >> "$DEFAULT_ROOT/calls/pull"
+echo 'NT_CSV_PULL=absent-upstream date=2026-09-07'
+STUB
+chmod +x "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh"
+out="$(bash "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh" 2026-09-07 2>&1)"; rc=$?
+verdict_count="$(printf '%s\n' "$out" | grep -cE '^AUDIT_CSV_RECHECK=' || true)"
+python_calls="$(wc -l < "$DEFAULT_ROOT/calls/python" | tr -d ' ')"
+if [[ $rc -eq 0 && "$verdict_count" -eq 1 && "$python_calls" -eq 1 && "$out" == *'NT_CSV_PULL=absent-upstream'* && "$out" == *'AUDIT_CSV_RECHECK=absent'* ]]; then
+  ok default-absent-upstream-stays-partial
+else
+  bad default-absent-upstream-stays-partial
+fi
+
+echo "DEFAULT #1711: Path A failure stays PARTIAL (exit 0, original absent)"
+setup_default_path pull-fails
+cat > "$DEFAULT_ROOT/engine/.venv/bin/python3" <<STUB
+#!/usr/bin/env bash
+echo python >> "$DEFAULT_ROOT/calls/python"
+echo 'AUDIT_CSV_RECHECK=absent'
+STUB
+chmod +x "$DEFAULT_ROOT/engine/.venv/bin/python3"
+cat > "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh" <<STUB
+#!/usr/bin/env bash
+echo 'NT_CSV_PULL failed: ssh timeout' >&2
+exit 1
+STUB
+chmod +x "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh"
+out="$(bash "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh" 2026-09-07 2>&1)"; rc=$?
+verdict_count="$(printf '%s\n' "$out" | grep -cE '^AUDIT_CSV_RECHECK=' || true)"
+python_calls="$(wc -l < "$DEFAULT_ROOT/calls/python" | tr -d ' ')"
+if [[ $rc -eq 0 && "$verdict_count" -eq 1 && "$python_calls" -eq 1 && "$out" == *'AUDIT_CSV_RECHECK=absent'* ]]; then
+  ok default-path-a-failure-stays-partial
+else
+  bad default-path-a-failure-stays-partial
+fi
+
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]
