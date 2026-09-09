@@ -94,13 +94,8 @@ ACCOUNTS_QUERY = text(
         transition.triggered_at AS transition_triggered_at,
         transition.flatten_confirmed_at AS transition_flatten_confirmed_at
     FROM prop_farm_accounts pfa
-    LEFT JOIN LATERAL (
-        SELECT id, cash_value, net_liquidation, observed_at, received_at
-          FROM nt_account_snapshots
-         WHERE account_name = pfa.account_name
-         ORDER BY observed_at DESC
-         LIMIT 1
-    ) snap ON TRUE
+    LEFT JOIN nt_latest_account_snapshots snap
+      ON snap.account_name = pfa.account_name
     LEFT JOIN LATERAL (
         SELECT id, pre_trigger_snapshot_id, triggered_at, flatten_confirmed_at
           FROM eval_auto_transitions
@@ -167,12 +162,8 @@ RECONCILE_CANDIDATES_QUERY = text(
            WHERE account_id = pfa.id AND state = 'passed'
            ORDER BY id DESC LIMIT 1
       ) transition ON TRUE
-      LEFT JOIN LATERAL (
-          SELECT id, cash_value, observed_at, received_at
-            FROM nt_account_snapshots
-           WHERE account_name = pfa.account_name
-           ORDER BY observed_at DESC LIMIT 1
-      ) snap ON TRUE
+      LEFT JOIN nt_latest_account_snapshots snap
+        ON snap.account_name = pfa.account_name
      WHERE pfa.status = 'eval_passed'
        AND NOT EXISTS (
            SELECT 1 FROM eval_manual_overrides emo WHERE emo.account_id = pfa.id
@@ -186,12 +177,8 @@ LEGACY_FALSE_PASS_QUERY = text(
     SELECT pfa.id, pfa.account_name, pfa.firm, pfa.account_size,
            pfa.profit_target_amount, snap.cash_value, snap.observed_at
       FROM prop_farm_accounts pfa
-      LEFT JOIN LATERAL (
-          SELECT cash_value, observed_at
-            FROM nt_account_snapshots
-           WHERE account_name = pfa.account_name
-           ORDER BY observed_at DESC LIMIT 1
-      ) snap ON TRUE
+      LEFT JOIN nt_latest_account_snapshots snap
+        ON snap.account_name = pfa.account_name
      WHERE pfa.status = 'eval_passed'
        AND NOT EXISTS (
            SELECT 1 FROM eval_auto_transitions eat WHERE eat.account_id = pfa.id
@@ -516,10 +503,8 @@ def handle_eval_pass(
             text(
                 """
                 SELECT id, cash_value, observed_at, received_at
-                  FROM nt_account_snapshots
+                  FROM nt_latest_account_snapshots
                  WHERE account_name = :account_name
-                 ORDER BY observed_at DESC, id DESC
-                 LIMIT 1
                 """
             ),
             {"account_name": account_name},
@@ -924,10 +909,8 @@ def reconcile_false_auto_pass(
             text(
                 """
                 SELECT id, cash_value, observed_at, received_at
-                  FROM nt_account_snapshots
+                  FROM nt_latest_account_snapshots
                  WHERE account_name = :account_name
-                 ORDER BY observed_at DESC, id DESC
-                 LIMIT 1
                 """
             ),
             {"account_name": account_name},

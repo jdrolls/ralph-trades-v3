@@ -2812,10 +2812,8 @@ class StrategyExecutor:
                 row = db.execute(
                     text("""
                         SELECT cash_value, net_liquidation, received_at
-                        FROM nt_account_snapshots
+                        FROM nt_latest_account_snapshots
                         WHERE account_name = :acct
-                        ORDER BY received_at DESC NULLS LAST
-                        LIMIT 1
                     """),
                     {"acct": key},
                 ).fetchone()
@@ -9850,10 +9848,8 @@ class StrategyExecutor:
                 text(
                     """
                     SELECT id
-                      FROM nt_account_snapshots
+                      FROM nt_latest_account_snapshots
                      WHERE account_name = :account_name
-                     ORDER BY id DESC
-                     LIMIT 1
                     """
                 ),
                 {"account_name": real_account_name},

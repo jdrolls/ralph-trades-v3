@@ -1100,3 +1100,33 @@ cannot affect order booking. Append-only (no UPDATE/DELETE; no existing table al
 Idempotent (`CREATE TABLE / INDEX IF NOT EXISTS`); forward-looking only (no backfill).
 
 **Migration:** `scripts/migrate_2026-06-25_fill_detection_metrics.sql`
+
+### High-volume NT telemetry (issue #1705)
+
+`nt_account_snapshots` (60s NT account cash) and `nt_tick_heartbeats` (~15s NT tick clock)
+are append-only ingest logs. Probed 2026-09-09 on ralph-live: **11.0M snapshot rows /
+1.9 GB** and **5.9M heartbeat rows / 2.4 GB**.
+
+| Surface | Role | Retention |
+|---|---|---|
+| `nt_account_snapshots` | hot append log | 45 days (`observed_at`); older rows copy-verify-deleted into archive |
+| `nt_tick_heartbeats` | hot append log | 14 days (`received_at`); older rows copy-verify-deleted into archive |
+| `nt_latest_account_snapshots` | current-account read model (PK `account_name`) | one row per account, trigger-maintained |
+| `nt_latest_tick_heartbeats` | current-instrument read model (PK `instrument`) | one row per instrument, trigger-maintained |
+| `telemetry_archive.nt_account_snapshots` | cold copy, original ids | never deleted by the archive job |
+| `telemetry_archive.nt_tick_heartbeats` | cold copy, original ids | never deleted by the archive job |
+| `nt_account_snapshots_all` / `nt_tick_heartbeats_all` | `hot UNION ALL cold` reconstruct views | incident / payout EOD history |
+| `telemetry_archive_runs` | audit of every dry-run and apply batch | append-only |
+
+**Exact-evidence rules**
+
+- Exact sequence is **moved**, never downsampled.
+- Linked incident reconstruction reads the `*_all` views. Authoritative fill / finality / accounting tables (`nt_executions`, `live_positions`, `prop_farm_accounts`, `prop_farm_payouts`, `execution_finality_events`) are **not** archived by #1705.
+- Archival is copy → verify archive presence **and** matching business columns → then DELETE from hot. A verify mismatch rolls back and writes `status=aborted_verify`. The job never DELETEs from archive.
+- Restore: `telemetry_restore_account_snapshots(bigint[])` / `telemetry_restore_tick_heartbeats(bigint[])`.
+- Live executor stale-tick / canonical-feed gates keep scanning the **hot 5–10 minute window** on `nt_tick_heartbeats` (not the latest table).
+- `winner_score_history` is **KEEP ALL** (RUNBOOK AC9). The archive job hard-denies that table name.
+
+**Job:** `scripts/archive_telemetry.py` via `ralph-telemetry-archive.timer` (08:00 UTC / 02:00 MT). Self-skips Mon–Fri 09:30–17:00 ET. Smoke-audit class **DENY** (force-run would DELETE). Kill switch `TELEMETRY_ARCHIVE_ENABLED=0`.
+
+**Migration:** `scripts/migrate_2026-09-09_1705_telemetry_tier.sql`

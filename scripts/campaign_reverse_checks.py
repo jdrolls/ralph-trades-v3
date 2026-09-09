@@ -726,8 +726,8 @@ WITH latest_plan AS (
   SELECT COALESCE(broker_account_name,name) AS name FROM sim_accounts
   WHERE role='bench' AND is_active AND COALESCE(broker_account_name,name) ~ '^SimRalph-[0-9]+$'
 ), nt_current AS (
-  SELECT DISTINCT ON (account_name) account_name FROM nt_account_snapshots
-  WHERE account_name ~ '^SimRalph-[0-9]+$' ORDER BY account_name,received_at DESC,id DESC
+  SELECT account_name FROM nt_latest_account_snapshots
+  WHERE account_name ~ '^SimRalph-[0-9]+$'
 ), capacity_counts AS (
   SELECT count(*) FILTER (WHERE role='bench' AND is_active)::int AS active_bench_accounts,
     count(*) FILTER (WHERE role='bench' AND is_active AND EXISTS (

@@ -412,13 +412,8 @@ def load_active_followers(
                unmatched_mirror_fills.fill_count AS unmatched_mirror_fills
           FROM prop_farm_accounts pfa
           JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
-          LEFT JOIN LATERAL (
-              SELECT nas.received_at
-                FROM nt_account_snapshots nas
-               WHERE nas.account_name = pfa.account_name
-               ORDER BY nas.received_at DESC NULLS LAST
-               LIMIT 1
-          ) latest_snapshot ON TRUE
+          LEFT JOIN nt_latest_account_snapshots latest_snapshot
+            ON latest_snapshot.account_name = pfa.account_name
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
                 FROM nt_executions ne

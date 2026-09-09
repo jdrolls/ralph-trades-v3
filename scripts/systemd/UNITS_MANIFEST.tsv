@@ -27,6 +27,7 @@ ralph-link-roundtrip.timer	live	round-trip fill linker feeding P2 execution-veri
 ralph-reconcile-realized-pnl.timer	live	realized-P&L reconciler against the money-path DB, enabled on ralph-live (#818)
 ralph-daily-digest.timer	live	post-market Telegram digest off the money-path DB, enabled on ralph-live (#800, #1100)
 ralph-db-backup.timer	live	daily pg_dump of the small money-path tables, enabled on ralph-live
+ralph-telemetry-archive.timer	live	bounded copy-verify-delete of aged NT telemetry into telemetry_archive (#1705)
 ralph-account-snapshot-liveness.timer	live	NT account-snapshot liveness pager, enabled on ralph-live (#1055)
 ralph-dark-follower-liveness.timer	live	connected dark-follower copier liveness pager, enabled on ralph-live (#1057)
 ralph-copier-coverage-reconcile.timer	live	hourly copier-tab coverage + firm-policy reconcile against CopyTrading.xml on nt-windows (#1380)

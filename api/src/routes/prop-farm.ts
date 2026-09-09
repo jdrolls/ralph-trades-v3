@@ -321,10 +321,8 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
 
     const snapRows = await sql`
       SELECT cash_value, observed_at
-        FROM nt_account_snapshots
+        FROM nt_latest_account_snapshots
        WHERE account_name = ${accountName}
-       ORDER BY observed_at DESC
-       LIMIT 1
     `;
     if (snapRows.length === 0) {
       return c.json({ error: `No NT snapshot for account_name=${accountName}` }, 409);

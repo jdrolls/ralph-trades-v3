@@ -1,0 +1,21 @@
+# Autodeploy installs this user unit on ralph-live (UNITS_MANIFEST.tsv box=live).
+# Smoke-audit class is DENY: a force-run would DELETE aged hot telemetry.
+[Unit]
+Description=Ralph NT telemetry copy-verify-delete archival (#1705)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+Environment=RALPH_DB_LOCAL=1
+Environment=TELEMETRY_ARCHIVE_APPLY=1
+Environment=TELEMETRY_ARCHIVE_ENABLED=1
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/archive-telemetry-wrapper.sh
+ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/notify-unit-failure.sh ralph-telemetry-archive.service
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
