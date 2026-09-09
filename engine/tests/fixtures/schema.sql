@@ -2719,7 +2719,9 @@ CREATE TABLE public.alert_fires (
     delivered boolean NOT NULL,
     source text NOT NULL,
     message_hash text,
-    payload jsonb
+    payload jsonb,
+    outcome text,
+    CONSTRAINT alert_fires_outcome_check CHECK (((outcome IS NULL) OR (outcome = ANY (ARRAY['actionable'::text, 'lifecycle_start'::text, 'lifecycle_progress'::text, 'lifecycle_success'::text, 'lifecycle_resolved'::text, 'expected_suppression'::text, 'benign_close_lag'::text)))))
 );
 
 
@@ -2728,6 +2730,13 @@ CREATE TABLE public.alert_fires (
 --
 
 COMMENT ON TABLE public.alert_fires IS 'V5.3 / issues #1310 + #1309: append-only notification fire ledger; never UPDATEd or DELETEd by application code. Expected severity values: CRITICAL, WARNING, INFO, DIGEST; expected delivery_action values: immediate, batch, drop. Values remain open for future literals.';
+
+
+--
+-- Name: COLUMN alert_fires.outcome; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.alert_fires.outcome IS 'Issue #1781: triage classification so R1/R2 never promote expected/successful/resolved events. actionable = genuine actionable failure/alarm; lifecycle_start/progress/success/resolved = start/progress/success/resolution notifications that must never count as unresolved failures; expected_suppression = forward-test suppression drop; benign_close_lag = db_pos!=0/nt_pos=0 explained by recent broker fill; NULL = legacy row, derived at read time (see scripts/alert_outcome.py), defaulting to actionable/unclassified.';
 
 
 --
