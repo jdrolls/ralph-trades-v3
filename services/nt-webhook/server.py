@@ -175,6 +175,11 @@ def acquire_conn(server=None):
 def release_conn(conn, server=None):
     if conn is None:
         return
+    try:
+        if not getattr(conn, "closed", 1):
+            conn.rollback()
+    except Exception:
+        pass
     pool = getattr(server, "pool", None) or get_pool()
     try:
         pool.putconn(conn)
@@ -483,6 +488,11 @@ class Handler(BaseHTTPRequestHandler):
         self._response_sent = False
         self._telemetry_held = False
         super().setup()
+
+    def handle_one_request(self):
+        # Per-request, not per-connection: keep-alive must not inherit the prior ACK flag.
+        self._response_sent = False
+        super().handle_one_request()
 
     def handle(self):
         try:
@@ -911,7 +921,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = BoundedWebhookServer((BIND_HOST, BIND_PORT), Handler, pool=get_pool())
+    # pool=None: connections are acquired lazily on first request so a transient
+    # DB blip at process start does not prevent the listener from binding.
+    server = BoundedWebhookServer((BIND_HOST, BIND_PORT), Handler)
     log.info(
         "ralph-nt-webhook listening on %s:%d max_handlers=%d execution_reserved=%d "
         "telemetry_max=%d read_timeout=%s db_pool_max=%d",
