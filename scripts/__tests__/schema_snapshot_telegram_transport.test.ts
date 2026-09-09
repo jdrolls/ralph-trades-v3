@@ -5,15 +5,16 @@ import { join } from 'node:path';
 
 // schema-snapshot-refresh.ts captures TG_TOKEN/TG_CHAT as module-level consts
 // at import time, so the env fixture must be in place BEFORE the import.
+// Capture originals first so afterEach restores the process's prior env.
+const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+const originalChat = process.env.TELEGRAM_CHAT_ID;
 process.env.TELEGRAM_BOT_TOKEN = 'fixture';
 process.env.TELEGRAM_CHAT_ID = 'fixture';
 const { postTelegram } = await import('../schema-snapshot-refresh.ts');
 
-const originalSpawn = Bun.spawn.bind(Bun);
-const originalToken = process.env.TELEGRAM_BOT_TOKEN;
-const originalChat = process.env.TELEGRAM_CHAT_ID;
 let restoreSpawn: (() => void) | undefined;
 let temporary: string | undefined;
+const originalSpawn = Bun.spawn.bind(Bun);
 afterEach(() => {
   restoreSpawn?.();
   if (temporary) rmSync(temporary, { recursive: true, force: true });

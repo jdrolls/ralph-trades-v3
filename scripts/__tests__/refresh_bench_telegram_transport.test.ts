@@ -49,9 +49,20 @@ test('refresh_bench alert surfaces notifier failure on stderr path', async () =>
   const mock = spyOn(Bun, 'spawn').mockImplementation((_command: any, options: any) =>
     originalSpawn(['sh', '-c', 'cat >/dev/null; exit 7'], options) as any);
   restoreSpawn = () => mock.mockRestore();
-  // postTelegram returns void and only stderr-writes the failure; assert the
-  // mocked child actually ran and exited non-zero via the spawn spy count.
-  const callsBefore = mock.mock.calls.length;
-  await postTelegram('fixture', 'WARNING');
-  expect(mock.mock.calls.length).toBe(callsBefore + 1);
+  // postTelegram returns void and stderr-writes the failure; pin the exact
+  // production message so a non-zero notify exit cannot pass silently.
+  const stderrLines: string[] = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  const writeSpy = spyOn(process.stderr, 'write').mockImplementation(
+    ((chunk: any) => {
+      stderrLines.push(String(chunk));
+      return true;
+    }) as any,
+  );
+  try {
+    await postTelegram('fixture', 'WARNING');
+  } finally {
+    writeSpy.mockRestore();
+  }
+  expect(stderrLines.join('')).toContain('refresh_bench: Telegram POST failed: notify.sh exited 7');
 });

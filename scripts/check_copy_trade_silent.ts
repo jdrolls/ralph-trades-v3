@@ -223,7 +223,7 @@ function fmtToday(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
+export function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
   const today = fmtToday();
   const home = process.env.HOME ?? '/home/administrator';
   const reportPath = `${home}/.pai/MEMORY/REPORTS/copy-trade-silent/${today}.md`;
@@ -268,6 +268,11 @@ function renderReport(rows: SilentRow[], opts: CliOpts): RenderedReport {
       if (used + line.length + 1 > budget && kept.length > 0) break;
       kept.push(line);
       used += line.length + 1;
+    }
+    // Pathological guard: a lone first row over the whole budget is
+    // tag-stripped then sliced — plain text cannot break a tag mid-slice.
+    if (kept.length === 1 && used > budget) {
+      kept[0] = kept[0].replace(/<[^>]+>/g, '').slice(0, Math.max(0, budget)) + '…';
     }
     const dropped = rowLines.length - kept.length;
     tgLines.push(...header, ...kept);
