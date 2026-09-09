@@ -52,13 +52,8 @@ export default function StrategyManagement() {
   useEffect(() => { setPage(1); }, [search]);
 
   const handleEnable = async (winnerId: string, config: EnableStrategyConfig) => {
-    try {
-      await api.liveEnableStrategy(winnerId, config);
-      setEnableWinner(null);
-      await fetchData();
-    } catch (err: any) {
-      setError(err.message || 'Failed to enable strategy');
-    }
+    await api.liveEnableStrategy(winnerId, config);
+    await fetchData();
   };
 
   const handleDisable = async (id: number) => {

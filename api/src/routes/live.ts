@@ -4,7 +4,7 @@
  * Has mutations (enable/disable/PATCH/flatten/POST accounts). Bearer-auth attached.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import {
@@ -13,24 +13,38 @@ import {
   deriveConservativeSeatLimits,
 } from '../lib/firm-rules';
 import { filterBacktestWindow } from '../lib/backtest-window';
+import {
+  assertRealSeatLimits,
+  isWinnerUuid,
+  parseEnableBody,
+  parsePatchBody,
+  pgCheckViolationMessage,
+  resolveLandingLimit,
+  validateContractSize,
+  type ParseErr,
+} from '../lib/live-strategy-config';
 import { selectBacktestHistory } from './live-backtest-history';
 
 const router = new Hono();
 router.use('*', authMiddleware);
 
-// Helper: which winner-instruments have a smaller live mini contract.
-// Used by enable + winners-available to pick the right live_instrument_id.
-const HAS_MINI_INSTRUMENTS = new Set([
-  'ES.v.0', 'NQ.v.0', 'YM.v.0', 'RTY.v.0', 'CL.v.0', 'NG.v.0', 'GC.v.0', 'SI.v.0',
-]);
+function configError(c: Context, result: ParseErr) {
+  return c.json({ error: result.error, code: result.code }, result.status);
+}
 
-type EnableLiveStrategyBody = {
-  sim_account_id?: number;
-  contract_size?: number;
-  max_positions?: number | null;
-  daily_loss_limit?: number | null;
-  max_drawdown?: number | null;
-};
+async function readJsonBody(c: Context): Promise<{ ok: true; value: unknown } | ParseErr> {
+  try {
+    return { ok: true, value: await c.req.json() };
+  } catch {
+    return { ok: false, status: 422, error: 'Invalid JSON body', code: 'invalid_type' };
+  }
+}
+
+function toNumOrNull(value: unknown): number | null {
+  if (value == null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
 
 type SeatFirmLimitsRow = {
   firm: string | null;
@@ -308,12 +322,23 @@ router.get('/api/live/winners/:winnerId/score-history', async (c) => {
 // V4.0.4: Instruments that have tradeable mini equivalents (10:1 ratio)
 router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   const winnerId = c.req.param('winnerId');
-  const body = await c.req.json() as EnableLiveStrategyBody;
-  const { sim_account_id, contract_size = 1.0, max_positions = null } = body;
+  const rawBody = await readJsonBody(c);
+  if (!rawBody.ok) return configError(c, rawBody);
 
-  if (!sim_account_id) {
-    return c.json({ error: 'sim_account_id is required' }, 400);
+  const parsed = parseEnableBody(rawBody.value);
+  if (!parsed.ok) return configError(c, parsed);
+
+  if (!isWinnerUuid(winnerId)) {
+    return c.json({ error: 'winnerId must be a uuid', code: 'invalid_winner_id' }, 400);
   }
+
+  const {
+    sim_account_id,
+    contract_size,
+    max_positions,
+    hasDailyLossLimit: bodyHasDailyLossLimit,
+    hasMaxDrawdown: bodyHasMaxDrawdown,
+  } = parsed.value;
 
   // Check for instrument conflict
   const winner = await sql`SELECT instrument_id FROM winners WHERE id = ${winnerId}`;
@@ -321,7 +346,7 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     return c.json({ error: 'Winner not found' }, 404);
   }
 
-  const instrumentId = winner[0].instrument_id;
+  const instrumentId = winner[0].instrument_id as string;
 
   // Issue #653 — per-instrument minimum stop-loss floor (fail-closed). This route
   // enables a winner onto a (sim/live) seat directly, bypassing refresh_bench. A
@@ -346,18 +371,8 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }, 422);
   }
 
-  // V4.0.4: Validate contract_size against instrument type
-  if (contract_size < 1.0 && !HAS_MINI_INSTRUMENTS.has(instrumentId)) {
-    return c.json({
-      error: `${instrumentId.replace('.v.0', '')} does not have a mini equivalent. Contract size must be >= 1.`
-    }, 400);
-  }
-  if (contract_size < 1.0 && HAS_MINI_INSTRUMENTS.has(instrumentId)) {
-    const miniQty = Math.round(contract_size * 10);
-    if (miniQty <= 0) {
-      return c.json({ error: `Contract size ${contract_size} translates to 0 mini contracts. Minimum is 0.1.` }, 400);
-    }
-  }
+  const sized = validateContractSize(instrumentId, contract_size);
+  if (!sized.ok) return configError(c, sized);
 
   const conflict = await sql`
     SELECT ls.id, w.name as winner_name
@@ -370,14 +385,26 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
 
   if (conflict.length > 0) {
     return c.json({
-      error: `Conflict: ${conflict[0].winner_name} is already trading ${instrumentId} on this account`
+      error: `Conflict: ${conflict[0].winner_name} is already trading ${instrumentId} on this account`,
+      code: 'instrument_conflict',
     }, 409);
   }
 
-  const bodyHasDailyLossLimit = 'daily_loss_limit' in body;
-  const bodyHasMaxDrawdown = 'max_drawdown' in body;
-  let resolvedDailyLossLimit = bodyHasDailyLossLimit ? body.daily_loss_limit ?? null : null;
-  let resolvedMaxDrawdown = bodyHasMaxDrawdown ? body.max_drawdown ?? null : null;
+  let resolvedDailyLossLimit = bodyHasDailyLossLimit ? parsed.value.daily_loss_limit : null;
+  let resolvedMaxDrawdown = bodyHasMaxDrawdown ? parsed.value.max_drawdown : null;
+
+  // Always load non-terminal followers: omit-path derives conservative limits
+  // (#565/#839); the same row set is the #1226 real-seat discriminant.
+  const followerRows = await sql<SeatFirmLimitsRow[]>`
+    SELECT lower(firm) AS firm, account_size, apex_trail_type
+    FROM prop_farm_accounts
+    WHERE sim_account_id = ${sim_account_id}
+      AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
+    ORDER BY (status NOT IN ('eval','blown','closed')) DESC,
+             (status = 'eval') DESC,
+             id DESC
+  `;
+  const isRealSeat = followerRows.length > 0;
 
   if (!bodyHasDailyLossLimit || !bodyHasMaxDrawdown) {
     // #839 (H6) — per-follower risk enforcement. A sim master can fan out
@@ -391,15 +418,6 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     // vs. the old single-row choice (fail-closed); a single-follower master is
     // byte-identical to the prior behavior. Firm is lowercased to match the
     // engine convention (#565 review / Forge C2 + M11).
-    const followerRows = await sql<SeatFirmLimitsRow[]>`
-      SELECT lower(firm) AS firm, account_size, apex_trail_type
-      FROM prop_farm_accounts
-      WHERE sim_account_id = ${sim_account_id}
-        AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
-      ORDER BY (status NOT IN ('eval','blown','closed')) DESC,
-               (status = 'eval') DESC,
-               id DESC
-    `;
     const followers = followerRows.map((r) => ({
       firm: r.firm,
       accountSize: r.account_size,
@@ -445,26 +463,68 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }
   }
 
+  // ON CONFLICT preserves omitted limits from the existing row (#565 M3).
+  // Assert the values that will actually land, not the unused derivation.
+  const existingLimits = await sql<{
+    daily_loss_limit: number | string | null;
+    max_drawdown: number | string | null;
+  }[]>`
+    SELECT daily_loss_limit, max_drawdown
+    FROM live_strategies
+    WHERE winner_id = ${winnerId} AND sim_account_id = ${sim_account_id}
+  `;
+  const hasExistingRow = existingLimits.length > 0;
+  const landingDll = resolveLandingLimit({
+    bodyHasField: bodyHasDailyLossLimit,
+    bodyValue: parsed.value.daily_loss_limit,
+    hasExistingRow,
+    existingValue: hasExistingRow ? toNumOrNull(existingLimits[0].daily_loss_limit) : null,
+    derivedValue: resolvedDailyLossLimit,
+  });
+  const landingMdd = resolveLandingLimit({
+    bodyHasField: bodyHasMaxDrawdown,
+    bodyValue: parsed.value.max_drawdown,
+    hasExistingRow,
+    existingValue: hasExistingRow ? toNumOrNull(existingLimits[0].max_drawdown) : null,
+    derivedValue: resolvedMaxDrawdown,
+  });
+
+  const seatLimits = assertRealSeatLimits({
+    isRealSeat,
+    isEnabled: true,
+    dailyLossLimit: landingDll,
+    maxDrawdown: landingMdd,
+  });
+  if (!seatLimits.ok) return configError(c, seatLimits);
+
   // Create or update live_strategy.
   // #565 review (silent-failure M3): on RE-enable with limits omitted, PRESERVE
   // the existing row's operator-tuned values (e.g. a room-based tightened DLL)
   // instead of overwriting with firm-generic derivation. Explicit body values
   // still always win.
-  const result = await sql`
-    INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
-    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${resolvedDailyLossLimit}, ${resolvedMaxDrawdown})
-    ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
-      is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
-      daily_loss_limit = CASE WHEN ${bodyHasDailyLossLimit} THEN ${resolvedDailyLossLimit}::numeric ELSE live_strategies.daily_loss_limit END,
-      max_drawdown = CASE WHEN ${bodyHasMaxDrawdown} THEN ${resolvedMaxDrawdown}::numeric ELSE live_strategies.max_drawdown END,
-      updated_at = NOW()
-    RETURNING *
-  `;
-
-  // Also flag the winner as live_enabled
-  await sql`UPDATE winners SET live_enabled = TRUE WHERE id = ${winnerId}`;
-
-  return c.json(result[0]);
+  try {
+    const result = await sql.begin(async (tx) => {
+      const rows = await tx`
+        INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
+        VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${resolvedDailyLossLimit}, ${resolvedMaxDrawdown})
+        ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
+          is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
+          daily_loss_limit = CASE WHEN ${bodyHasDailyLossLimit} THEN ${resolvedDailyLossLimit}::numeric ELSE live_strategies.daily_loss_limit END,
+          max_drawdown = CASE WHEN ${bodyHasMaxDrawdown} THEN ${resolvedMaxDrawdown}::numeric ELSE live_strategies.max_drawdown END,
+          updated_at = NOW()
+        RETURNING *
+      `;
+      await tx`UPDATE winners SET live_enabled = TRUE WHERE id = ${winnerId}`;
+      return rows;
+    });
+    return c.json(result[0]);
+  } catch (err) {
+    const message = pgCheckViolationMessage(err);
+    if (message) {
+      return c.json({ error: message, code: 'check_violation' }, 422);
+    }
+    throw err;
+  }
 });
 
 // POST /api/live/strategies/:id/disable - Disable a live strategy
@@ -674,20 +734,107 @@ router.patch('/api/live/strategies/:id', async (c) => {
   if (!Number.isFinite(id)) {
     return c.json({ error: 'Invalid strategy id' }, 400);
   }
-  const body = await c.req.json();
 
-  const allowed = ['contract_size', 'max_positions', 'daily_loss_limit', 'max_drawdown'] as const;
+  const rawBody = await readJsonBody(c);
+  if (!rawBody.ok) return configError(c, rawBody);
+
+  const parsed = parsePatchBody(rawBody.value);
+  if (!parsed.ok) return configError(c, parsed);
+
+  const rows = await sql<{
+    id: number;
+    is_enabled: boolean;
+    contract_size: number | string | null;
+    max_positions: number | string | null;
+    daily_loss_limit: number | string | null;
+    max_drawdown: number | string | null;
+    updated_at: Date | string | null;
+    instrument_id: string;
+    is_real_seat: boolean;
+    open_position_count: number | string;
+  }[]>`
+    SELECT ls.*,
+           w.instrument_id,
+           EXISTS (
+             SELECT 1 FROM prop_farm_accounts pfa
+             WHERE pfa.sim_account_id = ls.sim_account_id
+               AND pfa.status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
+           ) AS is_real_seat,
+           (SELECT COUNT(*) FROM live_positions lp
+            WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL) AS open_position_count
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE ls.id = ${id}
+  `;
+  if (rows.length === 0) {
+    return c.json({ error: 'Strategy not found' }, 404);
+  }
+  const row = rows[0];
+
+  const openCount = Number(row.open_position_count) || 0;
+  if (openCount > 0 && (parsed.value.hasContractSize || parsed.value.hasMaxPositions)) {
+    return c.json({
+      error: 'Cannot change contract_size or max_positions while a position is open',
+      code: 'open_position',
+    }, 409);
+  }
+
+  if (parsed.value.hasContractSize) {
+    const sized = validateContractSize(row.instrument_id, parsed.value.contract_size as number);
+    if (!sized.ok) return configError(c, sized);
+  }
+
+  const resolvedDailyLossLimit = parsed.value.hasDailyLossLimit
+    ? parsed.value.daily_loss_limit ?? null
+    : toNumOrNull(row.daily_loss_limit);
+  const resolvedMaxDrawdown = parsed.value.hasMaxDrawdown
+    ? parsed.value.max_drawdown ?? null
+    : toNumOrNull(row.max_drawdown);
+
+  const seatLimits = assertRealSeatLimits({
+    isRealSeat: Boolean(row.is_real_seat),
+    isEnabled: Boolean(row.is_enabled),
+    dailyLossLimit: resolvedDailyLossLimit,
+    maxDrawdown: resolvedMaxDrawdown,
+  });
+  if (!seatLimits.ok) return configError(c, seatLimits);
+
   const updates: Record<string, unknown> = {};
-  for (const f of allowed) {
-    if (body[f] !== undefined) updates[f] = body[f];
-  }
+  if (parsed.value.hasContractSize) updates.contract_size = parsed.value.contract_size;
+  if (parsed.value.hasMaxPositions) updates.max_positions = parsed.value.max_positions;
+  if (parsed.value.hasDailyLossLimit) updates.daily_loss_limit = parsed.value.daily_loss_limit;
+  if (parsed.value.hasMaxDrawdown) updates.max_drawdown = parsed.value.max_drawdown;
 
-  if (Object.keys(updates).length === 0) {
-    return c.json({ error: 'No fields to update' }, 400);
+  try {
+    const expected = parsed.value.expected_updated_at;
+    const result = expected !== undefined
+      ? await sql`
+          UPDATE live_strategies
+          SET ${sql(updates)}, updated_at = NOW()
+          WHERE id = ${id}
+            AND updated_at IS NOT DISTINCT FROM ${expected}
+          RETURNING *
+        `
+      : await sql`
+          UPDATE live_strategies
+          SET ${sql(updates)}, updated_at = NOW()
+          WHERE id = ${id}
+          RETURNING *
+        `;
+    if (result.length === 0) {
+      if (expected !== undefined) {
+        return c.json({ error: 'Strategy was modified; reload and retry', code: 'stale_update' }, 409);
+      }
+      return c.json({ error: 'Strategy not found' }, 404);
+    }
+    return c.json({ ok: true, ...result[0] });
+  } catch (err) {
+    const message = pgCheckViolationMessage(err);
+    if (message) {
+      return c.json({ error: message, code: 'check_violation' }, 422);
+    }
+    throw err;
   }
-
-  await sql`UPDATE live_strategies SET ${sql(updates)}, updated_at = NOW() WHERE id = ${id}`;
-  return c.json({ ok: true });
 });
 
 // GET /api/live/positions - Current open positions
