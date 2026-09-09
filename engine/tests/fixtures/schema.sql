@@ -8786,13 +8786,6 @@ CREATE INDEX idx_runs_contract_size ON public.runs USING btree (contract_size);
 
 
 --
--- Name: idx_runs_hash_regime; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_runs_hash_regime ON public.runs USING btree (parameter_hash, regime_id);
-
-
---
 -- Name: idx_runs_instrument; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8853,13 +8846,6 @@ CREATE INDEX idx_runs_phase3_score ON public.runs USING btree (phase3_score DESC
 --
 
 CREATE INDEX idx_runs_refinement_parent ON public.runs USING btree (refinement_parent_id) WHERE (refinement_parent_id IS NOT NULL);
-
-
---
--- Name: idx_runs_run_timestamp; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_runs_run_timestamp ON public.runs USING btree (run_timestamp DESC);
 
 
 --

@@ -108,7 +108,7 @@ CREATE TABLE runs (
     raw_results JSONB
 );
 
-CREATE INDEX idx_runs_hash_regime ON runs(parameter_hash, regime_id);
+CREATE INDEX idx_runs_parameter_hash_regime ON runs(parameter_hash, regime_id);
 CREATE INDEX idx_runs_strategy_instrument ON runs(strategy_type_id, instrument_id);
 CREATE INDEX idx_runs_passed ON runs(passed_filter) WHERE passed_filter = TRUE;
 CREATE INDEX idx_runs_timestamp ON runs(run_timestamp DESC);
