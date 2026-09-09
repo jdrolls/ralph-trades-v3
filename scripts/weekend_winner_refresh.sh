@@ -9,6 +9,12 @@
 # Data backfill is deliberately separate and runs on the gateway-owning host.
 # This discovery-host wrapper validates the existing stitched cache, then pauses
 # the engine and refreshes only the cohort whose cache passed preflight.
+#
+# Issue #1762: the preflight is judged by its emitted verdict (a complete PASS
+# survives a non-zero exit from a native teardown abort), the preflight reader
+# skips interpreter teardown via os._exit, and notification severities are
+# graded (failures CRITICAL, stall WARNING, routine traffic INFO) so routine
+# sweeps no longer feed the chronic-CRITICAL promoter.
 
 set -uo pipefail
 
@@ -89,12 +95,17 @@ log() {
     mkdir -p "$(dirname "$WORK_LOG")"
     echo "[$(timestamp)] $1" | tee -a "$WORK_LOG"
 }
+# Severity is graded per message (issue #1762): genuine failures stay CRITICAL,
+# the stall warning is WARNING, and routine traffic (start/heartbeat/completion)
+# is INFO — otherwise every nightly sweep feeds the chronic-CRITICAL promoter
+# (#1312) four "unresolved CRITICAL" fires even when nothing is wrong.
 send_telegram() {
     local msg="$1"
+    local sev="${2:-CRITICAL}"
     if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
         if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
             "$SCRIPT_DIR/notify.sh" \
-            --type weekend_winner_refresh_alert --subject winner_refresh --severity CRITICAL \
+            --type weekend_winner_refresh_alert --subject winner_refresh --severity "$sev" \
             --source scripts/weekend_winner_refresh.sh --message "$msg" \
             --parse-mode HTML --timeout 30; then
             log "ERROR: Telegram delivery failed; notification not delivered"
@@ -251,6 +262,7 @@ done <<<"$COHORT_SYMBOLS"
 PREFLIGHT_OUTPUT=""
 PREFLIGHT_EXIT=0
 PREFLIGHT_OUTPUT="$("$PYTHON" - "$CACHE_DIR" "$HARD_FLOOR_DAYS" "$WARN_FLOOR_DAYS" "$MAX_NEWEST_MTIME_HOURS" "${COHORT_ARGS[@]}" <<'PY'
+import os
 import sys
 import time
 from pathlib import Path
@@ -317,7 +329,15 @@ for error in global_fatals:
     print(f"ERROR|{error}")
 print(f"SURVIVING|{','.join(surviving)}")
 print(f"COHORT|{len(symbols)}|{len(exclusions)}")
-raise SystemExit(1 if global_fatals else 0)
+# Exit via os._exit after an explicit flush: pandas→pyarrow 24 C++ thread-pool
+# teardown has a race at interpreter shutdown that aborts the process AFTER the
+# verdict is on the wire ("terminate called without an active exception", exit
+# 134 — issue #1762), and the wrapper then fails closed on a verdict that
+# passed. Skipping interpreter teardown removes the race for this short-lived
+# reader; nothing here needs atexit handlers or object destructors.
+sys.stdout.flush()
+sys.stderr.flush()
+os._exit(1 if global_fatals else 0)
 PY
 )" || PREFLIGHT_EXIT=$?
 
@@ -326,9 +346,11 @@ COHORT_TOTAL=""
 COHORT_EXCLUDED=""
 EXCLUDED_DETAILS=()
 PREFLIGHT_VERDICT_INVALID=false
+PREFLIGHT_FATAL_REPORTED=false
 while IFS= read -r line; do
     [[ -n "$line" ]] && log "Cache preflight: $line"
     case "$line" in
+        ERROR\|*) PREFLIGHT_FATAL_REPORTED=true ;;
         EXCLUDE\|*)
             exclusion="${line#EXCLUDE|}"
             exclusion_symbol="${exclusion%%|*}"
@@ -350,12 +372,25 @@ while IFS= read -r line; do
             ;;
     esac
 done <<<"$PREFLIGHT_OUTPUT"
+# Judge the preflight by its EMITTED VERDICT, not its exit code alone (issue
+# #1762): the reader can complete a full PASS verdict and still die with a
+# non-zero exit in native teardown. A complete PASS verdict is only trusted
+# when every structural marker is present and no fatal was reported — a crash
+# that loses buffered output, or any ERROR| line, fails CLOSED below exactly
+# as before. The wrapper refreshes on verdict evidence, never on absence of it.
 if [[ "$PREFLIGHT_EXIT" -ne 0 ]]; then
-    log "ERROR: cache preflight failed; engine was not queried or stopped"
-    if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0A<pre>$(html_escape "$PREFLIGHT_OUTPUT")</pre>%0AEngine was not touched."; then
-        PREFLIGHT_FAILURE_REPORTED=true
+    if [[ "$PREFLIGHT_FATAL_REPORTED" == "true" || "$PREFLIGHT_VERDICT_INVALID" == "true" \
+        || ! "$COHORT_TOTAL" =~ ^[0-9]+$ || ! "$COHORT_EXCLUDED" =~ ^[0-9]+$ \
+        || "$COHORT_TOTAL" -eq 0 || "$COHORT_EXCLUDED" -gt "$COHORT_TOTAL" \
+        || -z "$SURVIVING_CSV" ]]; then
+        log "ERROR: cache preflight failed (exit $PREFLIGHT_EXIT); engine was not queried or stopped"
+        if send_telegram "❌ <b>Weekend Refresh PREFLIGHT FAILED</b>%0AExit code: ${PREFLIGHT_EXIT}.%0A<pre>$(html_escape "$PREFLIGHT_OUTPUT")</pre>%0AEngine was not touched."; then
+            PREFLIGHT_FAILURE_REPORTED=true
+        fi
+        exit "$PREFLIGHT_EXIT"
     fi
-    exit "$PREFLIGHT_EXIT"
+    log "WARNING: cache preflight process aborted (exit $PREFLIGHT_EXIT) AFTER emitting a complete PASS verdict; proceeding on the emitted verdict"
+    send_telegram "⚠️ <b>Weekend Refresh: preflight aborted after PASS verdict</b>%0AExit code: ${PREFLIGHT_EXIT}.%0ASweep proceeding on the emitted verdict — the crash itself needs investigation." WARNING || true
 fi
 if [[ "$PREFLIGHT_VERDICT_INVALID" == "true" || ! "$COHORT_TOTAL" =~ ^[0-9]+$ || ! "$COHORT_EXCLUDED" =~ ^[0-9]+$ || "$COHORT_TOTAL" -eq 0 || "$COHORT_EXCLUDED" -gt "$COHORT_TOTAL" || ! "$MAX_EXCLUDED_PCT" =~ ^[0-9]+$ ]]; then
     log "ERROR: cache preflight emitted an invalid verdict; engine was not queried or stopped"
@@ -451,7 +486,7 @@ if (( EXCLUDED_WINNERS * 100 > MAX_EXCLUDED_PCT * COHORT_WINNERS_TOTAL )); then
 fi
 
 log "Weekend Winner Refresh — cache preflight passed; instruments covered ${COHORT_COVERED} of ${COHORT_TOTAL}; surviving cohort: $SURVIVING_CSV"
-send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded)%0ACohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ATargeting ${REFRESH_TOTAL} of ${COHORT_WINNERS_TOTAL} stale winners. Sequence: stop engine → refresh → restart engine"
+send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded)%0ACohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ATargeting ${REFRESH_TOTAL} of ${COHORT_WINNERS_TOTAL} stale winners. Sequence: stop engine → refresh → restart engine" INFO
 
 ENGINE_STATE=""
 ENGINE_STATE_EXIT=0
@@ -518,7 +553,7 @@ watchdog() {
             fi
             log "Refresh watchdog: processed ${processed}/${total}; rate ${rate} winners/min; ETA ${eta}; last commit ${since_commit}s ago"
             if (( now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS )); then
-                send_telegram "ℹ️ <b>Weekend Refresh heartbeat</b>%0AProcessed ${processed}/${total}; ${rate} winners/min; ETA ${eta}." || true
+                send_telegram "ℹ️ <b>Weekend Refresh heartbeat</b>%0AProcessed ${processed}/${total}; ${rate} winners/min; ETA ${eta}." INFO || true
                 last_heartbeat="$now"
             fi
             # since_commit is -1 until the run's FIRST winner commits. Falling back to elapsed
@@ -529,7 +564,7 @@ watchdog() {
             fi
             if (( since_commit > STALL_MINUTES * 60 )); then
                 if [[ "$stalled" != "true" ]]; then
-                    send_telegram "⚠️ <b>Weekend Refresh STALL</b>%0ANo weekly score commit for ${since_commit}s; refresh remains running." || true
+                    send_telegram "⚠️ <b>Weekend Refresh STALL</b>%0ANo weekly score commit for ${since_commit}s; refresh remains running." WARNING || true
                     stalled=true
                 fi
             else
@@ -632,9 +667,11 @@ fi
 # notification headline states partial coverage instead of a bare green check.
 if (( COHORT_EXCLUDED > 0 )); then
     COVERAGE_OUTCOME="partial"
+    COMPLETION_SEVERITY="WARNING"
     COMPLETION_HEADLINE="⚠️ <b>Weekend Winner Refresh PARTIAL — ${COHORT_EXCLUDED} instrument(s) skipped</b>"
 else
     COVERAGE_OUTCOME="full"
+    COMPLETION_SEVERITY="INFO"
     COMPLETION_HEADLINE="✅ <b>Weekend Winner Refresh COMPLETE — full population</b>"
 fi
 record_coverage outcome "$COVERAGE_OUTCOME" "$([[ "$REFRESHED_WINNERS" =~ ^[0-9]+$ ]] && printf '%s' "$REFRESHED_WINNERS" || printf 0)"
@@ -642,5 +679,5 @@ printf '{"run_id":"%s","completed_at":"%s","coverage":"%s","instruments_covered"
     "$RUN_ID" "$(timestamp)" "$COVERAGE_OUTCOME" "$COHORT_COVERED" "$COHORT_TOTAL" "$REFRESHED_WINNERS" \
     >"$COMPLETION_MARKER" 2>>"$WORK_LOG" || touch "$COMPLETION_MARKER"
 log "Weekend winner refresh finished ${COVERAGE_OUTCOME} coverage in ${REFRESH_MIN}m: instruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${COHORT_EXCLUDED} excluded), winners refreshed ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population); coverage recorded in ${COVERAGE_LEDGER} under run ${RUN_ID}"
-send_telegram "${COMPLETION_HEADLINE}%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded) in ${REFRESH_MIN}m%0AWinners refreshed: ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population)%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ACoverage ledger: ${COVERAGE_LEDGER} run ${RUN_ID}. Engine restart follows."
+send_telegram "${COMPLETION_HEADLINE}%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded) in ${REFRESH_MIN}m%0AWinners refreshed: ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population)%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ACoverage ledger: ${COVERAGE_LEDGER} run ${RUN_ID}. Engine restart follows." "$COMPLETION_SEVERITY"
 exit 0
