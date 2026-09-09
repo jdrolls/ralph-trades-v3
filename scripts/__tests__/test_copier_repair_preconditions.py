@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import sys
 
 import pytest
@@ -29,6 +30,7 @@ from copier_repair_preconditions import (
     observed_topology_digest,
     sign_observer_receipt,
     validate_copier_repair_precondition,
+    _observer_payload,
 )
 
 NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
@@ -65,6 +67,16 @@ def verifier() -> HmacObserverReceiptVerifier:
     return HmacObserverReceiptVerifier((ObserverKeyBinding(
         "observer-key-1", SECRET, "observer-1", "nt-windows", "session-1",
     ),))
+
+
+@pytest.mark.parametrize("observed_at,expected", [
+    (datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc), "2026-09-08T12:00:00.000000+00:00"),
+    (datetime(2026, 9, 8, 12, 0, 0, 123456, tzinfo=timezone.utc), "2026-09-08T12:00:00.123456+00:00"),
+])
+def test_observer_payload_timestamp_matches_postgres_canonical_microseconds(observed_at, expected):
+    item = replace(observation(), observed_at=observed_at)
+    payload = _observer_payload("sim-topology-a", "intent-1617-1", item)
+    assert json.loads(payload)["observed_at"] == expected
 
 
 def observation(intent: str = "intent-1617-1", replay: str = "replay-1") -> CopierObservationProvenance:

@@ -292,7 +292,11 @@ def _observer_payload(copier_id: str, durable_intent_id: str,
         "observer_id": observation.observer_id, "host": observation.host,
         "session_id": observation.session_id, "replay_key": observation.replay_key,
         "claim_id": observation.claim_id, "observation_id": observation.observation_id,
-        "observed_at": _utc(observation.observed_at).isoformat(),
+        # PostgreSQL canonicalizes timestamptz to UTC with six fractional
+        # digits.  Always emit the same representation, including `.000000`
+        # for whole-second observations, so Python and the durable verifier
+        # sign identical bytes.
+        "observed_at": _utc(observation.observed_at).isoformat(timespec="microseconds"),
         "topology_digest": observation.topology_digest, "xml_sha256": observation.xml_sha256,
     }
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
