@@ -565,7 +565,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "bad content-length"})
             return None, False
 
-        raw = self.rfile.read(length)
+        try:
+            raw = self.rfile.read(length)
+        except (TimeoutError, socket.timeout):
+            log.warning("ingestion_rejected path=%s reason=read_timeout", self.path)
+            self._send(408, {"status": "rejected", "reason": "read_timeout"})
+            return None, False
         if len(raw) != length:
             log.warning("ingestion_rejected path=%s reason=read_timeout", self.path)
             self._send(408, {"status": "rejected", "reason": "read_timeout"})
