@@ -200,7 +200,7 @@ interface TgPostResult {
   detail: string;
 }
 
-async function postTelegram(text: string): Promise<TgPostResult> {
+export async function postTelegram(text: string): Promise<TgPostResult> {
   if (!TG_TOKEN || !TG_CHAT) {
     return { ok: false, status: 0, detail: 'missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID' };
   }
@@ -216,7 +216,9 @@ async function postTelegram(text: string): Promise<TgPostResult> {
       '--parse-mode', 'none',
     ], {
       env: process.env,
-      stdin: text,
+      // Bun.spawn rejects a string stdin and throws synchronously — feed bytes
+      // (same bug class as check_copy_trade_silent.ts, issue #1761).
+      stdin: new TextEncoder().encode(text),
       stdout: 'ignore',
       stderr: 'inherit',
     });
