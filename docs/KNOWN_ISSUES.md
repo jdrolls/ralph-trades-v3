@@ -580,7 +580,7 @@ ssh ralph-discovery "ps -o pid,ppid \$(pgrep -f src.coordinator | tr '\n' ' ') 2
 
 **Prevention (structural — in place since 2026-04-16):**
 - `ExecStartPre` in `ralph-engine.service` pkills any escaped coordinators before starting
-- `KillMode=control-group` + `TimeoutStopSec=120` ensures systemd kills all cgroup members on stop
+- `KillMode=control-group` + `TimeoutStopSec=300` (raised from 120, #1809 — see GOTCHAS #5) ensures systemd kills all cgroup members on stop
 - `ibkr_backfill.py restart_engine()` uses pgrep wait loop instead of `sleep(3)`
 - `restart_all.sh` now pkills coordinators before starting
 - `systemctl --user restart ralph-engine` is safe — ExecStartPre covers any escaped processes
