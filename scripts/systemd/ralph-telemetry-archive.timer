@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph NT telemetry archival timer (#1705)
+
+[Timer]
+# 02:00 MT — outside RTH. The Python job also self-skips Mon-Fri 09:30-17:00 ET
+# unless --allow-rth is passed (the wrapper never passes it).
+OnCalendar=*-*-* 08:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

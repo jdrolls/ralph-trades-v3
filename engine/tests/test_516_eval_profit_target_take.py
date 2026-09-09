@@ -181,6 +181,8 @@ def _mock_get_db(*, transition_id: int = 91, execute_error: Exception | None = N
         if execute_error is not None:
             raise execute_error
         sql = str(stmt)
+        if "FROM nt_latest_account_snapshots" in sql and "SELECT id" in sql:
+            return MagicMock(fetchone=MagicMock(return_value=SimpleNamespace(id=700)))
         if "FROM nt_account_snapshots" in sql and "SELECT id" in sql:
             return MagicMock(fetchone=MagicMock(return_value=SimpleNamespace(id=700)))
         if "INSERT INTO eval_auto_transitions" in sql:

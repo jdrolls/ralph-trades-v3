@@ -442,13 +442,12 @@ ACCOUNTS_QUERY = text("""SELECT id, firm, account_name, account_size, drawdown_t
  pa_activation_date, first_payout_date, eval_pass_date, activation_cost, balance_updated_at, high_water_mark
  FROM prop_farm_accounts WHERE status = ANY(:statuses) AND (:account_id IS NULL OR id = :account_id) ORDER BY id""")
 PAYOUTS_QUERY = text("SELECT payout_date, amount FROM prop_farm_payouts WHERE account_id = :account_id ORDER BY payout_date")
-LATEST_BALANCE_QUERY = text("""SELECT cash_value, observed_at FROM nt_account_snapshots
- WHERE account_name = :account_name AND cash_value IS NOT NULL
- ORDER BY observed_at DESC NULLS LAST LIMIT 1""")
+LATEST_BALANCE_QUERY = text("""SELECT cash_value, observed_at FROM nt_latest_account_snapshots
+ WHERE account_name = :account_name AND cash_value IS NOT NULL""")
 EOD_BALANCES_QUERY = text("""WITH eod AS (
  SELECT DISTINCT ON ((observed_at AT TIME ZONE 'America/New_York')::date)
  (observed_at AT TIME ZONE 'America/New_York')::date AS d, cash_value
- FROM nt_account_snapshots WHERE account_name = :account_name AND cash_value IS NOT NULL
+ FROM nt_account_snapshots_all WHERE account_name = :account_name AND cash_value IS NOT NULL
  ORDER BY 1, observed_at DESC
 ) SELECT d, cash_value FROM eod ORDER BY d""")
 # Strictly earlier means a same-day re-run re-fires an eligible alert instead of suppressing it.

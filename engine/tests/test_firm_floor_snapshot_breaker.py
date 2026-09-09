@@ -450,8 +450,8 @@ class TestReadLatestAccountSnapshot:
         assert result == (48200.0, received)
         sql = recorder["args"][0]
         assert "SELECT cash_value, net_liquidation, received_at" in sql
-        assert "ORDER BY received_at DESC" in sql
-        assert "NULLS LAST" in sql
+        assert "FROM nt_latest_account_snapshots" in sql
+        assert "ORDER BY" not in sql
         assert "observed_at" not in sql
 
     def test_no_row_returns_none(self):

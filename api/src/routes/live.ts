@@ -103,9 +103,7 @@ router.get('/api/live/status', async (c) => {
   const healthMap = new Map<number, AccountHealth>();
   if (simAccountIds.length > 0) {
     // Pull every prop_farm_account bound to one of these sim accounts, plus its
-    // latest nt_account_snapshot in a single round trip. The LATERAL join keeps
-    // it to one snapshot row per account regardless of how many historical
-    // rows exist (index idx_nt_snap_account_observed covers it).
+    // current-account snapshot from nt_latest_account_snapshots (#1705).
     const rows = await sql`
       SELECT pfa.id            AS prop_farm_account_id,
              pfa.sim_account_id,
@@ -115,13 +113,8 @@ router.get('/api/live/status', async (c) => {
              snap.cash_value   AS current_balance,
              snap.observed_at  AS snapshot_observed_at
       FROM prop_farm_accounts pfa
-      JOIN LATERAL (
-        SELECT cash_value, observed_at
-          FROM nt_account_snapshots
-         WHERE account_name = pfa.account_name
-         ORDER BY observed_at DESC
-         LIMIT 1
-      ) snap ON TRUE
+      JOIN nt_latest_account_snapshots snap
+        ON snap.account_name = pfa.account_name
       WHERE pfa.sim_account_id = ANY(${simAccountIds as number[]})
         AND pfa.status NOT IN ('blown', 'closed', 'inactive')
     `;
@@ -244,13 +237,8 @@ router.get('/api/live/account-snapshot', async (c) => {
            snap.cash_value   AS current_balance,
            snap.observed_at  AS snapshot_observed_at
     FROM prop_farm_accounts pfa
-    JOIN LATERAL (
-      SELECT cash_value, observed_at
-        FROM nt_account_snapshots
-       WHERE account_name = pfa.account_name
-       ORDER BY observed_at DESC
-       LIMIT 1
-    ) snap ON TRUE
+    JOIN nt_latest_account_snapshots snap
+      ON snap.account_name = pfa.account_name
     WHERE pfa.sim_account_id = ${simAccountId}
       AND pfa.status NOT IN ('blown', 'closed', 'inactive')
     ORDER BY pfa.created_at DESC

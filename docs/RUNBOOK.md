@@ -1294,6 +1294,8 @@ transition detection needs the *whole* series, aggregation would defeat the
 feature. No pruning job is scheduled. Revisit only if the table passes 25 GB, and
 then downsample the *interior* of quiet runs (keep every row within 7 days of a
 transition) rather than truncating by age, which would silently erase old regimes.
+Issue #1705 telemetry archival (`nt_tick_heartbeats` / `nt_account_snapshots`) does
+**not** apply to this table — see `docs/DATABASE_REFERENCE.md` (High-volume NT telemetry).
 
 Under the daily cadence the Sat/Sun 14:00 catch-up timers are a deep-failure
 net, not a routine participant: every successful daily sweep refreshes the

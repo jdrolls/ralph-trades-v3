@@ -149,8 +149,8 @@ def load_active_account_snapshots(
 ) -> list[AccountSnapshot]:
     """Load active accounts and their latest snapshot using the LATERAL pattern.
 
-    ``received_at`` is selected with ``NULLS LAST`` to mirror the executor's
-    latest-snapshot query. The query is a bounded read over the small active fleet.
+    ``received_at`` comes from ``nt_latest_account_snapshots`` (#1705). The query
+    is a bounded read over the small active fleet.
     """
     from sqlalchemy import text
 
@@ -164,13 +164,8 @@ def load_active_account_snapshots(
                pfa.firm,
                latest_snapshot.received_at
           FROM prop_farm_accounts pfa
-          LEFT JOIN LATERAL (
-              SELECT nas.received_at
-                FROM nt_account_snapshots nas
-               WHERE nas.account_name = pfa.account_name
-               ORDER BY nas.received_at DESC NULLS LAST
-               LIMIT 1
-          ) latest_snapshot ON TRUE
+          LEFT JOIN nt_latest_account_snapshots latest_snapshot
+            ON latest_snapshot.account_name = pfa.account_name
          WHERE pfa.status = ANY(:copy_trading_statuses)
            {account_clause}
          ORDER BY pfa.account_name

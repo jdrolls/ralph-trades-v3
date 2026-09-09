@@ -90,13 +90,8 @@ ACCOUNTS_QUERY = text("""
             0
         ) AS total_payouts
     FROM prop_farm_accounts pfa
-    LEFT JOIN LATERAL (
-        SELECT cash_value, net_liquidation, observed_at, received_at
-          FROM nt_account_snapshots
-         WHERE account_name = pfa.account_name
-         ORDER BY observed_at DESC
-         LIMIT 1
-    ) snap ON TRUE
+    LEFT JOIN nt_latest_account_snapshots snap
+      ON snap.account_name = pfa.account_name
     WHERE pfa.status NOT IN ('blown', 'closed', 'payout_received')
     ORDER BY pfa.id
 """)
