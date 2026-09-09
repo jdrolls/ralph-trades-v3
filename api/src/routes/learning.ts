@@ -92,8 +92,9 @@ router.get('/api/learning/score-distribution', async (c) => {
 
   const modeLiteral = modeSqlLiteral(mode);
   const timeClause = periodClause(period);
+  const queryParams: string[] = [];
   const metricVersionClause = metricVersion
-    ? `AND metric_version = '${metricVersion.replace(/'/g, "''")}'`
+    ? (queryParams.push(metricVersion), 'AND metric_version = $1')
     : '';
 
   const widthSelect = mode === 'eval'
@@ -154,7 +155,7 @@ router.get('/api/learning/score-distribution', async (c) => {
       CROSS JOIN width w
       LEFT JOIN distribution d ON TRUE
       ORDER BY d.bucket
-    `);
+    `, queryParams);
 
     const firstRow = result[0] || {};
     const distribution = result

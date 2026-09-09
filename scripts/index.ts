@@ -1510,6 +1510,8 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
 
 // ═══════════════════════════════════════════════════════════════════════════
 // LEARNING ANALYTICS (V3.4.2)
+// LEGACY unused duplicate — not mounted by api/src/index.ts.
+// Canonical mode-scoped implementation: api/src/routes/learning.ts (#1698).
 // ═══════════════════════════════════════════════════════════════════════════
 
 // Score distribution for histogram (V3.4.5 - Enhanced with percentages, time filters, median)

@@ -172,12 +172,7 @@ export default function Overview() {
         <div className="lg:col-span-2">
           <ScoreHistogram
             data={stats?.score_distribution || []}
-            metadata={{
-              ...stats?.score_metadata,
-              mode: histogramMode,
-              score_units: histogramMode === 'eval' ? 'eval_score' : 'pa_extraction_ev',
-              period: stats?.score_metadata?.period || histogramPeriod,
-            }}
+            metadata={stats?.score_metadata}
             title={histogramMode === 'eval' ? 'Eval Score Distribution' : 'PA Extraction EV Distribution'}
             height={280}
             showPercentage

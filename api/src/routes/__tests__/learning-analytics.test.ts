@@ -12,8 +12,8 @@ const sql: any = (parts: TemplateStringsArray, ...values: unknown[]) => {
       Promise.resolve(responses.shift() ?? []).then(resolveFn, reject),
   };
 };
-sql.unsafe = (text: string) => {
-  queries.push({ text, values: [] });
+sql.unsafe = (text: string, values: unknown[] = []) => {
+  queries.push({ text, values });
   return Promise.resolve(responses.shift() ?? []);
 };
 
@@ -169,13 +169,15 @@ describe('#1698 score-distribution mode contract', () => {
     expect(allSql()).not.toContain('LEAST(score, 100)');
   });
 
-  test("metric_version quotes are escaped to ''", async () => {
+  test('metric_version is bound as $1 rather than interpolated', async () => {
     responses = [distRows()];
+    const injected = "session-return-v1' OR '1'='1";
     await router.request(
-      "/api/learning/score-distribution?mode=eval&period=all&metric_version=session-return-v1%27%20OR%20%271%27=%271",
+      `/api/learning/score-distribution?mode=eval&period=all&metric_version=${encodeURIComponent(injected)}`,
     );
-    expect(allSql()).toContain("metric_version = 'session-return-v1'' OR ''1''=''1'");
-    expect(allSql()).not.toContain("metric_version = 'session-return-v1' OR '1'='1'");
+    expect(allSql()).toContain('metric_version = $1');
+    expect(allSql()).not.toContain(injected);
+    expect(allValues()).toContain(injected);
   });
 });
 
