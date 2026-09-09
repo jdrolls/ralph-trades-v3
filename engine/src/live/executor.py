@@ -6366,6 +6366,14 @@ class StrategyExecutor:
         critical-promoter routines stop counting expected events as chronic
         pages. The row itself remains append-only forensic evidence, and the
         missing-credentials and real-page paths stay unclassified (actionable).
+
+        #1781 classification precedence: benign close lag wins BEFORE the
+        generic forward-test branch at the outcome level — the forward-test
+        branch's outcome is ``benign_close_lag if suppress_telegram else
+        expected_suppressed`` — so a genuine orphan / open-position mismatch
+        that also explains as close lag is never blanket-ignored as expected,
+        while the write branches themselves keep their existing
+        forward-test-first order.
         """
         # V4.1.40 (issue #239): Suppress position-mismatch alerts on forward-testing rows.
         if not _should_alert_for_strategy(strategy):
@@ -6384,13 +6392,14 @@ class StrategyExecutor:
                 reason=f"db_pos={db_pos} nt_pos={nt_pos}",
                 action_taken="alert_skipped_forward_test",
             )
-            # V5.4 (issues #1802 + #1781): tag the forensic row as expected
-            # suppression so R1/R2 stop promoting it. Severity stays CRITICAL —
-            # selection keys on outcome, not severity (and gotcha #105: the
-            # notify.py chokepoint routes INFO to a never-drained BATCH).
+            # V5.4 (issues #1802 + #1781) + #1781 precedence: outcome is
+            # classified benign-close-lag FIRST even though the write branches
+            # stay forward-test-first — a genuine orphan / open-position
+            # mismatch must not be blanket-ignored as expected. Severity stays
+            # CRITICAL — selection keys on outcome, not severity (gotcha #105).
             record_fire(
                 "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
-                outcome=OUTCOME_EXPECTED_SUPPRESSED,
+                outcome=OUTCOME_BENIGN_CLOSE_LAG if suppress_telegram else OUTCOME_EXPECTED_SUPPRESSED,
             )
             return
         # Issue #783: benign DB-close lag — keep the audit row, drop the page.
@@ -6417,6 +6426,9 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            # #1781: this drop is a genuine silent failure, deliberately left
+            # unclassified (outcome NULL) so every consumer treats it as
+            # actionable — it must never read as a known-safe drop.
             record_fire(
                 "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )

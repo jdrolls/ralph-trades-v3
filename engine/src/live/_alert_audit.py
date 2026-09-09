@@ -29,6 +29,13 @@ event loop (#1315 acceptance criteria 2 and 3):
    semaphore, individually timed out, and dropped entirely once the pending queue
    exceeds `_MAX_PENDING`. A stalled Postgres degrades the ledger and nothing else.
 
+Issue #1781 adds an `outcome` column so each row classifies itself at write time:
+`OUTCOME_ACTIONABLE` is the fail-closed default and keeps every existing caller's
+rows actionable, while the `lifecycle_*`, `OUTCOME_EXPECTED_SUPPRESSION`, and
+`OUTCOME_BENIGN_CLOSE_LAG` values are opt-in for callers that know the row is not
+a genuine silent failure. Triage reads the classification off the row; it never
+re-derives why a drop was safe.
+
 The table itself is created by `scripts/migrate_v5-3_alert_fires.sql`. A missing
 table degrades to a logged warning here, matching `notify.write_alert_fire`.
 """
@@ -71,9 +78,17 @@ SEVERITY_INFO = "INFO"
 #: caller leaves `outcome=None`, and consumers MUST treat NULL (legacy rows and
 #: unclassified producers included) as actionable — fail-open, so a producer
 #: that forgets to classify can never hide a genuinely silent failure.
+#: The lifecycle_* literals (#1781) are written by the notify chokepoint and the
+#: shell producers, mirrored here so both vocabularies stay in one place;
+#: `expected_suppressed` is the deployed spelling from #1837 (NOT
+#: expected_suppression) — 25k+ production rows already carry it.
 OUTCOME_ACTIONABLE = "actionable"
 OUTCOME_EXPECTED_SUPPRESSED = "expected_suppressed"  # forward-test rows (V4.1.40 #239)
 OUTCOME_BENIGN_CLOSE_LAG = "benign_close_lag"  # issue #783 suppress_telegram path
+OUTCOME_LIFECYCLE_START = "lifecycle_start"
+OUTCOME_LIFECYCLE_PROGRESS = "lifecycle_progress"
+OUTCOME_LIFECYCLE_SUCCESS = "lifecycle_success"
+OUTCOME_LIFECYCLE_RESOLVED = "lifecycle_resolved"
 
 #: Hard ceiling on in-flight audit writes. Reached only when Postgres is stalled;
 #: past it, rows are dropped (logged) rather than queued, so a DB outage can never
@@ -201,7 +216,10 @@ def record_fire(
 
     `outcome` classifies the fire for #1781's R1/R2 selection (issues #1802's
     fix): only the deliberately non-actionable paths pass a literal — NULL keeps
-    every consumer treating the row as actionable.
+    every consumer treating the row as actionable. The `lifecycle_*` stages are
+    written by the notify chokepoint / shell producers; the engine only ever
+    stamps `expected_suppressed` / `benign_close_lag` on drops that are
+    known-safe by construction, so a genuinely silent failure stands out.
     """
     try:
         if loop is None:
@@ -287,6 +305,7 @@ async def audited_send(
     source: str = SOURCE_EXECUTOR,
     message: str | None = None,
     payload: dict | None = None,
+    outcome: str | None = None,
 ) -> T:
     """Await an existing send coroutine and record its outcome.
 
@@ -305,5 +324,6 @@ async def audited_send(
         source=source,
         message=message,
         payload=payload,
+        outcome=outcome,
     )
     return result
