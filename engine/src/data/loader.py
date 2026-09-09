@@ -33,6 +33,7 @@ import re
 import stat as stat_module
 import tempfile
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import pandas as pd
@@ -989,6 +990,11 @@ class DataLoader:
     _global_cache_provenance: Dict[str, dict] = {}
     _cache_initialized: bool = False
     _cache_memory_mb: float = 0.0
+    # #1693: immutable HTF resamples keyed independently of 1m frames.
+    _MAX_TF_CACHE = 64
+    _tf_cache: OrderedDict = OrderedDict()
+    _tf_hits: int = 0
+    _tf_misses: int = 0
 
     def __init__(self, cache_dir: Optional[str] = None, preload: bool = False):
         # V3.8.1: Instance-level cache (deprecated in V3.10, kept for compatibility)
@@ -1298,6 +1304,9 @@ class DataLoader:
             "instruments_cached": len(cls._global_cache),
             "memory_mb": round(cls._cache_memory_mb, 1),
             "symbols": list(cls._global_cache.keys()),
+            "tf_cache_size": len(cls._tf_cache),
+            "tf_hits": cls._tf_hits,
+            "tf_misses": cls._tf_misses,
         }
 
     @classmethod
@@ -1306,9 +1315,96 @@ class DataLoader:
         cls._global_cache.clear()
         cls._global_cache_signatures.clear()
         cls._global_cache_provenance.clear()
+        cls._tf_cache.clear()
+        cls._tf_hits = 0
+        cls._tf_misses = 0
         cls._cache_initialized = False
         cls._cache_memory_mb = 0.0
+        from src.backtest.prepared_inputs import clear_prepared_cache
+
+        clear_prepared_cache()
         log.info("cache_cleared")
+
+    @staticmethod
+    def _jsonable_coverage_value(value: Any) -> Any:
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        if hasattr(value, "isoformat"):
+            try:
+                return value.isoformat()
+            except (TypeError, ValueError):
+                return str(value)
+        if isinstance(value, dict):
+            return {str(key): DataLoader._jsonable_coverage_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [DataLoader._jsonable_coverage_value(item) for item in value]
+        return str(value)
+
+    @staticmethod
+    def _coverage_provenance_stamp(frame: pd.DataFrame) -> str:
+        """Stable hash of 1m coverage attrs. Missing keys become an explicit 'none'."""
+        attrs = getattr(frame, "attrs", {}) or {}
+        payload: Dict[str, Any] = {}
+        for key in (
+            "coverage_session_windows",
+            "known_feed_gaps",
+            "known_no_trade_intervals",
+        ):
+            if key not in attrs or attrs[key] is None:
+                payload[key] = "none"
+            else:
+                payload[key] = DataLoader._jsonable_coverage_value(attrs[key])
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _build_tf_cache_key(
+        *,
+        symbol: str,
+        signature: tuple,
+        timeframe: str,
+        resample: bool,
+        selection_eligible: bool,
+        coverage_stamp: str,
+    ) -> tuple:
+        from src.utils import trading_calendar as trading_calendar_mod
+
+        return (
+            symbol,
+            signature,
+            timeframe,
+            bool(resample),
+            trading_calendar_mod.DEFAULT_TRADING_SESSION_CALENDAR_ID,
+            trading_calendar_mod.TRADING_SESSION_CALENDAR_VERSION,
+            trading_calendar_mod.APEX_EARLY_CLOSES_VERSION,
+            bool(selection_eligible),
+            coverage_stamp,
+        )
+
+    @classmethod
+    def _tf_cache_get(cls, key: tuple) -> Optional[pd.DataFrame]:
+        cached = cls._tf_cache.get(key)
+        if cached is None:
+            cls._tf_misses += 1
+            return None
+        cls._tf_cache.move_to_end(key)
+        cls._tf_hits += 1
+        return cached.copy()
+
+    @classmethod
+    def _tf_cache_put(cls, key: tuple, frame: pd.DataFrame) -> pd.DataFrame:
+        stored = frame.copy()
+        cls._tf_cache[key] = stored
+        cls._tf_cache.move_to_end(key)
+        while len(cls._tf_cache) > cls._MAX_TF_CACHE:
+            cls._tf_cache.popitem(last=False)
+        return stored.copy()
+
+    @classmethod
+    def _drop_tf_cache_for_symbol(cls, symbol: str) -> None:
+        stale = [key for key in cls._tf_cache if key and key[0] == symbol]
+        for key in stale:
+            del cls._tf_cache[key]
 
     def get_available_instruments(self) -> List[str]:
         """Return list of instruments with NT data available."""
@@ -1361,6 +1457,10 @@ class DataLoader:
                 DataLoader._global_cache_signatures.pop(base_symbol, None)
                 DataLoader._global_cache_provenance.pop(base_symbol, None)
                 self._source_manifests.pop(base_symbol, None)
+                DataLoader._drop_tf_cache_for_symbol(base_symbol)
+                from src.backtest.prepared_inputs import clear_prepared_cache
+
+                clear_prepared_cache()
             else:
                 df = self._data_cache[base_symbol]
                 df = attach_cme_coverage_provenance(df, base_symbol)
@@ -1676,6 +1776,12 @@ class DataLoader:
 
         # Build result dict
         result: Dict[str, pd.DataFrame] = {}
+        base_symbol = instrument_id.split(".")[0].upper()
+        # Only cache HTF frames against a pinned dataset identity. An invented
+        # empty signature cannot be invalidated later (mismatch requires a
+        # stored signature), so unpinned loads recompute.
+        pinned_signature = DataLoader._global_cache_signatures.get(base_symbol)
+        coverage_stamp = DataLoader._coverage_provenance_stamp(df_1m)
 
         for tf in timeframes:
             if tf == "1m":
@@ -1686,9 +1792,25 @@ class DataLoader:
                 # in DataFrame.attrs so a thin-data verdict is explainable;
                 # direct resample_to_timeframe callers still receive all rows
                 # with their explicit coverage status for diagnostics.
+                tf_key = None
+                if pinned_signature is not None:
+                    tf_key = DataLoader._build_tf_cache_key(
+                        symbol=base_symbol,
+                        signature=pinned_signature,
+                        timeframe=tf,
+                        resample=bool(resample),
+                        selection_eligible=True,
+                        coverage_stamp=coverage_stamp,
+                    )
+                    cached_tf = DataLoader._tf_cache_get(tf_key)
+                    if cached_tf is not None:
+                        result[tf] = cached_tf
+                        continue
+                else:
+                    DataLoader._tf_misses += 1
                 raw_resampled = resample_to_timeframe(df_1m, tf)
-                result[tf] = filter_selection_eligible(raw_resampled)
-                rejected = int(len(raw_resampled) - len(result[tf]))
+                filtered = filter_selection_eligible(raw_resampled)
+                rejected = int(len(raw_resampled) - len(filtered))
                 if rejected:
                     log.warning(
                         "resample_selection_coverage_rejected",
@@ -1697,6 +1819,10 @@ class DataLoader:
                         rejected_bars=rejected,
                         coverage=raw_resampled.attrs.get("coverage_summary", {}),
                     )
+                if tf_key is not None:
+                    result[tf] = DataLoader._tf_cache_put(tf_key, filtered)
+                else:
+                    result[tf] = filtered.copy()
 
         log.info(
             "multi_timeframe_data_loaded",

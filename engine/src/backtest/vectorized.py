@@ -33,6 +33,7 @@ from src.utils.trading_calendar import (
     TRADING_SESSION_REOPEN_HOUR,
     trading_session_dates,
 )
+from src.backtest.prepared_inputs import prepare_backtest_arrays
 
 log = structlog.get_logger()
 
@@ -883,33 +884,18 @@ class VectorizedBacktester:
         if entry_offset_bars < 0:
             raise ValueError("entry_offset_bars must be non-negative")
 
-        # Prepare arrays for speed
-        time_index = _utc_datetime_index(data.index)
-        opens = data["Open"].values.astype(np.float64)
-        highs = data["High"].values.astype(np.float64)
-        lows = data["Low"].values.astype(np.float64)
-        closes = data["Close"].values.astype(np.float64)
-        times = time_index.values
-
-        # Pre-calc volatility for slippage model (Simple 14-period ATR proxy)
-        # TR = max(H-L, |H-Cp|, |L-Cp|)
-        h_l = highs - lows
-        # np.roll would make the first bar compare against the FINAL close,
-        # allowing data at the end of the sample to alter an earlier fill.
-        previous_closes = np.empty_like(closes)
-        if len(previous_closes):
-            previous_closes[0] = closes[0]
-            previous_closes[1:] = closes[:-1]
-        h_cp = np.abs(highs - previous_closes)
-        l_cp = np.abs(lows - previous_closes)
-        tr = np.maximum(h_l, np.maximum(h_cp, l_cp))
-
-        # Rolling mean normalized by price
-        # Using pandas for rolling, then back to numpy
-        vol_series = pd.Series(tr).rolling(window=14, min_periods=1).mean()
-        volatility = (
-            (vol_series / pd.Series(opens)).fillna(0.001).values.astype(np.float64)
+        prepared = prepare_backtest_arrays(
+            data, trading_day_entries=self.trading_day_entries
         )
+        time_index = prepared.time_index
+        opens = prepared.opens
+        highs = prepared.highs
+        lows = prepared.lows
+        closes = prepared.closes
+        times = time_index.values
+        volatility = prepared.volatility
+        is_session_close_arr = prepared.is_session_close_arr
+        entry_block_arr = prepared.entry_block_arr
 
         entry_long = signals["entry_long"].values.astype(np.bool_)
         entry_short = signals["entry_short"].values.astype(np.bool_)
@@ -917,10 +903,6 @@ class VectorizedBacktester:
         # Convert TP/SL to price distance
         tp_dist = float(tp_ticks * self.tick_size)
         sl_dist = float(sl_ticks * self.tick_size)
-
-        is_session_close_arr, entry_block_arr = session_masks(
-            data, trading_day_entries=self.trading_day_entries
-        )
 
         t_prep = time.perf_counter()
 
