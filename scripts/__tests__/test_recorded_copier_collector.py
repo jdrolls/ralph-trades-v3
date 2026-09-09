@@ -55,7 +55,7 @@ def harness(monkeypatch,tmp_path):
 
 def test_real_broker_records_fixed_passive_action_and_releases(harness):
     result=collector.collect(IDENTITY)
-    assert result['verdict']=='recorded_discovery_only'
+    assert result['verdict']=='recorded_diagnostic_sample'
     assert result['authoritative_topology'] is False
     assert harness.events==[('native',IDENTITY),('inspect',IDENTITY)]
     assert harness.lease.status()['state']=='FREE'
@@ -66,7 +66,8 @@ def test_real_broker_records_fixed_passive_action_and_releases(harness):
     assert receipt['passive_structure_sha256']==result['structure_sha256']
     assert receipt['capture_stopped'] and receipt['artifacts_verified']
     assert receipt['passive_target']['process_id']==42
-    assert receipt['passive_result']=='complete'
+    assert receipt['passive_result']=='diagnostic_sample'
+    assert receipt['passive_coverage']=='bounded_prefix'
 
 
 def test_wrong_native_session_fails_before_any_lease_call(harness,monkeypatch):

@@ -93,16 +93,18 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         data = json.loads(raw)
     except (TypeError, ValueError, UnicodeDecodeError):
         raise PassiveInspectionError('validation_schema') from None
-    if (type(data) is not dict or data.get('version') != 2 or data.get('traversal_view') != 'control' or data.get('status') != 'discovery_only'
-            or data.get('authoritative_topology') is not False or data.get('complete') is not True
+    if (type(data) is not dict or data.get('version') != 3 or data.get('traversal_view') != 'control' or data.get('status') != 'diagnostic_sample'
+            or data.get('coverage') != 'bounded_prefix' or data.get('sample_limit') != 128
+            or type(data.get('truncated')) is not bool
+            or data.get('authoritative_topology') is not False or data.get('complete') is not False
             or data.get('process_id') != process_id or data.get('session_id') != session_id
             or data.get('process_start_ticks') != start_ticks or data.get('window_handle') != window_handle):
         raise PassiveInspectionError('validation_identity')
-    if set(data) != {'version', 'traversal_view', 'status', 'authoritative_topology', 'complete', 'process_id',
+    if set(data) != {'version', 'traversal_view', 'coverage', 'sample_limit', 'truncated', 'status', 'authoritative_topology', 'complete', 'process_id',
                      'session_id', 'process_start_ticks', 'window_handle', 'captured_at', 'nodes'}:
         raise PassiveInspectionError('validation_schema')
     nodes = data.get('nodes')
-    if type(nodes) is not list or not 1 <= len(nodes) <= 512:
+    if type(nodes) is not list or not 1 <= len(nodes) <= 128:
         raise PassiveInspectionError('validation_schema')
     for index, node in enumerate(nodes):
         if (type(node) is not dict or node.get('index') != index or node.get('process_id') != process_id
