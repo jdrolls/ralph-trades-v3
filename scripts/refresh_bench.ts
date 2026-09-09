@@ -4131,9 +4131,10 @@ async function enrollCandidateIntoVerifiedFreeSeat(
        WHERE sim_account_id = ${seat}
          AND status IN ('testing', 'graduated')
     ) OR EXISTS (
+      -- #1778 — role-agnostic: an enabled role='live' occupant (in-place STEP 6
+      -- promotion) also occupies this seat. Re-check must agree with the picker.
       SELECT 1 FROM live_strategies
        WHERE sim_account_id = ${seat}
-         AND role = 'bench'
          AND is_enabled = true
     ) AS exists
   `;
@@ -5391,6 +5392,12 @@ async function isLiveOnRealAccount(sql: Sql, winnerId: string): Promise<boolean>
 }
 
 async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
+  // #1778 — seat occupancy is ROLE-AGNOSTIC. The old filter (role = 'bench') made a
+  // seat whose enabled occupant had been promoted in place to role='live' invisible:
+  // STEP 6 promotion keeps the winner's seat, so the next enrollment double-booked a
+  // live trading slot (sids 1105/1204 sharing SimRalph-24 on SI). Any enabled row —
+  // live, bench, or test — owns the seat. The DB-level backstop for every writer is
+  // the execution-slot collision trigger (#1778 migration).
   const rows = await sql<{ id: number }[]>`
     SELECT id FROM sim_accounts
     WHERE role = 'bench'
@@ -5401,8 +5408,7 @@ async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
       )
       AND id NOT IN (
         SELECT sim_account_id FROM live_strategies
-        WHERE role = 'bench'
-          AND is_enabled = true
+        WHERE is_enabled = true
           AND sim_account_id IS NOT NULL
       )
     ORDER BY id
