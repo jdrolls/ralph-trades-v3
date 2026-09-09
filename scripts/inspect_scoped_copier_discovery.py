@@ -106,8 +106,9 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
     rows = data["rows"]
     if type(rows) is not list or len(rows) > 96:
         raise ScopedInspectionError("validation_schema")
+    allowed_row = {"name_token", "state", "class_name", "automation_id", "value_token", "bounds"}
     for row in rows:
-        if type(row) is not dict or "name_token" not in row or "state" not in row:
+        if type(row) is not dict or not allowed_row.issuperset(row) or "name_token" not in row or "state" not in row:
             raise ScopedInspectionError("validation_schema")
         if not isinstance(row["name_token"], str) or not TOKEN.fullmatch(row["name_token"]):
             raise ScopedInspectionError("validation_redaction")
@@ -116,7 +117,7 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         for key in ("class_name", "automation_id"):
             if row.get(key) is not None and (not isinstance(row[key], str) or not SAFE.fullmatch(row[key])):
                 raise ScopedInspectionError("validation_redaction")
-        if "value_token" in row and row["value_token"] is not None and not TOKEN.fullmatch(row["value_token"]):
+        if row.get("value_token") is not None and (not isinstance(row["value_token"], str) or not TOKEN.fullmatch(row["value_token"])):
             raise ScopedInspectionError("validation_redaction")
         _bounds(row.get("bounds"))
     return data

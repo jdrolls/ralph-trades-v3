@@ -21,9 +21,17 @@ EXTRA_SOURCE_FILES = (
 )
 
 
+def _as_passive(exc: scoped.ScopedInspectionError):
+    """Keep scoped failures on the recorder's fixed classification path."""
+    raise recorder.inspector.PassiveInspectionError(exc.code) from None
+
+
 def inspect(identity):
-    raw = scoped.read_child(*identity)
-    data = scoped.validate(raw, *identity)
+    try:
+        raw = scoped.read_child(*identity)
+        data = scoped.validate(raw, *identity)
+    except scoped.ScopedInspectionError as exc:
+        _as_passive(exc)
     try:
         captured = datetime.fromisoformat(data["captured_at"].replace("Z", "+00:00"))
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -35,7 +43,10 @@ def inspect(identity):
 
 
 def focus(identity):
-    scoped.focus_verified_window(identity[3], identity[0])
+    try:
+        scoped.focus_verified_window(identity[3], identity[0])
+    except scoped.ScopedInspectionError as exc:
+        _as_passive(exc)
 
 
 def collect(identity):

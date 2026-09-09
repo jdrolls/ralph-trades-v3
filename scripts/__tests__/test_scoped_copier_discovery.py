@@ -78,3 +78,21 @@ def test_focus_rejects_non_windows_without_touching_a_window(monkeypatch):
     monkeypatch.setattr(scoped.os, "name", "posix")
     with pytest.raises(scoped.ScopedInspectionError, match="focus_unavailable"):
         scoped.focus_verified_window(IDENTITY[3], IDENTITY[0])
+
+
+def test_rejects_unknown_row_keys():
+    with pytest.raises(scoped.ScopedInspectionError, match="validation_schema"):
+        scoped.validate(payload(rows=[{"name_token": "c" * 64, "state": "ON",
+                                       "class_name": "Text", "automation_id": None,
+                                       "value_token": None, "bounds": None,
+                                       "patterns": ["Invoke"]}]), *IDENTITY)
+
+
+def test_recorded_inspect_maps_scoped_failures_onto_passive_codes(monkeypatch):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ninjatrader-console"))
+    import collect_scoped_copier_discovery as recorded
+    import inspect_copier_structure as inspector
+    monkeypatch.setattr(scoped, "read_child", lambda *a: (_ for _ in ()).throw(
+        scoped.ScopedInspectionError("child_timeout")))
+    with pytest.raises(inspector.PassiveInspectionError, match="child_timeout"):
+        recorded.inspect(IDENTITY)
