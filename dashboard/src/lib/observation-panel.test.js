@@ -5,6 +5,7 @@ import {
   beginAttempt,
   classify,
   initialPanel,
+  panelFromQuery,
   withTimeout,
 } from './observation-panel';
 
@@ -77,5 +78,48 @@ describe('observation-panel', () => {
     const panel = applyFailure(initialPanel(), 'API Error: 500', 9);
     expect(panel.lastAttemptAt).toBe(9);
     expect(classify(panel)).toBe('failed');
+  });
+
+  test('panelFromQuery success replaces items and records lastSuccessAt from dataUpdatedAt', () => {
+    const panel = panelFromQuery({
+      data: [{ id: 1 }],
+      error: null,
+      isFetching: false,
+      dataUpdatedAt: 42,
+      errorUpdatedAt: 0,
+    }, 100);
+    expect(classify(panel)).toBe('populated');
+    expect(panel.items).toEqual([{ id: 1 }]);
+    expect(panel.lastSuccessAt).toBe(42);
+    expect(panel.lastError).toBeNull();
+    expect(panel.inFlight).toBe(false);
+  });
+
+  test('panelFromQuery error never clears prior items', () => {
+    const panel = panelFromQuery({
+      data: [{ id: 7 }],
+      error: new Error('API Error: 500'),
+      isFetching: false,
+      dataUpdatedAt: 2,
+      errorUpdatedAt: 4,
+    }, 9);
+    expect(classify(panel)).toBe('stale');
+    expect(panel.items).toEqual([{ id: 7 }]);
+    expect(panel.lastSuccessAt).toBe(2);
+    expect(panel.lastError).toBe('API Error: 500');
+    expect(panel.lastAttemptAt).toBe(4);
+  });
+
+  test('panelFromQuery inFlight uses now for lastAttemptAt', () => {
+    const panel = panelFromQuery({
+      data: [{ id: 1 }],
+      error: null,
+      isFetching: true,
+      dataUpdatedAt: 2,
+      errorUpdatedAt: 0,
+    }, 99);
+    expect(panel.inFlight).toBe(true);
+    expect(panel.lastAttemptAt).toBe(99);
+    expect(panel.items).toEqual([{ id: 1 }]);
   });
 });

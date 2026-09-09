@@ -2,6 +2,7 @@ import './globals.css'
 import type { Metadata, Viewport } from 'next'
 import Navigation from '@/components/Navigation'
 import Footer from '@/components/Footer'
+import { Providers } from './providers'
 
 export const metadata: Metadata = {
   title: 'Ralph Trades',
@@ -22,11 +23,13 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="min-h-screen bg-ralph-bg text-ralph-text">
-        <Navigation />
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          {children}
-        </main>
-        <Footer />
+        <Providers>
+          <Navigation />
+          <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+            {children}
+          </main>
+          <Footer />
+        </Providers>
       </body>
     </html>
   )

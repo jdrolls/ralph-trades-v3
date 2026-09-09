@@ -8,7 +8,8 @@ import { parseApiError } from './api-error';
 // This works both locally (via rewrite to localhost:4000) and via Cloudflare tunnel
 const API_URL = '';
 
-async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
+export async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  // AbortError must propagate as-is — do not convert cancelled reads into parseApiError.
   const res = await fetch(`${API_URL}${endpoint}`, {
     ...options,
     headers: {
@@ -23,6 +24,24 @@ async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> 
   }
 
   return res.json();
+}
+
+export interface EngineStatus {
+  running: boolean;
+  current_task?: string | null;
+  last_update?: string | null;
+}
+
+function parseEngineStatus(data: unknown): EngineStatus {
+  if (!data || typeof data !== 'object' || typeof (data as { running?: unknown }).running !== 'boolean') {
+    throw new Error('Invalid engine status response');
+  }
+  const status = data as Partial<EngineStatus>;
+  return {
+    running: status.running as boolean,
+    current_task: typeof status.current_task === 'string' ? status.current_task : status.current_task === null ? null : undefined,
+    last_update: typeof status.last_update === 'string' ? status.last_update : status.last_update === null ? null : undefined,
+  };
 }
 
 // Types
@@ -687,8 +706,10 @@ export interface HomeToday {
 // API Functions
 export const api = {
   stats: () => fetchAPI<Stats>('/api/stats'),
-  statsEnhanced: () => fetchAPI<EnhancedStats>('/api/stats/enhanced'),
-  homeToday: () => fetchAPI<HomeToday>('/api/home/today'),
+  statsEnhanced: (init?: RequestInit) => fetchAPI<EnhancedStats>('/api/stats/enhanced', init),
+  homeToday: (init?: RequestInit) => fetchAPI<HomeToday>('/api/home/today', init),
+  engineStatus: async (init?: RequestInit) =>
+    parseEngineStatus(await fetchAPI<unknown>('/api/engine/status', init)),
   
   runs: (params?: { limit?: number; offset?: number; strategy?: string; instrument?: string }) => {
     const searchParams = new URLSearchParams();
@@ -774,19 +795,19 @@ export const api = {
   },
 
   // V3.4.2 Learning endpoints (V3.4.5: Enhanced with time filter support)
-  scoreDistribution: (period: '7d' | '30d' | '90d' | 'all' | undefined, mode: 'eval' | 'pa', metricVersion?: string) => {
+  scoreDistribution: (period: '7d' | '30d' | '90d' | 'all' | undefined, mode: 'eval' | 'pa', metricVersion?: string, init?: RequestInit) => {
     const searchParams = new URLSearchParams();
     if (period) searchParams.set('period', period);
     searchParams.set('mode', mode);
     if (metricVersion) searchParams.set('metric_version', metricVersion);
-    return fetchAPI<ScoreDistributionResponse>(`/api/learning/score-distribution?${searchParams}`);
+    return fetchAPI<ScoreDistributionResponse>(`/api/learning/score-distribution?${searchParams}`, init);
   },
   regimePerformance: (mode: 'eval' | 'pa') =>
     fetchAPI<RegimePerformanceResponse>(`/api/learning/regime-performance?mode=${mode}`),
-  activity: (limit = 20, mode?: 'eval' | 'pa') => {
+  activity: (limit = 20, mode?: 'eval' | 'pa', init?: RequestInit) => {
     const searchParams = new URLSearchParams({ limit: String(limit) });
     if (mode) searchParams.set('mode', mode);
-    return fetchAPI<ActivityItem[]>(`/api/learning/activity?${searchParams}`);
+    return fetchAPI<ActivityItem[]>(`/api/learning/activity?${searchParams}`, init);
   },
   
   // Heatmaps
@@ -875,18 +896,18 @@ export const api = {
   // box-aware governor on ralph-discovery owns allocation now.
 
   // V4.0: Live Trading
-  liveStatus: () => fetchAPI<LiveStatus>('/api/live/status'),
+  liveStatus: (init?: RequestInit) => fetchAPI<LiveStatus>('/api/live/status', init),
   liveStrategies: () => fetchAPI<LiveStrategyEntry[]>('/api/live/strategies'),
   liveWinnerScoreHistory: (winnerId: string) =>
     fetchAPI<WinnerScoreHistoryEntry[]>(`/api/live/winners/${winnerId}/score-history`),
-  livePositions: () => fetchAPI<LivePosition[]>('/api/live/positions'),
-  liveOrders: (limit = 50, strategyId?: number) => {
+  livePositions: (init?: RequestInit) => fetchAPI<LivePosition[]>('/api/live/positions', init),
+  liveOrders: (limit = 50, strategyId?: number, init?: RequestInit) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (strategyId) params.set('strategy_id', String(strategyId));
-    return fetchAPI<LiveOrderEntry[]>(`/api/live/orders?${params}`);
+    return fetchAPI<LiveOrderEntry[]>(`/api/live/orders?${params}`, init);
   },
   liveAccounts: () => fetchAPI<SimAccountEntry[]>('/api/live/accounts'),
-  liveStrategyDetail: (id: number) => fetchAPI<StrategyDetailResponse>(`/api/live/strategies/${id}/stats`),
+  liveStrategyDetail: (id: number, init?: RequestInit) => fetchAPI<StrategyDetailResponse>(`/api/live/strategies/${id}/stats`, init),
   livePnl: () => fetchAPI<LivePnlSummary>('/api/live/pnl'),
   liveWinnersAvailable: () => fetchAPI<AvailableWinner[]>('/api/live/winners-available'),
   liveEnableStrategy: (winnerId: string, config: EnableStrategyConfig) =>
@@ -912,12 +933,12 @@ export const api = {
   performanceDegraded: () => fetchAPI<DegradedWinner[]>('/api/performance/degraded'),
 
   // Prop Farm Tracking
-  propFarmAccounts: (params?: { status?: string; firm?: string }) => {
+  propFarmAccounts: (params?: { status?: string; firm?: string }, init?: RequestInit) => {
     const searchParams = new URLSearchParams();
     if (params?.status) searchParams.set('status', params.status);
     if (params?.firm) searchParams.set('firm', params.firm);
     const qs = searchParams.toString();
-    return fetchAPI<PropFarmAccount[]>(`/api/prop-farm/accounts${qs ? `?${qs}` : ''}`);
+    return fetchAPI<PropFarmAccount[]>(`/api/prop-farm/accounts${qs ? `?${qs}` : ''}`, init);
   },
   propFarmCreateAccount: (data: Partial<PropFarmAccount>) =>
     fetchAPI<PropFarmAccount>('/api/prop-farm/accounts', {
@@ -935,15 +956,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ current_balance: currentBalance }),
     }),
-  propFarmSummary: () => fetchAPI<PropFarmSummary>('/api/prop-farm/summary'),
-  propFarmPayouts: () => fetchAPI<PropFarmPayout[]>('/api/prop-farm/payouts'),
-  propFarmPayoutEligibility: () => fetchAPI<PayoutEligibility[]>('/api/prop-farm/payout-eligibility'),
+  propFarmSummary: (init?: RequestInit) => fetchAPI<PropFarmSummary>('/api/prop-farm/summary', init),
+  propFarmPayouts: (init?: RequestInit) => fetchAPI<PropFarmPayout[]>('/api/prop-farm/payouts', init),
+  propFarmPayoutEligibility: (init?: RequestInit) => fetchAPI<PayoutEligibility[]>('/api/prop-farm/payout-eligibility', init),
   propFarmCreatePayout: (data: { account_id: number; amount: number; payout_date: string; processing_days?: number; notes?: string }) =>
     fetchAPI<PropFarmPayout>('/api/prop-farm/payouts', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  propFarmDecisions: () => fetchAPI<PropFarmDecision[]>('/api/prop-farm/decisions'),
+  propFarmDecisions: (init?: RequestInit) => fetchAPI<PropFarmDecision[]>('/api/prop-farm/decisions', init),
   propFarmCreateDecision: (data: Partial<PropFarmDecision>) =>
     fetchAPI<PropFarmDecision>('/api/prop-farm/decisions', {
       method: 'POST',

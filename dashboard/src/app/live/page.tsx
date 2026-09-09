@@ -1,9 +1,11 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { api, LiveStatus } from '@/lib/api';
 import { AccountHealthCell } from '@/components/AccountHealthCell';
+import { POLL_POSITIONS_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 function StatCard({ label, value, subValue, color }: { label: string; value: string | number; subValue?: string; color?: string }) {
   return (
@@ -34,27 +36,15 @@ function pctToTpColor(pct: number): string {
 }
 
 export default function LiveOverview() {
-  const [status, setStatus] = useState<LiveStatus | null>(null);
-  const [loading, setLoading] = useState(true);
+  const statusQuery = useQuery({
+    queryKey: queryKeys.liveStatus,
+    queryFn: ({ signal }) => api.liveStatus({ signal }),
+    refetchInterval: POLL_POSITIONS_MS,
+    refetchIntervalInBackground: false,
+  });
+  const status: LiveStatus | undefined = statusQuery.data;
 
-  const fetchStatus = useCallback(async () => {
-    try {
-      const data = await api.liveStatus();
-      setStatus(data);
-    } catch (error) {
-      console.error('Failed to fetch live status:', error);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchStatus();
-    const interval = setInterval(fetchStatus, 5000); // Poll every 5s
-    return () => clearInterval(interval);
-  }, [fetchStatus]);
-
-  if (loading) {
+  if (statusQuery.isPending && !status) {
     return <div className="text-ralph-muted">Loading live trading status...</div>;
   }
 

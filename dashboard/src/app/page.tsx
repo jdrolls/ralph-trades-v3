@@ -1,14 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import TodayCard from '@/components/TodayCard';
-
-type EngineStatus = {
-  running: boolean;
-  current_task: string | null;
-  last_update: string | null;
-};
+import { api } from '@/lib/api';
+import { POLL_ACCOUNT_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 function relativeTime(value: string | null): string {
   if (!value) return '—';
@@ -22,34 +19,13 @@ function relativeTime(value: string | null): string {
 }
 
 export default function HomePage() {
-  const [engine, setEngine] = useState<EngineStatus | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const response = await fetch('/api/engine/status');
-        const data: unknown = await response.json();
-        if (!response.ok || !data || typeof data !== 'object') throw new Error('Invalid engine status');
-        const status = data as Partial<EngineStatus>;
-        if (typeof status.running !== 'boolean') throw new Error('Invalid engine status');
-        if (!cancelled) setEngine({
-          running: status.running,
-          current_task: typeof status.current_task === 'string' ? status.current_task : null,
-          last_update: typeof status.last_update === 'string' ? status.last_update : null,
-        });
-      } catch (error) {
-        console.error('Failed to load engine status:', error);
-      }
-    };
-
-    load();
-    const interval = setInterval(load, 30_000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, []);
+  const engineQuery = useQuery({
+    queryKey: queryKeys.engineStatus,
+    queryFn: ({ signal }) => api.engineStatus({ signal }),
+    refetchInterval: POLL_ACCOUNT_MS,
+    refetchIntervalInBackground: false,
+  });
+  const engine = engineQuery.data ?? null;
 
   const groups = [
     { title: 'Backtesting', href: '/discovery', subtitle: 'Discovery engine, leaderboard, learning' },

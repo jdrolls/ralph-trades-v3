@@ -1,10 +1,13 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 import Link from 'next/link';
+import { useQuery } from '@tanstack/react-query';
 import { api, EnhancedStats, ActivityItem } from '@/lib/api';
 import ScoreHistogram from '@/components/ScoreHistogram';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
+import { POLL_ACCOUNT_MS, POLL_RESEARCH_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 function StatCard({ label, value, subValue }: { label: string; value: string | number; subValue?: string }) {
   return (
@@ -48,12 +51,33 @@ function TierCard({ label, count, total, tone, hint }: {
 }
 
 export default function Overview() {
-  const [stats, setStats] = useState<EnhancedStats | null>(null);
-  const [activity, setActivity] = useState<ActivityItem[]>([]);
-  const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string }>({ running: false });
-  const [loading, setLoading] = useState(true);
   const [histogramPeriod, setHistogramPeriod] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
   const [histogramMode, setHistogramMode] = useState<'eval' | 'pa'>('eval');
+
+  const statsQuery = useQuery({
+    queryKey: queryKeys.statsEnhanced,
+    queryFn: ({ signal }) => api.statsEnhanced({ signal }),
+    refetchInterval: POLL_RESEARCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const activityQuery = useQuery({
+    queryKey: queryKeys.activity(10),
+    queryFn: ({ signal }) => api.activity(10, undefined, { signal }),
+    refetchInterval: POLL_RESEARCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const engineQuery = useQuery({
+    queryKey: queryKeys.engineStatus,
+    queryFn: ({ signal }) => api.engineStatus({ signal }),
+    refetchInterval: POLL_ACCOUNT_MS,
+    refetchIntervalInBackground: false,
+  });
+  const distributionQuery = useQuery({
+    queryKey: [...queryKeys.scoreDistribution(histogramPeriod), histogramMode],
+    queryFn: ({ signal }) => api.scoreDistribution(histogramPeriod, histogramMode, undefined, { signal }),
+    refetchInterval: POLL_RESEARCH_MS,
+    refetchIntervalInBackground: false,
+  });
 
   const applyDistribution = useCallback((
     previous: EnhancedStats,
@@ -83,40 +107,14 @@ export default function Overview() {
     setHistogramMode(mode);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    async function loadData() {
-      try {
-        const results = await Promise.allSettled([
-          api.statsEnhanced(),
-          api.activity(10),
-          fetch('/api/engine/status').then((response) => response.json()),
-          api.scoreDistribution(histogramPeriod, histogramMode),
-        ]);
-        if (cancelled) return;
-        if (results[0].status === 'fulfilled') {
-          const enhancedStats = results[0].value;
-          if (results[3].status === 'fulfilled') {
-            setStats(applyDistribution(enhancedStats, results[3].value));
-          } else {
-            setStats(enhancedStats);
-          }
-        }
-        if (results[1].status === 'fulfilled') setActivity(results[1].value);
-        if (results[2].status === 'fulfilled') setEngineStatus(results[2].value);
-      } catch (error) {
-        console.error('Failed to load data:', error);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    loadData();
-    const interval = setInterval(loadData, 5000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [histogramPeriod, histogramMode, applyDistribution]);
+  const stats: EnhancedStats | null = statsQuery.data
+    ? (distributionQuery.data
+      ? applyDistribution(statsQuery.data, distributionQuery.data)
+      : statsQuery.data)
+    : null;
+  const activity: ActivityItem[] = activityQuery.data ?? [];
+  const engineStatus = engineQuery.data ?? { running: false };
+  const loading = statsQuery.isPending && !statsQuery.data;
 
   if (loading) {
     return <div className="flex items-center justify-center h-64"><div className="text-ralph-muted">Loading...</div></div>;

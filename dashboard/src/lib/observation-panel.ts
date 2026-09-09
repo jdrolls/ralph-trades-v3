@@ -62,6 +62,37 @@ export function classify<T>(panel: ObservationPanel<T>): PanelStatus {
   return panel.items.length === 0 ? 'empty' : 'populated';
 }
 
+/** Map a TanStack Query observer snapshot onto #1699 ObservationPanel semantics. */
+export function panelFromQuery<T>(
+  query: {
+    data: T[] | undefined;
+    error: unknown;
+    isFetching: boolean;
+    dataUpdatedAt: number;
+    errorUpdatedAt: number;
+  },
+  now: number = Date.now(),
+): ObservationPanel<T> {
+  const hasData = query.data !== undefined;
+  const lastSuccessAt = hasData ? query.dataUpdatedAt : null;
+  const lastAttemptAt = query.isFetching
+    ? now
+    : Math.max(query.dataUpdatedAt, query.errorUpdatedAt) || null;
+  return {
+    items: hasData ? query.data! : null,
+    lastSuccessAt,
+    lastAttemptAt,
+    lastError: errorMessage(query.error),
+    inFlight: query.isFetching,
+  };
+}
+
+function errorMessage(error: unknown): string | null {
+  if (error == null) return null;
+  if (error instanceof Error && error.message) return error.message;
+  return String(error);
+}
+
 export function withTimeout<T>(
   promise: Promise<T>,
   ms: number,

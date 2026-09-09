@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -10,6 +10,8 @@ import {
   BacktestTrade,
   AccountHistoryEntry,
 } from '@/lib/api';
+import { POLL_POSITIONS_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 import {
   TradeHistoryTable as SharedTradeHistoryTable,
   TradeHistoryRow,
@@ -163,30 +165,22 @@ function AccountHistory({ entries, accountName }: { entries: AccountHistoryEntry
 export default function StrategyDetailPage() {
   const params = useParams();
   const id = Number(params.id);
+  const idValid = Number.isFinite(id);
 
-  const [detail, setDetail] = useState<StrategyDetailResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const detailQuery = useQuery({
+    queryKey: queryKeys.liveStrategyDetail(id),
+    queryFn: ({ signal }) => api.liveStrategyDetail(id, { signal }),
+    refetchInterval: POLL_POSITIONS_MS,
+    refetchIntervalInBackground: false,
+    enabled: idValid,
+  });
+  const detail: StrategyDetailResponse | undefined = detailQuery.data;
+  const error = detailQuery.error ? String(detailQuery.error) : null;
 
-  const fetchData = useCallback(async () => {
-    try {
-      const d = await api.liveStrategyDetail(id);
-      setDetail(d);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [id]);
-
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 5000);
-    return () => clearInterval(interval);
-  }, [fetchData]);
-
-  if (loading) return <div className="text-ralph-muted">Loading strategy details...</div>;
-  if (error || !detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
+  if (!idValid) return <div className="text-red-400">Failed to load strategy: invalid id</div>;
+  if (detailQuery.isPending && !detail) return <div className="text-ralph-muted">Loading strategy details...</div>;
+  if (error && !detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
+  if (!detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
 
   const { strategy, backtest_meta, account_history } = detail;
   // Ensure all stats are numbers (PostgreSQL DECIMAL comes as strings)

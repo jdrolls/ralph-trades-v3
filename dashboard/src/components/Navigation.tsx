@@ -3,6 +3,10 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '@/lib/api';
+import { POLL_ACCOUNT_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 type NavLink = { name: string; href: string };
 type NavGroup = { name: string; links: NavLink[] };
@@ -26,27 +30,16 @@ function isLinkActive(pathname: string, href: string) {
 
 export default function Navigation() {
   const pathname = usePathname();
-  const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string; last_update?: string | null }>({ running: false });
+  const engineQuery = useQuery({
+    queryKey: queryKeys.engineStatus,
+    queryFn: ({ signal }) => api.engineStatus({ signal }),
+    refetchInterval: POLL_ACCOUNT_MS,
+    refetchIntervalInBackground: false,
+  });
+  const engineStatus = engineQuery.data ?? { running: false };
   const [menuOpen, setMenuOpen] = useState(false);
   const [openGroup, setOpenGroup] = useState<string | null>(null);
   const desktopNavRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const checkStatus = async () => {
-      try {
-        const response = await fetch('/api/engine/status');
-        if (!response.ok) throw new Error(`Engine status request failed: ${response.status}`);
-        const data: unknown = await response.json();
-        if (!data || typeof data !== 'object' || typeof (data as { running?: unknown }).running !== 'boolean') throw new Error('Invalid engine status response');
-        setEngineStatus(data as { running: boolean; current_task?: string; last_update?: string | null });
-      } catch (error) {
-        console.error('Failed to check engine status:', error);
-      }
-    };
-    checkStatus();
-    const interval = setInterval(checkStatus, 30_000);
-    return () => clearInterval(interval);
-  }, []);
 
   useEffect(() => {
     setMenuOpen(false);
