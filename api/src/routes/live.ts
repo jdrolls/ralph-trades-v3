@@ -863,10 +863,12 @@ router.patch('/api/live/strategies/:id', async (c) => {
 // GET /api/live/positions - Current open positions
 router.get('/api/live/positions', async (c) => {
   const positions = await sql`
-    SELECT lp.*, ls.id as strategy_id, w.name as winner_name, w.strategy_type_id
+    SELECT lp.*, ls.id as strategy_id, w.name as winner_name, w.strategy_type_id,
+           i.tick_size, i.family as instrument_family
     FROM live_positions lp
     JOIN live_strategies ls ON ls.id = lp.live_strategy_id
     JOIN winners w ON w.id = ls.winner_id
+    LEFT JOIN instruments i ON i.id = w.instrument_id
     WHERE lp.closed_at IS NULL
     ORDER BY lp.opened_at DESC
   `;
@@ -902,6 +904,7 @@ router.get('/api/live/orders', async (c) => {
     SELECT lo.*, w.name as winner_name, w.strategy_type_id,
            w.parameters->>'tp_ticks' as tp_ticks,
            w.parameters->>'sl_ticks' as sl_ticks,
+           i.tick_size, i.family as instrument_family,
            (SELECT lp.realized_pnl FROM live_positions lp
             WHERE lp.live_strategy_id = lo.live_strategy_id
             AND lp.opened_at BETWEEN lo.created_at - interval '10 seconds' AND lo.created_at + interval '120 seconds'
@@ -915,6 +918,7 @@ router.get('/api/live/orders', async (c) => {
     FROM live_orders lo
     JOIN live_strategies ls ON ls.id = lo.live_strategy_id
     JOIN winners w ON w.id = ls.winner_id
+    LEFT JOIN instruments i ON i.id = w.instrument_id
     ${hasStrategyFilter ? sql`WHERE lo.live_strategy_id = ${strategyId}` : sql``}
     ORDER BY lo.created_at DESC LIMIT ${Number.isFinite(limit) ? limit : 50}
   `;

@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { LiveOrderEntry, LivePosition } from '@/lib/api';
 import { ObservationPanel, classify } from '@/lib/observation-panel';
+import { formatInstrumentPrice, formatUsdPnl } from '@/lib/formatInstrumentPrice';
 
 function formatClock(ms: number | null): string {
   if (ms == null) return '—';
@@ -51,11 +52,11 @@ function PositionsTable({ positions }: { positions: LivePosition[] }) {
                 {p.quantity > 0 ? `+${p.quantity}` : p.quantity}
               </span>
             </td>
-            <td className="px-4 py-2 text-right font-mono">{p.avg_entry_price != null ? Number(p.avg_entry_price).toFixed(2) : '—'}</td>
-            <td className="px-4 py-2 text-right font-mono">{p.current_price != null ? Number(p.current_price).toFixed(2) : '—'}</td>
+            <td className="px-4 py-2 text-right font-mono">{formatInstrumentPrice(p.avg_entry_price, p.tick_size, p.instrument_family)}</td>
+            <td className="px-4 py-2 text-right font-mono">{formatInstrumentPrice(p.current_price, p.tick_size, p.instrument_family)}</td>
             <td className="px-4 py-2 text-right font-mono">
               <span className={Number(p.unrealized_pnl || 0) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
-                ${Number(p.unrealized_pnl || 0).toFixed(2)}
+                {formatUsdPnl(p.unrealized_pnl)}
               </span>
             </td>
             <td className="px-4 py-2 text-ralph-muted text-xs">
@@ -98,15 +99,15 @@ function OrdersTable({ orders }: { orders: LiveOrderEntry[] }) {
                 </span>
               </td>
               <td className="px-4 py-2 text-right font-mono">{o.quantity}</td>
-              <td className="px-4 py-2 text-right font-mono">{o.avg_fill_price ? Number(o.avg_fill_price).toFixed(2) : '—'}</td>
-              <td className="px-4 py-2 text-right font-mono">{o.exit_price ? Number(o.exit_price).toFixed(2) : '—'}</td>
+              <td className="px-4 py-2 text-right font-mono">{formatInstrumentPrice(o.avg_fill_price, o.tick_size, o.instrument_family)}</td>
+              <td className="px-4 py-2 text-right font-mono">{formatInstrumentPrice(o.exit_price, o.tick_size, o.instrument_family)}</td>
               <td className="px-4 py-2 text-center font-mono text-ralph-muted text-xs">
                 {o.tp_ticks || o.sl_ticks ? `${o.tp_ticks || '—'}/${o.sl_ticks || '—'}` : '—'}
               </td>
               <td className="px-4 py-2 text-right font-mono">
                 {o.trade_pnl != null ? (
                   <span className={Number(o.trade_pnl) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
-                    {Number(o.trade_pnl) >= 0 ? '+' : ''}${Number(o.trade_pnl).toFixed(2)}
+                    {formatUsdPnl(o.trade_pnl, { sign: 'always' })}
                   </span>
                 ) : '—'}
               </td>

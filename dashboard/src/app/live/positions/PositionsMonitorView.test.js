@@ -20,6 +20,8 @@ const position = {
   winner_name: 'orb-mnq-rth',
   strategy_type_id: 'orb',
   opened_at: '2026-09-09T14:00:00Z',
+  tick_size: 0.25,
+  instrument_family: 'indices',
 };
 
 const order = {
@@ -43,6 +45,8 @@ const order = {
   strategy_type_id: 'orb',
   created_at: '2026-09-09T14:00:00Z',
   filled_at: '2026-09-09T14:00:01Z',
+  tick_size: 0.25,
+  instrument_family: 'indices',
 };
 
 const render = (positions, orders) =>
@@ -113,5 +117,80 @@ describe('PositionsMonitorView observation states', () => {
     const html = render(failedPositions, emptyOrders);
     expect(html).toContain('Positions unavailable');
     expect(html).not.toContain('No open positions');
+  });
+});
+
+// ── #1701 Price formatting ────────────────────────────────────────────────
+
+const currencyPos = {
+  ...position,
+  contract_symbol: '6E',
+  avg_entry_price: 1.07505,
+  current_price: 1.07555,
+  tick_size: 0.00005,
+  instrument_family: 'currencies',
+  unrealized_pnl: 20.5,
+};
+
+const nullPricePos = {
+  ...position,
+  contract_symbol: '6E',
+  avg_entry_price: 1.07505,
+  current_price: null,
+  tick_size: 0.00005,
+  instrument_family: 'currencies',
+  unrealized_pnl: 20.5,
+};
+
+const ratesPos = {
+  ...position,
+  contract_symbol: 'ZN',
+  avg_entry_price: 110.0,
+  current_price: 110.015625,
+  tick_size: 0.015625,
+  instrument_family: 'rates',
+  unrealized_pnl: 20.5,
+};
+
+describe('PositionsMonitorView #1701 price formatting', () => {
+  test('currency position shows tick-distinct prices and 2-dec PnL', () => {
+    const panel = applySuccess(beginAttempt(initialPanel(), 1), [currencyPos], 2);
+    const html = render(panel, emptyOrders);
+    // 1.07505 and 1.07555 both appear — collapsed to "1.08" would fail
+    expect(html).toContain('1.07505');
+    expect(html).toContain('1.07555');
+    // Unrealized PnL stays 2-decimal dollars
+    expect(html).toContain('$20.50');
+    // Not a single "1.08" for both
+    expect(html.match(/1\.08/g)?.length ?? 0).toBeLessThanOrEqual(1);
+  });
+
+  test('null current_price renders em dash', () => {
+    const panel = applySuccess(beginAttempt(initialPanel(), 1), [nullPricePos], 2);
+    const html = render(panel, emptyOrders);
+    expect(html).toContain('1.07505');
+    expect(html).toContain('—');
+    // Should not render 0 for null price
+    expect(html).not.toContain('$0.00');
+  });
+
+  test('rates position renders 32nds apostrophe form, not toFixed(2)', () => {
+    const panel = applySuccess(beginAttempt(initialPanel(), 1), [ratesPos], 2);
+    const html = render(panel, emptyOrders);
+    // 32nds notation has apostrophe (React SSR escapes ' as &#x27;)
+    expect(html).toMatch(/110(?:'|&#x27;)000/);
+    expect(html).toMatch(/110(?:'|&#x27;)005/);
+    // Not vanilla toFixed(2)
+    expect(html).not.toContain('110.00');
+  });
+
+  test('existing MNQ populated test still passes with tick metadata', () => {
+    const panel = applySuccess(beginAttempt(initialPanel(), 1), [position], 2);
+    const html = render(panel, populatedOrders);
+    expect(html).toContain('orb-mnq-rth');
+    expect(html).toContain('+1');
+    // Tick 0.25 → 2 dp prices
+    expect(html).toContain('21000.25');
+    expect(html).toContain('21010.50');
   });
 });

@@ -1092,6 +1092,9 @@ export interface LivePosition {
   winner_name: string;
   strategy_type_id: string;
   opened_at: string;
+  /** @since #1701 — tick metadata for price formatting. Null when instrument row missing. */
+  tick_size: number | null;
+  instrument_family: string | null;
 }
 
 export interface LiveOrderEntry {
@@ -1115,6 +1118,9 @@ export interface LiveOrderEntry {
   strategy_type_id: string;
   created_at: string;
   filled_at: string | null;
+  /** @since #1701 — tick metadata for price formatting. Null when instrument row missing. */
+  tick_size: number | null;
+  instrument_family: string | null;
 }
 
 export interface SimAccountEntry {
