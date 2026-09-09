@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
@@ -187,12 +187,11 @@ export default function StrategyDetailPage() {
   // #1703: slow historical payload — react-query with signal cancellation (#1822
   // pattern); fetched on mount / page change + a slow refetch cadence, never on
   // the 5s poll. keepPreviousData keeps the current page visible while paging.
-  const [historyOffset, setHistoryOffset] = useState(0);
-  // Cross-id guard: historyOffset must never leak between strategies (same page
-  // component instance re-renders on param change).
-  useEffect(() => {
-    setHistoryOffset(0);
-  }, [id]);
+  // Pagination cursor bound to the strategy id: navigating to a different
+  // strategy always starts at offset 0 on the FIRST render (no post-paint
+  // effect pass with a stale offset in the queryKey).
+  const [historyCursor, setHistoryCursor] = useState({ id, offset: 0 });
+  const historyOffset = historyCursor.id === id ? historyCursor.offset : 0;
   const historyQuery = useQuery({
     queryKey: queryKeys.liveStrategyHistory(id, historyOffset),
     queryFn: ({ signal }) =>
@@ -423,7 +422,7 @@ export default function StrategyDetailPage() {
               className="px-2 py-1 rounded border border-ralph-border hover:bg-ralph-bg disabled:opacity-40 disabled:cursor-not-allowed"
               disabled={historyLoading || history.pagination.offset === 0}
               onClick={() => {
-                setHistoryOffset(Math.max(0, history.pagination.offset - history.pagination.limit));
+                setHistoryCursor({ id, offset: Math.max(0, history.pagination.offset - history.pagination.limit) });
               }}
             >
               &larr; Prev
@@ -432,7 +431,7 @@ export default function StrategyDetailPage() {
               className="px-2 py-1 rounded border border-ralph-border hover:bg-ralph-bg disabled:opacity-40 disabled:cursor-not-allowed"
               disabled={historyLoading || !history.pagination.has_more}
               onClick={() => {
-                setHistoryOffset(history.pagination.offset + history.pagination.limit);
+                setHistoryCursor({ id, offset: history.pagination.offset + history.pagination.limit });
               }}
             >
               Next &rarr;
