@@ -155,8 +155,9 @@ function TargetTable({ targets }: { targets: Target[] }) {
   </div>;
 }
 
-export default async function CampaignPage({ searchParams }: { searchParams: SearchParams }) {
-  const rawPage = Array.isArray(searchParams.page) ? searchParams.page[0] : searchParams.page;
+export default async function CampaignPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
+  const resolved = await searchParams;
+  const rawPage = Array.isArray(resolved.page) ? resolved.page[0] : resolved.page;
   const page = Math.max(1, Number.parseInt(rawPage || '1', 10) || 1);
   let campaign: Campaign;
   try {

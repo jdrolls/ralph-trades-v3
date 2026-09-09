@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "exceptions": [
+    {
+      "ecosystem": "pypi",
+      "package": "python-dotenv",
+      "ids": ["GHSA-mf9w-mj56-hr94", "PYSEC-2026-2270", "CVE-2026-28684"],
+      "reason": "moderate local symlink in set_key/unset_key; engine only reads .env on a private VPS and does not rewrite env files; production lockfile freeze; reviewed 2026-09-09",
+      "expires": "2026-12-08"
+    },
+    {
+      "ecosystem": "pypi",
+      "package": "pydantic-settings",
+      "ids": ["GHSA-4xgf-cpjx-pc3j", "CVE-2026-58203"],
+      "reason": "moderate NestedSecretsSettingsSource symlink; Ralph does not use secrets_nested_subdir; engine lockfile freeze; reviewed 2026-09-09",
+      "expires": "2026-12-08"
+    },
+    {
+      "ecosystem": "pypi",
+      "package": "pyarrow",
+      "ids": ["GHSA-rgxp-2hwp-jwgg", "PYSEC-2026-113", "CVE-2026-25087"],
+      "reason": "advisory states Python bindings are not vulnerable (C++ PreBufferMetadata only); engine uses parquet, not IPC prebuffer; lockfile freeze; reviewed 2026-09-09",
+      "expires": "2026-12-08"
+    }
+  ]
+}
