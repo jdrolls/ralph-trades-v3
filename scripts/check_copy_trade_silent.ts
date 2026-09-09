@@ -372,7 +372,10 @@ async function postTelegram(
       '--timeout', '10',
     ], {
       env: process.env,
-      stdin: html,
+      // Bun.spawn rejects a string stdin ("stdio must be an array of 'inherit',
+      // 'pipe', 'ignore'...") and throws synchronously — feed bytes instead,
+      // mirroring forward_test_weekly_digest.ts (issue #1761).
+      stdin: new TextEncoder().encode(html),
       stdout: 'ignore',
       stderr: 'inherit',
     });
