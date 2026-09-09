@@ -192,20 +192,69 @@ END $$;
 -- The observation claim can block on row locks. Recheck the kill switch and
 -- the exact durable execution claim immediately before a copier side effect.
 CREATE OR REPLACE FUNCTION public.production_capability_revalidate_copier_execution(
-  p_durable_intent_id uuid, p_execution_claim_id uuid, p_owner_id text
+  p_durable_intent_id uuid, p_execution_claim_id uuid, p_owner_id text,
+  p_observation_id text
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE intent public.production_capability_intents%ROWTYPE;
+DECLARE
+  g public.production_capability_grants%ROWTYPE;
+  l public.production_capability_leases%ROWTYPE;
+  i public.production_capability_intents%ROWTYPE;
+  o public.production_capability_copier_observations%ROWTYPE;
+  c public.production_capability_copier_observation_claims%ROWTYPE;
+  killed boolean;
+  now_at timestamptz;
 BEGIN
   IF (session_user <> current_user AND session_user <> 'ralph_production_capability')
      OR p_durable_intent_id IS NULL OR p_execution_claim_id IS NULL
-     OR p_owner_id IS NULL OR p_owner_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' THEN RETURN false; END IF;
-  IF EXISTS (SELECT 1 FROM public.production_capability_kill_switch WHERE singleton AND is_active) THEN RETURN false; END IF;
-  SELECT * INTO intent FROM public.production_capability_intents
-   WHERE intent_id = p_durable_intent_id FOR SHARE;
-  RETURN FOUND AND intent.execution_state = 'claimed'
-    AND intent.execution_claim_id IS NOT DISTINCT FROM p_execution_claim_id
-    AND intent.execution_claim_owner IS NOT DISTINCT FROM p_owner_id
-    AND intent.operation = 'copier_repair';
+     OR p_owner_id IS NULL OR p_owner_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+     OR p_observation_id IS NULL THEN RETURN false; END IF;
+  -- Lock in the same order as the original execution fence. Every clock
+  -- sample follows its lock acquisition, so waiting cannot consume a stale
+  -- pre-lock timestamp.
+  SELECT is_active INTO killed FROM public.production_capability_kill_switch WHERE singleton FOR UPDATE;
+  now_at := clock_timestamp();
+  IF NOT FOUND OR killed IS DISTINCT FROM false THEN RETURN false; END IF;
+  SELECT * INTO i FROM public.production_capability_intents WHERE intent_id = p_durable_intent_id;
+  IF NOT FOUND THEN RETURN false; END IF;
+  SELECT * INTO g FROM public.production_capability_grants WHERE grant_id = i.grant_id FOR SHARE;
+  now_at := clock_timestamp();
+  IF NOT FOUND OR g.grant_state <> 'active' OR g.expires_at <= now_at
+     OR g.incident_id <> i.incident_id OR g.owner_id <> p_owner_id
+     OR g.operation <> 'copier_repair' OR g.scope_digest <> i.scope_digest
+     OR NOT public.production_capability_scope_matches_operation(g.operation, g.scope)
+     OR g.source_intent_id IS DISTINCT FROM i.source_intent_id THEN RETURN false; END IF;
+  SELECT * INTO l FROM public.production_capability_leases WHERE lease_id = i.lease_id FOR SHARE;
+  now_at := clock_timestamp();
+  IF NOT FOUND OR l.grant_id <> g.grant_id OR l.incident_id <> g.incident_id
+     OR l.owner_id <> p_owner_id OR l.lease_state <> 'active' OR l.expires_at <= now_at THEN RETURN false; END IF;
+  SELECT * INTO i FROM public.production_capability_intents WHERE intent_id = p_durable_intent_id FOR SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  IF i.execution_state <> 'claimed' OR i.execution_claim_id IS DISTINCT FROM p_execution_claim_id
+     OR i.execution_claim_owner IS DISTINCT FROM p_owner_id
+     OR i.operation <> 'copier_repair'
+     OR EXISTS (SELECT 1 FROM public.production_capability_receipts WHERE intent_id = i.intent_id)
+     OR NOT EXISTS (SELECT 1 FROM public.production_capability_receipt_outbox WHERE intent_id = i.intent_id)
+     OR NOT public.production_capability_risk_is_current(
+          i.risk_attestation_id, g.incident_id, g.grant_id, l.lease_id,
+          p_owner_id, g.scope_digest, i.source_intent_id, g.operation, g.scope)
+     THEN RETURN false; END IF;
+  SELECT * INTO c FROM public.production_capability_copier_observation_claims
+   WHERE observation_id = p_observation_id FOR SHARE;
+  IF NOT FOUND OR c.durable_intent_id IS DISTINCT FROM i.intent_id
+     OR c.execution_claim_id IS DISTINCT FROM p_execution_claim_id
+     OR c.owner_id IS DISTINCT FROM p_owner_id THEN RETURN false; END IF;
+  SELECT * INTO o FROM public.production_capability_copier_observations
+   WHERE observation_id = p_observation_id FOR SHARE;
+  now_at := clock_timestamp();
+  IF NOT FOUND OR o.durable_intent_id IS DISTINCT FROM i.intent_id
+     OR o.observed_at > now_at OR o.observed_at < now_at - interval '10 seconds'
+     OR NOT EXISTS (
+       SELECT 1 FROM public.production_capability_copier_observer_keys k
+        WHERE k.key_id = o.observer_key_id AND k.active
+          AND k.observer_id = o.observer_id AND k.observer_host = o.observer_host
+          AND k.observer_session_id = o.observer_session_id
+     ) THEN RETURN false; END IF;
+  RETURN true;
 END $$;
 
 REVOKE ALL ON TABLE public.production_capability_copier_observations,
@@ -215,11 +264,11 @@ REVOKE ALL ON TABLE public.production_capability_copier_observations,
 REVOKE ALL ON FUNCTION public.production_capability_copier_append_only(),
   public.production_capability_record_copier_observation(text,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz),
   public.production_capability_claim_copier_observation(text,uuid,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz)
-  ,public.production_capability_revalidate_copier_execution(uuid,uuid,text)
+  ,public.production_capability_revalidate_copier_execution(uuid,uuid,text,text)
   FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO ralph_production_capability;
 GRANT EXECUTE ON FUNCTION public.production_capability_record_copier_observation(text,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz),
   public.production_capability_claim_copier_observation(text,uuid,uuid,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text,timestamptz)
-  ,public.production_capability_revalidate_copier_execution(uuid,uuid,text)
+  ,public.production_capability_revalidate_copier_execution(uuid,uuid,text,text)
   TO ralph_production_capability;
 COMMIT;

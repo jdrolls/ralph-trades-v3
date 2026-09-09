@@ -46,6 +46,31 @@ admin >/dev/null <<SQL
 -- lease, risk and precondition rows. The new claim function still validates
 -- every exact intent field it consumes.
 SET session_replication_role = replica;
+INSERT INTO public.production_capability_issuer_config(issuer_id,issuer_secret)
+ VALUES ('issuer-1',decode(repeat('22',32),'hex'));
+INSERT INTO public.production_capability_grants(
+ grant_id,incident_id,proposal_idempotency_key,step_idempotency_key,operation,
+ scope_digest,scope,owner_id,issued_at,expires_at,issuer_id,authority_decision_idempotency_key,signature
+) VALUES (
+ '22222222-2222-2222-2222-222222222222','44444444-4444-4444-4444-444444444444',
+ 'proposal-1','step-1','copier_repair',public.production_capability_scope_digest('$SCOPE'::jsonb),
+ '$SCOPE'::jsonb,'owner-1',clock_timestamp()-interval '1 second',clock_timestamp()+interval '5 minutes',
+ 'issuer-1','auth-1',decode(repeat('44',32),'hex'));
+INSERT INTO public.production_capability_leases(
+ lease_id,grant_id,incident_id,owner_id,acquired_at,expires_at
+) VALUES (
+ '33333333-3333-3333-3333-333333333333','22222222-2222-2222-2222-222222222222',
+ '44444444-4444-4444-4444-444444444444','owner-1',clock_timestamp()-interval '1 second',clock_timestamp()+interval '4 minutes'
+);
+INSERT INTO public.production_capability_risk_attestations(
+ risk_attestation_id,incident_id,grant_id,lease_id,owner_id,scope_digest,source_intent_id,
+ market_window_open,firm_risk_approved,copier_coverage_confirmed,slippage_within_limit,
+ flatness_confirmed,working_orders_clear,position_quantity,position_side,working_order_count,
+ observed_at,issuer_id,signature
+) VALUES
+ ('risk-1','44444444-4444-4444-4444-444444444444','22222222-2222-2222-2222-222222222222',
+  '33333333-3333-3333-3333-333333333333','owner-1',public.production_capability_scope_digest('$SCOPE'::jsonb),NULL,
+  true,true,true,true,true,true,NULL,NULL,0,clock_timestamp(),'issuer-1',decode(repeat('33',32),'hex'));
 INSERT INTO public.production_capability_intents(
  intent_id,grant_id,lease_id,incident_id,owner_id,proposal_idempotency_key,
  step_idempotency_key,risk_attestation_id,replay_key,required_predecessor_keys,
@@ -59,6 +84,8 @@ INSERT INTO public.production_capability_intents(
  '$SCOPE'::jsonb,'claimed','55555555-5555-5555-5555-555555555555',
  clock_timestamp(),'owner-1'
 );
+INSERT INTO public.production_capability_receipt_outbox(intent_id,replay_key)
+ VALUES ('11111111-1111-1111-1111-111111111111','replay-key-0000001');
 INSERT INTO public.production_capability_intents(
  intent_id,grant_id,lease_id,incident_id,owner_id,proposal_idempotency_key,
  step_idempotency_key,risk_attestation_id,replay_key,required_predecessor_keys,
@@ -93,12 +120,48 @@ CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','1111
 [[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
 pass 'fresh connection claims exact intent'
 
-REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1');"
+REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1','$OBS');"
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
-[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'final execution revalidation'
+REVAL_RESULT="$(cap -Atq -c "$REVALIDATE")"
+[[ "$REVAL_RESULT" == t ]] || { admin -c "SELECT public.production_capability_risk_is_current('risk-1','44444444-4444-4444-4444-444444444444','22222222-2222-2222-2222-222222222222','33333333-3333-3333-3333-333333333333','owner-1',public.production_capability_scope_digest('$SCOPE'::jsonb),NULL,'copier_repair','$SCOPE'::jsonb);"; fail "final execution revalidation ($REVAL_RESULT)"; }
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=true WHERE singleton" >/dev/null
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'kill switch bypassed final execution revalidation'
 pass 'final execution fence rechecks claim and kill switch'
+
+# Queue a kill-switch transition ahead of the post-claim guard while the
+# authoritative row is locked. The guard must sample after waiting and reject
+# the now-active kill switch rather than trust a pre-lock value.
+admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
+admin >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+SELECT is_active FROM public.production_capability_kill_switch WHERE singleton FOR UPDATE;
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+KILL_LOCKER=$!
+sleep 0.2
+admin -c "UPDATE public.production_capability_kill_switch SET is_active=true WHERE singleton" >/dev/null &
+KILL_UPDATER=$!
+sleep 0.2
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'post-claim guard accepted stale kill-switch state after lock wait'
+wait "$KILL_UPDATER"; wait "$KILL_LOCKER"
+pass 'post-claim guard resamples kill switch after lock wait'
+
+admin -c "UPDATE public.production_capability_grants SET grant_state='revoked',revoked_at=clock_timestamp() WHERE grant_id='22222222-2222-2222-2222-222222222222'" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'revoked grant bypassed final execution fence'
+admin -c "UPDATE public.production_capability_grants SET grant_state='active',revoked_at=NULL WHERE grant_id='22222222-2222-2222-2222-222222222222'" >/dev/null
+admin -c "UPDATE public.production_capability_leases SET lease_state='expired',released_at=clock_timestamp() WHERE lease_id='33333333-3333-3333-3333-333333333333'" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'expired lease bypassed final execution fence'
+admin -c "UPDATE public.production_capability_leases SET lease_state='active',released_at=NULL WHERE lease_id='33333333-3333-3333-3333-333333333333'" >/dev/null
+admin -c "UPDATE public.production_capability_copier_observer_keys SET active=false WHERE key_id='observer-key-1'" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'revoked observer key bypassed final execution fence'
+admin -c "UPDATE public.production_capability_copier_observer_keys SET active=true WHERE key_id='observer-key-1'" >/dev/null
+admin -c "SET session_replication_role=replica; UPDATE public.production_capability_copier_observations SET observed_at=clock_timestamp()-interval '11 seconds' WHERE observation_id='$OBS'; SET session_replication_role=origin" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'stale observation bypassed final execution fence'
+admin -c "SET session_replication_role=replica; UPDATE public.production_capability_copier_observations SET observed_at=clock_timestamp() WHERE observation_id='$OBS'; SET session_replication_role=origin" >/dev/null
+admin -c "SET session_replication_role=replica; UPDATE public.production_capability_risk_attestations SET observed_at=clock_timestamp()-interval '61 seconds' WHERE risk_attestation_id='risk-1'; SET session_replication_role=origin" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'stale risk bypassed final execution fence'
+pass 'grant, lease, observer key, observation, and risk invalidation fail closed'
 
 [[ "$(cap -Atq -c "$CLAIM")" == f ]] || fail 'replay claim was accepted'
 pass 'restart/replay claim is rejected'

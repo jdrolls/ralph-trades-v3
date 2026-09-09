@@ -328,7 +328,8 @@ class CopierObservationStore(Protocol):
     def claim(self, binding: Any, execution_claim_id: uuid.UUID, owner_id: str) -> None:
         """Atomically claim the exact observation for the exact capability claim."""
 
-    def revalidate(self, durable_intent_id: uuid.UUID, execution_claim_id: uuid.UUID, owner_id: str) -> None:
+    def revalidate(self, durable_intent_id: uuid.UUID, execution_claim_id: uuid.UUID,
+                   owner_id: str, observation_id: str) -> None:
         """Recheck the kill switch and exact claim immediately before dispatch."""
 
 
@@ -554,6 +555,7 @@ def execute_typed_capability(
         try:
             copier_observation_store.revalidate(
                 request.durable_intent.intent_id, execution_claim_id, request.owner_id,
+                copier_observation.observation_id,
             )
         except Exception:
             return _abort_consumed_intent(
