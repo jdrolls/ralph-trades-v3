@@ -15,7 +15,28 @@ Selection (see :data:`SELECTION_SQL`):
     ``--window-days`` (default 7) so the routine never excavates history.
   * NOT acknowledged: no ``alert_dedup`` row for the key with ``ack_at`` set.
     An ``ack_at`` stamp means a human deliberately handled the incident.
+  * ACTIONABLE, not merely CRITICAL (#1781): every aggregate carries
+    ``FILTER (WHERE ...)`` over the :mod:`alert_outcome` classification, so
+    lifecycle notifications (STARTING/heartbeat/COMPLETED/RESOLVED) and drops
+    that an ``nt_rejection_events`` row proves benign/expected never count. A
+    legacy dropped fire with no provable explanation classifies
+    ``unclassified`` and still pages — fail-closed.
+  * NOT already resolved (#1781): a key whose latest ``lifecycle_resolved``
+    fire is LATER than its last actionable fire is resolved and does not
+    file — the later RESOLVED event does not extend unresolved age. A relapse
+    (an actionable fire after the resolution) files again.
   * NOT excluded by :func:`excluded_reason` — see below.
+
+INCIDENT AGGREGATION (#1781):
+
+    Same-type keys whose actionable fires BEGIN within minutes of each other
+    are one correlated burst, not a dozen independent incidents (the
+    2026-09-02 reconciliation burst filed a dozen issues for one root cause).
+    Absorbed keys never file per-key issues; the burst files ONE
+    ``[alert-incident]`` issue carrying the full affected-subject list —
+    except that a key with an existing per-key issue keeps its own handling
+    (comment on #1311's issue, which still wins; skip our own). Idempotent
+    via its own marker.
 
 EXCLUSION GATE (#1447 face 1, the #1312 half):
 
@@ -71,6 +92,8 @@ Usage::
 
     python3 scripts/critical_alert_promoter.py --dry-run
     python3 scripts/critical_alert_promoter.py --limit 5
+    python3 scripts/critical_alert_promoter.py \
+        --incident-min-subjects 5 --incident-cluster-gap-minutes 15
 
 Exit code: 0 on a clean run (even when nothing is filed), 1 on error.
 """
@@ -90,6 +113,13 @@ from typing import Any, Optional, Sequence
 from urllib.parse import quote
 
 from alert_triage_github import issue_number as parse_issue_number, post_json
+import alert_incidents
+from alert_outcome import (
+    actionable_filter_sql,
+    classify_legacy,
+    outcome_sql,
+    resolution_suppression_sql,
+)
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -99,6 +129,10 @@ DEFAULT_REPO = "jdrolls/ralph-trades-v3"
 DEFAULT_MIN_AGE_HOURS = 24
 DEFAULT_WINDOW_DAYS = 7
 DEFAULT_LIMIT = 5
+# #1781 incident aggregation — identical to alert_incidents.correlate's own
+# defaults, exposed as CLI flags so an operator can retune without a deploy.
+DEFAULT_INCIDENT_MIN_SUBJECTS = 5
+DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES = 15
 
 # Self-exclusion, mirroring `repeat_alert_killer.ALERT_TYPE`. This routine's
 # wrapper notifies through the #1310 chokepoint, so every run of it appends
@@ -135,6 +169,11 @@ CRITICAL_ALERT_MARKER = "<!-- routine:critical-alert:{alert_type}:{subject_id} -
 # Placed in the comment this routine leaves on a #1311 issue, so the next run
 # can see it already spoke and stay quiet.
 CRITICAL_NOTE_MARKER = "<!-- routine:critical-alert-note:{alert_type}:{subject_id} -->"
+# #1781: one issue per correlated burst. Byte-compatible with what
+# repeat_alert_killer (#1311) writes for the same burst — the routines check
+# each other's incident issues, so the renderers must never diverge. The
+# window_start field is stamped UTC %Y%m%dT%H%M by render_incident_marker.
+ALERT_INCIDENT_MARKER = "<!-- routine:alert-incident:{alert_type}:{window_start} -->"
 
 BASE_LABELS = ("reliability", "P1")
 SILENT_FAILURE_LABEL = "silent-failure"
@@ -165,21 +204,44 @@ def _warn(message: str) -> None:
 # `test_critical_alert_promoter.py` asserts both fragments appear here, so the
 # mirror cannot silently drift from the query.
 #
-# V5.4 (issues #1802 + #1781): the outcome filter below keeps deliberately
-# non-actionable fires (forward-test suppression, benign close lag) out of the
-# chronic-page count. COALESCE fail-open: NULL outcome (legacy rows, producers
-# that do not classify) is treated as actionable, so an unclassified silent
-# failure still promotes.
-SELECTION_SQL = """
+# V5.4 (issues #1802 + #1781): the WHERE clause keeps rows with a STORED
+# non-actionable literal (expected_suppressed / benign_close_lag) out of the
+# scan. #1781 completes the picture: legacy NULL-outcome rows are classified
+# at read time (see below), lifecycle rows are counted by outcome rather than
+# severity, and a resolution on the key suppresses promotion. NULL outcome
+# (legacy rows, producers that do not classify) that derivation cannot prove
+# benign/expected stays selectable — an unclassified silent failure promotes.
+# Outcome semantics (#1781): severity alone does not mean "unresolved". Every
+# aggregate below carries `FILTER (WHERE <actionable>)`, where <actionable> is
+# alert_outcome.actionable_filter_sql: an explicit stored outcome of
+# 'actionable', or a legacy NULL-outcome row that read-time derivation (which
+# joins nt_rejection_events) cannot prove benign/expected -> 'unclassified'
+# (fail-closed). Lifecycle rows still enter grouping so the suppression below
+# can see them — they just never count: a key whose window rows are all
+# lifecycle STARTING/heartbeat/COMPLETED aggregates to zero actionable fires
+# and the HAVING clause drops it.
+#
+# Resolution suppression (#1781): alert_outcome.resolution_suppression_sql
+# holds when the key's latest lifecycle_resolved fire is LATER than its last
+# actionable fire — its later RESOLVED event does not extend unresolved age.
+# That EXISTS is deliberately UNBOUNDED by the selection window (a resolution
+# written 2h ago still closes a 3-day-old actionable fire), and a relapse — an
+# actionable fire after the resolution — defeats it and files again. With zero
+# actionable fires max() is NULL, the comparison is NULL, and nothing is
+# suppressed (moot there: the HAVING count has already dropped the key).
+_ACTIONABLE = actionable_filter_sql("af")
+_RESOLUTION_SUPPRESSION = resolution_suppression_sql("af")
+
+SELECTION_SQL = f"""
 SELECT af.alert_type,
        af.subject_id,
-       count(*)                                     AS fires,
-       min(af.fired_at)                             AS first_fired,
-       max(af.fired_at)                             AS last_fired,
-       count(*) FILTER (WHERE af.delivered)         AS delivered_fires,
-       array_agg(DISTINCT af.source)                AS sources,
-       array_agg(DISTINCT af.delivery_action)       AS delivery_actions,
-       array_agg(af.fired_at ORDER BY af.fired_at)  AS fired_at_list
+       count(*) FILTER (WHERE {_ACTIONABLE})                                    AS fires,
+       min(af.fired_at) FILTER (WHERE {_ACTIONABLE})                            AS first_fired,
+       max(af.fired_at) FILTER (WHERE {_ACTIONABLE})                            AS last_fired,
+       count(*) FILTER (WHERE af.delivered AND {_ACTIONABLE})                   AS delivered_fires,
+       array_agg(DISTINCT af.source) FILTER (WHERE {_ACTIONABLE})               AS sources,
+       array_agg(DISTINCT af.delivery_action) FILTER (WHERE {_ACTIONABLE})      AS delivery_actions,
+       array_agg(af.fired_at ORDER BY af.fired_at) FILTER (WHERE {_ACTIONABLE}) AS fired_at_list
   FROM alert_fires af
  WHERE af.severity = 'CRITICAL'
    AND af.fired_at >= %(oldest)s
@@ -195,7 +257,10 @@ SELECT af.alert_type,
             AND ad.ack_at IS NOT NULL
        )
  GROUP BY af.alert_type, af.subject_id
- ORDER BY max(af.fired_at) DESC, count(*) DESC
+HAVING count(*) FILTER (WHERE {_ACTIONABLE}) >= 1
+   AND NOT {_RESOLUTION_SUPPRESSION}
+ ORDER BY max(af.fired_at) FILTER (WHERE {_ACTIONABLE}) DESC,
+          count(*) FILTER (WHERE {_ACTIONABLE}) DESC
 """
 
 # `alert_dedup.acknowledge()` DELETEs its row rather than stamping `ack_at`, so
@@ -401,6 +466,24 @@ def render_marker(template: str, alert_type: str, subject_id: str) -> str:
     )
 
 
+def render_incident_marker(alert_type: str, window_start: datetime) -> str:
+    """Render the #1781 incident marker for one correlated burst.
+
+    ``alert_type`` goes through the SAME percent-encoding helper the per-key
+    markers use; ``window_start`` is stamped UTC ``%Y%m%dT%H%M``. MUST stay
+    byte-identical to repeat_alert_killer's incident marker (#1781): either
+    routine's rerun has to find the other's issue, so the two renderers can
+    never diverge. A naive ``window_start`` (never produced by the DB path)
+    is assumed UTC so the stamp stays deterministic regardless of host TZ.
+    """
+    if window_start.tzinfo is None:
+        window_start = window_start.replace(tzinfo=timezone.utc)
+    return ALERT_INCIDENT_MARKER.format(
+        alert_type=encode_marker_field(alert_type),
+        window_start=window_start.astimezone(timezone.utc).strftime("%Y%m%dT%H%M"),
+    )
+
+
 def _fmt_ts(value: Any) -> str:
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -444,7 +527,7 @@ def build_issue_body(
         f"| alert_type | `{candidate.alert_type}` |",
         f"| subject_id | `{candidate.subject_id}` |",
         "| severity | CRITICAL |",
-        f"| fires (last {window_days}d) | {candidate.fires} |",
+        f"| actionable fires (last {window_days}d) | {candidate.fires} |",
         f"| first seen | {_fmt_ts(candidate.first_fired)} |",
         f"| last seen | {_fmt_ts(candidate.last_fired)} |",
         f"| delivered / not delivered | {delivered} / {suppressed} |",
@@ -511,7 +594,7 @@ def build_comment_body(candidate: Candidate, *, window_days: int) -> str:
         "unresolved CRITICAL, but this repeat-alert issue (#1311) already tracks it, "
         "so no separate issue was filed.",
         "",
-        f"- CRITICAL fires in the last {window_days}d: **{candidate.fires}** "
+        f"- Actionable CRITICAL fires in the last {window_days}d: **{candidate.fires}** "
         f"({candidate.delivered_fires} delivered)",
         f"- First seen: {_fmt_ts(candidate.first_fired)}",
         f"- Last seen: {_fmt_ts(candidate.last_fired)}",
@@ -523,6 +606,118 @@ def build_comment_body(candidate: Candidate, *, window_days: int) -> str:
         "",
         "This note is posted once per alert key; the routine will stay quiet on "
         "subsequent runs.",
+    ]
+    return "\n".join(lines)
+
+
+# ─── Incident aggregation (#1781) ──────────────────────────────────────────
+
+
+def incident_labels(constituents: Sequence) -> list:
+    """``reliability`` + ``P1`` for every incident; ``silent-failure`` only
+    when EVERY subject's actionable fires went undelivered."""
+    out = list(BASE_LABELS)
+    if all(candidate.delivered_fires == 0 for candidate in constituents):
+        out.append(SILENT_FAILURE_LABEL)
+    return out
+
+
+def build_incident_title(incident: "alert_incidents.Incident") -> str:
+    start = incident.window_start.astimezone(timezone.utc)
+    end = incident.window_end.astimezone(timezone.utc)
+    return (
+        f"[alert-incident] {incident.alert_type} — {len(incident.subjects)} subjects "
+        f"correlated burst ({start:%Y-%m-%d %H:%M}–{end:%H:%M} UTC)"
+    )
+
+
+def build_incident_body(
+    incident: "alert_incidents.Incident", constituents: Sequence
+) -> str:
+    """One issue for one correlated burst, carrying the full blast radius.
+
+    The marker is byte-identical to repeat_alert_killer's incident marker, so
+    either routine's rerun sees the other's issue. The per-subject ack SQL is
+    the same format the per-key body uses.
+    """
+    minutes = max(
+        int((incident.window_end - incident.window_start).total_seconds() // 60), 0
+    )
+    lines = [
+        render_incident_marker(incident.alert_type, incident.window_start),
+        "",
+        f"**{len(constituents)} subjects** of `{incident.alert_type}` began firing within "
+        f"{minutes} minutes of each other — a correlated burst, not "
+        f"{len(constituents)} independent incidents.",
+        "",
+        "| field | value |",
+        "|---|---|",
+        f"| alert_type | `{incident.alert_type}` |",
+        f"| subjects | {len(constituents)} |",
+        f"| window start | {_fmt_ts(incident.window_start)} |",
+        f"| window end | {_fmt_ts(incident.window_end)} |",
+        "",
+        "### Affected subjects",
+        "",
+        "| subject_id | actionable fires | first fired | last fired | delivered |",
+        "|---|---|---|---|---|",
+    ]
+    for candidate in constituents:
+        lines.append(
+            f"| `{candidate.subject_id}` | {candidate.fires} "
+            f"| {_fmt_ts(candidate.first_fired)} | {_fmt_ts(candidate.last_fired)} "
+            f"| {candidate.delivered_fires} |"
+        )
+    lines += [
+        "",
+        "### Why these are one incident (#1781)",
+        "",
+        "When a shared dependency breaks, every subject relying on it trips its own "
+        "alert within minutes, and one-issue-per-subject buries the single root cause "
+        "under per-strategy noise. Same-type subjects whose actionable fires begin "
+        "inside the cluster gap are correlated into this single issue. Selection is "
+        "actionable-only: lifecycle notifications (STARTING/heartbeat/COMPLETED) and "
+        "fires a later `lifecycle_resolved` event has closed never qualify, and a "
+        "legacy dropped fire with no provable benign explanation stays actionable "
+        "(fail-closed — a silently dropped failure still pages).",
+        "",
+    ]
+    if all(candidate.delivered_fires == 0 for candidate in constituents):
+        lines += [
+            "### Silent failure",
+            "",
+            "Not one fire of any subject in this burst was confirmed delivered — the "
+            "`alert_fires` rows are the only trace it left, hence the "
+            f"`{SILENT_FAILURE_LABEL}` label.",
+            "",
+        ]
+    lines += [
+        "### What to do",
+        "",
+        "1. Fix the shared root cause; the subject table above is the blast radius.",
+        "2. Acknowledge the subjects that need no further work so this routine stops "
+        "selecting them:",
+        "",
+        "```sql",
+    ]
+    for candidate in constituents:
+        lines += [
+            "UPDATE alert_dedup SET ack_at = now()",
+            f" WHERE alert_type = '{candidate.alert_type}'",
+            f"   AND subject_id = '{candidate.subject_id}';",
+            "",
+        ]
+    lines += [
+        "```",
+        "",
+        "3. Closing is manual — resolution detection is deliberately out of scope "
+        "(#1312 non-goals).",
+        "",
+        "---",
+        "",
+        "Filed automatically by `scripts/critical_alert_promoter.py` (#1781 incident "
+        "aggregation over #1312). Idempotent via the marker at the top of this body — "
+        "do not delete it.",
     ]
     return "\n".join(lines)
 
@@ -717,17 +912,20 @@ def run(
     dry_run: bool = False,
     exclude_alert_types: Sequence = DEFAULT_EXCLUDE_ALERT_TYPES,
     exclude_subject_patterns: Sequence = DEFAULT_EXCLUDE_SUBJECT_PATTERNS,
+    incident_min_subjects: int = DEFAULT_INCIDENT_MIN_SUBJECTS,
+    incident_cluster_gap_minutes: int = DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES,
 ) -> Summary:
     """Select, plan, and (unless ``dry_run``) act. Returns a :class:`Summary`.
 
-    ``limit`` bounds the number of GitHub WRITES per run (files + comments).
-    Skips are free and never consume it, so a backlog drains a few per night
-    instead of dumping everything at once.
+    ``limit`` bounds the number of GitHub WRITES per run (files + comments +
+    incident issues — one incident is one write). Skips are free and never
+    consume it, so a backlog drains a few per night instead of dumping
+    everything at once.
 
     The exclusion defaults are bound HERE rather than only in :func:`main`, so a
     direct ``run()`` call — which is how every test drives this — exercises the
     same gate production does. A gate that only exists on the CLI path is a gate
-    the tests cannot see.
+    the tests cannot see. Same for the incident-correlation defaults (#1781).
     """
     now = now or datetime.now(timezone.utc)
     oldest, newest = selection_bounds(now, min_age_hours, window_days)
@@ -767,6 +965,39 @@ def run(
     open_issues = github.list_open_issues()
     _log(f"scanned {len(open_issues)} open issues for markers")
 
+    # ── #1781 incident aggregation: correlate BEFORE planning ────────────────
+    # Same-type keys whose actionable fires begin within the cluster gap are
+    # one burst. Per-key planning below keeps its #1311/#1312 behaviour for
+    # keys that already have a tracking issue; every other absorbed key files
+    # exactly ONE [alert-incident] issue instead of a dozen per-key issues.
+    candidates_by_type: dict = {}
+    candidate_by_key: dict = {}
+    for candidate in candidates:
+        candidate_by_key[(candidate.alert_type, candidate.subject_id)] = candidate
+        if candidate.first_fired is not None:
+            candidates_by_type.setdefault(candidate.alert_type, []).append(
+                (candidate.subject_id, candidate.first_fired)
+            )
+    incidents, absorbed = alert_incidents.correlate(
+        candidates_by_type,
+        min_subjects=incident_min_subjects,
+        cluster_gap=timedelta(minutes=incident_cluster_gap_minutes),
+    )
+    incident_for_key: dict = {}
+    incident_state: dict = {}
+    for incident in incidents:
+        for subject in incident.subjects:
+            incident_for_key[(incident.alert_type, subject)] = incident
+        # Checked against open issues exactly like the per-key markers, so a
+        # rerun over an already-filed burst is idempotent (skip, not re-file).
+        incident_state[id(incident)] = {
+            "incident": incident,
+            "tracked": find_issue_with_marker(
+                open_issues, render_incident_marker(incident.alert_type, incident.window_start)
+            ),
+            "filed_this_run": False,
+        }
+
     writes = 0
     for candidate in candidates:
         plan = plan_candidate(candidate, open_issues)
@@ -798,6 +1029,63 @@ def run(
                 summary.skipped_noted += 1
                 _log(f"skip  {candidate.key}: #{plan.issue_number} already carries our note")
                 continue
+
+        # Absorbed keys never file per-key issues (#1781): the incident issue
+        # carries the subjects instead. A key with an existing per-key issue
+        # never reaches here — it was already handled (comment or skip) above,
+        # which is exactly the R1-wins / own-marker-skip precedence preserved.
+        incident = incident_for_key.get((candidate.alert_type, candidate.subject_id))
+        if plan.action == ACTION_FILE and incident is not None:
+            state = incident_state[id(incident)]
+            if state["tracked"] is not None:
+                summary.skipped_tracked += 1
+                _log(
+                    f"skip  {candidate.key}: absorbed into incident issue "
+                    f"#{state['tracked']}"
+                )
+                continue
+            if state["filed_this_run"]:
+                summary.skipped_tracked += 1
+                _log(f"skip  {candidate.key}: covered by the incident filed this run")
+                continue
+            if writes >= limit:
+                summary.deferred_by_limit += 1
+                _log(f"defer {candidate.key}: --limit {limit} reached (incident burst)")
+                continue
+            # One incident == one write, exactly like one per-key file. Failed
+            # or ambiguous requests consume the write-attempt cap too.
+            writes += 1
+            state["filed_this_run"] = True
+            constituents = [
+                candidate_by_key[(incident.alert_type, subject)]
+                for subject in incident.subjects
+            ]
+            labels = incident_labels(constituents)
+            if dry_run:
+                summary.filed += 1
+                _log(
+                    f"[dry-run] WOULD FILE INCIDENT {incident.alert_type} "
+                    f"({len(constituents)} subjects: {', '.join(incident.subjects)}) "
+                    f"labels={','.join(labels)}"
+                )
+                continue
+            try:
+                number = github.create_issue(
+                    build_incident_title(incident),
+                    build_incident_body(incident, constituents),
+                    labels,
+                )
+                summary.filed += 1
+                if number is not None:
+                    summary.filed_issues.append(number)
+                _log(
+                    f"filed incident {incident.alert_type} "
+                    f"({len(constituents)} subjects) -> #{number}"
+                )
+            except GitHubError as exc:
+                summary.errors += 1
+                _warn(f"incident {incident.alert_type}: gh write failed ({exc})")
+            continue
 
         if writes >= limit:
             summary.deferred_by_limit += 1
@@ -936,6 +1224,25 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--incident-min-subjects",
+        type=int,
+        default=DEFAULT_INCIDENT_MIN_SUBJECTS,
+        help=(
+            "Correlate same-type first-fires into ONE [alert-incident] issue only "
+            "when at least this many DISTINCT subjects burst together (#1781; "
+            f"default {DEFAULT_INCIDENT_MIN_SUBJECTS})"
+        ),
+    )
+    parser.add_argument(
+        "--incident-cluster-gap-minutes",
+        type=int,
+        default=DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES,
+        help=(
+            "Consecutive first-fires at most this many minutes apart count as one "
+            f"correlated burst (#1781; default {DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES})"
+        ),
+    )
+    parser.add_argument(
         "--repo",
         default=os.environ.get("RALPH_GH_REPO", DEFAULT_REPO),
         help=f"owner/name to file against (default {DEFAULT_REPO})",
@@ -954,6 +1261,12 @@ def main(argv: Optional[list] = None) -> int:
 
     if args.limit < 0:
         _warn("--limit must be >= 0")
+        return 1
+    if args.incident_min_subjects < 1:
+        _warn("--incident-min-subjects must be >= 1")
+        return 1
+    if args.incident_cluster_gap_minutes < 0:
+        _warn("--incident-cluster-gap-minutes must be >= 0")
         return 1
 
     conn = None
@@ -982,6 +1295,8 @@ def main(argv: Optional[list] = None) -> int:
                 if args.exclude_subject is not None
                 else list(DEFAULT_EXCLUDE_SUBJECT_PATTERNS)
             ),
+            incident_min_subjects=args.incident_min_subjects,
+            incident_cluster_gap_minutes=args.incident_cluster_gap_minutes,
         )
     except Exception as exc:
         _warn(f"run failed: {exc}")

@@ -28,14 +28,14 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-# ── Storable literals (guarded by alert_fires_outcome_check) ───────────────
+# ── Storable literals (open vocabulary per migrate_v5-4_alert_fires_outcome.sql; the CHECK was deliberately omitted so future literals stay additive at deploy) ───────────────
 
 OUTCOME_ACTIONABLE = "actionable"
 OUTCOME_LIFECYCLE_START = "lifecycle_start"
 OUTCOME_LIFECYCLE_PROGRESS = "lifecycle_progress"
 OUTCOME_LIFECYCLE_SUCCESS = "lifecycle_success"
 OUTCOME_LIFECYCLE_RESOLVED = "lifecycle_resolved"
-OUTCOME_EXPECTED_SUPPRESSION = "expected_suppression"
+OUTCOME_EXPECTED_SUPPRESSED = "expected_suppressed"
 OUTCOME_BENIGN_CLOSE_LAG = "benign_close_lag"
 
 # Derived-only verdict: never stored, treated as actionable (fail-closed).
@@ -48,7 +48,7 @@ OUTCOME_CHOICES = (
     OUTCOME_LIFECYCLE_PROGRESS,
     OUTCOME_LIFECYCLE_SUCCESS,
     OUTCOME_LIFECYCLE_RESOLVED,
-    OUTCOME_EXPECTED_SUPPRESSION,
+    OUTCOME_EXPECTED_SUPPRESSED,
     OUTCOME_BENIGN_CLOSE_LAG,
 )
 
@@ -61,7 +61,7 @@ NON_ACTIONABLE_OUTCOMES = (
     OUTCOME_LIFECYCLE_PROGRESS,
     OUTCOME_LIFECYCLE_SUCCESS,
     OUTCOME_LIFECYCLE_RESOLVED,
-    OUTCOME_EXPECTED_SUPPRESSION,
+    OUTCOME_EXPECTED_SUPPRESSED,
     OUTCOME_BENIGN_CLOSE_LAG,
 )
 
@@ -104,7 +104,7 @@ def outcome_sql(alias: str = "af") -> str:
         SELECT CASE
                  WHEN e.action_taken = 'alert_suppressed_db_lag' THEN 'benign_close_lag'
                  WHEN e.action_taken = 'alert_skipped_forward_test' AND e.reason ~ 'db_pos=-?[1-9][0-9]* nt_pos=0$' THEN 'benign_close_lag'
-                 WHEN e.action_taken = 'alert_skipped_forward_test' THEN 'expected_suppression'
+                 WHEN e.action_taken = 'alert_skipped_forward_test' THEN 'expected_suppressed'
                  ELSE 'unclassified'
                END
         FROM nt_rejection_events e
@@ -122,12 +122,24 @@ def outcome_sql(alias: str = "af") -> str:
 
 
 def actionable_filter_sql(alias: str = "af") -> str:
-    """WHERE fragment: rows that MAY be treated as unresolved failures.
+    """WHERE/HAVING-fragment: rows that MAY be treated as unresolved failures.
 
-    'unclassified' included = fail-closed: legacy rows with no provable
-    benign/expected explanation still page.
+    Semantics (fail-closed in every direction):
+      * a STORED outcome escalates unless it is one of the six KNOWN
+        non-actionable literals — an unknown future literal must escalate,
+        never silently vanish (#1837's "only known literals are skipped"
+        rule, which #1781 keeps);
+      * a NULL (legacy) outcome goes through :func:`outcome_sql`'s read-time
+        derivation and escalates only when that derivation cannot prove the
+        row benign/expected — i.e. 'unclassified', which pages.
     """
-    return f"({outcome_sql(alias)}) IN ('actionable', 'unclassified')"
+    non_actionable = ", ".join(f"'{o}'" for o in NON_ACTIONABLE_OUTCOMES)
+    derivation = outcome_sql(alias)
+    return (
+        f"CASE WHEN {alias}.outcome IS NOT NULL"
+        f" THEN {alias}.outcome NOT IN ({non_actionable})"
+        f" ELSE {derivation} IN ('actionable', 'unclassified') END"
+    )
 
 
 def resolution_suppression_sql(alias: str = "af") -> str:
@@ -212,5 +224,5 @@ def classify_legacy(
     if action == "alert_skipped_forward_test":
         if _BENIGN_CLOSE_LAG_REASON.search(best[1].get("reason") or ""):
             return OUTCOME_BENIGN_CLOSE_LAG
-        return OUTCOME_EXPECTED_SUPPRESSION
+        return OUTCOME_EXPECTED_SUPPRESSED
     return OUTCOME_UNCLASSIFIED

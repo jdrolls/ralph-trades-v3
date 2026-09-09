@@ -29,7 +29,7 @@ CURL_BIN="${RALPH_NOTIFY_CURL:-curl}"
 BUZZ_ALERT_BIN="${RALPH_BUZZ_ALERT_BIN:-$SCRIPT_DIR/buzz_alert.sh}"
 
 usage() {
-    echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--outcome actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppression|benign_close_lag] [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
+    echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--outcome actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppressed|benign_close_lag] [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -62,7 +62,7 @@ while [[ $# -gt 0 ]]; do
             # Fail loud BEFORE delivery: a typo'd outcome would otherwise send
             # the alert but lose its R1/R2 classification in the audit row.
             case "${2:-}" in
-                actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppression|benign_close_lag) OUTCOME="$2" ;;
+                actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppressed|benign_close_lag) OUTCOME="$2" ;;
                 *) usage; exit 1 ;;
             esac
             shift 2 ;;

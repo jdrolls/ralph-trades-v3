@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - canonical module owned by #1781
         "lifecycle_progress",
         "lifecycle_success",
         "lifecycle_resolved",
-        "expected_suppression",
+        "expected_suppressed",
         "benign_close_lag",
     )
 

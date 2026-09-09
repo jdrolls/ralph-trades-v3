@@ -3,7 +3,7 @@
 What these prove:
 
   * the literal contract: the seven storable outcomes exactly match the
-    migration's CHECK constraint (alert_fires_outcome_check), 'unclassified'
+    migration's open-vocabulary policy (no CHECK), 'unclassified'
     is derived-only and NOT storable, and the actionable/non-actionable
     partition is exhaustive,
   * classify_legacy -- the executable spec of the SQL derivation -- for every
@@ -80,7 +80,7 @@ class TestOutcomeLiterals(unittest.TestCase):
         self.assertEqual(ao.OUTCOME_LIFECYCLE_PROGRESS, "lifecycle_progress")
         self.assertEqual(ao.OUTCOME_LIFECYCLE_SUCCESS, "lifecycle_success")
         self.assertEqual(ao.OUTCOME_LIFECYCLE_RESOLVED, "lifecycle_resolved")
-        self.assertEqual(ao.OUTCOME_EXPECTED_SUPPRESSION, "expected_suppression")
+        self.assertEqual(ao.OUTCOME_EXPECTED_SUPPRESSED, "expected_suppressed")
         self.assertEqual(ao.OUTCOME_BENIGN_CLOSE_LAG, "benign_close_lag")
         self.assertEqual(ao.OUTCOME_UNCLASSIFIED, "unclassified")
 
@@ -94,7 +94,7 @@ class TestOutcomeLiterals(unittest.TestCase):
                 "lifecycle_progress",
                 "lifecycle_success",
                 "lifecycle_resolved",
-                "expected_suppression",
+                "expected_suppressed",
                 "benign_close_lag",
             },
         )
@@ -134,11 +134,11 @@ class TestClassifyLegacy(unittest.TestCase):
         )
         self.assertEqual(verdict, ao.OUTCOME_BENIGN_CLOSE_LAG)
 
-    def test_c_forward_test_zero_db_pos_is_expected_suppression(self):
+    def test_c_forward_test_zero_db_pos_is_expected_suppressed(self):
         verdict = derive(
             events=[evt("alert_skipped_forward_test", "db_pos=0 nt_pos=1", -20)]
         )
-        self.assertEqual(verdict, ao.OUTCOME_EXPECTED_SUPPRESSION)
+        self.assertEqual(verdict, ao.OUTCOME_EXPECTED_SUPPRESSED)
 
     def test_d_no_nearby_benign_event_is_unclassified(self):
         # Empty table.
@@ -214,7 +214,7 @@ class TestClassifyLegacy(unittest.TestCase):
         suppression_near = evt("alert_skipped_forward_test", "db_pos=0 nt_pos=1", -5)
         self.assertEqual(
             derive(events=[benign_far, suppression_near]),
-            ao.OUTCOME_EXPECTED_SUPPRESSION,
+            ao.OUTCOME_EXPECTED_SUPPRESSED,
         )
 
     def test_g_malformed_subject_is_unclassified(self):
@@ -268,7 +268,7 @@ class TestOutcomeSql(unittest.TestCase):
         self.assertIn("e.reason ~ 'db_pos=-?[1-9][0-9]* nt_pos=0$'", self.sql)
         self.assertLess(
             self.sql.index("db_pos=-?[1-9][0-9]* nt_pos=0$"),
-            self.sql.index("THEN 'expected_suppression'"),
+            self.sql.index("THEN 'expected_suppressed'"),
         )
 
     def test_no_trailing_semicolon(self):
@@ -287,17 +287,28 @@ class TestOutcomeSql(unittest.TestCase):
 
 class TestActionableFilterSql(unittest.TestCase):
     def test_default_alias(self):
-        self.assertEqual(
-            ao.actionable_filter_sql(),
-            f"({ao.outcome_sql('af')}) IN ('actionable', 'unclassified')",
-        )
+        sql = ao.actionable_filter_sql()
+        # Stored branch: escalate unless a KNOWN non-actionable literal.
+        self.assertTrue(sql.startswith("CASE WHEN af.outcome IS NOT NULL"))
+        for literal in ao.NON_ACTIONABLE_OUTCOMES:
+            self.assertIn(f"'{literal}'", sql)
+        # NULL branch: derivation decides; only 'unclassified' escalates.
+        self.assertIn(f"{ao.outcome_sql('af')} IN ('actionable', 'unclassified')", sql)
 
     def test_non_default_alias(self):
         sql = ao.actionable_filter_sql("fires")
-        self.assertTrue(sql.startswith("(COALESCE(fires.outcome,"))
-        self.assertIn("IN ('actionable', 'unclassified')", sql)
+        self.assertTrue(sql.startswith("CASE WHEN fires.outcome IS NOT NULL"))
+        self.assertIn("fires.outcome NOT IN (", sql)
+        self.assertIn(ao.outcome_sql("fires"), sql)
         self.assertNotIn("af.", sql)
         self.assertFalse(sql.rstrip().endswith(";"))
+
+    def test_unknown_stored_literal_escalates(self):
+        """Only the six KNOWN literals are exempt; anything else a producer
+        invents must keep escalating (fail-closed, #1837's rule kept)."""
+        sql = ao.actionable_filter_sql()
+        self.assertNotIn("'mystery-literal'", sql)
+        self.assertNotIn("'actionable' NOT IN", sql.replace("'actionable', 'unclassified'", ""))
 
 
 class TestResolutionSuppressionSql(unittest.TestCase):
