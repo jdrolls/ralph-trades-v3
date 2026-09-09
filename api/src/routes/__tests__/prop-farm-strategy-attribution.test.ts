@@ -18,6 +18,19 @@ mock.module(db.replace(/\.ts$/, ''), () => ({ sql }));
 // This focused route test needs only Hono's GET registration and middleware chain.
 // Mocking that small surface keeps the existing SQL-mock pattern self-contained
 // when dependencies are not installed in the checkout.
+function matchRoute(pattern: string, pathname: string): Record<string, string> | null {
+  const patternParts = pattern.split('/').filter(Boolean);
+  const pathParts = pathname.split('/').filter(Boolean);
+  if (patternParts.length !== pathParts.length) return null;
+  const params: Record<string, string> = {};
+  for (let i = 0; i < patternParts.length; i += 1) {
+    const part = patternParts[i];
+    if (part.startsWith(':')) params[part.slice(1)] = pathParts[i];
+    else if (part !== pathParts[i]) return null;
+  }
+  return params;
+}
+
 class TestHono {
   private middleware: Array<(c: any, next: () => Promise<Response>) => Promise<Response>> = [];
   private routes = new Map<string, (c: any) => Promise<Response>>();
@@ -36,13 +49,25 @@ class TestHono {
 
   async request(path: string, options: { headers?: Record<string, string> } = {}) {
     const url = new URL(path, 'http://test');
-    const handler = this.routes.get(url.pathname);
+    let params: Record<string, string> = {};
+    let handler = this.routes.get(url.pathname);
+    if (!handler) {
+      for (const [pattern, candidate] of this.routes) {
+        const matched = matchRoute(pattern, url.pathname);
+        if (matched) {
+          handler = candidate;
+          params = matched;
+          break;
+        }
+      }
+    }
     if (!handler) return new Response('not found', { status: 404 });
     const headers = new Headers(options.headers);
     const c = {
       req: {
         method: 'GET',
         url: url.toString(),
+        param: (key: string) => params[key],
         query: (key: string) => url.searchParams.get(key) ?? undefined,
         header: (key: string) => headers.get(key) ?? undefined,
       },

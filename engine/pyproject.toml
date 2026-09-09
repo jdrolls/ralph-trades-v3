@@ -4,6 +4,12 @@ version = "6.0.0"
 description = "Self-learning strategy discovery engine"
 readme = "README.md"
 requires-python = ">=3.11"
+# Lockfiles are compiled FROM this table, not from a venv freeze (issue #1709).
+# Runtime:  engine/requirements.lock
+# Dev extra: engine/requirements-dev.lock
+#   uv pip compile pyproject.toml --constraint requirements.lock --python-platform x86_64-unknown-linux-gnu --python-version 3.12 -o requirements.lock
+#   uv pip compile pyproject.toml --extra dev --constraint requirements.lock --python-platform x86_64-unknown-linux-gnu --python-version 3.12 -o requirements-dev.lock
+# Install: uv pip sync requirements.lock && uv pip install -e . --no-deps
 dependencies = [
     "asyncpg>=0.29.0",
     "psycopg2-binary>=2.9.9",
