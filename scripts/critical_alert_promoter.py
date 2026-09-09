@@ -164,6 +164,12 @@ def _warn(message: str) -> None:
 #     fired_at <  newest   (exclusive)
 # `test_critical_alert_promoter.py` asserts both fragments appear here, so the
 # mirror cannot silently drift from the query.
+#
+# V5.4 (issues #1802 + #1781): the outcome filter below keeps deliberately
+# non-actionable fires (forward-test suppression, benign close lag) out of the
+# chronic-page count. COALESCE fail-open: NULL outcome (legacy rows, producers
+# that do not classify) is treated as actionable, so an unclassified silent
+# failure still promotes.
 SELECTION_SQL = """
 SELECT af.alert_type,
        af.subject_id,
@@ -178,6 +184,9 @@ SELECT af.alert_type,
  WHERE af.severity = 'CRITICAL'
    AND af.fired_at >= %(oldest)s
    AND af.fired_at < %(newest)s
+   -- #1802/#1781: expected suppression and benign close lag are forensic, not
+   -- actionable; NULL outcome is unclassified and stays selectable (fail-open).
+   AND COALESCE(af.outcome, 'actionable') NOT IN ('expected_suppressed', 'benign_close_lag')
    AND NOT EXISTS (
          SELECT 1
            FROM alert_dedup ad

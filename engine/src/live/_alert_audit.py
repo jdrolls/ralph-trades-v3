@@ -63,6 +63,18 @@ SEVERITY_CRITICAL = "CRITICAL"
 SEVERITY_WARNING = "WARNING"
 SEVERITY_INFO = "INFO"
 
+#: V5.4 / issues #1802 + #1781: outcome classification for the fire. The ledger
+#: row stays forensic either way — the outcome is what lets R1 (the repeat-alert
+#: killer) and R2 (the critical-alert promoter) select actionable outcomes
+#: instead of counting deliberately-suppressed expected events as chronic pages.
+#: Only the deliberately non-actionable paths write a literal; every other
+#: caller leaves `outcome=None`, and consumers MUST treat NULL (legacy rows and
+#: unclassified producers included) as actionable — fail-open, so a producer
+#: that forgets to classify can never hide a genuinely silent failure.
+OUTCOME_ACTIONABLE = "actionable"
+OUTCOME_EXPECTED_SUPPRESSED = "expected_suppressed"  # forward-test rows (V4.1.40 #239)
+OUTCOME_BENIGN_CLOSE_LAG = "benign_close_lag"  # issue #783 suppress_telegram path
+
 #: Hard ceiling on in-flight audit writes. Reached only when Postgres is stalled;
 #: past it, rows are dropped (logged) rather than queued, so a DB outage can never
 #: grow unbounded task state inside the executor process.
@@ -126,9 +138,9 @@ async def _insert(row: dict[str, Any]) -> None:
         """
         INSERT INTO alert_fires
             (alert_type, subject_id, severity, delivery_action, delivered,
-             source, message_hash, payload)
+             outcome, source, message_hash, payload)
         VALUES (:alert_type, :subject_id, :severity, :delivery_action, :delivered,
-                :source, :message_hash, CAST(:payload AS jsonb))
+                :outcome, :source, :message_hash, CAST(:payload AS jsonb))
         """
     )
 
@@ -160,6 +172,7 @@ def record_fire(
     severity: str,
     delivery_action: str,
     delivered: bool,
+    outcome: str | None = None,
     source: str = SOURCE_EXECUTOR,
     message: str | None = None,
     payload: dict | None = None,
@@ -173,6 +186,10 @@ def record_fire(
     `delivered=False`), and once after the send attempt (`ACTION_IMMEDIATE`, with
     `delivered` reflecting whether the POST succeeded).
 
+    `outcome` classifies the fire for #1781's R1/R2 selection and is only set on
+    deliberately non-actionable paths (a page dropped on purpose); leaving it
+    NULL keeps consumers treating the row as actionable.
+
     `loop` exists for the one alert that sends from a worker thread: the risk gate's
     persistent-unloaded-balance page (`risk._send_unloaded_persistent_telegram`)
     hands its POST to a daemon thread so a 10s HTTP call cannot stall every
@@ -181,6 +198,10 @@ def record_fire(
     then scheduled back onto that loop thread-safely. Without a loop from either
     source the call is a logged no-op — never a synchronous DB write, which would
     reintroduce exactly the blocking this design removes.
+
+    `outcome` classifies the fire for #1781's R1/R2 selection (issues #1802's
+    fix): only the deliberately non-actionable paths pass a literal — NULL keeps
+    every consumer treating the row as actionable.
     """
     try:
         if loop is None:
@@ -225,6 +246,7 @@ def record_fire(
             "severity": str(severity),
             "delivery_action": str(delivery_action),
             "delivered": bool(delivered),
+            "outcome": outcome,
             "source": str(source),
             "message_hash": _message_hash(message),
             "payload": encoded_payload,

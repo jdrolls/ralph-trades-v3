@@ -54,6 +54,8 @@ from src.live.risk import RiskManager, RiskLimits
 from src.live._alert_audit import (
     ACTION_DROP,
     ACTION_IMMEDIATE,
+    OUTCOME_BENIGN_CLOSE_LAG,
+    OUTCOME_EXPECTED_SUPPRESSED,
     SEVERITY_CRITICAL,
     SEVERITY_INFO,
     SEVERITY_WARNING,
@@ -6357,6 +6359,13 @@ class StrategyExecutor:
         recording the audit row, for the benign DB-close-lag case (broker flat,
         DB still open, explained by a recent broker exit fill). Same posture the
         forward-test path already uses — keep the forensic trail, kill the noise.
+
+        V5.4 (issues #1802 + #1781): the two deliberately-dropped paths now tag
+        their ``alert_fires`` row with an ``outcome`` literal
+        (``expected_suppressed`` / ``benign_close_lag``) so the repeat-alert and
+        critical-promoter routines stop counting expected events as chronic
+        pages. The row itself remains append-only forensic evidence, and the
+        missing-credentials and real-page paths stay unclassified (actionable).
         """
         # V4.1.40 (issue #239): Suppress position-mismatch alerts on forward-testing rows.
         if not _should_alert_for_strategy(strategy):
@@ -6375,8 +6384,13 @@ class StrategyExecutor:
                 reason=f"db_pos={db_pos} nt_pos={nt_pos}",
                 action_taken="alert_skipped_forward_test",
             )
+            # V5.4 (issues #1802 + #1781): tag the forensic row as expected
+            # suppression so R1/R2 stop promoting it. Severity stays CRITICAL —
+            # selection keys on outcome, not severity (and gotcha #105: the
+            # notify.py chokepoint routes INFO to a never-drained BATCH).
             record_fire(
                 "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+                outcome=OUTCOME_EXPECTED_SUPPRESSED,
             )
             return
         # Issue #783: benign DB-close lag — keep the audit row, drop the page.
@@ -6391,8 +6405,11 @@ class StrategyExecutor:
                 reason=f"db_pos={db_pos} nt_pos={nt_pos}",
                 action_taken="alert_suppressed_db_lag",
             )
+            # V5.4 (issues #1802 + #1781): same outcome tagging as the
+            # forward-test path — benign close lag is forensic, not actionable.
             record_fire(
                 "reconcile_mismatch", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+                outcome=OUTCOME_BENIGN_CLOSE_LAG,
             )
             return
         from src.config import get_settings

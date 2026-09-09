@@ -35,9 +35,17 @@ The reference query from #1311 is::
     SELECT alert_type, subject_id, severity, count(*) AS fires,
            min(fired_at) AS first_seen, max(fired_at) AS last_seen,
            count(*) FILTER (WHERE delivered) AS delivered_fires
-    FROM alert_fires WHERE fired_at > now() - interval '7 days'
+    FROM alert_fires
+    WHERE fired_at > now() - interval '7 days'
+      AND COALESCE(outcome, 'actionable') NOT IN
+          ('expected_suppressed', 'benign_close_lag')
     GROUP BY alert_type, subject_id, severity HAVING count(*) > 3
     ORDER BY count(*) DESC;
+
+The V5.4 outcome filter (#1802/#1781) keeps deliberately non-actionable fires
+— forward-test suppression and benign close lag — out of the chronic count.
+NULL outcome is unclassified and stays selectable (fail-open), so an
+unclassified silent failure still escalates.
 
 Those SQL semantics are the starting point, but :func:`group_fires` applies
 spread and severity gates on top of them. One pass then produces the counts,
@@ -129,12 +137,24 @@ HISTOGRAM_MAX_ROWS = 45
 COUNT_MARKER_RE = re.compile(r"routine:repeat-alert-count:(\d+)")
 
 FIRES_SQL = """
-    SELECT alert_type, subject_id, severity, fired_at, delivered, source
+    SELECT alert_type, subject_id, severity, fired_at, delivered, source,
+           COALESCE(outcome, 'actionable') AS outcome
     FROM alert_fires
     WHERE fired_at > now() - make_interval(days => %s)
+      -- #1802/#1781: expected suppression and benign close lag are forensic,
+      -- not actionable; NULL outcome is unclassified and stays selectable
+      -- (fail-open).
+      AND COALESCE(outcome, 'actionable') NOT IN ('expected_suppressed', 'benign_close_lag')
     ORDER BY fired_at DESC
     LIMIT %s
 """
+
+# V5.4 (issues #1802 + #1781): outcome literals mirrored from
+# engine/src/live/_alert_audit.py (scripts never import the engine). The SQL
+# above is the primary filter; group_fires_detailed re-checks so the grouping
+# stays correct for direct callers and test fixtures. Only these two literals
+# are skipped — an unknown literal stays actionable (fail-open).
+NON_ACTIONABLE_OUTCOMES = frozenset({"expected_suppressed", "benign_close_lag"})
 
 
 def _warn(message: str) -> None:
@@ -257,8 +277,12 @@ def _as_bool(value: Any) -> bool:
     return bool(value)
 
 
-def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str]:
-    """Accept a psycopg2 tuple row or a mapping (DictCursor / test fixture)."""
+def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str, str]:
+    """Accept a psycopg2 tuple row or a mapping (DictCursor / test fixture).
+
+    V5.4 (#1802/#1781) appends the outcome column; a missing outcome (legacy
+    6-column mapping fixture, NULL column) normalizes to ``actionable``.
+    """
     if isinstance(row, Mapping):
         values = (
             row.get("alert_type"),
@@ -267,15 +291,16 @@ def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str]:
             row.get("fired_at"),
             row.get("delivered"),
             row.get("source"),
+            row.get("outcome"),
         )
     elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
-        if len(row) < 6:
-            raise ValueError(f"alert_fires row has {len(row)} columns, expected 6")
-        values = tuple(row[:6])
+        if len(row) < 7:
+            raise ValueError(f"alert_fires row has {len(row)} columns, expected 7")
+        values = tuple(row[:7])
     else:
         raise ValueError(f"unsupported alert_fires row type: {type(row).__name__}")
 
-    alert_type, subject_id, severity, fired_at, delivered, source = values
+    alert_type, subject_id, severity, fired_at, delivered, source, outcome = values
     return (
         str(alert_type),
         str(subject_id),
@@ -283,6 +308,7 @@ def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str]:
         _as_utc(fired_at),
         _as_bool(delivered),
         str(source) if source else "unknown",
+        str(outcome).strip().lower() if outcome else "actionable",
     )
 
 
@@ -310,8 +336,13 @@ def group_fires_detailed(
     buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for row in rows:
-        alert_type, subject_id, severity, fired_at, delivered, source = _unpack(row)
+        alert_type, subject_id, severity, fired_at, delivered, source, outcome = _unpack(row)
         if alert_type.strip().lower() in excluded:
+            continue
+        if outcome in NON_ACTIONABLE_OUTCOMES:
+            # V5.4 (#1802/#1781): the SQL already filtered these; the re-check
+            # keeps direct callers and fixtures honest. Not counted as a gate
+            # drop — expected events are not candidate material at all.
             continue
         key = (alert_type, subject_id, severity)
         bucket = buckets.get(key)
