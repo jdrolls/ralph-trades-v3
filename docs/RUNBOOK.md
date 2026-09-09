@@ -1345,39 +1345,23 @@ SELECT
 
 ## Database Backup & Restore
 
-### Database Size Reference
+Canonical procedure: **[BACKUP_RESTORE.md](BACKUP_RESTORE.md)** (issue #1707).
 
-| Table | Typical Size | Notes |
-|-------|--------------|-------|
-| runs | 15 GB | Largest table, all run history |
-| optimizer_state | 40 MB | Bayesian optimizer states |
-| winners | 400 KB | Winning strategies |
-| Total DB | ~15 GB | Mostly the runs table |
+A full `pg_dump` of `ralph` to live disk is **not** the recovery path. `runs` is regenerable and huge; the irreplaceable money-path tables are dumped nightly, copied off-host, and proven by a weekly isolated docker restore. **Never restore onto production port 5432.**
 
-### Backup Procedure
+### Operator cheat sheet
 
-```bash
-# Full backup (takes 30-50 minutes, outputs ~12GB compressed)
-ssh ralph-live "mkdir -p ~/live/backups && PGPASSWORD=ralph pg_dump -h 127.0.0.1 -U ralph ralph | gzip > ~/live/backups/ralph_backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+| Action | Command |
+|--------|---------|
+| Nightly dump (timer) | `ralph-db-backup.timer` — 06:00 UTC on ralph-live |
+| Off-host copy | `scripts/sync-money-path-backup-offhost.sh` (called by the dump; dest = ralph-discovery `/root/ralph-backups/money-path`) |
+| Weekly restore drill | `ralph-db-restore-drill.timer` — Sunday 07:00 UTC; docker on `127.0.0.1::<ephemeral>`, never 5432 |
+| Inventory (read-only) | `bash scripts/inventory-money-path-state.sh --out /tmp/mp-inventory.json` |
+| Provider snapshots | `bash scripts/check-provider-backup-coverage.sh` |
+| Manual dump | `systemctl --user start ralph-db-backup.service` |
+| Manual drill | `systemctl --user start ralph-db-restore-drill.service` |
 
-# Check backup progress
-ssh ralph-live "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
-```
-
-**Note:** Since #743, **ralph-live is off Syncthing** — DB backups written under `~/live/backups` on ralph-live stay host-local and do NOT auto-sync to Mac/Jarvis. To pull a backup off ralph-live, copy it explicitly: `rsync -avz ralph-live:~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz ~/live/backups/`.
-
-### Restore Procedure
-
-```bash
-# Stop engine first
-systemctl --user stop ralph-engine
-
-# Restore (will take 30+ minutes)
-ssh ralph-live "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph ralph"
-
-# Restart engine
-systemctl --user start ralph-engine
-```
+RPO = 24h (daily logical dump). RTO = measured by the drill report (`rto_seconds`). WAL/`archive_mode` is **not** enabled on prod — see BACKUP_RESTORE.md.
 
 ---
 

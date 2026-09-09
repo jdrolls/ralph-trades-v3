@@ -1,0 +1,14 @@
+[Unit]
+Description=Ralph Money-Path Isolated Restore Drill Timer (weekly)
+
+[Timer]
+# Sunday 07:00 UTC — one hour after the daily 06:00 UTC money-path dump, so the
+# drill restores the just-taken dump (+ off-host copy) rather than racing it.
+# Isolated docker Postgres on 127.0.0.1::<ephemeral>; never host port 5432.
+#
+# Persistent=true catches up if the host was off at 07:00 UTC Sunday.
+OnCalendar=Sun *-*-* 07:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

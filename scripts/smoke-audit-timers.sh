@@ -179,7 +179,7 @@ if [ "$BOX" = "discovery" ]; then
     )
 else # live
     SAFE=(
-        ralph-backfill-silent-watchdog ralph-db-backup ralph-stats-refresh
+        ralph-backfill-silent-watchdog ralph-db-backup ralph-db-restore-drill ralph-stats-refresh
         ralph-fill-parity-check ralph-nt-reconciler ralph-reconcile-realized-pnl
         ralph-overnight-follower-heartbeat ralph-prop-farm-balance
         ralph-daily-digest ralph-dark-follower-liveness

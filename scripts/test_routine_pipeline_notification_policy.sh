@@ -11,8 +11,10 @@ bad() { echo "  FAIL: $1"; FAILURES=$((FAILURES + 1)); }
 
 run_backup() {
     local mode="$1"
-    T="$(mktemp -d)"; TG="$T/telegram"; mkdir -p "$T/bin" "$T/repo/scripts" "$T/repo/engine"
+    T="$(mktemp -d)"; TG="$T/telegram"; mkdir -p "$T/bin" "$T/repo/scripts/lib" "$T/repo/engine"
     cp "$ROOT/scripts/backup-money-path-tables.sh" "$T/repo/scripts/"
+    cp "$ROOT/scripts/sync-money-path-backup-offhost.sh" "$T/repo/scripts/"
+    cp "$ROOT/scripts/lib/money-path-backup-tables.sh" "$T/repo/scripts/lib/"
     cp "$ROOT/scripts/notify.sh" "$ROOT/scripts/notify.endpoint" "$T/repo/scripts/"
     chmod +x "$T/repo/scripts/notify.sh"
     printf 'TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=y\n' > "$T/repo/engine/.env"
@@ -21,14 +23,25 @@ run_backup() {
 #!/bin/bash
 echo "\$*" >> "$TG"
 EOF
+    cat > "$T/bin/psql" <<'EOF'
+#!/bin/bash
+echo 1
+EOF
+    cat > "$T/bin/schema_dump" <<'EOF'
+#!/bin/bash
+echo '-- schema-only dump'
+echo 'CREATE SCHEMA public;'
+EOF
     if [[ "$mode" == setupfail ]]; then
         printf '#!/bin/bash\nexit 12\n' > "$T/bin/mkdir"
     elif [[ "$mode" == success ]]; then
-        cat > "$T/bin/pg_dump" <<'EOF'
+        cat > "$T/bin/pg_dump" <<EOF
 #!/bin/bash
-for t in prop_farm_accounts prop_farm_payouts sim_accounts forward_test_bench live_strategies live_positions bandit_weights winners nt_executions; do
-  echo "CREATE TABLE public.$t (id integer);"
-  echo "COPY public.$t (id) FROM stdin;"
+# shellcheck source=/dev/null
+source "$T/repo/scripts/lib/money-path-backup-tables.sh"
+for t in "\${MONEY_PATH_BACKUP_TABLES[@]}"; do
+  echo "CREATE TABLE public.\$t (id integer);"
+  echo "COPY public.\$t (id) FROM stdin;"
 done
 echo 'PostgreSQL database dump complete'
 EOF
@@ -42,6 +55,8 @@ EOF
     chmod +x "$T/bin/"*
     RC=0
     PATH="$T/bin:$PATH" RALPH_BACKUP_PGHOST=test.invalid \
+        RALPH_BACKUP_PSQL="$T/bin/psql" \
+        RALPH_BACKUP_SCHEMA_DUMP_CMD="$T/bin/schema_dump" \
         bash "$T/repo/scripts/backup-money-path-tables.sh" >/dev/null 2>&1 || RC=$?
 }
 
