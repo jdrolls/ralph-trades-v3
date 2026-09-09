@@ -1,5 +1,5 @@
 [Unit]
-Description=Ralph Money-Path Table Backup (daily pg_dump of small critical tables)
+Description=Ralph Money-Path Table Backup (daily pg_dump + schema + manifest + off-host copy)
 After=network.target
 
 [Service]
@@ -7,9 +7,9 @@ Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/backup-money-path-tables.sh
-# 600s budget. A pg_dump of ~44MB across 9 small tables on localhost completes
-# in seconds; a tight cap surfaces a hung connection fast as a systemd timeout
-# rather than silently consuming a slot.
+# 600s budget. Data dump of the money-path set is seconds; schema-only dump of
+# public plus off-host scp may take a minute. A tight cap surfaces a hung
+# connection as a systemd timeout rather than silently consuming a slot.
 TimeoutStartSec=600
 
 # NO [Install] section — this oneshot is driven exclusively by

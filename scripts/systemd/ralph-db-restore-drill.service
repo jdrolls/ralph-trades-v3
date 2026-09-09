@@ -1,0 +1,21 @@
+[Unit]
+Description=Ralph Money-Path Isolated Restore Drill (weekly docker restore of latest dump; never targets prod)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/restore-money-path-drill.sh --from-latest-backup
+# 1800s budget. Pulling postgres:16 + restoring the money-path set into an
+# ephemeral container is the slow path; a tighter cap would page on a cold image
+# pull rather than a real restore failure.
+TimeoutStartSec=1800
+
+# NO [Install] section — this oneshot is driven exclusively by
+# ralph-db-restore-drill.timer. Without an [Install] target the service cannot be
+# `enable`d on its own, so it can never run at user-manager startup IN ADDITION
+# to the weekly timer schedule. Enable the TIMER, not the service:
+#   systemctl --user enable --now ralph-db-restore-drill.timer
+# Manual one-off run: `systemctl --user start ralph-db-restore-drill.service` (start
+# works without [Install]).

@@ -586,6 +586,7 @@ docs/
 ├── QUICKSTART.md            # Getting started guide
 ├── PROJECT_OVERVIEW.md      # Full architecture
 ├── RUNBOOK.md               # Operations playbook
+├── BACKUP_RESTORE.md        # Money-path dump, off-host copy, isolated restore (#1707)
 ├── API_REFERENCE.md         # API documentation
 ├── DATABASE_REFERENCE.md    # Schema reference
 ├── WINNER_MODEL.md          # Winner field definitions
