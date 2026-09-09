@@ -26,6 +26,12 @@
 #   #107 — this script runs ON the DB box by design via a superuser channel;
 #          there is deliberately NO hostname-based locality branching here.
 #
+# DELIBERATE OMISSION: no pg_monitor grant to ralph. Migration
+# scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql
+# fail-closes if the runtime role ralph's role closure includes pg_monitor /
+# pg_read_all_stats / pg_read_all_settings — the runtime role must remain
+# unprivileged (repo invariant #1700). Evidence is collected through the
+# postgres superuser channel instead.
 # Overridable channels (so the hermetic docker test runs without sudo):
 #   PSQL_ADMIN     default: sudo -n -u postgres psql -X -d ralph -v ON_ERROR_STOP=1
 #                  Used for every query/DDL. SQL is piped to its STDIN; when
@@ -33,10 +39,11 @@
 #   PG_RESTART_CMD default: sudo -n systemctl restart postgresql
 #                  Used exactly once, between ALTER SYSTEM and CREATE EXTENSION.
 #
-# Exit codes: 0 ok / no-op (already enabled) · 2 gate blocked (open positions)
-#             · 3 gate or other pre-change query failed (fail closed)
-#             · 4 restart / readiness failure · 5 post-restart verification
-#             failure. Every failure path prints a loud message; there are no
+# Exit codes: 0 ok / no-op (already enabled) · 2 gate blocked (open positions,
+#             including the pre-restart re-check) · 3 gate or other pre-change
+#             query failed (fail closed) · 4 restart / readiness failure ·
+#             5 post-restart verification failure. Every failure path prints a
+#             loud message; there are no
 #             silent fallbacks. If the restart itself fails, the ALTER SYSTEM
 #             value is already persisted (inactive until next restart) — the
 #             script reports that state honestly instead of claiming success.
@@ -58,13 +65,6 @@ EXIT_VERIFY_FAILED=5
 # shellcheck disable=SC2086  # $PSQL_ADMIN is an intentionally word-split channel string
 admin_sql() {
     printf '%s\n' "$1" | $PSQL_ADMIN -tAq -f -
-}
-
-# Multi-statement SQL (e.g. DO blocks) arrives on this function's STDIN and is
-# passed straight through to psql stdin — same gotcha-#98 contract as admin_sql.
-# shellcheck disable=SC2086
-admin_stdin() {
-    $PSQL_ADMIN -tAq -f -
 }
 
 die() {
@@ -194,73 +194,87 @@ if (( GATE_COUNT > 0 )); then
 fi
 echo "Gate passed: 0 open live_positions rows — book is flat."
 
-# ---- Step 4: capture the pre-restart marker (restart proof for verification) ----
-RC=0
-START_TIME_BEFORE="$(admin_sql "SELECT pg_postmaster_start_time();")" || RC=$?
-[[ $RC -eq 0 ]] || die "cannot read pg_postmaster_start_time() — refusing to restart without a before-marker" "$EXIT_QUERY_FAILED"
-echo "postmaster_start_time (before): $START_TIME_BEFORE"
-
-# ---- Step 5: merge pg_stat_statements into shared_preload_libraries ----
-if [[ -z "$PRELOAD_NOW" ]]; then
-    NEW_PRELOAD="pg_stat_statements"
-elif grep -q 'pg_stat_statements' <<<"$PRELOAD_NOW"; then
-    NEW_PRELOAD="$PRELOAD_NOW" # already configured; extension still missing → restart + CREATE EXTENSION below
+# ---- Step 4: restart path (skipped entirely when the library is already
+#      active in the running postmaster — e.g. a previous run died between
+#      restart and CREATE EXTENSION) ----
+START_TIME_BEFORE=""
+if grep -q 'pg_stat_statements' <<<"$PRELOAD_NOW"; then
+    echo "shared_preload_libraries already active with pg_stat_statements — no restart needed; CREATE EXTENSION only."
+    NEEDS_RESTART=0
 else
-    NEW_PRELOAD="${PRELOAD_NOW},pg_stat_statements" # append; preserve existing entries
-fi
-RC=0
-admin_sql "ALTER SYSTEM SET shared_preload_libraries = $(build_alter_system_value "$NEW_PRELOAD");" || RC=$?
-[[ $RC -eq 0 ]] || die "ALTER SYSTEM SET shared_preload_libraries failed — no restart attempted, no active change made" "$EXIT_QUERY_FAILED"
-echo "shared_preload_libraries -> '$NEW_PRELOAD' (persisted to postgresql.auto.conf)"
+    NEEDS_RESTART=1
 
-# ---- Step 6: restart (exit captured per gotcha #81; never fall open) ----
-RC=0
-# shellcheck disable=SC2086  # channel string is intentionally word-split
-$PG_RESTART_CMD || RC=$?
-if [[ $RC -ne 0 ]]; then
-    die "postgres restart command failed (rc=$RC) — FAILING LOUD, not falling open. Note: the ALTER SYSTEM value is persisted but NOT active until a successful restart; inspect and retry manually." "$EXIT_RESTART_FAILED"
-fi
-echo "Restart command completed (rc=0)."
+    RC=0
+    START_TIME_BEFORE="$(admin_sql "SELECT pg_postmaster_start_time();")" || RC=$?
+    [[ $RC -eq 0 ]] || die "cannot read pg_postmaster_start_time() — refusing to restart without a before-marker" "$EXIT_QUERY_FAILED"
+    echo "postmaster_start_time (before): $START_TIME_BEFORE"
 
-# ---- Step 7: readiness wait (up to READINESS_TIMEOUT_SECS) ----
-echo "Waiting for postgres to accept connections (up to ${READINESS_TIMEOUT_SECS}s)..."
-READY=0
-for _ in $(seq 1 "$READINESS_TIMEOUT_SECS"); do
-    if admin_sql "SELECT 1;" >/dev/null 2>&1; then
-        READY=1
-        break
+    # Merge pg_stat_statements into shared_preload_libraries (append; preserve
+    # existing entries).
+    if [[ -z "$PRELOAD_NOW" ]]; then
+        NEW_PRELOAD="pg_stat_statements"
+    else
+        NEW_PRELOAD="${PRELOAD_NOW},pg_stat_statements"
     fi
-    sleep 1
-done
-[[ $READY -eq 1 ]] || die "postgres not accepting connections after ${READINESS_TIMEOUT_SECS}s — fail closed" "$EXIT_RESTART_FAILED"
+    RC=0
+    admin_sql "ALTER SYSTEM SET shared_preload_libraries = $(build_alter_system_value "$NEW_PRELOAD");" || RC=$?
+    [[ $RC -eq 0 ]] || die "ALTER SYSTEM SET shared_preload_libraries failed — no restart attempted, no active change made" "$EXIT_QUERY_FAILED"
+    echo "shared_preload_libraries -> '$NEW_PRELOAD' (persisted to postgresql.auto.conf)"
 
-# ---- Step 8: create the extension (post-restart) ----
+    # TOCTOU re-check: the flat-book gate ran earlier; re-verify IMMEDIATELY
+    # before the restart. A pending ALTER SYSTEM value is INERT until a
+    # restart, so refusing here is always safe; a later successful run
+    # recomputes the append correctly.
+    RC=0
+    GATE_RECHECK="$(admin_sql "SELECT count(*) FROM live_positions WHERE closed_at IS NULL;")" || RC=$?
+    if [[ $RC -ne 0 ]]; then
+        die "pre-restart gate re-check FAILED — restart REFUSED. The ALTER SYSTEM value is persisted but NOT active until a restart; rollback: sudo -n -u postgres psql -d ralph -c \"ALTER SYSTEM RESET shared_preload_libraries;\" then reload." "$EXIT_QUERY_FAILED"
+    fi
+    if [[ ! "$GATE_RECHECK" =~ ^[0-9]+$ ]] || (( GATE_RECHECK > 0 )); then
+        echo "REFUSING restart: book no longer flat (${GATE_RECHECK:-malformed} open live_positions row(s) at re-check) — issue #1824 gate." >&2
+        echo "State is honest: the ALTER SYSTEM value is persisted but NOT active until a restart. Rollback: sudo -n -u postgres psql -d ralph -c \"ALTER SYSTEM RESET shared_preload_libraries;\" then reload." >&2
+        exit "$EXIT_GATE_BLOCKED"
+    fi
+    echo "Pre-restart re-check passed: book still flat."
+
+    # Restart (exit captured per gotcha #81; never fall open).
+    RC=0
+    # shellcheck disable=SC2086  # channel string is intentionally word-split
+    $PG_RESTART_CMD || RC=$?
+    if [[ $RC -ne 0 ]]; then
+        die "postgres restart command failed (rc=$RC) — FAILING LOUD, not falling open. Note: the ALTER SYSTEM value is persisted but NOT active until a successful restart; inspect and retry manually." "$EXIT_RESTART_FAILED"
+    fi
+    echo "Restart command completed (rc=0)."
+
+    # Readiness wait (up to READINESS_TIMEOUT_SECS).
+    echo "Waiting for postgres to accept connections (up to ${READINESS_TIMEOUT_SECS}s)..."
+    READY=0
+    for _ in $(seq 1 "$READINESS_TIMEOUT_SECS"); do
+        if admin_sql "SELECT 1;" >/dev/null 2>&1; then
+            READY=1
+            break
+        fi
+        sleep 1
+    done
+    [[ $READY -eq 1 ]] || die "postgres not accepting connections after ${READINESS_TIMEOUT_SECS}s — fail closed" "$EXIT_RESTART_FAILED"
+fi
+
+# ---- Step 5: create the extension (post-restart, or no-restart path) ----
 RC=0
 admin_sql "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;" || RC=$?
-[[ $RC -eq 0 ]] || die "CREATE EXTENSION pg_stat_statements failed after restart" "$EXIT_VERIFY_FAILED"
+[[ $RC -eq 0 ]] || die "CREATE EXTENSION pg_stat_statements failed" "$EXIT_VERIFY_FAILED"
 
-# ---- Step 9: conditional grant — let the ops/runtime role read the evidence
-#      without superuser; skipped loudly when the role is absent ----
-RC=0
-admin_stdin <<'SQL' || RC=$?
-DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ralph') THEN
-        GRANT pg_monitor TO ralph;
-        RAISE NOTICE 'granted pg_monitor to role ralph (pg_stat_statements evidence access without superuser)';
-    ELSE
-        RAISE NOTICE 'role ralph absent; skipping pg_monitor grant';
-    END IF;
-END
-$$;
-SQL
-[[ $RC -eq 0 ]] || die "pg_monitor grant DO block failed" "$EXIT_VERIFY_FAILED"
-
-# ---- Step 10: verification (fail closed) ----
-if ! run_verification "$START_TIME_BEFORE"; then
+# ---- Step 6: verification (fail closed). The restart-proof check runs only
+#      when this run actually restarted the postmaster. ----
+if [[ $NEEDS_RESTART -eq 1 ]]; then
+    VERIFY_BEFORE="$START_TIME_BEFORE"
+else
+    VERIFY_BEFORE=""
+fi
+if ! run_verification "$VERIFY_BEFORE"; then
     die "verification FAILED — see errors above" "$EXIT_VERIFY_FAILED"
 fi
 
-# ---- Step 11: summary ----
+# ---- Step 7: summary ----
 print_summary "enabled successfully (restart verified)"
 exit "$EXIT_OK"

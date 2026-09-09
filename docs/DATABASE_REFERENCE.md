@@ -706,11 +706,14 @@ maintenance halt is the window where the book reliably flattens.
 ### Collecting evidence
 
 ```bash
-sudo -n -u postgres psql -d ralph -f scripts/collect_pg_workload_evidence.sql
+# Gotcha #99: pipe the file on stdin — the postgres OS user cannot read
+# paths under the invoking user's home directory.
+sudo -n -u postgres psql -d ralph -X -v ON_ERROR_STOP=1 -f - \
+  < scripts/collect_pg_workload_evidence.sql
 ```
 
-Run as postgres superuser (or a role with `pg_monitor`) AFTER
-`pg_stat_statements` is enabled. Re-run periodically (weekly is enough).
+Run as postgres superuser AFTER `pg_stat_statements` is enabled. Re-run
+periodically (weekly is enough).
 pg_stat_statements statistics reset on every server restart and via
 `pg_stat_statements_reset()`, so restarts zero the counters. Collect at least
 7 days of snapshots BEFORE proposing any memory change — a single snapshot

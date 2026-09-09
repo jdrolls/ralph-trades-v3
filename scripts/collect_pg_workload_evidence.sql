@@ -1,6 +1,6 @@
 -- collect_pg_workload_evidence.sql — workload evidence snapshot (issue #1824).
 --
--- Run as postgres superuser (or a role with pg_monitor) AFTER pg_stat_statements
+-- Run as the postgres superuser AFTER pg_stat_statements
 -- is enabled via scripts/enable_pg_stat_statements.sh:
 --   sudo -n -u postgres psql -d ralph -f scripts/collect_pg_workload_evidence.sql
 --

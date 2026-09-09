@@ -10,11 +10,19 @@
 # post-restart verification actually exercises a fresh postmaster.
 #
 # Cases:
-#   1. GATE BLOCKED       — one open live_positions row → exit 2, nothing changed
+#   1. GATE BLOCKED       — one open live_positions row → exit 2, NOTHING
+#                           changed (no restart attempted, no pending ALTER SYSTEM)
 #   2. GATE FAIL-CLOSED   — live_positions missing → exit 3, nothing changed
 #   3. FLAT-BOOK HAPPY    — zero rows → exit 0, library loaded + verified
 #   4. IDEMPOTENT         — rerun → ALREADY ENABLED fast path, no second restart
 #   5. APPEND MERGE       — existing preload lib is preserved, not overwritten
+#
+# "Nothing changed" in cases 1-2 is proven BOTH ways (reviewer finding on the
+# first draft): SHOW alone cannot see a pending ALTER SYSTEM write (it lands in
+# postgresql.auto.conf and is invisible until restart), so the assertions check
+# pg_file_settings for a pending shared_preload_libraries row AND a restart
+# stub that records invocation and fails (exit 42) — the marker file must NOT
+# exist after a refused run.
 #
 # Gotcha #81 discipline: exit codes captured with `RC=0; cmd || RC=$?`.
 
@@ -23,14 +31,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/enable_pg_stat_statements.sh"
 CONTAINER="ralph-1824-pgss-test-$$"
+STUB_DIR="$(mktemp -d)"
+STUB_MARKER="$STUB_DIR/restart-invoked"
 
 [[ -f "$SCRIPT" ]] || { echo "FAIL: script not found at $SCRIPT"; exit 1; }
 
 FAIL_COUNT=0
 fail() { printf 'FAIL: %s\n' "$1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 pass() { printf 'PASS: %s\n' "$1"; }
-cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; rm -rf "$STUB_DIR"; }
 trap cleanup EXIT
+
+# Restart stub: records invocation in a marker file, then FAILS (exit 42).
+# If the script wrongly attempts a restart on a refused path, both the marker
+# and the non-zero exit betray it.
+printf '#!/usr/bin/env bash\necho invoked >> %q\nexit 42\n' "$STUB_MARKER" > "$STUB_DIR/stub_restart.sh"
+chmod +x "$STUB_DIR/stub_restart.sh"
 
 # Overridden channels: stdin MUST flow to the in-container psql (`docker exec
 # -i`) because the script feeds SQL on stdin (gotcha #98).
@@ -62,6 +78,7 @@ seed_live_positions() { # flat unless $1 = "open"
 preload_value() { q "SHOW shared_preload_libraries;"; }
 ext_present() { [[ -n "$(q "SELECT 1 FROM pg_extension WHERE extname='pg_stat_statements';")" ]]; }
 start_time() { q "SELECT pg_postmaster_start_time();"; }
+pending_preload_rows() { q "SELECT count(*) FROM pg_file_settings WHERE name='shared_preload_libraries';"; }
 
 printf '%s\n' 'Booting ephemeral PostgreSQL 16 (shared_preload_libraries empty).'
 docker run -d --name "$CONTAINER" -e POSTGRES_PASSWORD=test -e POSTGRES_DB=postgres postgres:16 >/dev/null
@@ -87,6 +104,10 @@ grep -q 'REFUSING: 1 open live_positions row' <<<"$OUT" \
     && pass 'loud REFUSING message with row count' \
     || fail "no REFUSING message in output:
 $OUT"
+if [[ ! -f "$STUB_MARKER" ]]; then pass 'restart stub never invoked on the refused path'; else fail 'restart was attempted despite gate refusal'; fi
+[[ "$(pending_preload_rows)" == "0" ]] \
+    && pass 'no pending shared_preload_libraries write after refusal (pg_file_settings clean)' \
+    || fail "pending ALTER SYSTEM write leaked through the gate: $(pending_preload_rows) row(s)"
 
 # ---- Case 2: GATE FAIL-CLOSED — missing table must fail closed ----
 echo '--- case 2: gate query fails (live_positions dropped) ---'
@@ -105,6 +126,10 @@ grep -q 'gate query FAILED' <<<"$OUT" \
     && pass 'loud gate-query-failure message' \
     || fail "no gate-query-failure message in output:
 $OUT"
+if [[ ! -f "$STUB_MARKER" ]]; then pass 'restart stub never invoked on the fail-closed path'; else fail 'restart was attempted despite fail-closed'; fi
+[[ "$(pending_preload_rows)" == "0" ]] \
+    && pass 'no pending shared_preload_libraries write after fail-closed (pg_file_settings clean)' \
+    || fail "pending ALTER SYSTEM write leaked through fail-closed: $(pending_preload_rows) row(s)"
 
 # ---- Case 3: FLAT-BOOK HAPPY PATH — real restart, enablement verified ----
 echo '--- case 3: flat-book happy path (real container restart) ---'
@@ -148,6 +173,8 @@ $OUT"
 
 # ---- Case 5: APPEND MERGE — an existing preload entry must survive ----
 echo '--- case 5: append merge (auto_explain preserved) ---'
+# Re-seed the flat book so this case does not depend on the state left by case 3.
+seed_live_positions
 q "ALTER SYSTEM SET shared_preload_libraries = 'auto_explain';" >/dev/null
 docker restart "$CONTAINER" >/dev/null
 wait_ready || { echo 'FAIL: container never became ready after preload reconfig'; exit 1; }

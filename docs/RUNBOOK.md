@@ -263,9 +263,10 @@ ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -tA \
 # 2. Run the gated, idempotent enabler ON ralph-live (sudo channel):
 ssh ralph-live "cd ~/live/ralph-trades-v3 && bash scripts/enable_pg_stat_statements.sh"
 
-# 3. Evidence follow-up (weekly; stats reset on every restart):
-ssh ralph-live "sudo -n -u postgres psql -d ralph \
-  -f ~/live/ralph-trades-v3/scripts/collect_pg_workload_evidence.sql"
+# 3. Evidence follow-up (weekly; stats reset on every restart). The file is
+#    piped on stdin — gotcha #99: the postgres OS user cannot read /home/ubuntu.
+ssh ralph-live "sudo -n -u postgres psql -d ralph -X -v ON_ERROR_STOP=1 \
+  -f - < ~/live/ralph-trades-v3/scripts/collect_pg_workload_evidence.sql"
 ```
 
 Exit codes: `0` ok/no-op · `2` gate blocked (open positions — try again in the
