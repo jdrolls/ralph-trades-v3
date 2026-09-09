@@ -14,6 +14,7 @@ import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import { MODES, parseEnum } from '../lib/query-params';
+import { selectDiscoveryTrades, TradeArtifactError } from '../lib/run-trades';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -162,23 +163,36 @@ router.get('/api/trades/:runId', async (c) => {
     }
   }
   
-  // If no file found, generate trades from raw_results if available
+  // Artifact table first (#1704); legacy raw_results.trades is fallback only.
   try {
     const runs = await sql`
-      SELECT raw_results FROM runs WHERE id = ${runId}
+      SELECT rta.payload AS artifact_payload,
+             rta.checksum_sha256,
+             rta.codec,
+             rta.schema_version,
+             r.raw_results->'trades' AS discovery_trades
+      FROM runs r
+      LEFT JOIN run_trade_artifacts rta ON rta.run_id = r.id
+      WHERE r.id = ${runId}
     `;
-    
-    if (runs.length > 0 && runs[0].raw_results?.trades) {
-      const trades = runs[0].raw_results.trades;
-      const csv = generateTradesCSV(trades);
-      return new Response(csv, {
-        headers: {
-          'Content-Type': 'text/csv',
-          'Content-Disposition': `attachment; filename="trades_${runId}.csv"`,
-        },
-      });
+
+    if (runs.length > 0) {
+      const trades = selectDiscoveryTrades(runs[0]);
+      if (Array.isArray(trades) && trades.length > 0) {
+        const csv = generateTradesCSV(trades as Array<Record<string, unknown>>);
+        return new Response(csv, {
+          headers: {
+            'Content-Type': 'text/csv',
+            'Content-Disposition': `attachment; filename="trades_${runId}.csv"`,
+          },
+        });
+      }
     }
   } catch (e) {
+    if (e instanceof TradeArtifactError) {
+      console.error('Trade artifact verification failed:', e);
+      return c.json({ error: 'Trade artifact failed verification', message: e.message }, 500);
+    }
     console.error('Error generating trades CSV:', e);
   }
   

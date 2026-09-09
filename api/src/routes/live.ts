@@ -25,6 +25,7 @@ import {
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
 import { selectBacktestHistory } from './live-backtest-history';
+import { selectDiscoveryTrades } from '../lib/run-trades';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -1018,15 +1019,26 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
            wft.trades AS fresh_trades,
            wft.computed_at AS fresh_computed_at,
            wft.data_end AS fresh_backtest_end,
+           rta.payload AS artifact_payload,
+           rta.checksum_sha256,
+           rta.codec,
+           rta.schema_version,
+           rta.trade_count,
            r.raw_results->'trades' AS discovery_trades,
            r.backtest_end AS discovery_backtest_end
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
     JOIN runs r ON r.id = w.run_id
     LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id
+    LEFT JOIN run_trade_artifacts rta ON rta.run_id = r.id
     WHERE ls.id = ${id}
   `;
-  const backtestHistory = selectBacktestHistory(btRows[0]);
+  const btRow = btRows[0];
+  const backtestHistory = selectBacktestHistory(
+    btRow
+      ? { ...btRow, discovery_trades: selectDiscoveryTrades(btRow) }
+      : undefined,
+  );
 
   const btWindow = filterBacktestWindow(backtestHistory.trades, BACKTEST_WINDOW_DAYS, contractMultiplier);
   const backtestTrades = btWindow.trades;

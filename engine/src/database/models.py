@@ -214,6 +214,26 @@ class Run(Base):
     regime: Mapped["Regime"] = relationship()
 
 
+class RunTradeArtifact(Base):
+    """Checksummed gzip-json trade series for one research run (#1704)."""
+
+    __tablename__ = "run_trade_artifacts"
+
+    run_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("runs.id"), primary_key=True
+    )
+    schema_version: Mapped[str] = mapped_column(Text, nullable=False)
+    codec: Mapped[str] = mapped_column(Text, nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    trade_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class BanditWeight(Base):
     """Thompson Sampling weight for strategy selection."""
 

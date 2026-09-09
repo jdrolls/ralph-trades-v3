@@ -77,6 +77,24 @@ The primary table. Every run (pass or fail) is recorded here.
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
 
+**Trade artifacts (#1704):** Full per-trade series live in `run_trade_artifacts` (gzip-json BYTEA, sha256 of payload, schema `run-trades/v1`). `runs.raw_results` keeps compact metrics/provenance plus a `trade_artifact` pointer. Legacy `raw_results.trades` remains a reader fallback until backfill strips it. Do not treat discovery-host `engine/data/results/*.parquet` as durable.
+
+### `run_trade_artifacts` — durable trade series (#1704)
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `run_id` | uuid PK/FK | `runs.id` |
+| `schema_version` | text | `run-trades/v1` |
+| `codec` | text | `gzip-json` |
+| `checksum_sha256` | text | SHA-256 of `payload` bytes |
+| `byte_size` | bigint | Compressed size |
+| `trade_count` | integer | Rows in the decoded array |
+| `payload` | bytea | gzip JSON array of trades |
+| `source` | text | `save_run` / `backfill-json` / `backfill-parquet` / `rebacktest` |
+| `published_at` | timestamptz | When the artifact was written |
+
+Bounded backfill: `scripts/backfill_run_trade_artifacts.py` (`--limit`, `--execute`, `--allow-prod`, `--measure`).
+
 **Research provenance (#1686):** New duplicate and optimizer lookups require a
 non-NULL `trial_identity`/`compatibility_key` matching the pinned dataset and
 objective contract. Legacy rows and checkpoints remain queryable for audit but
@@ -580,7 +598,8 @@ raw_results->'apex'->'phase3'->>'pass_rate'
 raw_results->'apex'->'phase3'->>'avg_days'
 
 -- Trade statistics
-raw_results->'trades'  -- Array of individual trades
+raw_results->'trades'  -- LEGACY array of individual trades (fallback until #1704 backfill)
+raw_results->'trade_artifact'  -- #1704 pointer: schema_version, codec, checksum_sha256, byte_size, trade_count
 raw_results->'stats'->'profit_factor'
 raw_results->'stats'->'max_drawdown'
 raw_results->'stats'->'win_rate'
