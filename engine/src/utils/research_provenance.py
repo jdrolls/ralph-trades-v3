@@ -32,6 +32,7 @@ RESEARCH_CODE_PATHS = (
     "src/config.py",
     "src/strategies",
     "src/backtest/vectorized.py",
+    "src/backtest/prepared_inputs.py",
     "src/backtest/signal_align.py",
     "src/data/loader.py",
     "src/learning",
