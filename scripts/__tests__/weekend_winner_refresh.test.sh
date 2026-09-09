@@ -57,6 +57,8 @@ if [[ "$1" == "-" ]]; then
         thin) echo 'EXCLUDE|ES|span 59.0d<60.0d'; echo 'SURVIVING|'; echo 'COHORT|1|1'; exit 0 ;;
         unreadable) echo 'EXCLUDE|ES|parquet unreadable'; echo 'SURVIVING|'; echo 'COHORT|1|1'; exit 0 ;;
         stale-mtime) echo 'OK|ES|span=301.0d'; echo 'ERROR|newest cohort parquet is 49.0h old'; echo 'SURVIVING|ES'; echo 'COHORT|1|0'; exit 1 ;;
+        abort-after-pass) echo 'OK|ES|span=301.0d'; echo 'OK|newest-cache|age=0.0h'; echo 'SURVIVING|ES'; echo 'COHORT|1|0'; kill -ABRT $$ ;;
+        abort-silent) kill -ABRT $$ ;;
         escape) echo 'ERROR|A<B&C>D'; echo 'SURVIVING|ES'; echo 'COHORT|1|0'; exit 1 ;;
         warning) echo 'WARNING|ES: span 123.0d is below target 300.0d'; echo 'SURVIVING|ES'; echo 'COHORT|1|0'; exit 0 ;;
         partial) echo 'OK|ES|span=301.0d'; echo 'EXCLUDE|NQ|span 28.0d is below hard floor 60.0d'; echo 'OK|CL|span=301.0d'; echo 'OK|YM|span=301.0d'; echo 'SURVIVING|ES,CL,YM'; echo 'COHORT|4|1'; exit 0 ;;
@@ -290,6 +292,52 @@ leading_zero_tunable_is_rejected() {
     rm -rf "$FIXTURE"
 }
 
+# --- issue #1762: preflight judgment follows the emitted verdict, severities are graded ----
+preflight_teardown_abort_after_pass_proceeds() {
+    # The pyarrow teardown abort (issue #1762, journal: "terminate called without an active
+    # exception", exit 134) happens AFTER the verdict is on the wire. A complete PASS verdict
+    # must survive it, loudly — otherwise a healthy cache destroys the nightly sweep.
+    local rc=0; make_fixture; run_wrapper abort-after-pass || rc=$?
+    if [[ "$rc" -eq 0 ]] && grep -q 'bulk_refresh_winners.py --all' "$FIXTURE/python.log" \
+        && grep -q 'aborted (exit 134) AFTER emitting a complete PASS verdict' "$FIXTURE/log" \
+        && grep -q 'cache preflight passed' "$FIXTURE/log"; then
+        ok 'a teardown abort after a complete PASS verdict proceeds loudly on the verdict'
+    else bad "abort-after-pass proceed (rc=$rc; log=$(tail -5 "$FIXTURE/log" 2>/dev/null))"; fi
+    rm -rf "$FIXTURE"
+}
+preflight_silent_abort_fails_closed() {
+    # A crash that loses the buffered verdict (SIGABRT before flush) must behave exactly like
+    # the old exit-code gate: no verdict, no refresh, engine untouched.
+    local rc=0; make_fixture; run_wrapper abort-silent || rc=$?
+    if [[ "$rc" -eq 134 && ! -s "$FIXTURE/systemctl.log" ]] && grep -q 'PREFLIGHT FAILED' "$FIXTURE/curl.log"; then
+        ok 'a verdict-loss crash still fails closed before the engine is touched'
+    else bad "abort-silent fail-closed (rc=$rc; out=$(cat "$FIXTURE/wrapper.out" 2>/dev/null))"; fi
+    rm -rf "$FIXTURE"
+}
+preflight_exits_without_interpreter_teardown() {
+    # Structural assertion (the stub harness replaces python wholesale): the reader must flush
+    # explicitly and leave via os._exit so the pyarrow thread-pool teardown cannot abort after
+    # a passing verdict.
+    if grep -Fq 'sys.stdout.flush()' "$SCRIPT" && grep -Fq 'sys.stderr.flush()' "$SCRIPT" \
+        && grep -Fq 'os._exit(1 if global_fatals else 0)' "$SCRIPT" \
+        && ! grep -Fq 'raise SystemExit(1 if global_fatals else 0)' "$SCRIPT"; then
+        ok 'preflight reader exits via explicit flush + os._exit, skipping native teardown'
+    else bad 'preflight reader still relies on interpreter teardown'; fi
+}
+sweep_notification_severities_are_graded() {
+    # Structural assertion: failures keep the CRITICAL default, the stall is WARNING, and
+    # routine start/heartbeat/completion traffic is INFO so the chronic-CRITICAL promoter
+    # (#1312) no longer counts successful sweeps as unresolved emergencies.
+    if grep -Fq 'local sev="${2:-CRITICAL}"' "$SCRIPT" \
+        && grep -Fq -- '--severity "$sev"' "$SCRIPT" \
+        && grep -Fq 'restart engine" INFO' "$SCRIPT" \
+        && grep -Fq 'ETA ${eta}." INFO' "$SCRIPT" \
+        && grep -Fq 'refresh remains running." WARNING' "$SCRIPT" \
+        && grep -Fq '"$COMPLETION_SEVERITY"' "$SCRIPT"; then
+        ok 'notification severities are graded (failures CRITICAL, stall WARNING, routine INFO)'
+    else bad 'notification severity grading'; fi
+}
+
 echo 'weekend_winner_refresh regression tests'
 # --- issue #1342 AC5/AC6: coverage is reported explicitly and recorded durably -----------
 LEDGER_REL="engine/state/weekend_refresh_coverage.jsonl"
@@ -427,6 +475,10 @@ ceiling_rejects_rounded_down_breach
 ceiling_allows_exactly_at_limit
 nan_freshness_tunable_is_rejected
 leading_zero_tunable_is_rejected
+preflight_teardown_abort_after_pass_proceeds
+preflight_silent_abort_fails_closed
+preflight_exits_without_interpreter_teardown
+sweep_notification_severities_are_graded
 
 # ===== #1343: daily cadence — archived-population plumbing ==================
 include_archived_default_passes_flag() {
