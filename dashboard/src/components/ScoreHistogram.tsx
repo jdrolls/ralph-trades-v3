@@ -77,11 +77,9 @@ function getPaBarColor(bucket: number, minBucket: number, maxBucket: number): st
   return PA_COLORS[idx];
 }
 
-export function isEvalHistogram(metadata?: ScoreMetadata, data: ScoreDistributionItem[] = []): boolean {
+export function isEvalHistogram(metadata?: ScoreMetadata, _data: ScoreDistributionItem[] = []): boolean {
   if (metadata?.score_units === 'eval_score' || metadata?.mode === 'eval') return true;
-  if (metadata?.score_units === 'pa_extraction_ev' || metadata?.mode === 'pa') return false;
-  const maxBucket = Math.max(metadata?.max_bucket ?? 0, ...data.map((d) => d.bucket), 0);
-  return metadata?.bin_width === 10 && maxBucket <= 100;
+  return false;
 }
 
 export function buildHistogramSeries(

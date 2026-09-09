@@ -90,6 +90,16 @@ describe('#1698 score-distribution mode contract', () => {
     expect(allSql()).not.toContain('LEAST(');
   });
 
+  test('metric_version requests are not cached (unbounded public key)', async () => {
+    responses = [
+      distRows([{ bucket: 10, count: 1, total_count: 1, metric_version: 'v-a' }]),
+      distRows([{ bucket: 10, count: 2, total_count: 2, metric_version: 'v-b' }]),
+    ];
+    await router.request('/api/learning/score-distribution?mode=eval&period=all&metric_version=v-a');
+    await router.request('/api/learning/score-distribution?mode=eval&period=all&metric_version=v-b');
+    expect(queries.filter((q) => q.text.includes('filtered_runs')).length).toBe(2);
+  });
+
   test('cache key isolates eval from pa', async () => {
     responses = [
       distRows([{ bucket: 10, count: 11, total_count: 11, bin_width: 10, metric_version: 'eval-cache' }]),

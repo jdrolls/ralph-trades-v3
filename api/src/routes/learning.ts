@@ -14,7 +14,10 @@ type ScoreDistCacheEntry = { data: unknown; ts: number };
 const _scoreDistributionCache = new Map<string, ScoreDistCacheEntry>();
 const SCORE_DIST_CACHE_TTL = 60_000;
 
+// Gotcha #9: V5.1 dual-mode reset. Previous 2026-03-12 stamp was V5.0 and mixed
+// a few days of pre-mode runs into period=all histograms.
 const V5_RESET = '2026-03-15 13:46:00';
+const SCORE_DIST_CACHE_MAX = 16;
 const PA_NICE_WIDTHS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000] as const;
 
 type LearningMode = 'eval' | 'pa';
@@ -82,12 +85,17 @@ router.get('/api/learning/score-distribution', async (c) => {
 
   const period = parsePeriod(c.req.query('period'));
   const metricVersion = c.req.query('metric_version') || '';
-  const cacheKey = `${mode}:${period}:${metricVersion}`;
+  // Optional metric_version is raw user input — do not put it in the cache key
+  // (unbounded cardinality on a public endpoint). Dashboard callers omit it.
+  const cacheable = metricVersion === '';
+  const cacheKey = `${mode}:${period}`;
 
-  const cached = _scoreDistributionCache.get(cacheKey);
-  const now = Date.now();
-  if (cached && now - cached.ts < SCORE_DIST_CACHE_TTL) {
-    return c.json(cached.data);
+  if (cacheable) {
+    const cached = _scoreDistributionCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && now - cached.ts < SCORE_DIST_CACHE_TTL) {
+      return c.json(cached.data);
+    }
   }
 
   const modeLiteral = modeSqlLiteral(mode);
@@ -186,7 +194,13 @@ router.get('/api/learning/score-distribution', async (c) => {
       },
     };
 
-    _scoreDistributionCache.set(cacheKey, { data: response, ts: Date.now() });
+    if (cacheable) {
+      if (_scoreDistributionCache.size >= SCORE_DIST_CACHE_MAX) {
+        const oldest = _scoreDistributionCache.keys().next().value;
+        if (oldest !== undefined) _scoreDistributionCache.delete(oldest);
+      }
+      _scoreDistributionCache.set(cacheKey, { data: response, ts: Date.now() });
+    }
     return c.json(response);
   } catch (error) {
     console.error('Score distribution error:', error);
