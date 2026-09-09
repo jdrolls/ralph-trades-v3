@@ -1,15 +1,9 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
-import { api, BanditWeight, RegimePerformance } from '@/lib/api';
+import { api, BanditWeight, RegimePerformance, ScoreDistributionResponse } from '@/lib/api';
 import BanditHeatmap from '@/components/BanditHeatmap';
 import ScoreHistogram from '@/components/ScoreHistogram';
-
-// V3.4.5: Enhanced score distribution types
-interface ScoreDistributionData {
-  distribution: Array<{ bucket: number; count: number; percentage: number }>;
-  metadata: { total_count: number; avg_score: number; median_score: number; period: string };
-}
 
 type BanditMode = 'eval' | 'pa';
 
@@ -17,45 +11,53 @@ export default function LearningPage() {
   const [evalBandits, setEvalBandits] = useState<BanditWeight[]>([]);
   const [paBandits, setPaBandits] = useState<BanditWeight[]>([]);
   const [banditMode, setBanditMode] = useState<BanditMode>('eval');
+  const [period, setPeriod] = useState<'7d' | '30d' | '90d' | 'all'>('all');
   const [regimePerformance, setRegimePerformance] = useState<RegimePerformance[]>([]);
-  const [scoreData, setScoreData] = useState<ScoreDistributionData | null>(null);
+  const [scoreData, setScoreData] = useState<ScoreDistributionResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    loadData();
+    async function loadBandits() {
+      try {
+        const [evalData, paData] = await Promise.all([
+          api.bandits('eval'),
+          api.bandits('pa'),
+        ]);
+        setEvalBandits(evalData);
+        setPaBandits(paData);
+      } catch (error) {
+        console.error('Failed to load bandits:', error);
+      }
+    }
+    loadBandits();
   }, []);
 
-  async function loadData() {
-    setLoading(true);
-    try {
-      const [evalData, paData, regimeData, distData] = await Promise.all([
-        api.bandits('eval'),
-        api.bandits('pa'),
-        api.regimePerformance(),
-        api.scoreDistribution(),
-      ]);
-      setEvalBandits(evalData);
-      setPaBandits(paData);
-      setRegimePerformance(regimeData);
-      setScoreData(distData);
-    } catch (error) {
-      console.error('Failed to load learning data:', error);
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    let cancelled = false;
+    async function loadModeScoped() {
+      setLoading(true);
+      try {
+        const [regimeData, distData] = await Promise.all([
+          api.regimePerformance(banditMode),
+          api.scoreDistribution(period, banditMode),
+        ]);
+        if (cancelled) return;
+        setRegimePerformance(regimeData.performance);
+        setScoreData(distData);
+      } catch (error) {
+        console.error('Failed to load learning data:', error);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     }
-  }
+    loadModeScoped();
+    return () => { cancelled = true; };
+  }, [banditMode, period]);
 
-  // V3.4.5: Handle period change from histogram
-  const handlePeriodChange = useCallback(async (period: string) => {
-    try {
-      const distData = await api.scoreDistribution(period as '7d' | '30d' | '90d' | 'all');
-      setScoreData(distData);
-    } catch (error) {
-      console.error('Failed to load score distribution:', error);
-    }
+  const handlePeriodChange = useCallback((nextPeriod: string) => {
+    setPeriod(nextPeriod as '7d' | '30d' | '90d' | 'all');
   }, []);
 
-  // Group regime performance by strategy
   const strategyRegimeMap = regimePerformance.reduce((acc, item) => {
     if (!acc[item.strategy_type_id]) {
       acc[item.strategy_type_id] = [];
@@ -65,8 +67,12 @@ export default function LearningPage() {
   }, {} as Record<string, RegimePerformance[]>);
 
   const currentBandits = banditMode === 'eval' ? evalBandits : paBandits;
+  const scoreUnitsLabel = banditMode === 'eval' ? 'eval score' : '$ EV';
+  const histogramTitle = banditMode === 'eval'
+    ? 'Eval Score Distribution'
+    : 'PA Extraction EV Distribution';
 
-  if (loading) {
+  if (loading && !scoreData) {
     return (
       <div className="flex items-center justify-center h-64">
         <div className="flex items-center gap-2 text-ralph-muted">
@@ -86,7 +92,29 @@ export default function LearningPage() {
         </p>
       </div>
 
-      {/* Score Distribution - V3.4.5 Enhanced */}
+      <div className="flex items-center gap-2">
+        <button
+          onClick={() => setBanditMode('eval')}
+          className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+            banditMode === 'eval'
+              ? 'bg-blue-600 text-white'
+              : 'bg-ralph-border text-ralph-muted hover:text-ralph-text'
+          }`}
+        >
+          Eval Bandits ({evalBandits.length} arms)
+        </button>
+        <button
+          onClick={() => setBanditMode('pa')}
+          className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+            banditMode === 'pa'
+              ? 'bg-green-600 text-white'
+              : 'bg-ralph-border text-ralph-muted hover:text-ralph-text'
+          }`}
+        >
+          PA Bandits ({paBandits.length} arms)
+        </button>
+      </div>
+
       <ScoreHistogram
         data={scoreData?.distribution || []}
         metadata={scoreData?.metadata ? {
@@ -94,9 +122,14 @@ export default function LearningPage() {
           avg_30d: scoreData.metadata.avg_score,
           avg_all_time: scoreData.metadata.avg_score,
           improvement_pct: 0,
-          period: scoreData.metadata.period
-        } : undefined}
-        title="Score Distribution"
+          period: scoreData.metadata.period,
+          mode: scoreData.metadata.mode,
+          score_units: scoreData.metadata.score_units,
+          metric_version: scoreData.metadata.metric_version,
+          bin_width: scoreData.metadata.bin_width,
+          max_bucket: scoreData.metadata.max_bucket,
+        } : { mode: banditMode, score_units: banditMode === 'eval' ? 'eval_score' : 'pa_extraction_ev', period }}
+        title={histogramTitle}
         height={250}
         showPercentage={true}
         showTimeFilter={true}
@@ -105,34 +138,10 @@ export default function LearningPage() {
         onPeriodChange={handlePeriodChange}
       />
 
-      {/* V5.1: Mode tabs for bandit heatmap */}
       <div>
-        <div className="flex items-center gap-2 mb-2">
-          <button
-            onClick={() => setBanditMode('eval')}
-            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
-              banditMode === 'eval'
-                ? 'bg-blue-600 text-white'
-                : 'bg-ralph-border text-ralph-muted hover:text-ralph-text'
-            }`}
-          >
-            Eval Bandits ({evalBandits.length} arms)
-          </button>
-          <button
-            onClick={() => setBanditMode('pa')}
-            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
-              banditMode === 'pa'
-                ? 'bg-green-600 text-white'
-                : 'bg-ralph-border text-ralph-muted hover:text-ralph-text'
-            }`}
-          >
-            PA Bandits ({paBandits.length} arms)
-          </button>
-        </div>
         <BanditHeatmap data={currentBandits} colorScale="winRate" />
       </div>
 
-      {/* Regime Performance by Strategy */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
         <h3 className="text-sm font-semibold text-ralph-text mb-4">
           Strategy Performance by Market Regime
@@ -155,6 +164,11 @@ export default function LearningPage() {
                       <span className="text-xs font-mono text-ralph-text w-12 text-right">
                         {(typeof regime.win_rate === 'string' ? parseFloat(regime.win_rate) : regime.win_rate)?.toFixed(1) || 0}%
                       </span>
+                      <span className="text-xs font-mono text-ralph-muted w-24 text-right">
+                        {scoreUnitsLabel} {(typeof regime.avg_optimization_score === 'string'
+                          ? parseFloat(regime.avg_optimization_score)
+                          : regime.avg_optimization_score)?.toFixed(1) || 0}
+                      </span>
                     </div>
                   </div>
                 ))}
@@ -164,7 +178,6 @@ export default function LearningPage() {
         </div>
       </div>
 
-      {/* Learning Insights Summary */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
         <h3 className="text-sm font-semibold text-ralph-text mb-4">Learning Insights</h3>
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
