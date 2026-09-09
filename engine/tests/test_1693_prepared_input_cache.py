@@ -207,11 +207,50 @@ def test_signature_mismatch_drops_symbol_htf_entries(tmp_path):
     loader = _inject_1m(tmp_path, "ES", frame)
     loader.get_multi_timeframe_data("ES", ["5m"])
     assert DataLoader.get_cache_stats()["tf_cache_size"] == 1
+    prepare_backtest_arrays(frame, trading_day_entries=False)
+    assert get_prepared_cache_stats()["size"] == 1
 
     DataLoader._global_cache_signatures["ES"] = (("fake", 1, 2, 3, 4),)
     loader.get_multi_timeframe_data("ES", ["5m"])
     leftover = [key for key in DataLoader._tf_cache if key[0] == "ES"]
     assert leftover == []
+    assert get_prepared_cache_stats()["size"] == 0
+
+
+def test_unpinned_signature_does_not_cache_htf(tmp_path):
+    frame = _ohlcv("2026-09-01 14:00", 2 * 60)
+    loader = _inject_1m(tmp_path, "ES", frame)
+    DataLoader._global_cache_signatures.pop("ES", None)
+    loader.get_multi_timeframe_data("ES", ["5m"])
+    loader.get_multi_timeframe_data("ES", ["5m"])
+    assert DataLoader.get_cache_stats()["tf_cache_size"] == 0
+
+
+def test_same_sum_different_bar_does_not_collide():
+    """A +0.01 high on bar 1 must not reuse arrays from a +0.01 high on bar 2."""
+    base = _ohlcv("2026-01-05 14:00", 7)
+    a = base.copy()
+    b = base.copy()
+    a.iloc[1, a.columns.get_loc("High")] = float(a["High"].iloc[1]) + 0.01
+    b.iloc[2, b.columns.get_loc("High")] = float(b["High"].iloc[2]) + 0.01
+    first = prepare_backtest_arrays(a, trading_day_entries=False)
+    second = prepare_backtest_arrays(b, trading_day_entries=False)
+    assert not np.array_equal(first.highs, second.highs)
+    assert get_prepared_cache_stats()["misses"] == 2
+
+
+def test_interior_ohlc_revision_misses_prepared_cache():
+    data = _ohlcv("2026-06-01 14:00", 40)
+    first = prepare_backtest_arrays(data, trading_day_entries=False)
+    revised = data.copy()
+    # Keep endpoints and max-high identical; change an interior low/close.
+    mid = 10
+    revised.iloc[mid, revised.columns.get_loc("Low")] = float(revised["Low"].iloc[mid]) - 3.0
+    revised.iloc[mid, revised.columns.get_loc("Close")] = float(revised["Close"].iloc[mid]) - 0.5
+    second = prepare_backtest_arrays(revised, trading_day_entries=False)
+    assert not np.array_equal(first.lows, second.lows)
+    assert get_prepared_cache_stats()["misses"] == 2
+    assert get_prepared_cache_stats()["size"] == 2
 
 
 def _assert_cold_warm_trades(data, signals):
@@ -259,6 +298,20 @@ def test_baked_session_close_column_is_part_of_cache_key():
     assert not np.array_equal(flagged.is_session_close_arr, flipped_prep.is_session_close_arr)
     again = prepare_backtest_arrays(with_close, trading_day_entries=False)
     assert np.array_equal(again.is_session_close_arr, flagged.is_session_close_arr)
+    same_count = with_close.copy()
+    same_count["is_session_close"] = False
+    same_count.iloc[0, same_count.columns.get_loc("is_session_close")] = True
+    same_count.iloc[-1, same_count.columns.get_loc("is_session_close")] = True
+    same_count.iloc[3:6, same_count.columns.get_loc("is_session_close")] = True
+    other_interior = with_close.copy()
+    other_interior["is_session_close"] = False
+    other_interior.iloc[0, other_interior.columns.get_loc("is_session_close")] = True
+    other_interior.iloc[-1, other_interior.columns.get_loc("is_session_close")] = True
+    other_interior.iloc[8:11, other_interior.columns.get_loc("is_session_close")] = True
+    a = prepare_backtest_arrays(same_count, trading_day_entries=False)
+    b = prepare_backtest_arrays(other_interior, trading_day_entries=False)
+    assert int(np.sum(a.is_session_close_arr)) == int(np.sum(b.is_session_close_arr))
+    assert not np.array_equal(a.is_session_close_arr, b.is_session_close_arr)
 
 
 def test_trading_day_entries_do_not_share_mask_arrays():

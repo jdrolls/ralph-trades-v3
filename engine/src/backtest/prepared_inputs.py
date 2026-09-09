@@ -8,6 +8,7 @@ owners; this module only snapshots their outputs.
 
 from __future__ import annotations
 
+import hashlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -38,7 +39,7 @@ class PreparedBacktestInputs:
     is_session_close_arr: np.ndarray
     entry_block_arr: np.ndarray
     n: int
-    content_stamp: tuple[float, float, float, float]
+    content_stamp: tuple[float, ...]
 
 
 def clear_prepared_cache() -> None:
@@ -58,15 +59,31 @@ def get_prepared_cache_stats() -> dict[str, int]:
     }
 
 
-def _content_stamp(opens: np.ndarray, highs: np.ndarray, closes: np.ndarray) -> tuple[float, float, float, float]:
+def _content_stamp(
+    opens: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray
+) -> tuple[float, ...]:
+    """Order-sensitive identity for a bar frame.
+
+    Endpoint+sum stamps collide when the same delta is applied to different
+    bars (two 7-bar frames that each bump one high by 0.01 hash identically).
+    A position-weighted dot distinguishes which bar moved without hashing
+    the full OHLC payload.
+    """
     n = int(len(opens))
     if n == 0:
-        return (0.0, 0.0, 0.0, 0.0)
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    weights = np.arange(1, n + 1, dtype=np.float64)
+    mid = n // 2
     return (
         float(opens[0]),
         float(opens[-1]),
+        float(opens[mid]),
         float(closes[-1]),
-        float(np.max(highs)) if n else 0.0,
+        float(np.max(highs)),
+        float(np.dot(opens, weights)),
+        float(np.dot(highs, weights)),
+        float(np.dot(lows, weights)),
+        float(np.dot(closes, weights)),
     )
 
 
@@ -88,11 +105,13 @@ def _session_close_stamp(data: pd.DataFrame, n: int) -> tuple:
     carry different close flags (holiday vs regular, or a test override).
     """
     if n == 0 or "is_session_close" not in data.columns:
-        return (False, 0, 0, 0)
+        return (False, "")
     flags = np.asarray(data["is_session_close"].values, dtype=np.bool_)
     if flags.size == 0:
-        return (True, 0, 0, 0)
-    return (True, int(flags[0]), int(flags[-1]), int(np.sum(flags)))
+        return (True, "")
+    packed = np.packbits(flags, bitorder="little")
+    digest = hashlib.blake2b(packed.tobytes(), digest_size=16).hexdigest()
+    return (True, digest)
 
 
 def _cache_key(
@@ -101,7 +120,7 @@ def _cache_key(
     time_index: pd.DatetimeIndex,
     trading_day_entries: bool,
     session_close_stamp: tuple,
-    stamp: tuple[float, float, float, float],
+    stamp: tuple[float, ...],
 ) -> tuple:
     if n == 0:
         first_iso = ""
@@ -163,7 +182,9 @@ def _compute(data: pd.DataFrame, *, trading_day_entries: bool) -> PreparedBackte
         is_session_close_arr=_protect(is_session_close_arr, np.bool_),
         entry_block_arr=_protect(entry_block_arr, np.bool_),
         n=int(len(protected_opens)),
-        content_stamp=_content_stamp(protected_opens, protected_highs, protected_closes),
+        content_stamp=_content_stamp(
+            protected_opens, protected_highs, protected_lows, protected_closes
+        ),
     )
 
 
@@ -178,9 +199,10 @@ def prepare_backtest_arrays(
     time_index = _utc_datetime_index(data.index)
     opens = data["Open"].values.astype(np.float64)
     highs = data["High"].values.astype(np.float64)
+    lows = data["Low"].values.astype(np.float64)
     closes = data["Close"].values.astype(np.float64)
     n = int(len(opens))
-    stamp = _content_stamp(opens, highs, closes)
+    stamp = _content_stamp(opens, highs, lows, closes)
     key = _cache_key(
         n=n,
         time_index=time_index,

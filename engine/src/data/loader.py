@@ -1458,6 +1458,9 @@ class DataLoader:
                 DataLoader._global_cache_provenance.pop(base_symbol, None)
                 self._source_manifests.pop(base_symbol, None)
                 DataLoader._drop_tf_cache_for_symbol(base_symbol)
+                from src.backtest.prepared_inputs import clear_prepared_cache
+
+                clear_prepared_cache()
             else:
                 df = self._data_cache[base_symbol]
                 df = attach_cme_coverage_provenance(df, base_symbol)
@@ -1774,12 +1777,10 @@ class DataLoader:
         # Build result dict
         result: Dict[str, pd.DataFrame] = {}
         base_symbol = instrument_id.split(".")[0].upper()
-        signature = DataLoader._global_cache_signatures.get(base_symbol)
-        if signature is None:
-            if getattr(self, "nt_exports_dir", None) is not None:
-                signature = source_signature(self._matching_source_paths(base_symbol))
-            else:
-                signature = ()
+        # Only cache HTF frames against a pinned dataset identity. An invented
+        # empty signature cannot be invalidated later (mismatch requires a
+        # stored signature), so unpinned loads recompute.
+        pinned_signature = DataLoader._global_cache_signatures.get(base_symbol)
         coverage_stamp = DataLoader._coverage_provenance_stamp(df_1m)
 
         for tf in timeframes:
@@ -1791,18 +1792,22 @@ class DataLoader:
                 # in DataFrame.attrs so a thin-data verdict is explainable;
                 # direct resample_to_timeframe callers still receive all rows
                 # with their explicit coverage status for diagnostics.
-                tf_key = DataLoader._build_tf_cache_key(
-                    symbol=base_symbol,
-                    signature=signature,
-                    timeframe=tf,
-                    resample=bool(resample),
-                    selection_eligible=True,
-                    coverage_stamp=coverage_stamp,
-                )
-                cached_tf = DataLoader._tf_cache_get(tf_key)
-                if cached_tf is not None:
-                    result[tf] = cached_tf
-                    continue
+                tf_key = None
+                if pinned_signature is not None:
+                    tf_key = DataLoader._build_tf_cache_key(
+                        symbol=base_symbol,
+                        signature=pinned_signature,
+                        timeframe=tf,
+                        resample=bool(resample),
+                        selection_eligible=True,
+                        coverage_stamp=coverage_stamp,
+                    )
+                    cached_tf = DataLoader._tf_cache_get(tf_key)
+                    if cached_tf is not None:
+                        result[tf] = cached_tf
+                        continue
+                else:
+                    DataLoader._tf_misses += 1
                 raw_resampled = resample_to_timeframe(df_1m, tf)
                 filtered = filter_selection_eligible(raw_resampled)
                 rejected = int(len(raw_resampled) - len(filtered))
@@ -1814,7 +1819,10 @@ class DataLoader:
                         rejected_bars=rejected,
                         coverage=raw_resampled.attrs.get("coverage_summary", {}),
                     )
-                result[tf] = DataLoader._tf_cache_put(tf_key, filtered)
+                if tf_key is not None:
+                    result[tf] = DataLoader._tf_cache_put(tf_key, filtered)
+                else:
+                    result[tf] = filtered.copy()
 
         log.info(
             "multi_timeframe_data_loaded",
