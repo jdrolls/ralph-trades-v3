@@ -109,6 +109,10 @@ from src.database.models import (
     Regime,
     GlobalStat,
 )
+from src.database.trade_artifacts import (
+    encode_trades,
+    publish_artifact,
+)
 from src.learning.trial_claims import ClaimOutcome, TrialClaimManager
 
 
@@ -161,6 +165,30 @@ def convert_numpy_types(obj: Any) -> Any:
     elif isinstance(obj, (list, tuple)):
         return [convert_numpy_types(item) for item in obj]
     return obj
+
+
+def _write_local_trade_cache(run_id, trades_df) -> None:
+    """Best-effort discovery-local parquet cache. Not durability (#1704)."""
+    if trades_df is None or not isinstance(trades_df, pd.DataFrame) or trades_df.empty:
+        return
+    today = date.today()
+    results_dir = (
+        Path(__file__).parent.parent
+        / "data"
+        / "results"
+        / f"{today.year}"
+        / f"{today.month:02d}"
+        / f"{today.day:02d}"
+    )
+    results_dir.mkdir(parents=True, exist_ok=True)
+    file_path = results_dir / f"{run_id}.parquet"
+    cached = trades_df.copy()
+    if "ExitTime" in cached.columns:
+        cached["ExitTime"] = pd.to_datetime(cached["ExitTime"])
+    tmp_path = file_path.with_suffix(".parquet.tmp")
+    cached.to_parquet(tmp_path, index=False, compression="snappy")
+    tmp_path.replace(file_path)
+    log.debug("trades_saved_parquet", run_id=str(run_id), path=str(file_path))
 
 
 class RalphEngine:
@@ -1764,8 +1792,10 @@ class RalphEngine:
         # Convert numpy types to Python types for JSON serialization
         clean_params = convert_numpy_types(params)
 
-        # Convert trades DataFrame to list of dicts for JSON storage
+        # Convert trades DataFrame to list of dicts for the durable artifact.
+        # Full series no longer go into raw_results JSONB (#1704).
         trades_for_db = None
+        encoded_trades = None
         if "trades" in result:
             trades_df = result.get("trades")
             if (
@@ -1774,14 +1804,15 @@ class RalphEngine:
                 and len(trades_df) > 0
             ):
                 trades_for_db = convert_numpy_types(trades_df.to_dict(orient="records"))
+                encoded_trades = encode_trades(trades_for_db)
 
         # Remove trades DataFrame from result before serialization (stored separately)
         result_for_db = {k: v for k, v in result.items() if k != "trades"}
         clean_result = convert_numpy_types(result_for_db)
 
-        # Add trades to raw_results if available
-        if trades_for_db:
-            clean_result["trades"] = trades_for_db
+        if encoded_trades is not None:
+            clean_result["trade_artifact"] = encoded_trades.pointer()
+            clean_result.pop("trades", None)
 
         # Extract Apex metrics if available
         apex_data = clean_result.get("apex")
@@ -1960,61 +1991,35 @@ class RalphEngine:
             db.add(run)
             db.flush()  # Get run ID
 
-            # Save trades to Parquet for ALL runs (Data Lake)
-            if "trades" in result:
-                trades_df = result["trades"]
-                if isinstance(trades_df, pd.DataFrame) and not trades_df.empty:
-                    try:
-                        # Define path: data/results/YYYY/MM/DD/run_id.parquet
-                        today = date.today()
-                        # Use engine/data/results if not overridden
-                        # Assuming __file__ is src/main.py, parent.parent is engine root
-                        results_dir = (
-                            Path(__file__).parent.parent
-                            / "data"
-                            / "results"
-                            / f"{today.year}"
-                            / f"{today.month:02d}"
-                            / f"{today.day:02d}"
-                        )
-                        results_dir.mkdir(parents=True, exist_ok=True)
-
-                        file_path = results_dir / f"{run.id}.parquet"
-
-                        # Ensure ExitTime is datetime for schema consistency
-                        if "ExitTime" in trades_df.columns:
-                            trades_df["ExitTime"] = pd.to_datetime(
-                                trades_df["ExitTime"]
-                            )
-
-                        # Save as Parquet (Snappy compression is default)
-                        trades_df.to_parquet(
-                            file_path, index=False, compression="snappy"
-                        )
-
-                        # Log success (debug level for volume)
-                        log.debug(
-                            "trades_saved_parquet",
-                            run_id=str(run.id),
-                            path=str(file_path),
-                        )
-                    except Exception as e:
-                        log.error("trades_save_failed", error=str(e))
+            # Durable artifact must land in the same transaction as the run.
+            # Failure here rolls back so we never persist an apparently complete
+            # run whose trade series was not published (#1704).
+            if encoded_trades is not None:
+                publish_artifact(db, run.id, encoded_trades, source="save_run")
 
             db.commit()
+            persisted_run_id = str(run.id)
 
-            # V3.15 P6: Increment in-memory pair trial cache
-            pair_key = (strategy_type["id"], instrument["id"])
-            self._pair_trial_cache[pair_key] = (
-                self._pair_trial_cache.get(pair_key, 0) + 1
-            )
+        # Host-local parquet is a cache only — never the source of truth,
+        # and it must not hold the DB connection (#1704).
+        if encoded_trades is not None:
+            try:
+                _write_local_trade_cache(persisted_run_id, result.get("trades"))
+            except Exception as e:
+                log.error("trades_cache_failed", error=str(e), run_id=persisted_run_id)
 
-            # V4.0.2: Increment per-instrument trial cache
-            self._instrument_trial_cache[instrument["id"]] = (
-                self._instrument_trial_cache.get(instrument["id"], 0) + 1
-            )
+        # V3.15 P6: Increment in-memory pair trial cache
+        pair_key = (strategy_type["id"], instrument["id"])
+        self._pair_trial_cache[pair_key] = (
+            self._pair_trial_cache.get(pair_key, 0) + 1
+        )
 
-            return str(run.id)
+        # V4.0.2: Increment per-instrument trial cache
+        self._instrument_trial_cache[instrument["id"]] = (
+            self._instrument_trial_cache.get(instrument["id"], 0) + 1
+        )
+
+        return persisted_run_id
 
     def check_duplicate_winner(
         self,

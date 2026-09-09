@@ -2814,6 +2814,31 @@ CREATE TABLE public.runs (
 );
 
 
+CREATE TABLE public.run_trade_artifacts (
+    run_id uuid NOT NULL,
+    schema_version text NOT NULL,
+    codec text NOT NULL,
+    checksum_sha256 text NOT NULL,
+    byte_size bigint NOT NULL,
+    trade_count integer NOT NULL,
+    payload bytea NOT NULL,
+    source text NOT NULL,
+    published_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT run_trade_artifacts_schema_version_check CHECK ((schema_version = 'run-trades/v1'::text)),
+    CONSTRAINT run_trade_artifacts_codec_check CHECK ((codec = 'gzip-json'::text)),
+    CONSTRAINT run_trade_artifacts_checksum_hex CHECK ((checksum_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT run_trade_artifacts_byte_size_check CHECK ((byte_size >= 0)),
+    CONSTRAINT run_trade_artifacts_trade_count_check CHECK ((trade_count >= 0)),
+    CONSTRAINT run_trade_artifacts_source_check CHECK ((source = ANY (ARRAY['save_run'::text, 'backfill-json'::text, 'backfill-parquet'::text, 'rebacktest'::text])))
+);
+
+ALTER TABLE ONLY public.run_trade_artifacts
+    ADD CONSTRAINT run_trade_artifacts_pkey PRIMARY KEY (run_id);
+
+ALTER TABLE ONLY public.run_trade_artifacts
+    ADD CONSTRAINT run_trade_artifacts_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.runs(id);
+
+
 --
 -- Name: COLUMN runs.apex_potential_score; Type: COMMENT; Schema: public; Owner: -
 --

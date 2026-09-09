@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Re-backtest all winners and save individual trades to raw_results.
+Re-backtest all winners and save individual trades as #1704 artifacts.
 
 This script:
 1. Loads all winners from the database
 2. Re-runs each backtest with current parameters
-3. Updates raw_results with the trades array
+3. Publishes gzip-json trade artifacts and strips trades out of raw_results
 4. Can be run with --limit to test on a few winners first
 
 Usage:
@@ -200,9 +200,11 @@ def run_backtest_for_winner(
 
 
 def update_raw_results_with_trades(run_id: str, trades: list):
-    """Update the run's raw_results with trades array."""
+    """Publish a durable trade artifact and strip trades out of raw_results (#1704)."""
+    from database.trade_artifacts import encode_trades, strip_trades_from_raw_results
+
+    encoded = encode_trades(list(trades))
     with engine.connect() as conn:
-        # Get current raw_results
         result = conn.execute(
             text("SELECT raw_results FROM runs WHERE id = :run_id"), {"run_id": run_id}
         )
@@ -212,18 +214,45 @@ def update_raw_results_with_trades(run_id: str, trades: list):
             log.error("run_not_found", run_id=run_id)
             return False
 
-        # Parse existing raw_results
         raw_results = row[0] if row[0] else {}
         if isinstance(raw_results, str):
             raw_results = json.loads(raw_results)
+        cleaned = strip_trades_from_raw_results(raw_results, encoded)
 
-        # Add trades
-        raw_results["trades"] = trades
-
-        # Update database
         conn.execute(
-            text("UPDATE runs SET raw_results = :raw_results WHERE id = :run_id"),
-            {"run_id": run_id, "raw_results": json.dumps(raw_results)},
+            text(
+                """
+                INSERT INTO run_trade_artifacts (
+                    run_id, schema_version, codec, checksum_sha256,
+                    byte_size, trade_count, payload, source
+                ) VALUES (
+                    :run_id, :schema_version, :codec, :checksum,
+                    :byte_size, :trade_count, :payload, 'rebacktest'
+                )
+                ON CONFLICT (run_id) DO UPDATE SET
+                    schema_version = EXCLUDED.schema_version,
+                    codec = EXCLUDED.codec,
+                    checksum_sha256 = EXCLUDED.checksum_sha256,
+                    byte_size = EXCLUDED.byte_size,
+                    trade_count = EXCLUDED.trade_count,
+                    payload = EXCLUDED.payload,
+                    source = EXCLUDED.source,
+                    published_at = now()
+                """
+            ),
+            {
+                "run_id": run_id,
+                "schema_version": encoded.schema_version,
+                "codec": encoded.codec,
+                "checksum": encoded.checksum_sha256,
+                "byte_size": encoded.byte_size,
+                "trade_count": encoded.trade_count,
+                "payload": encoded.payload,
+            },
+        )
+        conn.execute(
+            text("UPDATE runs SET raw_results = CAST(:raw_results AS jsonb) WHERE id = :run_id"),
+            {"run_id": run_id, "raw_results": json.dumps(cleaned)},
         )
         conn.commit()
 
