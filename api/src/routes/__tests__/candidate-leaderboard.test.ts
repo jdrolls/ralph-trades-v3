@@ -232,6 +232,21 @@ describe('GET /api/leaderboard/candidates — gate-aware sort whitelist', () => 
     expect(identifierLog).toContain('eval_score');
   });
 
+  test('invalid mode returns 400 without querying', async () => {
+    queryLog.length = 0;
+    const res = await router.request('/api/leaderboard/candidates?mode=ALL');
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'mode must be eval or pa' });
+    expect(queryLog).toHaveLength(0);
+  });
+
+  test('limit=999999 is clamped to 200', async () => {
+    const res = await router.request('/api/leaderboard/candidates?limit=999999');
+    expect(res.status).toBe(200);
+    expect(allVals()).toContain(200);
+    expect(allVals()).not.toContain(999999);
+  });
+
   test('prototype keys do not bypass the whitelist (hasOwnProperty guard)', async () => {
     for (const proto of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
       identifierLog.length = 0;

@@ -6,39 +6,50 @@
 
 import { Hono } from 'hono';
 import { sql } from '../db';
+import { MODES, PERIODS, parseBoundedInt, parseEnum, type Mode, type Period } from '../lib/query-params';
+import { createReadCache } from '../lib/read-cache';
 
-// Cache keyed by mode:period:metricVersion (gotcha #12 — never mix eval/PA).
+type ScoreUnits = 'eval_score' | 'pa_extraction_ev';
+
+type ScoreDistPayload = {
+  distribution: Array<{ bucket: number; count: number; percentage: number }>;
+  metadata: {
+    total_count: number;
+    avg_score: number;
+    median_score: number;
+    period: Period;
+    mode: Mode;
+    score_units: ScoreUnits;
+    metric_version: string | null;
+    metric_version_mixed: boolean;
+    bin_width: number;
+    max_bucket: number;
+    stale?: boolean;
+  };
+};
+
+// Cache keyed by mode:period (gotcha #12 — never mix eval/PA).
 // Full aggregation scan of the 46GB `runs` table on every request was hitting
 // the 10s statement_timeout under engine load (issue #165).
-type ScoreDistCacheEntry = { data: unknown; ts: number };
-const _scoreDistributionCache = new Map<string, ScoreDistCacheEntry>();
 const SCORE_DIST_CACHE_TTL = 60_000;
+const SCORE_DIST_CACHE_MAX = 16;
+export const _scoreDistributionCache = createReadCache<ScoreDistPayload>({
+  ttlMs: SCORE_DIST_CACHE_TTL,
+  maxEntries: SCORE_DIST_CACHE_MAX,
+});
 
 // Gotcha #9: V5.1 dual-mode reset. Previous 2026-03-12 stamp was V5.0 and mixed
 // a few days of pre-mode runs into period=all histograms.
 const V5_RESET = '2026-03-15 13:46:00';
-const SCORE_DIST_CACHE_MAX = 16;
 const PA_NICE_WIDTHS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000] as const;
-
-type LearningMode = 'eval' | 'pa';
-type ScoreUnits = 'eval_score' | 'pa_extraction_ev';
-type Period = '7d' | '30d' | '90d' | 'all';
 
 const router = new Hono();
 
-function parseMode(raw: string | undefined): LearningMode | null {
-  return raw === 'eval' || raw === 'pa' ? raw : null;
-}
-
-function parsePeriod(raw: string | undefined): Period {
-  return raw === '7d' || raw === '30d' || raw === '90d' || raw === 'all' ? raw : 'all';
-}
-
-function scoreUnits(mode: LearningMode): ScoreUnits {
+function scoreUnits(mode: Mode): ScoreUnits {
   return mode === 'eval' ? 'eval_score' : 'pa_extraction_ev';
 }
 
-function modeSqlLiteral(mode: LearningMode): 'eval' | 'pa' {
+function modeSqlLiteral(mode: Mode): 'eval' | 'pa' {
   return mode === 'eval' ? 'eval' : 'pa';
 }
 
@@ -59,45 +70,11 @@ function asBool(value: unknown): boolean {
   return value === true || value === 't' || value === 'true' || value === 1;
 }
 
-function emptyScorePayload(mode: LearningMode, period: Period) {
-  return {
-    distribution: [] as Array<{ bucket: number; count: number; percentage: number }>,
-    metadata: {
-      total_count: 0,
-      avg_score: 0,
-      median_score: 0,
-      period,
-      mode,
-      score_units: scoreUnits(mode),
-      metric_version: null as string | null,
-      metric_version_mixed: false,
-      bin_width: mode === 'eval' ? 10 : 1,
-      max_bucket: 0,
-    },
-  };
-}
-
-router.get('/api/learning/score-distribution', async (c) => {
-  const mode = parseMode(c.req.query('mode'));
-  if (!mode) {
-    return c.json({ error: 'mode must be eval or pa' }, 400);
-  }
-
-  const period = parsePeriod(c.req.query('period'));
-  const metricVersion = c.req.query('metric_version') || '';
-  // Optional metric_version is raw user input — do not put it in the cache key
-  // (unbounded cardinality on a public endpoint). Dashboard callers omit it.
-  const cacheable = metricVersion === '';
-  const cacheKey = `${mode}:${period}`;
-
-  if (cacheable) {
-    const cached = _scoreDistributionCache.get(cacheKey);
-    const now = Date.now();
-    if (cached && now - cached.ts < SCORE_DIST_CACHE_TTL) {
-      return c.json(cached.data);
-    }
-  }
-
+async function loadScoreDistribution(
+  mode: Mode,
+  period: Period,
+  metricVersion: string,
+): Promise<ScoreDistPayload> {
   const modeLiteral = modeSqlLiteral(mode);
   const timeClause = periodClause(period);
   const queryParams: string[] = [];
@@ -118,8 +95,7 @@ router.get('/api/learning/score-distribution', async (c) => {
     ? 'floor(score / 10) * 10'
     : 'floor(fr.score / w.bin_width) * w.bin_width';
 
-  try {
-    const result = await sql.unsafe(`
+  const result = await sql.unsafe(`
       WITH filtered_runs AS (
         SELECT optimization_score as score, metric_version
         FROM runs
@@ -165,54 +141,78 @@ router.get('/api/learning/score-distribution', async (c) => {
       ORDER BY d.bucket
     `, queryParams);
 
-    const firstRow = result[0] || {};
-    const distribution = result
-      .filter((r: { bucket: unknown }) => r.bucket !== null && r.bucket !== undefined)
-      .map((r: { bucket: number; count: number; percentage: number }) => ({
-        bucket: Number(r.bucket),
-        count: Number(r.count),
-        percentage: Number(r.percentage),
-      }));
+  const firstRow = result[0] || {};
+  const distribution = result
+    .filter((r: { bucket: unknown }) => r.bucket !== null && r.bucket !== undefined)
+    .map((r: { bucket: number; count: number; percentage: number }) => ({
+      bucket: Number(r.bucket),
+      count: Number(r.count),
+      percentage: Number(r.percentage),
+    }));
 
-    const binWidth = mode === 'eval' ? 10 : (Number(firstRow.bin_width) || 1);
-    const maxBucket = distribution.reduce((max, row) => Math.max(max, row.bucket), 0);
-    const totalCount = Number(firstRow.total_count) || 0;
+  const binWidth = mode === 'eval' ? 10 : (Number(firstRow.bin_width) || 1);
+  const maxBucket = distribution.reduce((max, row) => Math.max(max, row.bucket), 0);
 
-    const response = {
-      distribution,
-      metadata: {
-        total_count: totalCount,
-        avg_score: Number(firstRow.avg_score) || 0,
-        median_score: Number(firstRow.median_score) || 0,
-        period,
-        mode,
-        score_units: scoreUnits(mode),
-        metric_version: firstRow.metric_version == null ? null : String(firstRow.metric_version),
-        metric_version_mixed: asBool(firstRow.metric_version_mixed),
-        bin_width: binWidth,
-        max_bucket: maxBucket,
-      },
-    };
+  return {
+    distribution,
+    metadata: {
+      total_count: Number(firstRow.total_count) || 0,
+      avg_score: Number(firstRow.avg_score) || 0,
+      median_score: Number(firstRow.median_score) || 0,
+      period,
+      mode,
+      score_units: scoreUnits(mode),
+      metric_version: firstRow.metric_version == null ? null : String(firstRow.metric_version),
+      metric_version_mixed: asBool(firstRow.metric_version_mixed),
+      bin_width: binWidth,
+      max_bucket: maxBucket,
+    },
+  };
+}
 
-    if (cacheable) {
-      if (_scoreDistributionCache.size >= SCORE_DIST_CACHE_MAX) {
-        const oldest = _scoreDistributionCache.keys().next().value;
-        if (oldest !== undefined) _scoreDistributionCache.delete(oldest);
-      }
-      _scoreDistributionCache.set(cacheKey, { data: response, ts: Date.now() });
-    }
-    return c.json(response);
+router.get('/api/learning/score-distribution', async (c) => {
+  const modeParsed = parseEnum(c.req.query('mode'), MODES, { name: 'mode' });
+  if (!modeParsed.ok) {
+    return c.json({ error: modeParsed.error }, 400);
+  }
+  const mode = modeParsed.value;
+
+  const periodParsed = parseEnum(c.req.query('period'), PERIODS, { default: 'all', name: 'period' });
+  if (!periodParsed.ok) {
+    return c.json({ error: periodParsed.error }, 400);
+  }
+  const period = periodParsed.value;
+
+  const metricVersion = c.req.query('metric_version') || '';
+  // Optional metric_version is raw user input — do not put it in the cache key
+  // (unbounded cardinality on a public endpoint). Dashboard callers omit it.
+  const cacheable = metricVersion === '';
+  const cacheKey = `${mode}:${period}`;
+
+  try {
+    const payload = cacheable
+      ? await _scoreDistributionCache.coalesce(cacheKey, () => loadScoreDistribution(mode, period, metricVersion))
+      : await loadScoreDistribution(mode, period, metricVersion);
+    return c.json(payload);
   } catch (error) {
     console.error('Score distribution error:', error);
-    return c.json(emptyScorePayload(mode, period));
+    const stale = cacheable ? _scoreDistributionCache.getStale(cacheKey) : undefined;
+    if (stale) {
+      return c.json({
+        ...stale,
+        metadata: { ...stale.metadata, stale: true },
+      });
+    }
+    return c.json({ error: 'score distribution query failed' }, 500);
   }
 });
 
 router.get('/api/learning/regime-performance', async (c) => {
-  const mode = parseMode(c.req.query('mode'));
-  if (!mode) {
-    return c.json({ error: 'mode must be eval or pa' }, 400);
+  const modeParsed = parseEnum(c.req.query('mode'), MODES, { name: 'mode' });
+  if (!modeParsed.ok) {
+    return c.json({ error: modeParsed.error }, 400);
   }
+  const mode = modeParsed.value;
 
   const metricVersion = c.req.query('metric_version');
   const modeLiteral = modeSqlLiteral(mode);
@@ -253,23 +253,18 @@ router.get('/api/learning/regime-performance', async (c) => {
     });
   } catch (error) {
     console.error('Regime performance error:', error);
-    return c.json({
-      mode,
-      score_units: scoreUnits(mode),
-      metric_version: null,
-      metric_version_mixed: false,
-      performance: [],
-    });
+    return c.json({ error: 'regime performance query failed', mode }, 500);
   }
 });
 
 router.get('/api/learning/activity', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '20');
+  const limit = parseBoundedInt(c.req.query('limit'), { default: 20, min: 1, max: 100 });
   const rawMode = c.req.query('mode');
-  const mode = rawMode ? parseMode(rawMode) : null;
-  if (rawMode && !mode) {
-    return c.json({ error: 'mode must be eval or pa' }, 400);
+  const modeParsed = rawMode ? parseEnum(rawMode, MODES, { name: 'mode' }) : null;
+  if (modeParsed && !modeParsed.ok) {
+    return c.json({ error: modeParsed.error }, 400);
   }
+  const mode = modeParsed?.ok ? modeParsed.value : null;
 
   try {
     const activity = await sql`
@@ -291,7 +286,7 @@ router.get('/api/learning/activity', async (c) => {
     return c.json(activity);
   } catch (error) {
     console.error('Activity error:', error);
-    return c.json([]);
+    return c.json({ error: 'activity query failed' }, 500);
   }
 });
 
