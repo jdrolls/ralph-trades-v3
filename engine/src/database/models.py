@@ -11,6 +11,7 @@ from uuid import UUID
 from sqlalchemy import (
     String,
     Integer,
+    BigInteger,
     Float,
     Boolean,
     DateTime,
@@ -259,6 +260,9 @@ class OptimizerState(Base):
     # Research objective + source identity. NULL legacy checkpoints are
     # intentionally incompatible and are ignored by the loader.
     compatibility_key: Mapped[Optional[str]] = mapped_column(String(64))
+    version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_worker_id: Mapped[Optional[str]] = mapped_column(String(64))
+    seed: Mapped[Optional[int]] = mapped_column(BigInteger)
 
     model_pickle: Mapped[Optional[bytes]] = mapped_column(LargeBinary, deferred=True)
     observation_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -267,6 +271,24 @@ class OptimizerState(Base):
     exhausted: Mapped[bool] = mapped_column(Boolean, default=False)
 
     last_updated: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class TrialClaim(Base):
+    """Durable reservation for one versioned discovery trial."""
+
+    __tablename__ = "trial_claims"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    trial_identity: Mapped[str] = mapped_column(String(64), nullable=False)
+    strategy_type_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    instrument_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    regime_id: Mapped[Optional[int]] = mapped_column(Integer)
+    mode: Mapped[str] = mapped_column(String(10), default="eval", nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[Optional[UUID]] = mapped_column(PGUUID(as_uuid=True))
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
 class RegimeHistory(Base):
