@@ -7,7 +7,7 @@ Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/copier-desired-repair-wrapper.sh
-TimeoutStartSec=25
+TimeoutStartSec=45
 StandardOutput=journal
 StandardError=journal
 

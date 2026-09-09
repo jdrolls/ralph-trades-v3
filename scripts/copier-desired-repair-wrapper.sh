@@ -64,12 +64,27 @@ print(fetch_xml("nt-windows"), end="")
 PY
 fi
 
+OUT_XML="$(mktemp)"
+trap 'rm -f "$SEATS_JSON" "$XML_TMP" "$RUN_OUT" "$OUT_XML"' EXIT
 ARGS=(python3 -u "$SCRIPT_DIR/copier_desired_repair.py" --xml-file "$XML_TMP" --exclusions-file "$EXCLUSIONS_FILE" --seats-json "$SEATS_JSON")
 if [[ "$APPLY" == "1" ]]; then
-    ARGS+=(--apply)
+    ARGS+=(--apply --write-xml "$OUT_XML")
 fi
 EXIT_CODE=0
 "${ARGS[@]}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
+if [[ "$APPLY" == "1" && "$EXIT_CODE" -eq 0 && -s "$OUT_XML" ]]; then
+    PUBLISH=0
+    python3 - "$OUT_XML" <<'PY' || PUBLISH=$?
+import pathlib, subprocess, sys
+src = pathlib.Path(sys.argv[1])
+if not src.read_bytes().strip():
+    raise SystemExit("refusing to publish empty copier XML")
+dest = r"nt-windows:C:\Users\Administrator\Documents\NinjaTrader 8\workspaces\CopyTrading.xml"
+raise SystemExit(subprocess.run(["scp", str(src), dest], check=False).returncode)
+PY
+    EXIT_CODE="$PUBLISH"
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') published repaired XML to nt-windows exit=$PUBLISH" >> "$LOG_FILE"
+fi
 echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') copier desired repair exit=$EXIT_CODE" >> "$LOG_FILE"
 exit "$EXIT_CODE"

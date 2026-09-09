@@ -91,6 +91,13 @@ def test_refuses_funded_repair_in_simulation_mode() -> None:
         run_repair_cycle([funded], xml, evidence, apply=True, now=NOW)
 
 
+def test_wrapper_wires_write_xml_when_apply_enabled() -> None:
+    wrapper = Path(__file__).resolve().parents[1] / "copier-desired-repair-wrapper.sh"
+    text = wrapper.read_text()
+    assert "--write-xml" in text
+    assert "scp" in text
+
+
 def test_repair_module_never_calls_global_cancel() -> None:
     import ast
     import copier_desired_repair as module
@@ -132,6 +139,23 @@ def test_isolated_sim_canary_proves_mirror_and_rejects_prop_accounts() -> None:
             leader_account="SimCT-Tradeify-2", follower_account="TDFY-1",
             instrument="GC AUG26", leader_fills=leader, follower_fills=follower,
         )
+
+
+def test_apply_without_write_xml_is_refused(tmp_path: Path) -> None:
+    from copier_desired_repair import main
+    xml = tmp_path / "x.xml"
+    seats = tmp_path / "s.json"
+    excl = tmp_path / "e.json"
+    xml.write_text(XML)
+    seats.write_text(json.dumps([{
+        "live_strategy_id": "1", "master": "SimCT-Tradeify-2", "instrument_id": "GC.v.0",
+        "pfa_id": "33", "follower": "SimRalph-2", "firm": "tradeify", "status": "eval_passed",
+        "eval_start_date": "2026-07-01", "role": "live", "execution_status": "execution_verified",
+        "account_active": True,
+    }]))
+    excl.write_text(exclusions())
+    with pytest.raises(SystemExit, match="write-xml"):
+        main(["--xml-file", str(xml), "--exclusions-file", str(excl), "--seats-json", str(seats), "--apply"])
 
 
 def test_apply_helper_is_importable_for_exact_actions() -> None:

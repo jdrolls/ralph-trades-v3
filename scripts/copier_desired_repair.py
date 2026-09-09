@@ -203,6 +203,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--allow-funded", action="store_true")
     parser.add_argument("--write-xml", default="")
     args = parser.parse_args(argv)
+    if args.apply and not args.write_xml:
+        raise SystemExit("apply requires --write-xml so repaired XML cannot be discarded")
     seats_raw = json.loads(_load_text(args.seats_json))
     seats = [Seat(**item) for item in seats_raw]
     xml_text = _load_text(args.xml_file)
