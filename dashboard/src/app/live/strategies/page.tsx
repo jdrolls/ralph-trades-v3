@@ -52,12 +52,11 @@ export default function StrategyManagement() {
   useEffect(() => { setPage(1); }, [search]);
 
   const handleEnable = async (winnerId: string, config: EnableStrategyConfig) => {
+    await api.liveEnableStrategy(winnerId, config);
     try {
-      await api.liveEnableStrategy(winnerId, config);
-      setEnableWinner(null);
       await fetchData();
-    } catch (err: any) {
-      setError(err.message || 'Failed to enable strategy');
+    } catch {
+      // Enable already committed; a refresh failure must not look like an enable failure.
     }
   };
 

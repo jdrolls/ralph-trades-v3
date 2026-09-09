@@ -2,6 +2,8 @@
  * Ralph Trades V3 - API Client
  */
 
+import { parseApiError } from './api-error';
+
 // Use relative URLs - Next.js rewrites proxy /api/* to the Hono API server
 // This works both locally (via rewrite to localhost:4000) and via Cloudflare tunnel
 const API_URL = '';
@@ -14,11 +16,12 @@ async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> 
       ...options?.headers,
     },
   });
-  
+
   if (!res.ok) {
-    throw new Error(`API Error: ${res.status}`);
+    const bodyText = await res.text().catch(() => '');
+    throw new Error(parseApiError(res.status, bodyText));
   }
-  
+
   return res.json();
 }
 
