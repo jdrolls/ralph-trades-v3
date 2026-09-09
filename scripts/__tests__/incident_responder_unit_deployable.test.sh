@@ -56,7 +56,9 @@ if grep -q 'engine/.env' "$SERVICE"; then
     fail "service must not load shared engine environment"
 fi
 grep -Fqx 'Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder' "$SERVICE" || fail "service must declare exact responder identity"
-grep -Fqx 'Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env' "$SERVICE" || fail "service must use the dedicated responder-only Buzz config"
+if grep -q '^Environment=RALPH_RESPONDER_BUZZ_ENV=' "$SERVICE"; then
+    fail "service must not enable Buzz intake (retired, issue #1747)"
+fi
 grep -Fqx 'Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env' "$SERVICE" || fail "service must require the dedicated mode-0600 control-plane config"
 grep -Fqx 'Environment=RALPH_RESPONDER_PROVIDER_STATE_FILE=%h/live/ralph-trades-v3/engine/.incident-responder-provider-state' "$SERVICE" || fail "service must read a host-local provider-state file each cycle"
 if grep -q '^Environment=RALPH_RESPONDER_PROVIDER_AVAILABLE=' "$SERVICE"; then
@@ -79,6 +81,11 @@ grep -q '^OnFailureJobMode=replace$' "$SERVICE" || fail "failure route must repl
 grep -q '^Type=oneshot$' "$FAILURE_HANDLER" || fail "failure handler must be oneshot"
 grep -q '^ExecStart=%h/live/ralph-trades-v3/scripts/notify.sh ' "$FAILURE_HANDLER" || fail "failure handler must call notify chokepoint only"
 grep -q -- '--severity WARNING' "$FAILURE_HANDLER" || fail "failure handler must be WARNING"
+grep -q -- '--subject %i' "$FAILURE_HANDLER" || fail "failure handler must include the raw failed unit identity (%i)"
+# %I path-unescapes '-' to '/', mangling the subject (issue #1747).
+if grep -q -- '--subject %I' "$FAILURE_HANDLER"; then
+    fail "failure handler must not use the path-unescaped %I specifier"
+fi
 if grep -q '^OnFailure=' "$FAILURE_HANDLER" || grep -q '^\[Install\]' "$FAILURE_HANDLER"; then
     fail "failure handler must be non-recursive and timer-less"
 fi

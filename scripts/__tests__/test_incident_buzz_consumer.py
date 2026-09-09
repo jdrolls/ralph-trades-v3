@@ -172,6 +172,31 @@ def test_page_passes_configured_uuid_as_cli_channel_argument(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("response", [
+    {"returncode": 2, "stdout": b""},
+    {"returncode": 0, "stdout": b"x" * (consumer.MAX_RESPONSE_BYTES + 1)},
+    {"returncode": 0, "stdout": b"not-json"},
+    {"returncode": 0, "stdout": b'{"object": true}'},
+], ids=["relay-error", "oversize", "malformed", "invalid-shape"])
+def test_page_read_failures_raise_relay_unavailable(monkeypatch, response):
+    # A relay outage must degrade (BuzzRelayUnavailableError), not masquerade
+    # as a durable-correlation anomaly on the loud base class (#1747).
+    monkeypatch.setattr(consumer.subprocess, "run", lambda *_a, **_k: SimpleNamespace(**response))
+
+    with pytest.raises(consumer.BuzzRelayUnavailableError):
+        consumer._page(config(), since=100, before=200)
+
+
+def test_page_timeout_raises_relay_unavailable(monkeypatch):
+    def fake_run(*_args, **_kwargs):
+        raise consumer.subprocess.TimeoutExpired(cmd="buzz", timeout=consumer.REQUEST_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(consumer.subprocess, "run", fake_run)
+
+    with pytest.raises(consumer.BuzzRelayUnavailableError):
+        consumer._page(config(), since=100, before=200)
+
+
 def test_config_rejects_unknown_or_missing_config_keys(tmp_path, monkeypatch):
     clear_shared_buzz_environment(monkeypatch)
     config_file = tmp_path / "bad.env"
@@ -180,6 +205,15 @@ def test_config_rejects_unknown_or_missing_config_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("RALPH_RESPONDER_BUZZ_ENV", str(config_file))
     with pytest.raises(BuzzConsumerConfigurationError, match="incomplete or over-permissive"):
         load_responder_buzz_config()
+
+
+def test_config_absent_env_var_retires_intake_without_error(monkeypatch):
+    # Buzz is retired (#1747): an absent RALPH_RESPONDER_BUZZ_ENV is the
+    # explicit retirement signal and must disable intake, not fail the cycle.
+    clear_shared_buzz_environment(monkeypatch)
+    monkeypatch.delenv("RALPH_RESPONDER_BUZZ_ENV", raising=False)
+
+    assert load_responder_buzz_config() is None
 
 
 def test_consumer_has_no_operational_capability_imports():
