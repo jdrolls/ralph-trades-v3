@@ -9,6 +9,7 @@ import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import { computeDrawdownRemaining, getProfitTargetAmount } from '../lib/firm-rules';
 import { decoratePayoutSnapshots } from '../lib/payout-snapshot-freshness';
+import { DEFAULT_OFFSET_MAX, DEFAULT_PAGE, MODES, parseBoundedInt, parseEnum } from '../lib/query-params';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -503,9 +504,13 @@ router.post('/api/prop-farm/decisions', async (c) => {
 // GET /api/prop-farm/candidates - Candidates sorted by firm-specific scores
 router.get('/api/prop-farm/candidates', async (c) => {
   const firm = c.req.query('firm');
-  const phase = c.req.query('phase') || 'eval';
-  const limit = parseInt(c.req.query('limit') || '50');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const phaseParsed = parseEnum(c.req.query('phase'), MODES, { default: 'eval', name: 'phase' });
+  if (!phaseParsed.ok) {
+    return c.json({ error: phaseParsed.error }, 400);
+  }
+  const phase = phaseParsed.value;
+  const limit = parseBoundedInt(c.req.query('limit'), { default: 50, min: 1, max: DEFAULT_PAGE.max });
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
 
   if (firm && firm !== 'apex') {
     // Firm-specific scoring: LEFT JOIN winner_firm_scores so unscored

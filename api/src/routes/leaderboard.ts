@@ -17,6 +17,15 @@ import {
   DEFAULT_CANDIDATE_SORT,
   type CandidateLeaderboardRow,
 } from '../lib/candidate-leaderboard';
+import {
+  CANDIDATE_PAGE_MAX,
+  DEFAULT_OFFSET_MAX,
+  DEFAULT_PAGE,
+  MODES,
+  PROFIT_PERIODS,
+  parseBoundedInt,
+  parseEnum,
+} from '../lib/query-params';
 
 const router = new Hono();
 
@@ -80,18 +89,31 @@ function normalizeFirmCategoryFreshness(
 }
 
 router.get('/api/leaderboard', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
   const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
   const status = c.req.query('status'); // refinement_status filter (pending, refining, refined)
-  const winnerMode = c.req.query('mode'); // V5.1: 'eval' or 'pa'
+  const winnerModeParsed = c.req.query('mode')
+    ? parseEnum(c.req.query('mode'), MODES, { name: 'mode' })
+    : null;
+  if (winnerModeParsed && !winnerModeParsed.ok) {
+    return c.json({ error: winnerModeParsed.error }, 400);
+  }
+  const winnerMode = winnerModeParsed?.ok ? winnerModeParsed.value : undefined;
   const metricVersion = c.req.query('metric_version');
   const includeLegacy = c.req.query('include_legacy') === 'true';
   const sort = c.req.query('sort') || 'optimization_score';
   const order = c.req.query('order') || 'desc';
-  const profitPeriod = c.req.query('profit_period') || '90'; // 30, 90, or 365
+  const profitPeriodParsed = parseEnum(c.req.query('profit_period'), PROFIT_PERIODS, {
+    default: '90',
+    name: 'profit_period',
+  });
+  if (!profitPeriodParsed.ok) {
+    return c.json({ error: profitPeriodParsed.error }, 400);
+  }
+  const profitPeriod = profitPeriodParsed.value;
   
   // Advanced filters (min/max ranges)
   const minPassRate = c.req.query('min_pass_rate') ? parseFloat(c.req.query('min_pass_rate')!) : null;
@@ -336,8 +358,8 @@ router.get('/api/leaderboard', async (c) => {
 
 // Phase-specific leaderboards using database views
 router.get('/api/leaderboard/phase1', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   
   const runs = await sql`
     SELECT * FROM phase1_leaderboard
@@ -358,8 +380,8 @@ router.get('/api/leaderboard/phase1', async (c) => {
 });
 
 router.get('/api/leaderboard/phase2', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   
   const runs = await sql`
     SELECT * FROM phase2_leaderboard
@@ -380,8 +402,8 @@ router.get('/api/leaderboard/phase2', async (c) => {
 });
 
 router.get('/api/leaderboard/phase3', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   
   const runs = await sql`
     SELECT * FROM phase3_leaderboard
@@ -402,8 +424,8 @@ router.get('/api/leaderboard/phase3', async (c) => {
 });
 
 router.get('/api/leaderboard/overall', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   
   const runs = await sql`
     SELECT * FROM overall_leaderboard
@@ -430,11 +452,14 @@ router.get('/api/leaderboard/overall', async (c) => {
 
 // Get all categories with aggregated data
 router.get('/api/categories', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '25');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
-  const minVariants = c.req.query('min_variants') ? parseInt(c.req.query('min_variants')!) : null;
+  const minVariantsRaw = c.req.query('min_variants');
+  const minVariants = minVariantsRaw
+    ? parseBoundedInt(minVariantsRaw, { default: 0, min: 0, max: DEFAULT_OFFSET_MAX })
+    : null;
   const minScore = c.req.query('min_score') ? parseFloat(c.req.query('min_score')!) : null;
   const sort = c.req.query('sort') || 'score';
   const order = c.req.query('order') || 'desc';
@@ -560,7 +585,7 @@ router.get('/api/categories', async (c) => {
 // Get all variants within a specific category
 router.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) => {
   const { strategy, instrument, timeframe } = c.req.param();
-  const limit = parseInt(c.req.query('limit') || '50');
+  const limit = parseBoundedInt(c.req.query('limit'), { default: 50, min: 1, max: DEFAULT_PAGE.max });
   
   try {
     const variants = await sql`
@@ -598,8 +623,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
   const phase = c.req.query('phase') || 'eval';
   const sort = c.req.query('sort') || 'score';
   const order = c.req.query('order') || 'desc';
-  const limit = Math.min(Math.max(parseInt(c.req.query('limit') || '25') || 25, 1), 100);
-  const offset = Math.max(parseInt(c.req.query('offset') || '0') || 0, 0);
+  const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE);
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
   const hideStale = c.req.query('hide_stale') === 'true';
@@ -986,15 +1011,20 @@ router.get('/api/categories/firm/:firm', async (c) => {
 router.get('/api/leaderboard/candidates', async (c) => {
   // limit hard-capped at 200 so a candidate-grain surface (~100k+ rows) can't be
   // dumped in one request; offset for pagination.
-  const limit = Math.min(Math.max(parseInt(c.req.query('limit') || '25'), 1), 200);
-  const offsetRaw = parseInt(c.req.query('offset') || '0');
-  const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+  const limit = parseBoundedInt(c.req.query('limit'), { default: 25, min: 1, max: CANDIDATE_PAGE_MAX });
+  const offset = parseBoundedInt(c.req.query('offset'), { default: 0, min: 0, max: DEFAULT_OFFSET_MAX });
 
   // Identity filters
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
   const firm = c.req.query('firm');
-  const mode = c.req.query('mode'); // winner_mode: 'eval' | 'pa'
+  const modeParsed = c.req.query('mode')
+    ? parseEnum(c.req.query('mode'), MODES, { name: 'mode' })
+    : null;
+  if (modeParsed && !modeParsed.ok) {
+    return c.json({ error: modeParsed.error }, 400);
+  }
+  const mode = modeParsed?.ok ? modeParsed.value : undefined;
   // winner_id — target a single winner's candidate rows (one per firm at the
   // default account_size grain). Added for #774 (wave 4/5): the strategy-explorer
   // detail page needs ONE winner's gates object, and a (strategy,instrument) pair

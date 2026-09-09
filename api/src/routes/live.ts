@@ -23,6 +23,7 @@ import {
   validateContractSize,
   type ParseErr,
 } from '../lib/live-strategy-config';
+import { parseBoundedInt } from '../lib/query-params';
 import { selectBacktestHistory } from './live-backtest-history';
 
 const router = new Hono();
@@ -893,7 +894,7 @@ router.post('/api/live/positions/:id/flatten', async (c) => {
 
 // GET /api/live/orders - Order history
 router.get('/api/live/orders', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '50', 10);
+  const limit = parseBoundedInt(c.req.query('limit'), { default: 50, min: 1, max: 100 });
   const strategyIdRaw = c.req.query('strategy_id');
   const strategyId = strategyIdRaw !== undefined ? parseInt(strategyIdRaw, 10) : NaN;
   const hasStrategyFilter = Number.isFinite(strategyId);
@@ -916,7 +917,7 @@ router.get('/api/live/orders', async (c) => {
     JOIN live_strategies ls ON ls.id = lo.live_strategy_id
     JOIN winners w ON w.id = ls.winner_id
     ${hasStrategyFilter ? sql`WHERE lo.live_strategy_id = ${strategyId}` : sql``}
-    ORDER BY lo.created_at DESC LIMIT ${Number.isFinite(limit) ? limit : 50}
+    ORDER BY lo.created_at DESC LIMIT ${limit}
   `;
   return c.json(orders);
 });

@@ -13,6 +13,7 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
+import { MODES, parseEnum } from '../lib/query-params';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -253,8 +254,14 @@ router.get('/api/runs/:id', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/api/bandits', async (c) => {
-  // V5.1: Filter by mode ('eval' or 'pa')
-  const mode = c.req.query('mode');
+  // V5.1: Filter by mode ('eval' or 'pa'). Omit = unfiltered; invalid = 400.
+  const modeParsed = c.req.query('mode')
+    ? parseEnum(c.req.query('mode'), MODES, { name: 'mode' })
+    : null;
+  if (modeParsed && !modeParsed.ok) {
+    return c.json({ error: modeParsed.error }, 400);
+  }
+  const mode = modeParsed?.ok ? modeParsed.value : undefined;
 
   // V3.14.4: Aggregate across regimes for heatmap display
   // Each strategy-instrument pair should show combined stats

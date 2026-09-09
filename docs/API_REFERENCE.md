@@ -172,16 +172,16 @@ Get current engine worker allocation (V5.1: eval/PA/refinement).
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `limit` | int | 25 | Results per page |
-| `offset` | int | 0 | Pagination offset |
+| `limit` | int | 25 | Results per page. Clamped to 1–100. |
+| `offset` | int | 0 | Pagination offset. Clamped to 0–10000. |
 | `strategy` | string | - | Filter by strategy_type_id (e.g., "ORB", "Trend") |
 | `instrument` | string | - | Filter by instrument_id (e.g., "MNQ", "GC") |
 | `phase` | int/string | - | Filter by apex_phase (1, 2, 3, or "all") |
 | `status` | string | - | Filter by refinement_status (pending, refining, refined) |
-| `mode` | string | - | **V5.1:** Filter by winner_mode ('eval' or 'pa') |
-| `sort` | string | optimization_score | Sort column (see valid columns below) |
+| `mode` | string | - | **V5.1:** Filter by winner_mode (`eval` or `pa`). Invalid values return 400. |
+| `sort` | string | optimization_score | Sort column (see valid columns below). Unknown keys fall back to the default. |
 | `order` | string | desc | Sort order (asc, desc) |
-| `profit_period` | string | 90 | Profit period (30, 90, 365) |
+| `profit_period` | string | 90 | Profit period (`30`, `90`, or `365`). Invalid values return 400. |
 
 **Advanced Filter Parameters:**
 
@@ -689,8 +689,10 @@ Mode-scoped score distribution histogram with percentages. Eval scores are 0–1
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
 | `mode` | string | **required** | `eval` or `pa`. Filters `runs.optimization_mode`. |
-| `period` | string | all | Time filter (7d, 30d, 90d, all) |
-| `metric_version` | string | (none) | Optional exact `runs.metric_version` filter |
+| `period` | string | all | Time filter (`7d`, `30d`, `90d`, `all`). Unknown values return 400 (they do not silently run the all-time query). |
+| `metric_version` | string | (none) | Optional exact `runs.metric_version` filter. Not used as a cache key. |
+
+**Caching:** 60s in-memory cache keyed by `mode:period` (8 keys). Concurrent identical misses share one SQL query. Aggregation failure returns HTTP 500, or HTTP 200 with `metadata.stale: true` when a previous payload exists. Empty `distribution: []` is only a real zero-observation result.
 
 **Response metadata** includes `mode`, `score_units` (`eval_score` or `pa_extraction_ev`), `metric_version`, `bin_width`, and `max_bucket`. Bucket counts sum to `metadata.total_count`.
 
@@ -713,8 +715,10 @@ Recent activity feed (latest runs).
 **Query Parameters:**
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `limit` | int | 20 | Number of results |
-| `mode` | string | (none) | Optional `eval` or `pa`. When omitted, rows still include `optimization_mode`. |
+| `limit` | int | 20 | Number of results. Clamped to 1–100. |
+| `mode` | string | (none) | Optional `eval` or `pa`. Invalid values return 400. When omitted, rows still include `optimization_mode`. |
+
+Query failure returns HTTP 500 `{ error }` rather than an empty array.
 
 ---
 

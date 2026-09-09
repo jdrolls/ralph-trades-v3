@@ -20,6 +20,7 @@ import {
   selectFirmCandidate,
   type WinnerDecisionRow,
 } from './winner-decision-brief';
+import { MODES, parseBoundedInt, parseEnum } from '../lib/query-params';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -688,7 +689,13 @@ const WINNERS_CACHE_TTL = 60_000;
 
 router.get('/api/winners', async (c) => {
   const status = c.req.query('status');
-  const mode = c.req.query('mode');  // V5.1: Filter by winner_mode ('eval' or 'pa')
+  const modeParsed = c.req.query('mode')
+    ? parseEnum(c.req.query('mode'), MODES, { name: 'mode' })
+    : null;
+  if (modeParsed && !modeParsed.ok) {
+    return c.json({ error: modeParsed.error }, 400);
+  }
+  const mode = modeParsed?.ok ? modeParsed.value : undefined;
   // Fail closed by default: no persisted pass means a winner is not deployable.
   const includeSubfloor = c.req.query('include_subfloor') === 'true';
   // #1488: same fail-closed doctrine as sl_floor_status — L1-rejected winners
@@ -980,7 +987,7 @@ router.get('/api/winners/:id/refinement', async (c) => {
 
 router.get('/api/performance/:winnerId', async (c) => {
   const winnerId = c.req.param('winnerId');
-  const days = parseInt(c.req.query('days') || '90');
+  const days = parseBoundedInt(c.req.query('days'), { default: 90, min: 1, max: 365 });
 
   const history = await sql`
     SELECT * FROM winner_performance
