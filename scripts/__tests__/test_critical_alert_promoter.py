@@ -611,7 +611,39 @@ class LabelAndBodyTests(unittest.TestCase):
         self.assertIn("premarket-check", body)
         self.assertIn("health-check.sh", body)
         self.assertIn("Fires by day (UTC)", body)
-        self.assertIn("UPDATE alert_dedup SET ack_at = now()", body)
+        self.assertIn("INSERT INTO alert_dedup", body)
+        self.assertIn(
+            "(alert_type, subject_id, first_fired, last_fired, ack_at)", body
+        )
+        self.assertIn("ON CONFLICT (alert_type, subject_id) DO UPDATE SET ack_at = now();", body)
+        self.assertNotIn("UPDATE alert_dedup SET ack_at", body)
+
+    def test_issue_body_ack_upsert_covers_missing_dedup_row(self):
+        """#1810: wrapper keys (no --dedup-minutes) never create an alert_dedup
+        row, so the ack must be an upsert — a bare UPDATE no-ops on 0 rows."""
+        conn = FakeConn(
+            rows=[
+                fire("engine-stopped", "global", ago_hours=25, source="premarket-check"),
+            ]
+        )
+        github = FakeGitHub()
+        cap.run(conn, github, now=NOW, limit=10)
+        body = github.created[0]["body"]
+        self.assertIn("'engine-stopped'", body)
+        self.assertIn("'global'", body)
+        # Timestamps are rendered as quoted UTC ISO literals, never bare Nones.
+        sql_block = body.split("```sql")[1].split("```")[0]
+        self.assertNotIn("None", sql_block)
+        self.assertIn("+00:00", sql_block)
+        # The INSERT itself must stamp ack_at — a row created with ack_at NULL
+        # would leave the promoter's NOT EXISTS (ack_at IS NOT NULL) unsatisfied.
+        self.assertIn(", now())", sql_block)
+        # A quote-bearing subject must not break the generated literal.
+        evil = FakeConn(rows=[fire("t", "sub'ject", ago_hours=25)])
+        github2 = FakeGitHub()
+        cap.run(evil, github2, now=NOW, limit=10)
+        body2 = github2.created[0]["body"]
+        self.assertIn("'sub''ject'", body2)
 
     def test_marker_formats_are_the_ones_the_issue_specifies(self):
         self.assertEqual(
