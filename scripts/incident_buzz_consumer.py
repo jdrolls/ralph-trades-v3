@@ -56,6 +56,16 @@ class BuzzConsumerTransportError(RuntimeError):
     """The bounded Buzz read failed or returned an untrusted response shape."""
 
 
+class BuzzRelayUnavailableError(BuzzConsumerTransportError):
+    """The relay read itself failed (unreachable, timeout, or unusable page).
+
+    This is the degradation case: a relay outage must not fail the monitoring
+    unit, so the control plane catches exactly this subclass and continues the
+    cycle.  Durable-correlation anomalies deliberately stay on the base class
+    and keep failing loud.
+    """
+
+
 @dataclass(frozen=True)
 class BuzzConsumerConfig:
     buzz_bin: str
@@ -73,6 +83,10 @@ class BuzzConsumerReport:
     events_seen: int = 0
     activation_mode: str = "monitoring_only"
     would_execute: bool = False
+    # "ok" for a consumed cycle, "disabled" when intake is retired for this
+    # host (no RALPH_RESPONDER_BUZZ_ENV), "unavailable" when the relay read
+    # failed and the cycle degraded instead of failing the monitoring unit.
+    state: str = "ok"
 
 
 def _read_private_file(path: str, *, maximum: int) -> str:
@@ -106,14 +120,20 @@ def _read_private_file(path: str, *, maximum: int) -> str:
         raise BuzzConsumerConfigurationError("responder Buzz file is not UTF-8") from exc
 
 
-def load_responder_buzz_config(environ: Mapping[str, str] | None = None) -> BuzzConsumerConfig:
-    """Load dedicated credentials; its channel value must be a canonical lowercase UUID."""
+def load_responder_buzz_config(environ: Mapping[str, str] | None = None) -> BuzzConsumerConfig | None:
+    """Load dedicated credentials; absent RALPH_RESPONDER_BUZZ_ENV retires intake.
+
+    An absent environment variable is the explicit retirement signal (Buzz is
+    decommissioned), so this returns ``None`` and the caller skips intake.  A
+    variable that is set but invalid still fails loud — misconfiguration is
+    not retirement.
+    """
     environment = os.environ if environ is None else environ
     if _SHARED_BUZZ_ENVIRONMENT.intersection(environment):
         raise BuzzConsumerConfigurationError("shared Buzz environment is forbidden")
     config_path = environment.get("RALPH_RESPONDER_BUZZ_ENV", "")
     if not isinstance(config_path, str) or not config_path.strip():
-        raise BuzzConsumerConfigurationError("RALPH_RESPONDER_BUZZ_ENV is required")
+        return None
     config: dict[str, str] = {}
     for raw_line in _read_private_file(config_path, maximum=16_384).splitlines():
         if not raw_line or raw_line.startswith("#"):
@@ -159,15 +179,15 @@ def _page(config: BuzzConsumerConfig, *, since: int, before: int) -> list[dict[s
             env={"PATH": "/usr/bin:/bin", "BUZZ_RELAY_URL": config.relay_url, "BUZZ_PRIVATE_KEY": config.private_key},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise BuzzConsumerTransportError("bounded Buzz read failed") from exc
+        raise BuzzRelayUnavailableError("bounded Buzz read failed") from exc
     if completed.returncode or len(completed.stdout) > MAX_RESPONSE_BYTES:
-        raise BuzzConsumerTransportError("bounded Buzz read failed")
+        raise BuzzRelayUnavailableError("bounded Buzz read failed")
     try:
         value = json.loads(completed.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BuzzConsumerTransportError("Buzz response is malformed") from exc
+        raise BuzzRelayUnavailableError("Buzz response is malformed") from exc
     if not isinstance(value, list) or len(value) > MAX_PAGE_SIZE or any(not isinstance(event, dict) for event in value):
-        raise BuzzConsumerTransportError("Buzz response has invalid page shape")
+        raise BuzzRelayUnavailableError("Buzz response has invalid page shape")
     return value
 
 

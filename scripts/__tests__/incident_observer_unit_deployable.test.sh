@@ -59,7 +59,11 @@ grep -q '^Type=oneshot$' "$FAILURE_HANDLER" || fail "failure handler must be a o
 grep -q '^EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env$' "$FAILURE_HANDLER" || fail "failure handler must load notification credentials from engine EnvironmentFile"
 grep -q '^ExecStart=%h/live/ralph-trades-v3/scripts/notify.sh ' "$FAILURE_HANDLER" || fail "failure handler must invoke the approved notify.sh chokepoint through %h"
 grep -q -- '--severity WARNING' "$FAILURE_HANDLER" || fail "failure handler must notify at WARNING"
-grep -q -- '--subject %I' "$FAILURE_HANDLER" || fail "failure handler must include the failed unit identity"
+grep -q -- '--subject %i' "$FAILURE_HANDLER" || fail "failure handler must include the raw failed unit identity (%i)"
+# %I path-unescapes '-' to '/', mangling the subject (issue #1747).
+if grep -q -- '--subject %I' "$FAILURE_HANDLER"; then
+    fail "failure handler must not use the path-unescaped %I specifier"
+fi
 if grep -q '^OnFailure=' "$FAILURE_HANDLER"; then
     fail "failure handler must not wire another OnFailure hook"
 fi

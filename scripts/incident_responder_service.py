@@ -195,8 +195,14 @@ def lookup_durable_fire(connection_factory: Callable[[], Any], alert_event_id: s
 
 
 def consume_buzz(connection_factory: Callable[[], Any]) -> BuzzConsumerReport:
-    """Consume trusted Buzz through the existing immediate-intake seam only."""
+    """Consume trusted Buzz through the existing immediate-intake seam.
+
+    A ``None`` config means Buzz intake is retired on this host; the cycle
+    records the disabled state and keeps its database work live.
+    """
     config = load_responder_buzz_config()
+    if config is None:
+        return BuzzConsumerReport(state="disabled")
     store = PostgresIncidentStore(connection_factory)
     runner = MonitoringOnlyRunner(_forbidden_adapters(store))
     return consume_trusted_buzz(

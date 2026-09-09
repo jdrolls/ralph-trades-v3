@@ -182,6 +182,15 @@ def test_config_rejects_unknown_or_missing_config_keys(tmp_path, monkeypatch):
         load_responder_buzz_config()
 
 
+def test_config_absent_env_var_retires_intake_without_error(monkeypatch):
+    # Buzz is retired (#1747): an absent RALPH_RESPONDER_BUZZ_ENV is the
+    # explicit retirement signal and must disable intake, not fail the cycle.
+    clear_shared_buzz_environment(monkeypatch)
+    monkeypatch.delenv("RALPH_RESPONDER_BUZZ_ENV", raising=False)
+
+    assert load_responder_buzz_config() is None
+
+
 def test_consumer_has_no_operational_capability_imports():
     tree = ast.parse((SCRIPTS / "incident_buzz_consumer.py").read_text())
     imports = {

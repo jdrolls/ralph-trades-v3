@@ -10,7 +10,8 @@ Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=%h/live/ralph-trades-v3/engine/.incident-responder.env
 Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder
-Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env
+# Buzz is retired (#1747): no RALPH_RESPONDER_BUZZ_ENV is set, so intake is
+# skipped and the relay is never contacted.
 Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env
 # Exact owner-only state is read each cycle; absent/invalid means provider_unknown.
 Environment=RALPH_RESPONDER_PROVIDER_STATE_FILE=%h/live/ralph-trades-v3/engine/.incident-responder-provider-state

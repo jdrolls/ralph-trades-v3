@@ -56,7 +56,9 @@ if grep -q 'engine/.env' "$SERVICE"; then
     fail "service must not load shared engine environment"
 fi
 grep -Fqx 'Environment=RALPH_RESPONDER_OWNER_ID=ralph-responder' "$SERVICE" || fail "service must declare exact responder identity"
-grep -Fqx 'Environment=RALPH_RESPONDER_BUZZ_ENV=%h/live/ralph-trades-v3/engine/.incident-responder-buzz.env' "$SERVICE" || fail "service must use the dedicated responder-only Buzz config"
+if grep -q '^Environment=RALPH_RESPONDER_BUZZ_ENV=' "$SERVICE"; then
+    fail "service must not enable Buzz intake (retired, issue #1747)"
+fi
 grep -Fqx 'Environment=RALPH_INCIDENT_CONTROL_ENV=%h/live/ralph-trades-v3/engine/.incident-control-plane.env' "$SERVICE" || fail "service must require the dedicated mode-0600 control-plane config"
 grep -Fqx 'Environment=RALPH_RESPONDER_PROVIDER_STATE_FILE=%h/live/ralph-trades-v3/engine/.incident-responder-provider-state' "$SERVICE" || fail "service must read a host-local provider-state file each cycle"
 if grep -q '^Environment=RALPH_RESPONDER_PROVIDER_AVAILABLE=' "$SERVICE"; then

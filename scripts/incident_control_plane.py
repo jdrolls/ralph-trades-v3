@@ -17,7 +17,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from incident_buzz_consumer import BuzzConsumerConfig, BuzzConsumerReport, _page
+from incident_buzz_consumer import (
+    BuzzConsumerConfig,
+    BuzzConsumerReport,
+    BuzzRelayUnavailableError,
+    _page,
+)
 from incident_containment_watchdog import WouldContainDecision, run as run_containment
 from incident_dorax_failover import (
     DORAX_OWNER_ID,
@@ -100,6 +105,7 @@ class ControlPlaneEvidence:
                 "events_seen": self.buzz.events_seen,
                 "pages": self.buzz.pages,
                 "rejected_count": self.buzz.rejected_count,
+                "state": self.buzz.state,
                 "would_execute": False,
             },
             "containment": {
@@ -275,7 +281,7 @@ class MonitoringControlPlane:
     def run(
         self,
         *,
-        buzz_config: BuzzConsumerConfig,
+        buzz_config: BuzzConsumerConfig | None,
         consume_buzz: Callable[[Callable[[], Any]], BuzzConsumerReport],
         run_responder: Callable[[Callable[[], Any], int, int], list[Any]],
         limit: int,
@@ -283,16 +289,38 @@ class MonitoringControlPlane:
         provider_available: bool | None,
         now: Callable[[], float],
     ) -> ControlPlaneEvidence:
-        """Keep intake/evidence/containment live even when paused or unavailable."""
-        if buzz_config.trusted_author != self._config.alert_author_pubkey:
-            raise ControlPlaneStateError("alert-author Buzz trust binding mismatch")
-        owner_paused, owner_state = read_owner_pause_state(buzz_config, self._config.owner_pubkey, now=now)
+        """Keep intake/evidence/containment live even when paused or unavailable.
+
+        A ``None`` buzz_config means trusted Buzz intake is retired for this
+        host: the cycle skips intake, records the disabled state fail-closed,
+        and still runs containment and responder lease evidence.  A relay
+        transport failure degrades the cycle the same way instead of failing
+        the monitoring unit — an external feed outage must not turn a
+        monitoring-only responder into a per-cycle page storm (#1747).
+        """
+        if buzz_config is None:
+            # No channel exists to carry owner commands, so no resume command
+            # can be observed: keep the fail-closed paused evidence.
+            owner_paused, owner_state = True, "buzz_intake_disabled"
+            buzz = BuzzConsumerReport(state="disabled")
+        else:
+            if buzz_config.trusted_author != self._config.alert_author_pubkey:
+                raise ControlPlaneStateError("alert-author Buzz trust binding mismatch")
+            owner_paused, owner_state = read_owner_pause_state(buzz_config, self._config.owner_pubkey, now=now)
+            buzz = BuzzConsumerReport(state="ok")
         host_paused, host_state = _host_pause(self._config.host_kill_switch)
         pause = PauseState(owner_paused, host_paused, owner_state, host_state)
         # Containment is deliberately evaluated before responder lease/evidence;
         # it never calls a provider, model, or action adapter.
         containment = tuple(run_containment(self._connection_factory, limit))
-        buzz = consume_buzz(self._connection_factory)
+        if buzz_config is not None:
+            try:
+                buzz = consume_buzz(self._connection_factory)
+            except BuzzRelayUnavailableError:
+                # Relay outage (or unusable page): degrade, keep the cycle's
+                # containment and responder work, and record it fail-closed.
+                # Durable-correlation transport errors still escape loudly.
+                buzz = BuzzConsumerReport(state="unavailable")
         cycles = tuple(run_responder(self._connection_factory, limit, ttl_seconds))
         provider_state = (
             "provider_available" if provider_available is True else

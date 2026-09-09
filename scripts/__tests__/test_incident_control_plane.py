@@ -14,7 +14,12 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 import incident_control_plane as plane  # noqa: E402
-from incident_buzz_consumer import BuzzConsumerConfig, BuzzConsumerReport  # noqa: E402
+from incident_buzz_consumer import (
+    BuzzConsumerConfig,
+    BuzzConsumerReport,
+    BuzzConsumerTransportError,
+    BuzzRelayUnavailableError,
+)  # noqa: E402
 from incident_containment_watchdog import DECISION_NAMESPACE_QUALIFIER, WouldContainDecision  # noqa: E402
 from incident_dorax_failover import (  # noqa: E402
     DoraXContainmentEvidence,
@@ -168,6 +173,88 @@ def test_runtime_keeps_intake_containment_and_evidence_live_during_provider_outa
     assert payload["pause"]["model_remediation_paused"] is True
     assert payload["pause"]["owner_paused"] is True and payload["pause"]["host_paused"] is True
     assert payload["would_execute"] is False
+
+
+def test_runtime_skips_intake_and_keeps_work_live_when_buzz_is_retired(tmp_path, monkeypatch):
+    switch = tmp_path / "kill"
+    write_private(switch, "resume\n")
+    config = plane.load_control_plane_config({"RALPH_INCIDENT_CONTROL_ENV": str(config_file(tmp_path, switch=switch))})
+    calls: list[str] = []
+    monkeypatch.setattr(plane, "run_containment", lambda _factory, limit: calls.append(f"contain:{limit}") or [])
+    monkeypatch.setattr(plane, "read_owner_pause_state", lambda *_a, **_k: pytest.fail("owner pause must not page a retired relay"))
+
+    def consume(_factory):
+        calls.append("intake")
+        return BuzzConsumerReport(accepted_count=1, events_seen=1, pages=1)
+
+    def responder(_factory, limit, ttl):
+        calls.append(f"responder:{limit}:{ttl}")
+        return []
+
+    evidence = plane.MonitoringControlPlane(lambda: object(), config).run(
+        buzz_config=None,
+        consume_buzz=consume, run_responder=responder, limit=1, ttl_seconds=30,
+        provider_available=None, now=lambda: 1_000,
+    )
+    payload = json.loads(plane.render_evidence(evidence))
+
+    assert calls == ["contain:1", "responder:1:30"]
+    assert payload["buzz"]["state"] == "disabled"
+    assert payload["buzz"]["accepted_count"] == 0 and payload["buzz"]["pages"] == 0
+    assert payload["pause"]["owner_paused"] is True
+    assert payload["pause"]["owner_state"] == "buzz_intake_disabled"
+    assert payload["would_execute"] is False
+
+
+def test_runtime_degrades_relay_outage_and_keeps_responder_work_live(tmp_path, monkeypatch):
+    switch = tmp_path / "kill"
+    write_private(switch, "resume\n")
+    config = plane.load_control_plane_config({"RALPH_INCIDENT_CONTROL_ENV": str(config_file(tmp_path, switch=switch))})
+    calls: list[str] = []
+    monkeypatch.setattr(plane, "run_containment", lambda _factory, limit: calls.append(f"contain:{limit}") or [])
+    monkeypatch.setattr(
+        plane, "read_owner_pause_state",
+        lambda *_a, **_k: (True, "owner_pause_state_unavailable"),
+    )
+
+    def consume(_factory):
+        calls.append("intake")
+        raise BuzzRelayUnavailableError("bounded Buzz read failed")
+
+    def responder(_factory, limit, ttl):
+        calls.append(f"responder:{limit}:{ttl}")
+        return []
+
+    evidence = plane.MonitoringControlPlane(lambda: object(), config).run(
+        buzz_config=BuzzConsumerConfig("/bin/true", "relay", "ralph-alerts", "private", ALERT_AUTHOR),
+        consume_buzz=consume, run_responder=responder, limit=1, ttl_seconds=30,
+        provider_available=None, now=lambda: 1_000,
+    )
+    payload = json.loads(plane.render_evidence(evidence))
+
+    assert calls == ["contain:1", "intake", "responder:1:30"]
+    assert payload["buzz"]["state"] == "unavailable"
+    assert payload["pause"]["owner_state"] == "owner_pause_state_unavailable"
+    assert payload["pause"]["owner_paused"] is True
+    assert payload["would_execute"] is False
+
+
+def test_runtime_still_fails_loud_on_durable_correlation_anomaly(tmp_path, monkeypatch):
+    switch = tmp_path / "kill"
+    write_private(switch, "resume\n")
+    config = plane.load_control_plane_config({"RALPH_INCIDENT_CONTROL_ENV": str(config_file(tmp_path, switch=switch))})
+    monkeypatch.setattr(plane, "run_containment", lambda _factory, _limit: [])
+    monkeypatch.setattr(plane, "read_owner_pause_state", lambda *_a, **_k: (True, "owner_pause_state_unavailable"))
+
+    def consume(_factory):
+        raise BuzzConsumerTransportError("trusted Buzz event failed durable correlation")
+
+    with pytest.raises(BuzzConsumerTransportError, match="durable correlation"):
+        plane.MonitoringControlPlane(lambda: object(), config).run(
+            buzz_config=BuzzConsumerConfig("/bin/true", "relay", "ralph-alerts", "private", ALERT_AUTHOR),
+            consume_buzz=consume, run_responder=lambda *_a: pytest.fail("responder must not run"),
+            limit=1, ttl_seconds=30, provider_available=None, now=lambda: 1_000,
+        )
 
 
 @pytest.mark.parametrize("wrong_author", (RESPONDER, DORAX, OWNER, "e" * 64))

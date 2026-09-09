@@ -14,6 +14,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 import incident_responder_service as service  # noqa: E402
+from incident_buzz_consumer import BuzzConsumerReport  # noqa: E402
 from incident_lease import ClaimDisposition, ClaimResult, Lease  # noqa: E402
 from incident_remediation import RemediationRequest, dispatch_remediation  # noqa: E402
 
@@ -176,6 +177,35 @@ def test_limit_validation_rejects_invalid_values(value):
 def test_ttl_validation_rejects_invalid_values(value):
     with pytest.raises(ValueError):
         service.validate_ttl_seconds(value)
+
+
+def test_consume_buzz_reports_disabled_when_intake_is_retired(monkeypatch):
+    # Buzz is retired (#1747): a None config must skip the relay entirely and
+    # never touch the database seam.
+    monkeypatch.setattr(service, "load_responder_buzz_config", lambda: None)
+
+    def _fail_factory():
+        pytest.fail("database must not be opened when Buzz intake is retired")
+
+    report = service.consume_buzz(_fail_factory)
+    assert report == BuzzConsumerReport(state="disabled")
+
+
+def test_cli_passes_retired_buzz_config_to_the_control_plane(monkeypatch, capsys):
+    class FakeControlPlane:
+        def __init__(self, _factory, _config):
+            pass
+
+        def run(self, **kwargs):
+            assert kwargs["buzz_config"] is None
+            return object()
+
+    monkeypatch.setattr(service, "load_control_plane_config", lambda: object())
+    monkeypatch.setattr(service, "load_responder_buzz_config", lambda: None)
+    monkeypatch.setattr(service, "MonitoringControlPlane", FakeControlPlane)
+    monkeypatch.setattr(service, "render_evidence", lambda _evidence: '{"activation_mode":"monitoring_only","would_execute":false}')
+
+    assert service.main(["--limit", "1", "--ttl-seconds", "30"], connection_factory=Factory([])) == 0
 
 
 def test_cli_emits_bounded_monitoring_only_control_plane_journal_evidence(monkeypatch, capsys):
