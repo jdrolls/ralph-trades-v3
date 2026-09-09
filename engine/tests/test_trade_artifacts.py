@@ -50,6 +50,19 @@ def test_checksum_mismatch_raises():
         decode_trades(encoded.payload, "0" * 64, encoded.codec, encoded.schema_version)
 
 
+def test_encode_turns_nan_into_null_so_node_can_parse():
+    encoded = encode_trades([{"Profit": float("nan")}])
+    decoded = decode_trades(encoded.payload, encoded.checksum_sha256)
+    assert decoded == [{"Profit": None}]
+
+
+def test_encode_sanitizes_numpy_scalars_from_parquet_records():
+    np = pytest.importorskip("numpy")
+    encoded = encode_trades([{"Profit": np.float64(1.5), "N": np.int64(3)}])
+    decoded = decode_trades(encoded.payload, encoded.checksum_sha256)
+    assert decoded == [{"Profit": 1.5, "N": 3}]
+
+
 def test_unsupported_codec_and_schema_raise():
     encoded = encode_trades(_sample_trades())
     with pytest.raises(TradeArtifactError, match="codec"):

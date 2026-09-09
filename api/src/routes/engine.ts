@@ -14,7 +14,7 @@ import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import { MODES, parseEnum } from '../lib/query-params';
-import { selectDiscoveryTrades } from '../lib/run-trades';
+import { selectDiscoveryTrades, TradeArtifactError } from '../lib/run-trades';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -189,6 +189,10 @@ router.get('/api/trades/:runId', async (c) => {
       }
     }
   } catch (e) {
+    if (e instanceof TradeArtifactError) {
+      console.error('Trade artifact verification failed:', e);
+      return c.json({ error: 'Trade artifact failed verification', message: e.message }, 500);
+    }
     console.error('Error generating trades CSV:', e);
   }
   

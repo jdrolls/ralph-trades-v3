@@ -47,11 +47,50 @@ class EncodedTrades:
         }
 
 
+def _jsonable(value: Any) -> Any:
+    """Make trade records JSON-safe (no NaN; numpy/timestamps become primitives)."""
+    import math
+    from datetime import date, datetime
+
+    try:
+        import numpy as np
+        import pandas as pd
+    except ImportError:  # pragma: no cover
+        np = None
+        pd = None
+
+    if pd is not None and isinstance(value, (pd.Timestamp, datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if np is not None and isinstance(value, (np.bool_, bool)):
+        return bool(value)
+    if isinstance(value, bool):
+        return value
+    if np is not None and isinstance(value, np.integer):
+        return int(value)
+    if np is not None and isinstance(value, np.floating):
+        if np.isnan(value):
+            return None
+        return float(value)
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
 def encode_trades(trades: list[Any]) -> EncodedTrades:
     """Serialize a trade list to gzip-json. Empty input is allowed (count 0)."""
     if not isinstance(trades, list):
         raise TradeArtifactError("trades payload must be a list")
-    body = json.dumps(trades, separators=(",", ":"), default=str).encode("utf-8")
+    safe = _jsonable(trades)
+    if not isinstance(safe, list):
+        raise TradeArtifactError("trades payload must be a list")
+    # allow_nan=False so we never emit JSON that Node JSON.parse rejects.
+    body = json.dumps(safe, separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
     payload = gzip.compress(body, compresslevel=6)
     return EncodedTrades(
         payload=payload,
