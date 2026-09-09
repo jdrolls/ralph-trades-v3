@@ -357,6 +357,8 @@ if [[ -f "$PULL_BIN" ]]; then
         printf '%s\n' "$recheck_output"
         exit 0
     fi
+else
+    echo "NT CSV Path A pull skipped: $PULL_BIN not found" >&2
 fi
 
 printf '%s\n' "$recheck_output"
