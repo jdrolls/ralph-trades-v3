@@ -42,7 +42,6 @@ export type PatchConfig = {
   daily_loss_limit?: number | null;
   max_drawdown?: number | null;
   expected_updated_at?: Date;
-  expected_updated_at_param?: string | Date;
   hasContractSize: boolean;
   hasMaxPositions: boolean;
   hasDailyLossLimit: boolean;
@@ -138,7 +137,7 @@ function parseLimitField(
     return fail(422, `${key} must be > 0`, 'nonpositive_limit');
   }
   if (n.value > MAX_LIMIT) {
-    return fail(422, `${key} must be <= ${MAX_LIMIT}`, 'invalid_type');
+    return fail(422, `${key} must be <= ${MAX_LIMIT}`, 'invalid_limit');
   }
   return ok({ present: true, value: n.value });
 }
@@ -155,7 +154,7 @@ function parseSimAccountId(value: unknown): ParseResult<number> {
   return ok(n.value);
 }
 
-function parseExpectedUpdatedAt(value: unknown): ParseResult<{ date: Date; raw: string | Date } | undefined> {
+function parseExpectedUpdatedAt(value: unknown): ParseResult<Date | undefined> {
   if (value === undefined) return ok(undefined);
   if (typeof value !== 'string' && !(value instanceof Date) && typeof value !== 'number') {
     return fail(422, 'expected_updated_at must be an ISO timestamp', 'invalid_type');
@@ -164,8 +163,7 @@ function parseExpectedUpdatedAt(value: unknown): ParseResult<{ date: Date; raw: 
   if (Number.isNaN(date.getTime())) {
     return fail(422, 'expected_updated_at must be an ISO timestamp', 'invalid_type');
   }
-  const raw = typeof value === 'string' || value instanceof Date ? value : date;
-  return ok({ date, raw });
+  return ok(date);
 }
 
 export function parseEnableBody(body: unknown): ParseResult<EnableConfig> {
@@ -246,8 +244,7 @@ export function parsePatchBody(body: unknown): ParseResult<PatchConfig> {
     max_positions,
     daily_loss_limit: dll.value.present ? dll.value.value : undefined,
     max_drawdown: mdd.value.present ? mdd.value.value : undefined,
-    expected_updated_at: expected.value?.date,
-    expected_updated_at_param: expected.value?.raw,
+    expected_updated_at: expected.value,
     hasContractSize,
     hasMaxPositions,
     hasDailyLossLimit: dll.value.present,

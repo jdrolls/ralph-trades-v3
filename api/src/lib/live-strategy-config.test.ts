@@ -200,6 +200,11 @@ describe('daily_loss_limit / max_drawdown presence (#565)', () => {
       422,
       'nonpositive_limit',
     );
+    expectFail(
+      parseEnableBody({ sim_account_id: 1, daily_loss_limit: 1_000_001 }),
+      422,
+      'invalid_limit',
+    );
   });
 });
 

@@ -468,12 +468,34 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   const existingLimits = await sql<{
     daily_loss_limit: number | string | null;
     max_drawdown: number | string | null;
+    contract_size: number | string | null;
+    max_positions: number | string | null;
+    open_position_count: number | string;
   }[]>`
-    SELECT daily_loss_limit, max_drawdown
+    SELECT daily_loss_limit, max_drawdown, contract_size, max_positions,
+           (SELECT COUNT(*) FROM live_positions lp
+            WHERE lp.live_strategy_id = live_strategies.id AND lp.closed_at IS NULL) AS open_position_count
     FROM live_strategies
     WHERE winner_id = ${winnerId} AND sim_account_id = ${sim_account_id}
   `;
   const hasExistingRow = existingLimits.length > 0;
+  if (hasExistingRow) {
+    const openCount = Number(existingLimits[0].open_position_count) || 0;
+    if (openCount > 0) {
+      const existingSize = toNumOrNull(existingLimits[0].contract_size);
+      const existingMaxPos = existingLimits[0].max_positions == null
+        ? null
+        : Number(existingLimits[0].max_positions);
+      const sizeChanging = existingSize !== contract_size;
+      const posChanging = existingMaxPos !== max_positions;
+      if (sizeChanging || posChanging) {
+        return c.json({
+          error: 'Cannot change contract_size or max_positions while a position is open',
+          code: 'open_position',
+        }, 409);
+      }
+    }
+  }
   const landingDll = resolveLandingLimit({
     bodyHasField: bodyHasDailyLossLimit,
     bodyValue: parsed.value.daily_loss_limit,
@@ -812,7 +834,8 @@ router.patch('/api/live/strategies/:id', async (c) => {
           UPDATE live_strategies
           SET ${sql(updates)}, updated_at = NOW()
           WHERE id = ${id}
-            AND updated_at IS NOT DISTINCT FROM ${expected}
+            AND date_trunc('milliseconds', updated_at)
+                IS NOT DISTINCT FROM date_trunc('milliseconds', ${expected}::timestamp)
           RETURNING *
         `
       : await sql`

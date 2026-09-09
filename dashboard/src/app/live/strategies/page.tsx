@@ -53,7 +53,11 @@ export default function StrategyManagement() {
 
   const handleEnable = async (winnerId: string, config: EnableStrategyConfig) => {
     await api.liveEnableStrategy(winnerId, config);
-    await fetchData();
+    try {
+      await fetchData();
+    } catch {
+      // Enable already committed; a refresh failure must not look like an enable failure.
+    }
   };
 
   const handleDisable = async (id: number) => {
