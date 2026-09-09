@@ -634,14 +634,18 @@ Key indexes for performance:
 
 ```sql
 -- Runs table
-CREATE INDEX idx_runs_timestamp ON runs(run_timestamp);
+CREATE INDEX idx_runs_timestamp ON runs(run_timestamp DESC);
+CREATE INDEX idx_runs_parameter_hash_regime ON runs(parameter_hash, regime_id);
 CREATE INDEX idx_runs_strategy_instrument ON runs(strategy_type_id, instrument_id);
-CREATE INDEX idx_runs_param_hash ON runs(parameter_hash);
-CREATE INDEX idx_runs_winners ON runs(failure_reason) WHERE failure_reason IS NULL;
 
 -- Instruments
 CREATE INDEX idx_instruments_active ON instruments(active) WHERE active = true;
 ```
+
+Unused exact-duplicate btree indexes `idx_runs_hash_regime` (identical to
+`idx_runs_parameter_hash_regime`) and `idx_runs_run_timestamp` (identical to
+`idx_runs_timestamp`) were dropped in #1706. The keepers are the names that
+were actually scanned in production.
 
 ---
 
