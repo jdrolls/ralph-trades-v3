@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ElementTree
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
@@ -179,6 +179,78 @@ def _is_on(value: Optional[str]) -> bool:
 # Python (notably pa_pending/payout_received are not currently copier seats).
 _ELIGIBLE_PFA_STATUSES = frozenset({"eval", "eval_passed", "pa_active", "funded"})
 _ELIGIBLE_EXECUTION_STATUSES = frozenset({"execution_verified", "grandfathered"})
+
+# Apex V4.0 evaluations expire 30 calendar days after eval_start_date, with no
+# resets (docs/RALPH_5.0_PRD.md).  Expiry lives only in the operator's head: no
+# job ages out evals and the loader keeps an expired 'eval' seat eligible
+# forever, so a dead seat can sit in desired state paging coverage alarms long
+# after the account died (#1808).  Surface the age as warnings instead — a
+# teardown prompt, not a money-path alarm (the coverage checks remain the
+# alarm path).  Only Apex has the hard calendar expiry; other firms' evals
+# (e.g. Tradeify) are one-time purchases with no time pressure.
+_APEX_EVAL_LIFETIME_DAYS = 30
+_APEX_EVAL_EXPIRY_HEADSTART_DAYS = 5
+_APEX_EVAL_AGE_STATUSES = frozenset({"eval"})
+
+
+def _coerce_eval_start_date(value: object) -> Optional[date]:
+    """Best-effort conversion of the DB eval_start_date fact to a date.
+
+    The loader passes the raw SQLAlchemy value (a ``datetime.date`` for the
+    ``date`` column), but seats are also built directly in tests and repair
+    tooling with ISO strings.  Anything unparseable returns None so the age
+    check degrades to the existing missing/malformed handling rather than
+    turning the whole reconcile into a fail-closed error.
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _apex_eval_expiry_finding(seat: Seat, today: Optional[date]) -> Optional[Finding]:
+    """Warn when an Apex eval seat is approaching or past its 30-day expiry."""
+    if today is None or seat.firm.strip().lower() != "apex":
+        return None
+    if seat.status.strip().lower() not in _APEX_EVAL_AGE_STATUSES:
+        return None
+    start = _coerce_eval_start_date(seat.eval_start_date)
+    if start is None:
+        return None
+    seat_detail = (
+        f"pfa_id={seat.pfa_id} follower={seat.follower} firm={seat.firm} "
+        f"master={seat.master} instrument={seat.instrument_root}"
+    )
+    expiry = start + timedelta(days=_APEX_EVAL_LIFETIME_DAYS)
+    days_left = (expiry - today).days
+    if days_left > _APEX_EVAL_EXPIRY_HEADSTART_DAYS:
+        return None
+    window = (
+        f"eval_start={start.isoformat()} + {_APEX_EVAL_LIFETIME_DAYS}d = {expiry.isoformat()}"
+    )
+    if days_left > 0:
+        return Finding(
+            "eval_expiry_approaching",
+            f"{seat_detail} apex eval expires in {days_left}d ({window}); "
+            f"plan teardown or confirm renewal",
+            "WARNING",
+        )
+    # days_left == 0 is the expiry date itself: the 30-calendar-day lifetime
+    # ends today, so the seat is treated as expired from here on (#1808).
+    days_past = -days_left
+    when = "today" if days_past == 0 else f"{days_past}d ago"
+    return Finding(
+        "eval_expired_pending_teardown",
+        f"{seat_detail} apex eval expired {when} ({window}); close the "
+        f"account so the seat leaves desired state (#1808)",
+        "WARNING",
+    )
 
 
 def _route_contract(value: object, root: str, label: str) -> str:
@@ -519,8 +591,13 @@ def evaluate(
     tabs: Sequence[CopierTab],
     policy: Sequence[FirmInstrumentPolicy],
     master_recent_instruments: Mapping[str, str],
+    today: Optional[date] = None,
 ) -> Evaluation:
-    """Evaluate all coverage checks without I/O or wall-clock access."""
+    """Evaluate all coverage checks without I/O or wall-clock access.
+
+    ``today`` is the caller's clock injection for the Apex eval-age warnings;
+    when it is omitted the age checks are skipped entirely.
+    """
     if not tabs:
         raise ValueError("cannot evaluate zero copier tabs")
 
@@ -569,8 +646,18 @@ def evaluate(
 
         if (seat.firm.strip().lower(), root) in disallowed:
             critical.append(Finding("firm_disallowed", seat_detail, "CRITICAL"))
-        if seat.status.strip().lower() == "eval" and seat.eval_start_date is None:
-            warning.append(Finding("missing_eval_start_date", seat_detail, "WARNING"))
+        if seat.status.strip().lower() == "eval":
+            if seat.eval_start_date is None:
+                warning.append(Finding("missing_eval_start_date", seat_detail, "WARNING"))
+            elif _coerce_eval_start_date(seat.eval_start_date) is None:
+                warning.append(Finding(
+                    "malformed_eval_start_date",
+                    f"{seat_detail} eval_start={seat.eval_start_date!r}",
+                    "WARNING",
+                ))
+        expiry_finding = _apex_eval_expiry_finding(seat, today)
+        if expiry_finding is not None:
+            warning.append(expiry_finding)
 
     for tab in tabs:
         if not any(follower.on for follower in tab.followers):
@@ -825,7 +912,7 @@ def main() -> int:
             if args.json:
                 print(json.dumps(_evaluation_json(evaluation), default=str, sort_keys=True))
             return 0 if not evaluation.critical else 1
-        evaluation = evaluate(seats, tabs, policies, recent)
+        evaluation = evaluate(seats, tabs, policies, recent, today=datetime.now(timezone.utc).date())
     except Exception as exc:
         return _fatal(str(exc), args.json)
 

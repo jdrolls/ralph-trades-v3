@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -213,6 +213,111 @@ def test_warning_checks_cover_contract_drift_missing_eval_date_and_orphan_tab() 
 def test_zero_roots_is_not_a_silent_clean_parse() -> None:
     with pytest.raises(ValueError, match="zero ApexCopierRootNode"):
         parse_copier_tabs("<Workspace><Controls /></Workspace>")
+
+
+# --- Apex eval-age warnings (#1808) ------------------------------------------------
+# Apex evals expire 30 calendar days after eval_start_date, no resets. No job ages
+# out evals, so the reconciler must surface the age before a dead seat pages
+# coverage alarms instead. The clock is injected; None skips the checks entirely.
+
+def _eval_age_result(**seat_kwargs: object) -> object:
+    values: dict[str, object] = {"firm": "apex", "status": "eval", "instrument_id": "NQ.v.0"}
+    values.update(seat_kwargs)
+    return evaluate(
+        [seat(**values)],
+        [tab(instrument="NQ SEP26")],
+        [],
+        {},
+        today=date(2026, 9, 9),
+    )
+
+
+def test_apex_eval_inside_headstart_window_warns_approaching() -> None:
+    result = _eval_age_result(eval_start_date="2026-08-13")  # 27 days old, 3d left
+
+    assert result.critical == ()
+    assert "eval_expiry_approaching" in codes(result, "warning")
+
+
+def test_apex_eval_younger_than_headstart_gets_no_expiry_warning() -> None:
+    result = _eval_age_result(eval_start_date="2026-08-25")  # 15 days old
+
+    assert result.critical == ()
+    assert codes(result, "warning") == []
+
+
+def test_apex_eval_past_30_day_expiry_warns_pending_teardown() -> None:
+    result = _eval_age_result(eval_start_date="2026-07-28")  # expired 2026-08-27
+
+    assert result.critical == ()
+    assert codes(result, "warning") == ["eval_expired_pending_teardown"]
+
+
+def test_apex_expiry_warnings_detail_days_and_expected_expiry_date() -> None:
+    result = _eval_age_result(eval_start_date="2026-07-28")
+
+    detail = result.warning[0].detail
+    assert "expired 13d ago" in detail
+    assert "2026-08-27" in detail
+
+
+def test_non_apex_eval_never_ages_out() -> None:
+    result = evaluate(
+        [seat(firm="tradeify", status="eval", eval_start_date="2026-06-26")],
+        [tab()],
+        [],
+        {},
+        today=date(2026, 9, 9),
+    )
+
+    assert result.critical == ()
+    assert codes(result, "warning") == []
+
+
+def test_apex_eval_passed_seat_is_not_expired_by_start_age() -> None:
+    result = _eval_age_result(status="eval_passed", eval_start_date="2026-07-28")
+
+    assert result.critical == ()
+    assert codes(result, "warning") == []
+
+
+def test_eval_age_checks_are_skipped_without_injected_clock() -> None:
+    result = evaluate(
+        [seat(firm="apex", status="eval", eval_start_date="2026-07-28")],
+        [tab()],
+        [],
+        {},
+    )
+
+    assert result.critical == ()
+    assert codes(result, "warning") == []
+
+
+def test_unparseable_eval_start_date_warns_malformed() -> None:
+    result = _eval_age_result(eval_start_date="not-a-date")
+
+    assert result.critical == ()
+    assert codes(result, "warning") == ["malformed_eval_start_date"]
+
+
+def test_apex_eval_expiry_boundaries_6_5_and_0_days() -> None:
+    # start such that days_left == 6 -> silent; == 5 -> approaching; == 0 -> expired today
+    assert _eval_age_result(eval_start_date="2026-08-16").warning == ()
+    assert codes(_eval_age_result(eval_start_date="2026-08-15"), "warning") == [
+        "eval_expiry_approaching"
+    ]
+    expired_today = _eval_age_result(eval_start_date="2026-08-10")
+    assert codes(expired_today, "warning") == ["eval_expired_pending_teardown"]
+    assert "expired today" in expired_today.warning[0].detail
+
+
+def test_datetime_eval_start_date_is_accepted_for_age_check() -> None:
+    result = _eval_age_result(
+        eval_start_date=datetime(2026, 7, 28, 12, 0, tzinfo=timezone.utc)
+    )
+
+    assert result.critical == ()
+    assert codes(result, "warning") == ["eval_expired_pending_teardown"]
 
 
 def test_clean_fixture_matches_live_shape_with_only_w2_and_w3() -> None:
