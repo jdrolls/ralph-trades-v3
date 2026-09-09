@@ -413,8 +413,14 @@ def _sql_str(value: str) -> str:
 
 
 def _sql_ts(value: Optional[datetime]) -> str:
-    """Render a timestamp as a SQL literal; ``now()`` when unknown."""
+    """Render a timestamp as a SQL literal; ``now()`` when unknown.
+
+    Naive datetimes are interpreted as UTC — the promoter only handles
+    timestamptz columns read back from Postgres, which are UTC on this box.
+    """
     if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
         return f"'{value.astimezone(timezone.utc).isoformat()}'"
     return "now()"
 
