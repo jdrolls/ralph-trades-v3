@@ -250,6 +250,7 @@ async def test_eligible_marks_are_batched_in_one_session(monkeypatch):
     assert len(update_ops) == 2
     written_ids = {op[1]["id"] for op in update_ops}
     assert written_ids == {1, 2}
+    assert all("closed_at IS NULL" in op[0] for op in update_ops)
 
 
 # --------------------------------------------------------------------------
@@ -276,7 +277,7 @@ def test_quarantine_returns_false_on_db_exception(monkeypatch):
         raise RuntimeError("db down")
         yield  # pragma: no cover
 
-    monkeypatch.setattr("src.live.executor.get_db", boom)
+    monkeypatch.setattr("src.live.executor.get_db_bounded", boom)
     assert ex._quarantine_unconfirmed_entry(strategy, "ES.v.0", 0) is False
     assert strategy.orphan_quarantined_at is None
 
@@ -286,13 +287,47 @@ def test_quarantine_returns_false_on_db_exception(monkeypatch):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_closed_position_is_not_stamped_after_skipped_update(monkeypatch):
+    """A close that wins the race must not be recorded as a successful mark."""
+    ts = datetime(2026, 5, 22, 16, 0)
+    strat = _strategy()
+    positions = [_pos(1)]
+    ex = _stub_executor(
+        strategies=[strat], bars_by_instrument={"ES.v.0": _FakeBars(ts, 101.0)}
+    )
+    sessions: list[_RecordingSession] = []
+    _patch_bounded(monkeypatch, sessions, positions)
+
+    def skip_closed(marks):
+        return []  # rowcount 0 — position closed between SELECT and UPDATE
+
+    ex._batch_update_position_marks = skip_closed
+    await ex._update_position_prices()
+    assert 1 not in ex._last_position_mark_bar_ts
+
+
+def test_apply_hot_path_timeouts_rejects_invalid_duration():
+    from src.database.connection import apply_hot_path_timeouts
+
+    class _Sess:
+        def execute(self, *_a, **_k):
+            raise AssertionError("invalid duration must not reach SQL")
+
+    with pytest.raises(ValueError, match="invalid statement_timeout"):
+        apply_hot_path_timeouts(_Sess(), statement_timeout="1; DROP TABLE live_positions")
+    with pytest.raises(ValueError, match="invalid lock_timeout"):
+        apply_hot_path_timeouts(_Sess(), lock_timeout="abc")
+
+
 def test_hot_path_timeouts_exist_in_source():
     assert "connect_timeout" in CONN_SRC
     assert 'connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS}' in CONN_SRC
     assert 'connect_args={"timeout": CONNECT_TIMEOUT_SECONDS}' in CONN_SRC
-    assert "SET LOCAL statement_timeout" in CONN_SRC
+    assert "set_config('statement_timeout'" in CONN_SRC or "SET LOCAL statement_timeout" in CONN_SRC
     assert "def apply_hot_path_timeouts" in CONN_SRC
     assert "def get_db_bounded" in CONN_SRC
+    assert "set_config(" in CONN_SRC
 
     update_src = inspect.getsource(StrategyExecutor._update_position_prices)
     select_src = inspect.getsource(StrategyExecutor._select_open_positions)
@@ -301,6 +336,10 @@ def test_hot_path_timeouts_exist_in_source():
     assert "get_db_bounded" in combined or "apply_hot_path_timeouts" in combined
     assert "get_db_bounded" in FEED_SRC or "apply_hot_path_timeouts" in FEED_SRC
     assert "_flush_live_bars_batch" in FEED_SRC
+    qsrc = inspect.getsource(StrategyExecutor._quarantine_unconfirmed_entry)
+    assert "get_db_bounded" in qsrc
+    assert "PRE_SEND_STATEMENT_TIMEOUT" in qsrc
+    assert "with get_db() as db:" not in qsrc
 
 
 # --------------------------------------------------------------------------

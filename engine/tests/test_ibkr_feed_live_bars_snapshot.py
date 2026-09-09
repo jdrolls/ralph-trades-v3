@@ -65,7 +65,7 @@ class _FakeDB:
         sql = str(stmt)
         if params is None:
             params = {}
-        if "SET LOCAL" in sql:
+        if "SET LOCAL" in sql or "set_config(" in sql:
             return _FakeResult(rowcount=0)
         self.calls.append((sql, params))
         return _FakeResult(rowcount=1)

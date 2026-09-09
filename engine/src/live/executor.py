@@ -23,7 +23,12 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from src.database.connection import get_db, get_db_bounded
+from src.database.connection import (
+    PRE_SEND_LOCK_TIMEOUT,
+    PRE_SEND_STATEMENT_TIMEOUT,
+    get_db,
+    get_db_bounded,
+)
 from src.database.models import Winner, Instrument
 from src.live.feature_router import FeatureRouter, feature_enabled
 from src.live.canary_signal_evidence import exercised_signal_context
@@ -10139,7 +10144,10 @@ class StrategyExecutor:
 
         now = datetime.utcnow()
         try:
-            with get_db() as db:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
                 result = db.execute(
                     text("""
                         UPDATE live_strategies
@@ -12500,22 +12508,32 @@ class StrategyExecutor:
                 """)
             ).fetchall()
 
-    def _batch_update_position_marks(self, marks: list) -> None:
-        """Thread-bound batched mark UPDATE in ONE get_db_bounded session (#1694)."""
+    def _batch_update_position_marks(self, marks: list) -> list:
+        """Thread-bound batched mark UPDATE in ONE get_db_bounded session (#1694).
+
+        ``AND closed_at IS NULL`` is load-bearing: the SELECT of open rows
+        yields the event loop before this write, so a close can commit in
+        between. Without the guard the mark UPDATE would resurrect
+        current_price / unrealized_pnl on a just-closed row.
+        """
         from sqlalchemy import text
 
+        updated: list[tuple] = []
         if not marks:
-            return
+            return updated
         with get_db_bounded() as db:
-            for pos_id, current_price, unrealized_pnl, _bar_ts in marks:
-                db.execute(
+            for pos_id, current_price, unrealized_pnl, bar_ts in marks:
+                result = db.execute(
                     text("""
                         UPDATE live_positions
                         SET current_price = :cprice, unrealized_pnl = :upnl
-                        WHERE id = :id
+                        WHERE id = :id AND closed_at IS NULL
                     """),
                     {"id": pos_id, "cprice": current_price, "upnl": unrealized_pnl},
                 )
+                if getattr(result, "rowcount", 0) == 1 and bar_ts is not None:
+                    updated.append((pos_id, bar_ts))
+        return updated
 
     async def _update_position_prices(self) -> None:
         """Update current prices and P&L for all open positions using IBKR market data."""
@@ -12642,13 +12660,14 @@ class StrategyExecutor:
 
         if pending_marks:
             try:
-                await asyncio.to_thread(self._batch_update_position_marks, pending_marks)
+                updated = await asyncio.to_thread(
+                    self._batch_update_position_marks, pending_marks
+                )
             except Exception as e:
                 log.warning("position_price_update_failed: error=%s", e)
             else:
-                for pos_id, _cprice, _upnl, bar_ts in pending_marks:
-                    if bar_ts is not None:
-                        self._last_position_mark_bar_ts[pos_id] = bar_ts
+                for pos_id, bar_ts in updated:
+                    self._last_position_mark_bar_ts[pos_id] = bar_ts
 
         # #472: bound the basis-drift throttle map to currently-open positions so
         # it cannot grow unbounded over the long-lived executor process (a closed

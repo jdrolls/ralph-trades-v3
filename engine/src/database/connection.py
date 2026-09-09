@@ -6,6 +6,8 @@ Provides async and sync database connections via SQLAlchemy.
 V3.4.3: Increased pool sizes for parallel workers.
 """
 
+import re
+
 from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, Session
@@ -22,6 +24,11 @@ settings = get_settings()
 CONNECT_TIMEOUT_SECONDS = 5
 HOT_PATH_STATEMENT_TIMEOUT = "1s"
 HOT_PATH_LOCK_TIMEOUT = "250ms"
+# Required pre-send persist needs more headroom than mark/audit writes, but
+# still must not hang forever on a wedged connection (issue #1694 review).
+PRE_SEND_STATEMENT_TIMEOUT = "5s"
+PRE_SEND_LOCK_TIMEOUT = "2s"
+_PG_TIMEOUT_RE = re.compile(r"^\d+(ms|s|min|h)$")
 
 # Sync engine (for scripts and simple operations)
 # V3.16: Reduced pool_size for 16 workers (16 × 5 = 80 max connections)
@@ -88,9 +95,22 @@ def apply_hot_path_timeouts(
 
     LOCAL so the bound is per-transaction and cannot leak onto the next
     checkout of a pooled connection (discovery workers share this engine).
+    PostgreSQL cannot bind SET arguments, so values are interpolated after
+    a closed-form duration check.
     """
-    session.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
-    session.execute(text(f"SET LOCAL statement_timeout = '{statement_timeout}'"))
+    if not _PG_TIMEOUT_RE.match(str(lock_timeout)):
+        raise ValueError(f"invalid lock_timeout: {lock_timeout!r}")
+    if not _PG_TIMEOUT_RE.match(str(statement_timeout)):
+        raise ValueError(f"invalid statement_timeout: {statement_timeout!r}")
+    # set_config(..., true) == SET LOCAL, but accepts a bound value.
+    session.execute(
+        text("SELECT set_config('lock_timeout', :lock_timeout, true)"),
+        {"lock_timeout": str(lock_timeout)},
+    )
+    session.execute(
+        text("SELECT set_config('statement_timeout', :statement_timeout, true)"),
+        {"statement_timeout": str(statement_timeout)},
+    )
 
 
 @contextmanager
