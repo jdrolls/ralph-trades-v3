@@ -302,6 +302,13 @@ class GroupingTests(unittest.TestCase):
             rak.FIRES_SQL,
         )
 
+    def test_fires_sql_aliases_the_table_for_the_derivation(self):
+        """Regression (Grok cross-vendor review, blocking finding 2):
+        outcome_sql('af') references af.* — FROM must carry the alias or the
+        nightly query dies on `missing FROM-clause entry for table "af"`."""
+        self.assertIn("FROM alert_fires af", rak.FIRES_SQL)
+        self.assertIn(rak.outcome_sql("af"), rak.FIRES_SQL)
+
 
 class SpreadAndSeverityGateTests(unittest.TestCase):
     def test_hand_built_candidate_defaults_effective_count_to_raw(self):

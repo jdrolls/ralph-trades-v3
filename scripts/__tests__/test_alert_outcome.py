@@ -249,9 +249,16 @@ class TestOutcomeSql(unittest.TestCase):
         self.sql = ao.outcome_sql()
 
     def test_stored_column_guard(self):
-        # COALESCE first argument is the stored column: non-NULL short-circuits.
-        self.assertIn("COALESCE(af.outcome,", self.sql)
-        self.assertLess(self.sql.index("COALESCE(af.outcome,"), self.sql.index("CASE"))
+        # CASE first branch is the stored column: non-NULL short-circuits.
+        self.assertIn("CASE\n  WHEN af.outcome IS NOT NULL THEN af.outcome", self.sql)
+        # The derivation's COALESCE-to-'unclassified' sits INSIDE the THEN —
+        # a scalar subquery with zero rows returns NULL, and an outer
+        # COALESCE would propagate it and silently drop a genuine silent
+        # failure from every actionable FILTER (Grok cross-vendor review,
+        # blocking finding 1).
+        self.assertIn("THEN COALESCE((\n    SELECT CASE", self.sql)
+        self.assertIn("), 'unclassified')", self.sql)
+        self.assertLess(self.sql.index("WHEN af.outcome IS NOT NULL"), self.sql.index("COALESCE(("))
 
     def test_row_guards(self):
         self.assertIn("af.alert_type = 'reconcile_mismatch'", self.sql)
@@ -260,8 +267,15 @@ class TestOutcomeSql(unittest.TestCase):
 
     def test_window_bounds(self):
         self.assertEqual(self.sql.count("interval '90 minutes'"), 2)
-        self.assertIn("BETWEEN (af.fired_at AT TIME ZONE 'UTC') - interval '90 minutes'", self.sql)
-        self.assertIn("AND (af.fired_at AT TIME ZONE 'UTC') + interval '90 minutes'", self.sql)
+        # ::timestamp converts through the session TimeZone — the same GUC
+        # NOW() used for the naive detected_at — so writer/reader wall-clock
+        # bases always agree regardless of the server timezone.
+        self.assertIn("BETWEEN af.fired_at::timestamp - interval '90 minutes'", self.sql)
+        self.assertIn("AND af.fired_at::timestamp + interval '90 minutes'", self.sql)
+
+    def test_nearest_match_tie_break(self):
+        # Deterministic ordering: distance first, then insertion id.
+        self.assertIn("ASC,\n             e.id ASC", self.sql)
 
     def test_reason_regex(self):
         # Benign close lag BEFORE the generic forward-test branch.
@@ -276,12 +290,12 @@ class TestOutcomeSql(unittest.TestCase):
 
     def test_non_default_alias(self):
         sql = ao.outcome_sql("fires")
-        self.assertIn("COALESCE(fires.outcome,", sql)
+        self.assertIn("WHEN fires.outcome IS NOT NULL THEN fires.outcome", sql)
         self.assertIn("fires.alert_type = 'reconcile_mismatch'", sql)
         self.assertIn("fires.delivery_action = 'drop'", sql)
         self.assertIn("fires.subject_id ~ '^[0-9]+:'", sql)
         self.assertIn("split_part(fires.subject_id, ':', 1)", sql)
-        self.assertIn("(fires.fired_at AT TIME ZONE 'UTC')", sql)
+        self.assertIn("fires.fired_at::timestamp", sql)
         self.assertNotIn("af.", sql)
 
 
@@ -319,9 +333,15 @@ class TestResolutionSuppressionSql(unittest.TestCase):
         # rows are always written by the new code with an explicit outcome,
         # so the legacy-derivation branch is intentionally not applied to it.
         self.assertIn("res.outcome = 'lifecycle_resolved'", sql)
-        self.assertNotIn("COALESCE(res.outcome", sql)
-        # Derivation IS applied to the actionable-max subquery (legacy rows).
-        self.assertIn("COALESCE(act.outcome,", sql)
+        self.assertNotIn("res.outcome IS NOT NULL", sql)
+        # The actionable-max subquery uses the SAME actionable predicate as
+        # the aggregates (Grok cross-vendor review, major finding 3): an
+        # unknown stored literal counts as last-actionable, so a relapse can
+        # never be suppressed by a resolution that predates it.
+        self.assertIn(
+            ao.actionable_filter_sql("act"),
+            sql,
+        )
 
     def test_inner_max_uses_actionable_filter(self):
         sql = ao.resolution_suppression_sql()

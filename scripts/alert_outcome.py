@@ -86,39 +86,52 @@ _MATCH_ACTIONS = ("alert_skipped_forward_test", "alert_suppressed_db_lag")
 def outcome_sql(alias: str = "af") -> str:
     """SQL classification expression for one alert_fires row (no semicolon).
 
-    COALESCE order is the contract: a stored non-NULL outcome short-circuits
+    CASE order is the contract: a stored non-NULL outcome short-circuits
     derivation. Legacy NULL rows derive from the nearest nt_rejection_events
-    row within +/-90 minutes of fired_at (window absorbs naive-vs-timestamptz
-    session-timezone skew; detected_at is a naive TIMESTAMP). The reason
-    regex classifies benign close lag BEFORE the generic forward-test
-    suppression branch, retroactively honoring the issue's precedence for
-    rows written before the outcome column existed. Unmatched rows fall to
-    'unclassified' -> actionable: fail-closed, so a genuinely silent failure
-    that was dropped is NOT blanket-ignored. The subject regex guard keeps
-    the ::int cast safe on unexpected subject formats.
+    row within +/-90 minutes of fired_at. Both sides of that comparison cast
+    through the session TimeZone (``fired_at::timestamp`` converts the instant
+    using the same GUC that ``NOW()`` used for the naive ``detected_at``), so
+    the window survives any server timezone; it absorbs writer/commit skew,
+    not UTC-vs-local offsets (the two writes share one session, so there is
+    no offset to absorb). The reason regex classifies benign close lag
+    BEFORE the generic forward-test suppression branch, retroactively
+    honoring the issue's precedence for rows written before the outcome
+    column existed.
+
+    Unmatched rows MUST fall to 'unclassified' -> actionable: fail-closed,
+    so a genuinely silent failure that was dropped is NOT blanket-ignored.
+    That is why the COALESCE-to-'unclassified' sits INSIDE the THEN branch:
+    a scalar subquery with zero matching rows returns SQL NULL, and an outer
+    COALESCE(outcome, CASE...THEN (subquery)...) would propagate that NULL
+    straight through and drop the row from every actionable FILTER (the
+    exact bug Grok's cross-vendor review caught before merge). The e.id
+    tie-break keeps nearest-match deterministic when two events sit at the
+    same distance. The subject regex guard keeps the ::int cast safe on
+    unexpected subject formats.
     """
-    return f"""COALESCE({alias}.outcome,
-    CASE
-      WHEN {alias}.alert_type = 'reconcile_mismatch' AND {alias}.delivery_action = 'drop'
-        AND {alias}.subject_id ~ '^[0-9]+:' THEN (
-        SELECT CASE
-                 WHEN e.action_taken = 'alert_suppressed_db_lag' THEN 'benign_close_lag'
-                 WHEN e.action_taken = 'alert_skipped_forward_test' AND e.reason ~ 'db_pos=-?[1-9][0-9]* nt_pos=0$' THEN 'benign_close_lag'
-                 WHEN e.action_taken = 'alert_skipped_forward_test' THEN 'expected_suppressed'
-                 ELSE 'unclassified'
-               END
-        FROM nt_rejection_events e
-        WHERE e.event_type = 'position_mismatch'
-          AND e.action_taken IN ('alert_skipped_forward_test', 'alert_suppressed_db_lag')
-          AND e.strategy_id = (split_part({alias}.subject_id, ':', 1))::int
-          AND e.instrument = split_part({alias}.subject_id, ':', 2)
-          AND e.detected_at BETWEEN ({alias}.fired_at AT TIME ZONE 'UTC') - interval '90 minutes'
-                               AND ({alias}.fired_at AT TIME ZONE 'UTC') + interval '90 minutes'
-        ORDER BY (CASE WHEN e.detected_at > ({alias}.fired_at AT TIME ZONE 'UTC') THEN e.detected_at - ({alias}.fired_at AT TIME ZONE 'UTC') ELSE ({alias}.fired_at AT TIME ZONE 'UTC') - e.detected_at END) ASC
-        LIMIT 1
-      )
-      ELSE 'unclassified'
-    END)"""
+    return f"""CASE
+  WHEN {alias}.outcome IS NOT NULL THEN {alias}.outcome
+  WHEN {alias}.alert_type = 'reconcile_mismatch' AND {alias}.delivery_action = 'drop'
+    AND {alias}.subject_id ~ '^[0-9]+:' THEN COALESCE((
+    SELECT CASE
+             WHEN e.action_taken = 'alert_suppressed_db_lag' THEN 'benign_close_lag'
+             WHEN e.action_taken = 'alert_skipped_forward_test' AND e.reason ~ 'db_pos=-?[1-9][0-9]* nt_pos=0$' THEN 'benign_close_lag'
+             WHEN e.action_taken = 'alert_skipped_forward_test' THEN 'expected_suppressed'
+             ELSE 'unclassified'
+           END
+    FROM nt_rejection_events e
+    WHERE e.event_type = 'position_mismatch'
+      AND e.action_taken IN ('alert_skipped_forward_test', 'alert_suppressed_db_lag')
+      AND e.strategy_id = (split_part({alias}.subject_id, ':', 1))::int
+      AND e.instrument = split_part({alias}.subject_id, ':', 2)
+      AND e.detected_at BETWEEN {alias}.fired_at::timestamp - interval '90 minutes'
+                           AND {alias}.fired_at::timestamp + interval '90 minutes'
+    ORDER BY (CASE WHEN e.detected_at > {alias}.fired_at::timestamp THEN e.detected_at - {alias}.fired_at::timestamp ELSE {alias}.fired_at::timestamp - e.detected_at END) ASC,
+             e.id ASC
+    LIMIT 1
+  ), 'unclassified')
+  ELSE 'unclassified'
+END"""
 
 
 def actionable_filter_sql(alias: str = "af") -> str:
@@ -148,11 +161,13 @@ def resolution_suppression_sql(alias: str = "af") -> str:
     The resolution check reads the stored column directly: resolution rows are
     always written by the new code with an explicit outcome, so the
     legacy-derivation branch is intentionally NOT applied to ``res``. The
-    inner max() subquery DOES derive, because the last actionable fire may be
-    a legacy NULL-outcome row. If there are no actionable fires at all, max()
-    is NULL, ``>`` is NULL -> false -> no suppression: fail-closed.
+    inner max() uses :func:`actionable_filter_sql` — the SAME actionable
+    predicate the aggregates use, so an unknown stored literal counts as
+    last-actionable there too (a relapse after a resolve must re-file, never
+    be suppressed). If there are no actionable fires at all, max() is NULL,
+    ``>`` is NULL -> false -> no suppression: fail-closed.
     """
-    outcome = outcome_sql("act")
+    actionable = actionable_filter_sql("act")
     return f"""EXISTS (
     SELECT 1 FROM alert_fires res
     WHERE res.alert_type = {alias}.alert_type
@@ -162,7 +177,7 @@ def resolution_suppression_sql(alias: str = "af") -> str:
             SELECT max(act.fired_at) FROM alert_fires act
             WHERE act.alert_type = {alias}.alert_type
               AND act.subject_id = {alias}.subject_id
-              AND ({outcome}) IN ('actionable', 'unclassified')
+              AND {actionable}
           )
   )"""
 

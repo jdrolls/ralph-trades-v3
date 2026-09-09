@@ -166,7 +166,7 @@ COUNT_MARKER_RE = re.compile(r"routine:repeat-alert-count:(\d+)")
 FIRES_SQL = f"""
     SELECT alert_type, subject_id, severity, fired_at, delivered, source,
            ({outcome_sql("af")}) AS outcome
-    FROM alert_fires
+    FROM alert_fires af
     WHERE fired_at > now() - make_interval(days => %s)
       -- #1802/#1781: classified expected-suppression and benign close lag are
       -- forensic, not actionable; filtered here for NEW rows (stored literal).

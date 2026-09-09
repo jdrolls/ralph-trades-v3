@@ -254,6 +254,34 @@ async def test_reconcile_mismatch_delivered_page_is_actionable(capture, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_reconcile_mismatch_orphan_shape_pages_and_stays_unclassified(capture, monkeypatch):
+    """#1781's named invariant: the dangerous ORPHAN direction (db flat, broker
+    open — db_pos=0, nt_pos!=0) must page and stay outcome-NULL/actionable.
+    It must never be absorbed by a benign-close-lag or forward-test outcome,
+    even though the call-site shape check (db_pos!=0, nt_pos==0 + recent
+    closing fill) is the only thing that separates it from them."""
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._strategy_names = {}
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=True), patch(
+        "src.config.get_settings", return_value=_settings()
+    ), patch("httpx.AsyncClient", return_value=client):
+        await ex._notify_reconcile_mismatch(strategy, "ES", db_pos=0, nt_pos=-1)
+    await _drain()
+
+    client.post.assert_awaited_once()
+    assert len(capture.rows) == 1
+    row = capture.rows[0]
+    assert row["delivery_action"] == "immediate"
+    assert row["delivered"] is True
+    assert row["outcome"] is None
+
+
+@pytest.mark.asyncio
 async def test_risk_gate_page_survives_the_thread_hop(capture, monkeypatch):
     """The risk manager's page is sent from a daemon thread — its row must still land.
 
