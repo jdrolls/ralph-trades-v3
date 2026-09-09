@@ -687,6 +687,73 @@ ORDER BY pg_total_relation_size(relid) DESC;
 
 ---
 
+## Workload Observability & Memory Tuning Rationale
+
+### What is enabled
+
+| Instrument | Status | How | Issue |
+|------------|--------|-----|-------|
+| `track_io_timing = on` | live | reload-only (`pg_reload_conf()`), no restart | #1706 |
+| `pg_stat_statements` | gated on flat book | `shared_preload_libraries` + full postgres restart, via `scripts/enable_pg_stat_statements.sh` | #1824 |
+
+`pg_stat_statements` requires `shared_preload_libraries`, which only takes
+effect on a full postmaster restart. A restart is forbidden while any
+`live_positions` row has `closed_at IS NULL` — a postmaster restart severs
+every live executor connection. The enabler script re-checks that gate itself
+and refuses (exit 2) until the book is flat; the 21:00–22:00 UTC futures
+maintenance halt is the window where the book reliably flattens.
+
+### Collecting evidence
+
+```bash
+# Gotcha #99: pipe the file on stdin — the postgres OS user cannot read
+# paths under the invoking user's home directory.
+sudo -n -u postgres psql -d ralph -X -v ON_ERROR_STOP=1 -f - \
+  < scripts/collect_pg_workload_evidence.sql
+```
+
+Run as postgres superuser AFTER `pg_stat_statements` is enabled. Re-run
+periodically (weekly is enough).
+pg_stat_statements statistics reset on every server restart and via
+`pg_stat_statements_reset()`, so restarts zero the counters. Collect at least
+7 days of snapshots BEFORE proposing any memory change — a single snapshot
+says nothing about steady-state load.
+
+### Tuning rationale: why memory knobs stay untouched by default
+
+Current knobs: `shared_buffers=128MB`, `work_mem=4MB`, `max_connections=100`.
+
+A naive global `work_mem` raise multiplies three ways at once — per
+connection, per sort/hash node in a query plan, and per parallel worker
+(`max_parallel_workers_per_gather`):
+
+- `work_mem=16MB` × 100 connections = a 1.6GB idle-assumption floor.
+- A single query sorting across N plan nodes with P workers can hold
+  `16MB × N × P` concurrently, so real peak is far above that floor.
+- Under concurrent live-executor + research-worker load this can OOM the
+  22GiB box that ALSO runs the live executor — an OOM kill there is a
+  money-path event, not a research inconvenience.
+
+Standing rule for any future memory change:
+
+1. Change ONE knob at a time, never two.
+2. Only with pg_stat_statements evidence in hand: (a) top consumers,
+   (b) `temp_blks_written` spills (the only legitimate `work_mem` signal),
+   (c) measured latency.
+3. Prefer targeted per-role / per-session `SET work_mem` raises over a
+   global change.
+4. Re-measure with a fresh evidence snapshot after every change.
+
+### Scripts
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/enable_pg_workload_observability.sql` | `track_io_timing=on`, reload-only (#1706) |
+| `scripts/enable_pg_stat_statements.sh` | gated, idempotent pg_stat_statements enablement; exit 2 = flat-book gate refusal (#1824) |
+| `scripts/collect_pg_workload_evidence.sql` | evidence snapshot: settings, top statements, work_mem spill candidates, I/O timing |
+
+---
+
 ## Backup Tables
 
 These tables are created by operational procedures (see RUNBOOK.md):
