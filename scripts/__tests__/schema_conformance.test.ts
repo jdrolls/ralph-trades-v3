@@ -7,15 +7,24 @@
  *
  * This is the mechanism that would have caught issue #259's 7 phantoms before
  * they shipped. Snapshot refresh cadence: weekly via cron — tracked in
- * FU-2026-05-22-SCHEMA-SNAPSHOT-CRON. Manual refresh:
- *
- *   ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -A -F"|" -t \
- *     -c "SELECT table_name || ''|'' || column_name || ''|'' || data_type \
- *         FROM information_schema.columns WHERE table_schema=''public'' \
- *         ORDER BY table_name, column_name"' \
- *     > scripts/__tests__/fixtures/dora_schema_snapshot.txt
+ * FU-2026-05-22-SCHEMA-SNAPSHOT-CRON.
  *
  * Bypass: add // schema-conformance:ignore on the line above the dynamic ref.
+ *
+ * The snapshot MUST be captured as the `postgres` superuser and MUST include
+ * the FUNCTION| section — an as-ralph dump silently omits the REVOKE'd
+ * activation-gating tables (#1764) and a columns-only dump loses every
+ * FUNCTION| row. Manual refresh (mirrors schema-snapshot-refresh.ts exactly):
+ *
+ *   ssh ralph-live 'sudo -n -u postgres psql -d ralph -A -F"|" -t \
+ *     -c "SELECT table_name || ''|'' || column_name || ''|'' || data_type \
+ *         FROM information_schema.columns WHERE table_schema=''public'' \
+ *         ORDER BY table_name, column_name" \
+ *     -c "SELECT ''FUNCTION|'' || p.proname || ''|'' || pg_get_function_identity_arguments(p.oid) \
+ *         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+ *         WHERE n.nspname=''public'' AND p.prokind=''f'' \
+ *         ORDER BY p.proname, pg_get_function_identity_arguments(p.oid)"' \
+ *   > scripts/__tests__/fixtures/dora_schema_snapshot.txt
  *
  * LIVE PROBE (issue #81 / PAI Upgrade R18): grep against a snapshot is necessary
  * but not sufficient — snapshots go stale and grep misses dynamically constructed
