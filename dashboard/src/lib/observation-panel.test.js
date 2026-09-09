@@ -72,4 +72,10 @@ describe('observation-panel', () => {
     expect(classify(failed)).toBe('failed');
     expect(classify(beginAttempt(failed, 3))).toBe('loading');
   });
+
+  test('applyFailure without beginAttempt still classifies as failed', () => {
+    const panel = applyFailure(initialPanel(), 'API Error: 500', 9);
+    expect(panel.lastAttemptAt).toBe(9);
+    expect(classify(panel)).toBe('failed');
+  });
 });
