@@ -645,3 +645,62 @@ def test_standard_refresh_history_row_carries_recent_window_columns():
     )
     assert history[1]["recent_net_profit"] == -3321.0
     assert history[1]["recent_total_trades"] == 116
+
+
+# ---------------------------------------------------------------------------
+# issue #1762 -- the fresh-trades slice must be dtype-safe. The vectorized
+# engine builds ExitTime from ``_utc_datetime_index`` (tz-aware UTC), while
+# ``window_end`` is deliberately tz-naive (the DB convention). Comparing them
+# raised ``TypeError: Invalid comparison between dtype=datetime64[us, UTC] and
+# Timestamp`` on the cold in-memory path — the first sweep after new engine
+# code invalidated the backtest cache.
+# ---------------------------------------------------------------------------
+def _trades_frame(exit_times):
+    return pd.DataFrame({
+        "EntryTime": [t - pd.Timedelta(hours=1) for t in exit_times],
+        "ExitTime": exit_times,
+        "Direction": ["Long"] * len(exit_times),
+        "EntryPrice": [100.0] * len(exit_times),
+        "ExitPrice": [101.0] * len(exit_times),
+        "ExitReason": ["TP"] * len(exit_times),
+        "Profit": [10.0] * len(exit_times),
+    })
+
+
+def test_tz_aware_exit_time_slices_against_naive_window_end():
+    # The production shape: engine-fresh trades (tz-aware us/UTC) vs a naive
+    # window_end. Must slice — not raise TypeError — and keep serialized times
+    # exactly as passed in (no invented offset suffix).
+    exits = pd.to_datetime(
+        ["2026-09-01T10:00:00", "2026-09-10T10:00:00", "2026-09-20T10:00:00"],
+        utc=True,
+    ).as_unit("us")
+    df = _trades_frame(exits)
+
+    payload = build_payload(
+        df, datetime(2026, 9, 21), window_days=30,
+        window_end=datetime(2026, 9, 21),
+    )
+
+    assert [t["ExitTime"] for t in payload["trades"]] == [
+        "2026-09-01T10:00:00+00:00",
+        "2026-09-10T10:00:00+00:00",
+        "2026-09-20T10:00:00+00:00",
+    ]
+
+
+def test_naive_exit_time_slice_is_unchanged_and_offset_free():
+    # The legacy warm-cache shape (main.py replays cached ISO strings → naive
+    # ExitTime): the slice window is unchanged and serialization stays offset-free.
+    exits = pd.to_datetime(["2026-09-01T10:00:00", "2026-09-10T10:00:00"])
+    df = _trades_frame(exits)
+
+    payload = build_payload(
+        df, datetime(2026, 9, 21), window_days=30,
+        window_end=datetime(2026, 9, 21),
+    )
+
+    assert [t["ExitTime"] for t in payload["trades"]] == [
+        "2026-09-01T10:00:00",
+        "2026-09-10T10:00:00",
+    ]
