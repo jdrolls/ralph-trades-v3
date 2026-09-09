@@ -317,9 +317,17 @@ def build_fresh_trades_payload(
     if pd.isna(end):
         sliced = trades_df.iloc[0:0]
     else:
-        sliced = trades_df[
-            (trades_df["ExitTime"] >= floor) & (trades_df["ExitTime"] <= end)
-        ]
+        # The comparison must be dtype-safe: window_end arrives tz-naive (the DB
+        # convention, #1013) while ``ExitTime`` is tz-aware UTC whenever the trade
+        # frame comes straight from the vectorized engine's ``_utc_datetime_index``
+        # (the cold in-memory path, hit on the first sweep after new engine code
+        # invalidated the backtest cache — issue #1762). Anchor both bounds to UTC;
+        # naive ExitTime localizes as UTC, matching the engine's bar convention.
+        exits = pd.to_datetime(trades_df["ExitTime"], utc=True)
+        end_utc = pd.Timestamp(end)
+        end_utc = end_utc.tz_localize("UTC") if end_utc.tzinfo is None else end_utc.tz_convert("UTC")
+        floor_utc = end_utc - pd.Timedelta(days=window_days)
+        sliced = trades_df[(exits >= floor_utc) & (exits <= end_utc)]
 
     trades = []
     for _, row in sliced.iterrows():
