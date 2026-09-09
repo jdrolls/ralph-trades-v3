@@ -1,81 +1,44 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { api, LiveOrderEntry, LivePosition } from '@/lib/api';
-import {
-  applyFailure,
-  applySuccess,
-  beginAttempt,
-  initialPanel,
-  withTimeout,
-} from '@/lib/observation-panel';
+import { panelFromQuery } from '@/lib/observation-panel';
+import { FETCH_TIMEOUT_MS, POLL_POSITIONS_MS, combineTimeoutSignal } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 import { PositionsMonitorView } from './PositionsMonitorView';
 
-const POLL_MS = 5000;
-const FETCH_TIMEOUT_MS = 8000;
-
 export default function PositionMonitor() {
-  const [positions, setPositions] = useState(() => initialPanel<LivePosition>());
-  const [orders, setOrders] = useState(() => initialPanel<LiveOrderEntry>());
-  const posEpoch = useRef(0);
-  const ordEpoch = useRef(0);
-  const posInFlight = useRef(false);
-  const ordInFlight = useRef(false);
+  const positionsQuery = useQuery({
+    queryKey: queryKeys.livePositions,
+    queryFn: ({ signal }) =>
+      api.livePositions({ signal: combineTimeoutSignal(signal, FETCH_TIMEOUT_MS) }),
+    refetchInterval: POLL_POSITIONS_MS,
+    refetchIntervalInBackground: false,
+  });
 
-  const fetchData = useCallback(async () => {
-    const now = Date.now();
-    const reads: Promise<void>[] = [];
+  const ordersQuery = useQuery({
+    queryKey: queryKeys.liveOrders(50),
+    queryFn: ({ signal }) =>
+      api.liveOrders(50, undefined, { signal: combineTimeoutSignal(signal, FETCH_TIMEOUT_MS) }),
+    refetchInterval: POLL_POSITIONS_MS,
+    refetchIntervalInBackground: false,
+  });
 
-    if (!posInFlight.current) {
-      posInFlight.current = true;
-      const posId = ++posEpoch.current;
-      setPositions((panel) => beginAttempt(panel, now));
-      reads.push(
-        withTimeout(api.livePositions(), FETCH_TIMEOUT_MS)
-          .then((items) => {
-            if (posId !== posEpoch.current) return;
-            setPositions((panel) => applySuccess(panel, items, Date.now()));
-          })
-          .catch((error: unknown) => {
-            if (posId !== posEpoch.current) return;
-            const message = error instanceof Error ? error.message : 'Positions request failed';
-            setPositions((panel) => applyFailure(panel, message, Date.now()));
-          })
-          .finally(() => {
-            if (posId === posEpoch.current) posInFlight.current = false;
-          }),
-      );
-    }
+  const positions = panelFromQuery<LivePosition>({
+    data: positionsQuery.data,
+    error: positionsQuery.error,
+    isFetching: positionsQuery.isFetching,
+    dataUpdatedAt: positionsQuery.dataUpdatedAt,
+    errorUpdatedAt: positionsQuery.errorUpdatedAt,
+  });
 
-    if (!ordInFlight.current) {
-      ordInFlight.current = true;
-      const ordId = ++ordEpoch.current;
-      setOrders((panel) => beginAttempt(panel, now));
-      reads.push(
-        withTimeout(api.liveOrders(50), FETCH_TIMEOUT_MS)
-          .then((items) => {
-            if (ordId !== ordEpoch.current) return;
-            setOrders((panel) => applySuccess(panel, items, Date.now()));
-          })
-          .catch((error: unknown) => {
-            if (ordId !== ordEpoch.current) return;
-            const message = error instanceof Error ? error.message : 'Orders request failed';
-            setOrders((panel) => applyFailure(panel, message, Date.now()));
-          })
-          .finally(() => {
-            if (ordId === ordEpoch.current) ordInFlight.current = false;
-          }),
-      );
-    }
-
-    if (reads.length > 0) await Promise.allSettled(reads);
-  }, []);
-
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, POLL_MS);
-    return () => clearInterval(interval);
-  }, [fetchData]);
+  const orders = panelFromQuery<LiveOrderEntry>({
+    data: ordersQuery.data,
+    error: ordersQuery.error,
+    isFetching: ordersQuery.isFetching,
+    dataUpdatedAt: ordersQuery.dataUpdatedAt,
+    errorUpdatedAt: ordersQuery.errorUpdatedAt,
+  });
 
   return <PositionsMonitorView positions={positions} orders={orders} />;
 }

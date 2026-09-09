@@ -10,11 +10,11 @@
 // Issue #37 (3-card row: today's P&L, open positions, active strategies) is a
 // strict subset of #40 — those 3 cards live as the top sub-row inside this card.
 
-import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { api, HomeToday } from '@/lib/api';
-
-const POLL_MS = 30_000;
+import { POLL_ACCOUNT_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 // The API serializes yesterday.date as a full JS Date toString
 // ("Sat Jul 18 2026 00:00:00 GMT+0000 (...)") — trim to "Sat Jul 18" (#1137).
@@ -91,34 +91,17 @@ function Block({ title, children }: { title: string; children: React.ReactNode }
 }
 
 export default function TodayCard() {
-  const [data, setData] = useState<HomeToday | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      try {
-        const result = await api.homeToday();
-        if (!cancelled) {
-          setData(result);
-          setError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load Today rollup');
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    load();
-    const interval = setInterval(load, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, []);
+  const todayQuery = useQuery({
+    queryKey: queryKeys.homeToday,
+    queryFn: ({ signal }) => api.homeToday({ signal }),
+    refetchInterval: POLL_ACCOUNT_MS,
+    refetchIntervalInBackground: false,
+  });
+  const data: HomeToday | undefined = todayQuery.data;
+  const error = todayQuery.error
+    ? (todayQuery.error instanceof Error ? todayQuery.error.message : 'Failed to load Today rollup')
+    : null;
+  const loading = todayQuery.isPending;
 
   if (loading && !data) {
     return (

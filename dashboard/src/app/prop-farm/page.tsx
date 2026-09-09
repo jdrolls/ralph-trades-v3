@@ -1,9 +1,12 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { api, PropFarmAccount, PropFarmSummary, PropFarmPayout, PropFarmDecision, PayoutEligibility } from '@/lib/api';
 import AddPayoutModal from '@/components/AddPayoutModal';
 import AddDecisionModal from '@/components/AddDecisionModal';
+import { POLL_ACCOUNT_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 type SortField = 'sim_account_name' | 'account_name' | 'firm' | 'account_size' | 'strategy_type' | 'instrument' | 'status' | 'eval_cost' | 'total_payouts' | 'net_pnl' | 'eval_start_date';
 type SortOrder = 'asc' | 'desc';
@@ -163,13 +166,27 @@ function SortableHeader({ label, field, sortField, sortOrder, onSort }: {
   );
 }
 
+async function fetchPropFarmBundle(
+  filter: { filterFirm: string; filterStatus: string },
+  signal?: AbortSignal,
+) {
+  const init = signal ? { signal } : undefined;
+  const [summary, accounts, payouts, decisions, payoutEligibility] = await Promise.all([
+    api.propFarmSummary(init),
+    // 'active' is a client-side composite (not-closed, not-blown), so it is
+    // never sent to the API as a status — we fetch all and filter locally.
+    api.propFarmAccounts({
+      status: (filter.filterStatus && filter.filterStatus !== 'active') ? filter.filterStatus : undefined,
+      firm: filter.filterFirm || undefined,
+    }, init),
+    api.propFarmPayouts(init),
+    api.propFarmDecisions(init),
+    api.propFarmPayoutEligibility(init),
+  ]);
+  return { summary, accounts, payouts, decisions, payoutEligibility };
+}
+
 export default function PropFarmPage() {
-  const [summary, setSummary] = useState<PropFarmSummary | null>(null);
-  const [accounts, setAccounts] = useState<PropFarmAccount[]>([]);
-  const [payouts, setPayouts] = useState<PropFarmPayout[]>([]);
-  const [decisions, setDecisions] = useState<PropFarmDecision[]>([]);
-  const [payoutEligibility, setPayoutEligibility] = useState<PayoutEligibility[]>([]);
-  const [loading, setLoading] = useState(true);
   const [filterFirm, setFilterFirm] = useState<string>('');
   // Default to 'active' — the synthetic filter showing every account that is
   // NOT closed or blown (current evals + PAs). This is the most relevant view
@@ -180,28 +197,20 @@ export default function PropFarmPage() {
   const [showPayoutModal, setShowPayoutModal] = useState(false);
   const [showDecisionModal, setShowDecisionModal] = useState(false);
 
-  const fetchData = useCallback(async () => {
-    try {
-      const [summaryData, accountsData, payoutsData, decisionsData, payoutEligibilityData] = await Promise.all([
-        api.propFarmSummary(),
-        // 'active' is a client-side composite (not-closed, not-blown), so it is
-        // never sent to the API as a status — we fetch all and filter locally.
-        api.propFarmAccounts({ status: (filterStatus && filterStatus !== 'active') ? filterStatus : undefined, firm: filterFirm || undefined }),
-        api.propFarmPayouts(),
-        api.propFarmDecisions(),
-        api.propFarmPayoutEligibility(),
-      ]);
-      setSummary(summaryData);
-      setAccounts(accountsData);
-      setPayouts(payoutsData);
-      setDecisions(decisionsData);
-      setPayoutEligibility(payoutEligibilityData);
-    } catch (error) {
-      console.error('Failed to fetch prop farm data:', error);
-    } finally {
-      setLoading(false);
-    }
-  }, [filterFirm, filterStatus]);
+  const filter = { filterFirm, filterStatus };
+  const farmQuery = useQuery({
+    queryKey: queryKeys.propFarm(filter),
+    queryFn: ({ signal }) => fetchPropFarmBundle(filter, signal),
+    refetchInterval: POLL_ACCOUNT_MS,
+    refetchIntervalInBackground: false,
+    placeholderData: keepPreviousData,
+  });
+  const summary: PropFarmSummary | null = farmQuery.data?.summary ?? null;
+  const accounts: PropFarmAccount[] = farmQuery.data?.accounts ?? [];
+  const payouts: PropFarmPayout[] = farmQuery.data?.payouts ?? [];
+  const decisions: PropFarmDecision[] = farmQuery.data?.decisions ?? [];
+  const payoutEligibility: PayoutEligibility[] = farmQuery.data?.payoutEligibility ?? [];
+  const loading = farmQuery.isPending && !farmQuery.data;
 
   // Fetch all accounts (unfiltered) for the payout modal's account dropdown
   // so users can record payouts against any account regardless of current filter.
@@ -218,8 +227,8 @@ export default function PropFarmPage() {
     notes?: string;
   }) => {
     await api.propFarmCreatePayout(data);
-    await fetchData();
-  }, [fetchData]);
+    await farmQuery.refetch();
+  }, [farmQuery]);
 
   const handleCreateDecision = useCallback(async (data: {
     decision_date: string;
@@ -230,8 +239,8 @@ export default function PropFarmPage() {
     portfolio_status: unknown;
   }) => {
     await api.propFarmCreateDecision(data as Partial<PropFarmDecision>);
-    await fetchData();
-  }, [fetchData]);
+    await farmQuery.refetch();
+  }, [farmQuery]);
 
   // Manual balance sync — open a prompt, validate the entered number, PATCH, refresh.
   // Issue #101 / Option D: simplest reliable path until firm APIs/scrapers exist.
@@ -242,17 +251,11 @@ export default function PropFarmPage() {
     if (isNaN(balance)) { alert('Invalid number'); return; }
     try {
       await api.propFarmPatchBalance(accountId, balance);
-      await fetchData();
+      await farmQuery.refetch();
     } catch {
       alert('Failed to update balance');
     }
-  }, [fetchData]);
-
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 30000);
-    return () => clearInterval(interval);
-  }, [fetchData]);
+  }, [farmQuery]);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -476,7 +479,7 @@ export default function PropFarmPage() {
           <label className="text-xs text-ralph-muted uppercase tracking-wide mr-2">Firm</label>
           <select
             value={filterFirm}
-            onChange={(e) => { setFilterFirm(e.target.value); setLoading(true); }}
+            onChange={(e) => { setFilterFirm(e.target.value); }}
             className="bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
           >
             <option value="">All Firms</option>
@@ -487,7 +490,7 @@ export default function PropFarmPage() {
           <label className="text-xs text-ralph-muted uppercase tracking-wide mr-2">Status</label>
           <select
             value={filterStatus}
-            onChange={(e) => { setFilterStatus(e.target.value); setLoading(true); }}
+            onChange={(e) => { setFilterStatus(e.target.value); }}
             className="bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
           >
             <option value="active">Active (Evals + PAs)</option>

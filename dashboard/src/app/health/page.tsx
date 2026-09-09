@@ -1,6 +1,8 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { POLL_HEALTH_MS } from '@/lib/poll-policy';
+import { queryKeys } from '@/lib/query-keys';
 
 // Issue #39: Service health page. Surfaces 5 sections that previously required
 // SSH + journalctl/systemctl/scripts to inspect. Polls every 60s.
@@ -126,40 +128,43 @@ function ServiceRow({ probe }: { probe: ServiceProbe }) {
 }
 
 export default function HealthPage() {
-  const [services, setServices] = useState<ServiceProbe[] | null>(null);
-  const [checks, setChecks] = useState<{ checks: CheckRun[]; error?: string } | null>(null);
-  const [ibkr, setIbkr] = useState<{ instruments: IbkrFreshness[]; stale_threshold_hours: number } | null>(null);
-  const [rejections, setRejections] = useState<{ rejections: Rejection[]; rejections_24h: number } | null>(null);
-  const [throughput, setThroughput] = useState<Throughput | null>(null);
-  const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const fetchAll = useCallback(async () => {
-    try {
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health,
+    queryFn: async ({ signal }) => {
       const [s, c, i, r, t] = await Promise.all([
-        fetch('/api/health/services').then((res) => res.json()),
-        fetch('/api/health/checks').then((res) => res.json()),
-        fetch('/api/health/ibkr-freshness').then((res) => res.json()),
-        fetch('/api/health/rejections').then((res) => res.json()),
-        fetch('/api/health/throughput').then((res) => res.json()),
+        fetch('/api/health/services', { signal }).then((res) => res.json()),
+        fetch('/api/health/checks', { signal }).then((res) => res.json()),
+        fetch('/api/health/ibkr-freshness', { signal }).then((res) => res.json()),
+        fetch('/api/health/rejections', { signal }).then((res) => res.json()),
+        fetch('/api/health/throughput', { signal }).then((res) => res.json()),
       ]);
-      setServices(s.services ?? []);
-      setChecks({ checks: c.checks ?? [], error: c.error });
-      setIbkr({ instruments: i.instruments ?? [], stale_threshold_hours: i.stale_threshold_hours ?? 240 });
-      setRejections({ rejections: r.rejections ?? [], rejections_24h: r.rejections_24h ?? 0 });
-      setThroughput(t);
-      setLastRefresh(new Date());
-      setError(null);
-    } catch (e) {
-      setError(String(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchAll();
-    const id = setInterval(fetchAll, 60_000);
-    return () => clearInterval(id);
-  }, [fetchAll]);
+      return {
+        services: (s.services ?? []) as ServiceProbe[],
+        checks: { checks: (c.checks ?? []) as CheckRun[], error: c.error as string | undefined },
+        ibkr: {
+          instruments: (i.instruments ?? []) as IbkrFreshness[],
+          stale_threshold_hours: (i.stale_threshold_hours ?? 240) as number,
+        },
+        rejections: {
+          rejections: (r.rejections ?? []) as Rejection[],
+          rejections_24h: (r.rejections_24h ?? 0) as number,
+        },
+        throughput: t as Throughput,
+      };
+    },
+    refetchInterval: POLL_HEALTH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const services = healthQuery.data?.services ?? null;
+  const checks = healthQuery.data?.checks ?? null;
+  const ibkr = healthQuery.data?.ibkr ?? null;
+  const rejections = healthQuery.data?.rejections ?? null;
+  const throughput = healthQuery.data?.throughput ?? null;
+  const lastRefresh = healthQuery.dataUpdatedAt ? new Date(healthQuery.dataUpdatedAt) : null;
+  const error = healthQuery.error ? String(healthQuery.error) : null;
+  const fetchAll = () => {
+    void healthQuery.refetch();
+  };
 
   const allLoading = !services && !checks && !ibkr && !rejections && !throughput;
 
