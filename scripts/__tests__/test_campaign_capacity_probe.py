@@ -196,7 +196,17 @@ def test_actual_trader_sends_scoped_bracket_and_close(monkeypatch):
         auth=SimpleNamespace(secret_key='fixture-noncredential')
         def __init__(self):self.payloads=[]
         async def send_webhook(self,payload,**kw):self.payloads.append(payload);return {'success':True}
-    client=Client();trader=module.CrossTradeTrader(client)
+    client=Client()
+    class AdmittingGate:
+        def acquire(self, **kw):
+            return SimpleNamespace(dispatch_id='fixture-dispatch')
+        def finish(self, admission, outcome):
+            return True
+    # Isolated webhook-shape probe: inject a typed admitting double. The
+    # production constructor still builds EntryAdmissionGate() and fails closed
+    # without NT_ENTRY_PRODUCER_DATABASE_URL; this test must not skip that path
+    # by constructing the trader with the default sentinel.
+    trader=module.CrossTradeTrader(client, AdmittingGate())
     contract=module._instrument_for_nt('MES.v.0')
     async def run():
         await trader.place_bracket('SimRalph-2','MES.v.0','Buy',1,tp_ticks=10,sl_ticks=10,order_id='fixture-marker')
