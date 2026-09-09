@@ -150,10 +150,33 @@ When writing queries, check which table you're querying:
 | `best_score` | real | Best score found |
 | `best_params` | jsonb | Best parameters found |
 | `exhausted` | boolean | Whether space is exhausted |
+| `version` | integer | **#1689** Optimistic-concurrency checkpoint version; publishers require `WHERE version = seen` |
+| `last_worker_id` | text | **#1689** Worker that last published this checkpoint |
+| `seed` | bigint | **#1689** Deterministic per-cell/per-worker skopt seed |
 
 **When to TRUNCATE:** After changing parameter_schema or account size, the Bayesian models have stale bounds. Truncate to reset.
 
 **V5.1 Unique Index:** `(strategy_type_id, instrument_id, regime_id, mode)` — eval and PA modes have separate optimizer states.
+
+### `trial_claims` - Discovery trial reservations (**#1689**)
+
+Durable reservation claiming a trial identity before the expensive backtest so identical concurrent proposals execute once. Completed rows (`run_id` set) are immutable evidence; expired leases are reclaimable only after confirming no completed run exists.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | bigserial | Primary key |
+| `trial_identity` | varchar(64) | Versioned trial identity (matches `runs.trial_identity`) |
+| `strategy_type_id` | text | Strategy under test |
+| `instrument_id` | text | Instrument under test |
+| `regime_id` | integer | Regime (nullable; keyed with `NULLS NOT DISTINCT`) |
+| `mode` | varchar(10) | 'eval' or 'pa' — every claim query is mode-scoped |
+| `worker_id` | text | Claimant (e.g. `eval-3`); owner for complete/release |
+| `claimed_at` | timestamptz | When the claim was (re)acquired |
+| `lease_expires_at` | timestamptz | Claim lease; expired claims may be reclaimed |
+| `run_id` | uuid | Backtest result; set atomically on completion |
+| `completed_at` | timestamptz | Completion time |
+
+**Unique:** `(trial_identity, regime_id, mode) NULLS NOT DISTINCT` — one claim row per trial identity, ever (PG 15+). Partial index on `lease_expires_at WHERE run_id IS NULL` supports expiry sweeps.
 
 ### `regimes` - Market regime definitions
 
