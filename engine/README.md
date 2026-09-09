@@ -71,6 +71,9 @@ Key environment variables (see `config.py`):
 ```env
 # Workers
 RALPH_WORKERS=16
+# BLAS/OpenMP/Numba threads per discovery worker (issue #1692). Default 1.
+# Applied before numerical imports via src.thread_budget.apply_thread_budget.
+RALPH_BLAS_THREADS=1
 
 # Timeframe exploration
 RALPH_TIMEFRAME_EXPLORATION=true

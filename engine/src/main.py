@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import random
 import signal
 import sys
@@ -20,7 +21,16 @@ from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional, Any
-import json
+
+# Add parent to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from src.thread_budget import apply_thread_budget
+from src.config import get_settings, HAS_MINI_INSTRUMENTS, INSTRUMENT_PARAM_OVERRIDES
+
+# Apply after Settings (picks up engine/.env) and BEFORE pandas/numpy/OpenBLAS.
+apply_thread_budget(get_settings().ralph_blas_threads)
+
 import pandas as pd
 
 import numpy as np
@@ -29,11 +39,6 @@ from sqlalchemy import func as sa_func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
-# Add parent to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from src.config import get_settings, HAS_MINI_INSTRUMENTS, INSTRUMENT_PARAM_OVERRIDES
 from src.utils.logging import configure_logging, RunContext
 from src.utils.hashing import hash_params
 from src.utils.research_provenance import (
