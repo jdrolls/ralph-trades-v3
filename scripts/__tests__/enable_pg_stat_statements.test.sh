@@ -91,7 +91,7 @@ wait_ready || { echo 'FAIL: PostgreSQL never became ready'; exit 1; }
 echo '--- case 1: gate blocked (one open live_positions row) ---'
 seed_live_positions open
 RC=0
-OUT="$(run_script "true" 2>&1)" || RC=$?
+OUT="$(run_script "$STUB_DIR/stub_restart.sh" 2>&1)" || RC=$?
 [[ $RC -eq 2 ]] \
     && pass 'exit code 2 with an open live_positions row' \
     || fail "expected exit 2, got $RC; output:
@@ -113,7 +113,7 @@ if [[ ! -f "$STUB_MARKER" ]]; then pass 'restart stub never invoked on the refus
 echo '--- case 2: gate query fails (live_positions dropped) ---'
 q "DROP TABLE live_positions;" >/dev/null
 RC=0
-OUT="$(run_script "true" 2>&1)" || RC=$?
+OUT="$(run_script "$STUB_DIR/stub_restart.sh" 2>&1)" || RC=$?
 [[ $RC -eq 3 ]] \
     && pass 'exit code 3 when the gate query fails' \
     || fail "expected exit 3, got $RC; output:

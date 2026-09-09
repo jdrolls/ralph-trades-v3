@@ -1,8 +1,10 @@
 -- collect_pg_workload_evidence.sql — workload evidence snapshot (issue #1824).
 --
 -- Run as the postgres superuser AFTER pg_stat_statements
--- is enabled via scripts/enable_pg_stat_statements.sh:
---   sudo -n -u postgres psql -d ralph -f scripts/collect_pg_workload_evidence.sql
+-- is enabled via scripts/enable_pg_stat_statements.sh. Gotcha #99: pipe this
+-- file on stdin — the postgres OS user cannot read /home/ubuntu paths:
+--   sudo -n -u postgres psql -d ralph -X -v ON_ERROR_STOP=1 -f - \
+--     < scripts/collect_pg_workload_evidence.sql
 --
 -- Re-run periodically (weekly is enough). pg_stat_statements statistics reset
 -- on every server restart AND via pg_stat_statements_reset(), so each restart
