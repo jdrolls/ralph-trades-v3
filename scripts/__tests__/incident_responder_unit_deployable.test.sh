@@ -81,6 +81,11 @@ grep -q '^OnFailureJobMode=replace$' "$SERVICE" || fail "failure route must repl
 grep -q '^Type=oneshot$' "$FAILURE_HANDLER" || fail "failure handler must be oneshot"
 grep -q '^ExecStart=%h/live/ralph-trades-v3/scripts/notify.sh ' "$FAILURE_HANDLER" || fail "failure handler must call notify chokepoint only"
 grep -q -- '--severity WARNING' "$FAILURE_HANDLER" || fail "failure handler must be WARNING"
+grep -q -- '--subject %i' "$FAILURE_HANDLER" || fail "failure handler must include the raw failed unit identity (%i)"
+# %I path-unescapes '-' to '/', mangling the subject (issue #1747).
+if grep -q -- '--subject %I' "$FAILURE_HANDLER"; then
+    fail "failure handler must not use the path-unescaped %I specifier"
+fi
 if grep -q '^OnFailure=' "$FAILURE_HANDLER" || grep -q '^\[Install\]' "$FAILURE_HANDLER"; then
     fail "failure handler must be non-recursive and timer-less"
 fi
