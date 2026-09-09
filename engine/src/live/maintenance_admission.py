@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from enum import Enum
@@ -29,6 +30,19 @@ def validate_attempt_marker(value: str, *, max_length: int | None = 64) -> str:
             or any(c.isspace() or c in ";=" for c in value)):
         raise ValueError("attempt marker must be a nonempty protocol-safe string within the provider limit")
     return value
+
+
+def native_account_id(value: str | int) -> int:
+    """Normalize the production LiveStrategy string without coercive casts."""
+    if type(value) is int:
+        result = value
+    elif type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        result = int(value)
+    else:
+        raise ValueError("native account ID must be a canonical positive decimal integer")
+    if not 0 < result <= 9223372036854775807:
+        raise ValueError("native account ID is outside positive bigint range")
+    return result
 
 
 class MaintenanceAdmissionDenied(RuntimeError):

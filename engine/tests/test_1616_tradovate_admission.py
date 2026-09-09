@@ -141,6 +141,9 @@ async def test_full_executor_binds_real_gate_context_then_dispatches_once(bracke
     assert args[8:]==(12,34,'bracket' if bracket else 'single')
     sent=client.post_entry_once.call_args.kwargs['json']
     assert sent['uuid' if bracket else 'clOrdId']==args[7]
+    assert sent['accountId']==12 and type(sent['accountId']) is int
+    assert sent['accountSpec']=='12'
+    assert type(strategy.tradovate_account_id) is str
     assert client.post_entry_once.await_count==1
     client.post.assert_not_awaited()
 
@@ -158,3 +161,21 @@ async def test_crosstrade_marker_rejected_before_any_dispatch(marker,bracket):
         else:
             await trader.place_order('Sim','NQ.v.0','Buy','MARKET',1,order_id=marker)
     client.send_webhook.assert_not_awaited()
+
+
+@pytest.mark.parametrize('value',[True,False,12.0,0,-1,'0','00','012','+12','-12','12.0','12e0',' 12','12 ','１２',None,9223372036854775808,'9223372036854775808'])
+@pytest.mark.asyncio
+async def test_bad_native_account_never_reaches_admission_or_transport(value):
+    from tests.test_1307_transient_quote_retry import _make_executor, _make_strategy, _send
+    executor=_make_executor(broker='tradovate')
+    strategy=_make_strategy();strategy.tradovate_account_id=value
+    await _send(executor,strategy)
+    executor._entry_admission_gate.acquire.assert_not_called()
+    executor._execute_tradovate.assert_not_awaited()
+
+
+@pytest.mark.parametrize('value,expected',[('1',1),('12',12),('9223372036854775807',9223372036854775807),(12,12)])
+def test_native_account_normalization_is_exact(value,expected):
+    from src.live.maintenance_admission import native_account_id
+    result=native_account_id(value)
+    assert result==expected and type(result) is int

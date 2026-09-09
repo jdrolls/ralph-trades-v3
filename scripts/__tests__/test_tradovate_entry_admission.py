@@ -154,6 +154,69 @@ def test_migration_rerun_rejected(runtime):
     db.rollback();db.close()
 
 
+
+REQUIRED_NATIVE_FIELDS = (
+    ('command','id'), ('command','orderId'), ('command','clOrdId'),
+    ('command','commandType'), ('command','timestamp'),
+    ('order','id'), ('order','accountId'), ('order','contractId'),
+    ('order','action'), ('order','ordStatus'), ('order','timestamp'),
+    ('version','id'), ('version','orderId'), ('version','orderQty'),
+    ('report','commandId'), ('report','orderId'), ('report','accountId'),
+    ('report','contractId'), ('report','action'), ('report','ordStatus'),
+    ('report','cumQty'), ('report','timestamp'),
+)
+
+
+@pytest.mark.parametrize('container,key',REQUIRED_NATIVE_FIELDS)
+@pytest.mark.parametrize('defect',['missing','json_null'])
+def test_real_sql_rejects_each_missing_or_null_required_native_field(runtime,container,key,defect):
+    a,p=admission(runtime)
+    row=p['reports'][0] if container=='report' else p[container]
+    if defect=='missing': del row[key]
+    else: row[key]=None
+    db=connect(runtime)
+    try:
+        with pytest.raises(psycopg2.Error): record(db,a,p)
+        db.rollback()
+        with db.cursor() as c:
+            c.execute('SELECT state FROM nt_entry_admissions WHERE dispatch_id=%s',(a.dispatch_id,))
+            assert c.fetchone()[0]=='open'
+    finally: db.close()
+
+
+@pytest.mark.parametrize('pair',[
+    (('command','id'),('report','commandId')),
+    (('order','id'),('command','orderId'),('version','orderId'),('report','orderId')),
+    (('order','accountId'),('report','accountId')),
+    (('order','contractId'),('report','contractId')),
+    (('order','action'),('report','action')),
+    (('order','ordStatus'),('report','ordStatus')),
+])
+@pytest.mark.parametrize('defect',['missing','json_null'])
+def test_real_sql_rejects_both_matching_sides_missing_or_null(runtime,pair,defect):
+    a,p=admission(runtime)
+    for container,key in pair:
+        row=p['reports'][0] if container=='report' else p[container]
+        if defect=='missing': del row[key]
+        else: row[key]=None
+    db=connect(runtime)
+    try:
+        with pytest.raises(psycopg2.Error): record(db,a,p)
+        db.rollback()
+        with db.cursor() as c:
+            c.execute('SELECT state FROM nt_entry_admissions WHERE dispatch_id=%s',(a.dispatch_id,))
+            assert c.fetchone()[0]=='open'
+    finally: db.close()
+
+
+def test_postgres_distinct_from_is_null_safe(runtime):
+    db=connect(runtime)
+    try:
+        with db.cursor() as c:
+            c.execute("SELECT NULL IS DISTINCT FROM 1, NULL IS DISTINCT FROM NULL, '{}'::jsonb->'absent' IS DISTINCT FROM '12'::jsonb")
+            assert c.fetchone()==(True,False,True)
+    finally: db.close()
+
 def test_hold_denies_exact_provider_and_open_native_attempt_prevents_drain(runtime):
     # Last test that needs a new admission: a requested hold never expires open.
     a,_=admission(runtime)

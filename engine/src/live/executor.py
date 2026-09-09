@@ -5260,15 +5260,18 @@ class StrategyExecutor:
                         error=getattr(result, "error", None),
                     )
             else:
-                from src.live.maintenance_admission import EntryKind, EntryProvider, MaintenanceAdmissionDenied
+                from src.live.maintenance_admission import EntryKind, EntryProvider, MaintenanceAdmissionDenied, native_account_id
                 try:
+                    # LiveStrategy stores the database account ID as a string.
+                    # Normalize once before admission, then dispatch that bound ID.
+                    account_id = native_account_id(strategy.tradovate_account_id)
                     entry_admission = await asyncio.to_thread(
                         self._entry_admission_gate.acquire,
                         provider=EntryProvider.TRADOVATE,
-                        account=str(strategy.tradovate_account_id),
+                        account=str(account_id),
                         canonical_contract=strategy.contract_symbol,
                         requested_action=action, requested_quantity=quantity,
-                        native_account_id=strategy.tradovate_account_id,
+                        native_account_id=account_id,
                         native_contract_id=strategy.contract_id,
                         entry_kind=EntryKind.BRACKET if tp_ticks > 0 and sl_ticks > 0 else EntryKind.SINGLE,
                     )
@@ -5291,6 +5294,7 @@ class StrategyExecutor:
                 result = await self._execute_tradovate(
                     strategy, action, quantity, tp_ticks, sl_ticks,
                     attempt_marker=entry_admission.custom_order_id,
+                    native_account_id=entry_admission.native_account_id,
                 )
                 # No HTTP acknowledgement/rejection can drain a Tradovate
                 # admission. Only independently correlated native evidence can.
@@ -11121,7 +11125,7 @@ class StrategyExecutor:
 
     async def _execute_tradovate(
         self, strategy: LiveStrategy, action: str, quantity: int,
-        tp_ticks: int, sl_ticks: int, *, attempt_marker: str,
+        tp_ticks: int, sl_ticks: int, *, attempt_marker: str, native_account_id: int,
     ):
         """Execute via Tradovate API. Converts ticks to points."""
         if strategy.contract_id is None:
@@ -11137,7 +11141,7 @@ class StrategyExecutor:
                 tp_ticks, sl_ticks, strategy.tick_size, tp_points, sl_points,
             )
             return await self.trader.place_bracket(
-                account_id=strategy.tradovate_account_id,
+                account_id=native_account_id,
                 contract_id=strategy.contract_id,
                 action=action,
                 quantity=quantity,
@@ -11148,7 +11152,7 @@ class StrategyExecutor:
             )
         else:
             return await self.trader.place_order(
-                account_id=strategy.tradovate_account_id,
+                account_id=native_account_id,
                 contract_id=strategy.contract_id,
                 action=action,
                 order_type="Market",
