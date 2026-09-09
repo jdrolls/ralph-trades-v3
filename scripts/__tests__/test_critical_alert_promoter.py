@@ -212,6 +212,16 @@ class SelectionWindowTests(unittest.TestCase):
         self.assertIn("af.severity = 'CRITICAL'", cap.SELECTION_SQL)
         self.assertIn("ad.ack_at IS NOT NULL", cap.SELECTION_SQL)
 
+    def test_sql_excludes_non_actionable_outcomes_fail_open(self):
+        """V5.4 (#1802/#1781): expected suppression and benign close lag are
+        forensic, not actionable. NULL outcome is unclassified and MUST stay
+        selectable (fail-open) — the COALESCE guarantees that."""
+        self.assertIn(
+            "COALESCE(af.outcome, 'actionable') NOT IN "
+            "('expected_suppressed', 'benign_close_lag')",
+            cap.SELECTION_SQL,
+        )
+
     def test_computed_bounds_reach_the_query_as_parameters(self):
         conn = FakeConn(rows=[fire(ago_hours=25)])
         cap.fetch_candidates(conn, oldest=self.oldest, newest=self.newest)

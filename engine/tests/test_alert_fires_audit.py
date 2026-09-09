@@ -114,6 +114,39 @@ async def test_suppressed_alert_records_a_drop_row(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_record_fire_outcome_lands_in_the_row(monkeypatch):
+    """V5.4 (#1802/#1781): the outcome literal is written; default stays NULL.
+
+    Only the deliberately non-actionable paths pass a literal. A row without
+    one must carry NULL so every consumer keeps treating it as actionable —
+    the fail-open that keeps an unclassified silent failure promotable.
+    """
+    capture = _CapturingInsert()
+    monkeypatch.setattr(_alert_audit, "_insert", capture)
+
+    _alert_audit.record_fire(
+        "reconcile_mismatch",
+        "1054:GC.v.0",
+        severity=_alert_audit.SEVERITY_CRITICAL,
+        delivery_action=_alert_audit.ACTION_DROP,
+        delivered=False,
+        outcome=_alert_audit.OUTCOME_EXPECTED_SUPPRESSED,
+    )
+    _alert_audit.record_fire(
+        "reconcile_mismatch",
+        "561:M2K.v.0",
+        severity=_alert_audit.SEVERITY_CRITICAL,
+        delivery_action=_alert_audit.ACTION_IMMEDIATE,
+        delivered=True,
+    )
+    await asyncio.sleep(0)
+
+    assert len(capture.rows) == 2
+    assert capture.rows[0]["outcome"] == _alert_audit.OUTCOME_EXPECTED_SUPPRESSED
+    assert capture.rows[1]["outcome"] is None
+
+
+@pytest.mark.asyncio
 async def test_completed_task_is_released_from_the_pending_set(monkeypatch):
     """Strong refs are held only while in flight — no unbounded growth."""
     monkeypatch.setattr(_alert_audit, "_insert", _CapturingInsert())
@@ -324,6 +357,7 @@ async def test_insert_binds_every_column_of_the_real_statement(monkeypatch):
         "severity": "CRITICAL",
         "delivery_action": "immediate",
         "delivered": True,
+        "outcome": None,
         "source": _alert_audit.SOURCE_EXECUTOR,
         "message_hash": "abc",
         "payload": '{"k": 1}',
@@ -349,7 +383,7 @@ def test_write_gate_rebinds_when_the_event_loop_is_replaced(monkeypatch):
 
     row = {
         "alert_type": "t", "subject_id": "s", "severity": "CRITICAL",
-        "delivery_action": "immediate", "delivered": False,
+        "delivery_action": "immediate", "delivered": False, "outcome": None,
         "source": _alert_audit.SOURCE_EXECUTOR, "message_hash": None, "payload": None,
     }
 

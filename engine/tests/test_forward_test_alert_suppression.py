@@ -24,6 +24,10 @@ import pytest
 
 pytest.importorskip("ib_async")
 
+from src.live._alert_audit import (  # noqa: E402
+    OUTCOME_BENIGN_CLOSE_LAG,
+    OUTCOME_EXPECTED_SUPPRESSED,
+)
 from src.live.executor import (  # noqa: E402
     StrategyExecutor,
     _should_alert_for_strategy,
@@ -211,9 +215,12 @@ def test_notify_reconcile_mismatch_suppressed_on_simralph(
     strat = _full_strat("SimRalph-1")
     recorded = []
     executor._record_rejection_event = lambda **kw: recorded.append(kw)
-
+    fires = []
+    # V5.4 (#1802/#1781): the dropped forensic fire must carry the
+    # expected_suppressed outcome so R1/R2 stop promoting it.
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
-         patch("httpx.AsyncClient") as mock_client:
+         patch("httpx.AsyncClient") as mock_client, \
+         patch("src.live.executor.record_fire", side_effect=lambda *a, **kw: fires.append(kw)):
         caplog.set_level(logging.DEBUG, logger="src.live.executor")
         asyncio.run(
             executor._notify_reconcile_mismatch(strat, "MES", db_pos=1, nt_pos=0)
@@ -224,6 +231,40 @@ def test_notify_reconcile_mismatch_suppressed_on_simralph(
     mock_client.assert_not_called()
     assert len(recorded) == 1
     assert recorded[0]["action_taken"] == "alert_skipped_forward_test"
+    # Ledger row stays forensic (CRITICAL, drop) but is tagged non-actionable.
+    assert len(fires) == 1
+    assert fires[0]["severity"] == "CRITICAL"
+    assert fires[0]["delivery_action"] == "drop"
+    assert fires[0]["delivered"] is False
+    assert fires[0]["outcome"] == OUTCOME_EXPECTED_SUPPRESSED
+
+
+def test_notify_reconcile_mismatch_benign_close_lag_outcome(
+    executor: StrategyExecutor,
+) -> None:
+    """Issue #783's suppress_telegram path (#1802/#1781): forensic row tagged
+    benign_close_lag, no Telegram emit, and severity stays CRITICAL — selection
+    keys on outcome, not severity."""
+    strat = _full_strat("APEX2573690000060")
+    recorded = []
+    executor._record_rejection_event = lambda **kw: recorded.append(kw)
+    fires = []
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client, \
+         patch("src.live.executor.record_fire", side_effect=lambda *a, **kw: fires.append(kw)):
+        asyncio.run(
+            executor._notify_reconcile_mismatch(
+                strat, "MES", db_pos=1, nt_pos=0, suppress_telegram=True,
+            )
+        )
+
+    mock_client.assert_not_called()
+    assert len(recorded) == 1
+    assert recorded[0]["action_taken"] == "alert_suppressed_db_lag"
+    assert len(fires) == 1
+    assert fires[0]["severity"] == "CRITICAL"
+    assert fires[0]["delivery_action"] == "drop"
+    assert fires[0]["outcome"] == OUTCOME_BENIGN_CLOSE_LAG
 
 
 def test_notify_follower_divergence_suppressed_on_simralph(

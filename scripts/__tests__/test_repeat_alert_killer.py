@@ -33,10 +33,14 @@ import repeat_alert_killer as rak  # noqa: E402
 NOW = datetime(2026, 7, 28, 9, 0, tzinfo=timezone.utc)
 
 
-def fire(alert_type, subject_id, severity, days_ago, *, delivered=True, source="probe.py", hours=0, minutes=0, seconds=0):
-    """One alert_fires row in the tuple shape psycopg2 returns."""
+def fire(alert_type, subject_id, severity, days_ago, *, delivered=True, source="probe.py", hours=0, minutes=0, seconds=0, outcome=None):
+    """One alert_fires row in the tuple shape psycopg2 returns.
+
+    V5.4 (#1802/#1781) appends the outcome column; None models the NULL
+    (unclassified → actionable) rows that dominate the ledger today.
+    """
     fired_at = NOW - timedelta(days=days_ago, hours=hours, minutes=minutes, seconds=seconds)
-    return (alert_type, subject_id, severity, fired_at, delivered, source)
+    return (alert_type, subject_id, severity, fired_at, delivered, source, outcome)
 
 
 def candidate(alert_type="engine-stopped", subject_id="global", severity="CRITICAL", fires=5, delivered=2):
@@ -246,7 +250,7 @@ class GroupingTests(unittest.TestCase):
 
     def test_naive_timestamps_and_text_booleans_are_coerced(self):
         naive = NOW.replace(tzinfo=None)
-        rows = [("t", "s", "warning", naive - timedelta(days=i), "t" if i else "f", "src") for i in range(5)]
+        rows = [("t", "s", "warning", naive - timedelta(days=i), "t" if i else "f", "src", None) for i in range(5)]
         item = rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)[0]
         self.assertEqual("WARNING", item.severity)
         self.assertEqual(5, item.fires)
@@ -257,6 +261,36 @@ class GroupingTests(unittest.TestCase):
         rows = [fire("t", "s", "INFO", d) for d in range(5)]
         self.assertEqual(1, len(rak.group_fires(rows, threshold=4, **self.ISOLATED_GATES)))
         self.assertEqual(0, len(rak.group_fires(rows, threshold=5, **self.ISOLATED_GATES)))
+
+    def test_non_actionable_outcomes_never_reach_the_gates(self):
+        """V5.4 (#1802/#1781): forward-test suppression and benign close lag
+        are forensic rows, not chronic pages — a 5-day flood of them files
+        nothing."""
+        rows = [
+            *[fire("reconcile_mismatch", "1054:GC.v.0", "CRITICAL", d,
+                   delivered=False, outcome="expected_suppressed") for d in range(5)],
+            *[fire("reconcile_mismatch", "1084:SI.v.0", "CRITICAL", d,
+                   delivered=False, outcome="benign_close_lag") for d in range(5)],
+        ]
+        self.assertEqual(0, len(rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)))
+
+    def test_unknown_or_null_outcome_stays_actionable(self):
+        """Fail-open (#1781 forbids blanket-ignoring drops): NULL — the legacy
+        shape — and an unknown literal must both still escalate."""
+        rows = [
+            *[fire("t", "s-null", "CRITICAL", d, delivered=False) for d in range(5)],
+            *[fire("t", "s-mystery", "CRITICAL", d, delivered=False, outcome="mystery") for d in range(5)],
+        ]
+        self.assertEqual(2, len(rak.group_fires(rows, threshold=3, **self.ISOLATED_GATES)))
+
+    def test_fires_sql_filters_non_actionable_outcomes_fail_open(self):
+        """The production SELECT itself must drop the classified-expected rows
+        and COALESCE NULL to actionable."""
+        self.assertIn(
+            "COALESCE(outcome, 'actionable') NOT IN "
+            "('expected_suppressed', 'benign_close_lag')",
+            rak.FIRES_SQL,
+        )
 
 
 class SpreadAndSeverityGateTests(unittest.TestCase):
