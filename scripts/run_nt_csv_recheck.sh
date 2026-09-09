@@ -16,11 +16,17 @@
 #
 # Defaults date to today (UTC). Prints the recheck output (incl. exactly one
 # AUDIT_CSV_RECHECK=present|absent line) to stdout.
+#
+# Ralph-live default path (issue #1711): if the local recheck is absent, try
+# Path A (`pull_nt_csv_from_windows.sh`) once and re-run. Production preExec
+# SSHes this wrapper, not Mac `--recover`, so a CSV sitting on nt-windows
+# must be fetchable here or the orchestrator files a false audit-degraded.
+# Pull failure / absent-upstream stays PARTIAL (exit 0 + original absent).
 
 set -uo pipefail
 
-# Preserve the original ralph-live-local mode byte-for-byte below.  Recovery is
-# explicitly opt-in and is intended to run on the Mac, where it can see Syncthing.
+# --recover is Mac Path-B hop repair (opt-in). The default path runs on
+# ralph-live and, since #1711, Path-A pulls once if the local recheck is absent.
 if [[ "${1:-}" == "--recover" ]]; then
     shift
     RECOVER_MODE=true
@@ -320,4 +326,38 @@ if [[ ! -f "$AUDIT_PY" ]]; then
 fi
 
 cd "$ENGINE_DIR" || exit 2
-exec "$VENV_PY" "$AUDIT_PY" --nt-csv-recheck --date "$AUDIT_DATE"
+
+run_python_recheck() {
+    "$VENV_PY" "$AUDIT_PY" --nt-csv-recheck --date "$AUDIT_DATE"
+}
+
+recheck_output="$(run_python_recheck)" || {
+    echo "ERROR: NT CSV recheck python failed" >&2
+    exit 1
+}
+
+if printf '%s\n' "$recheck_output" | grep -q '^AUDIT_CSV_RECHECK=present'; then
+    printf '%s\n' "$recheck_output"
+    exit 0
+fi
+
+# Path A self-heal (#1711). NT_CSV_PULL_BIN is the test seam; production
+# resolves to this repo's pull_nt_csv_from_windows.sh. Missing binary is
+# treated as "could not pull" so older stub harnesses stay byte-identical.
+PULL_BIN="${NT_CSV_PULL_BIN:-$SCRIPT_DIR/pull_nt_csv_from_windows.sh}"
+if [[ -f "$PULL_BIN" ]]; then
+    pull_rc=0
+    pull_output="$(bash "$PULL_BIN" "$AUDIT_DATE" 2>&1)" || pull_rc=$?
+    printf '%s\n' "$pull_output"
+    if [[ "$pull_rc" -eq 0 ]] && printf '%s\n' "$pull_output" | grep -qE '^NT_CSV_PULL=(pulled|already-present)([[:space:]]|$)'; then
+        recheck_output="$(run_python_recheck)" || {
+            echo "ERROR: NT CSV recheck python failed after Path A pull" >&2
+            exit 1
+        }
+        printf '%s\n' "$recheck_output"
+        exit 0
+    fi
+fi
+
+printf '%s\n' "$recheck_output"
+exit 0
