@@ -147,8 +147,9 @@ class TestOutcomeSQLAgainstRealPostgres(unittest.TestCase):
           ago (resolution must suppress) — plus a relapse key where a later
           actionable fire follows the resolution (must re-file).
         * one genuine actionable mismatch that paged.
-        * an unknown-outcome-literal row after a resolution (must re-file:
-          unknown literals count as actionable).
+        * an unknown-outcome-literal row AFTER a resolution (must re-file:
+          unknown stored literals count as actionable — regression for the
+          resolution-suppression inner max() using actionable_filter_sql).
         """
         cur = self.cur
         # 12 benign per-strategy replay keys.
@@ -193,6 +194,16 @@ class TestOutcomeSQLAgainstRealPostgres(unittest.TestCase):
         _insert_fire(cur, "copier_coverage_critical", "copier_coverage",
                      fired_at=NOW - timedelta(hours=25),
                      delivery_action="immediate", delivered=True, outcome="actionable")
+        # Unknown-literal relapse: a future producer invents a literal; it
+        # must count as actionable (re-file) despite the earlier resolution.
+        _insert_fire(cur, "unknown_producer_alert", "mystery_seat",
+                     fired_at=NOW - timedelta(hours=30),
+                     delivery_action="immediate", delivered=True,
+                     outcome="lifecycle_resolved")
+        _insert_fire(cur, "unknown_producer_alert", "mystery_seat",
+                     fired_at=NOW - timedelta(hours=25),
+                     delivery_action="immediate", delivered=True,
+                     outcome="future_unknown_literal")
         # Genuine page that must always file.
         _insert_fire(cur, "engine_failure", "ralph-engine.service",
                      fired_at=NOW - timedelta(hours=30),
@@ -224,6 +235,8 @@ class TestOutcomeSQLAgainstRealPostgres(unittest.TestCase):
         self.assertNotIn(("overnight_follower_heartbeat_alert", "funded_followers"), by_key)
         # Relapse (actionable 25h ago AFTER the 26h-ago resolution): re-files.
         self.assertIn(("copier_coverage_critical", "copier_coverage"), by_key)
+        # Unknown stored literal after a resolution: re-files (fail-closed).
+        self.assertIn(("unknown_producer_alert", "mystery_seat"), by_key)
         # Genuine page: files.
         self.assertIn(("engine_failure", "ralph-engine.service"), by_key)
         self.assertEqual(by_key[("engine_failure", "ralph-engine.service")].fires, 1)
@@ -273,17 +286,32 @@ class TestOutcomeSQLAgainstRealPostgres(unittest.TestCase):
         self.assertEqual(12, len(absorbed))
 
     def test_r1_fires_sql_executes_and_classifies(self):
-        """Regression for the missing `af` alias: FIRES_SQL must EXECUTE."""
-        self._load_replay_corpus()
+        """Regression for the missing `af` alias: FIRES_SQL must EXECUTE.
+
+        The corpus here is anchored to the REAL clock (not the frozen NOW) so
+        FIRES_SQL's now()-relative 7-day window can never age the rows out.
+        """
+        real_now = datetime.now(timezone.utc)
         with self.conn.cursor() as cur:
+            _insert_rejection(cur, 3001, "GC.v.0",
+                              detected_at=real_now - timedelta(minutes=1),
+                              reason="db_pos=1 nt_pos=0",
+                              action_taken="alert_skipped_forward_test")
+            _insert_fire(cur, "reconcile_mismatch", "3001:GC.v.0",
+                         fired_at=real_now - timedelta(minutes=1),
+                         delivery_action="drop", delivered=False, outcome=None)
+            _insert_fire(cur, "reconcile_mismatch", "3002:QM.v.0",
+                         fired_at=real_now - timedelta(minutes=1),
+                         delivery_action="drop", delivered=False, outcome=None)
             cur.execute(rak.FIRES_SQL, (7, 200000))
             rows = cur.fetchall()
         outcomes = {(r[1], r[6]) for r in rows}
-        # A legacy benign row derives benign_close_lag...
-        self.assertIn(("1050:GC.v.0", "benign_close_lag"), outcomes)
+        # A legacy benign row (paired rejection event 1s earlier) derives
+        # benign_close_lag...
+        self.assertIn(("3001:GC.v.0", "benign_close_lag"), outcomes)
         # ...and the unexplained silent failure derives unclassified
         # (fail-closed: it escalates in the Python gates).
-        self.assertIn(("9999:QM.v.0", "unclassified"), outcomes)
+        self.assertIn(("3002:QM.v.0", "unclassified"), outcomes)
 
     def test_ack_still_suppresses_end_to_end(self):
         self._load_replay_corpus()

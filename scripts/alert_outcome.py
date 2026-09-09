@@ -65,9 +65,11 @@ NON_ACTIONABLE_OUTCOMES = (
     OUTCOME_BENIGN_CLOSE_LAG,
 )
 
-# Legacy-row derivation constants. detected_at is a naive TIMESTAMP while
-# fired_at is timestamptz; session-timezone skew between the two writers is
-# absorbed by this nearest-match window instead of a fragile tz assumption.
+# Legacy-row derivation constants. detected_at is a naive TIMESTAMP written
+# with NOW() under the session TimeZone; fired_at::timestamp converts through
+# the same GUC, so writer and reader share one wall-clock base regardless of
+# the server timezone. The window absorbs writer/commit skew (the audit INSERT
+# is scheduled a beat after the rejection event), not timezone offsets.
 _MATCH_WINDOW = timedelta(minutes=90)
 
 # The engine writes reason=f"db_pos={db_pos} nt_pos={nt_pos}". This matches a
@@ -194,12 +196,17 @@ def classify_legacy(
     """Pure-Python mirror of :func:`outcome_sql` -- the executable spec.
 
     Same semantics as the SQL: a non-NULL ``stored_outcome`` short-circuits
-    (mirrors COALESCE); otherwise only dropped reconcile_mismatch rows with a
-    ``^[0-9]+:`` subject derive, from the nearest rejection event inside the
-    +/-90-minute window. ``rejection_events`` dicts carry action_taken,
-    reason, detected_at (naive), strategy_id, instrument; an optional
-    event_type key is honored ('position_mismatch') so callers may pass raw
-    rows. Used by the unit tests as the spec the SQL must match.
+    (mirrors the CASE's first branch); otherwise only dropped reconcile_mismatch
+    rows with a ``^[0-9]+:`` subject derive, from the nearest rejection event
+    inside the +/-90-minute window — same session-naive wall-clock base the
+    SQL's ``fired_at::timestamp`` uses. ``rejection_events`` dicts carry
+    action_taken, reason, detected_at (naive), strategy_id, instrument; an
+    optional event_type key is honored ('position_mismatch') so callers may
+    pass raw rows. Known divergence from the SQL: on an exact distance tie the
+    SQL tie-breaks by ``e.id`` while this mirror keeps the first-listed event —
+    production R1/R2 always classify through the SQL, so the mirror is the
+    unit-test spec, not a second production path. Used by the unit tests as
+    the spec the SQL must match.
     """
     if stored_outcome is not None:
         return stored_outcome
