@@ -1,11 +1,13 @@
 'use client';
 
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import {
   api,
   StrategyDetailResponse,
+  StrategyHistoryResponse,
   StrategyTrade,
   BacktestTrade,
   AccountHistoryEntry,
@@ -16,6 +18,10 @@ import {
   TradeHistoryTable as SharedTradeHistoryTable,
   TradeHistoryRow,
 } from '@/components/TradeHistoryTable';
+
+const HISTORY_PAGE_SIZE = 200;
+/** #1703: history refresh cadence — slow; the 5s poll is the /stats fast path only. */
+const HISTORY_POLL_MS = 60_000;
 
 function StatCard({ label, value, subValue, color }: { label: string; value: string | number; subValue?: string; color?: string }) {
   return (
@@ -84,6 +90,7 @@ function backtestToSharedTrade(t: BacktestTrade, contracts: number): TradeHistor
     pnl: Number(t.pnl),
   };
 }
+
 // #656: prior + current strategies that have run on this seat (sim_account_id).
 function AccountHistory({ entries, accountName }: { entries: AccountHistoryEntry[]; accountName: string }) {
   // Only meaningful as "provenance" when more than one strategy has occupied the seat.
@@ -177,12 +184,37 @@ export default function StrategyDetailPage() {
   const detail: StrategyDetailResponse | undefined = detailQuery.data;
   const error = detailQuery.error ? String(detailQuery.error) : null;
 
+  // #1703: slow historical payload — react-query with signal cancellation (#1822
+  // pattern); fetched on mount / page change + a slow refetch cadence, never on
+  // the 5s poll. keepPreviousData keeps the current page visible while paging.
+  // Pagination cursor bound to the strategy id: navigating to a different
+  // strategy always starts at offset 0 on the FIRST render (no post-paint
+  // effect pass with a stale offset in the queryKey).
+  const [historyCursor, setHistoryCursor] = useState({ id, offset: 0 });
+  const historyOffset = historyCursor.id === id ? historyCursor.offset : 0;
+  const historyQuery = useQuery({
+    queryKey: queryKeys.liveStrategyHistory(id, historyOffset),
+    queryFn: ({ signal }) =>
+      api.liveStrategyHistory(id, { limit: HISTORY_PAGE_SIZE, offset: historyOffset }, { signal }),
+    enabled: idValid,
+    refetchInterval: HISTORY_POLL_MS,
+    refetchIntervalInBackground: false,
+    // keepPreviousData only WITHIN one strategy id — navigating to a different
+    // strategy must never render the previous strategy's trades under its header.
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery && previousQuery.queryKey[1] === id ? previousData : undefined,
+  });
+  const history: StrategyHistoryResponse | null = historyQuery.data ?? null;
+  const historyError = historyQuery.error ? String(historyQuery.error) : null;
+  const historyLoading = historyQuery.isFetching;
+
   if (!idValid) return <div className="text-red-400">Failed to load strategy: invalid id</div>;
   if (detailQuery.isPending && !detail) return <div className="text-ralph-muted">Loading strategy details...</div>;
   if (error && !detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
   if (!detail) return <div className="text-red-400">Failed to load strategy: {error}</div>;
 
-  const { strategy, backtest_meta, account_history } = detail;
+  const { strategy } = detail;
+  const backtest_meta = history?.backtest_meta ?? detail.backtest_meta;
   // Ensure all stats are numbers (PostgreSQL DECIMAL comes as strings)
   const toNum = (v: unknown) => parseFloat(String(v)) || 0;
   const stats = {
@@ -201,13 +233,15 @@ export default function StrategyDetailPage() {
     expectancy: toNum(detail.stats.expectancy),
   };
 
-  const trades = detail.trades;
+  // #1703: live trades table is backed by the paginated /history response; while
+  // history is loading (or failed) fall back to the windowed recent trades from
+  // the fast /stats poll so current rendering never breaks.
+  const historyTrades = history?.trades;
+  const trades = historyTrades ?? detail.trades;
   const liveTrades = trades.map(liveToSharedTrade);
-  // scaled_to_contracts is null when the seat's contract size is unavailable — the API then
-  // scaled backtest pnl by 1, so the Qty column / label reflect 1 contract (not a fabricated size).
-  const scaledTo = backtest_meta?.scaled_to_contracts ?? null;
-  const displayContracts = scaledTo ?? 1;
-  const backtestTrades = (detail.backtest_trades || []).map((t) => backtestToSharedTrade(t, displayContracts));
+  const liveTableHeaderNote = historyError && !history
+    ? 'Full trade history unavailable — showing recent trades'
+    : `Deployed ${formatShortDate(strategy.created_at)} · showing only this strategy's trades on ${strategy.account_name}`;
 
   // Compute streaks (trades are most recent first → reverse for sequential analysis)
   const orderedTrades = [...trades].reverse();
@@ -229,7 +263,11 @@ export default function StrategyDetailPage() {
   if (currentStreakType === 'win') maxWinStreak = Math.max(maxWinStreak, currentStreak);
   if (currentStreakType === 'loss') maxLossStreak = Math.max(maxLossStreak, currentStreak);
 
-  const deployedNote = `Deployed ${formatShortDate(strategy.created_at)} · showing only this strategy's trades on ${strategy.account_name}`;
+  // scaled_to_contracts is null when the seat's contract size is unavailable — the API then
+  // scaled backtest pnl by 1, so the Qty column / label reflect 1 contract (not a fabricated size).
+  const scaledTo = backtest_meta?.scaled_to_contracts ?? null;
+  const displayContracts = scaledTo ?? 1;
+  const backtestTrades = (history?.backtest_trades ?? (detail.backtest_trades || [])).map((t) => backtestToSharedTrade(t, displayContracts));
 
   // Label anchored to the latest backtest exit actually shown (latest_trade_at), NOT the
   // configured backtest_end — those differ when a strategy stopped trading before the window ended.
@@ -241,10 +279,13 @@ export default function StrategyDetailPage() {
   const throughDate = latestTradeAt ? ` through ${formatShortDate(latestTradeAt)}` : '';
   const isStaleBacktest = Number.isFinite(latestTradeMs)
     && Date.now() - latestTradeMs > 4 * 24 * 60 * 60 * 1000;
+  const backtestSourceNote = history?.backtest_source
+    ? ` · source: ${history.backtest_source}`
+    : '';
   const backtestNote = backtest_meta?.available
     ? backtest_meta.source === 'fresh'
-      ? `Last ${backtest_meta.window_days} days of fresh backtest${throughDate} · refreshed nightly · ${scaleNote}`
-      : `Last ${backtest_meta.window_days} days of backtest from original discovery run${throughDate} · ${scaleNote}`
+      ? `Last ${backtest_meta.window_days} days of fresh backtest${throughDate} · refreshed nightly · ${scaleNote}${backtestSourceNote}`
+      : `Last ${backtest_meta.window_days} days of backtest from original discovery run${throughDate} · ${scaleNote}${backtestSourceNote}`
     : undefined;
   const backtestNoteColor = backtest_meta?.available && (scaledTo == null || isStaleBacktest)
     ? 'text-yellow-400'
@@ -275,7 +316,22 @@ export default function StrategyDetailPage() {
               </Link>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
+            {historyError && (
+              <span className="text-xs text-yellow-400" title={historyError}>
+                history load failed
+              </span>
+            )}
+            {/* #1703: manual refresh for the slow historical payload */}
+            <button
+              className="px-3 py-1.5 text-sm rounded border border-ralph-border hover:bg-ralph-bg disabled:opacity-40"
+              disabled={historyLoading}
+              onClick={() => {
+                void historyQuery.refetch();
+              }}
+            >
+              {historyLoading ? 'Refreshing…' : 'Refresh History'}
+            </button>
             <span className={`inline-block w-2.5 h-2.5 rounded-full ${strategy.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'}`} />
             <span className="text-sm text-ralph-muted">{strategy.is_enabled ? 'Enabled' : 'Disabled'}</span>
           </div>
@@ -332,29 +388,69 @@ export default function StrategyDetailPage() {
         />
       </div>
 
-      {/* #656: strategy-replacement provenance — only renders when >1 strategy ran on the seat */}
-      <AccountHistory entries={account_history || []} accountName={strategy.account_name} />
+      {/* #656: strategy-replacement provenance — history-backed with stats fallback */}
+      {(history?.account_history ?? detail.account_history) && (
+        <AccountHistory
+          entries={history?.account_history ?? (detail.account_history || [])}
+          accountName={strategy.account_name}
+        />
+      )}
 
-      {/* Live Trade History — with deployment-boundary marker (#656) */}
+      {/* Live Trade History — #1703: paginated from /history (full history), 5s poll stays fast */}
       <SharedTradeHistoryTable
         title="Trade History (Live)"
         trades={liveTrades}
         showFilters
         showQuantity
-        emptyMessage="No trades recorded yet."
-        headerNote={deployedNote}
-        headerNoteColor="text-blue-300"
+        emptyMessage={
+          historyLoading && !history
+            ? 'Loading full trade history…'
+            : 'No trades recorded yet.'
+        }
+        headerNote={liveTableHeaderNote}
+        headerNoteColor={historyError && !history ? 'text-yellow-400' : 'text-blue-300'}
       />
+      {history && (
+        <div className="bg-ralph-card border border-ralph-border rounded-lg px-4 py-2 flex items-center justify-between text-xs text-ralph-muted">
+          <span>
+            {historyLoading
+              ? 'Loading…'
+              : `Showing ${history.pagination.total === 0 ? 0 : history.pagination.offset + 1}–${Math.min(history.pagination.offset + history.pagination.limit, history.pagination.total)} of ${history.pagination.total} trades`}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              className="px-2 py-1 rounded border border-ralph-border hover:bg-ralph-bg disabled:opacity-40 disabled:cursor-not-allowed"
+              disabled={historyLoading || history.pagination.offset === 0}
+              onClick={() => {
+                setHistoryCursor({ id, offset: Math.max(0, history.pagination.offset - history.pagination.limit) });
+              }}
+            >
+              &larr; Prev
+            </button>
+            <button
+              className="px-2 py-1 rounded border border-ralph-border hover:bg-ralph-bg disabled:opacity-40 disabled:cursor-not-allowed"
+              disabled={historyLoading || !history.pagination.has_more}
+              onClick={() => {
+                setHistoryCursor({ id, offset: history.pagination.offset + history.pagination.limit });
+              }}
+            >
+              Next &rarr;
+            </button>
+          </div>
+        </div>
+      )}
 
-      {/* #656: Recent backtest trade history — same format, stacked below live for comparison */}
+      {/* #656/#1703: backtest trade history — full payload from /history, stacked below live for comparison */}
       <SharedTradeHistoryTable
         title="Trade History (Backtest)"
         trades={backtestTrades}
         showQuantity
         emptyMessage={
-          backtest_meta?.available
-            ? `No backtest trades in the last ${backtest_meta.window_days} days of the backtest window.`
-            : 'Backtest trade data is not stored for this strategy.'
+          historyLoading && !history
+            ? 'Loading backtest trade history…'
+            : backtest_meta?.available
+              ? `No backtest trades in the last ${backtest_meta.window_days} days of the backtest window.`
+              : 'Backtest trade data is not stored for this strategy.'
         }
         headerNote={backtestNote}
         headerNoteColor={backtestNoteColor}

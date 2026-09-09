@@ -908,6 +908,14 @@ export const api = {
   },
   liveAccounts: () => fetchAPI<SimAccountEntry[]>('/api/live/accounts'),
   liveStrategyDetail: (id: number, init?: RequestInit) => fetchAPI<StrategyDetailResponse>(`/api/live/strategies/${id}/stats`, init),
+  // #1703: slow historical payload — fetched on mount + manual refresh, never on the 5s poll
+  liveStrategyHistory: (id: number, params?: { limit?: number; offset?: number }, init?: RequestInit) => {
+    const searchParams = new URLSearchParams();
+    if (params?.limit) searchParams.set('limit', String(params.limit));
+    if (params?.offset) searchParams.set('offset', String(params.offset));
+    const qs = searchParams.toString();
+    return fetchAPI<StrategyHistoryResponse>(`/api/live/strategies/${id}/history${qs ? `?${qs}` : ''}`, init);
+  },
   livePnl: () => fetchAPI<LivePnlSummary>('/api/live/pnl'),
   liveWinnersAvailable: () => fetchAPI<AvailableWinner[]>('/api/live/winners-available'),
   liveEnableStrategy: (winnerId: string, config: EnableStrategyConfig) =>
@@ -1244,7 +1252,9 @@ export interface BacktestMeta {
   computed_at: string | null;
   backtest_end: string | null; // fresh data end or the discovery run's configured end date
   latest_trade_at: string | null; // the latest backtest exit actually shown (window anchor)
-  shown_trades: number;
+  // #1703: the slim /stats fast path returns counts only — shown_trades/latest_trade_at are
+  // computed solely by /history, so they may be null on the fast-path meta.
+  shown_trades: number | null;
   total_backtest_trades: number;
   scaled_to_contracts: number | null; // null = seat contract_size unavailable; pnl shown per 1 contract
 }
@@ -1271,9 +1281,36 @@ export interface StrategyDetailResponse {
   trades: StrategyTrade[];
   // #656 — optional: a stale API (deploy-parity gap) may predate these fields, and the
   // consumer guards them with optional access (?. / || []). The type reflects that reality.
+  // #1703 — the slim /stats fast poll omits backtest_trades entirely; fetch history instead.
   backtest_trades?: BacktestTrade[];
   backtest_meta?: BacktestMeta;
   account_history?: AccountHistoryEntry[];
+}
+
+// #1703: paginated historical payload for the strategy detail page. Fetched on
+// mount + manual refresh; the 5s poll keeps hitting the slim /stats endpoint.
+export interface StrategyHistoryPagination {
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface StrategyHistoryResponse {
+  strategy_id: number;
+  generated_at: string; // explicit response version marker
+  trade_source: string; // explicit provenance: 'live_positions' (gotcha #24)
+  trades_floor: string; // explicit: positions before this date are excluded
+  pagination: StrategyHistoryPagination;
+  trades: StrategyTrade[];
+  // Self-contained historical copies. Optional per the #656 deploy-parity guard:
+  // a stale API that predates #1703 serves 404 here and the consumer falls back
+  // to the /stats payload instead.
+  daily_breakdown?: StrategyDailyBreakdown[];
+  account_history?: AccountHistoryEntry[];
+  backtest_trades?: BacktestTrade[];
+  backtest_meta?: BacktestMeta;
+  backtest_source?: 'fresh' | 'discovery';
 }
 
 export interface EnableStrategyConfig {

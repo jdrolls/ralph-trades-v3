@@ -12,7 +12,6 @@ import {
   computeDrawdownConsumedPct,
   deriveConservativeSeatLimits,
 } from '../lib/firm-rules';
-import { filterBacktestWindow } from '../lib/backtest-window';
 import {
   assertRealSeatLimits,
   isWinnerUuid,
@@ -24,8 +23,13 @@ import {
   type ParseErr,
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
-import { selectBacktestHistory } from './live-backtest-history';
-import { selectDiscoveryTrades } from '../lib/run-trades';
+import {
+  fetchAccountHistory,
+  fetchDailyBreakdown,
+  loadBacktestMetaOnly,
+  mapDailyBreakdownRow,
+  mapLiveTradeRow,
+} from './live-strategy-history';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -916,7 +920,9 @@ router.get('/api/live/orders', async (c) => {
 });
 
 // GET /api/live/strategies/:id/stats - Strategy detail with performance stats
-router.get('/api/live/strategies/:id/stats', async (c) => {
+// Exported for direct testing (the hono mock used by sibling test files cannot
+// route :id param paths).
+export const liveStrategyStatsHandler = async (c: Context) => {
   const id = c.req.param('id');
 
   // Fetch strategy with winner + account info
@@ -966,22 +972,13 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
   const profitFactor = grossLosses > 0 ? grossWins / grossLosses : grossWins > 0 ? Infinity : 0;
   const expectancy = totalTrades > 0 ? (winRate * avgWin) + ((1 - winRate) * avgLoss) : 0;
 
-  // Daily breakdown
-  const dailyBreakdown = await sql`
-    SELECT
-      DATE(closed_at) as trade_date,
-      COUNT(*)::int as trades,
-      COALESCE(SUM(realized_pnl), 0) as pnl,
-      COUNT(*) FILTER (WHERE realized_pnl > 0)::int as wins,
-      COUNT(*) FILTER (WHERE realized_pnl <= 0)::int as losses
-    FROM live_positions
-    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
-      AND opened_at >= '2026-03-25'
-    GROUP BY DATE(closed_at)
-    ORDER BY trade_date DESC
-  `;
+  // Daily breakdown (per-strategy bounded rollup — cheap, stays on the fast path)
+  const dailyBreakdown = await fetchDailyBreakdown(id);
 
-  // Trade history from closed positions (authoritative source for P&L)
+  // Trade history from closed positions (authoritative source for P&L).
+  // #1703: windowed to recent trades so the 5s poll never ships the full table —
+  // the complete paginated history lives on GET /api/live/strategies/:id/history.
+  const tradesLimit = parseBoundedInt(c.req.query('trades_limit'), { default: 100, min: 1, max: 500 });
   const trades = await sql`
     SELECT id, contract_symbol, quantity, avg_entry_price, current_price,
            realized_pnl, opened_at, closed_at
@@ -989,88 +986,26 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
     WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
       AND opened_at >= '2026-03-25'
     ORDER BY opened_at DESC
+    LIMIT ${tradesLimit}
   `;
 
-  // --- #1014: Recent backtest trades (fresh nightly revalidation when available) ---
-  // Fresh and discovery payloads share the vectorized backtest wire shape. Profit is dollars at
-  // 1 contract — scale by the seat's contract_size so magnitudes are comparable with the live table.
-  // Window/scaling/normalization is the pure filterBacktestWindow() (lib + tests).
-  const BACKTEST_WINDOW_DAYS = 30;
+  // --- #1014 + #1703: backtest provenance meta WITHOUT the trades blobs.
+  // The old query unconditionally selected BOTH wft.trades (fresh jsonb) AND
+  // r.raw_results->'trades' (discovery jsonb), double-detoasting every 5s poll.
+  // The fast path now transports counts only (jsonb_array_length) and prefers
+  // fresh; the full payload is served by the /history endpoint.
   // Guard contract_size: NULL/0/NaN must NOT silently become a 1x scale that the meta then claims
   // is correct. scaled_to_contracts=null tells the UI to label the table "per 1 contract" instead.
   const rawContractSize = Number(strategy.contract_size);
   const contractSizeValid = Number.isFinite(rawContractSize) && rawContractSize > 0;
-  const contractMultiplier = contractSizeValid ? rawContractSize : 1;
+  const backtestMeta = await loadBacktestMetaOnly(id, contractSizeValid ? rawContractSize : null);
 
-  const btRows = await sql`
-    SELECT wft.winner_id AS fresh_winner_id,
-           wft.trades AS fresh_trades,
-           wft.computed_at AS fresh_computed_at,
-           wft.data_end AS fresh_backtest_end,
-           rta.payload AS artifact_payload,
-           rta.checksum_sha256,
-           rta.codec,
-           rta.schema_version,
-           rta.trade_count,
-           r.raw_results->'trades' AS discovery_trades,
-           r.backtest_end AS discovery_backtest_end
-    FROM live_strategies ls
-    JOIN winners w ON w.id = ls.winner_id
-    JOIN runs r ON r.id = w.run_id
-    LEFT JOIN winner_fresh_trades wft ON wft.winner_id = w.id
-    LEFT JOIN run_trade_artifacts rta ON rta.run_id = r.id
-    WHERE ls.id = ${id}
-  `;
-  const btRow = btRows[0];
-  const backtestHistory = selectBacktestHistory(
-    btRow
-      ? { ...btRow, discovery_trades: selectDiscoveryTrades(btRow) }
-      : undefined,
-  );
-
-  const btWindow = filterBacktestWindow(backtestHistory.trades, BACKTEST_WINDOW_DAYS, contractMultiplier);
-  const backtestTrades = btWindow.trades;
-
-  const backtestMeta = {
-    available: btWindow.total_backtest_trades > 0,
-    window_days: BACKTEST_WINDOW_DAYS,
-    source: backtestHistory.source,
-    computed_at: backtestHistory.computed_at,
-    backtest_end: backtestHistory.backtest_end,
-    latest_trade_at: btWindow.latest_trade_at, // anchor — the latest backtest exit actually shown
-    shown_trades: backtestTrades.length,
-    total_backtest_trades: btWindow.total_backtest_trades,
-    scaled_to_contracts: contractSizeValid ? rawContractSize : null,
-  };
-
-  // --- #656: Strategy-replacement provenance — every strategy that has run on this seat ---
-  // live_strategies is UNIQUE(winner_id, sim_account_id): a replacement is a distinct row, so the
-  // seat (sim_account_id) accumulates a history of strategies. Surfacing it makes clear the headline
-  // P&L above belongs ONLY to the current strategy since its deployment, not the seat's whole history.
-  // The lp join is floored at 2026-03-25 to match every other P&L query on this surface
-  // (stats / daily_breakdown / trades above; gotcha #24): pre-2026-03-25 positions are known-bad
-  // pre-V4.0.6 TP/SL-bug data and are excluded everywhere, so the provenance totals here must use
-  // the SAME floor or they would disagree with the floored headline StatCards.
-  const accountHistory = await sql`
-    SELECT ls.id,
-           ls.is_enabled,
-           ls.created_at,
-           w.name AS winner_name,
-           w.strategy_type_id,
-           w.instrument_id,
-           COUNT(lp.id) FILTER (WHERE lp.closed_at IS NOT NULL)::int AS trade_count,
-           COALESCE(SUM(lp.realized_pnl) FILTER (WHERE lp.closed_at IS NOT NULL), 0) AS realized_pnl,
-           MIN(lp.opened_at) FILTER (WHERE lp.closed_at IS NOT NULL) AS first_trade_at,
-           MAX(lp.closed_at) FILTER (WHERE lp.closed_at IS NOT NULL) AS last_trade_at
-    FROM live_strategies ls
-    JOIN winners w ON w.id = ls.winner_id
-    LEFT JOIN live_positions lp
-      ON lp.live_strategy_id = ls.id
-      AND lp.opened_at >= '2026-03-25'
-    WHERE ls.sim_account_id = ${strategy.sim_account_id}
-    GROUP BY ls.id, w.name, w.strategy_type_id, w.instrument_id
-    ORDER BY ls.created_at DESC
-  `;
+  // #656: seat provenance rollup. Per-strategy bounded via
+  // idx_live_positions_strategy(live_strategy_id) (small number of strategies per
+  // seat, indexed position counts) — measured cheap, kept on the fast path (#1703).
+  // Artifact-aware (decoder + full payload) loading lives on GET .../history;
+  // this fast path transports counts only (#1703).
+  const accountHistory = await fetchAccountHistory(strategy.sim_account_id, Number(id));
 
   return c.json({
     strategy,
@@ -1089,40 +1024,16 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
       worst_trade: Number(raw.worst_trade),
       expectancy,
     },
-    daily_breakdown: dailyBreakdown.map((d: any) => ({
-      trade_date: d.trade_date,
-      trades: Number(d.trades),
-      pnl: Number(d.pnl),
-      wins: Number(d.wins),
-      losses: Number(d.losses),
-    })),
-    trades: trades.map((t: any) => ({
-      id: t.id,
-      contract_symbol: t.contract_symbol,
-      quantity: t.quantity,
-      entry_price: Number(t.avg_entry_price),
-      exit_price: Number(t.current_price),
-      pnl: Number(t.realized_pnl),
-      opened_at: t.opened_at,
-      closed_at: t.closed_at,
-    })),
-    backtest_trades: backtestTrades,
+    daily_breakdown: dailyBreakdown.map(mapDailyBreakdownRow),
+    trades: trades.map(mapLiveTradeRow),
+    // #1703: full backtest_trades intentionally omitted from the fast poll —
+    // fetch GET /api/live/strategies/:id/history (field stays optional per #656).
     backtest_meta: backtestMeta,
-    account_history: accountHistory.map((a: any) => ({
-      live_strategy_id: a.id,
-      winner_name: a.winner_name,
-      strategy_type_id: a.strategy_type_id,
-      instrument_id: a.instrument_id,
-      is_enabled: a.is_enabled,
-      is_current: a.id === Number(id),
-      deployed_at: a.created_at,
-      first_trade_at: a.first_trade_at,
-      last_trade_at: a.last_trade_at,
-      trade_count: Number(a.trade_count),
-      total_pnl: Number(a.realized_pnl),
-    })),
+    account_history: accountHistory,
   });
-});
+};
+
+router.get('/api/live/strategies/:id/stats', liveStrategyStatsHandler);
 
 // GET /api/live/accounts - List sim accounts
 router.get('/api/live/accounts', async (c) => {
