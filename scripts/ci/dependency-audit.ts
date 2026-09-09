@@ -8,6 +8,8 @@
  * bun scripts/ci/dependency-audit.ts exceptions-validate
  *
  * Threshold: high (critical+high fail; moderate/low reported, do not fail).
+ * pip-audit JSON often omits severity — missing severity is treated as high,
+ * so the engine gate is fail-closed on any finding unless excepted.
  * Fail closed on unparseable audit JSON. Expired exceptions never suppress.
  */
 import { existsSync, readFileSync } from 'node:fs';
