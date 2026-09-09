@@ -15,12 +15,13 @@ desktop-root, foreground-window or alternate-window fallback. A background SSH
 session is not an acceptable way to run it. Existing custody/attendance and
 reservation rules remain prerequisites for any future attended use.
 
-The fixed child has an eight-second traversal limit, depth 16, at most 512 nodes,
+The fixed child has an eight-second traversal limit, depth 16, a prefix of at most 128 nodes,
 and at most 32 supported patterns per node. The Python parent kills and reaps the
 child after twelve seconds or output over 256 KiB. Blocking UIA reads are bounded
 by that parent deadline; do not invoke the PowerShell child directly. Missing,
-foreign, repeated, too-large or incomplete structures fail without emitting
-partial evidence. No child process is detached.
+foreign, repeated, invalid or timed-out structures fail without emitting
+exception-time partial evidence. Reaching the sample node/depth boundary ends
+the selected prefix and sets `truncated: true`; omitted nodes remain unknown. No child process is detached.
 
 Machine-readable output must be consumed through a private pipe by the evidence
 collector and, if retained, stored under that collector's existing private ACL.
@@ -37,9 +38,11 @@ screen-correlation hints only; null bounds represent offscreen or empty controls
 and are never click authorization. No credentials, account names,
 window titles from other applications, or screenshots are collected here.
 
-A successful result says `discovery_only` and `authoritative_topology: false`.
-`complete` means only that this exact HWND's exposed UIA subtree was traversed
-within bounds. It does not establish that every copier tab/follower is exposed,
+A successful diagnostic sample uses schema version 3, `status: diagnostic_sample`,
+`traversal_view: control`, `coverage: bounded_prefix`, `sample_limit: 128`,
+`complete: false`, and `authoritative_topology: false`. It is only a bounded
+breadth-first control-view prefix from the exact HWND. Even if `truncated` is
+false, it does not claim complete account topology. It does not establish that every copier tab/follower is exposed,
 that a hidden virtualized row is absent, that a TogglePattern represents copier
 arming, or that exclusions were intentionally OFF. Other windows require separate
 exact-HWND inspections. Actual Apex selectors and control behavior are unverified.

@@ -75,13 +75,14 @@ try {
     $rows = New-Object System.Collections.Generic.List[object]
     $queue = New-Object System.Collections.Generic.Queue[object]
     $queue.Enqueue(@{ element=$root; parent=-1; depth=0 })
-    # Completeness covers this control view only; raw implementation nodes and
-    # virtualized/unexposed controls are not an authoritative account topology.
+    # Diagnostic prefix only. Omitted controls can never establish absence,
+    # account coverage, or repair authority; complete is always false.
+    $truncated = $false
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($queue.Count -gt 0) {
         if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
-        if ($rows.Count -ge 512) { throw 'node_bound_exceeded' }
+        if ($rows.Count -ge 128) { $truncated = $true; break }
         $item = $queue.Dequeue()
         $element = $item.element
         $cached = $element.Cached
@@ -110,10 +111,10 @@ try {
             password=[bool]$cached.IsPassword;
             enabled=[bool]$cached.IsEnabled; offscreen=[bool]$cached.IsOffscreen; patterns=$patterns })
         $child = $walker.GetFirstChild($element, $cache)
-        if ($child -and $item.depth -ge 16) { throw 'depth_bound_exceeded' }
+        if ($child -and $item.depth -ge 16) { $truncated = $true; continue }
         while ($child) {
             if ($watch.Elapsed.TotalSeconds -gt 8) { throw 'inspection_time_bound' }
-            if (($queue.Count + $rows.Count) -ge 512) { throw 'node_bound_exceeded' }
+            if (($queue.Count + $rows.Count) -ge 128) { $truncated = $true; break }
             if ($child.Cached.ProcessId -ne $ExpectedProcessId) { throw 'foreign_process_descendant' }
             $queue.Enqueue(@{ element=$child; parent=$index; depth=($item.depth + 1) })
             $child = $walker.GetNextSibling($child, $cache)
@@ -122,8 +123,8 @@ try {
     Assert-Identity
     if ($root.Current.ProcessId -ne $ExpectedProcessId -or $root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window_identity_changed' }
     $stage = 'output'
-    $result = [ordered]@{ version=2; traversal_view='control'; status='discovery_only'; authoritative_topology=$false;
-        complete=$true; process_id=$ExpectedProcessId; session_id=$ExpectedSessionId;
+    $result = [ordered]@{ version=3; traversal_view='control'; coverage='bounded_prefix'; sample_limit=128; truncated=$truncated; status='diagnostic_sample'; authoritative_topology=$false;
+        complete=$false; process_id=$ExpectedProcessId; session_id=$ExpectedSessionId;
         process_start_ticks=$ExpectedStartTicks; window_handle=$WindowHandle;
         captured_at=[DateTime]::UtcNow.ToString('o'); nodes=@($rows.ToArray()) }
     $json = $result | ConvertTo-Json -Depth 8 -Compress

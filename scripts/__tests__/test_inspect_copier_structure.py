@@ -14,7 +14,7 @@ IDENTITY = (42, 3, '638900000000000000', 123)
 
 
 def report():
-    return dict(version=2, traversal_view='control', status='discovery_only', authoritative_topology=False, complete=True,
+    return dict(version=3, traversal_view='control', coverage='bounded_prefix', sample_limit=128, truncated=True, status='diagnostic_sample', authoritative_topology=False, complete=False,
                 process_id=42, session_id=3, process_start_ticks=IDENTITY[2], window_handle=123,
                 captured_at='2026-09-08T20:00:00Z', nodes=[dict(
                     index=0, parent=-1, depth=0, process_id=42, control_type='ControlType.Window',
@@ -37,7 +37,7 @@ def test_fixed_command_has_no_arbitrary_script_or_command():
 
 @pytest.mark.parametrize('field,value', [('process_id', 99), ('session_id', 4),
     ('process_start_ticks', '638900000000000001'), ('window_handle', 124),
-    ('complete', False), ('authoritative_topology', True), ('version', 1), ('traversal_view', 'raw'), ('traversal_view', None)])
+    ('complete', True), ('authoritative_topology', True), ('version', 1), ('traversal_view', 'raw'), ('traversal_view', None), ('coverage', 'full'), ('sample_limit', 512), ('truncated', 'false'), ('status', 'discovery_only')])
 def test_identity_and_partial_results_fail_closed(field, value):
     value_report = report(); value_report[field] = value
     with pytest.raises(ValueError):
@@ -46,7 +46,7 @@ def test_identity_and_partial_results_fail_closed(field, value):
 
 def test_structure_bounds_and_redaction():
     valid = inspector.validate(json.dumps(report()).encode(), *IDENTITY)
-    assert valid['status'] == 'discovery_only'
+    assert valid['status'] == 'diagnostic_sample'
     assert valid['nodes'][0]['automation_id'] == 'CopierRoot'
     assert valid['nodes'][0]['class_name'] == 'ControlCenter'
     assert valid['nodes'][0]['bounds']['width'] == 800
@@ -58,7 +58,7 @@ def test_structure_bounds_and_redaction():
         if mutation == 'foreign': data['nodes'][0]['process_id'] = 99
         if mutation == 'depth': data['nodes'][0]['depth'] = 17
         if mutation == 'parent': data['nodes'][0]['parent'] = 0
-        if mutation == 'count': data['nodes'] *= 513
+        if mutation == 'count': data['nodes'] *= 129
         if mutation == 'secret': data['nodes'][0]['name'] = 'unredacted'
         if mutation == 'password': data['nodes'][0]['password'] = True
         if mutation == 'selector': data['nodes'][0]['automation_id'] = 'button with spaces'
