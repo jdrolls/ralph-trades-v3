@@ -36,6 +36,11 @@ import structlog
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.thread_budget import (
+    apply_thread_budget,
+    budget_oversubscribed,
+    combined_slot_count,
+)
 from src.config import (
     get_settings,
     resolve_box_sizing,
@@ -43,6 +48,12 @@ from src.config import (
     _read_cgroup_v2_memory_current,
 )
 from src.utils.logging import configure_logging
+
+# Load-bearing: apply after Settings (so engine/.env RALPH_BLAS_THREADS is
+# visible) and BEFORE DataLoader (pandas/numpy/OpenBLAS). Fork children inherit
+# an already-initialized BLAS pool; setting env after fork is too late.
+apply_thread_budget(get_settings().ralph_blas_threads)
+
 from src.data.loader import DataLoader
 
 log = structlog.get_logger()
@@ -217,6 +228,7 @@ class WorkerCoordinator:
     @staticmethod
     def _run_mode_worker(worker_id: int, mode: str, shutdown_event: Event):
         """V5.1: Entry point for mode-specific discovery worker process."""
+        apply_thread_budget()
         import asyncio
 
         # Reset inherited signal handlers from coordinator — workers must NOT
@@ -253,6 +265,7 @@ class WorkerCoordinator:
     @staticmethod
     def _run_refinement_worker(worker_id: int, shutdown_event: Event):
         """Entry point for refinement worker process."""
+        apply_thread_budget()
         import asyncio
 
         # Reset inherited signal handlers (same reason as _run_mode_worker)
@@ -886,9 +899,13 @@ def main():
 
     # Configure logging
     configure_logging()
-
-    # Determine worker count
     settings = get_settings()
+    applied = apply_thread_budget(settings.ralph_blas_threads)
+    log.info(
+        "thread_budget_applied",
+        blas_threads=applied["blas_threads"],
+        env=applied["env"],
+    )
     # V5.2 (#1002): Derive box-aware defaults from the actual box resources.
     # Env worker overrides take precedence over persisted mode.json downstream; the
     # OOM-relevant memory budget always propagates because mode.json has no equivalent.
@@ -919,6 +936,31 @@ def main():
         loop_sleep_ms=settings.ralph_loop_sleep_ms,
         mode_file=str(MODE_FILE),
     )
+
+    cpu_count = os.cpu_count() or 1
+    slot_workers = n_workers
+    if not args.single:
+        try:
+            mode_config = json.loads(MODE_FILE.read_text()) if MODE_FILE.exists() else {}
+            slot_workers = max(
+                n_workers,
+                int(mode_config.get("eval_workers", settings.ralph_eval_workers))
+                + int(mode_config.get("pa_workers", settings.ralph_pa_workers))
+                + int(mode_config.get("refinement_workers", 0)),
+            )
+        except Exception:
+            slot_workers = max(
+                n_workers,
+                settings.ralph_eval_workers + settings.ralph_pa_workers,
+            )
+    if budget_oversubscribed(cpu_count, slot_workers, applied["blas_threads"]):
+        log.warning(
+            "thread_budget_oversubscribed",
+            cpu_count=cpu_count,
+            workers=slot_workers,
+            blas_threads=applied["blas_threads"],
+            combined_slots=combined_slot_count(slot_workers, applied["blas_threads"]),
+        )
 
     # V3.10: Preload all instruments BEFORE spawning workers
     # This uses fork's copy-on-write (COW) to share memory across all workers

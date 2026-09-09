@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     # V5.1: Dual-mode worker allocation
     ralph_eval_workers: int = Field(default=5, description="Default eval discovery workers")
     ralph_pa_workers: int = Field(default=7, description="Default PA discovery workers")
+    ralph_blas_threads: int = Field(
+        default=1,
+        validation_alias="RALPH_BLAS_THREADS",
+        description="BLAS/OpenMP/Numba threads per discovery worker process",
+    )
     ralph_trial_lease_minutes: int = Field(default=60, description="Discovery trial claim lease")
 
     # V5.1.3: Memory-aware worker scaling
