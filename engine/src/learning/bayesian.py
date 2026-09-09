@@ -66,6 +66,144 @@ def effective_int_parameter_range(
     return minimum, maximum
 
 
+def _space_dims(space_or_dims) -> list:
+    """Return a list of skopt dimensions from a Space, Optimizer.space, or list."""
+    if space_or_dims is None:
+        return []
+    dimensions = getattr(space_or_dims, "dimensions", None)
+    if dimensions is not None:
+        return list(dimensions)
+    return list(space_or_dims)
+
+
+def _dimension_fingerprint(dim) -> dict:
+    """Ordered-independent description of one search-space dimension."""
+    if isinstance(dim, Integer):
+        kind = "Integer"
+    elif isinstance(dim, Real):
+        kind = "Real"
+    elif isinstance(dim, Categorical):
+        kind = "Categorical"
+    else:
+        kind = type(dim).__name__
+
+    fingerprint: dict[str, Any] = {"name": getattr(dim, "name", None), "type": kind}
+    if kind in {"Integer", "Real"}:
+        low = getattr(dim, "low", None)
+        high = getattr(dim, "high", None)
+        fingerprint["low"] = int(low) if kind == "Integer" and low is not None else (
+            float(low) if low is not None else None
+        )
+        fingerprint["high"] = int(high) if kind == "Integer" and high is not None else (
+            float(high) if high is not None else None
+        )
+    categories = getattr(dim, "categories", None)
+    if categories is not None:
+        fingerprint["categories"] = tuple(categories)
+    return fingerprint
+
+
+def _space_fingerprint(space_or_dims) -> tuple:
+    """Ordered tuple of per-dimension fingerprints."""
+    return tuple(_dimension_fingerprint(dim) for dim in _space_dims(space_or_dims))
+
+
+def _spaces_equal(a, b) -> bool:
+    return _space_fingerprint(a) == _space_fingerprint(b)
+
+
+def _named_specs(space) -> dict:
+    """Map dimension name → fingerprint fields that do not depend on order."""
+    specs = {}
+    for fingerprint in _space_fingerprint(space):
+        specs[fingerprint["name"]] = {
+            key: value for key, value in fingerprint.items() if key != "name"
+        }
+    return specs
+
+
+def _point_in_space(params: dict, dims) -> bool:
+    """True when every current dimension's value is in-bounds / in-category."""
+    for dim in _space_dims(dims):
+        name = getattr(dim, "name", None)
+        if name not in params or params[name] is None:
+            return False
+        value = params[name]
+        categories = getattr(dim, "categories", None)
+        if categories is not None:
+            if value not in categories:
+                return False
+            continue
+        low = getattr(dim, "low", None)
+        high = getattr(dim, "high", None)
+        if low is not None and value < low:
+            return False
+        if high is not None and value > high:
+            return False
+    return True
+
+
+def _identities_compatible(saved_state: dict, dataset_hash: str, objective_identity: str) -> bool:
+    """Compare dataset/objective identities when the pickle actually recorded them.
+
+    Pre-#1690 checkpoints have neither key. Those are still space-checked; only a
+    *recorded* identity that disagrees with the live worker is a hard reject.
+    Empty-vs-empty (unit tests) and empty-saved-vs-live-hash (legacy prod rows)
+    are therefore compatible.
+    """
+    saved_hash = saved_state.get("dataset_hash") or ""
+    saved_objective = saved_state.get("objective_identity") or ""
+    if saved_hash and saved_hash != (dataset_hash or ""):
+        return False
+    if saved_objective and saved_objective != (objective_identity or ""):
+        return False
+    return True
+
+
+def _space_delta(saved, current) -> str:
+    """Classify how a saved search space differs from the live one."""
+    if _spaces_equal(saved, current):
+        return "equal"
+
+    saved_specs = _named_specs(saved)
+    current_specs = _named_specs(current)
+    if set(saved_specs) != set(current_specs):
+        return "names_misaligned"
+
+    for name, spec in saved_specs.items():
+        if spec.get("type") != current_specs[name].get("type"):
+            return "type_changed"
+
+    for name, spec in saved_specs.items():
+        if spec.get("categories") != current_specs[name].get("categories"):
+            return "categories_changed"
+
+    if saved_specs == current_specs:
+        return "reordered_space"
+
+    sl_saved = saved_specs.get("sl_ticks") or {}
+    sl_current = current_specs.get("sl_ticks") or {}
+    saved_low = sl_saved.get("low")
+    current_low = sl_current.get("low")
+    if saved_low is not None and current_low is not None and current_low > saved_low:
+        return "raised_floor"
+    return "bounds_changed"
+
+
+def _canonical_observation(point) -> tuple:
+    """Stable identity for an observation vector, including categoricals."""
+    items = []
+    for value in point:
+        if isinstance(value, (bool, str)):
+            items.append(value)
+            continue
+        try:
+            items.append(round(float(value), 12))
+        except (TypeError, ValueError):
+            items.append(value)
+    return tuple(items)
+
+
 @dataclass
 class OptimizationResult:
     """Result of a Bayesian optimization step."""
@@ -149,6 +287,9 @@ class BayesianParamOptimizer:
         self.param_overrides = param_overrides or {}
         # Issue #1336: Per-instrument stop-loss safety floor.
         self.sl_floor_ticks = sl_floor_ticks
+        # Issue #1690: persist identities so restore can refuse a different objective/dataset.
+        self.dataset_hash = dataset_hash or ""
+        self.objective_identity = objective_identity or ""
         self.seed = seed if seed is not None else deterministic_seed(
             strategy_type_id=strategy_type_id, instrument_id=instrument_id,
             parameters={"regime_id": regime_id, "worker_id": worker_id, "mode": mode},
@@ -424,15 +565,7 @@ class BayesianParamOptimizer:
         yi_pruned = [yi[i] for i in keep_indices]
 
         # Rebuild optimizer with pruned data
-        acq_func = "LCB" if self.use_ucb_acquisition else "EI"
-        new_optimizer = Optimizer(
-            dimensions=self.space,
-            base_estimator="GP",
-            acq_func=acq_func,
-            acq_func_kwargs={"kappa": self.ucb_kappa} if self.use_ucb_acquisition else None,
-            n_initial_points=0,  # No random points — we have real data
-            random_state=self.seed,
-        )
+        new_optimizer = self._make_skopt_optimizer(n_initial_points=0)
         new_optimizer.tell(Xi_pruned, yi_pruned)
         self.optimizer = new_optimizer
 
@@ -443,6 +576,86 @@ class BayesianParamOptimizer:
             before=n_points,
             after=len(Xi_pruned),
         )
+
+    def _make_skopt_optimizer(self, n_initial_points: int) -> Optimizer:
+        """Build a skopt Optimizer on the current live search space."""
+        acq_func = "LCB" if self.use_ucb_acquisition else "EI"
+        return Optimizer(
+            dimensions=self.space,
+            base_estimator="GP",
+            acq_func=acq_func,
+            acq_func_kwargs={"kappa": self.ucb_kappa} if self.use_ucb_acquisition else None,
+            n_initial_points=n_initial_points,
+            random_state=self.seed,
+        )
+
+    def _rebuild_optimizer_from_observations(self, xi: list, yi: list) -> None:
+        """Replace the live Optimizer with one fitted on remapped observations."""
+        new_optimizer = self._make_skopt_optimizer(n_initial_points=0)
+        if xi:
+            new_optimizer.tell(xi, yi)
+        self.optimizer = new_optimizer
+        self.observation_count = len(xi)
+        if yi:
+            best_idx = min(range(len(yi)), key=lambda i: yi[i])
+            self.best_score = -float(yi[best_idx])
+            self.best_params = dict(zip(self.param_names, xi[best_idx]))
+        else:
+            self.best_score = None
+            self.best_params = None
+
+    def _named_params_from_point(self, point, saved_names: list) -> Optional[dict]:
+        """Remap a saved Xi vector onto current param_names. Never zip by position."""
+        params = dict(zip(saved_names, point))
+        if any(name not in params for name in self.param_names):
+            return None
+        return {name: params[name] for name in self.param_names}
+
+    def _migrate_named_observations(self, saved_optimizer) -> tuple[list, list, int]:
+        """Keep saved points that fit the live space, remapped by name."""
+        saved_names = [dim.name for dim in _space_dims(saved_optimizer.space)]
+        xi: list = []
+        yi: list = []
+        dropped = 0
+        saved_xi = getattr(saved_optimizer, "Xi", None) or []
+        saved_yi = getattr(saved_optimizer, "yi", None) or []
+        for point, score in zip(saved_xi, saved_yi):
+            params = self._named_params_from_point(point, saved_names)
+            if params is None or not _point_in_space(params, self.space):
+                dropped += 1
+                continue
+            xi.append([params[name] for name in self.param_names])
+            yi.append(score)
+        return xi, yi, dropped
+
+    def _space_mismatch_log(
+        self,
+        event: str,
+        *,
+        reason: str,
+        state: dict,
+        saved_optimizer,
+        action: str,
+        migrated: int = 0,
+        dropped: int = 0,
+        level: str = "warning",
+    ) -> None:
+        payload = dict(
+            strategy=self.strategy_type_id,
+            instrument=self.instrument_id,
+            reason=reason,
+            saved_dataset_hash=state.get("dataset_hash") or "",
+            current_dataset_hash=self.dataset_hash or "",
+            saved_objective_identity=state.get("objective_identity") or "",
+            current_objective_identity=self.objective_identity or "",
+            saved_names=[dim.name for dim in _space_dims(getattr(saved_optimizer, "space", None))],
+            current_names=list(self.param_names),
+            migrated=migrated,
+            dropped=dropped,
+            action=action,
+        )
+        logger = getattr(log, level, log.warning)
+        logger(event, **payload)
 
     def save_state(self) -> bytes:
         """Serialize optimizer state for database storage.
@@ -466,45 +679,60 @@ class BayesianParamOptimizer:
             "enable_contract_size_exploration": self.enable_contract_size_exploration,
             "contract_sizes": self.contract_sizes,
             "seed": self.seed,
+            # Issue #1690: space/objective identity so restore cannot silently
+            # reuse an optimizer built for a different floor, dataset, or objective.
+            "dataset_hash": self.dataset_hash,
+            "objective_identity": self.objective_identity,
+            "sl_floor_ticks": self.sl_floor_ticks,
+            "param_overrides": self.param_overrides,
         }
         return pickle.dumps(state)
 
     def merge_observations(self, remote_state_bytes: bytes) -> int:
         """Merge missing compatible skopt observations without replacing local work."""
         state = pickle.loads(remote_state_bytes)
-        remote = state["optimizer"]
-        if len(remote.space.dimensions) != len(self.space):
+        if "optimizer" not in state:
             return 0
-        known = {tuple(round(float(v), 12) for v in point) for point in self.optimizer.Xi}
+        remote = state["optimizer"]
+        if not _identities_compatible(state, self.dataset_hash, self.objective_identity):
+            self._space_mismatch_log(
+                "bayesian_space_mismatch",
+                reason="objective_or_dataset_identity",
+                state=state,
+                saved_optimizer=remote,
+                action="skip_merge",
+            )
+            return 0
+
+        delta = _space_delta(remote.space, self.space)
+        if delta in {"names_misaligned", "type_changed"}:
+            self._space_mismatch_log(
+                "bayesian_space_mismatch",
+                reason=delta,
+                state=state,
+                saved_optimizer=remote,
+                action="skip_merge",
+            )
+            return 0
+
+        saved_names = [dim.name for dim in _space_dims(remote.space)]
+        known = {_canonical_observation(point) for point in (self.optimizer.Xi or [])}
         merged = 0
-        for point, yi in zip(remote.Xi, remote.yi):
-            canonical = tuple(round(float(v), 12) for v in point)
+        for point, yi in zip(getattr(remote, "Xi", None) or [], getattr(remote, "yi", None) or []):
+            params = self._named_params_from_point(point, saved_names)
+            if params is None or not _point_in_space(params, self.space):
+                continue
+            remapped = [params[name] for name in self.param_names]
+            canonical = _canonical_observation(remapped)
             if canonical in known:
                 continue
-            self.record(dict(zip(self.param_names, point)), -float(yi), reconciliation=True)
+            self.record(params, -float(yi), reconciliation=True)
             known.add(canonical)
             merged += 1
         return merged
 
-    def load_state(self, state_bytes: bytes):
-        """Load optimizer state from database."""
-        state = pickle.loads(state_bytes)
-
-        # V3.15: Safety guard — if the saved optimizer has a different number
-        # of dimensions than the current space (e.g., new hyperparameters added),
-        # discard the saved state and start fresh instead of crashing.
-        saved_optimizer = state["optimizer"]
-        if len(saved_optimizer.space.dimensions) != len(self.space):
-            log.warning(
-                "bayesian_dimension_mismatch",
-                strategy=self.strategy_type_id,
-                instrument=self.instrument_id,
-                saved_dims=len(saved_optimizer.space.dimensions),
-                current_dims=len(self.space),
-                action="starting_fresh",
-            )
-            return  # Keep the freshly-initialized optimizer from __init__
-
+    def _restore_exact_optimizer(self, state: dict, saved_optimizer) -> None:
+        """Restore a pickled optimizer whose ordered space matches the live one."""
         self.seed = state.get("seed", self.seed)
         self.optimizer = saved_optimizer
         self.observation_count = state["observation_count"]
@@ -539,18 +767,24 @@ class BayesianParamOptimizer:
                     instrument=self.instrument_id,
                     observation_count=self.observation_count,
                 )
-        # V3.8: Load timeframe exploration settings (with backwards compatibility)
-        self.enable_timeframe_exploration = state.get(
-            "enable_timeframe_exploration", False
+        # Only restore exploration flags when they already match the live space
+        # so self.space cannot desync from self.optimizer.space.
+        saved_tf = state.get("enable_timeframe_exploration", self.enable_timeframe_exploration)
+        saved_tf_values = state.get("exploration_timeframes", self.exploration_timeframes)
+        saved_cs = state.get(
+            "enable_contract_size_exploration", self.enable_contract_size_exploration
         )
-        self.exploration_timeframes = state.get(
-            "exploration_timeframes", DEFAULT_EXPLORATION_TIMEFRAMES
-        )
-        # V3.14: Load contract size exploration settings
-        self.enable_contract_size_exploration = state.get(
-            "enable_contract_size_exploration", False
-        )
-        self.contract_sizes = state.get("contract_sizes", DEFAULT_CONTRACT_SIZES)
+        saved_cs_values = state.get("contract_sizes", self.contract_sizes)
+        if (
+            saved_tf == self.enable_timeframe_exploration
+            and list(saved_tf_values) == list(self.exploration_timeframes)
+            and saved_cs == self.enable_contract_size_exploration
+            and list(saved_cs_values) == list(self.contract_sizes)
+        ):
+            self.enable_timeframe_exploration = saved_tf
+            self.exploration_timeframes = saved_tf_values
+            self.enable_contract_size_exploration = saved_cs
+            self.contract_sizes = saved_cs_values
 
         log.info(
             "bayesian_loaded",
@@ -559,6 +793,90 @@ class BayesianParamOptimizer:
             observation_count=self.observation_count,
             timeframe_exploration=self.enable_timeframe_exploration,
         )
+
+    def load_state(self, state_bytes: bytes):
+        """Load optimizer state from database."""
+        state = pickle.loads(state_bytes)
+        if "optimizer" not in state:
+            return
+
+        saved_optimizer = state["optimizer"]
+        if not _identities_compatible(state, self.dataset_hash, self.objective_identity):
+            self._space_mismatch_log(
+                "bayesian_space_mismatch",
+                reason="objective_or_dataset_identity",
+                state=state,
+                saved_optimizer=saved_optimizer,
+                action="starting_fresh",
+            )
+            return
+
+        delta = _space_delta(saved_optimizer.space, self.space)
+        if delta == "equal":
+            self._restore_exact_optimizer(state, saved_optimizer)
+            return
+
+        # Issue #1690: never assign a pickled optimizer whose space is not
+        # an ordered match for the live dimensions / floors / categories.
+        if delta in {"names_misaligned", "type_changed"}:
+            self._space_mismatch_log(
+                "bayesian_space_mismatch",
+                reason=delta,
+                state=state,
+                saved_optimizer=saved_optimizer,
+                action="starting_fresh",
+            )
+            return
+
+        xi, yi, dropped = self._migrate_named_observations(saved_optimizer)
+        if delta == "reordered_space":
+            if xi:
+                self._space_mismatch_log(
+                    "bayesian_observations_migrated",
+                    reason="reordered_space",
+                    state=state,
+                    saved_optimizer=saved_optimizer,
+                    action="migrated",
+                    migrated=len(xi),
+                    dropped=dropped,
+                    level="info",
+                )
+                self._rebuild_optimizer_from_observations(xi, yi)
+            else:
+                self._space_mismatch_log(
+                    "bayesian_space_mismatch",
+                    reason="reordered_space",
+                    state=state,
+                    saved_optimizer=saved_optimizer,
+                    action="starting_fresh",
+                    migrated=0,
+                    dropped=dropped,
+                )
+            return
+
+        action = "migrating" if xi else "starting_fresh"
+        self._space_mismatch_log(
+            "bayesian_space_mismatch",
+            reason=delta,
+            state=state,
+            saved_optimizer=saved_optimizer,
+            action=action,
+            migrated=len(xi),
+            dropped=dropped,
+        )
+        if xi:
+            self._space_mismatch_log(
+                "bayesian_observations_migrated",
+                reason=delta,
+                state=state,
+                saved_optimizer=saved_optimizer,
+                action="migrated",
+                migrated=len(xi),
+                dropped=dropped,
+                level="info",
+            )
+            self._rebuild_optimizer_from_observations(xi, yi)
+        # else: keep the freshly-initialized optimizer from __init__
 
 
 class OptimizerCache:
