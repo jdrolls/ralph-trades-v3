@@ -1,0 +1,80 @@
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import inspect_scoped_copier_discovery as scoped
+
+IDENTITY = (1860, 3, "639244691397021942", 525154)
+
+
+def payload(**changes):
+    value = {
+        "version": 1, "status": "scoped_discovery", "authoritative_topology": False,
+        "complete": False, "process_id": IDENTITY[0], "session_id": IDENTITY[1],
+        "process_start_ticks": IDENTITY[2], "window_handle": IDENTITY[3],
+        "selected_tab_class": "ApexCopierTab", "master_selection_count": 1,
+        "master_selection_token": "a" * 64, "instrument_token": "b" * 64,
+        "rows": [{"name_token": "c" * 64, "state": "ON", "class_name": "Text",
+                   "automation_id": None, "value_token": None, "bounds": None}],
+        "captured_at": "2026-09-08T22:00:00+00:00",
+    }
+    value.update(changes)
+    return json.dumps(value).encode()
+
+
+def test_command_is_fixed_to_scoped_child_and_identity_bound():
+    argv = scoped.command(*IDENTITY)
+    assert argv[0] == scoped.POWERSHELL
+    assert argv[argv.index("-File") + 1].endswith("Inspect-RalphScopedCopierDiscovery.ps1")
+    assert str(IDENTITY[0]) in argv and str(IDENTITY[3]) in argv
+
+
+def test_valid_scoped_result_is_always_non_authoritative():
+    assert scoped.validate(payload(), *IDENTITY)["authoritative_topology"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("authoritative_topology", True), ("complete", True),
+    ("master_selection_token", "account-name"),
+    ("instrument_token", "ES"),
+])
+def test_rejects_authority_or_raw_ui_values(field, value):
+    with pytest.raises(scoped.ScopedInspectionError):
+        scoped.validate(payload(**{field: value}), *IDENTITY)
+
+
+def test_rejects_unsupported_state_and_bad_geometry():
+    with pytest.raises(scoped.ScopedInspectionError, match="validation"):
+        scoped.validate(payload(rows=[{"name_token": "c" * 64, "state": "UNKNOWN",
+                                      "class_name": "Text", "automation_id": None,
+                                      "value_token": None, "bounds": None}]), *IDENTITY)
+    with pytest.raises(scoped.ScopedInspectionError, match="validation_bounds"):
+        scoped.validate(payload(rows=[{"name_token": "c" * 64, "state": None,
+                                      "class_name": "Text", "automation_id": None,
+                                      "value_token": None,
+                                      "bounds": {"x": 0, "y": 0, "width": 0, "height": 2}}]), *IDENTITY)
+
+
+def test_child_is_started_without_a_terminal(monkeypatch):
+    calls = {}
+    class Child:
+        returncode = 0
+        def __init__(self): self.stdout = type("Out", (), {"read": lambda self, n: payload()})()
+        def wait(self, timeout=None): calls["timeout"] = timeout
+        def kill(self): calls["killed"] = True
+    def fake_popen(argv, **kwargs):
+        calls.update(kwargs)
+        return Child()
+    monkeypatch.setattr(scoped.subprocess, "Popen", fake_popen)
+    assert scoped.read_child(*IDENTITY)
+    assert calls["creationflags"] == getattr(scoped.subprocess, "CREATE_NO_WINDOW", 0)
+    assert calls["shell"] is False
+
+
+def test_focus_rejects_non_windows_without_touching_a_window(monkeypatch):
+    monkeypatch.setattr(scoped.os, "name", "posix")
+    with pytest.raises(scoped.ScopedInspectionError, match="focus_unavailable"):
+        scoped.focus_verified_window(IDENTITY[3], IDENTITY[0])

@@ -1,0 +1,78 @@
+# Attended, read-only scoped copier discovery. It never invokes, toggles,
+# selects, scrolls, focuses, edits, or writes NinjaTrader state.
+[CmdletBinding()]
+param(
+ [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedProcessId,
+ [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedSessionId,
+ [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{16,19}$')][string]$ExpectedStartTicks,
+ [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
+try {
+ if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -ne $ExpectedSessionId) { throw 'identity' }
+ function Assert-Target {
+   $p=Get-Process -Id $ExpectedProcessId -ErrorAction Stop
+   if ($p.ProcessName -cne 'NinjaTrader' -or $p.SessionId -ne $ExpectedSessionId -or
+       $p.StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks) { throw 'identity' }
+ }
+ Assert-Target
+ Add-Type -AssemblyName UIAutomationClient
+ Add-Type -AssemblyName UIAutomationTypes
+ $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
+ if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
+     $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window' }
+ $hmac=New-Object System.Security.Cryptography.HMACSHA256
+ $safeId='^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$'
+ function Token([string]$v) { if ($v.Length -gt 256) { throw 'bound' }; return ([BitConverter]::ToString($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($v)))).Replace('-','').ToLowerInvariant() }
+ function Meta($e) {
+   if ($e.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign' }
+   $r=$e.Current.BoundingRectangle
+   $b=@([double]$r.X,[double]$r.Y,[double]$r.Width,[double]$r.Height)
+   if ($b | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) }) { throw 'bounds' }
+   $bounds=$null
+   if (-not $e.Current.IsOffscreen -and $b[2] -gt 0 -and $b[3] -gt 0) {
+     if ($b[0] -lt -10000 -or $b[0] -gt 10000 -or $b[1] -lt -10000 -or $b[1] -gt 10000 -or $b[2] -gt 10000 -or $b[3] -gt 10000) { throw 'bounds' }
+     $bounds=[ordered]@{x=$b[0];y=$b[1];width=$b[2];height=$b[3]}
+   }
+   $class=$e.Current.ClassName; $aid=$e.Current.AutomationId
+   if ($class -and $class -notmatch $safeId) { $class=$null }
+   if ($aid -and $aid -notmatch $safeId) { $aid=$null }
+   [ordered]@{control_type=$e.Current.ControlType.ProgrammaticName; class_name=$class;
+     automation_id=$aid; name_token=Token ([string]$e.Current.Name); bounds=$bounds; enabled=[bool]$e.Current.IsEnabled;
+     offscreen=[bool]$e.Current.IsOffscreen; patterns=@($e.GetSupportedPatterns()|ForEach-Object {$_.ProgrammaticName})}
+ }
+ $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+ $tabControl=$walker.GetFirstChild($root)
+ $selected=@()
+ while ($tabControl) {
+   if ($tabControl.Current.ControlType -eq [System.Windows.Automation.ControlType]::Tab) {
+     $tab=$walker.GetFirstChild($tabControl)
+     while ($tab) {
+       if ($tab.Current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) {
+         try { $sel=$tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } catch { $sel=$false }
+         if ($sel) { $selected += $tab }
+       }
+       $tab=$walker.GetNextSibling($tab)
+     }
+   }
+   $tabControl=$walker.GetNextSibling($tabControl)
+ }
+ if ($selected.Count -ne 1) { throw 'selected_tab' }
+ $tab=$selected[0]; $q=New-Object 'System.Collections.Generic.Queue[object]'; $q.Enqueue($tab); $seen=@{}; $apex=@()
+ while ($q.Count -gt 0) {
+   if ($seen.Count -ge 64) { throw 'bound' }; $e=$q.Dequeue(); $id=[string]::Join(',',[int[]]$e.GetRuntimeId()); if ($seen.ContainsKey($id)) { throw 'repeat' }; $seen[$id]=$true
+   if ($e.Current.ClassName -eq 'ApexCopierTab') { $apex += $e }
+   $c=$walker.GetFirstChild($e); while ($c) { $q.Enqueue($c); $c=$walker.GetNextSibling($c) }
+ }
+ if ($apex.Count -ne 1) { throw 'apex_tab' }
+ $scroll=$null; $q=New-Object 'System.Collections.Generic.Queue[object]'; $q.Enqueue($apex[0]); $seen=@{}
+ while ($q.Count -gt 0) { if ($seen.Count -ge 64) { throw 'bound' }; $e=$q.Dequeue(); $id=[string]::Join(',',[int[]]$e.GetRuntimeId()); if ($seen.ContainsKey($id)) { throw 'repeat' }; $seen[$id]=$true; if ($e.Current.ClassName -eq 'ScrollViewer') { $scroll=$e; break }; $c=$walker.GetFirstChild($e); while ($c) { $q.Enqueue($c); $c=$walker.GetNextSibling($c) } }
+ if (-not $scroll) { throw 'scroll_view' }
+ $master=$null; $masterCount=0; $instrument=$null; $c=$walker.GetFirstChild($apex[0]); while ($c) { if ($c.Current.AutomationId -eq 'accountSelector') { try { $sel=$c.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.Selection; $masterCount=$sel.Count; if ($sel.Count -eq 1) { $master=Token ([string]$sel[0].Current.Name) } } catch { $master=$null; $masterCount=0 } }; if ($c.Current.AutomationId -eq 'InstrumentSelector') { try { $instrument=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { $instrument=$null } }; $c=$walker.GetNextSibling($c) }
+ $rows=@(); $c=$walker.GetFirstChild($scroll); while ($c) { if ($rows.Count -ge 96) { throw 'bound' }; $m=Meta $c; $label=$c.Current.Name; $state=$null; if ($label -cin @('ON','OFF')) { $state=$label.ToUpperInvariant() }; $value=$null; try { $value=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch {}; $m['name_token']=Token $label; $m['value_token']=if ($null -eq $value) {$null} else {Token $value}; $m['state']=$state; $rows += $m; $c=$walker.GetNextSibling($c) }
+ Assert-Target; if ($root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window' }
+ $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);captured_at=[DateTime]::UtcNow.ToString('o')}
+ $json=$out|ConvertTo-Json -Depth 8 -Compress; if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 131072) { throw 'output' }; [Console]::Out.Write($json)
+ $hmac.Dispose()
+} catch { [Console]::Error.Write('scoped_copier_discovery_failed'); exit 1 }

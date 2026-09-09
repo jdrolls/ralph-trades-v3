@@ -46,9 +46,9 @@ def native_preflight(identity):
     assert_protected_root(SimpleNamespace(lease_root=ROOT, evidence_root=ROOT))
 
 
-def source_digests():
+def source_digests(extra_source_files=()):
     result = {}
-    for relative in SOURCE_FILES:
+    for relative in SOURCE_FILES + tuple(extra_source_files):
         path = SCRIPTS / relative
         if path.is_symlink() or _windows_reparse_point(path) or not path.is_file() or path.stat().st_size > 524288:
             raise RecordingError('collector source provenance unavailable')
@@ -82,15 +82,18 @@ def _save_structure(path, raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _complete(session, digest):
+def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounded_prefix'):
     session._session['passive_structure_sha256'] = digest
-    session._session['passive_result'] = 'diagnostic_sample'
-    session._session['passive_coverage'] = 'bounded_prefix'
+    session._session['passive_result'] = result_kind
+    session._session['passive_coverage'] = coverage
 
 
-def collect(identity):
+def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
+            coverage='bounded_prefix', extra_source_files=()):
     native_preflight(identity)
-    provenance = source_digests()
+    provenance = source_digests(extra_source_files) if extra_source_files else source_digests()
+    if inspect_fn is None:
+        inspect_fn = _inspect
     lease = LeaseStore(ROOT)
     # These probes/status calls are only reached in the proven active console.
     assert_console_ready(lease)
@@ -119,7 +122,9 @@ def collect(identity):
         session._session['passive_authoritative_topology'] = False
         session._session['passive_result'] = 'failed'
         try:
-            raw = session.action(_inspect, identity)
+            if focus_fn is not None:
+                session.action(focus_fn, identity)
+            raw = session.action(inspect_fn, identity)
         except inspector.PassiveInspectionError as exc:
             # Signed evidence contains only this fixed classification. Never
             # persist child stderr, exception text, UI text, or partial output.
@@ -131,7 +136,7 @@ def collect(identity):
         digest = session.action(_save_structure, target, raw)
         structure.append(target)
         # Check again after filesystem publication, before marking success.
-        session.action(_complete, session, digest)
+        session.action(_complete, session, digest, result_kind, coverage)
     evidence = session.evidence
     if (not evidence or evidence.get('scrub_verdict') != 'clean' or evidence.get('capture_stopped') is not True
             or evidence.get('artifacts_verified') is not True or evidence.get('passive_structure_sha256') != digest):
