@@ -10,6 +10,7 @@ No special handling, no interference, no "improvements."
 
 import asyncio
 import html
+import json
 import logging
 import math
 import os
@@ -330,6 +331,55 @@ def _drop_incomplete_trailing_bucket(
     if source_end < bucket_end:
         return resampled.iloc[:-1]
     return resampled
+
+
+def _eval_frame_index(data) -> pd.DatetimeIndex:
+    """Index generate_signals would watermark.
+
+    MTF dict → data['1m'].index (trend_mtf emits 1m-indexed signals).
+    DataFrame → data.index (already resampled+dropped for base_tf != 1m).
+    """
+    frame = data["1m"] if isinstance(data, dict) else data
+    return pd.DatetimeIndex(frame.index)
+
+
+def _completed_input_unchanged(eval_index, watermark) -> bool:
+    """True iff watermark is not None AND newest eval ts <= watermark (tz-naive UTC).
+
+    Comparison is timestamp only (preserve #270: OHLC revisions of an
+    already-seen bar must still skip). Empty index → True (nothing new to
+    evaluate; caller still handles empty data earlier).
+    """
+    if watermark is None:
+        return False
+    if eval_index is None or len(eval_index) == 0:
+        return True
+    newest = _ensure_tz_naive_utc(pd.Timestamp(eval_index[-1]))
+    wm = _ensure_tz_naive_utc(pd.Timestamp(watermark))
+    return bool(newest <= wm)
+
+
+def _signal_feature_cache_key(
+    instrument_id, strategy_type_id, parameters, required_timeframes, eval_index
+) -> tuple:
+    """Immutable computation identity. MUST NOT include seat id / position / warmup /
+    pending / last_entry / pnl / risk.
+    """
+    if eval_index is None or len(eval_index) == 0:
+        window = ("", "", 0)
+    else:
+        window = (
+            str(_ensure_tz_naive_utc(pd.Timestamp(eval_index[0]))),
+            str(_ensure_tz_naive_utc(pd.Timestamp(eval_index[-1]))),
+            int(len(eval_index)),
+        )
+    return (
+        instrument_id,
+        strategy_type_id,
+        json.dumps(parameters or {}, sort_keys=True, default=str),
+        tuple(required_timeframes or ()),
+        window,
+    )
 
 
 def _resample_live_bars_with_coverage(
@@ -4169,16 +4219,49 @@ class StrategyExecutor:
                 if data.empty or len(data) < 50:
                     return None
 
-        # Run strategy's generate_signals method (same as backtest)
-        try:
-            signals = module.generate_signals(data, strategy.parameters)
-        except Exception as e:
-            log.error(
-                "signal_generation_failed: strategy=%s error=%s",
-                strategy.strategy_type_id,
-                str(e),
+        # #1695: skip unchanged completed input before the expensive rebuild.
+        # Same-tick cache shares the rebuild across identical seats.
+        eval_index = _eval_frame_index(data)
+        if _completed_input_unchanged(eval_index, strategy._last_evaluated_bar_time):
+            self._feature_watermark_skips = (
+                getattr(self, "_feature_watermark_skips", 0) + 1
             )
             return None
+
+        cache = getattr(self, "_signal_feature_cache", None)
+        if cache is None:
+            cache = {}
+            self._signal_feature_cache = cache
+        cache_key = _signal_feature_cache_key(
+            strategy.instrument_id,
+            strategy.strategy_type_id,
+            strategy.parameters,
+            getattr(module, "required_timeframes", None),
+            eval_index,
+        )
+        cached_signals = cache.get(cache_key)
+        if cached_signals is not None:
+            self._feature_cache_hits = getattr(self, "_feature_cache_hits", 0) + 1
+            # Copy so a later in-place write cannot poison the next seat.
+            signals = cached_signals.copy()
+        else:
+            # Run strategy's generate_signals method (same as backtest)
+            try:
+                _rebuild_t0 = _time_mod.perf_counter()
+                signals = module.generate_signals(data, strategy.parameters)
+                _rebuild_ms = (_time_mod.perf_counter() - _rebuild_t0) * 1000.0
+            except Exception as e:
+                log.error(
+                    "signal_generation_failed: strategy=%s error=%s",
+                    strategy.strategy_type_id,
+                    str(e),
+                )
+                return None
+            cache[cache_key] = signals.copy()
+            self._feature_rebuilds = getattr(self, "_feature_rebuilds", 0) + 1
+            self._feature_rebuild_ms = (
+                getattr(self, "_feature_rebuild_ms", 0.0) + _rebuild_ms
+            )
 
         # #1095: prove the designated sim route evaluates actual bars even when
         # no entry fires. The receipt grants no execution/certification evidence.
@@ -15876,6 +15959,8 @@ class StrategyExecutor:
                 from src.config import get_settings
                 _eval_pass_buffer = get_settings().ralph_eval_pass_buffer
 
+                # #1695: same-tick feature cache. Cross-tick skip is the watermark.
+                self._signal_feature_cache = {}
                 for strategy in self.strategies:
                     # #516/#1580: realtime protective take. A fresh buffered
                     # net-liq may flatten the open position, but it never graduates
@@ -16208,15 +16293,26 @@ class StrategyExecutor:
                 _now_pl = _time_mod.monotonic()
                 if _now_pl - self._last_pipeline_log >= 300:
                     self._last_pipeline_log = _now_pl
+                    _fr = getattr(self, "_feature_rebuilds", 0)
+                    _fch = getattr(self, "_feature_cache_hits", 0)
+                    _fws = getattr(self, "_feature_watermark_skips", 0)
+                    _frm = getattr(self, "_feature_rebuild_ms", 0.0)
                     log.info(
                         "signal_pipeline: total=%d session_blocked=%d risk_blocked=%d "
                         "pause_blocked=%d cooldown_blocked=%d copy_leg_halt_blocked=%d checked=%d "
-                        "has_position=%d no_signal=%d signal_found=%d",
+                        "has_position=%d no_signal=%d signal_found=%d "
+                        "feature_rebuilds=%d feature_cache_hits=%d feature_watermark_skips=%d "
+                        "feature_rebuild_ms=%.1f",
                         len(self.strategies), _dbg_session_blocked, _dbg_risk_blocked,
                         _dbg_pause_blocked, _dbg_cooldown_blocked, _dbg_copy_leg_halt_blocked,
                         _dbg_signal_checked,
                         _dbg_has_position, _dbg_signal_none, _dbg_signal_found,
+                        _fr, _fch, _fws, _frm,
                     )
+                    self._feature_rebuilds = 0
+                    self._feature_cache_hits = 0
+                    self._feature_watermark_skips = 0
+                    self._feature_rebuild_ms = 0.0
                     # V4.1.7: Log risk gate breakdown when strategies are blocked
                     if _dbg_risk_blocked > 0 and _dbg_risk_reasons:
                         from collections import Counter
