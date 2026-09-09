@@ -92,8 +92,10 @@ send_telegram() {
 # the guarded pg_dump block (lock creation, mkdir, redirects, etc.). Explicit
 # failure branches set FAILURE_ALERTED to avoid a duplicate EXIT-trap page.
 FAILURE_ALERTED=0
+COUNTS_FILE=""
 on_exit() {
     local rc="$1"
+    rm -f "${COUNTS_FILE:-}"
     if [[ "$rc" -ne 0 && "${FAILURE_ALERTED:-0}" -eq 0 ]]; then
         send_telegram "❌ <b>Money-Path Backup: FAILED</b>
 Unhandled setup/runtime failure (exit ${rc}) before the normal failure report.
@@ -171,7 +173,9 @@ if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ]; then
 fi
 
 # Per-table counts → JSON manifest. A failed count fails the backup.
-declare -A TABLE_COUNTS=()
+# Temp TSV, not `declare -A` — DryRunGate flags associative arrays as bash 4+
+# (macOS 3.2); this wrapper only runs on Ubuntu but the smoke must stay green.
+COUNTS_FILE="$(mktemp)"
 if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_GZ" ]; then
     for t in "${MONEY_PATH_TABLES[@]}"; do
         COUNT_RAW=""
@@ -182,7 +186,7 @@ if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_GZ" ]; then
             echo "manifest count failed for $t (value='${COUNT_RAW}')" >> "$LOG_FILE" || true
             break
         fi
-        TABLE_COUNTS["$t"]="$COUNT_RAW"
+        printf '%s\t%s\n' "$t" "$COUNT_RAW" >> "$COUNTS_FILE"
     done
 fi
 
@@ -198,8 +202,9 @@ if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ]; then
         echo '  "tables": {'
         first=1
         for t in "${MONEY_PATH_TABLES[@]}"; do
+            COUNT_RAW="$(awk -F'\t' -v t="$t" '$1==t {print $2; exit}' "$COUNTS_FILE")"
             if [ "$first" -eq 1 ]; then first=0; else echo ','; fi
-            printf '    "%s": %s' "$t" "${TABLE_COUNTS[$t]}"
+            printf '    "%s": %s' "$t" "$COUNT_RAW"
         done
         echo
         echo '  }'
