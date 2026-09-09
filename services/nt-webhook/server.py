@@ -20,17 +20,25 @@ Optional env:
     RALPH_NT_WEBHOOK_HOST    — default 100.82.174.29 (dora tailscale IP)
     RALPH_NT_WEBHOOK_PORT    — default 8900
     RALPH_DB_DSN             — default dbname=ralph user=ralph password=ralph host=localhost
+    RALPH_NT_WEBHOOK_READ_TIMEOUT_SEC     — header/body socket deadline (default 5)
+    RALPH_NT_WEBHOOK_MAX_HANDLERS         — concurrent request workers (default 16)
+    RALPH_NT_WEBHOOK_EXECUTION_RESERVED   — slots reserved for /fills + /order_update
+                                          (default 8; telemetry max = MAX - this)
+    RALPH_NT_WEBHOOK_DB_POOL_MIN          — pooled DB connections min (default 1)
+    RALPH_NT_WEBHOOK_DB_POOL_MAX          — pooled DB connections max (default MAX_HANDLERS)
 """
 import hmac
 import json
 import logging
 import os
+import socket
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import psycopg2
-import psycopg2.extras
 from psycopg2.extras import Json
+from psycopg2.pool import PoolError, ThreadedConnectionPool
 
 AUTH_TOKEN = os.environ.get("RALPH_NT_WEBHOOK_TOKEN")
 if not AUTH_TOKEN:
@@ -40,6 +48,218 @@ if not AUTH_TOKEN:
 DB_DSN = os.environ.get("RALPH_DB_DSN", "dbname=ralph user=ralph password=ralph host=localhost")
 BIND_HOST = os.environ.get("RALPH_NT_WEBHOOK_HOST", "100.82.174.29")
 BIND_PORT = int(os.environ.get("RALPH_NT_WEBHOOK_PORT", "8900"))
+
+
+def _positive_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        print(f"ERROR: {name} must be a positive integer", file=sys.stderr)
+        sys.exit(1)
+    if value <= 0:
+        print(f"ERROR: {name} must be a positive integer", file=sys.stderr)
+        sys.exit(1)
+    return value
+
+
+def _positive_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"ERROR: {name} must be a positive number", file=sys.stderr)
+        sys.exit(1)
+    if value <= 0:
+        print(f"ERROR: {name} must be a positive number", file=sys.stderr)
+        sys.exit(1)
+    return value
+
+
+READ_TIMEOUT_SEC = _positive_float("RALPH_NT_WEBHOOK_READ_TIMEOUT_SEC", 5.0)
+MAX_HANDLERS = _positive_int("RALPH_NT_WEBHOOK_MAX_HANDLERS", 16)
+EXECUTION_RESERVED = _positive_int("RALPH_NT_WEBHOOK_EXECUTION_RESERVED", 8)
+if EXECUTION_RESERVED > MAX_HANDLERS:
+    print("ERROR: RALPH_NT_WEBHOOK_EXECUTION_RESERVED cannot exceed MAX_HANDLERS", file=sys.stderr)
+    sys.exit(1)
+TELEMETRY_MAX = MAX_HANDLERS - EXECUTION_RESERVED
+DB_POOL_MAX = _positive_int("RALPH_NT_WEBHOOK_DB_POOL_MAX", MAX_HANDLERS)
+DB_POOL_MIN = _positive_int("RALPH_NT_WEBHOOK_DB_POOL_MIN", 1)
+if DB_POOL_MIN > DB_POOL_MAX:
+    print("ERROR: RALPH_NT_WEBHOOK_DB_POOL_MIN cannot exceed DB_POOL_MAX", file=sys.stderr)
+    sys.exit(1)
+
+EXECUTION_PATHS = frozenset({"/fills", "/order_update"})
+TELEMETRY_PATHS = frozenset({"/tick_heartbeat", "/account_snapshot"})
+
+
+def request_lane(path):
+    if path in EXECUTION_PATHS:
+        return "execution"
+    if path in TELEMETRY_PATHS:
+        return "telemetry"
+    return "other"
+
+
+class Admission:
+    """Bounded in-flight handlers with a telemetry sub-cap so fills keep reserved slots."""
+
+    def __init__(self, max_handlers, telemetry_max):
+        self.max_handlers = max_handlers
+        self.telemetry_max = telemetry_max
+        self._lock = threading.Lock()
+        self.total = 0
+        self.telemetry = 0
+        self.peak_total = 0
+        self.peak_telemetry = 0
+
+    def try_enter_worker(self):
+        with self._lock:
+            if self.total >= self.max_handlers:
+                return False
+            self.total += 1
+            if self.total > self.peak_total:
+                self.peak_total = self.total
+            return True
+
+    def leave_worker(self):
+        with self._lock:
+            self.total -= 1
+
+    def try_enter_telemetry(self):
+        with self._lock:
+            if self.telemetry >= self.telemetry_max:
+                return False
+            self.telemetry += 1
+            if self.telemetry > self.peak_telemetry:
+                self.peak_telemetry = self.telemetry
+            return True
+
+    def leave_telemetry(self):
+        with self._lock:
+            self.telemetry -= 1
+
+
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def get_pool():
+    """Lazy process-wide pool — never constructed at import (tests load without a live DB)."""
+    global _POOL
+    if _POOL is not None:
+        return _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = ThreadedConnectionPool(DB_POOL_MIN, DB_POOL_MAX, DB_DSN)
+        return _POOL
+
+
+def close_pool():
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is not None:
+            _POOL.closeall()
+            _POOL = None
+
+
+def acquire_conn(server=None):
+    pool = getattr(server, "pool", None) or get_pool()
+    return pool.getconn()
+
+
+def release_conn(conn, server=None):
+    if conn is None:
+        return
+    pool = getattr(server, "pool", None) or get_pool()
+    try:
+        pool.putconn(conn)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class BoundedWebhookServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard worker cap. Excess accepts get 503, not a new thread."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        *,
+        max_handlers=None,
+        execution_reserved=None,
+        read_timeout=None,
+        pool=None,
+    ):
+        self.max_handlers = MAX_HANDLERS if max_handlers is None else max_handlers
+        self.execution_reserved = EXECUTION_RESERVED if execution_reserved is None else execution_reserved
+        if self.execution_reserved > self.max_handlers:
+            raise ValueError("execution_reserved cannot exceed max_handlers")
+        self.telemetry_max = self.max_handlers - self.execution_reserved
+        self.read_timeout = READ_TIMEOUT_SEC if read_timeout is None else read_timeout
+        self.pool = pool
+        self.admission = Admission(self.max_handlers, self.telemetry_max)
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_handlers, thread_name_prefix="nt-webhook"
+        )
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self.admission.try_enter_worker():
+            self._send_backlog_and_close(request, "handler_capacity")
+            return
+        try:
+            self._executor.submit(self._run_request, request, client_address)
+        except Exception:
+            self.admission.leave_worker()
+            raise
+
+    def _run_request(self, request, client_address):
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self.admission.leave_worker()
+
+    def _send_backlog_and_close(self, request, reason):
+        body = json.dumps({"status": "backlogged", "reason": reason}).encode()
+        try:
+            request.settimeout(1)
+            header = (
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+            request.sendall(header + body)
+        except Exception:
+            pass
+        try:
+            self.shutdown_request(request)
+        except Exception:
+            pass
+        log.warning("ingestion_backlogged path=? reason=%s", reason)
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+    def server_close(self):
+        super().server_close()
+        self._executor.shutdown(wait=False)
+        if self.pool is None:
+            close_pool()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -256,6 +476,27 @@ HEARTBEAT_REQUIRED_FIELDS = ("instrument", "last_tick_utc")
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ralph-nt-webhook/1.0"
+    timeout = READ_TIMEOUT_SEC
+
+    def setup(self):
+        self.timeout = getattr(self.server, "read_timeout", READ_TIMEOUT_SEC)
+        self._response_sent = False
+        self._telemetry_held = False
+        super().setup()
+
+    def handle(self):
+        try:
+            super().handle()
+        except (TimeoutError, socket.timeout):
+            path = getattr(self, "path", "?")
+            log.warning("ingestion_rejected path=%s reason=read_timeout", path)
+            if not getattr(self, "_response_sent", False):
+                try:
+                    self._send(408, {"status": "rejected", "reason": "read_timeout"})
+                except Exception:
+                    pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def do_GET(self):
         if self.path == "/health":
@@ -264,19 +505,31 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path == "/fills":
-            self._handle_fills()
-            return
-        if self.path == "/account_snapshot":
-            self._handle_account_snapshot()
-            return
-        if self.path == "/order_update":
-            self._handle_order_update()
-            return
-        if self.path == "/tick_heartbeat":
-            self._handle_tick_heartbeat()
-            return
-        self._send(404, {"error": "not found"})
+        if request_lane(self.path) == "telemetry":
+            admission = getattr(self.server, "admission", None)
+            if admission is not None and not admission.try_enter_telemetry():
+                log.warning("ingestion_backlogged path=%s reason=telemetry_capacity", self.path)
+                self._send(503, {"status": "backlogged", "reason": "telemetry_capacity"})
+                return
+            self._telemetry_held = admission is not None
+        try:
+            if self.path == "/fills":
+                self._handle_fills()
+                return
+            if self.path == "/account_snapshot":
+                self._handle_account_snapshot()
+                return
+            if self.path == "/order_update":
+                self._handle_order_update()
+                return
+            if self.path == "/tick_heartbeat":
+                self._handle_tick_heartbeat()
+                return
+            self._send(404, {"error": "not found"})
+        finally:
+            if self._telemetry_held:
+                self.server.admission.leave_telemetry()
+                self._telemetry_held = False
 
     def _check_auth(self) -> bool:
         """Bearer-token auth; both /fills and /account_snapshot share the
@@ -303,6 +556,10 @@ class Handler(BaseHTTPRequestHandler):
             return None, False
 
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            log.warning("ingestion_rejected path=%s reason=read_timeout", self.path)
+            self._send(408, {"status": "rejected", "reason": "read_timeout"})
+            return None, False
         try:
             return json.loads(raw), True
         except json.JSONDecodeError as e:
@@ -339,16 +596,25 @@ class Handler(BaseHTTPRequestHandler):
                 payload["timestamp"],
             )
 
+        conn = None
         try:
-            with psycopg2.connect(DB_DSN) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    row = cur.fetchone()
-                conn.commit()
+            try:
+                conn = acquire_conn(self.server)
+            except PoolError:
+                log.warning("ingestion_backlogged path=%s reason=db_capacity", self.path)
+                self._send(503, {"status": "backlogged", "reason": "db_capacity"})
+                return
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+            conn.commit()
         except Exception:
             log.exception("db_insert_failed")
-            self._send(500, {"error": "db insert failed"})
+            if not getattr(self, "_response_sent", False):
+                self._send(500, {"error": "db insert failed"})
             return
+        finally:
+            release_conn(conn, self.server)
 
         if row is None and guarded:
             # The guard matched an existing physical fill — this POST is a replay of
@@ -413,31 +679,40 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"bad numeric field: {e}"})
             return
 
+        conn = None
         try:
-            with psycopg2.connect(DB_DSN) as conn:
-                with conn.cursor() as cur:
-                    # Serialize snapshot truth with money-path reconciliation.
-                    # The monitor takes the same account-keyed xact lock before
-                    # its final below-target re-read and state restoration.
-                    cur.execute(SNAPSHOT_LOCK_SQL, (payload["account"],))
-                    cur.execute(
-                        SNAPSHOT_INSERT_SQL,
-                        (
-                            payload["account"],
-                            cash_value,
-                            net_liquidation,
-                            realized_pnl,
-                            unrealized_pnl,
-                            buying_power,
-                            payload["observed_at"],
-                        ),
-                    )
-                    row = cur.fetchone()
-                conn.commit()
+            try:
+                conn = acquire_conn(self.server)
+            except PoolError:
+                log.warning("ingestion_backlogged path=%s reason=db_capacity", self.path)
+                self._send(503, {"status": "backlogged", "reason": "db_capacity"})
+                return
+            with conn.cursor() as cur:
+                # Serialize snapshot truth with money-path reconciliation.
+                # The monitor takes the same account-keyed xact lock before
+                # its final below-target re-read and state restoration.
+                cur.execute(SNAPSHOT_LOCK_SQL, (payload["account"],))
+                cur.execute(
+                    SNAPSHOT_INSERT_SQL,
+                    (
+                        payload["account"],
+                        cash_value,
+                        net_liquidation,
+                        realized_pnl,
+                        unrealized_pnl,
+                        buying_power,
+                        payload["observed_at"],
+                    ),
+                )
+                row = cur.fetchone()
+            conn.commit()
         except Exception:
             log.exception("snapshot_insert_failed")
-            self._send(500, {"error": "snapshot insert failed"})
+            if not getattr(self, "_response_sent", False):
+                self._send(500, {"error": "snapshot insert failed"})
             return
+        finally:
+            release_conn(conn, self.server)
 
         inserted_id = row[0] if row is not None else None
         log.info(
@@ -488,19 +763,28 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         migration_required = False
+        conn = None
         try:
-            with psycopg2.connect(DB_DSN) as conn:
-                with conn.cursor() as cur:
-                    sql, params, migration_required = order_insert_plan(
-                        order_finality_columns(cur), payload, quantity, limit_price, stop_price,
-                    )
-                    cur.execute(sql, params)
-                    row = cur.fetchone()
-                conn.commit()
+            try:
+                conn = acquire_conn(self.server)
+            except PoolError:
+                log.warning("ingestion_backlogged path=%s reason=db_capacity", self.path)
+                self._send(503, {"status": "backlogged", "reason": "db_capacity"})
+                return
+            with conn.cursor() as cur:
+                sql, params, migration_required = order_insert_plan(
+                    order_finality_columns(cur), payload, quantity, limit_price, stop_price,
+                )
+                cur.execute(sql, params)
+                row = cur.fetchone()
+            conn.commit()
         except Exception:
             log.exception("order_event_insert_failed")
-            self._send(500, {"error": "order event insert failed"})
+            if not getattr(self, "_response_sent", False):
+                self._send(500, {"error": "order event insert failed"})
             return
+        finally:
+            release_conn(conn, self.server)
 
         if migration_required:
             # Fail loudly without dropping the webhook receipt: raw_json retained
@@ -566,26 +850,35 @@ class Handler(BaseHTTPRequestHandler):
         source = payload.get("source")
         provider = payload.get("provider")
 
+        conn = None
         try:
-            with psycopg2.connect(DB_DSN) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        HEARTBEAT_INSERT_SQL,
-                        (
-                            payload["instrument"],
-                            payload["last_tick_utc"],
-                            tick_count,
-                            source,
-                            provider,
-                            Json(payload),
-                        ),
-                    )
-                    row = cur.fetchone()
-                conn.commit()
+            try:
+                conn = acquire_conn(self.server)
+            except PoolError:
+                log.warning("ingestion_backlogged path=%s reason=db_capacity", self.path)
+                self._send(503, {"status": "backlogged", "reason": "db_capacity"})
+                return
+            with conn.cursor() as cur:
+                cur.execute(
+                    HEARTBEAT_INSERT_SQL,
+                    (
+                        payload["instrument"],
+                        payload["last_tick_utc"],
+                        tick_count,
+                        source,
+                        provider,
+                        Json(payload),
+                    ),
+                )
+                row = cur.fetchone()
+            conn.commit()
         except Exception:
             log.exception("heartbeat_insert_failed")
-            self._send(500, {"error": "heartbeat insert failed"})
+            if not getattr(self, "_response_sent", False):
+                self._send(500, {"error": "heartbeat insert failed"})
             return
+        finally:
+            release_conn(conn, self.server)
 
         inserted_id = row[0] if row is not None else None
         log.info(
@@ -601,11 +894,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status, body):
         payload_bytes = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload_bytes)))
-        self.end_headers()
-        self.wfile.write(payload_bytes)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        finally:
+            self._response_sent = True
 
     def log_message(self, format, *args):
         # Silence default per-request stderr logging; we log explicitly.
@@ -613,8 +911,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
-    log.info("ralph-nt-webhook listening on %s:%d", BIND_HOST, BIND_PORT)
+    server = BoundedWebhookServer((BIND_HOST, BIND_PORT), Handler, pool=get_pool())
+    log.info(
+        "ralph-nt-webhook listening on %s:%d max_handlers=%d execution_reserved=%d "
+        "telemetry_max=%d read_timeout=%s db_pool_max=%d",
+        BIND_HOST,
+        BIND_PORT,
+        server.max_handlers,
+        server.execution_reserved,
+        server.telemetry_max,
+        server.read_timeout,
+        DB_POOL_MAX,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
