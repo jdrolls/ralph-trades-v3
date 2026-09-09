@@ -49,8 +49,8 @@ router.get('/api/home/today', async (c) => {
       JOIN sim_accounts sa    ON sa.id = ls.sim_account_id
       WHERE lp.closed_at IS NOT NULL
         AND lp.opened_at >= '2026-03-25'
-        AND lp.closed_at >= ${windows.windowStartUtc}
-        AND lp.closed_at < ${windows.windowEndUtc}
+        AND lp.closed_at >= ${windows.windowStartUtcText}
+        AND lp.closed_at < ${windows.windowEndUtcText}
     ),
     per_account AS (
       SELECT account_name,

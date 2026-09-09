@@ -98,13 +98,18 @@ describe('GET /api/home/today — round trips', () => {
     expect(queries[1].text).toContain("AT TIME ZONE 'America/New_York') AS start_ts");
     expect(queries[1].text).toContain('COALESCE');
 
-    const [start, end] = queries[0].values as [Date, Date];
-    expect(start).toBeInstanceOf(Date);
-    expect(end).toBeInstanceOf(Date);
-    expect(end.getTime() - start.getTime()).toBeGreaterThanOrEqual(5 * 86_400_000);
-    expect(end.getTime() - start.getTime()).toBeLessThanOrEqual(9 * 86_400_000);
-    expect(start.getTime()).toBeLessThan(Date.now());
-    expect(end.getTime()).toBeGreaterThan(Date.now());
+    // Bounds bind as naive timestamp STRINGS (not Date → timestamptz OID 1184):
+    // timestamp-vs-timestamp comparison stays sargable and session-TZ-independent.
+    const [start, end] = queries[0].values as [string, string];
+    expect(typeof start).toBe('string');
+    expect(typeof end).toBe('string');
+    expect(start).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    expect(end).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    const spanMs = Date.parse(`${end.replace(' ', 'T')}Z`) - Date.parse(`${start.replace(' ', 'T')}Z`);
+    expect(spanMs).toBeGreaterThanOrEqual(5 * 86_400_000);
+    expect(spanMs).toBeLessThanOrEqual(9 * 86_400_000);
+    expect(Date.parse(`${start.replace(' ', 'T')}Z`)).toBeLessThan(Date.now());
+    expect(Date.parse(`${end.replace(' ', 'T')}Z`)).toBeGreaterThan(Date.now());
   });
 });
 

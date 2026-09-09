@@ -96,6 +96,15 @@ describe('homeTodayWindows', () => {
     expect(windows.windowEndUtc.toISOString()).toBe('2026-03-12T04:00:00.000Z'); // ET midnight Mar 12, EDT
   });
 
+  test('SQL text bounds are the naive UTC wall clock of the Date bounds (timestamp-vs-timestamp binding)', () => {
+    const windows = homeTodayWindows(new Date('2026-03-08T12:00:00.000Z'));
+    expect(windows.windowStartUtcText).toBe('2026-03-04 05:00:00');
+    expect(windows.windowEndUtcText).toBe('2026-03-12 04:00:00');
+    const fallBack = homeTodayWindows(new Date('2026-11-01T12:00:00.000Z'));
+    expect(fallBack.windowStartUtcText).toBe(new Date(fallBack.windowStartUtc.getTime()).toISOString().slice(0, 19).replace('T', ' '));
+    expect(fallBack.windowEndUtcText).toBe(new Date(fallBack.windowEndUtc.getTime()).toISOString().slice(0, 19).replace('T', ' '));
+  });
+
   test('window is a strict superset of every stored-wall timestamp the ET FILTERs can select', () => {
     // With a UTC server session (prod), the SQL grouping is utc_date(stored + ET-offset),
     // so rows selected into yesterday/today span [yesterday 19:00Z, tomorrow+1 20:00Z)

@@ -109,6 +109,16 @@ export interface HomeTodayWindows {
   windowStartUtc: Date;
   /** Sargable upper bound for the closed-positions scan (exclusive). */
   windowEndUtc: Date;
+  /**
+   * The same bounds as naive `YYYY-MM-DD HH:MM:SS` strings (UTC wall clock) for
+   * SQL binding. postgres.js serializes Date params as timestamptz (OID 1184);
+   * against `closed_at` (TIMESTAMP WITHOUT TIME ZONE) that cast is session-TZ
+   * dependent and can defeat the range scan. Binding the bound as a naive
+   * timestamp string keeps the comparison timestamp-vs-timestamp: sargable and
+   * independent of the Postgres session timezone (#1703 review finding).
+   */
+  windowStartUtcText: string;
+  windowEndUtcText: string;
 }
 
 /**
@@ -128,15 +138,27 @@ export interface HomeTodayWindows {
 export const WINDOW_START_LAG_DAYS = 3;
 export const WINDOW_END_LEAD_DAYS = 3;
 
+/** Format a UTC instant as a naive Postgres timestamp string ('YYYY-MM-DD HH:MM:SS'). */
+function toPgTimestamp(d: Date): string {
+  return (
+    `${pad2(d.getUTCFullYear())}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ` +
+    `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`
+  );
+}
+
 export function homeTodayWindows(now: Date): HomeTodayWindows {
   const todayEt = etDateString(now);
   const yesterdayEt = addEtDays(todayEt, -1);
   const tomorrowEt = addEtDays(todayEt, 1);
+  const windowStartUtc = etMidnightUtc(addEtDays(yesterdayEt, -WINDOW_START_LAG_DAYS));
+  const windowEndUtc = etMidnightUtc(addEtDays(tomorrowEt, WINDOW_END_LEAD_DAYS));
   return {
     todayEt,
     yesterdayEt,
     tomorrowEt,
-    windowStartUtc: etMidnightUtc(addEtDays(yesterdayEt, -WINDOW_START_LAG_DAYS)),
-    windowEndUtc: etMidnightUtc(addEtDays(tomorrowEt, WINDOW_END_LEAD_DAYS)),
+    windowStartUtc,
+    windowEndUtc,
+    windowStartUtcText: toPgTimestamp(windowStartUtc),
+    windowEndUtcText: toPgTimestamp(windowEndUtc),
   };
 }
