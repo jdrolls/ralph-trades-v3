@@ -42,6 +42,12 @@ jobs:
             --python-platform x86_64-unknown-linux-gnu \
             --python-version 3.12 \
             -o /tmp/runtime.lock
+          uv pip compile engine/pyproject.toml \
+            --extra dev \
+            --constraint engine/requirements.lock \
+            --python-platform x86_64-unknown-linux-gnu \
+            --python-version 3.12 \
+            -o /tmp/dev.lock
           python3 - <<'PY'
           from pathlib import Path
 
@@ -56,20 +62,24 @@ jobs:
                       out.add(token.lower())
               return out
 
-          locked = pins(Path("engine/requirements.lock"))
-          rebuilt = pins(Path("/tmp/runtime.lock"))
-          missing = sorted(rebuilt - locked)
-          extra = sorted(locked - rebuilt)
-          if missing or extra:
-              print("engine/requirements.lock drifted from pyproject compile")
-              if missing:
-                  print("missing from committed lock:")
-                  print("\n".join(f"  {item}" for item in missing))
-              if extra:
-                  print("extra in committed lock:")
-                  print("\n".join(f"  {item}" for item in extra))
-              raise SystemExit(1)
-          print(f"ok: {len(locked)} package==version pins match")
+          def assert_match(committed: Path, rebuilt: Path) -> None:
+              locked = pins(committed)
+              fresh = pins(rebuilt)
+              missing = sorted(fresh - locked)
+              extra = sorted(locked - fresh)
+              if missing or extra:
+                  print(f"{committed} drifted from pyproject compile")
+                  if missing:
+                      print("missing from committed lock:")
+                      print("\n".join(f"  {item}" for item in missing))
+                  if extra:
+                      print("extra in committed lock:")
+                      print("\n".join(f"  {item}" for item in extra))
+                  raise SystemExit(1)
+              print(f"ok: {committed} {len(locked)} package==version pins match")
+
+          assert_match(Path("engine/requirements.lock"), Path("/tmp/runtime.lock"))
+          assert_match(Path("engine/requirements-dev.lock"), Path("/tmp/dev.lock"))
           PY
       - name: Create venv
         run: |
