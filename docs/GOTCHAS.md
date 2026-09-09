@@ -16,7 +16,7 @@
 
 **4. Config Caching** — Workers cache settings at startup. `.env` or `config.py` changes require FULL restart.
 
-**5. Atomic Restart + Zombie Prevention** — Use separate SSH commands: `stop` then `start` (never `&&` chained). Engine `ExecStartPre` calls `scripts/cleanup-stray-coordinators.sh` **by path** — **NEVER inline `pkill -f "src.coordinator"`** in a wrapper; the wrapper's argv self-matches and SIGTERMs its own parent (crash loop, 2026-04-17, 83+ restarts). Never use `restart_all.sh` for the engine — escapes systemd cgroup. Service has `KillMode=control-group`, `TimeoutStopSec=120`.
+**5. Atomic Restart + Zombie Prevention** — Use separate SSH commands: `stop` then `start` (never `&&` chained). Engine `ExecStartPre` calls `scripts/cleanup-stray-coordinators.sh` **by path** — **NEVER inline `pkill -f "src.coordinator"`** in a wrapper; the wrapper's argv self-matches and SIGTERMs its own parent (crash loop, 2026-04-17, 83+ restarts). Never use `restart_all.sh` for the engine — escapes systemd cgroup. Service has `KillMode=control-group`, `TimeoutStopSec=300` (raised from 120 in #1809: worst-case shutdown — 12–16 workers saving optimizer states serially — outlives 120s, so a **deliberate** weekend-sweep stop hit the timeout, systemd SIGKILLed the cgroup, and `OnFailure=` paged a spurious CRITICAL `engine_failure`).
 
 **9. Score Fields (V5.1)** — Dual-mode: eval uses `score_for_eval()` (pass_rate × speed), PA uses `score_for_pa()` (survival_rate × avg_extraction). `optimization_score` stores mode-specific score. `optimization_mode` on `runs`, `winner_mode` on `winners`. V5.1 stats: `run_timestamp >= '2026-03-15 13:46:00'`. 50K accounts.
 
