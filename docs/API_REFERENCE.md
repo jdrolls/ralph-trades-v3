@@ -683,17 +683,27 @@ Get Apex winners by phase with flattened metrics.
 ## Learning Analytics
 
 ### GET /api/learning/score-distribution
-Score distribution histogram with percentages.
+Mode-scoped score distribution histogram with percentages. Eval scores are 0–100; PA scores are dollar extraction EV. Missing or invalid `mode` returns 400.
 
 **Query Parameters:**
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
+| `mode` | string | **required** | `eval` or `pa`. Filters `runs.optimization_mode`. |
 | `period` | string | all | Time filter (7d, 30d, 90d, all) |
+| `metric_version` | string | (none) | Optional exact `runs.metric_version` filter |
+
+**Response metadata** includes `mode`, `score_units` (`eval_score` or `pa_extraction_ev`), `metric_version`, `bin_width`, and `max_bucket`. Bucket counts sum to `metadata.total_count`.
 
 ---
 
 ### GET /api/learning/regime-performance
-Strategy performance broken down by market regime.
+Strategy performance broken down by market regime, scoped to one optimization mode.
+
+**Query Parameters:**
+| Param | Type | Default | Description |
+|-------|------|---------|-------------|
+| `mode` | string | **required** | `eval` or `pa`. Missing/invalid returns 400. |
+| `metric_version` | string | (none) | Optional exact `runs.metric_version` filter |
 
 ---
 
@@ -704,6 +714,7 @@ Recent activity feed (latest runs).
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
 | `limit` | int | 20 | Number of results |
+| `mode` | string | (none) | Optional `eval` or `pa`. When omitted, rows still include `optimization_mode`. |
 
 ---
 

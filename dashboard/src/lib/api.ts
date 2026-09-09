@@ -52,6 +52,11 @@ export interface EnhancedStats extends Stats {
     avg_all_time: number;
     improvement_pct: number;
     period: string;
+    mode?: 'eval' | 'pa';
+    score_units?: 'eval_score' | 'pa_extraction_ev';
+    metric_version?: string | null;
+    bin_width?: number;
+    max_bucket?: number;
   };
   top_performers: Array<{
     id: string;
@@ -289,6 +294,30 @@ export interface RegimePerformance {
   win_rate: number | string;
 }
 
+export interface RegimePerformanceResponse {
+  mode: 'eval' | 'pa';
+  score_units: 'eval_score' | 'pa_extraction_ev';
+  metric_version: string | null;
+  metric_version_mixed: boolean;
+  performance: RegimePerformance[];
+}
+
+export interface ScoreDistributionResponse {
+  distribution: Array<{ bucket: number; count: number; percentage: number }>;
+  metadata: {
+    total_count: number;
+    avg_score: number;
+    median_score: number;
+    period: string;
+    mode: 'eval' | 'pa';
+    score_units: 'eval_score' | 'pa_extraction_ev';
+    metric_version: string | null;
+    metric_version_mixed: boolean;
+    bin_width: number;
+    max_bucket: number;
+  };
+}
+
 export interface ActivityItem {
   run_id: string;
   strategy_type_id: string;
@@ -297,6 +326,7 @@ export interface ActivityItem {
   score: number;
   timestamp: string;
   failure_reason?: string;
+  optimization_mode?: 'eval' | 'pa' | string;
 }
 
 export interface PaginatedResponse<T> {
@@ -744,13 +774,20 @@ export const api = {
   },
 
   // V3.4.2 Learning endpoints (V3.4.5: Enhanced with time filter support)
-  scoreDistribution: (period?: '7d' | '30d' | '90d' | 'all') => 
-    fetchAPI<{
-      distribution: Array<{ bucket: number; count: number; percentage: number }>;
-      metadata: { total_count: number; avg_score: number; median_score: number; period: string };
-    }>(`/api/learning/score-distribution${period ? `?period=${period}` : ''}`),
-  regimePerformance: () => fetchAPI<RegimePerformance[]>('/api/learning/regime-performance'),
-  activity: (limit = 20) => fetchAPI<ActivityItem[]>(`/api/learning/activity?limit=${limit}`),
+  scoreDistribution: (period: '7d' | '30d' | '90d' | 'all' | undefined, mode: 'eval' | 'pa', metricVersion?: string) => {
+    const searchParams = new URLSearchParams();
+    if (period) searchParams.set('period', period);
+    searchParams.set('mode', mode);
+    if (metricVersion) searchParams.set('metric_version', metricVersion);
+    return fetchAPI<ScoreDistributionResponse>(`/api/learning/score-distribution?${searchParams}`);
+  },
+  regimePerformance: (mode: 'eval' | 'pa') =>
+    fetchAPI<RegimePerformanceResponse>(`/api/learning/regime-performance?mode=${mode}`),
+  activity: (limit = 20, mode?: 'eval' | 'pa') => {
+    const searchParams = new URLSearchParams({ limit: String(limit) });
+    if (mode) searchParams.set('mode', mode);
+    return fetchAPI<ActivityItem[]>(`/api/learning/activity?${searchParams}`);
+  },
   
   // Heatmaps
   heatmap: () => fetchAPI<HeatmapCell[]>('/api/heatmap'),

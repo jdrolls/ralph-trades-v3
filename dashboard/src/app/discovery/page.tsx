@@ -53,56 +53,51 @@ export default function Overview() {
   const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string }>({ running: false });
   const [loading, setLoading] = useState(true);
   const [histogramPeriod, setHistogramPeriod] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
+  const [histogramMode, setHistogramMode] = useState<'eval' | 'pa'>('eval');
 
-  const fetchDistribution = useCallback(async (period: '7d' | '30d' | '90d' | 'all') => {
-    try {
-      const result = await api.scoreDistribution(period);
-      setStats((previous) => previous ? {
-        ...previous,
-        score_distribution: result.distribution,
-        score_metadata: {
-          median_score: result.metadata.median_score,
-          avg_30d: result.metadata.avg_score,
-          avg_all_time: previous.score_metadata?.avg_all_time || result.metadata.avg_score,
-          improvement_pct: previous.score_metadata?.improvement_pct || 0,
-          period: result.metadata.period,
-        },
-      } : null);
-    } catch (error) {
-      console.error('Failed to fetch distribution:', error);
-    }
-  }, []);
+  const applyDistribution = useCallback((
+    previous: EnhancedStats,
+    result: Awaited<ReturnType<typeof api.scoreDistribution>>,
+  ): EnhancedStats => ({
+    ...previous,
+    score_distribution: result.distribution,
+    score_metadata: {
+      median_score: result.metadata.median_score,
+      avg_30d: result.metadata.avg_score,
+      avg_all_time: previous.score_metadata?.avg_all_time || result.metadata.avg_score,
+      improvement_pct: previous.score_metadata?.improvement_pct || 0,
+      period: result.metadata.period,
+      mode: result.metadata.mode,
+      score_units: result.metadata.score_units,
+      metric_version: result.metadata.metric_version,
+      bin_width: result.metadata.bin_width,
+      max_bucket: result.metadata.max_bucket,
+    },
+  }), []);
 
   const handlePeriodChange = useCallback((period: string) => {
-    const selectedPeriod = period as '7d' | '30d' | '90d' | 'all';
-    setHistogramPeriod(selectedPeriod);
-    fetchDistribution(selectedPeriod);
-  }, [fetchDistribution]);
+    setHistogramPeriod(period as '7d' | '30d' | '90d' | 'all');
+  }, []);
+
+  const handleModeChange = useCallback((mode: 'eval' | 'pa') => {
+    setHistogramMode(mode);
+  }, []);
 
   useEffect(() => {
+    let cancelled = false;
     async function loadData() {
       try {
         const results = await Promise.allSettled([
           api.statsEnhanced(),
           api.activity(10),
           fetch('/api/engine/status').then((response) => response.json()),
-          api.scoreDistribution(histogramPeriod),
+          api.scoreDistribution(histogramPeriod, histogramMode),
         ]);
+        if (cancelled) return;
         if (results[0].status === 'fulfilled') {
           const enhancedStats = results[0].value;
           if (results[3].status === 'fulfilled') {
-            const distribution = results[3].value;
-            setStats({
-              ...enhancedStats,
-              score_distribution: distribution.distribution,
-              score_metadata: {
-                median_score: distribution.metadata.median_score,
-                avg_30d: distribution.metadata.avg_score,
-                avg_all_time: enhancedStats.score_metadata?.avg_all_time || distribution.metadata.avg_score,
-                improvement_pct: enhancedStats.score_metadata?.improvement_pct || 0,
-                period: distribution.metadata.period,
-              },
-            });
+            setStats(applyDistribution(enhancedStats, results[3].value));
           } else {
             setStats(enhancedStats);
           }
@@ -112,13 +107,16 @@ export default function Overview() {
       } catch (error) {
         console.error('Failed to load data:', error);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     loadData();
     const interval = setInterval(loadData, 5000);
-    return () => clearInterval(interval);
-  }, [histogramPeriod]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [histogramPeriod, histogramMode, applyDistribution]);
 
   if (loading) {
     return <div className="flex items-center justify-center h-64"><div className="text-ralph-muted">Loading...</div></div>;
@@ -162,7 +160,19 @@ export default function Overview() {
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         <div className="lg:col-span-2">
-          <ScoreHistogram data={stats?.score_distribution || []} metadata={stats?.score_metadata} title="Score Distribution" height={280} showPercentage showTimeFilter showMedian showImprovement onPeriodChange={handlePeriodChange} />
+          <ScoreHistogram
+            data={stats?.score_distribution || []}
+            metadata={stats?.score_metadata}
+            title={histogramMode === 'eval' ? 'Eval Score Distribution' : 'PA Extraction EV Distribution'}
+            height={280}
+            showPercentage
+            showTimeFilter
+            showMedian
+            showImprovement
+            showModeFilter
+            onPeriodChange={handlePeriodChange}
+            onModeChange={handleModeChange}
+          />
         </div>
         <div className="space-y-6">
           <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
