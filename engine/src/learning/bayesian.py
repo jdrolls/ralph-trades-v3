@@ -233,6 +233,10 @@ class BayesianParamOptimizer:
     # Keep best 20 + most recent 80 = 100 max points for save.
     PRUNE_THRESHOLD = 100
 
+    # skopt default model_queue_size=None keeps every fitted GP. EI/LCB ask() uses
+    # models[-1] only, so a queue of 1 is semantically identical for acquisition.
+    MODEL_QUEUE_SIZE = 1
+
     # Minimum improvement to continue (prevents endless refinement)
     MIN_IMPROVEMENT_THRESHOLD = 0.01
 
@@ -299,20 +303,8 @@ class BayesianParamOptimizer:
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
 
-        # V3.11: Use UCB/LCB for more exploration vs EI for exploitation
-        # LCB = Lower Confidence Bound (equivalent to UCB when minimizing)
-        # kappa controls exploration: higher = more exploration
-        # kappa=2.576 corresponds to 99% confidence interval
-        acq_func = "LCB" if use_ucb_acquisition else "EI"
-
-        self.optimizer = Optimizer(
-            dimensions=self.space,
-            base_estimator="GP",
-            acq_func=acq_func,
-            acq_func_kwargs={"kappa": ucb_kappa} if use_ucb_acquisition else None,
-            n_initial_points=10,
-            random_state=self.seed,
-        )
+        self.optimizer = self._make_skopt_optimizer(n_initial_points=10)
+        self._checkpoint_dirty = True
 
         self.observation_count = 0
         self.best_score: Optional[float] = None
@@ -322,6 +314,27 @@ class BayesianParamOptimizer:
         self._cooldown_until: Optional[datetime] = None
         log.debug("optimizer_seed", seed=self.seed, strategy=strategy_type_id,
                   instrument=instrument_id, worker=worker_id)
+
+    def _apply_model_queue_bound(self) -> bool:
+        """Cap retained GPs on a loaded/saved Optimizer. Return True if trimmed."""
+        optimizer = getattr(self, "optimizer", None)
+        if optimizer is None:
+            return False
+        if hasattr(optimizer, "max_model_queue_size"):
+            optimizer.max_model_queue_size = self.MODEL_QUEUE_SIZE
+        models = getattr(optimizer, "models", None)
+        if not models or len(models) <= self.MODEL_QUEUE_SIZE:
+            return False
+        optimizer.models = models[-self.MODEL_QUEUE_SIZE:]
+        self._checkpoint_dirty = True
+        return True
+
+    @property
+    def needs_checkpoint(self) -> bool:
+        return bool(self._checkpoint_dirty)
+
+    def mark_checkpointed(self) -> None:
+        self._checkpoint_dirty = False
 
     # V3.15.1: Target dollar ranges for tick-scaled parameters
     TP_TARGET_MIN_USD = TP_TARGET_MIN_USD
@@ -505,6 +518,7 @@ class BayesianParamOptimizer:
 
         # skopt minimizes, so negate the score
         self.optimizer.tell(point, -score)
+        self._checkpoint_dirty = True
         self.observation_count += 1
 
         # Track best (skip improvement tracking for reconciliation —
@@ -568,6 +582,7 @@ class BayesianParamOptimizer:
         new_optimizer = self._make_skopt_optimizer(n_initial_points=0)
         new_optimizer.tell(Xi_pruned, yi_pruned)
         self.optimizer = new_optimizer
+        self._checkpoint_dirty = True
 
         log.info(
             "optimizer_pruned",
@@ -587,6 +602,7 @@ class BayesianParamOptimizer:
             acq_func_kwargs={"kappa": self.ucb_kappa} if self.use_ucb_acquisition else None,
             n_initial_points=n_initial_points,
             random_state=self.seed,
+            model_queue_size=self.MODEL_QUEUE_SIZE,
         )
 
     def _rebuild_optimizer_from_observations(self, xi: list, yi: list) -> None:
@@ -595,6 +611,7 @@ class BayesianParamOptimizer:
         if xi:
             new_optimizer.tell(xi, yi)
         self.optimizer = new_optimizer
+        self._checkpoint_dirty = True
         self.observation_count = len(xi)
         if yi:
             best_idx = min(range(len(yi)), key=lambda i: yi[i])
@@ -663,6 +680,7 @@ class BayesianParamOptimizer:
         V5.1.4: Prunes history before serializing to cap pickle size.
         """
         self._prune_optimizer()
+        self._apply_model_queue_bound()
 
         state = {
             "optimizer": self.optimizer,
@@ -729,12 +747,15 @@ class BayesianParamOptimizer:
             self.record(params, -float(yi), reconciliation=True)
             known.add(canonical)
             merged += 1
+        if merged > 0:
+            self._checkpoint_dirty = True
         return merged
 
     def _restore_exact_optimizer(self, state: dict, saved_optimizer) -> None:
         """Restore a pickled optimizer whose ordered space matches the live one."""
         self.seed = state.get("seed", self.seed)
         self.optimizer = saved_optimizer
+        trimmed = self._apply_model_queue_bound()
         self.observation_count = state["observation_count"]
         self.best_score = state["best_score"]
         self.best_params = state["best_params"]
@@ -793,6 +814,8 @@ class BayesianParamOptimizer:
             observation_count=self.observation_count,
             timeframe_exploration=self.enable_timeframe_exploration,
         )
+        if not trimmed:
+            self._checkpoint_dirty = False
 
     def load_state(self, state_bytes: bytes):
         """Load optimizer state from database."""

@@ -2433,7 +2433,11 @@ class RalphEngine:
         V5.1: Each key saved in its own session to prevent deadlock cascades.
         """
         saved_count = 0
+        skipped_count = 0
         for key, optimizer in self.optimizer_cache.cache.items():
+            if not optimizer.needs_checkpoint:
+                skipped_count += 1
+                continue
             strategy_type_id, instrument_id, regime_id = key
             try:
                 compatibility_key = self._optimizer_compatibility_key(instrument_id)
@@ -2472,6 +2476,7 @@ class RalphEngine:
                             if updated == 1:
                                 db.commit()
                                 self.optimizer_state_versions[key] = new_version
+                                optimizer.mark_checkpointed()
                                 saved_count += 1
                                 break
                             db.rollback()
@@ -2487,6 +2492,7 @@ class RalphEngine:
                             ))
                             db.commit()
                             self.optimizer_state_versions[key] = 1
+                            optimizer.mark_checkpointed()
                             saved_count += 1
                             break
                         except Exception:
@@ -2497,7 +2503,7 @@ class RalphEngine:
             except Exception as e:
                 log.warning("optimizer_save_failed", key=key, error=str(e))
 
-        log.info("optimizer_states_saved", count=saved_count)
+        log.info("optimizer_states_saved", count=saved_count, skipped=skipped_count)
 
     def count_trials(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
