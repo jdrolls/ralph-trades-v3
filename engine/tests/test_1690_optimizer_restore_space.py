@@ -116,6 +116,23 @@ def test_objective_identity_mismatch_rejects_checkpoint():
     assert list(getattr(restored.optimizer, "Xi", []) or []) == []
 
 
+def test_legacy_pickle_without_identities_restores_matching_space():
+    """Pre-#1690 rows have no identity keys; do not wipe them on first deploy."""
+    schema = {"period": {"type": "int", "min": 5, "max": 50}}
+    original = _optimizer(schema)
+    original.record({"period": 10}, 25.0)
+    payload = pickle.loads(original.save_state())
+    payload.pop("dataset_hash", None)
+    payload.pop("objective_identity", None)
+
+    restored = _optimizer(schema, objective_identity="production-hash")
+    restored.load_state(pickle.dumps(payload))
+
+    assert restored.observation_count == 1
+    assert restored.best_score == 25.0
+    assert restored.best_params == {"period": 10}
+
+
 def test_identical_space_still_restores():
     schema = {
         "fast_period": {"type": "int", "min": 5, "max": 50},

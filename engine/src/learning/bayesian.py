@@ -144,10 +144,20 @@ def _point_in_space(params: dict, dims) -> bool:
 
 
 def _identities_compatible(saved_state: dict, dataset_hash: str, objective_identity: str) -> bool:
-    """Compare dataset/objective identities. Missing pickle keys default to empty."""
+    """Compare dataset/objective identities when the pickle actually recorded them.
+
+    Pre-#1690 checkpoints have neither key. Those are still space-checked; only a
+    *recorded* identity that disagrees with the live worker is a hard reject.
+    Empty-vs-empty (unit tests) and empty-saved-vs-live-hash (legacy prod rows)
+    are therefore compatible.
+    """
     saved_hash = saved_state.get("dataset_hash") or ""
     saved_objective = saved_state.get("objective_identity") or ""
-    return saved_hash == (dataset_hash or "") and saved_objective == (objective_identity or "")
+    if saved_hash and saved_hash != (dataset_hash or ""):
+        return False
+    if saved_objective and saved_objective != (objective_identity or ""):
+        return False
+    return True
 
 
 def _space_delta(saved, current) -> str:
@@ -832,6 +842,16 @@ class BayesianParamOptimizer:
                     level="info",
                 )
                 self._rebuild_optimizer_from_observations(xi, yi)
+            else:
+                self._space_mismatch_log(
+                    "bayesian_space_mismatch",
+                    reason="reordered_space",
+                    state=state,
+                    saved_optimizer=saved_optimizer,
+                    action="starting_fresh",
+                    migrated=0,
+                    dropped=dropped,
+                )
             return
 
         action = "migrating" if xi else "starting_fresh"
