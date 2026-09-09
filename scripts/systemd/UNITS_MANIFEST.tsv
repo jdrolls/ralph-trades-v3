@@ -30,6 +30,7 @@ ralph-db-backup.timer	live	daily pg_dump of the small money-path tables, enabled
 ralph-account-snapshot-liveness.timer	live	NT account-snapshot liveness pager, enabled on ralph-live (#1055)
 ralph-dark-follower-liveness.timer	live	connected dark-follower copier liveness pager, enabled on ralph-live (#1057)
 ralph-copier-coverage-reconcile.timer	live	hourly copier-tab coverage + firm-policy reconcile against CopyTrading.xml on nt-windows (#1380)
+ralph-copier-desired-repair.timer	live	30-second desired-state copier detect/repair; apply stays off unless COPIER_DESIRED_REPAIR_APPLY=1 (#1617)
 ralph-nt-addon-parity.timer	live	daily read-only NinjaScript deploy-drift check of nt-windows AddOns against origin/main, 11:30 UTC (#1534)
 ralph-copy-trade-silent.timer	live	daily zero-fill copy-trade follower watchdog, 12:45 UTC (#327, scheduled by #1380)
 ralph-nt-csv-pull.timer	live	direct nt-windows→ralph-live Grid CSV pull for the audit's NT cross-reference, Mon-Fri 14:20/14:50/15:50 MT; second path independent of Syncthing and the Mac (#1560)
