@@ -48,6 +48,7 @@ p >/dev/null <<'SQL'
 INSERT INTO nt_account_snapshots (account_name, cash_value, net_liquidation, observed_at, received_at)
 VALUES
   ('OLD', 10, 10, NOW() - INTERVAL '60 days', NOW() - INTERVAL '60 days'),
+  ('OLD2', 11, 11, NOW() - INTERVAL '50 days', NOW() - INTERVAL '50 days'),
   ('NEW', 20, 20, NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day');
 INSERT INTO nt_tick_heartbeats (instrument, last_tick_utc, received_at)
 VALUES
@@ -61,22 +62,22 @@ expect() { [[ "$1" == "$2" ]] || { echo "FAIL: expected [$2], got [$1]"; exit 1;
 DRY_OUT="$(python3 "$SCRIPT" --dry-run --allow-rth --table both --batch-size 100)"
 echo "$DRY_OUT" | grep -q '^SUMMARY: table=nt_account_snapshots' || { echo "FAIL: missing snapshot SUMMARY"; echo "$DRY_OUT"; exit 1; }
 echo "$DRY_OUT" | grep -q 'status=dry-run' || { echo "FAIL: dry-run status missing"; echo "$DRY_OUT"; exit 1; }
-expect "$(q "SELECT COUNT(*) FROM nt_account_snapshots")" "2"
+expect "$(q "SELECT COUNT(*) FROM nt_account_snapshots")" "3"
 expect "$(q "SELECT COUNT(*) FROM telemetry_archive.nt_account_snapshots")" "0"
 expect "$(q "SELECT COUNT(*) FROM nt_tick_heartbeats")" "2"
 expect "$(q "SELECT COUNT(*) FROM telemetry_archive.nt_tick_heartbeats")" "0"
 
-APPLY_OUT="$(python3 "$SCRIPT" --apply --allow-rth --table both --batch-size 100)"
+# batch-size 1 must loop until the aged set is drained (GLM review #1705).
+APPLY_OUT="$(python3 "$SCRIPT" --apply --allow-rth --table both --batch-size 1 --max-seconds 30)"
 echo "$APPLY_OUT" | grep -q 'status=ok' || { echo "FAIL: apply did not report ok"; echo "$APPLY_OUT"; exit 1; }
 expect "$(q "SELECT COUNT(*) FROM nt_account_snapshots")" "1"
 expect "$(q "SELECT account_name FROM nt_account_snapshots")" "NEW"
-expect "$(q "SELECT COUNT(*) FROM telemetry_archive.nt_account_snapshots")" "1"
-expect "$(q "SELECT account_name FROM telemetry_archive.nt_account_snapshots")" "OLD"
+expect "$(q "SELECT COUNT(*) FROM telemetry_archive.nt_account_snapshots")" "2"
 expect "$(q "SELECT COUNT(*) FROM nt_tick_heartbeats")" "1"
 expect "$(q "SELECT instrument FROM nt_tick_heartbeats")" "ES"
 expect "$(q "SELECT COUNT(*) FROM telemetry_archive.nt_tick_heartbeats")" "1"
-expect "$(q "SELECT COUNT(*) FILTER (WHERE storage_tier='cold') FROM nt_account_snapshots_all")" "1"
-expect "$(q "SELECT COUNT(*) FROM nt_account_snapshots_all")" "2"
+expect "$(q "SELECT COUNT(*) FILTER (WHERE storage_tier='cold') FROM nt_account_snapshots_all")" "2"
+expect "$(q "SELECT COUNT(*) FROM nt_account_snapshots_all")" "3"
 
 # Tamper: put a mismatched archive row for a still-hot aged insert, then apply must abort.
 p >/dev/null <<'SQL'

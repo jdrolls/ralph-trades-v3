@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -27,17 +28,41 @@ TABLES = {
         "hot": "nt_account_snapshots",
         "archive": "telemetry_archive.nt_account_snapshots",
         "cutoff_col": "observed_at",
-        "match_cols": ("account_name", "observed_at", "cash_value"),
+        "columns": (
+            "id",
+            "account_name",
+            "cash_value",
+            "net_liquidation",
+            "realized_pnl",
+            "unrealized_pnl",
+            "buying_power",
+            "observed_at",
+            "received_at",
+        ),
         "default_hot_days": 45,
     },
     "heartbeats": {
         "hot": "nt_tick_heartbeats",
         "archive": "telemetry_archive.nt_tick_heartbeats",
         "cutoff_col": "received_at",
-        "match_cols": ("instrument", "last_tick_utc", "received_at"),
+        "columns": (
+            "id",
+            "instrument",
+            "last_tick_utc",
+            "tick_count",
+            "source",
+            "raw_json",
+            "received_at",
+            "provider",
+        ),
         "default_hot_days": 14,
     },
 }
+
+# One-invocation wall clock so a daily timer can drain more than one 5k batch.
+# Wrapper TimeoutStartSec is 300s; leave headroom for notify/venv.
+DEFAULT_MAX_SECONDS = 200
+DEFAULT_BATCH_SIZE = 20000
 
 NY = ZoneInfo("America/New_York")
 
@@ -108,12 +133,16 @@ def archive_table(
     apply: bool,
     batch_size: int,
     hot_days: int,
+    max_seconds: int = DEFAULT_MAX_SECONDS,
 ) -> dict[str, Any]:
     spec = TABLES[key]
     hot = spec["hot"]
     archive = spec["archive"]
     cutoff_col = spec["cutoff_col"]
-    match_cols = spec["match_cols"]
+    columns = spec["columns"]
+    match_cols = tuple(c for c in columns if c != "id")
+    col_sql = ", ".join(columns)
+    select_sql = ", ".join(f"h.{c}" for c in columns)
     if hot in DENIED_TABLES or archive.split(".")[-1] in DENIED_TABLES:
         raise RuntimeError(f"refusing to archive denied table {hot}")
     if hot == "winner_score_history":
@@ -170,8 +199,8 @@ def archive_table(
 
         cur.execute(
             f"""
-            INSERT INTO {archive}
-            SELECT h.* FROM {hot} h
+            INSERT INTO {archive} ({col_sql})
+            SELECT {select_sql} FROM {hot} h
             JOIN telemetry_archive_batch b ON b.id = h.id
             ON CONFLICT (id) DO NOTHING
             """
@@ -385,9 +414,10 @@ def main(argv: list[str] | None = None) -> int:
         choices=("snapshots", "heartbeats", "both"),
         default="both",
     )
-    parser.add_argument("--batch-size", type=int, default=5000)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--hot-days-snapshots", type=int, default=45)
     parser.add_argument("--hot-days-heartbeats", type=int, default=14)
+    parser.add_argument("--max-seconds", type=int, default=DEFAULT_MAX_SECONDS)
     parser.add_argument("--allow-rth", action="store_true", default=False)
     args = parser.parse_args(argv)
 
@@ -420,22 +450,48 @@ def main(argv: list[str] | None = None) -> int:
         conn.commit()
 
         worst = 0
+        deadline = time.monotonic() + max(1, args.max_seconds)
         for key in keys:
-            result = archive_table(
-                conn,
-                key,
-                apply=apply,
-                batch_size=args.batch_size,
-                hot_days=hot_days[key],
-            )
+            totals = {
+                "table": TABLES[key]["hot"],
+                "mode": "apply" if apply else "dry-run",
+                "candidates": 0,
+                "copied": 0,
+                "deleted": 0,
+                "status": "ok" if apply else "dry-run",
+            }
+            while True:
+                result = archive_table(
+                    conn,
+                    key,
+                    apply=apply,
+                    batch_size=args.batch_size,
+                    hot_days=hot_days[key],
+                )
+                totals["candidates"] += int(result.get("candidates") or 0)
+                totals["copied"] += int(result.get("copied") or 0)
+                totals["deleted"] += int(result.get("deleted") or 0)
+                totals["status"] = result["status"]
+                if result["status"] == "aborted_verify":
+                    worst = 2
+                    break
+                if result["status"] == "error":
+                    worst = max(worst, 1)
+                    break
+                if result["status"] == "skipped_lock":
+                    break
+                # Dry-run proves one batch; apply keeps draining until the
+                # aged set is empty or the wall-clock budget is spent.
+                if not apply:
+                    break
+                if int(result.get("candidates") or 0) < args.batch_size:
+                    break
+                if time.monotonic() >= deadline:
+                    break
             print(
                 "SUMMARY: table={table} mode={mode} candidates={candidates} "
-                "copied={copied} deleted={deleted} status={status}".format(**result)
+                "copied={copied} deleted={deleted} status={status}".format(**totals)
             )
-            if result["status"] == "aborted_verify":
-                worst = 2
-            elif result["status"] == "error":
-                worst = max(worst, 1)
         return worst
     finally:
         conn.close()
