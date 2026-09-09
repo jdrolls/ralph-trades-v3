@@ -17,6 +17,7 @@ from skopt import Optimizer
 from skopt.space import Real, Integer, Categorical
 
 import structlog
+from src.utils.research_provenance import deterministic_seed
 
 log = structlog.get_logger()
 
@@ -121,6 +122,11 @@ class BayesianParamOptimizer:
         tick_value: Optional[float] = None,
         param_overrides: Optional[dict[str, dict[str, int]]] = None,
         sl_floor_ticks: Optional[int] = None,
+        seed: Optional[int] = None,
+        worker_id: str = "0",
+        mode: str = "eval",
+        dataset_hash: str = "",
+        objective_identity: str = "",
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
@@ -143,6 +149,11 @@ class BayesianParamOptimizer:
         self.param_overrides = param_overrides or {}
         # Issue #1336: Per-instrument stop-loss safety floor.
         self.sl_floor_ticks = sl_floor_ticks
+        self.seed = seed if seed is not None else deterministic_seed(
+            strategy_type_id=strategy_type_id, instrument_id=instrument_id,
+            parameters={"regime_id": regime_id, "worker_id": worker_id, "mode": mode},
+            dataset_hash_value=dataset_hash, objective_identity_value=objective_identity,
+        ) % (2**31 - 1)
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
@@ -159,7 +170,7 @@ class BayesianParamOptimizer:
             acq_func=acq_func,
             acq_func_kwargs={"kappa": ucb_kappa} if use_ucb_acquisition else None,
             n_initial_points=10,
-            random_state=42,
+            random_state=self.seed,
         )
 
         self.observation_count = 0
@@ -168,6 +179,8 @@ class BayesianParamOptimizer:
         self.no_improvement_count = 0
         self._exhausted = False
         self._cooldown_until: Optional[datetime] = None
+        log.debug("optimizer_seed", seed=self.seed, strategy=strategy_type_id,
+                  instrument=instrument_id, worker=worker_id)
 
     # V3.15.1: Target dollar ranges for tick-scaled parameters
     TP_TARGET_MIN_USD = TP_TARGET_MIN_USD
@@ -418,7 +431,7 @@ class BayesianParamOptimizer:
             acq_func=acq_func,
             acq_func_kwargs={"kappa": self.ucb_kappa} if self.use_ucb_acquisition else None,
             n_initial_points=0,  # No random points — we have real data
-            random_state=42,
+            random_state=self.seed,
         )
         new_optimizer.tell(Xi_pruned, yi_pruned)
         self.optimizer = new_optimizer
@@ -452,8 +465,26 @@ class BayesianParamOptimizer:
             # V3.14: Save contract size exploration settings
             "enable_contract_size_exploration": self.enable_contract_size_exploration,
             "contract_sizes": self.contract_sizes,
+            "seed": self.seed,
         }
         return pickle.dumps(state)
+
+    def merge_observations(self, remote_state_bytes: bytes) -> int:
+        """Merge missing compatible skopt observations without replacing local work."""
+        state = pickle.loads(remote_state_bytes)
+        remote = state["optimizer"]
+        if len(remote.space.dimensions) != len(self.space):
+            return 0
+        known = {tuple(round(float(v), 12) for v in point) for point in self.optimizer.Xi}
+        merged = 0
+        for point, yi in zip(remote.Xi, remote.yi):
+            canonical = tuple(round(float(v), 12) for v in point)
+            if canonical in known:
+                continue
+            self.record(dict(zip(self.param_names, point)), -float(yi), reconciliation=True)
+            known.add(canonical)
+            merged += 1
+        return merged
 
     def load_state(self, state_bytes: bytes):
         """Load optimizer state from database."""
@@ -474,6 +505,7 @@ class BayesianParamOptimizer:
             )
             return  # Keep the freshly-initialized optimizer from __init__
 
+        self.seed = state.get("seed", self.seed)
         self.optimizer = saved_optimizer
         self.observation_count = state["observation_count"]
         self.best_score = state["best_score"]
@@ -582,6 +614,11 @@ class OptimizerCache:
         parameter_schema: dict,
         saved_state: Optional[bytes] = None,
         tick_value: Optional[float] = None,
+        seed: Optional[int] = None,
+        worker_id: str = "0",
+        mode: str = "eval",
+        dataset_hash: str = "",
+        objective_identity: str = "",
     ) -> BayesianParamOptimizer:
         """
         Get an optimizer from cache or create a new one.
@@ -622,6 +659,8 @@ class OptimizerCache:
             tick_value=tick_value,
             param_overrides=param_overrides,
             sl_floor_ticks=sl_floor_ticks,
+            seed=seed, worker_id=worker_id, mode=mode,
+            dataset_hash=dataset_hash, objective_identity=objective_identity,
         )
 
         if saved_state:

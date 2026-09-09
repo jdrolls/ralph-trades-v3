@@ -34,6 +34,7 @@ import pytest
 
 import src.main as main_mod
 from src.core.session_metrics import calculate_session_metrics
+from src.learning.trial_claims import ClaimOutcome
 from src.main import RalphEngine
 
 
@@ -117,9 +118,17 @@ def _engine(df_1m, df_15m=None, **settings_overrides):
     eng.settings = _fake_settings(**settings_overrides)
     eng.data_loader = _FakeLoader(df_1m, df_15m)
     eng.missing_data_blacklist = {}
+    eng.mode = "eval"
     eng._wfv_total = 0
     eng._wfv_error_rejects = 0
     eng._wfv_alarm_fired = False
+    # #1689: the run loop claims trials in the DB; these tests stub every DB
+    # collaborator, so coordinate no-ops instead of touching a real database.
+    eng.trial_claim_manager = types.SimpleNamespace(
+        claim=lambda *args, **kwargs: ClaimOutcome.WON,
+        complete=lambda *args, **kwargs: True,
+        release=lambda *args, **kwargs: True,
+    )
     return eng
 
 
@@ -355,6 +364,17 @@ def test_run_loop_persists_retained_calendar_for_a_robust_empty_result(monkeypat
     eng.instruments = [INST]
     eng.strategy_types = [{"id": ST["id"], "parameter_schema": {}}]
     eng.missing_data_blacklist = {}
+    eng.mode = "eval"
+    # #1689: the claim step derives the trial identity from dataset provenance.
+    eng.data_loader = types.SimpleNamespace(
+        get_dataset_provenance=lambda *args, **kwargs: {"dataset_hash": "d" * 64}
+    )
+    # #1689: the run loop claims trials in the DB; stub coordination no-ops.
+    eng.trial_claim_manager = types.SimpleNamespace(
+        claim=lambda *args, **kwargs: ClaimOutcome.WON,
+        complete=lambda *args, **kwargs: True,
+        release=lambda *args, **kwargs: True,
+    )
     eng.shutdown_event = None
     eng.worker_id = "test-worker"
     eng.runs_this_session = 0

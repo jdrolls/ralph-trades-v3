@@ -104,6 +104,7 @@ from src.database.models import (
     Regime,
     GlobalStat,
 )
+from src.learning.trial_claims import ClaimOutcome, TrialClaimManager
 
 
 settings = get_settings()
@@ -281,6 +282,14 @@ class RalphEngine:
         self.optimizer_saved_states: OrderedDict[
             tuple[str, str, int], Optional[bytes]
         ] = OrderedDict()
+        self.optimizer_state_versions: dict[tuple[str, str, int], int] = {}
+        self.trial_claim_manager = TrialClaimManager(self.mode)
+        self.claims_won = 0
+        self.claims_busy = 0
+        self.claims_completed_elsewhere = 0
+        self.claims_reclaimed = 0
+        self.trials_completed = 0
+        self.total_claim_attempts = 0
 
         # Missing data blacklist (instrument_id -> valid_after_datetime)
         self.missing_data_blacklist: dict[str, datetime] = {}
@@ -331,6 +340,16 @@ class RalphEngine:
         except Exception:
             return True
 
+    def _trial_coordination_metrics(self) -> dict[str, float]:
+        elapsed = max((datetime.now() - self.start_time).total_seconds(), 0.0)
+        return {
+            "duplicate_work_fraction": (
+                (self.claims_busy + self.claims_completed_elsewhere) / self.total_claim_attempts
+                if self.total_claim_attempts else 0.0
+            ),
+            "unique_valid_trials_per_sec": self.trials_completed / elapsed if elapsed else 0.0,
+        }
+
     def update_status(self, task: str):
         """Update current task in status.json."""
         try:
@@ -348,6 +367,7 @@ class RalphEngine:
 
             current_data["current_task"] = task
             current_data["last_update"] = datetime.now().isoformat()
+            current_data.update(self._trial_coordination_metrics())
 
             with open(status_path, "w") as f:
                 json.dump(current_data, f)
@@ -481,7 +501,7 @@ class RalphEngine:
             compatibility_key = self._optimizer_compatibility_key(instrument_id)
             with get_db() as db:
                 saved_state = (
-                    db.query(OptimizerState.model_pickle)
+                    db.query(OptimizerState.model_pickle, OptimizerState.version)
                     .filter(
                         OptimizerState.strategy_type_id == strategy_type_id,
                         OptimizerState.instrument_id == instrument_id,
@@ -490,7 +510,7 @@ class RalphEngine:
                         OptimizerState.compatibility_key == compatibility_key,
                     )
                     .order_by(OptimizerState.last_updated.desc())
-                    .scalar()
+                    .first()
                 )
         except Exception as exc:
             # A read-side DB blip must not abort a fresh discovery cell — the
@@ -506,7 +526,9 @@ class RalphEngine:
             )
             return None
 
+        saved_state, version = (saved_state or None, 0) if saved_state is None else (saved_state[0], saved_state[1])
         self.optimizer_saved_states[optimizer_key] = saved_state
+        self.optimizer_state_versions[optimizer_key] = version
         if len(self.optimizer_saved_states) > 256:
             self.optimizer_saved_states.popitem(last=False)
 
@@ -749,6 +771,20 @@ class RalphEngine:
         if row is None:
             return None
         return float(row[0] or 0.0)
+
+    def _complete_trial_claim(self, trial_identity_value: Optional[str], regime_id: int,
+                              run_id: str, acquired: bool) -> None:
+        if not acquired or not trial_identity_value:
+            return
+        try:
+            completed = self.trial_claim_manager.complete(
+                trial_identity_value, regime_id, self.mode,
+                f"{self.mode}-{self.worker_id}", run_id,
+            )
+            if completed:
+                self.trials_completed += 1
+        except Exception as exc:
+            log.warning("trial_claim_complete_failed", error=str(exc), trial_identity=trial_identity_value)
 
     def _trial_identity(
         self, strategy_type_id: str, instrument_id: str, params: dict,
@@ -2399,65 +2435,65 @@ class RalphEngine:
         saved_count = 0
         for key, optimizer in self.optimizer_cache.cache.items():
             strategy_type_id, instrument_id, regime_id = key
-
             try:
-                state_bytes = optimizer.save_state()
-
-                # Convert numpy types to native Python for JSON serialization
-                safe_best_params = (
-                    convert_numpy_types(optimizer.best_params)
-                    if optimizer.best_params
-                    else None
-                )
-                safe_best_score = (
-                    float(optimizer.best_score)
-                    if optimizer.best_score is not None
-                    else None
-                )
-
-                # V5.1: Use separate session per key to isolate deadlocks
-                with get_db() as db:
-                    compatibility_key = self._optimizer_compatibility_key(instrument_id)
-                    existing = (
-                        db.query(OptimizerState)
-                        .filter(
+                compatibility_key = self._optimizer_compatibility_key(instrument_id)
+                safe_best_params = convert_numpy_types(optimizer.best_params) if optimizer.best_params else None
+                safe_best_score = float(optimizer.best_score) if optimizer.best_score is not None else None
+                seen_version = self.optimizer_state_versions.get(key, 0)
+                for _attempt in range(3):
+                    state_bytes = optimizer.save_state()
+                    with get_db() as db:
+                        existing = db.query(OptimizerState).filter(
                             OptimizerState.strategy_type_id == strategy_type_id,
                             OptimizerState.instrument_id == instrument_id,
                             OptimizerState.regime_id == regime_id,
                             OptimizerState.mode == self.mode,
-                        )
-                        .first()
-                    )
-
-                    if existing:
-                        # Existing rows may be legacy/incompatible.  The
-                        # optimizer object in this process is already fresh,
-                        # so replace the checkpoint and stamp its new identity
-                        # rather than violating the legacy unique cell key.
-                        existing.compatibility_key = compatibility_key
-                        existing.model_pickle = state_bytes
-                        existing.observation_count = optimizer.observation_count
-                        existing.best_score = safe_best_score
-                        existing.best_params = safe_best_params
-                        existing.exhausted = optimizer.is_exhausted
-                        existing.last_updated = datetime.now()
-                    else:
-                        new_state = OptimizerState(
-                            strategy_type_id=strategy_type_id,
-                            instrument_id=instrument_id,
-                            regime_id=regime_id,
-                            mode=self.mode,
-                            compatibility_key=compatibility_key,
-                            model_pickle=state_bytes,
-                            observation_count=optimizer.observation_count,
-                            best_score=safe_best_score,
-                            best_params=safe_best_params,
-                            exhausted=optimizer.is_exhausted,
-                        )
-                        db.add(new_state)
-
-                    db.commit()
-                    saved_count += 1
+                        ).first()
+                        if existing and existing.compatibility_key == compatibility_key and existing.version > seen_version:
+                            merged = optimizer.merge_observations(existing.model_pickle)
+                            log.info("optimizer_state_merged", key=key, count=merged)
+                            state_bytes = optimizer.save_state()
+                            seen_version = existing.version
+                        elif existing and existing.compatibility_key != compatibility_key:
+                            # Dataset/objective identities are not comparable; replace wholesale.
+                            seen_version = existing.version
+                        if existing:
+                            new_version = max(existing.version, seen_version) + 1
+                            updated = db.query(OptimizerState).filter(
+                                OptimizerState.id == existing.id,
+                                OptimizerState.version == seen_version,
+                            ).update({
+                                "model_pickle": state_bytes, "observation_count": optimizer.observation_count,
+                                "best_score": safe_best_score, "best_params": safe_best_params,
+                                "exhausted": optimizer.is_exhausted, "compatibility_key": compatibility_key,
+                                "last_worker_id": f"{self.mode}-{self.worker_id}", "seed": optimizer.seed,
+                                "version": new_version, "last_updated": datetime.now(),
+                            })
+                            if updated == 1:
+                                db.commit()
+                                self.optimizer_state_versions[key] = new_version
+                                saved_count += 1
+                                break
+                            db.rollback()
+                            continue
+                        try:
+                            db.add(OptimizerState(
+                                strategy_type_id=strategy_type_id, instrument_id=instrument_id,
+                                regime_id=regime_id, mode=self.mode, compatibility_key=compatibility_key,
+                                model_pickle=state_bytes, observation_count=optimizer.observation_count,
+                                best_score=safe_best_score, best_params=safe_best_params,
+                                exhausted=optimizer.is_exhausted, version=1,
+                                last_worker_id=f"{self.mode}-{self.worker_id}", seed=optimizer.seed,
+                            ))
+                            db.commit()
+                            self.optimizer_state_versions[key] = 1
+                            saved_count += 1
+                            break
+                        except Exception:
+                            db.rollback()
+                            continue
+                else:
+                    log.warning("optimizer_state_publish_conflict", key=key)
             except Exception as e:
                 log.warning("optimizer_save_failed", key=key, error=str(e))
 
@@ -2569,6 +2605,8 @@ class RalphEngine:
                 break
 
             try:
+                trial_identity_value = None
+                claim_acquired = False
                 # 0. Check status file
                 if not self.check_status():
                     self.update_status("Paused")
@@ -2630,6 +2668,16 @@ class RalphEngine:
                     parameter_schema=strategy_type["parameter_schema"],
                     saved_state=saved_state,
                     tick_value=instrument.get("tick_value"),
+                    seed=deterministic_seed(
+                        strategy_type_id=strategy_type_id,
+                        instrument_id=instrument["id"],
+                        parameters={"regime_id": regime_id, "worker_id": f"{self.mode}-{self.worker_id}", "mode": self.mode},
+                        dataset_hash_value=self.data_loader.get_dataset_provenance(instrument["id"]).get("dataset_hash", ""),
+                        objective_identity_value=getattr(self, "_research_objective_identity", "legacy-objective"),
+                    ) % (2**31 - 1),
+                    worker_id=f"{self.mode}-{self.worker_id}", mode=self.mode,
+                    dataset_hash=self.data_loader.get_dataset_provenance(instrument["id"]).get("dataset_hash", ""),
+                    objective_identity=getattr(self, "_research_objective_identity", "legacy-objective"),
                 )
 
                 # 5. Check if space exhausted
@@ -2657,6 +2705,48 @@ class RalphEngine:
                     optimizer.record(params, dup_score, reconciliation=True)
                     log.debug("duplicate_reconciled", strategy=strategy_type_id, score=dup_score)
                     continue
+
+                dataset_hash_value = self.data_loader.get_dataset_provenance(instrument["id"])["dataset_hash"]
+                trial_identity_value = self._trial_identity(
+                    strategy_type_id, instrument["id"], params, regime_id, dataset_hash_value
+                )
+                try:
+                    self.total_claim_attempts += 1
+                    outcome = self.trial_claim_manager.claim(
+                        trial_identity_value, strategy_type_id, instrument["id"], regime_id,
+                        f"{self.mode}-{self.worker_id}",
+                        self.settings.ralph_trial_lease_minutes * 60,
+                    )
+                    if outcome == ClaimOutcome.BUSY:
+                        reconciled = self.check_duplicate(strategy_type_id, instrument["id"], params, regime_id)
+                        if reconciled is not None:
+                            self.claims_completed_elsewhere += 1
+                            optimizer.record(params, reconciled, reconciliation=True)
+                            log.info("trial_already_completed", trial_identity=trial_identity_value)
+                        else:
+                            self.claims_busy += 1
+                        log.debug("trial_claim_busy", trial_identity=trial_identity_value)
+                        continue
+                    if outcome == ClaimOutcome.COMPLETED:
+                        self.claims_completed_elsewhere += 1
+                        reconciled = self.check_duplicate(strategy_type_id, instrument["id"], params, regime_id)
+                        if reconciled is not None:
+                            optimizer.record(params, reconciled, reconciliation=True)
+                            log.info("trial_already_completed", trial_identity=trial_identity_value)
+                        continue
+                    if outcome == ClaimOutcome.RECLAIMED:
+                        self.claims_reclaimed += 1
+                        reconciled = self.check_duplicate(strategy_type_id, instrument["id"], params, regime_id)
+                        if reconciled is not None:
+                            optimizer.record(params, reconciled, reconciliation=True)
+                            log.info("trial_reclaimed_with_existing_run", trial_identity=trial_identity_value)
+                            continue
+                    else:
+                        self.claims_won += 1
+                    claim_acquired = True
+                except Exception as exc:
+                    # Coordination is an optimization; duplicate checking remains the correctness backstop.
+                    log.warning("trial_claim_failed", error=str(exc), trial_identity=trial_identity_value)
 
                 # C2/#828: Exclude the WFV holdout from the optimizer's objective.
                 # Compute the train/holdout boundary once and truncate every
@@ -2728,7 +2818,7 @@ class RalphEngine:
                             "random_seed": result.get("random_seed") if result else None,
                         }
                         log.debug("empty_result_saved", strategy=strategy_type["id"])
-                        self.save_run(
+                        run_id = self.save_run(
                             strategy_type=strategy_type,
                             instrument=instrument,
                             params=params,
@@ -2738,6 +2828,8 @@ class RalphEngine:
                             failure_reason="No trades generated",
                             execution_time_ms=execution_time_ms,
                         )
+                        self._complete_trial_claim(trial_identity_value, regime_id, run_id, claim_acquired)
+                        claim_acquired = False
                         # Still update optimizer with zero score
                         optimizer.record(params, 0.0)
                         self.bandit.update(
@@ -2814,7 +2906,7 @@ class RalphEngine:
                                     "robust_empty_result_saved",
                                     strategy=strategy_type["id"],
                                 )
-                                self.save_run(
+                                run_id = self.save_run(
                                     strategy_type=strategy_type,
                                     instrument=instrument,
                                     params=params,
@@ -2824,6 +2916,8 @@ class RalphEngine:
                                     failure_reason="No trades in robust backtest",
                                     execution_time_ms=execution_time_ms,
                                 )
+                                self._complete_trial_claim(trial_identity_value, regime_id, run_id, claim_acquired)
+                                claim_acquired = False
                                 optimizer.record(params, 0.0)
                                 self.bandit.update(
                                     strategy_type_id, instrument["id"], regime_id, False
@@ -2903,7 +2997,7 @@ class RalphEngine:
                             log.debug(
                                 "empty_result_saved", strategy=strategy_type["id"]
                             )
-                            self.save_run(
+                            run_id = self.save_run(
                                 strategy_type=strategy_type,
                                 instrument=instrument,
                                 params=params,
@@ -2913,6 +3007,8 @@ class RalphEngine:
                                 failure_reason="No trades generated",
                                 execution_time_ms=execution_time_ms,
                             )
+                            self._complete_trial_claim(trial_identity_value, regime_id, run_id, claim_acquired)
+                            claim_acquired = False
                             optimizer.record(params, 0.0)
                             self.bandit.update(
                                 strategy_type_id, instrument["id"], regime_id, False
@@ -3180,6 +3276,8 @@ class RalphEngine:
                     failure_reason=failure_reason,
                     execution_time_ms=execution_time_ms,
                 )
+                self._complete_trial_claim(trial_identity_value, regime_id, run_id, claim_acquired)
+                claim_acquired = False
 
                 # 11. Update learning systems
                 # V3.4: Use the new optimization_score (DSR-adjusted weighted phase scores)
@@ -3229,6 +3327,10 @@ class RalphEngine:
                 if self.runs_since_checkpoint >= self.checkpoint_interval:
                     try:
                         self.save_optimizer_states()
+                        log.info(
+                            "trial_coordination_metrics",
+                            **self._trial_coordination_metrics(),
+                        )
                     except Exception as e:
                         log.warning("checkpoint_save_error", error=str(e), worker_id=self.worker_id)
                     self.runs_since_checkpoint = 0
@@ -3370,6 +3472,14 @@ class RalphEngine:
                 )
                 raise
             except Exception as e:
+                if claim_acquired and trial_identity_value:
+                    try:
+                        self.trial_claim_manager.release(
+                            trial_identity_value, regime_id, self.mode,
+                            f"{self.mode}-{self.worker_id}",
+                        )
+                    except Exception as release_exc:
+                        log.warning("trial_claim_release_failed", error=str(release_exc))
                 log.error("loop_error", error=str(e), worker_id=self.worker_id)
                 await asyncio.sleep(1)
 
