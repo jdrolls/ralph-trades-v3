@@ -102,11 +102,17 @@ log() {
 send_telegram() {
     local msg="$1"
     local sev="${2:-CRITICAL}"
+    # Issue #1781: lifecycle traffic must not be counted as an unresolved
+    # failure by R1/R2, so non-failure callers classify themselves. Default is
+    # 'actionable' (on the helper, gotcha #105) so every failure site — which
+    # must keep paging — needs no change.
+    local outcome="${3:-actionable}"
     if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
         if ! TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_CHAT_ID="$TELEGRAM_CHAT_ID" \
             "$SCRIPT_DIR/notify.sh" \
             --type weekend_winner_refresh_alert --subject winner_refresh --severity "$sev" \
             --source scripts/weekend_winner_refresh.sh --message "$msg" \
+            --outcome "$outcome" \
             --parse-mode HTML --timeout 30; then
             log "ERROR: Telegram delivery failed; notification not delivered"
             return 1
@@ -486,7 +492,7 @@ if (( EXCLUDED_WINNERS * 100 > MAX_EXCLUDED_PCT * COHORT_WINNERS_TOTAL )); then
 fi
 
 log "Weekend Winner Refresh — cache preflight passed; instruments covered ${COHORT_COVERED} of ${COHORT_TOTAL}; surviving cohort: $SURVIVING_CSV"
-send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded)%0ACohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ATargeting ${REFRESH_TOTAL} of ${COHORT_WINNERS_TOTAL} stale winners. Sequence: stop engine → refresh → restart engine" INFO
+send_telegram "🚀 <b>Weekend Winner Refresh STARTING</b>%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded)%0ACohort: $(html_escape "$SURVIVING_CSV")%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ATargeting ${REFRESH_TOTAL} of ${COHORT_WINNERS_TOTAL} stale winners. Sequence: stop engine → refresh → restart engine" INFO 'lifecycle_start'
 
 ENGINE_STATE=""
 ENGINE_STATE_EXIT=0
@@ -553,7 +559,7 @@ watchdog() {
             fi
             log "Refresh watchdog: processed ${processed}/${total}; rate ${rate} winners/min; ETA ${eta}; last commit ${since_commit}s ago"
             if (( now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS )); then
-                send_telegram "ℹ️ <b>Weekend Refresh heartbeat</b>%0AProcessed ${processed}/${total}; ${rate} winners/min; ETA ${eta}." INFO || true
+                send_telegram "ℹ️ <b>Weekend Refresh heartbeat</b>%0AProcessed ${processed}/${total}; ${rate} winners/min; ETA ${eta}." INFO 'lifecycle_progress' || true
                 last_heartbeat="$now"
             fi
             # since_commit is -1 until the run's FIRST winner commits. Falling back to elapsed
@@ -679,5 +685,5 @@ printf '{"run_id":"%s","completed_at":"%s","coverage":"%s","instruments_covered"
     "$RUN_ID" "$(timestamp)" "$COVERAGE_OUTCOME" "$COHORT_COVERED" "$COHORT_TOTAL" "$REFRESHED_WINNERS" \
     >"$COMPLETION_MARKER" 2>>"$WORK_LOG" || touch "$COMPLETION_MARKER"
 log "Weekend winner refresh finished ${COVERAGE_OUTCOME} coverage in ${REFRESH_MIN}m: instruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${COHORT_EXCLUDED} excluded), winners refreshed ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population); coverage recorded in ${COVERAGE_LEDGER} under run ${RUN_ID}"
-send_telegram "${COMPLETION_HEADLINE}%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded) in ${REFRESH_MIN}m%0AWinners refreshed: ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population)%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ACoverage ledger: ${COVERAGE_LEDGER} run ${RUN_ID}. Engine restart follows." "$COMPLETION_SEVERITY"
+send_telegram "${COMPLETION_HEADLINE}%0AInstruments covered ${COHORT_COVERED} of ${COHORT_TOTAL} (${EXCLUDED_PCT}% excluded) in ${REFRESH_MIN}m%0AWinners refreshed: ${REFRESHED_WINNERS} of ${REFRESH_TOTAL} targeted (${COHORT_WINNERS_TOTAL} stale in full population)%0AExcluded: $(html_escape "$EXCLUDED_SUMMARY")%0ACoverage ledger: ${COVERAGE_LEDGER} run ${RUN_ID}. Engine restart follows." "$COMPLETION_SEVERITY" 'lifecycle_success'
 exit 0

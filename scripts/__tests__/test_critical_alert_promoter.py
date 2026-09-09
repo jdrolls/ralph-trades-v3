@@ -8,7 +8,13 @@ What these prove, in the order the issue's acceptance criteria list them:
   * **#1311 precedence** — an existing repeat-alert issue produces a comment
     and ZERO new issues, and a second run stays silent,
   * `--limit` enforcement,
-  * idempotency: a second run over the same data files nothing.
+  * idempotency: a second run over the same data files nothing,
+  * **#1781 outcome selection** — lifecycle-only keys, later resolutions,
+    relapses, and legacy drops classify at read time; only actionable fires
+    count and file,
+  * **#1781 incident aggregation** — correlated bursts file one
+    `[alert-incident]` issue carrying the full subject list; absorbed keys
+    never double-file and a rerun is idempotent.
 
 No Postgres and no `gh`: the DB is a fake cursor and GitHubClient is replaced
 wholesale. The window assertions are honest because the bounds are computed in
@@ -18,6 +24,8 @@ mirrors.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -29,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import critical_alert_promoter as cap  # noqa: E402
+import alert_outcome  # noqa: E402
 
 
 NOW = datetime(2026, 7, 28, 9, 15, 0, tzinfo=timezone.utc)
@@ -65,14 +74,20 @@ class FakeConn:
     """Evaluates the selection predicate over in-memory `alert_fires` rows.
 
     Rows are dicts: alert_type, subject_id, fired_at, delivered, source,
-    delivery_action. `acked` is the set of (alert_type, subject_id) keys with
+    delivery_action, and optionally `outcome` (None = legacy row classified at
+    read time). Classification goes through
+    `alert_outcome.classify_legacy` — the module's own executable spec of
+    `outcome_sql`, so the fake cannot drift from the real semantics (#1781).
+    `rejection_events` feeds that derivation for legacy NULL-outcome rows.
+    `acked` is the set of (alert_type, subject_id) keys with
     `alert_dedup.ack_at` set.
     """
 
-    def __init__(self, rows=None, acked=None, ack_table=True):
+    def __init__(self, rows=None, acked=None, ack_table=True, rejection_events=None):
         self.rows = list(rows or [])
         self.acked = set(acked or ())
         self.ack_table = ack_table
+        self.rejection_events = list(rejection_events or ())
         self.executed = []
         self._result = []
 
@@ -81,6 +96,56 @@ class FakeConn:
 
     def close(self):
         pass
+
+    def row_outcome(self, row):
+        """COALESCE(row.outcome, classify_legacy(...)) — mirrors outcome_sql."""
+        return cap.classify_legacy(
+            row["alert_type"],
+            row.get("delivery_action", "immediate"),
+            row["subject_id"],
+            row["fired_at"],
+            self.rejection_events,
+            stored_outcome=row.get("outcome"),
+        )
+
+    def counts_as_actionable(self, row):
+        """Mirror of cap.actionable_filter_sql("af").
+
+        A STORED outcome escalates unless it is one of the KNOWN non-actionable
+        literals (an unknown future literal escalates — fail-closed); a NULL
+        outcome goes through derivation and escalates only as 'unclassified'.
+        """
+        stored = row.get("outcome")
+        if stored is not None:
+            return stored not in alert_outcome.NON_ACTIONABLE_OUTCOMES
+        return self.row_outcome(row) == alert_outcome.OUTCOME_UNCLASSIFIED
+
+    def _resolution_suppressed(self, alert_type, subject_id):
+        """Python mirror of cap.resolution_suppression_sql("af").
+
+        Deliberately UNBOUNDED by the selection window, exactly like the SQL
+        EXISTS: it scans every row of the key, so a lifecycle_resolved row
+        newer than the window can still suppress — and an actionable fire
+        AFTER the resolution (a relapse) defeats it. No actionable fires ->
+        max() is NULL -> no suppression.
+        """
+        key_rows = [
+            row
+            for row in self.rows
+            if row["alert_type"] == alert_type and row["subject_id"] == subject_id
+        ]
+        actionable_times = [
+            row["fired_at"]
+            for row in key_rows
+            if self.counts_as_actionable(row)
+        ]
+        if not actionable_times:
+            return False
+        last_actionable = max(actionable_times)
+        return any(
+            row.get("outcome") == "lifecycle_resolved" and row["fired_at"] > last_actionable
+            for row in key_rows
+        )
 
     def select_rows(self, params):
         oldest = params["oldest"]
@@ -99,20 +164,30 @@ class FakeConn:
 
         out = []
         for (alert_type, subject_id), members in groups.items():
-            fired = sorted(m["fired_at"] for m in members)
+            # Mirrors SELECTION_SQL's HAVING: only actionable fires count and
+            # a later lifecycle_resolved fire suppresses the key (#1781).
+            actionable = [
+                m for m in members if self.counts_as_actionable(m)
+            ]
+            if not actionable:
+                continue
+            if self._resolution_suppressed(alert_type, subject_id):
+                continue
+            fired = sorted(m["fired_at"] for m in actionable)
             out.append(
                 (
                     alert_type,
                     subject_id,
-                    len(members),
+                    len(actionable),
                     fired[0],
                     fired[-1],
-                    sum(1 for m in members if m.get("delivered")),
-                    sorted({m.get("source", "test") for m in members}),
-                    sorted({m.get("delivery_action", "immediate") for m in members}),
+                    sum(1 for m in actionable if m.get("delivered")),
+                    sorted({m.get("source", "test") for m in actionable}),
+                    sorted({m.get("delivery_action", "immediate") for m in actionable}),
                     fired,
                 )
             )
+        # ORDER BY max actionable fired_at DESC, then actionable count DESC.
         out.sort(key=lambda r: (r[4], r[2]), reverse=True)
         return out
 
@@ -156,6 +231,40 @@ def fire(alert_type="engine-stopped", subject_id="global", *, ago_hours=25, **kw
     }
     row.update(kwargs)
     return row
+
+
+def rejection_event(strategy_id=12, instrument="NQ", *, detected_at,
+                    action_taken="alert_skipped_forward_test",
+                    reason="db_pos=1 nt_pos=0"):
+    """An nt_rejection_events row for the legacy-outcome derivation fixture.
+
+    `detected_at` is a NAIVE datetime (the real column is a TIMESTAMP); the
+    +/-90-minute nearest-match window against fired_at is the classification
+    contract, so fixtures place events just inside it.
+    """
+    return {
+        "event_type": "position_mismatch",
+        "action_taken": action_taken,
+        "reason": reason,
+        "detected_at": detected_at,
+        "strategy_id": strategy_id,
+        "instrument": instrument,
+    }
+
+
+def burst_rows(alert_type="ibkr-disconnected", count=12, *, step_minutes=2,
+               base_ago_hours=30, **kwargs):
+    """N same-type subjects whose first (and only) fires step apart by
+    `step_minutes` — a correlated burst when the steps fit the cluster gap."""
+    return [
+        fire(
+            alert_type,
+            f"strat-{i}:NQ",
+            fired_at=NOW - timedelta(hours=base_ago_hours, minutes=i * step_minutes),
+            **kwargs,
+        )
+        for i in range(count)
+    ]
 
 
 def repeat_issue(number, alert_type, subject_id):
@@ -222,6 +331,38 @@ class SelectionWindowTests(unittest.TestCase):
             cap.SELECTION_SQL,
         )
 
+    def test_sql_aggregates_carry_the_actionable_filter(self):
+        """#1781: every aggregate counts ACTIONABLE fires, not severity alone."""
+        actionable = cap.actionable_filter_sql("af")
+        # The outcome classification is embedded verbatim — outcome_sql's
+        # literal string (with its nt_rejection_events join) must appear.
+        self.assertIn(cap.outcome_sql("af"), cap.SELECTION_SQL)
+        self.assertIn(actionable, cap.SELECTION_SQL)
+        for fragment in (
+            f"count(*) FILTER (WHERE {actionable})",
+            f"min(af.fired_at) FILTER (WHERE {actionable})",
+            f"max(af.fired_at) FILTER (WHERE {actionable})",
+            f"count(*) FILTER (WHERE af.delivered AND {actionable})",
+            f"array_agg(DISTINCT af.source) FILTER (WHERE {actionable})",
+            f"array_agg(DISTINCT af.delivery_action) FILTER (WHERE {actionable})",
+            f"array_agg(af.fired_at ORDER BY af.fired_at) FILTER (WHERE {actionable})",
+        ):
+            self.assertIn(fragment, cap.SELECTION_SQL)
+        # 7 aggregates + HAVING + 2 ORDER BY terms = 10 embeddings.
+        self.assertEqual(cap.SELECTION_SQL.count("FILTER (WHERE"), 10)
+
+    def test_sql_having_resolution_suppression_and_ordering(self):
+        """#1781: >=1 actionable fire, not resolution-suppressed, newest first."""
+        actionable = cap.actionable_filter_sql("af")
+        suppression = cap.resolution_suppression_sql("af")
+        self.assertIn(suppression, cap.SELECTION_SQL)
+        self.assertIn(f"HAVING count(*) FILTER (WHERE {actionable}) >= 1", cap.SELECTION_SQL)
+        self.assertIn(f"AND NOT {suppression}", cap.SELECTION_SQL)
+        self.assertIn(
+            f"ORDER BY max(af.fired_at) FILTER (WHERE {actionable}) DESC", cap.SELECTION_SQL
+        )
+        self.assertIn(f"count(*) FILTER (WHERE {actionable}) DESC", cap.SELECTION_SQL)
+
     def test_computed_bounds_reach_the_query_as_parameters(self):
         conn = FakeConn(rows=[fire(ago_hours=25)])
         cap.fetch_candidates(conn, oldest=self.oldest, newest=self.newest)
@@ -241,6 +382,324 @@ class SelectionWindowTests(unittest.TestCase):
         summary = cap.run(conn, github, now=NOW, limit=10)
         self.assertEqual(summary.candidates, 1)
         self.assertEqual([c["title"] for c in github.created][0].split()[1], "in-window")
+
+
+# ─── Outcome-aware selection (#1781) ───────────────────────────────────────
+
+
+class OutcomeSelectionTests(unittest.TestCase):
+    """Selection counts actionable fires, not severity alone (#1781).
+
+    Legacy rows (outcome NULL) classify through alert_outcome's read-time
+    derivation inside FakeConn; new rows carry an explicit stored outcome.
+    """
+
+    def test_lifecycle_only_key_is_not_selected(self):
+        """STARTING/heartbeat/COMPLETED rows aggregate to zero actionable fires."""
+        rows = [
+            fire("reconcile_mismatch", "12:NQ", ago_hours=31, outcome="lifecycle_start", delivery_action="drop"),
+            fire("reconcile_mismatch", "12:NQ", ago_hours=30, outcome="lifecycle_progress", delivery_action="drop"),
+            fire("reconcile_mismatch", "12:NQ", ago_hours=29, outcome="lifecycle_success", delivery_action="drop"),
+        ]
+        conn = FakeConn(rows=rows)
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(summary.candidates, 0, "lifecycle-only noise must not qualify")
+        self.assertEqual(github.created, [])
+
+    def test_later_resolved_row_suppresses_even_from_outside_the_window(self):
+        """The resolved row is 2h old — inside NO window (newest is 24h ago) —
+        yet it suppresses: the EXISTS is unbounded by the window. Its later
+        RESOLVED event does not extend unresolved age."""
+        rows = [
+            fire("reconcile_mismatch", "7:NQ", ago_hours=30, delivery_action="drop", delivered=False),
+            fire("reconcile_mismatch", "7:NQ", ago_hours=2, outcome="lifecycle_resolved"),
+        ]
+        conn = FakeConn(rows=rows)
+        summary = cap.run(conn, FakeGitHub(), now=NOW, limit=10)
+        self.assertEqual(summary.candidates, 0)
+
+    def test_relapse_after_resolution_files_again(self):
+        """An actionable fire AFTER the resolution defeats the suppression."""
+        rows = [
+            fire("engine-stopped", "global", ago_hours=50, outcome="lifecycle_resolved"),
+            fire("engine-stopped", "global", ago_hours=25, outcome="actionable"),
+        ]
+        conn = FakeConn(rows=rows)
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(summary.candidates, 1)
+        self.assertEqual(summary.filed, 1)
+
+    def test_legacy_benign_close_lag_drop_is_not_selected(self):
+        """A dropped reconcile fire the engine proved benign must not page."""
+        fired_utc = NOW - timedelta(hours=30)
+        row = fire(
+            "reconcile_mismatch", "12:NQ",
+            ago_hours=30, delivery_action="drop", delivered=False, outcome=None,
+        )
+        events = [rejection_event(detected_at=fired_utc.replace(tzinfo=None) + timedelta(minutes=3))]
+        conn = FakeConn(rows=[row], rejection_events=events)
+        summary = cap.run(conn, FakeGitHub(), now=NOW, limit=10)
+        self.assertEqual(summary.candidates, 0)
+
+    def test_legacy_drop_with_no_matching_event_still_pages_fail_closed(self):
+        """No provable benign explanation -> 'unclassified' -> actionable.
+
+        Blanket-ignoring dropped fires would be the exact silence #1781
+        forbids: a genuinely silent dropped failure pages until proven benign.
+        """
+        row = fire(
+            "reconcile_mismatch", "12:NQ",
+            ago_hours=30, delivery_action="drop", delivered=False, outcome=None,
+        )
+        conn = FakeConn(rows=[row])
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(summary.candidates, 1)
+        self.assertEqual(summary.filed, 1)
+
+    def test_actionable_stored_outcome_files_per_key_as_today(self):
+        conn = FakeConn(rows=[fire("engine-stopped", "global", ago_hours=25, outcome="actionable")])
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(summary.filed, 1)
+        self.assertIn("[critical-alert]", github.created[0]["title"])
+
+    def test_aggregates_count_actionable_fires_only(self):
+        rows = (
+            [fire("t", "s", ago_hours=26 + i, outcome="actionable") for i in range(2)]
+            + [fire("t", "s", ago_hours=40 + i, outcome="lifecycle_progress") for i in range(3)]
+        )
+        conn = FakeConn(rows=rows)
+        candidates = cap.fetch_candidates(
+            conn, oldest=NOW - timedelta(days=7), newest=NOW - timedelta(hours=24)
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].fires, 2, "lifecycle rows enter grouping but never count")
+        self.assertEqual(candidates[0].first_fired, NOW - timedelta(hours=27))
+        self.assertEqual(candidates[0].last_fired, NOW - timedelta(hours=26))
+
+    def test_stored_outcome_short_circuits_legacy_derivation(self):
+        """COALESCE order: a stored outcome wins even over a matching event."""
+        fired_utc = NOW - timedelta(hours=30)
+        events = [rejection_event(detected_at=fired_utc.replace(tzinfo=None))]
+        conn = FakeConn(
+            rows=[
+                fire(
+                    "reconcile_mismatch", "12:NQ",
+                    ago_hours=30, delivery_action="drop", delivered=False,
+                    outcome="actionable",
+                )
+            ],
+            rejection_events=events,
+        )
+        candidates = cap.fetch_candidates(
+            conn, oldest=NOW - timedelta(days=7), newest=NOW - timedelta(hours=24)
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].fires, 1)
+
+    def test_selection_vocabulary_is_the_modules_not_a_copy(self):
+        """FakeConn classifies through alert_outcome's own spec
+        (classify_legacy + counts_as_actionable), so it cannot drift from the
+        SQL. 'unclassified' escalating IS the fail-closed posture, and an
+        UNKNOWN stored literal must escalate too (#1837's rule, kept).
+        """
+        self.assertIn("unclassified", alert_outcome.ACTIONABLE_OUTCOMES)
+        for literal in ("expected_suppressed", "benign_close_lag", "lifecycle_resolved"):
+            self.assertIn(literal, alert_outcome.NON_ACTIONABLE_OUTCOMES)
+        self.assertNotIn("mystery-literal", alert_outcome.NON_ACTIONABLE_OUTCOMES)
+        row = fire(
+            "reconcile_mismatch", "12:NQ",
+            ago_hours=30, delivery_action="drop", delivered=False, outcome=None,
+        )
+        conn = FakeConn(rows=[row])
+        self.assertEqual(conn.row_outcome(row), "unclassified")
+        self.assertEqual(
+            conn.row_outcome({**row, "outcome": "actionable"}), "actionable"
+        )
+        # Unknown stored literal escalates (counts as actionable).
+        self.assertTrue(conn.counts_as_actionable({**row, "outcome": "mystery-literal"}))
+        # Known non-actionable literals do not.
+        self.assertFalse(conn.counts_as_actionable({**row, "outcome": "expected_suppressed"}))
+        self.assertFalse(conn.counts_as_actionable({**row, "outcome": "lifecycle_success"}))
+
+
+# ─── Incident aggregation (#1781) ──────────────────────────────────────────
+
+
+class IncidentAggregationTests(unittest.TestCase):
+    """A correlated burst files ONE [alert-incident] issue, not N per-key
+    issues — and absorbed keys never double-file. R1/#1311 still wins for any
+    absorbed key that already has a repeat-alert issue.
+    """
+
+    def test_correlated_burst_files_one_incident_issue(self):
+        conn = FakeConn(rows=burst_rows(count=12))
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=20)
+
+        self.assertEqual(summary.filed, 1)
+        self.assertEqual(len(github.created), 1)
+        created = github.created[0]
+        self.assertTrue(
+            created["title"].startswith(
+                "[alert-incident] ibkr-disconnected — 12 subjects correlated burst"
+            ),
+            created["title"],
+        )
+        self.assertIn("reliability", created["labels"])
+        self.assertIn("P1", created["labels"])
+        for i in range(12):
+            self.assertIn(f"strat-{i}:NQ", created["body"], "full blast radius in the body")
+        self.assertIn("UPDATE alert_dedup SET ack_at = now()", created["body"])
+        self.assertTrue(
+            all(not c["title"].startswith("[critical-alert]") for c in github.created),
+            "absorbed keys file NO per-key issues",
+        )
+        self.assertEqual(summary.skipped_tracked, 11, "the other 11 keys are covered")
+        self.assertEqual(summary.candidates, 12)
+
+    def test_burst_wider_than_the_cluster_gap_files_per_key(self):
+        conn = FakeConn(rows=burst_rows(count=12, step_minutes=20))
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=20)
+        self.assertEqual(summary.filed, 12)
+        self.assertEqual(len(github.created), 12)
+        self.assertTrue(
+            all(c["title"].startswith("[critical-alert]") for c in github.created),
+            "20-minute steps exceed the 15m default gap: no correlation",
+        )
+
+    def test_cluster_below_min_subjects_files_per_key(self):
+        conn = FakeConn(rows=burst_rows(count=4))
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(summary.filed, 4)
+        self.assertTrue(
+            all(c["title"].startswith("[critical-alert]") for c in github.created),
+            "4 subjects < min_subjects 5: no incident",
+        )
+
+    def test_second_run_with_incident_issue_open_refiles_nothing(self):
+        conn = FakeConn(rows=burst_rows(count=6))
+        github = FakeGitHub()
+        first = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(first.filed, 1)
+
+        second = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(len(github.created), 1, "the incident issue is not re-filed")
+        self.assertEqual(second.filed, 0)
+        self.assertEqual(second.commented, 0)
+        self.assertEqual(second.skipped_tracked, 6, "absorbed keys skip via the incident marker")
+
+    def test_absorbed_subject_with_a_repeat_alert_issue_still_gets_the_comment(self):
+        """#1311 wins per key even inside a burst; the incident still carries
+        the full blast radius."""
+        github = FakeGitHub(issues=[repeat_issue(1311, "ibkr-disconnected", "strat-0:NQ")])
+        summary = cap.run(FakeConn(rows=burst_rows(count=6)), github, now=NOW, limit=10)
+
+        self.assertEqual(summary.commented, 1)
+        self.assertEqual(github.added_comments[0]["number"], 1311)
+        self.assertEqual(summary.filed, 1)
+        self.assertTrue(github.created[0]["title"].startswith("[alert-incident]"))
+        self.assertIn("strat-0:NQ", github.created[0]["body"])
+
+    def test_absorbed_subject_with_its_own_critical_issue_is_skipped_but_listed(self):
+        github = FakeGitHub(issues=[critical_issue(1400, "ibkr-disconnected", "strat-0:NQ")])
+        summary = cap.run(FakeConn(rows=burst_rows(count=6)), github, now=NOW, limit=10)
+
+        self.assertEqual(summary.filed, 1)
+        # strat-0: own-marker skip. strat-1: filed the incident. strat-2..5:
+        # covered by the incident filed this run.
+        self.assertEqual(summary.skipped_tracked, 5)
+        self.assertIn("strat-0:NQ", github.created[0]["body"])
+
+    def test_incident_is_labelled_silent_failure_only_when_every_subject_was_silent(self):
+        all_silent = FakeConn(rows=burst_rows(count=5, delivered=False, delivery_action="drop"))
+        github = FakeGitHub()
+        cap.run(all_silent, github, now=NOW, limit=10)
+        self.assertIn("silent-failure", github.created[0]["labels"])
+
+        rows = burst_rows(count=5, delivered=False, delivery_action="drop")
+        rows[0]["delivered"] = True
+        github = FakeGitHub()
+        cap.run(FakeConn(rows=rows), github, now=NOW, limit=10)
+        self.assertNotIn("silent-failure", github.created[0]["labels"])
+
+    def test_limit_counts_one_incident_as_one_write(self):
+        conn = FakeConn(rows=burst_rows(count=6))
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=1)
+        self.assertEqual(summary.filed, 1)
+        self.assertEqual(len(github.created), 1)
+        self.assertEqual(summary.deferred_by_limit, 0, "the burst needed exactly one write")
+
+    def test_dry_run_previews_the_incident_without_filing(self):
+        conn = FakeConn(rows=burst_rows(count=5))
+        github = FakeGitHub()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            summary = cap.run(conn, github, now=NOW, limit=10, dry_run=True)
+        self.assertEqual(github.created, [])
+        self.assertEqual(summary.filed, 1)
+        output = buffer.getvalue()
+        self.assertIn("WOULD FILE INCIDENT", output)
+        self.assertIn("strat-0:NQ", output)
+
+    def test_incident_min_subjects_flag_widens_the_gate(self):
+        conn = FakeConn(rows=burst_rows(count=12))
+        github = FakeGitHub()
+        summary = cap.run(conn, github, now=NOW, limit=20, incident_min_subjects=13)
+        self.assertEqual(summary.filed, 12, "13-subject floor: the 12-burst files per key")
+
+    def test_incident_cluster_gap_flag_tightens_the_burst(self):
+        conn = FakeConn(rows=burst_rows(count=6, step_minutes=2))
+        github = FakeGitHub()
+        summary = cap.run(
+            conn, github, now=NOW, limit=10, incident_cluster_gap_minutes=1
+        )
+        self.assertEqual(summary.filed, 6, "1-minute gap: 2-minute steps no longer correlate")
+
+    def test_incident_flags_default_to_the_correlate_defaults(self):
+        self.assertEqual(cap.DEFAULT_INCIDENT_MIN_SUBJECTS, 5)
+        self.assertEqual(cap.DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES, 15)
+        args = cap.build_parser().parse_args([])
+        self.assertEqual(args.incident_min_subjects, 5)
+        self.assertEqual(args.incident_cluster_gap_minutes, 15)
+
+    def test_incident_marker_format_and_encoding(self):
+        start = datetime(2026, 7, 27, 3, 15, tzinfo=timezone.utc)
+        self.assertEqual(
+            cap.render_incident_marker("ibkr-disconnected", start),
+            "<!-- routine:alert-incident:ibkr-disconnected:20260727T0315 -->",
+        )
+        # Same percent-encoding helper as the per-key markers.
+        self.assertEqual(
+            cap.render_incident_marker("copy_trade:divergence", start),
+            "<!-- routine:alert-incident:copy_trade%3Adivergence:20260727T0315 -->",
+        )
+        # Naive timestamps are stamped UTC.
+        self.assertEqual(
+            cap.render_incident_marker("t", datetime(2026, 7, 27, 3, 15)),
+            "<!-- routine:alert-incident:t:20260727T0315 -->",
+        )
+
+    def test_incident_marker_is_byte_identical_to_1311s(self):
+        """R1 and R2 must render the same incident marker or each re-files the
+        other's burst. Skipped until R1's helper lands (concurrent builder)."""
+        try:
+            import repeat_alert_killer  # noqa: WPS433
+        except Exception as exc:  # pragma: no cover - mid-land or absent
+            self.skipTest(f"repeat_alert_killer unavailable: {exc}")
+        theirs = getattr(repeat_alert_killer, "render_incident_marker", None) or getattr(
+            repeat_alert_killer, "incident_marker", None
+        )
+        if theirs is None:  # pragma: no cover - R1 not landed yet
+            self.skipTest("repeat_alert_killer has no incident-marker helper yet")
+        start = datetime(2026, 7, 27, 3, 15, tzinfo=timezone.utc)
+        self.assertEqual(cap.render_incident_marker("t", start), theirs("t", start))
 
 
 # ─── Acknowledgement skip ──────────────────────────────────────────────────

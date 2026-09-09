@@ -62,6 +62,17 @@ two fires per minute by default), strict threshold, and a three-distinct-day
 floor. This preserves genuinely recurring fault alerts while making the
 dry-run candidate list auditable.
 
+Issue #1781 adds two further gates on top. First, only fires whose outcome
+(classified by ``scripts/alert_outcome.py``; derived at read time for legacy
+rows) is actionable or unclassified count toward every numeric gate —
+lifecycle start/progress/success/resolved notifications, forward-test
+suppression and benign close lag are excluded from gating and survive only as
+a display stat. Second, candidate subjects whose first actionable fires chain
+together within a tight window are aggregated into ONE ``[alert-incident]``
+issue (via ``scripts/alert_incidents.py``) carrying the full affected-subject
+list; absorbed per-strategy keys are neither filed nor count-commented while
+the incident is open.
+
 Usage::
 
     python3 scripts/repeat_alert_killer.py --dry-run          # review first
@@ -78,12 +89,18 @@ import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
+from alert_incidents import Incident, correlate as correlate_incidents
+from alert_outcome import (
+    NON_ACTIONABLE_OUTCOMES,
+    OUTCOME_UNCLASSIFIED,
+    outcome_sql,
+)
 from alert_triage_github import issue_number as parse_issue_number, post_json
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -104,6 +121,13 @@ DEFAULT_MIN_DISTINCT_DAYS = 3
 DEFAULT_MAX_FIRES_PER_MINUTE = 2
 DEFAULT_ESCALATE_SEVERITIES = ("CRITICAL", "WARNING")
 DEFAULT_REPO = os.environ.get("RALPH_REPO", "jdrolls/ralph-trades-v3")
+
+# alert_incidents.correlate() defaults (#1781): a burst becomes ONE incident
+# when at least this many candidate subjects' first actionable fires chain
+# together with at most this gap between consecutive firsts.
+DEFAULT_INCIDENT_MIN_SUBJECTS = 5
+DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES = 15
+DEFAULT_INCIDENT_CLUSTER_GAP = timedelta(minutes=DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES)
 
 GH_BIN = os.environ.get("RALPH_GH_BIN", "gh")
 GH_TIMEOUT_SECONDS = 60
@@ -130,31 +154,30 @@ MARKER_RE = re.compile(
 CRITICAL_TRACKING_MARKER_RE = re.compile(
     rf"<!--\s*routine:critical-alert:({MARKER_FIELD_PATTERN}):({MARKER_FIELD_PATTERN})\s*-->"
 )
+INCIDENT_MARKER_RE = re.compile(
+    rf"<!--\s*routine:alert-incident:({MARKER_FIELD_PATTERN}):({MARKER_FIELD_PATTERN})\s*-->"
+)
 
 HISTOGRAM_BAR_WIDTH = 24
 HISTOGRAM_MAX_ROWS = 45
 
 COUNT_MARKER_RE = re.compile(r"routine:repeat-alert-count:(\d+)")
 
-FIRES_SQL = """
+FIRES_SQL = f"""
     SELECT alert_type, subject_id, severity, fired_at, delivered, source,
-           COALESCE(outcome, 'actionable') AS outcome
-    FROM alert_fires
+           ({outcome_sql("af")}) AS outcome
+    FROM alert_fires af
     WHERE fired_at > now() - make_interval(days => %s)
-      -- #1802/#1781: expected suppression and benign close lag are forensic,
-      -- not actionable; NULL outcome is unclassified and stays selectable
-      -- (fail-open).
+      -- #1802/#1781: classified expected-suppression and benign close lag are
+      -- forensic, not actionable; filtered here for NEW rows (stored literal).
+      -- LEGACY rows (outcome NULL) pass this clause and are classified at read
+      -- time by the derivation above, then excluded from gating in
+      -- group_fires_detailed — an unclassified verdict stays selectable
+      -- (fail-open/closed-equivalent: it pages).
       AND COALESCE(outcome, 'actionable') NOT IN ('expected_suppressed', 'benign_close_lag')
     ORDER BY fired_at DESC
     LIMIT %s
 """
-
-# V5.4 (issues #1802 + #1781): outcome literals mirrored from
-# engine/src/live/_alert_audit.py (scripts never import the engine). The SQL
-# above is the primary filter; group_fires_detailed re-checks so the grouping
-# stays correct for direct callers and test fixtures. Only these two literals
-# are skipped — an unknown literal stays actionable (fail-open).
-NON_ACTIONABLE_OUTCOMES = frozenset({"expected_suppressed", "benign_close_lag"})
 
 
 def _warn(message: str) -> None:
@@ -184,6 +207,9 @@ class RepeatCandidate:
     # -1 means no collapse was supplied. Keep one canonical count for every
     # decision so a burst cannot be filtered one way and described another.
     effective_fires: int = -1
+    # #1781: lifecycle/suppressed rows observed for this key but excluded from
+    # every gate. Display-only — evidence stays visible without promoting it.
+    lifecycle_or_suppressed: int = 0
 
     def __post_init__(self) -> None:
         if self.effective_fires == -1:
@@ -219,6 +245,25 @@ class GroupingStats:
     escalate_severities: tuple[str, ...]
     min_distinct_days: int
     max_fires_per_minute: int
+    # #1781: window rows excluded from gating because their outcome is not
+    # actionable (lifecycle_*, expected_suppressed, benign_close_lag).
+    lifecycle_or_suppressed: int = 0
+    # (alert_type, subject_id) -> every actionable fire timestamp in the
+    # window across ALL groups (candidates and sub-gate alike). Incident
+    # planning expands an incident's affected-subject list from it.
+    actionable_fires_by_subject: Mapping[tuple[str, str], tuple[datetime, ...]] = field(
+        default_factory=dict
+    )
+
+
+@dataclass(frozen=True)
+class AffectedSubject:
+    """One subject inside an incident's expanded blast radius (#1781)."""
+
+    subject_id: str
+    actionable_fires: int
+    first_fired: datetime
+    last_fired: datetime
 
 
 # ─── database (read-only) ──────────────────────────────────────────────────
@@ -280,8 +325,11 @@ def _as_bool(value: Any) -> bool:
 def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str, str]:
     """Accept a psycopg2 tuple row or a mapping (DictCursor / test fixture).
 
-    V5.4 (#1802/#1781) appends the outcome column; a missing outcome (legacy
-    6-column mapping fixture, NULL column) normalizes to ``actionable``.
+    V5.4 (#1802/#1781) appends the outcome column: the 7th value is the
+    classification selected by :data:`FIRES_SQL` (stored literal for new rows,
+    legacy-derived by ``alert_outcome.outcome_sql`` for NULL rows). A missing
+    or empty verdict falls to ``'unclassified'`` — fail-closed, i.e. treated
+    as actionable by every gate.
     """
     if isinstance(row, Mapping):
         values = (
@@ -308,7 +356,7 @@ def _unpack(row: Any) -> tuple[str, str, str, datetime, bool, str, str]:
         _as_utc(fired_at),
         _as_bool(delivered),
         str(source) if source else "unknown",
-        str(outcome).strip().lower() if outcome else "actionable",
+        str(outcome).strip().lower() if outcome else OUTCOME_UNCLASSIFIED,
     )
 
 
@@ -327,6 +375,12 @@ def group_fires_detailed(
     same-UTC-minute bursts, require ``effective_fires > threshold``, then
     require the distinct-day floor. It prevents #1447's burst contamination
     and routine status-notification false positives before filing can begin.
+
+    #1781: only rows whose outcome is actionable or unclassified (fail-closed)
+    feed any count — ``fires``, the per-minute burst map, the per-day
+    histogram, delivery split and sources. Non-actionable rows (lifecycle_*,
+    expected_suppressed, benign_close_lag) are excluded from gating entirely
+    and surface only as the ``lifecycle_or_suppressed`` display counters.
     """
     excluded = {str(item).strip().lower() for item in exclude_alert_types if str(item).strip()}
     normalized_severities = (
@@ -334,16 +388,22 @@ def group_fires_detailed(
         else tuple(sorted({str(item).strip().upper() for item in severities if str(item).strip()}))
     )
     buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    actionable_by_subject: dict[tuple[str, str], list[datetime]] = {}
+    lifecycle_or_suppressed = 0
 
     for row in rows:
         alert_type, subject_id, severity, fired_at, delivered, source, outcome = _unpack(row)
         if alert_type.strip().lower() in excluded:
             continue
+        # #1802/#1781: only the six KNOWN non-actionable literals are gate-exempt
+        # (the SQL filters NEW stored rows; the derivation covers legacy NULL
+        # rows; an UNKNOWN literal escalates — fail-closed). Non-actionable rows
+        # surface only as the lifecycle_or_suppressed display counter — never a
+        # gate drop, never candidate material.
         if outcome in NON_ACTIONABLE_OUTCOMES:
-            # V5.4 (#1802/#1781): the SQL already filtered these; the re-check
-            # keeps direct callers and fixtures honest. Not counted as a gate
-            # drop — expected events are not candidate material at all.
-            continue
+            lifecycle_or_suppressed += 1
+        else:
+            actionable_by_subject.setdefault((alert_type, subject_id), []).append(fired_at)
         key = (alert_type, subject_id, severity)
         bucket = buckets.get(key)
         if bucket is None:
@@ -355,8 +415,12 @@ def group_fires_detailed(
                 "days": {},
                 "minutes": {},
                 "sources": {},
+                "excluded": 0,
             }
             buckets[key] = bucket
+        if outcome in NON_ACTIONABLE_OUTCOMES:
+            bucket["excluded"] += 1
+            continue
         bucket["fires"] += 1
         if delivered:
             bucket["delivered"] += 1
@@ -397,6 +461,7 @@ def group_fires_detailed(
             histogram=tuple(sorted(bucket["days"].items())),
             sources=tuple(sorted(bucket["sources"].items(), key=lambda item: (-item[1], item[0]))),
             effective_fires=effective_fires,
+            lifecycle_or_suppressed=bucket["excluded"],
         )
         candidates.append(candidate)
         suppressed_total += candidate.burst_suppressed_fires
@@ -411,6 +476,10 @@ def group_fires_detailed(
         escalate_severities=normalized_severities or (),
         min_distinct_days=int(min_distinct_days),
         max_fires_per_minute=int(max_fires_per_minute),
+        lifecycle_or_suppressed=lifecycle_or_suppressed,
+        actionable_fires_by_subject={
+            key: tuple(sorted(moments)) for key, moments in actionable_by_subject.items()
+        },
     )
 
 
@@ -461,9 +530,11 @@ def encode_marker_field(value: str) -> str:
     return quote(str(value), safe="")
 
 
-def _render_marker(encoded_type: str, encoded_subject: str) -> str:
+def _render_marker(
+    encoded_type: str, encoded_subject: str, *, namespace: str = "repeat-alert"
+) -> str:
     """Single renderer, so write and lookup cannot drift apart."""
-    return f"<!-- routine:repeat-alert:{encoded_type}:{encoded_subject} -->"
+    return f"<!-- routine:{namespace}:{encoded_type}:{encoded_subject} -->"
 
 
 def marker(alert_type: str, subject_id: str) -> str:
@@ -474,6 +545,23 @@ def marker(alert_type: str, subject_id: str) -> str:
     different severities across the window.
     """
     return _render_marker(encode_marker_field(alert_type), encode_marker_field(subject_id))
+
+
+def incident_marker(alert_type: str, window_start: datetime) -> str:
+    """Hidden idempotency marker for one correlated-burst incident (#1781).
+
+    Byte-compatible with the per-key markers: same percent-encoding helper,
+    same two-field layout. The subject field is the incident's ``window_start``
+    in UTC as ``%Y%m%dT%H%M`` — the exact format ``critical_alert_promoter.py``
+    (R2) writes, so either routine's marker index finds the other's issue and a
+    burst is never tracked twice. Naive datetimes are interpreted as UTC
+    (matching R2's renderer): a naive ``.astimezone()`` would assume host-local
+    time and silently fork the marker format between the two routines.
+    """
+    if window_start.tzinfo is None:
+        window_start = window_start.replace(tzinfo=timezone.utc)
+    stamp = window_start.astimezone(timezone.utc).strftime("%Y%m%dT%H%M")
+    return _render_marker(encode_marker_field(alert_type), stamp, namespace="alert-incident")
 
 
 def count_marker(fires: int) -> str:
@@ -619,6 +707,7 @@ dedup window.
 | Last seen | {candidate.last_seen.isoformat()} |
 | Delivered | {candidate.delivered_fires} |
 | Not delivered (dropped, batched, deduped or send failure) | {candidate.suppressed_fires} |
+| Lifecycle/suppressed fires (not counted, #1781) | {candidate.lifecycle_or_suppressed} |
 
 ### Fires per day (UTC)
 
@@ -654,6 +743,127 @@ def build_comment_body(candidate: RepeatCandidate, recorded: int, window_days: i
 - Delivered / not delivered: {candidate.delivered_fires} / {candidate.suppressed_fires}
 
 {count_marker(candidate.effective_fires)}
+"""
+
+
+# ─── incident aggregation (#1781) ──────────────────────────────────────────
+
+
+def plan_incidents(
+    candidates: Sequence[RepeatCandidate],
+    actionable_fires_by_subject: Mapping[tuple[str, str], Sequence[datetime]],
+    *,
+    min_subjects: int = DEFAULT_INCIDENT_MIN_SUBJECTS,
+    cluster_gap: timedelta = DEFAULT_INCIDENT_CLUSTER_GAP,
+) -> tuple[list[Incident], set[tuple[str, str]], dict[Incident, tuple[AffectedSubject, ...]]]:
+    """Correlate candidate groups into incidents and expand their blast radius.
+
+    ``candidates_by_type`` carries each candidate subject's FIRST actionable
+    fire (``first_seen`` is actionable-only under #1781 gating);
+    :func:`alert_incidents.correlate` chains those into incidents, and the
+    absorbed ``(alert_type, subject)`` keys must not be filed or
+    count-commented per-key this run.
+
+    Expansion then widens each incident's subject list to EVERY subject of the
+    same alert type — including sub-gate groups — with at least one actionable
+    fire inside ``[window_start - cluster_gap, window_end + cluster_gap]``, so
+    the filed body states the full blast radius (#1781: "retaining the full
+    affected-subject list"; the 2026-09-02 burst had per-strategy keys below
+    the filing threshold too).
+    """
+    earliest: dict[tuple[str, str], datetime] = {}
+    for candidate in candidates:
+        key = (candidate.alert_type, candidate.subject_id)
+        known = earliest.get(key)
+        if known is None or candidate.first_seen < known:
+            earliest[key] = candidate.first_seen
+    candidates_by_type: dict[str, list[tuple[str, datetime]]] = {}
+    for (alert_type, subject_id), first_fired in earliest.items():
+        candidates_by_type.setdefault(alert_type, []).append((subject_id, first_fired))
+
+    incidents, absorbed = correlate_incidents(
+        candidates_by_type, min_subjects=int(min_subjects), cluster_gap=cluster_gap,
+    )
+
+    affected: dict[Incident, tuple[AffectedSubject, ...]] = {}
+    for incident in incidents:
+        low = incident.window_start - cluster_gap
+        high = incident.window_end + cluster_gap
+        rows: list[AffectedSubject] = []
+        for (alert_type, subject_id), fires in actionable_fires_by_subject.items():
+            if alert_type != incident.alert_type:
+                continue
+            inside = sorted(fired for fired in fires if low <= fired <= high)
+            if not inside:
+                continue
+            rows.append(AffectedSubject(subject_id, len(inside), inside[0], inside[-1]))
+        rows.sort(key=lambda row: row.subject_id)
+        affected[incident] = tuple(rows)
+    return incidents, absorbed, affected
+
+
+def incident_labels() -> list[str]:
+    """Correlated bursts page at P1: they are one root cause, many subjects."""
+    return ["reliability", "P1"]
+
+
+def build_incident_title(incident: Incident, affected_count: int) -> str:
+    n = int(affected_count) if affected_count else len(incident.subjects)
+    return (
+        f"[alert-incident] {incident.alert_type} — {n} subjects correlated burst "
+        f"({incident.window_start:%Y-%m-%d %H:%M}–{incident.window_end:%H:%M} UTC)"
+    )
+
+
+def build_incident_body(
+    incident: Incident,
+    affected_rows: Sequence[AffectedSubject],
+    *,
+    min_subjects: int,
+    cluster_gap: timedelta,
+) -> str:
+    gap_minutes = int(cluster_gap.total_seconds() // 60)
+    subject_rows = "\n".join(
+        f"| `{row.subject_id}` | {row.actionable_fires} | "
+        f"{row.first_fired:%Y-%m-%d %H:%M} | {row.last_fired:%Y-%m-%d %H:%M} |"
+        for row in affected_rows
+    ) or "| (none) | 0 | — | — |"
+    return f"""Filed automatically by `scripts/repeat_alert_killer.py` (R1 routine). Part of #1309.
+
+## One incident, not a dozen bugs
+
+Per #1781: when a pipeline breaks, every affected subject trips the same alert
+within minutes of each other. Filing one issue per subject buries the single
+root cause under per-strategy noise and splits the remediation conversation
+across a dozen threads — the #1748–#1756 / #1766–#1768 failure mode. This
+burst of `{incident.alert_type}` clears the correlation gate ({min_subjects}+
+subjects whose first actionable fires chain within {gap_minutes} minutes), so
+it is tracked here as ONE incident.
+
+While this incident is open, the per-strategy keys inside its window are
+deliberately NOT filed and NOT count-commented by the repeat-alert routine.
+
+| Field | Value |
+|---|---|
+| Alert type | `{incident.alert_type}` |
+| Correlated window (UTC) | {incident.window_start:%Y-%m-%d %H:%M} – {incident.window_end:%H:%M} |
+| Candidate subjects (cleared the repeat gates) | {len(incident.subjects)} |
+| Affected subjects (incl. sub-gate, ±{gap_minutes} min) | {len(affected_rows)} |
+
+### Affected subjects
+
+Only fires classified actionable/unclassified count toward the gates (#1781);
+lifecycle and suppressed rows are excluded from gating but remain visible in
+`alert_fires`.
+
+| Subject | Actionable fires in window | First fired (UTC) | Last fired (UTC) |
+|---|---|---|---|
+{subject_rows}
+
+Closing this issue is a human decision; the routine never closes or re-files,
+and incidents carry no growth count-comments.
+
+{incident_marker(incident.alert_type, incident.window_start)}
 """
 
 
@@ -743,10 +953,15 @@ def load_marker_index(
             number = int(item.get("number"))
         except (TypeError, ValueError):
             continue
-        for encoded_type, encoded_subject in MARKER_RE.findall(str(item.get("body") or "")):
+        body = str(item.get("body") or "")
+        for encoded_type, encoded_subject in MARKER_RE.findall(body):
             index.setdefault(_render_marker(encoded_type, encoded_subject), number)
-        for encoded_type, encoded_subject in CRITICAL_TRACKING_MARKER_RE.findall(str(item.get("body") or "")):
+        for encoded_type, encoded_subject in CRITICAL_TRACKING_MARKER_RE.findall(body):
             critical_index.setdefault(_render_marker(encoded_type, encoded_subject), number)
+        for encoded_type, encoded_subject in INCIDENT_MARKER_RE.findall(body):
+            index.setdefault(
+                _render_marker(encoded_type, encoded_subject, namespace="alert-incident"), number
+            )
     # R2 can file a one-off CRITICAL before it becomes chronic enough for R1.
     # Reuse that tracking issue rather than creating a second one (#1312).
     # If both already exist, R1's own marker wins regardless of API ordering.
@@ -858,17 +1073,31 @@ def process(
     max_fires_per_minute: int = DEFAULT_MAX_FIRES_PER_MINUTE,
     min_distinct_days: int = DEFAULT_MIN_DISTINCT_DAYS,
     now: Optional[datetime] = None,
+    incidents: Sequence[Incident] = (),
+    absorbed: Iterable[tuple[str, str]] = (),
+    affected: Optional[Mapping[Incident, Sequence[AffectedSubject]]] = None,
+    incident_min_subjects: int = DEFAULT_INCIDENT_MIN_SUBJECTS,
+    incident_cluster_gap: timedelta = DEFAULT_INCIDENT_CLUSTER_GAP,
 ) -> tuple[dict[str, Any], list[str]]:
     """File/report at most ``limit`` issues. Returns ``(summary, lines)``.
 
     Never raises for a per-candidate failure: every gh error increments
     ``errors`` and the candidate is skipped. Filing is fail-CLOSED — an
     unanswerable existence lookup means "do not file".
+
+    #1781: incidents are filed first and each consumes one unit of ``limit``;
+    ``absorbed`` candidate keys get neither issues nor comments this run (the
+    incident represents them), and incidents themselves are never
+    count-commented — growth tracking stays per-key only.
     """
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     # One immediately-consistent lookup for the whole run; see load_marker_index.
     # None means "not trustworthy" and every candidate then fails closed.
-    index: Optional[Mapping[str, int]] = load_marker_index(repo) if candidates else {}
+    index: Optional[Mapping[str, int]] = (
+        load_marker_index(repo) if (candidates or incidents) else {}
+    )
+    absorbed_set = {(str(kind), str(subject)) for kind, subject in absorbed}
+    affected_map: Mapping[Incident, Sequence[AffectedSubject]] = affected or {}
     lines: list[str] = []
     filed = 0
     create_attempts = 0
@@ -877,12 +1106,88 @@ def process(
     deferred = 0
     collisions = 0
     errors = 0
+
+    for incident in incidents:
+        needle = incident_marker(incident.alert_type, incident.window_start)
+        window_log = (
+            f"{incident.window_start:%Y-%m-%d %H:%M}–{incident.window_end:%H:%M} UTC"
+        )
+        if index is None:
+            errors += 1
+            lines.append(
+                f"SKIP lookup-failed incident type={incident.alert_type} window={window_log} "
+                "(fail-closed: not filing)"
+            )
+            continue
+        hit = index.get(needle)
+        if hit is not None:
+            existing += 1
+            lines.append(
+                f"EXISTS #{int(hit)} incident type={incident.alert_type} window={window_log} "
+                "(already tracked; incidents carry no growth comments)"
+            )
+            continue
+        if create_attempts >= int(limit):
+            deferred += 1
+            lines.append(
+                f"DEFERRED incident type={incident.alert_type} window={window_log} "
+                f"(limit={limit} reached; next run picks it up)"
+            )
+            continue
+        incident_rows = affected_map.get(incident) or tuple(
+            AffectedSubject(subject_id, 0, incident.window_start, incident.window_end)
+            for subject_id in incident.subjects
+        )
+        title = build_incident_title(incident, len(incident_rows))
+        body = build_incident_body(
+            incident, incident_rows,
+            min_subjects=int(incident_min_subjects), cluster_gap=incident_cluster_gap,
+        )
+        labels = incident_labels()
+        # A failed/ambiguous create still consumes an attempt; see the
+        # per-key path below for the reasoning.
+        create_attempts += 1
+
+        if dry_run:
+            filed += 1
+            lines.append(
+                f"WOULD FILE INCIDENT type={incident.alert_type} "
+                f"subjects={len(incident_rows)} labels={','.join(labels)}"
+            )
+            lines.append(f"  title: {title}")
+            lines.append(f"  marker: {needle}")
+            for row in incident_rows:
+                lines.append(
+                    f"  affected: `{row.subject_id}` fires={row.actionable_fires} "
+                    f"first={row.first_fired:%Y-%m-%d %H:%M} last={row.last_fired:%Y-%m-%d %H:%M} UTC"
+                )
+            continue
+
+        create_status, issue_number = create_issue(title, body, labels, repo=repo)
+        if create_status != "created":
+            errors += 1
+            lines.append(f"ERROR incident create-failed type={incident.alert_type}")
+            continue
+        filed += 1
+        lines.append(
+            f"FILED INCIDENT #{issue_number if issue_number is not None else '?'} "
+            f"type={incident.alert_type} subjects={len(incident_rows)} window={window_log}"
+        )
+
     seen_markers: set[str] = set()
 
     for candidate in candidates:
         fires_log = f"fires={candidate.effective_fires}"
         if candidate.burst_suppressed_fires > 0:
             fires_log += f" raw={candidate.fires}"
+        if (candidate.alert_type, candidate.subject_id) in absorbed_set:
+            # The correlated-burst incident represents this key: one incident,
+            # not a dozen bugs (#1781). No issue, no growth comment this run.
+            lines.append(
+                f"SKIP (absorbed by incident) type={candidate.alert_type} subject={candidate.subject_id} "
+                f"{fires_log} (represented by a correlated-burst incident; no per-key issue or comment this run)"
+            )
+            continue
         needle = marker(candidate.alert_type, candidate.subject_id)
         if needle in seen_markers:
             # Same (type, subject) at a second severity. One chronic alert gets
@@ -975,7 +1280,9 @@ def process(
             filed += 1
             lines.append(
                 f"WOULD FILE type={candidate.alert_type} subject={candidate.subject_id} "
-                f"severity={candidate.severity} {fires_log} labels={','.join(labels)}"
+                f"severity={candidate.severity} {fires_log} "
+                f"lifecycle_or_suppressed={candidate.lifecycle_or_suppressed} "
+                f"labels={','.join(labels)}"
             )
             lines.append(f"  title: {title}")
             lines.append(f"  marker: {needle}")
@@ -990,6 +1297,7 @@ def process(
         lines.append(
             f"FILED #{issue_number if issue_number is not None else '?'} type={candidate.alert_type} "
             f"subject={candidate.subject_id} severity={candidate.severity} {fires_log} "
+            f"lifecycle_or_suppressed={candidate.lifecycle_or_suppressed} "
             f"labels={','.join(labels)}"
         )
 
@@ -1005,11 +1313,14 @@ def process(
         "threshold": int(threshold),
         "limit": int(limit),
         "dry_run": bool(dry_run),
+        "incidents": len(incidents),
+        "absorbed": len(absorbed_set),
     }
     lines.append(
         "SUMMARY: candidates={candidates} filed={filed} commented={commented} existing={existing} "
         "deferred={deferred} collisions={collisions} errors={errors} window_days={window_days} "
-        "threshold={threshold} limit={limit} dry_run={dry_run_flag}".format(
+        "threshold={threshold} limit={limit} incidents={incidents} absorbed={absorbed} "
+        "dry_run={dry_run_flag}".format(
             dry_run_flag=1 if dry_run else 0, **{k: v for k, v in summary.items() if k != "dry_run"}
         )
     )
@@ -1055,6 +1366,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Distinct UTC days a group must cover (default {DEFAULT_MIN_DISTINCT_DAYS}; 0 disables the gate)")
     parser.add_argument("--max-fires-per-minute", type=_non_negative_int, default=DEFAULT_MAX_FIRES_PER_MINUTE,
                         help=f"Maximum counted fires per UTC minute (default {DEFAULT_MAX_FIRES_PER_MINUTE}; 0 disables burst collapse)")
+    parser.add_argument("--incident-min-subjects", type=_positive_int, default=DEFAULT_INCIDENT_MIN_SUBJECTS,
+                        help=f"Candidate subjects whose first actionable fires must chain together before ONE "
+                             f"[alert-incident] issue is filed instead of per-key issues "
+                             f"(default {DEFAULT_INCIDENT_MIN_SUBJECTS}; alert_incidents.correlate default)")
+    parser.add_argument("--incident-cluster-gap-minutes", type=_non_negative_int,
+                        default=DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES,
+                        help=f"Maximum minutes between consecutive first actionable fires for them to count as "
+                             f"one correlated burst (default {DEFAULT_INCIDENT_CLUSTER_GAP_MINUTES}; "
+                             f"alert_incidents.correlate default)")
     parser.add_argument("--include-severity", action="append", default=None,
                         help="Additional severity to escalate (repeatable; defaults to CRITICAL,WARNING; ALL disables the severity filter)")
     parser.add_argument("--limit", type=_non_negative_int, default=DEFAULT_LIMIT,
@@ -1094,7 +1414,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("ALARM: repeat-alert-killer gh CLI unavailable — cannot file issues")
         print("SUMMARY: candidates=0 filed=0 commented=0 existing=0 deferred=0 collisions=0 "
               f"errors=1 window_days={args.window_days} threshold={args.threshold} "
-              f"limit={args.limit} dry_run=0")
+              f"limit={args.limit} incidents=0 absorbed=0 dry_run=0")
         return 1
 
     conn = None
@@ -1105,7 +1425,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"ALARM: repeat-alert-killer could not read alert_fires: {exc}")
         print("SUMMARY: candidates=0 filed=0 commented=0 existing=0 deferred=0 collisions=0 "
               f"errors=1 window_days={args.window_days} threshold={args.threshold} "
-              f"limit={args.limit} dry_run={1 if args.dry_run else 0}")
+              f"limit={args.limit} incidents=0 absorbed=0 dry_run={1 if args.dry_run else 0}")
         return 1
     finally:
         try:
@@ -1122,6 +1442,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         min_distinct_days=min_distinct_days, max_fires_per_minute=args.max_fires_per_minute,
         severities=severities,
     )
+    incident_gap = timedelta(minutes=args.incident_cluster_gap_minutes)
+    incidents, absorbed, affected = plan_incidents(
+        candidates,
+        grouping_stats.actionable_fires_by_subject,
+        min_subjects=args.incident_min_subjects,
+        cluster_gap=incident_gap,
+    )
     summary, lines = process(
         candidates,
         repo=args.repo,
@@ -1133,13 +1460,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         allow_comments=not args.no_comment,
         max_fires_per_minute=args.max_fires_per_minute,
         min_distinct_days=min_distinct_days,
+        incidents=incidents,
+        absorbed=absorbed,
+        affected=affected,
+        incident_min_subjects=args.incident_min_subjects,
+        incident_cluster_gap=incident_gap,
     )
 
     severity_label = "ALL" if severities is None else ",".join(grouping_stats.escalate_severities)
     print(
         "FILTERS: groups={groups} severity_dropped={severity_dropped} "
         "threshold_dropped={threshold_dropped} spread_dropped={spread_dropped} "
-        "burst_suppressed_fires={burst_suppressed_fires} escalate_severities={severities} "
+        "burst_suppressed_fires={burst_suppressed_fires} "
+        "lifecycle_or_suppressed={lifecycle_or_suppressed} "
+        "escalate_severities={severities} "
         "min_distinct_days={min_distinct_days} max_fires_per_minute={max_fires_per_minute}".format(
             severities=severity_label, **grouping_stats.__dict__
         )
@@ -1155,6 +1489,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "threshold_dropped": grouping_stats.threshold_dropped,
             "spread_dropped": grouping_stats.spread_dropped,
             "burst_suppressed_fires": grouping_stats.burst_suppressed_fires,
+            "lifecycle_or_suppressed": grouping_stats.lifecycle_or_suppressed,
             "escalate_severities": "ALL" if severities is None else grouping_stats.escalate_severities,
             "min_distinct_days": grouping_stats.min_distinct_days,
             "max_fires_per_minute": grouping_stats.max_fires_per_minute,

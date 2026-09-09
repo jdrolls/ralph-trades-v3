@@ -89,6 +89,9 @@ async def test_record_fire_schedules_row_without_awaiting(monkeypatch):
         "🚨 executor safety loop DOWN".encode()
     ).hexdigest()
     assert row["payload"] is None
+    # #1781 (as deployed by #1837): the default outcome is NULL — consumers
+    # treat NULL as actionable, so an unclassified silent failure stays visible.
+    assert row["outcome"] is None
 
 
 @pytest.mark.asyncio
@@ -103,12 +106,15 @@ async def test_suppressed_alert_records_a_drop_row(monkeypatch):
         severity=_alert_audit.SEVERITY_WARNING,
         delivery_action=_alert_audit.ACTION_DROP,
         delivered=False,
+        # #1781: suppression rows opt into a non-actionable outcome explicitly.
+        outcome=_alert_audit.OUTCOME_EXPECTED_SUPPRESSED,
     )
     await asyncio.sleep(0)
 
     assert len(capture.rows) == 1
     assert capture.rows[0]["delivery_action"] == "drop"
     assert capture.rows[0]["delivered"] is False
+    assert capture.rows[0]["outcome"] == "expected_suppressed"
     # No message is built at the dedup gate, so the hash is legitimately NULL.
     assert capture.rows[0]["message_hash"] is None
 
@@ -361,6 +367,7 @@ async def test_insert_binds_every_column_of_the_real_statement(monkeypatch):
         "source": _alert_audit.SOURCE_EXECUTOR,
         "message_hash": "abc",
         "payload": '{"k": 1}',
+        "outcome": "actionable",
     }
     await _alert_audit._insert(row)
 

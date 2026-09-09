@@ -11,6 +11,9 @@ SOURCE=""
 MESSAGE=""
 PAYLOAD=""
 ENVELOPE=""
+# Triage classification stored on the alert_fires row (issue #1781). Default is
+# 'actionable' so every existing caller keeps its current R1/R2 semantics.
+OUTCOME="actionable"
 PARSE_MODE="HTML"
 DISABLE_PREVIEW=""
 TIMEOUT=15
@@ -26,7 +29,7 @@ CURL_BIN="${RALPH_NOTIFY_CURL:-curl}"
 BUZZ_ALERT_BIN="${RALPH_BUZZ_ALERT_BIN:-$SCRIPT_DIR/buzz_alert.sh}"
 
 usage() {
-    echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
+    echo "Usage: $0 --type T --subject S --severity SEV --source SRC (--message TEXT | --message-file FILE | --message-stdin) [--outcome actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppressed|benign_close_lag] [--parse-mode HTML|Markdown|MarkdownV2|none] [--disable-preview] [--timeout N] [--payload JSON] [--silent-on-missing-creds] [--print-http-code]" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -55,6 +58,14 @@ while [[ $# -gt 0 ]]; do
             [[ "${2:-}" =~ ^[0-9]+$ ]] || { usage; exit 1; }
             TIMEOUT="$2"; shift 2 ;;
         --payload) PAYLOAD="${2:-}"; shift 2 ;;
+        --outcome)
+            # Fail loud BEFORE delivery: a typo'd outcome would otherwise send
+            # the alert but lose its R1/R2 classification in the audit row.
+            case "${2:-}" in
+                actionable|lifecycle_start|lifecycle_progress|lifecycle_success|lifecycle_resolved|expected_suppressed|benign_close_lag) OUTCOME="$2" ;;
+                *) usage; exit 1 ;;
+            esac
+            shift 2 ;;
         --silent-on-missing-creds) SILENT_ON_MISSING_CREDS=1; shift ;;
         --print-http-code) PRINT_HTTP_CODE=1; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -110,6 +121,14 @@ if envelope_python="$(resolve_notify_python)"; then
             --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
             2>/dev/null)" || ENVELOPE=""
     fi
+    # #1781: the validated outcome rides inside the envelope so the Buzz sink's
+    # copy carries the same classification the alert_fires row will. The builder
+    # script does not take --outcome yet, so this is a best-effort post-stamp;
+    # on any failure keep the un-stamped envelope — never empty it.
+    if [[ -n "$ENVELOPE" ]]; then
+        STAMPED="$(printf '%s' "$ENVELOPE" | "$envelope_python" -c 'import json, sys; envelope = json.load(sys.stdin); envelope["outcome"] = sys.argv[1]; json.dump(envelope, sys.stdout)' "$OUTCOME" 2>/dev/null)" \
+            && [[ -n "$STAMPED" ]] && ENVELOPE="$STAMPED" || true
+    fi
 fi
 # Delivery remains fail-open on developer machines and legacy stub harnesses where
 # Python is absent or deliberately fails. Production boxes have the engine venv;
@@ -163,11 +182,13 @@ log_delivery() {
             printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
               --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
               --delivered "$delivered" --delivery-action immediate \
+              --outcome "$OUTCOME" \
               --envelope "$ENVELOPE" >/dev/null || rc=$?
         else
             printf '%s' "$MESSAGE" | "$py" "$SCRIPT_DIR/notify.py" --log-only --message-stdin \
               --type "$TYPE" --subject "$SUBJECT" --severity "$SEVERITY" --source "$SOURCE" \
               --delivered "$delivered" --delivery-action immediate \
+              --outcome "$OUTCOME" \
               ${PAYLOAD:+--payload "$PAYLOAD"} >/dev/null || rc=$?
         fi
         if [[ "$rc" -ne 0 ]]; then

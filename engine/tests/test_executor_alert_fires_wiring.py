@@ -61,6 +61,15 @@ def _settings() -> SimpleNamespace:
     return SimpleNamespace(telegram_bot_token="token", telegram_chat_id="chat")
 
 
+def _reconcile_strategy(strategy_id: int = 56) -> SimpleNamespace:
+    """Minimal stand-in for a LiveStrategy in `_notify_reconcile_mismatch`."""
+    return SimpleNamespace(
+        id=strategy_id,
+        broker_account_name="APEX-50K-1",
+        strategy_type_id="orb",
+    )
+
+
 @pytest.mark.asyncio
 async def test_dedup_suppressed_alert_still_appends_a_drop_row(capture):
     """AC1: a suppressed fire is a fire — it must reach the ledger."""
@@ -132,6 +141,144 @@ async def test_missing_credentials_records_a_drop_row(capture):
     assert len(capture.rows) == 1
     assert capture.rows[0]["delivery_action"] == "drop"
     assert capture.rows[0]["delivered"] is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mismatch_forward_test_records_expected_suppression(capture, monkeypatch):
+    """#1781: a forward-test drop is an expected suppression, not a silent failure."""
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=False):
+        await ex._notify_reconcile_mismatch(strategy, "ES", db_pos=1, nt_pos=0)
+    await _drain()
+
+    assert len(capture.rows) == 1
+    row = capture.rows[0]
+    assert row["alert_type"] == "reconcile_mismatch"
+    assert row["delivery_action"] == "drop"
+    assert row["outcome"] == "expected_suppressed"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mismatch_forward_test_with_close_lag_classifies_benign_first(capture, monkeypatch):
+    """#1781: benign close lag outranks the forward-test suppression at the outcome level.
+
+    The write branches keep their forward-test-first order, but a genuine orphan /
+    open-position mismatch that also explains as close lag must not be
+    blanket-ignored as expected.
+    """
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=False):
+        await ex._notify_reconcile_mismatch(
+            strategy, "ES", db_pos=1, nt_pos=0, suppress_telegram=True
+        )
+    await _drain()
+
+    assert len(capture.rows) == 1
+    assert capture.rows[0]["delivery_action"] == "drop"
+    assert capture.rows[0]["outcome"] == "benign_close_lag"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mismatch_db_close_lag_records_benign_close_lag(capture, monkeypatch):
+    """#1781: the #783 suppress_telegram drop is benign close lag, not actionable."""
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=True):
+        await ex._notify_reconcile_mismatch(
+            strategy, "ES", db_pos=1, nt_pos=0, suppress_telegram=True
+        )
+    await _drain()
+
+    assert len(capture.rows) == 1
+    row = capture.rows[0]
+    assert row["delivery_action"] == "drop"
+    assert row["delivered"] is False
+    assert row["outcome"] == "benign_close_lag"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mismatch_missing_credentials_stays_actionable(capture, monkeypatch):
+    """#1781: a page dropped for missing creds is a genuine silent failure.
+
+    Deployed convention (#1837): genuine paths stay outcome-NULL and every
+    consumer treats NULL as actionable — the drop must never read as a
+    known-safe classification.
+    """
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+    blank = SimpleNamespace(telegram_bot_token="", telegram_chat_id="")
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=True), patch(
+        "src.config.get_settings", return_value=blank
+    ):
+        await ex._notify_reconcile_mismatch(strategy, "ES", db_pos=1, nt_pos=0)
+    await _drain()
+
+    assert len(capture.rows) == 1
+    row = capture.rows[0]
+    assert row["delivery_action"] == "drop"
+    assert row["outcome"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mismatch_delivered_page_is_actionable(capture, monkeypatch):
+    """#1781: a real Telegram page is the canonical actionable row."""
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._strategy_names = {}
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=True), patch(
+        "src.config.get_settings", return_value=_settings()
+    ), patch("httpx.AsyncClient", return_value=client):
+        await ex._notify_reconcile_mismatch(strategy, "ES", db_pos=1, nt_pos=-2)
+    await _drain()
+
+    client.post.assert_awaited_once()
+    assert len(capture.rows) == 1
+    row = capture.rows[0]
+    assert row["delivery_action"] == "immediate"
+    assert row["delivered"] is True
+    assert row["outcome"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_mismatch_orphan_shape_pages_and_stays_unclassified(capture, monkeypatch):
+    """#1781's named invariant: the dangerous ORPHAN direction (db flat, broker
+    open — db_pos=0, nt_pos!=0) must page and stay outcome-NULL/actionable.
+    It must never be absorbed by a benign-close-lag or forward-test outcome,
+    even though the call-site shape check (db_pos!=0, nt_pos==0 + recent
+    closing fill) is the only thing that separates it from them."""
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._strategy_names = {}
+    strategy = _reconcile_strategy()
+    monkeypatch.setattr(ex, "_record_rejection_event", lambda **_kw: None)
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=True), patch(
+        "src.config.get_settings", return_value=_settings()
+    ), patch("httpx.AsyncClient", return_value=client):
+        await ex._notify_reconcile_mismatch(strategy, "ES", db_pos=0, nt_pos=-1)
+    await _drain()
+
+    client.post.assert_awaited_once()
+    assert len(capture.rows) == 1
+    row = capture.rows[0]
+    assert row["delivery_action"] == "immediate"
+    assert row["delivered"] is True
+    assert row["outcome"] is None
 
 
 @pytest.mark.asyncio

@@ -105,6 +105,16 @@ EOF
 [[ "${FLOCK_FAIL_FD:-}" == "${2:-}" ]] && exit 1
 exit 0
 EOF
+    # Issue #1781: notify.sh resolves its audit-writer interpreter via
+    # RALPH_NOTIFY_PYTHON, so this stub transcripts the exact argv/stdin each
+    # notify.py --log-only invocation receives (and keeps the envelope-builder
+    # call silent). Hermetic: no real writer, no real DB, no real Buzz.
+    cat > "$FIXTURE/bin/notify-py" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *alert_envelope.py* || "$1" == "-c" ]]; then exit 0; fi
+{ printf 'ARGV: %s\n' "$*"; printf 'STDIN: '; cat; printf '\n'; } >> "$NOTIFY_PY_LOG"
+exit 0
+EOF
     chmod +x "$FIXTURE/bin/"*
 }
 
@@ -114,6 +124,7 @@ run_wrapper() {
     TELEGRAM_BOT_TOKEN=stub-token TELEGRAM_CHAT_ID=stub-chat \
     WATCHDOG_QUERY_FAIL="${WATCHDOG_QUERY_FAIL:-0}" WATCHDOG_PROGRESS="${WATCHDOG_PROGRESS:-0|0}" REFRESHED_COUNT="${REFRESHED_COUNT:-1100}" REFRESHED_COUNT_FAIL="${REFRESHED_COUNT_FAIL:-0}" BULK_SLEEP="${BULK_SLEEP:-0}" COHORT_SIZE="${COHORT_SIZE:-1200}" COHORT_SIZE_TOTAL="${COHORT_SIZE_TOTAL:-1200}" COHORT_SIZE_FAIL="${COHORT_SIZE_FAIL:-0}" \
     SYSTEMCTL_LOG="$FIXTURE/systemctl.log" SYSTEMCTL_STATE="$FIXTURE/systemctl-state" PSQL_LOG="$FIXTURE/psql.log" PYTHON_LOG="$FIXTURE/python.log" TIMEOUT_LOG="$FIXTURE/timeout.log" CURL_LOG="$FIXTURE/curl.log" CURL_TEXT_LOG="$FIXTURE/curl-text.log" \
+    RALPH_NOTIFY_PYTHON="$FIXTURE/bin/notify-py" NOTIFY_PY_LOG="$FIXTURE/notify-py.log" \
     WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS="${WEEKEND_REFRESH_SKIP_IF_COMPLETED_WITHIN_HOURS:-}" WEEKEND_REFRESH_MAX_EXCLUDED_PCT="${WEEKEND_REFRESH_MAX_EXCLUDED_PCT:-25}" WEEKEND_REFRESH_TIMEOUT="${WEEKEND_REFRESH_TIMEOUT:-0}" \
     WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS="${WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS:-0}" WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS="${WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS:-3600}" WEEKEND_REFRESH_STALL_MINUTES="${WEEKEND_REFRESH_STALL_MINUTES:-45}" WEEKEND_REFRESH_QUIESCE_ATTEMPTS="${WEEKEND_REFRESH_QUIESCE_ATTEMPTS:-2}" WEEKEND_REFRESH_QUIESCE_SLEEP="${WEEKEND_REFRESH_QUIESCE_SLEEP:-0}" \
     PATH="$FIXTURE/bin:$PATH" RALPH_ENGINE_DIR="$FIXTURE/engine" WEEKEND_REFRESH_PSQL="$FIXTURE/bin/psql" WEEKEND_REFRESH_PYTHON="$FIXTURE/bin/python" WEEKEND_REFRESH_SYSTEMCTL="$FIXTURE/bin/systemctl" WEEKEND_REFRESH_LOG="$FIXTURE/log" \
@@ -338,6 +349,60 @@ sweep_notification_severities_are_graded() {
     else bad 'notification severity grading'; fi
 }
 
+# --- issue #1781: outcome classification -------------------------------------------------
+# The notify-py stub transcripts "ARGV: ..." / "STDIN: ..." per --log-only call;
+# this helper prints the ARGV line of the record whose STDIN carries $2.
+notify_outcome_argv() { awk -v needle="$2" '/^ARGV: /{argv=$0} index($0, "STDIN: ") && index($0, needle) {print argv; exit}' "$1"; }
+
+lifecycle_call_sites_classify_themselves() {
+    # Structural assertion: STARTING/heartbeat/completion classify themselves as
+    # lifecycle_*; everything else (STALL, every failure, traps) relies on the
+    # helper's actionable default, so severity and message text are untouched.
+    local completion_arg="\$COMPLETION_SEVERITY\" 'lifecycle_success'"
+    if grep -Fq 'local outcome="${3:-actionable}"' "$SCRIPT" \
+        && grep -Fq -- '--outcome "$outcome"' "$SCRIPT" \
+        && [[ "$(grep -cF "INFO 'lifecycle_start'" "$SCRIPT")" -eq 1 ]] \
+        && [[ "$(grep -cF "INFO 'lifecycle_progress'" "$SCRIPT")" -eq 1 ]] \
+        && [[ "$(grep -cF -- "$completion_arg" "$SCRIPT")" -eq 1 ]] \
+        && [[ "$(grep -cF 'lifecycle_resolved' "$SCRIPT")" -eq 0 ]]; then
+        ok 'lifecycle call sites pass --outcome while failure sites keep the actionable default'
+    else bad 'lifecycle outcome call sites'; fi
+}
+
+lifecycle_outcomes_reach_the_audit_writer() {
+    # End-to-end: the wrapper's notify.sh invocation must hand STARTING and the
+    # full-coverage completion to notify.py with their lifecycle outcomes.
+    local rc=0 argv; make_fixture; run_wrapper healthy || rc=$?
+    local okrun=1
+    argv="$(notify_outcome_argv "$FIXTURE/notify-py.log" 'Weekend Winner Refresh STARTING')"
+    [[ "$argv" == *'--outcome lifecycle_start'* ]] || okrun=0
+    argv="$(notify_outcome_argv "$FIXTURE/notify-py.log" 'COMPLETE — full population')"
+    [[ "$argv" == *'--outcome lifecycle_success'* ]] || okrun=0
+    if [[ "$rc" -eq 0 && "$okrun" == 1 ]]; then
+        ok 'STARTING and completion reach the audit writer as lifecycle_start/lifecycle_success'
+    else bad "lifecycle outcomes on audit path (rc=$rc; log=$(cat "$FIXTURE/notify-py.log" 2>/dev/null))"; fi
+    rm -rf "$FIXTURE"
+}
+
+heartbeat_outcome_reaches_the_audit_writer() {
+    local rc=0 argv; make_fixture
+    BULK_SLEEP=1 WEEKEND_REFRESH_WATCHDOG_INTERVAL_SECONDS=1 WEEKEND_REFRESH_HEARTBEAT_INTERVAL_SECONDS=0 WATCHDOG_PROGRESS='300|1' run_wrapper healthy || rc=$?
+    argv="$(notify_outcome_argv "$FIXTURE/notify-py.log" 'Weekend Refresh heartbeat')"
+    if [[ "$rc" -eq 0 && "$argv" == *'--outcome lifecycle_progress'* ]]; then
+        ok 'the hourly heartbeat reaches the audit writer as lifecycle_progress'
+    else bad "heartbeat outcome (rc=$rc; log=$(cat "$FIXTURE/notify-py.log" 2>/dev/null))"; fi
+    rm -rf "$FIXTURE"
+}
+
+failure_outcome_keeps_actionable_default() {
+    local rc=0 argv; make_fixture; run_wrapper bulk-fail || rc=$?
+    argv="$(notify_outcome_argv "$FIXTURE/notify-py.log" 'Weekend Refresh FAILED')"
+    if [[ "$rc" -eq 6 && "$argv" == *'--outcome actionable'* && "$argv" != *'--outcome lifecycle'* ]]; then
+        ok 'a failed sweep still pages with the actionable default outcome'
+    else bad "failure outcome (rc=$rc; argv=$argv)"; fi
+    rm -rf "$FIXTURE"
+}
+
 echo 'weekend_winner_refresh regression tests'
 # --- issue #1342 AC5/AC6: coverage is reported explicitly and recorded durably -----------
 LEDGER_REL="engine/state/weekend_refresh_coverage.jsonl"
@@ -479,6 +544,10 @@ preflight_teardown_abort_after_pass_proceeds
 preflight_silent_abort_fails_closed
 preflight_exits_without_interpreter_teardown
 sweep_notification_severities_are_graded
+lifecycle_call_sites_classify_themselves
+lifecycle_outcomes_reach_the_audit_writer
+heartbeat_outcome_reaches_the_audit_writer
+failure_outcome_keeps_actionable_default
 
 # ===== #1343: daily cadence — archived-population plumbing ==================
 include_archived_default_passes_flag() {

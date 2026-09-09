@@ -2719,7 +2719,8 @@ CREATE TABLE public.alert_fires (
     delivered boolean NOT NULL,
     source text NOT NULL,
     message_hash text,
-    payload jsonb
+    payload jsonb,
+    outcome text
 );
 
 
@@ -2728,6 +2729,13 @@ CREATE TABLE public.alert_fires (
 --
 
 COMMENT ON TABLE public.alert_fires IS 'V5.3 / issues #1310 + #1309: append-only notification fire ledger; never UPDATEd or DELETEd by application code. Expected severity values: CRITICAL, WARNING, INFO, DIGEST; expected delivery_action values: immediate, batch, drop. Values remain open for future literals.';
+
+
+--
+-- Name: COLUMN alert_fires.outcome; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.alert_fires.outcome IS 'V5.4 / issues #1802 + #1781: outcome classification distinguishing actionable failure from expected_suppressed, benign_close_lag, and lifecycle_* notifications. NULL means unclassified (legacy rows or unclassified producers) and MUST be treated as actionable by consumers. Values remain open for future literals.';
 
 
 --
