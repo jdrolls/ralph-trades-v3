@@ -18,6 +18,7 @@ import engineRouter from './routes/engine';
 import winnersRouter from './routes/winners';
 import leaderboardRouter from './routes/leaderboard';
 import liveRouter from './routes/live';
+import liveStrategyHistoryRouter from './routes/live-strategy-history';
 import propFarmRouter from './routes/prop-farm';
 import learningRouter from './routes/learning';
 import riskRouter from './routes/risk';
@@ -46,6 +47,8 @@ app.route('/', engineRouter);
 app.route('/', winnersRouter);
 app.route('/', leaderboardRouter);
 app.route('/', liveRouter);
+// #1703: slow historical payload for the strategy detail page — read-only router, no auth middleware.
+app.route('/', liveStrategyHistoryRouter);
 app.route('/', propFarmRouter);
 app.route('/', learningRouter);
 app.route('/', riskRouter);
