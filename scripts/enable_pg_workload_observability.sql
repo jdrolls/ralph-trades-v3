@@ -2,8 +2,9 @@
 -- Superuser, reload-only: ALTER SYSTEM + pg_reload_conf(). No restart.
 --
 -- pg_stat_statements requires shared_preload_libraries + postgres restart;
--- forbidden while live_positions.closed_at IS NULL rows exist; follow-up
--- after a flat book.
+-- forbidden while live_positions.closed_at IS NULL rows exist. Follow-up
+-- after a flat book: use scripts/enable_pg_stat_statements.sh
+-- (gate: zero open live_positions) — issue #1824.
 --
 -- Connection-multiplication warning: max_connections=100, work_mem=4MB
 -- already 400MB; raising globally multiplies by connections and parallel

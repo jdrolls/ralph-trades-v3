@@ -247,6 +247,35 @@ is harmless and recomputes on the next refresh).
    still hold `idle in transaction` across a backtest and rely on the backstop until a
    follow-up refactors them to precompute-then-persist.
 
+### Flat-book Postgres restart (e.g. enabling pg_stat_statements, #1824)
+
+`shared_preload_libraries` changes require a full postgres restart, which is
+forbidden while any `live_positions` row has `closed_at IS NULL` — a restart
+severs the live executor's connections. The book reliably flattens during the
+21:00–22:00 UTC futures maintenance halt (verified 6 consecutive days as of
+#1824); that is the window for this procedure.
+
+```bash
+# 1. Gate pre-check (must print 0; the script re-checks it itself anyway):
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -tA \
+  -c 'SELECT count(*) FROM live_positions WHERE closed_at IS NULL;'"
+
+# 2. Run the gated, idempotent enabler ON ralph-live (sudo channel):
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash scripts/enable_pg_stat_statements.sh"
+
+# 3. Evidence follow-up (weekly; stats reset on every restart):
+ssh ralph-live "sudo -n -u postgres psql -d ralph \
+  -f ~/live/ralph-trades-v3/scripts/collect_pg_workload_evidence.sql"
+```
+
+Exit codes: `0` ok/no-op · `2` gate blocked (open positions — try again in the
+next maintenance window) · `3` gate/query failure (fail closed, nothing
+changed) · `4` restart/readiness failure · `5` verification failure. Any
+non-zero exit means NO silent degradation — inspect before retrying. Never
+edit `postgresql.auto.conf` or restart postgres by hand to work around a
+refusal. See DATABASE_REFERENCE.md "Workload Observability & Memory Tuning
+Rationale" for the evidence cadence and the memory-tuning rules.
+
 ---
 
 ## Configuration Caching Behavior
