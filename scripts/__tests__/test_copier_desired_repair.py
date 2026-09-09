@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import inspect
+import json
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from copier_coverage_reconcile import CopierExclusion, Seat
+from copier_desired_repair import (
+    DETECTION_SLA_SECONDS,
+    apply_exact_onoff_repairs,
+    load_exclusion_evidence,
+    run_repair_cycle,
+)
+from copier_sim_mirror_canary import FAIL_NO_MIRROR, PASS, SimFill, prove_sim_mirror
+
+NOW = datetime(2026, 9, 9, 12, 0, tzinfo=timezone.utc)
+XML = """<Workspace>
+  <ApexCopierRootNode>
+    <Controls><account>SimCT-Tradeify-2</account><instrument>GC AUG26</instrument></Controls>
+    <Account1><account>SimRalph-2</account><onoff>false</onoff></Account1>
+    <Account2><account>SimRalph-Off</account><onoff>false</onoff></Account2>
+  </ApexCopierRootNode>
+</Workspace>"""
+
+
+def seat(follower: str = "SimRalph-2") -> Seat:
+    return Seat(
+        "1", "SimCT-Tradeify-2", "GC.v.0", "33", follower, "tradeify", "eval_passed",
+        "2026-07-01", role="live", execution_status="execution_verified", account_active=True,
+    )
+
+
+def exclusions(*followers: str) -> str:
+    entries = [
+        {
+            "master": "SimCT-Tradeify-2",
+            "instrument_root": "GC",
+            "resolved_contract": "GC AUG26",
+            "follower": follower,
+            "reason": "deliberate-sim-exclusion",
+        }
+        for follower in followers
+    ]
+    return json.dumps({
+        "source": "reviewed:1617",
+        "attested_at": "2026-09-09T12:00:00+00:00",
+        "entries": entries,
+    })
+
+
+def test_disarmed_eligible_follower_is_repaired_within_sla() -> None:
+    evidence = load_exclusion_evidence(exclusions("SimRalph-Off"), now=NOW)
+    result = run_repair_cycle(
+        [seat(), seat("SimRalph-Off")], XML, evidence, apply=True, now=NOW,
+    )
+    assert result.within_sla
+    assert result.elapsed_seconds < DETECTION_SLA_SECONDS
+    assert result.repaired_actions == ("arm_follower",)
+    assert result.converged_after is True
+    assert "SimRalph-2" in (result.repaired_xml or "")
+    assert ">true<" in (result.repaired_xml or "")
+    second = run_repair_cycle(
+        [seat(), seat("SimRalph-Off")], result.repaired_xml or XML, evidence, apply=True, now=NOW,
+    )
+    assert second.repaired_actions == ()
+    assert second.converged_after is True
+
+
+def test_excluded_follower_is_not_rearmed() -> None:
+    evidence = load_exclusion_evidence(exclusions("SimRalph-Off"), now=NOW)
+    result = run_repair_cycle(
+        [seat(), seat("SimRalph-Off")], XML, evidence, apply=True, now=NOW,
+    )
+    assert "SimRalph-Off" in (result.repaired_xml or "")
+    off_block = (result.repaired_xml or "").split("SimRalph-Off", 1)[1][:80]
+    assert "false" in off_block
+    assert all(diff.route.follower != "SimRalph-Off" or diff.action != "arm_follower" for diff in result.plan.diffs)
+
+
+def test_refuses_funded_repair_in_simulation_mode() -> None:
+    xml = XML.replace("SimRalph-2", "TDFY-1")
+    evidence = load_exclusion_evidence(exclusions(), now=NOW)
+    funded = seat("TDFY-1")
+    with pytest.raises(ValueError, match="non-simulation"):
+        run_repair_cycle([funded], xml, evidence, apply=True, now=NOW)
+
+
+def test_repair_module_never_calls_global_cancel() -> None:
+    import ast
+    import copier_desired_repair as module
+    tree = ast.parse(inspect.getsource(module))
+    names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    names.update(node.id for node in ast.walk(tree) if isinstance(node, ast.Name))
+    assert "cancel_all_orders" not in names
+    assert "cancelallorders" not in {item.lower() for item in names}
+
+
+def test_apply_rejects_ambiguous_follower_nodes() -> None:
+    xml = XML.replace(
+        "<Account2><account>SimRalph-Off</account><onoff>false</onoff></Account2>",
+        "<Account2><account>SimRalph-2</account><onoff>false</onoff></Account2>",
+    )
+    evidence = load_exclusion_evidence(exclusions(), now=NOW)
+    with pytest.raises(ValueError, match="ambiguous"):
+        run_repair_cycle([seat()], xml, evidence, apply=True, now=NOW)
+
+
+def test_omitted_exclusions_cannot_mean_exclude_none() -> None:
+    with pytest.raises(ValueError, match="source"):
+        load_exclusion_evidence("{}", now=NOW)
+
+
+def test_isolated_sim_canary_proves_mirror_and_rejects_prop_accounts() -> None:
+    leader = (SimFill("SimCT-Tradeify-2", "GC AUG26", "Buy", 1, 1000),)
+    follower = (SimFill("SimRalph-2", "GC AUG26", "Buy", 1, 1005),)
+    assert prove_sim_mirror(
+        leader_account="SimCT-Tradeify-2", follower_account="SimRalph-2",
+        instrument="GC AUG26", leader_fills=leader, follower_fills=follower,
+    ) == PASS
+    assert prove_sim_mirror(
+        leader_account="SimCT-Tradeify-2", follower_account="SimRalph-2",
+        instrument="GC AUG26", leader_fills=leader, follower_fills=(),
+    ) == FAIL_NO_MIRROR
+    with pytest.raises(ValueError, match="simulation account"):
+        prove_sim_mirror(
+            leader_account="SimCT-Tradeify-2", follower_account="TDFY-1",
+            instrument="GC AUG26", leader_fills=leader, follower_fills=follower,
+        )
+
+
+def test_apply_helper_is_importable_for_exact_actions() -> None:
+    from copier_coverage_reconcile import CopierRoute, CopierRouteDiff, CopierStatePlan
+    route = CopierRoute("SimCT-Tradeify-2", "GC", "GC AUG26", "SimRalph-2", "tradeify", "1", "33")
+    plan = CopierStatePlan((CopierRouteDiff(route, "follower_off", "disarmed", "arm_follower"),), ())
+    repaired = apply_exact_onoff_repairs(XML, plan, simulation_only=True)
+    assert repaired.count("true") == 1

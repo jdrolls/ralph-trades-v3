@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph 30-second desired-state copier repair timer (#1617)
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=30
+AccuracySec=1s
+Persistent=true
+Unit=ralph-copier-desired-repair.service
+
+[Install]
+WantedBy=timers.target

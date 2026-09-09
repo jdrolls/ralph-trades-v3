@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph desired-state copier detect/repair every 30s (#1617)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3/engine
+EnvironmentFile=%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/copier-desired-repair-wrapper.sh
+TimeoutStartSec=25
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
