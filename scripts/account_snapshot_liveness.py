@@ -16,6 +16,16 @@ problem, not evidence that a formerly reporting account stopped. Such
 ``received_at IS NULL`` accounts are excluded from both stale findings and fresh
 peer counts. This alert only detects accounts that WERE reporting and STOPPED.
 
+Scope (issue #1846): only seats with an active executor copy-trade path are
+monitored. The scope predicate mirrors the executor's ``_load_enabled_strategies``
+enable filter and its followers join (``prop_farm_accounts.sim_account_id =
+live_strategies.sim_account_id`` with ``ls.role='live'``, ``ls.is_enabled``,
+``execution_status IN ('execution_verified','grandfathered')``, and an active
+sim account). Accounts never wired for copy-trading — e.g. manual-trade evals
+with ``sim_account_id IS NULL`` or no enabled live-strategy row — have no
+fresh-snapshot expectation, so their darkness is configuration state, not an
+incident (#1846; recurrence of the #1064 class of false positives).
+
 The peer gate prevents a host-wide NT/ingestion outage from producing a page per
 account. A stale account pages only when at least one OTHER active account has a
 fresh snapshot. If no stale account has a fresh peer, findings are suppressed for
@@ -25,6 +35,8 @@ READ-ONLY except canonical ``alert_dedup`` bookkeeping through
 ``src.live._alert_dedup`` helpers. It never writes prop_farm_accounts,
 nt_account_snapshots, live_strategies, or live_positions. Dedup subjects are the
 plain per-account ``account_name`` so incidents and resolutions remain isolated.
+Resolution cooldown-acks the dedup row instead of deleting it (#1846), so an
+account flapping around the stale threshold cannot page unboundedly.
 
 Producer->consumer contract (account-snapshot-liveness-wrapper.sh greps these):
   * Always exactly one `SUMMARY: accounts_checked=N findings=M ok=O errors=E` line.
@@ -150,7 +162,11 @@ def load_active_account_snapshots(
     """Load active accounts and their latest snapshot using the LATERAL pattern.
 
     ``received_at`` comes from ``nt_latest_account_snapshots`` (#1705). The query
-    is a bounded read over the small active fleet.
+    is a bounded read over the small active fleet. The EXISTS clause (#1846)
+    narrows the fleet to seats with an active executor copy-trade path — the
+    same predicate as the executor's ``_load_enabled_strategies`` — so
+    never-wired accounts (manual-trade evals, ``sim_account_id IS NULL``) are
+    out of scope.
     """
     from sqlalchemy import text
 
@@ -158,6 +174,11 @@ def load_active_account_snapshots(
     # it monitors only seats that can receive copy-trade activity. ``eval_passed``
     # and ``pa_pending`` intentionally have no expectation of fresh NT snapshots
     # while PA activation payment/paperwork is outstanding.
+    #
+    # Issue #1846: the status filter alone still included accounts the executor
+    # never trades (no sim linkage / no enabled live-strategy row), so their
+    # darkness flapped around the stale threshold and paged endlessly. The
+    # EXISTS below mirrors the executor's enable predicate exactly.
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     rows = db.execute(text(f"""
         SELECT pfa.account_name,
@@ -167,6 +188,16 @@ def load_active_account_snapshots(
           LEFT JOIN nt_latest_account_snapshots latest_snapshot
             ON latest_snapshot.account_name = pfa.account_name
          WHERE pfa.status = ANY(:copy_trading_statuses)
+           AND EXISTS (
+               SELECT 1
+                 FROM live_strategies ls
+                 JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                WHERE ls.sim_account_id = pfa.sim_account_id
+                  AND ls.role = 'live'
+                  AND ls.is_enabled = TRUE
+                  AND ls.execution_status IN ('execution_verified', 'grandfathered')
+                  AND sa.is_active = TRUE
+           )
            {account_clause}
          ORDER BY pfa.account_name
     """), {
@@ -237,7 +268,17 @@ def run(
         }
         for subject_id in list_open_subjects_sync(_ALERT_TYPE):
             if subject_id in fresh_names:
-                acknowledge_sync(_ALERT_TYPE, subject_id)
+                # Issue #1846: cooldown-ack instead of DELETE. The acked row
+                # keeps its ``ack_at`` (and a bumped ``last_fired``), so a
+                # flap around the stale boundary is suppressed for
+                # ``reminder_minutes`` and only then pages again as a
+                # reminder — the old delete-then-"new" cycle paged
+                # unboundedly. ``record_fire_sync`` clears ``ack_at``, so a
+                # real re-fire reopens the incident and a later resolve
+                # remains possible.
+                acknowledge_sync(
+                    _ALERT_TYPE, subject_id, cooldown_minutes=reminder_minutes
+                )
                 resolved.append(subject_id)
 
     payload = {
