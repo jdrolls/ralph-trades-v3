@@ -156,6 +156,17 @@ def test_two_sql_sessions_reach_slo_then_attributable_fault_fails(database):
                      {'stamp':second['signals'][0]['created_at'], 'hash':second['signals'][0]['event_hash']})
     assert emit(engine, first)['inserted'] == 1
     assert emit(engine, second)['inserted'] == 1
+    # Virtual-time discipline: insert_executor_event leaves created_at to the
+    # DB default (REAL now()). Once real UTC crossed the fixture window end
+    # (2026-09-09 23:00Z) evaluate_slo's window binding rejected every
+    # observation as 'invalid' and this test went inconclusive day-after-day.
+    # Stamp the emitted observation events into their own virtual sessions.
+    with engine.begin() as conn:
+        conn.execute(text("""UPDATE executor_canary_events SET created_at=:stamp
+            WHERE detail->>'action'='canary_session_observation'
+              AND detail->>'session_date'=:sdate"""),
+            [{'stamp': first['now'], 'sdate': first['session_date'].isoformat()},
+             {'stamp': second['now'], 'sdate': second['session_date'].isoformat()}])
     with engine.connect() as conn:
         events = [dict(r) for r in conn.execute(text('SELECT * FROM executor_canary_events')).mappings()]
     snapshot = {'feature':first['feature'], 'canary_seats':[
