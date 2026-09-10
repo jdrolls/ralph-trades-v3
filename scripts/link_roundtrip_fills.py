@@ -40,6 +40,11 @@ Safety
 - DRY-RUN BY DEFAULT. Writes only with `--apply`.
 - `verify_linkage()` returns bool; `main()` exits 1 on any failure (money-path
   DB-write discipline) so a `set -e` cron wrapper surfaces failures.
+- The verify audit is scoped to the pos_ids `run()` actually examined (#1853) and
+  the run re-plans its own DEFERRED positions once at the end, so a concurrent
+  reconciler link mid-run or an ambiguity resolved by the run's own later links
+  can no longer produce a false residual-fail (the 2026-09-08/09 CRITICAL
+  nightly-batch alarms).
 - Each UPDATE is scoped `WHERE id=:fid AND matched_position_id IS NULL` with a
   rowcount==1 guard -> never steals an already-linked fill, idempotent on re-run.
 - Each candidate fill is consumed at most once per run (no double-linking).
@@ -451,9 +456,17 @@ def _link_fill(db, fill_id, pos_id):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def run(db, args):
-    """Plan + (optionally) apply links. Returns a result dict."""
+    """Plan + (optionally) apply links. Returns a result dict.
+
+    The result carries `examined_ids` — the pos_id set this run actually loaded and
+    processed — so `verify_linkage` audits ONLY that set (#1853). Verify re-loads the
+    cohort in post-apply state; without scoping it, a position that became single-leg
+    AFTER `run()` took its snapshot (e.g. the live reconciler linked its first leg
+    mid-run) is flagged as a residual the run never had a chance to process — a false
+    nightly-batch FAILED alarm (2026-09-08: 7 such positions -> CRITICAL alert #1853)."""
     positions = _load_target_positions(db, args)
     consumed = set()
+    examined_ids = set()
     planned = 0
     applied = 0
     positions_completed = 0
@@ -461,10 +474,17 @@ def run(db, args):
     examined = 0
     commits = 0
     last_committed_completed = 0
+    # Positions the main pass DEFERRED while still single-leg (skipped_no_candidate).
+    # Re-planned once after the loop (#1853): this run's OWN later links can resolve an
+    # earlier position's qty ambiguity (2026-09-09: pos 18048 deferred on 2 eligible
+    # fills; a later position consumed one of them; single-pass never revisited -> verify
+    # saw the now-unambiguous candidate and FAILED the batch on the run's own artifacts).
+    deferred = []
 
     for prow in positions:
         examined += 1
         pos_id = _row_get(prow, "pos_id")
+        examined_ids.add(pos_id)
         linked = _linked_fills(db, pos_id)
         if not linked:
             # Defensive: the EXISTS clause guarantees >=1, but a concurrent change could
@@ -500,6 +520,7 @@ def run(db, args):
             present = {_norm_side(_row_get(f, "side")) for f in linked}
             if len(present) < 2:
                 skipped_no_candidate += 1
+                deferred.append((pos_id, pos))
             continue
 
         planned += len(to_link)
@@ -518,12 +539,57 @@ def run(db, args):
             commits += 1
             last_committed_completed = positions_completed
 
+    # ── Fixpoint re-pass (#1853) ─────────────────────────────────────────────
+    # ONE extra pass over the positions the main loop DEFERRED, with FRESH
+    # linked-fills + candidate queries. The main loop processes positions strictly in
+    # opened_at order with a single shared `consumed` set, so a DEFERRED position can
+    # have its ambiguity resolved by a LATER position's link (its competing neighbor
+    # fill gets consumed). The single pass never revisits it, and verify_linkage —
+    # which re-plans against the post-apply state — would then FAIL the whole batch on
+    # a candidate that became unambiguous through this run's own work. Re-planning
+    # once reaches the same fixpoint the verify audit asserts, inside the run itself.
+    # Same planner, same consumed set, same guards (scoped IS-NULL UPDATE, consume-
+    # only-on-accept) — no new write semantics, strictly the run's own deferred work.
+    for pos_id, pos in deferred:
+        linked = _linked_fills(db, pos_id)
+        if not linked:
+            continue
+        present = {_norm_side(_row_get(f, "side")) for f in linked}
+        if len(present) >= 2:
+            continue  # completed since the main pass (by this run's own links)
+        anchor = linked[0]
+        account = _row_get(anchor, "account")
+        instrument = _row_get(anchor, "instrument")
+        opened_at = pos.get("opened_at")
+        closed_at = pos.get("closed_at")
+        if account is None or instrument is None or opened_at is None or closed_at is None:
+            continue
+        win_start = opened_at - timedelta(seconds=OPEN_TOL_SECS)
+        win_end = closed_at + timedelta(seconds=CLOSE_TOL_SECS)
+        candidates = _candidate_fills(db, account, instrument, win_start, win_end)
+        linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
+        cand_dicts = [
+            {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time"),
+             "quantity": _row_get(c, "quantity")}
+            for c in candidates
+        ]
+        to_link = plan_links_for_position(pos, linked_dicts, cand_dicts, consumed)
+        if not to_link:
+            continue
+        planned += len(to_link)
+        if args.apply:
+            for fid in to_link:
+                _link_fill(db, fid, pos_id)
+                applied += 1
+        positions_completed += 1
+
     if args.apply:
         db.commit()
         commits += 1
 
     return {
         "examined": examined,
+        "examined_ids": examined_ids,
         "planned_links": planned,
         "applied_links": applied,
         "positions_completed": positions_completed,
@@ -532,10 +598,18 @@ def run(db, args):
     }
 
 
-def verify_linkage(db, args) -> bool:
+def verify_linkage(db, args, examined_ids=None) -> bool:
     """Post-apply audit: in the cohort, assert NO closed position retained a single-leg
     state THAT had a linkable candidate (i.e. the backfill actually closed the gaps it
     could). Returns True on success. Fail-safe: any exception -> False.
+
+    `examined_ids` (#1853) scopes the audit to the positions `run()` actually loaded
+    and processed. Verify re-loads the cohort AFTER the apply; a position that became
+    single-leg mid-run (the live reconciler linked its first leg between `run()`'s
+    snapshot and this re-load) is cohort-visible NOW but was never eligible for THIS
+    run — flagging it is a false FAILED alarm (2026-09-08: exactly this produced 7
+    phantom residuals -> CRITICAL alert #1853). Skipped positions are reported and
+    left for the next run's cohort. None (legacy callers) audits the full cohort.
 
     A position legitimately still single-leg because no candidate fill exists is NOT a
     failure (that is the #503 'no ground truth' class, which correctly DEFERS downstream).
@@ -544,8 +618,13 @@ def verify_linkage(db, args) -> bool:
         positions = _load_target_positions(db, args)
         consumed = set()
         residual_fixable = 0
+        not_examined = 0
         for prow in positions:
             pos_id = _row_get(prow, "pos_id")
+            if examined_ids is not None and pos_id not in examined_ids:
+                # Became cohort-eligible only after run()'s snapshot — next run's work.
+                not_examined += 1
+                continue
             linked = _linked_fills(db, pos_id)
             if not linked:
                 continue
@@ -571,6 +650,9 @@ def verify_linkage(db, args) -> bool:
             ]
             if plan_links_for_position(pos, linked_dicts, cand_dicts, consumed):
                 residual_fixable += 1
+        if not_examined:
+            print(f"[INFO] verify_linkage: {not_examined} cohort position(s) became single-leg after this run's "
+                  f"snapshot (concurrent reconciler links) — left for the next run, not audited here")
         if residual_fixable:
             print(f"[FAIL] verify_linkage: {residual_fixable} position(s) still single-leg with a linkable candidate")
             return False
@@ -625,7 +707,9 @@ def main(argv=None):
 
         ok = True
         if args.apply:
-            ok = verify_linkage(db, args)
+            # Scope the audit to what THIS run examined (#1853) — the post-apply cohort
+            # re-load can contain positions run() never had a chance to process.
+            ok = verify_linkage(db, args, result.get("examined_ids"))
 
     if not ok:
         return 1
