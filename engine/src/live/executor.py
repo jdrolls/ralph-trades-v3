@@ -9677,6 +9677,48 @@ class StrategyExecutor:
             "bar_export_short_rollup", subject_id, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
 
+    async def _notify_bar_export_failed(self, instrument_id: str, error: Exception) -> None:
+        """Issue #1845: alert when the daily bar export itself FAILED.
+
+        A failed export means no parquet for that instrument-day — the
+        post-market audit runs with a hole and nothing downstream can
+        recover it in-process. Previously this path only logged a warning
+        while the unmarked `_bars_exported_today` slot re-armed the export
+        every tick (~0.5 Hz), so a real total-write failure surfaced as
+        alert-flood noise instead of one actionable signal. Bounded to ONE
+        fire per instrument-day by the export loop's finally-block.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        root = instrument_id.split(".")[0]
+        if not token or not chat_id:
+            record_fire(
+                "bar_export_failed", root, severity=SEVERITY_WARNING, delivery_action=ACTION_DROP, delivered=False,
+            )
+            return
+        msg = (
+            f"🚨 <b>Ralph Bar Export Failed: {root}</b>\n\n"
+            f"No parquet written for today — post-session audit will have a hole.\n"
+            f"Error: <code>{str(error)[:300]}</code>\n"
+            f"Check ralph-live logs (daily_bar_export_failed) and disk state."
+        )
+        delivered = False
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}
+                )
+                delivered = True
+        except Exception as e:
+            log.warning("telegram_bar_export_failed_alert: %s", str(e))
+        record_fire(
+            "bar_export_failed", root, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
+
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
 
@@ -17407,9 +17449,9 @@ class StrategyExecutor:
             try:
                 bars = self.md_feed.get_bars(instrument_id, limit=2000)
                 if bars is None or bars.empty:
-                    # Mark as attempted so a no-bars instrument doesn't tight-loop
-                    # every tick.  The slot will naturally refresh tomorrow.
-                    self._bars_exported_today[instrument_id] = today_iso
+                    # Marking-as-attempted for the no-bars case happens in the
+                    # `finally` below (issue #1845: single ownership of the
+                    # once-per-day invariant).
                     log.warning("daily_bar_export_no_bars: instrument=%s", instrument_id)
                     continue
 
@@ -17449,9 +17491,33 @@ class StrategyExecutor:
                                 instrument_id, today_et, session_end_utc,
                                 effective_session_end_utc,
                             )
+
+                    # Issue #1845: products whose REGULAR day session ends before
+                    # the strategy-derived session end (grains close 14:20 ET
+                    # vs the default RTH 16:00 ET) can never have bars past
+                    # their close — clamp so complete data does not read as a
+                    # permanent ~101-minute "short". Unmapped roots return None
+                    # (safe direction: never clamp).
+                    from src.utils.trading_calendar import get_regular_close
+                    regular_close = get_regular_close(
+                        today_et, instrument_id.split(".")[0]
+                    )
+                    if regular_close is not None:
+                        regular_close_utc = regular_close.astimezone(
+                            _tz.utc
+                        ).replace(tzinfo=None)
+                        if regular_close_utc < effective_session_end_utc:
+                            effective_session_end_utc = regular_close_utc
+                            log.info(
+                                "daily_bar_export_regular_close_clamp: "
+                                "instrument=%s date=%s nominal_end=%s "
+                                "clamped_end=%s",
+                                instrument_id, today_et, session_end_utc,
+                                effective_session_end_utc,
+                            )
                 except Exception as ec_err:  # noqa: BLE001 — never break the export
                     log.debug(
-                        "daily_bar_export_early_close_clamp_skipped: instrument=%s "
+                        "daily_bar_export_session_clamp_skipped: instrument=%s "
                         "date=%s error=%s", instrument_id, today_et, str(ec_err),
                     )
 
@@ -17496,7 +17562,6 @@ class StrategyExecutor:
                 symbol = instrument_id.split(".")[0]
                 filepath = export_dir / f"{today_str}_{symbol}.parquet"
                 bars.to_parquet(filepath)
-                self._bars_exported_today[instrument_id] = today_iso
                 exported_now.append(symbol)
                 log.debug(
                     "daily_bar_exported: instrument=%s bars=%d first=%s last=%s",
@@ -17520,6 +17585,20 @@ class StrategyExecutor:
                     )
             except Exception as e:
                 log.warning("daily_bar_export_failed: instrument=%s error=%s", instrument_id, str(e))
+                # Issue #1845: fail LOUD, not silent — the day's parquet is
+                # lost and the post-market audit will have a hole. One alert
+                # per instrument-day (the finally below marks the attempt).
+                await self._notify_bar_export_failed(instrument_id, e)
+            finally:
+                # Issue #1845: attempted-once-per-day invariant. A failure
+                # ABOVE (e.g. the parquet write) previously left this
+                # instrument unmarked, so the main loop re-attempted the
+                # export every ~tick — re-fetching a futile gap fill from
+                # IBKR and re-firing the rollup alert ~2000x/hour for the
+                # rest of the evening (7,760 fires in 2 days). Every failure
+                # mode is now bounded to ONE attempt + ONE alert per day;
+                # tomorrow's export slot recovers naturally.
+                self._bars_exported_today[instrument_id] = today_iso
 
         if exported_now:
             log.info(

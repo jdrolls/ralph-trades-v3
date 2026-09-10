@@ -121,7 +121,16 @@ def attach_cme_coverage_provenance(
     *,
     known_feed_gaps: Optional[Iterable[CoverageInterval | Sequence[object]]] = None,
 ) -> pd.DataFrame:
-    """Attach production session/feed provenance without copying OHLCV data."""
+    """Attach production session/feed provenance without copying OHLCV data.
+
+    Attr values are stored as JSON-safe ``[start, end]`` ISO-string pairs
+    (#1845): ``DataFrame.to_parquet`` serializes ``attrs`` into the parquet
+    key-value metadata, and a single ``pd.Timestamp`` in there raises
+    ``TypeError: Object of type Timestamp is not JSON serializable`` — which
+    broke every daily bar export from 2026-09-08 onward. Consumers normalize
+    the strings back to intervals via :func:`_normalize_intervals`, so
+    ``resample_ohlcv_with_coverage`` accepts either form.
+    """
     if df.empty or not isinstance(df.index, pd.DatetimeIndex):
         return df
     attrs = dict(getattr(df, "attrs", {}))
@@ -129,12 +138,23 @@ def attach_cme_coverage_provenance(
         attrs.get("coverage_instrument_id") != instrument_id
         or "coverage_session_windows" not in attrs
     ):
-        attrs["coverage_session_windows"] = cme_globex_session_windows(
-            pd.DatetimeIndex(df.index), instrument_id
+        attrs["coverage_session_windows"] = _jsonable_intervals(
+            cme_globex_session_windows(pd.DatetimeIndex(df.index), instrument_id)
         )
+    else:
+        # Self-heal a value carried in from an older in-memory producer or a
+        # parquet round-trip so a non-JSON-safe form can never survive here.
+        try:
+            attrs["coverage_session_windows"] = _jsonable_intervals(
+                attrs["coverage_session_windows"]
+            )
+        except (TypeError, ValueError):
+            attrs["coverage_session_windows"] = _jsonable_intervals(
+                cme_globex_session_windows(pd.DatetimeIndex(df.index), instrument_id)
+            )
     attrs["coverage_instrument_id"] = instrument_id
     if known_feed_gaps is not None:
-        attrs["known_feed_gaps"] = list(known_feed_gaps)
+        attrs["known_feed_gaps"] = _jsonable_intervals(known_feed_gaps)
     df.attrs = attrs
     return df
 
@@ -164,6 +184,24 @@ def _normalize_timestamp(ts: object, target_tz: object) -> pd.Timestamp:
     if value.tzinfo is None:
         return value.tz_localize(target_tz)
     return value.tz_convert(target_tz)
+
+
+def _jsonable_timestamp(ts: object) -> str:
+    """ISO-8601 string for one interval endpoint (naive-UTC convention)."""
+    return _normalize_timestamp(ts, None).isoformat()
+
+
+def _jsonable_intervals(
+    intervals: Iterable[CoverageInterval | Sequence[object]],
+) -> list[list[str]]:
+    """``[start, end]`` ISO-string pairs — JSON-safe for parquet attrs (#1845).
+
+    Idempotent: already-string pairs round-trip to identical strings.
+    """
+    return [
+        [_jsonable_timestamp(iv.start), _jsonable_timestamp(iv.end)]
+        for iv in (_as_interval(raw) for raw in intervals)
+    ]
 
 
 def _normalize_intervals(
