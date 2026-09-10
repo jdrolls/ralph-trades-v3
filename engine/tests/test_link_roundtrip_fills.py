@@ -767,6 +767,21 @@ def test_verify_scoped_to_examined_ids_ignores_mid_run_cohort_additions():
     assert lk.verify_linkage(db, _Args(apply=True), None) is False
 
 
+def test_verify_scoped_still_fails_examined_linkable_residual():
+    # Grok-review nit (#1853 PR): the scoping must NOT blunt the audit into an
+    # always-pass. A position run() DID examine but left unlinked with a linkable
+    # candidate (here: dry-run examine, then audit) must STILL fail verify.
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close(pos_id=12)
+    cand = _Row(id=712, side="Long", price=100.0, quantity=1, nt_time=C,
+                account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=False))        # examines 12, applies nothing
+    assert res["examined_ids"] == {12}
+    assert res["planned_links"] == 1            # candidate was linkable
+    assert lk.verify_linkage(db, _Args(apply=True), res["examined_ids"]) is False
+
+
 def test_run_repass_links_deferred_position_after_own_link_resolves_ambiguity():
     # Path B (2026-09-09, pos 18048): two same-side qty-1 fills in-window -> DEFER (sum 2
     # != leg_size 1); a LATER position consumes the competing neighbor fill; the run's
