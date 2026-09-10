@@ -103,6 +103,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
             "followers_checked": 1, "findings": len(surfaced), "ok": 0, "errors": 0,
             "skipped_stale": 0, "whole_host": False, "partial_coverage": 0,
             "unmatched_mirror": 0, "coverage_floor": 0.95, "pair_window_seconds": 120,
+            "stamp_skew_seconds": 60,
             "suppressed_dedup": 0,
             "session_start": self.session_start.isoformat(), "surfaced": surfaced, "resolved": [],
         }
@@ -250,7 +251,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertEqual(
             "🚨 ALARM: dark-follower-liveness UNMATCHED_MIRROR_FILLS "
             f"account=PA-unmatched firm=Apex master=SIM-1 mirror_fills=9 unmatched=1 "
-            f"pair_window_s=120 session_start={self.session_start.isoformat()}",
+            f"pair_window_s=120 stamp_skew_s=60 session_start={self.session_start.isoformat()}",
             lines[0],
         )
         self.assertIn("unmatched_mirror=1", lines[-1])
@@ -263,6 +264,7 @@ class DarkFollowerLivenessTests(unittest.TestCase):
             ["--coverage-floor", "0"], ["--coverage-floor", "abc"],
             ["--min-coverage-sample", "0"], ["--settle-seconds", "-1"],
             ["--pair-window-seconds", "0"], ["--pair-window-seconds", "abc"],
+            ["--stamp-skew-seconds", "0"], ["--stamp-skew-seconds", "abc"],
         ):
             with self.subTest(arguments=arguments), \
                     patch.object(sys, "argv", [str(_MONITOR), *arguments]), \
@@ -327,16 +329,30 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         )
 
     def test_attribution_requires_causal_side_quantity_and_current_session(self) -> None:
-        """Same-symbol fills within 120s cannot be credited or suppressed by themselves."""
+        """Same-symbol fills within the window cannot be credited or suppressed by themselves."""
         predicate = monitor._mirror_attribution_predicate(
             "m", "ne", session_start_param="session_start", session_end_param="settle_cutoff",
         )
         self.assertIn("m.side = ne.side", predicate)
         self.assertIn("m.quantity = ne.quantity", predicate)
-        self.assertIn("m.nt_time <= ne.nt_time", predicate)
+        self.assertIn("ne.nt_time >= m.nt_time - :stamp_skew", predicate)
         self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
         self.assertIn("m.nt_time >= :session_start", predicate)
         self.assertIn("m.nt_time <= :settle_cutoff", predicate)
+
+    def test_attribution_tolerates_bounded_pre_master_stamp_skew(self) -> None:
+        """#1849: a real-time copy stamped BEFORE its master still pairs.
+
+        On 2026-09-10 every flagged mirror was stamped 0.1-55.1s before its master
+        (CrossTrade fill-event stamp vs order-pipeline ingest stamp). The old
+        one-directional ``master <= mirror`` clause misread all of them as dark
+        and unattributed while the copier executed within one second.
+        """
+        predicate = monitor._mirror_attribution_predicate("m", "ne")
+        # The window is two-sided: a bounded backward skew, not unbounded history.
+        self.assertIn("ne.nt_time >= m.nt_time - :stamp_skew", predicate)
+        self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
+        self.assertNotIn("m.nt_time <= ne.nt_time", predicate)
 
     def test_active_attribution_counts_only_settled_mirrors(self) -> None:
         from unittest.mock import patch
@@ -373,7 +389,15 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         sql, params = calls[0]
         self.assertGreaterEqual(sql.count("ne.nt_time <= :settle_cutoff"), 4)
         self.assertIn("m.nt_time <= :settle_cutoff", sql)
+        self.assertIn("ne.nt_time >= m.nt_time - :stamp_skew", sql)
         self.assertEqual(self.now - timedelta(seconds=300), params["settle_cutoff"])
+        self.assertEqual(timedelta(seconds=60), params["stamp_skew"])
+        self.assertEqual(timedelta(seconds=120), params["pair_window"])
+
+    def test_active_attribution_rejects_nonpositive_stamp_skew(self) -> None:
+        with self.assertRaisesRegex(ValueError, "stamp_skew_seconds must be > 0"):
+            monitor.load_active_followers(
+                None, 90, self.now, self.session_start, stamp_skew_seconds=0)
 
     def test_history_attribution_rejects_cross_session_near_boundary_fills(self) -> None:
         """The NY 09:30 boundary, not a symmetric lag window, defines a session."""
@@ -422,6 +446,11 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertEqual(datetime(2026, 7, 12, tzinfo=timezone.utc).date(), params["last_date"])
         self.assertEqual(datetime(2026, 6, 29, tzinfo=timezone.utc).date(), params["first_date"])
         self.assertEqual(timedelta(seconds=120), params["pair_window"])
+        self.assertEqual(timedelta(seconds=60), params["stamp_skew"])
+
+    def test_history_attribution_rejects_nonpositive_stamp_skew(self) -> None:
+        with self.assertRaisesRegex(ValueError, "stamp_skew_seconds must be > 0"):
+            monitor.load_coverage_history(None, 14, self.now, stamp_skew_seconds=-1)
 
     def test_load_active_followers_rejects_impossible_unmatched_count(self) -> None:
         from unittest.mock import patch
