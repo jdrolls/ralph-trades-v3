@@ -112,7 +112,14 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from urllib.parse import quote
 
-from alert_triage_github import issue_number as parse_issue_number, post_json
+from alert_triage_github import (
+    ISSUE_SCAN_JSON_FIELDS,
+    is_closed_stale,
+    issue_number as parse_issue_number,
+    parse_github_datetime,
+    post_json,
+    tracked_issue_from_gh,
+)
 import alert_incidents
 from alert_outcome import (
     actionable_filter_sql,
@@ -156,9 +163,10 @@ GH_TIMEOUT_SECONDS = 60
 # lookup must NOT go through `gh issue list --search`. `repeat_alert_killer.py`
 # (#1311) scans the same way for the same reason — the two must agree or each
 # becomes blind to the other's issues.
-# Saturating this window is fail-CLOSED (see GitHubClient.list_open_issues): an
-# unseen older issue would mean a duplicate filing, so the run aborts instead.
+# Saturating this window is fail-CLOSED (see GitHubClient.list_tracked_issues):
+# an unseen older issue would mean a duplicate filing, so the run aborts instead.
 OPEN_ISSUE_SCAN_LIMIT = 500
+CLOSED_ISSUE_SCAN_LIMIT = 500
 
 # ─── Markers ───────────────────────────────────────────────────────────────
 # Rendered into issue/comment bodies and matched back by exact substring.
@@ -183,6 +191,8 @@ ACTION_FILE = "file"
 ACTION_COMMENT = "comment-on-repeat-alert-issue"
 ACTION_SKIP_TRACKED = "skip-already-tracked"
 ACTION_SKIP_NOTED = "skip-repeat-alert-issue-already-noted"
+ACTION_SKIP_CLOSED = "skip-closed-stale"
+ACTION_REOPEN = "reopen-closed-issue"
 
 
 def _log(message: str) -> None:
@@ -590,8 +600,9 @@ def build_issue_body(
         "#1810) never create an `alert_dedup` row, and a bare `UPDATE` silently "
         "no-ops (0 rows) so the acknowledgement can never stick.",
         "",
-        "3. Otherwise fix it and close this issue. Closing is manual — resolution "
-        "detection is deliberately out of scope (#1312 non-goals).",
+        "3. Otherwise fix it and close this issue. A sticky close (no fire after "
+        "closedAt + 1h, or an ack_at stamp) is enough — the routine will not mint "
+        "a second number. A later fire reopens this issue (#1857).",
         "",
         "---",
         "",
@@ -780,13 +791,7 @@ class GitHubClient:
             )
         return proc.stdout
 
-    def list_open_issues(self) -> list:
-        """Every open issue with its body, for local marker matching.
-
-        Raises :class:`GitHubError` when the scan window saturates: a tracking
-        issue could then be just outside it, and "did not see the marker" would
-        become a duplicate filing. Fail CLOSED — the run aborts and pages.
-        """
+    def _list_issues(self, state: str, limit: int) -> list:
         raw = self._run(
             [
                 "issue",
@@ -794,11 +799,11 @@ class GitHubClient:
                 "--repo",
                 self.repo,
                 "--state",
-                "open",
+                state,
                 "--limit",
-                str(OPEN_ISSUE_SCAN_LIMIT),
+                str(limit),
                 "--json",
-                "number,title,body",
+                ISSUE_SCAN_JSON_FIELDS,
             ]
         )
         try:
@@ -807,12 +812,35 @@ class GitHubClient:
             raise GitHubError(f"gh issue list returned non-JSON: {exc}") from exc
         if not isinstance(data, list):
             raise GitHubError("gh issue list returned an unexpected shape")
-        if len(data) >= OPEN_ISSUE_SCAN_LIMIT:
+        if len(data) >= limit:
             raise GitHubError(
-                f"open-issue scan hit its {OPEN_ISSUE_SCAN_LIMIT}-issue window — cannot "
+                f"{state}-issue scan hit its {limit}-issue window — cannot "
                 f"prove an existing tracking issue is not just outside it; filing nothing"
             )
         return data
+
+    def list_open_issues(self) -> list:
+        """Every open issue with its body, for local marker matching.
+
+        Raises :class:`GitHubError` when the scan window saturates: a tracking
+        issue could then be just outside it, and "did not see the marker" would
+        become a duplicate filing. Fail CLOSED — the run aborts and pages.
+        """
+        return self._list_issues("open", OPEN_ISSUE_SCAN_LIMIT)
+
+    def list_tracked_issues(self) -> list:
+        """Open + closed issues with state/closedAt, for sticky-close matching.
+
+        Either page saturating fails CLOSED — same reason as
+        :meth:`list_open_issues`. Closed scan is how #1857 stops a human close
+        from looking like "never tracked".
+        """
+        return self._list_issues("open", OPEN_ISSUE_SCAN_LIMIT) + self._list_issues(
+            "closed", CLOSED_ISSUE_SCAN_LIMIT
+        )
+
+    def reopen_issue(self, number: int) -> None:
+        self._run(["issue", "reopen", str(number), "--repo", self.repo])
 
     def issue_comment_bodies(self, number: int) -> list:
         raw = self._run(
@@ -837,18 +865,37 @@ class GitHubClient:
         post_json(self._run, f"repos/{self.repo}/issues/{number}/comments", {"body": body})
 
 
-def find_issue_with_marker(issues: Sequence, marker: str) -> Optional[int]:
-    """Lowest-numbered open issue whose body contains ``marker``, else None.
+def find_issue_with_marker(
+    issues: Sequence, marker: str, *, states: Optional[Sequence[str]] = None
+) -> Optional[int]:
+    """Lowest-numbered issue whose body contains ``marker``, else None.
 
     Exact substring match against the fetched bodies — never GitHub search,
-    which does not reliably index HTML comments.
+    which does not reliably index HTML comments. ``states`` filters on the
+    normalised GitHub state (OPEN/CLOSED); default is any state.
     """
-    matches = [
-        int(issue["number"])
-        for issue in issues
-        if marker in str(issue.get("body") or "") and issue.get("number") is not None
-    ]
+    wanted = None if states is None else {str(s).upper() for s in states}
+    matches = []
+    for issue in issues:
+        if marker not in str(issue.get("body") or "") or issue.get("number") is None:
+            continue
+        tracked = tracked_issue_from_gh(dict(issue))
+        if tracked is None:
+            continue
+        if wanted is not None and tracked.state not in wanted:
+            continue
+        matches.append(int(tracked.number))
     return min(matches) if matches else None
+
+
+def _issue_by_number(issues: Sequence, number: int) -> Optional[dict]:
+    for issue in issues:
+        try:
+            if int(issue.get("number")) == int(number):
+                return dict(issue)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 # ─── Planning: where the #1311 precedence rule lives ───────────────────────
@@ -862,7 +909,7 @@ class Plan:
     reason: str = ""
 
 
-def plan_candidate(candidate: Candidate, open_issues: Sequence) -> Plan:
+def plan_candidate(candidate: Candidate, tracked_issues: Sequence) -> Plan:
     """Decide what to do with one candidate. BOTH markers are checked here.
 
     Order is the whole point:
@@ -871,7 +918,9 @@ def plan_candidate(candidate: Candidate, open_issues: Sequence) -> Plan:
       2. A #1311 repeat-alert issue open -> COMMENT on it, file nothing.
          **#1311 wins.** This is the branch that stops a chronic CRITICAL from
          generating two issues every night.
-      3. Neither -> file.
+      3. A closed marker whose last fire is stale -> skip (#1857).
+      4. A closed marker whose last fire is a relapse -> reopen, do not file.
+      5. Neither -> file.
     """
     critical_marker = render_marker(
         CRITICAL_ALERT_MARKER, candidate.alert_type, candidate.subject_id
@@ -880,7 +929,9 @@ def plan_candidate(candidate: Candidate, open_issues: Sequence) -> Plan:
         REPEAT_ALERT_MARKER, candidate.alert_type, candidate.subject_id
     )
 
-    existing_critical = find_issue_with_marker(open_issues, critical_marker)
+    existing_critical = find_issue_with_marker(
+        tracked_issues, critical_marker, states=("OPEN",)
+    )
     if existing_critical is not None:
         return Plan(
             candidate,
@@ -889,13 +940,43 @@ def plan_candidate(candidate: Candidate, open_issues: Sequence) -> Plan:
             f"already tracked by #{existing_critical}",
         )
 
-    repeat_issue = find_issue_with_marker(open_issues, repeat_marker)
+    repeat_issue = find_issue_with_marker(
+        tracked_issues, repeat_marker, states=("OPEN",)
+    )
     if repeat_issue is not None:
         return Plan(
             candidate,
             ACTION_COMMENT,
             repeat_issue,
             f"#1311 repeat-alert issue #{repeat_issue} takes precedence",
+        )
+
+    closed_number = find_issue_with_marker(
+        tracked_issues, critical_marker, states=("CLOSED",)
+    )
+    if closed_number is None:
+        closed_number = find_issue_with_marker(
+            tracked_issues, repeat_marker, states=("CLOSED",)
+        )
+    if closed_number is not None:
+        row = _issue_by_number(tracked_issues, closed_number) or {}
+        tracked = tracked_issue_from_gh(row)
+        closed_at = tracked.closed_at if tracked is not None else parse_github_datetime(
+            row.get("closedAt")
+        )
+        last_fired = candidate.last_fired or candidate.first_fired
+        if last_fired is None or is_closed_stale(last_fired, closed_at):
+            return Plan(
+                candidate,
+                ACTION_SKIP_CLOSED,
+                closed_number,
+                f"closed #{closed_number} is sticky (no relapse after close)",
+            )
+        return Plan(
+            candidate,
+            ACTION_REOPEN,
+            closed_number,
+            f"relapse after close; reopen #{closed_number} instead of filing a duplicate",
         )
 
     return Plan(candidate, ACTION_FILE, None, "no open issue carries either marker")
@@ -909,10 +990,13 @@ class Summary:
     skipped_tracked: int = 0
     skipped_noted: int = 0
     skipped_excluded: int = 0
+    skipped_closed: int = 0
+    reopened: int = 0
     deferred_by_limit: int = 0
     errors: int = 0
     filed_issues: list = field(default_factory=list)
     commented_issues: list = field(default_factory=list)
+    reopened_issues: list = field(default_factory=list)
 
     def line(self) -> str:
         # `candidates` stays the raw selection count, so the dispositions below
@@ -921,6 +1005,7 @@ class Summary:
             f"SUMMARY: candidates={self.candidates} filed={self.filed} "
             f"commented={self.commented} skipped_tracked={self.skipped_tracked} "
             f"skipped_noted={self.skipped_noted} skipped_excluded={self.skipped_excluded} "
+            f"skipped_closed={self.skipped_closed} reopened={self.reopened} "
             f"deferred_by_limit={self.deferred_by_limit} errors={self.errors}"
         )
 
@@ -986,8 +1071,8 @@ def run(
         )
         return summary
 
-    open_issues = github.list_open_issues()
-    _log(f"scanned {len(open_issues)} open issues for markers")
+    tracked_issues = github.list_tracked_issues()
+    _log(f"scanned {len(tracked_issues)} tracked issues for markers")
 
     # ── #1781 incident aggregation: correlate BEFORE planning ────────────────
     # Same-type keys whose actionable fires begin within the cluster gap are
@@ -1017,17 +1102,24 @@ def run(
         incident_state[id(incident)] = {
             "incident": incident,
             "tracked": find_issue_with_marker(
-                open_issues, render_incident_marker(incident.alert_type, incident.window_start)
+                tracked_issues,
+                render_incident_marker(incident.alert_type, incident.window_start),
+                states=("OPEN",),
             ),
             "filed_this_run": False,
         }
 
     writes = 0
     for candidate in candidates:
-        plan = plan_candidate(candidate, open_issues)
+        plan = plan_candidate(candidate, tracked_issues)
 
         if plan.action == ACTION_SKIP_TRACKED:
             summary.skipped_tracked += 1
+            _log(f"skip  {candidate.key}: {plan.reason}")
+            continue
+
+        if plan.action == ACTION_SKIP_CLOSED:
+            summary.skipped_closed += 1
             _log(f"skip  {candidate.key}: {plan.reason}")
             continue
 
@@ -1123,6 +1215,12 @@ def run(
                     f"[dry-run] would FILE {candidate.key} "
                     f"labels={','.join(candidate.labels())} ({plan.reason})"
                 )
+            elif plan.action == ACTION_REOPEN:
+                summary.reopened += 1
+                _log(
+                    f"[dry-run] would REOPEN #{plan.issue_number} for {candidate.key} "
+                    f"({plan.reason})"
+                )
             else:
                 summary.commented += 1
                 _log(f"[dry-run] would COMMENT on #{plan.issue_number} for {candidate.key} ({plan.reason})")
@@ -1131,7 +1229,16 @@ def run(
 
         writes += 1  # Failed or ambiguous requests consume the write-attempt cap too.
         try:
-            if plan.action == ACTION_FILE:
+            if plan.action == ACTION_REOPEN:
+                github.reopen_issue(int(plan.issue_number))
+                github.add_comment(
+                    int(plan.issue_number),
+                    build_comment_body(candidate, window_days=window_days),
+                )
+                summary.reopened += 1
+                summary.reopened_issues.append(int(plan.issue_number))
+                _log(f"reopened #{plan.issue_number} for {candidate.key} ({plan.reason})")
+            elif plan.action == ACTION_FILE:
                 number = github.create_issue(
                     build_issue_title(candidate, min_age_hours),
                     build_issue_body(

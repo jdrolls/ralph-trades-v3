@@ -71,11 +71,15 @@ def candidate(alert_type="engine-stopped", subject_id="global", severity="CRITIC
 class FakeConn:
     """Minimal psycopg2 stand-in: records the SELECT params, returns rows."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, acked=None, ack_table=True):
         self.rows = rows
+        self.acked = set(acked or ())
+        self.ack_table = ack_table
         self.params = None
         self.readonly = False
         self.closed = False
+        self._result = []
+        self._one = None
 
     def set_session(self, **kwargs):
         self.readonly = bool(kwargs.get("readonly"))
@@ -90,11 +94,26 @@ class FakeConn:
             def __exit__(self, *_args):
                 return False
 
-            def execute(self, _sql, params=None):
-                outer.params = params
+            def execute(self, sql, params=None):
+                text = str(sql)
+                if params is not None and "FROM alert_fires" in text:
+                    outer.params = params
+                if "to_regclass" in text:
+                    outer._one = ("alert_dedup",) if outer.ack_table else (None,)
+                    outer._result = []
+                    return
+                if "FROM alert_dedup" in text and "FROM alert_fires" not in text:
+                    outer._one = None
+                    outer._result = list(outer.acked)
+                    return
+                outer._one = None
+                outer._result = list(outer.rows)
 
             def fetchall(self):
-                return list(outer.rows)
+                return list(outer._result)
+
+            def fetchone(self):
+                return outer._one
 
         return Cursor()
 
@@ -130,6 +149,8 @@ class FakeGh:
             return self._create(args)
         if head == "issue comment":
             return self._comment(args)
+        if head == "issue reopen":
+            return self._reopen(args)
         return 1, "", f"unsupported: {args}"
 
     # -- helpers ---------------------------------------------------------
@@ -145,15 +166,25 @@ class FakeGh:
 
     def _list(self, args):
         search = self._flag(args, "--search")
+        state = (self._flag(args, "--state") or "open").lower()
         if search is None:
             # Plain listing: the issues API, immediately consistent. This is the
             # only path the routine is allowed to take.
             label = self._flag(args, "--label")
-            hits = [
-                {"number": number, "body": issue["body"]}
-                for number, issue in sorted(self.issues.items())
-                if issue["state"] == "open" and (label is None or label in issue["labels"])
-            ]
+            hits = []
+            for number, issue in sorted(self.issues.items()):
+                issue_state = issue.get("state") or "open"
+                if issue_state != state and state != "all":
+                    continue
+                if label is not None and label not in issue["labels"]:
+                    continue
+                row = {
+                    "number": number,
+                    "body": issue["body"],
+                    "state": issue_state.upper(),
+                    "closedAt": issue.get("closedAt"),
+                }
+                hits.append(row)
             return 0, json.dumps(hits), ""
         if self.search_blind:
             return 0, "[]", ""
@@ -192,6 +223,14 @@ class FakeGh:
             return 1, "", "not found"
         self.issues[number]["comments"].append(Path(self._flag(args, "--body-file")).read_text())
         return 0, "", ""
+
+    def _reopen(self, args):
+        number = int(args[2])
+        if number not in self.issues:
+            return 1, "", "not found"
+        self.issues[number]["state"] = "open"
+        self.issues[number]["closedAt"] = None
+        return 0, json.dumps({"number": number, "state": "OPEN"}), ""
 
     def count(self, head):
         return sum(1 for call in self.calls if self._head(call) == head)
@@ -549,16 +588,27 @@ class IdempotencyTests(unittest.TestCase):
             "marker lookup must read issue bodies, never the search index",
         )
 
-    def test_marker_index_reads_every_open_issue_once_per_run(self):
+    def test_marker_index_reads_open_and_closed_issues_once_per_run(self):
         gh = FakeGh()
         items = [candidate(alert_type=f"t{i}", subject_id=str(i)) for i in range(3)]
         with mock.patch.object(rak, "_run_gh", gh):
             rak.process(items, limit=5, now=NOW)
             index_calls = [c for c in gh.calls if c[:2] == ["issue", "list"]]
-        self.assertEqual(1, len(index_calls), "one listing per run, not one per candidate")
-        self.assertNotIn("--label", index_calls[0], "a de-labelled issue must still be seen")
-        self.assertIn("--json", index_calls[0])
-        self.assertIn("number,body", index_calls[0])
+        self.assertEqual(2, len(index_calls), "one open listing and one closed listing per run")
+        states = {c[c.index("--state") + 1] for c in index_calls}
+        self.assertEqual({"open", "closed"}, states)
+        for call in index_calls:
+            self.assertNotIn("--label", call, "a de-labelled issue must still be seen")
+            self.assertIn("--json", call)
+            fields = call[call.index("--json") + 1]
+            self.assertIn("number", fields)
+            self.assertIn("body", fields)
+            self.assertIn("state", fields)
+            self.assertIn("closedAt", fields)
+            self.assertFalse(
+                any("--search" in arg for arg in call),
+                "marker lookup must read issue bodies, never the search index",
+            )
 
     def test_critical_issue_is_reused_when_one_off_alert_becomes_chronic(self):
         gh = FakeGh()
@@ -594,7 +644,10 @@ class IdempotencyTests(unittest.TestCase):
                 }
             with mock.patch.object(rak, "_run_gh", gh):
                 index = rak.load_marker_index("jdrolls/ralph-trades-v3")
-            self.assertEqual(repeat_number, index[rak.marker(item.alert_type, item.subject_id)])
+            self.assertEqual(
+                repeat_number,
+                index[rak.marker(item.alert_type, item.subject_id)].number,
+            )
 
     def test_critical_note_marker_does_not_hide_an_untracked_alert(self):
         gh = FakeGh()
@@ -648,15 +701,77 @@ class IdempotencyTests(unittest.TestCase):
             summary, _ = rak.process([candidate(alert_type="a", subject_id="1")], limit=5, now=NOW)
         self.assertEqual(1, summary["filed"])
 
-    def test_closed_issue_does_not_block_refiling(self):
+    def test_closed_issue_does_not_refile_when_last_seen_is_stale(self):
         gh = FakeGh()
         item = candidate(alert_type="a", subject_id="1")
+        closed_at = item.last_seen.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with mock.patch.object(rak, "_run_gh", gh):
-            rak.process([item], limit=5, now=NOW)
-            for issue in gh.issues.values():
-                issue["state"] = "closed"
-            summary, _ = rak.process([item], limit=5, now=NOW)
-        self.assertEqual(1, summary["filed"])
+            first, _ = rak.process([item], limit=5, now=NOW)
+            self.assertEqual(1, first["filed"])
+            number = next(iter(gh.issues))
+            gh.issues[number]["state"] = "closed"
+            gh.issues[number]["closedAt"] = closed_at
+            second, lines = rak.process([item], limit=5, now=NOW)
+        self.assertEqual(0, second["filed"], "a sticky close must not mint a duplicate")
+        self.assertEqual(1, second["skipped_closed"])
+        self.assertEqual(1, len(gh.issues))
+        self.assertTrue(any("closed-stale" in line for line in lines))
+
+    def test_closed_issue_with_last_fire_inside_grace_is_stale(self):
+        """#1747 closed 17:33:18; last fire 17:33:51 — same incident, not a relapse."""
+        gh = FakeGh()
+        last_seen = NOW - timedelta(hours=2)
+        item = replace(candidate(alert_type="a", subject_id="1"), last_seen=last_seen)
+        closed_at = (last_seen - timedelta(seconds=33)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh.issues[1747] = {
+            "title": "prior",
+            "body": rak.marker("a", "1"),
+            "labels": [],
+            "comments": [],
+            "state": "closed",
+            "closedAt": closed_at,
+        }
+        with mock.patch.object(rak, "_run_gh", gh):
+            summary, lines = rak.process([item], limit=5, now=NOW)
+        self.assertEqual(0, summary["filed"])
+        self.assertEqual(1, summary["skipped_closed"])
+        self.assertEqual(0, gh.count("issue create"))
+        self.assertTrue(any("closed-stale" in line for line in lines))
+
+    def test_closed_issue_relapse_reopens_instead_of_filing(self):
+        gh = FakeGh()
+        last_seen = NOW - timedelta(hours=2)
+        item = replace(candidate(alert_type="a", subject_id="1"), last_seen=last_seen)
+        closed_at = (last_seen - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh.issues[1747] = {
+            "title": "prior",
+            "body": rak.marker("a", "1"),
+            "labels": [],
+            "comments": [],
+            "state": "closed",
+            "closedAt": closed_at,
+        }
+        with mock.patch.object(rak, "_run_gh", gh):
+            summary, lines = rak.process([item], limit=5, now=NOW)
+        self.assertEqual(0, summary["filed"])
+        self.assertEqual(1, summary["reopened"])
+        self.assertEqual("open", gh.issues[1747]["state"])
+        self.assertEqual(0, gh.count("issue create"))
+        self.assertEqual(1, gh.count("issue reopen"))
+        self.assertTrue(any("REOPENED #1747" in line for line in lines))
+
+    def test_acked_key_is_skipped_even_with_no_github_issue(self):
+        gh = FakeGh()
+        item = candidate(alert_type="copier_coverage_critical", subject_id="copier_coverage")
+        with mock.patch.object(rak, "_run_gh", gh):
+            summary, lines = rak.process(
+                [item], limit=5, now=NOW,
+                acked={("copier_coverage_critical", "copier_coverage")},
+            )
+        self.assertEqual(0, summary["filed"])
+        self.assertEqual(1, summary["skipped_acked"])
+        self.assertEqual(0, gh.count("issue create"))
+        self.assertTrue(any("SKIP acked" in line for line in lines))
 
     def test_lookup_failure_is_fail_closed(self):
         gh = FakeGh(fail_on={"issue list"})
@@ -797,6 +912,7 @@ class CliTests(unittest.TestCase):
                                 (["--include-severity", "ALL"], None)):
             with mock.patch.object(rak, "db_connect", return_value=FakeConn(rows)), \
                  mock.patch.object(rak, "group_fires_detailed", side_effect=capture), \
+                 mock.patch.object(rak, "_run_gh", FakeGh()), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(0, rak.main(["--dry-run", *flags]))
             self.assertEqual(expected, captured.pop())
@@ -1050,7 +1166,7 @@ class IncidentTests(unittest.TestCase):
         }
         with mock.patch.object(rak, "_run_gh", gh):
             index = rak.load_marker_index("jdrolls/ralph-trades-v3")
-        self.assertEqual(42, index[rak.incident_marker(self.TYPE, self.BASE)])
+        self.assertEqual(42, index[rak.incident_marker(self.TYPE, self.BASE)].number)
 
     def test_correlated_burst_files_one_incident_with_full_subject_list(self):
         rows = self._burst_rows()

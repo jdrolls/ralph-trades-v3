@@ -437,6 +437,23 @@ class TestAlertDedupStartupProbe:
             for rec in caplog.records
         ), [rec.getMessage() for rec in caplog.records]
 
+    def test_probe_ok_does_not_record_migration_missing_fire(self):
+        """#1857: probe_ok used to write a CRITICAL DROP row that R2 promoted as #1851."""
+        ex = _make_executor()
+        stub_db = self._stub_async_db()
+        with patch("src.database.connection.get_async_db", stub_db), \
+             patch("src.live.executor.record_fire") as fire:
+            self._run(ex._probe_alert_dedup_table())
+        fire.assert_not_called()
+
+    def test_probe_inconclusive_does_not_record_migration_missing_fire(self):
+        ex = _make_executor()
+        stub_db = self._stub_async_db(raise_exc=OSError("connection refused"))
+        with patch("src.database.connection.get_async_db", stub_db), \
+             patch("src.live.executor.record_fire") as fire:
+            self._run(ex._probe_alert_dedup_table())
+        fire.assert_not_called()
+
     def test_probe_table_missing_logs_error_with_canonical_tag(self, caplog):
         """The error tag MUST be `MIGRATION_MISSING_alert_dedup` verbatim —
         operators grep for that exact string in `journalctl -u ralph-live -p err`.
@@ -486,10 +503,13 @@ class TestAlertDedupStartupProbe:
         captured, ac_factory = _httpx_post_capture()
         with patch("src.database.connection.get_async_db", stub_db), \
              patch("src.config.get_settings", return_value=_SettingsStub()), \
-             patch("httpx.AsyncClient", ac_factory):
+             patch("httpx.AsyncClient", ac_factory), \
+             patch("src.live.executor.record_fire") as fire:
             self._run(ex._probe_alert_dedup_table())
 
         assert captured.get("json"), "expected Telegram POST"
+        fire.assert_called()
+        assert fire.call_args.args[0] == "alert_dedup_migration_missing"
         text = captured["json"]["text"]
         assert "MIGRATION MISSING" in text
         assert "alert_dedup" in text

@@ -16200,9 +16200,6 @@ class StrategyExecutor:
                 "alert_dedup_probe_import_failed: error=%s — skipping migration probe",
                 str(e),
             )
-            record_fire(
-                "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
-            )
             return
 
         sql = text("SELECT 1 FROM alert_dedup LIMIT 1")
@@ -16211,9 +16208,6 @@ class StrategyExecutor:
             async with get_async_db() as db:
                 await db.execute(sql)
             log.info("alert_dedup_probe_ok: alert_dedup table exists")
-            record_fire(
-                "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
-            )
             return
         except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
             # Narrow except per PR #230 review CRITICAL #1 — mirrors the
@@ -16238,9 +16232,6 @@ class StrategyExecutor:
                     "alert_dedup_probe_inconclusive: error=%s — "
                     "migration status unknown, dedup helper will fail-OPEN",
                     str(e),
-                )
-                record_fire(
-                    "alert_dedup_migration_missing", "-", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
                 )
                 return
 

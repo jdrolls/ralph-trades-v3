@@ -27,6 +27,11 @@ Posture
   terminator or the ``:`` separator, and the lookup reads issue BODIES rather
   than GitHub search — the search index does not reliably match text inside
   HTML comments, and a missed marker means a duplicate filing.
+* **Closed issues still count (#1857).** Scanning only OPEN bodies made a
+  human close look like "never tracked", so the next nightly run minted
+  #1844/#1847/#1848 off keys closed the previous afternoon. A closed marker
+  whose last fire is at or before ``closedAt`` + 1h is skipped; a later fire
+  reopens the original. Acked ``alert_dedup.ack_at`` keys are skipped too.
 
 Grouping
 --------
@@ -101,7 +106,14 @@ from alert_outcome import (
     OUTCOME_UNCLASSIFIED,
     outcome_sql,
 )
-from alert_triage_github import issue_number as parse_issue_number, post_json
+from alert_triage_github import (
+    ISSUE_SCAN_JSON_FIELDS,
+    TrackedIssue,
+    is_closed_stale,
+    issue_number as parse_issue_number,
+    post_json,
+    tracked_issue_from_gh,
+)
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -131,8 +143,8 @@ DEFAULT_INCIDENT_CLUSTER_GAP = timedelta(minutes=DEFAULT_INCIDENT_CLUSTER_GAP_MI
 
 GH_BIN = os.environ.get("RALPH_GH_BIN", "gh")
 GH_TIMEOUT_SECONDS = 60
-# One listing of every OPEN issue with its body per run, matched locally by
-# exact marker. Two reasons this is not `--search`:
+# Two listings per run (open + closed), matched locally by exact marker.
+# Two reasons this is not `--search`:
 #   * GitHub's search index does not reliably match text inside HTML comments,
 #     so a marker that exists can come back as "no hits" — a duplicate filing.
 #   * The issues API is immediately consistent; the search index is not, so an
@@ -141,7 +153,9 @@ GH_TIMEOUT_SECONDS = 60
 # `critical_alert_promoter.py` (#1312) reaches the same conclusion and scans the
 # same way; the two routines must agree or #1311's issues become invisible to
 # #1312 and every chronic CRITICAL gets tracked twice.
+# Closed scan (#1857): a human close must not look like "never tracked".
 GH_OPEN_ISSUE_SCAN_LIMIT = 500
+GH_CLOSED_ISSUE_SCAN_LIMIT = 500
 
 # Marker fields are percent-encoded (see encode_marker_field), so they are drawn
 # from [A-Za-z0-9._~%-] and nothing else. The pattern can therefore neither be
@@ -175,6 +189,15 @@ FIRES_SQL = f"""
       -- group_fires_detailed — an unclassified verdict stays selectable
       -- (fail-open/closed-equivalent: it pages).
       AND COALESCE(outcome, 'actionable') NOT IN ('expected_suppressed', 'benign_close_lag')
+      -- #1857: an explicit ack_at stamp means a human handled this key.
+      -- R2 already skipped these; R1 did not, which re-filed #1847/#1848.
+      AND NOT EXISTS (
+            SELECT 1
+              FROM alert_dedup ad
+             WHERE ad.alert_type = af.alert_type
+               AND ad.subject_id = af.subject_id
+               AND ad.ack_at IS NOT NULL
+          )
     ORDER BY fired_at DESC
     LIMIT %s
 """
@@ -297,6 +320,26 @@ def fetch_fires(conn, window_days: int, max_rows: int = DEFAULT_MAX_ROWS) -> tup
         cur.execute(FIRES_SQL, (int(window_days), int(max_rows)))
         rows = list(cur.fetchall())
     return rows, len(rows) >= int(max_rows)
+
+
+def fetch_acked_keys(conn) -> set[tuple[str, str]]:
+    """Return ``(alert_type, subject_id)`` pairs with an explicit ``ack_at``.
+
+    Fail CLOSED if ``alert_dedup`` is missing — same posture as R2. Filing a
+    chronic issue for a key a human already acked is the #1847/#1848 treadmill.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.alert_dedup')")
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            raise RuntimeError(
+                "alert_dedup table is missing — cannot honour the ack_at skip. "
+                "Apply scripts/migrate_v4-1-38_alert_dedup.sql before running."
+            )
+        cur.execute(
+            "SELECT alert_type, subject_id FROM alert_dedup WHERE ack_at IS NOT NULL"
+        )
+        return {(str(alert_type), str(subject_id)) for alert_type, subject_id in cur.fetchall()}
 
 
 # ─── grouping (pure) ───────────────────────────────────────────────────────
@@ -723,8 +766,10 @@ dedup window.
 
 Fix the underlying condition, or change the alert so it stops firing without a
 human in the loop. Raising the dedup window is NOT a fix — it hides the count
-without removing the cause. Closing this issue is a human decision; the routine
-never closes or re-files.
+without removing the cause. Closing this issue is a human decision. The
+routine will not mint a second number while the close is sticky (no fire after
+``closedAt`` + 1h, or an ``alert_dedup.ack_at`` stamp). A later fire reopens
+this issue rather than filing a duplicate (#1857).
 
 {recurrence_note} That makes it a recurring condition rather than one loop of a
 script.
@@ -860,8 +905,9 @@ lifecycle and suppressed rows are excluded from gating but remain visible in
 |---|---|---|---|
 {subject_rows}
 
-Closing this issue is a human decision; the routine never closes or re-files,
-and incidents carry no growth count-comments.
+Closing this issue is a human decision. The routine will not mint a second
+incident number while the close is sticky; a later correlated burst reopens
+this issue (#1857). Incidents carry no growth count-comments.
 
 {incident_marker(incident.alert_type, incident.window_start)}
 """
@@ -897,91 +943,144 @@ def gh_available() -> bool:
     return code == 0
 
 
-def load_marker_index(
-    repo: str, *, limit: int = GH_OPEN_ISSUE_SCAN_LIMIT
-) -> Optional[dict[str, int]]:
-    """Map ``marker -> issue number`` over EVERY open issue, or ``None``.
-
-    Built ONCE per run from `gh issue list --json number,body`, which reads the
-    issues API directly: immediately consistent, and no dependence on GitHub's
-    search index (which does not reliably match text inside HTML comments — see
-    :data:`GH_OPEN_ISSUE_SCAN_LIMIT`). Bodies are matched locally by exact
-    marker; markers are re-rendered from the parsed fields through
-    :func:`_render_marker`, so a hand-reflowed comment still matches what
-    :func:`marker` produces.
-
-    ``None`` means the index CANNOT BE TRUSTED — gh failed, the payload was
-    unusable, or the scan window was saturated so an older tracking issue may be
-    outside it. The caller treats that as fail-CLOSED and files nothing: filing
-    a duplicate is the one failure this routine may never have.
-    """
+def _list_issues_for_state(
+    repo: str, state: str, *, limit: int
+) -> Optional[list]:
+    """One ``gh issue list`` page, or ``None`` if the index cannot be trusted."""
     code, stdout, stderr = _run_gh(
         [
             "issue", "list",
             "--repo", repo,
-            "--state", "open",
+            "--state", state,
             "--limit", str(limit),
-            "--json", "number,body",
+            "--json", ISSUE_SCAN_JSON_FIELDS,
         ]
     )
     if code != 0:
-        _warn(f"marker index unavailable ({stderr.strip() or f'exit {code}'}); filing nothing this run")
+        _warn(
+            f"marker index unavailable for state={state} "
+            f"({stderr.strip() or f'exit {code}'}); filing nothing this run"
+        )
         return None
     try:
         items = json.loads(stdout or "[]")
     except Exception as exc:
-        _warn(f"marker index returned invalid JSON ({exc}); filing nothing this run")
+        _warn(f"marker index returned invalid JSON for state={state} ({exc}); filing nothing this run")
         return None
     if not isinstance(items, list):
-        _warn("marker index returned a non-list payload; filing nothing this run")
+        _warn(f"marker index returned a non-list payload for state={state}; filing nothing this run")
         return None
     if len(items) >= limit:
-        # Saturated: an existing tracking issue could be just outside the window
-        # and we would re-file it. Warn and file nothing rather than duplicate.
         _warn(
-            f"marker index hit its {limit}-issue scan window — cannot prove an older "
+            f"marker index hit its {limit}-issue {state} scan window — cannot prove an older "
             f"tracking issue does not exist; filing nothing this run"
         )
         return None
+    return items
 
-    index: dict[str, int] = {}
-    critical_index: dict[str, int] = {}
+
+def _place_marker(
+    index: dict[str, TrackedIssue], needle: str, tracked: TrackedIssue, *, overwrite_closed: bool
+) -> None:
+    existing = index.get(needle)
+    if existing is None:
+        index[needle] = tracked
+        return
+    if overwrite_closed and existing.state == "CLOSED" and tracked.is_open:
+        index[needle] = tracked
+
+
+def _index_markers_from_items(
+    items: Sequence, *, overwrite_closed: bool, into: dict[str, TrackedIssue]
+) -> None:
+    """Fold one list page into ``into``.
+
+    Repeat-alert and incident markers are primary. Critical-alert markers
+    fill only when the key is not already held by an R1 issue — same
+    setdefault rule as before #1857, so R1 wins when both exist.
+    Open overwrites closed when ``overwrite_closed`` is true.
+    """
+    critical_fill: dict[str, TrackedIssue] = {}
     for item in items:
         if not isinstance(item, Mapping):
             continue
-        try:
-            number = int(item.get("number"))
-        except (TypeError, ValueError):
+        tracked = tracked_issue_from_gh(dict(item))
+        if tracked is None:
             continue
         body = str(item.get("body") or "")
         for encoded_type, encoded_subject in MARKER_RE.findall(body):
-            index.setdefault(_render_marker(encoded_type, encoded_subject), number)
-        for encoded_type, encoded_subject in CRITICAL_TRACKING_MARKER_RE.findall(body):
-            critical_index.setdefault(_render_marker(encoded_type, encoded_subject), number)
-        for encoded_type, encoded_subject in INCIDENT_MARKER_RE.findall(body):
-            index.setdefault(
-                _render_marker(encoded_type, encoded_subject, namespace="alert-incident"), number
+            _place_marker(
+                into, _render_marker(encoded_type, encoded_subject), tracked,
+                overwrite_closed=overwrite_closed,
             )
-    # R2 can file a one-off CRITICAL before it becomes chronic enough for R1.
-    # Reuse that tracking issue rather than creating a second one (#1312).
-    # If both already exist, R1's own marker wins regardless of API ordering.
-    for needle, number in critical_index.items():
-        index.setdefault(needle, number)
+        for encoded_type, encoded_subject in CRITICAL_TRACKING_MARKER_RE.findall(body):
+            _place_marker(
+                critical_fill, _render_marker(encoded_type, encoded_subject), tracked,
+                overwrite_closed=overwrite_closed,
+            )
+        for encoded_type, encoded_subject in INCIDENT_MARKER_RE.findall(body):
+            _place_marker(
+                into,
+                _render_marker(encoded_type, encoded_subject, namespace="alert-incident"),
+                tracked,
+                overwrite_closed=overwrite_closed,
+            )
+    for needle, tracked in critical_fill.items():
+        _place_marker(into, needle, tracked, overwrite_closed=overwrite_closed)
+
+
+def load_marker_index(
+    repo: str,
+    *,
+    limit: Optional[int] = None,
+    open_limit: int = GH_OPEN_ISSUE_SCAN_LIMIT,
+    closed_limit: int = GH_CLOSED_ISSUE_SCAN_LIMIT,
+) -> Optional[dict[str, TrackedIssue]]:
+    """Map ``marker -> TrackedIssue`` over open AND recently-closed issues.
+
+    Built ONCE per run from two `gh issue list` calls (open, then closed),
+    which read the issues API directly: immediately consistent, and no
+    dependence on GitHub's search index (which does not reliably match text
+    inside HTML comments). Bodies are matched locally by exact marker.
+
+    ``None`` means the index CANNOT BE TRUSTED — gh failed, the payload was
+    unusable, or either scan window was saturated. The caller treats that as
+    fail-CLOSED and files nothing: filing a duplicate is the one failure this
+    routine may never have.
+
+    Open wins over closed for the same marker (a live tracker outranks a
+    prior close). R2's critical-alert marker is indexed too so a one-off
+    CRITICAL that later becomes chronic is reused, not doubled (#1312).
+
+    ``limit`` is the shared cap used by older tests; when set it applies to
+    both pages.
+    """
+    if limit is not None:
+        open_limit = closed_limit = int(limit)
+    open_items = _list_issues_for_state(repo, "open", limit=open_limit)
+    if open_items is None:
+        return None
+    closed_items = _list_issues_for_state(repo, "closed", limit=closed_limit)
+    if closed_items is None:
+        return None
+
+    index: dict[str, TrackedIssue] = {}
+    _index_markers_from_items(closed_items, overwrite_closed=False, into=index)
+    _index_markers_from_items(open_items, overwrite_closed=True, into=index)
     return index
 
 
-def find_open_issue(
+def find_tracked_issue(
     alert_type: str,
     subject_id: str,
     *,
-    index: Optional[Mapping[str, int]],
-) -> tuple[str, Optional[int]]:
-    """Return ``("found", number)``, ``("absent", None)`` or ``("error", None)``.
+    index: Optional[Mapping[str, TrackedIssue]],
+) -> tuple[str, Optional[TrackedIssue]]:
+    """Return ``("found", hit)``, ``("absent", None)`` or ``("error", None)``.
 
-    ONE lookup: the run's marker index, built from fetched issue bodies. An
-    exact marker match is the only accepted proof of existence, and ``index is
-    None`` (an index that could not be trusted) is an ``"error"`` — never an
-    "absent" that would file a duplicate.
+    An exact marker match is the only accepted proof of existence, and
+    ``index is None`` is an ``"error"`` — never an "absent" that would file a
+    duplicate.
     """
     if index is None:
         _warn(f"issue lookup unavailable for {log_key(alert_type, subject_id)}: no trustworthy marker index")
@@ -989,7 +1088,20 @@ def find_open_issue(
     hit = index.get(marker(alert_type, subject_id))
     if hit is None:
         return "absent", None
-    return "found", int(hit)
+    return "found", hit
+
+
+def find_open_issue(
+    alert_type: str,
+    subject_id: str,
+    *,
+    index: Optional[Mapping[str, TrackedIssue]],
+) -> tuple[str, Optional[int]]:
+    """Open-only wrapper kept for callers that still want a number."""
+    status, hit = find_tracked_issue(alert_type, subject_id, index=index)
+    if status != "found" or hit is None or not hit.is_open:
+        return status if status != "found" else "absent", None
+    return "found", hit.number
 
 
 def fetch_issue_texts(number: int, *, repo: str) -> tuple[str, list[str]]:
@@ -1057,6 +1169,29 @@ def comment_issue(number: int, body: str, *, repo: str) -> str:
     return "commented"
 
 
+def reopen_issue(number: int, *, repo: str) -> str:
+    """Reopen a closed tracking issue. Returns ``"reopened"`` or ``"error"``."""
+    code, _, stderr = _run_gh(
+        ["issue", "reopen", str(number), "--repo", repo]
+    )
+    if code != 0:
+        _warn(f"issue reopen #{number} failed: {stderr.strip() or f'exit {code}'}")
+        return "error"
+    return "reopened"
+
+
+def build_reopen_comment(candidate: RepeatCandidate, closed_at: Optional[datetime]) -> str:
+    closed_label = closed_at.isoformat() if closed_at is not None else "unknown"
+    return (
+        f"## Relapse after close — {candidate.last_seen.isoformat()}\n\n"
+        f"This signature fired again after the issue was closed ({closed_label}). "
+        f"Reopened instead of filing a duplicate (#1857).\n\n"
+        f"- Last seen: {candidate.last_seen.isoformat()}\n"
+        f"- Effective fires in window: {candidate.effective_fires}\n"
+        f"{count_marker(candidate.effective_fires)}\n"
+    )
+
+
 # ─── orchestration ─────────────────────────────────────────────────────────
 
 
@@ -1078,6 +1213,7 @@ def process(
     affected: Optional[Mapping[Incident, Sequence[AffectedSubject]]] = None,
     incident_min_subjects: int = DEFAULT_INCIDENT_MIN_SUBJECTS,
     incident_cluster_gap: timedelta = DEFAULT_INCIDENT_CLUSTER_GAP,
+    acked: Iterable[tuple[str, str]] = (),
 ) -> tuple[dict[str, Any], list[str]]:
     """File/report at most ``limit`` issues. Returns ``(summary, lines)``.
 
@@ -1093,16 +1229,20 @@ def process(
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     # One immediately-consistent lookup for the whole run; see load_marker_index.
     # None means "not trustworthy" and every candidate then fails closed.
-    index: Optional[Mapping[str, int]] = (
+    index: Optional[Mapping[str, TrackedIssue]] = (
         load_marker_index(repo) if (candidates or incidents) else {}
     )
     absorbed_set = {(str(kind), str(subject)) for kind, subject in absorbed}
+    acked_set = {(str(kind), str(subject)) for kind, subject in acked}
     affected_map: Mapping[Incident, Sequence[AffectedSubject]] = affected or {}
     lines: list[str] = []
     filed = 0
     create_attempts = 0
     commented = 0
     existing = 0
+    skipped_closed = 0
+    skipped_acked = 0
+    reopened = 0
     deferred = 0
     collisions = 0
     errors = 0
@@ -1120,11 +1260,45 @@ def process(
             )
             continue
         hit = index.get(needle)
-        if hit is not None:
+        if hit is not None and hit.is_open:
             existing += 1
             lines.append(
-                f"EXISTS #{int(hit)} incident type={incident.alert_type} window={window_log} "
+                f"EXISTS #{hit.number} incident type={incident.alert_type} window={window_log} "
                 "(already tracked; incidents carry no growth comments)"
+            )
+            continue
+        if hit is not None and not hit.is_open:
+            last_fired = incident.window_end
+            if is_closed_stale(last_fired, hit.closed_at):
+                skipped_closed += 1
+                lines.append(
+                    f"SKIP closed-stale #{hit.number} incident type={incident.alert_type} "
+                    f"window={window_log} (no relapse after close; not re-filing)"
+                )
+                continue
+            if create_attempts >= int(limit):
+                deferred += 1
+                lines.append(
+                    f"DEFERRED reopen #{hit.number} incident type={incident.alert_type} "
+                    f"window={window_log} (limit={limit} reached)"
+                )
+                continue
+            create_attempts += 1
+            if dry_run:
+                reopened += 1
+                lines.append(
+                    f"WOULD REOPEN #{hit.number} incident type={incident.alert_type} "
+                    f"window={window_log} (relapse after close)"
+                )
+                continue
+            if reopen_issue(hit.number, repo=repo) != "reopened":
+                errors += 1
+                lines.append(f"ERROR reopen-failed #{hit.number} incident type={incident.alert_type}")
+                continue
+            reopened += 1
+            lines.append(
+                f"REOPENED #{hit.number} incident type={incident.alert_type} window={window_log} "
+                "(relapse after close; not filing a duplicate)"
             )
             continue
         if create_attempts >= int(limit):
@@ -1180,6 +1354,13 @@ def process(
         fires_log = f"fires={candidate.effective_fires}"
         if candidate.burst_suppressed_fires > 0:
             fires_log += f" raw={candidate.fires}"
+        if (candidate.alert_type, candidate.subject_id) in acked_set:
+            skipped_acked += 1
+            lines.append(
+                f"SKIP acked type={candidate.alert_type} subject={candidate.subject_id} "
+                f"{fires_log} (alert_dedup.ack_at is set; not filing)"
+            )
+            continue
         if (candidate.alert_type, candidate.subject_id) in absorbed_set:
             # The correlated-burst incident represents this key: one incident,
             # not a dozen bugs (#1781). No issue, no growth comment this run.
@@ -1200,7 +1381,7 @@ def process(
             continue
         seen_markers.add(needle)
 
-        status, number = find_open_issue(
+        status, tracked = find_tracked_issue(
             candidate.alert_type, candidate.subject_id, index=index
         )
 
@@ -1218,7 +1399,8 @@ def process(
                 )
             continue
 
-        if status == "found":
+        if status == "found" and tracked is not None and tracked.is_open:
+            number = tracked.number
             existing += 1
             if not allow_comments:
                 lines.append(
@@ -1255,6 +1437,44 @@ def process(
             else:
                 errors += 1
                 lines.append(f"ERROR comment-failed #{number} type={candidate.alert_type}")
+            continue
+
+        if status == "found" and tracked is not None and not tracked.is_open:
+            number = tracked.number
+            if is_closed_stale(candidate.last_seen, tracked.closed_at):
+                skipped_closed += 1
+                lines.append(
+                    f"SKIP closed-stale #{number} type={candidate.alert_type} "
+                    f"subject={candidate.subject_id} {fires_log} "
+                    "(no relapse after close; not re-filing)"
+                )
+                continue
+            if create_attempts >= int(limit):
+                deferred += 1
+                lines.append(
+                    f"DEFERRED reopen #{number} type={candidate.alert_type} "
+                    f"subject={candidate.subject_id} {fires_log} (limit={limit} reached)"
+                )
+                continue
+            create_attempts += 1
+            if dry_run:
+                reopened += 1
+                lines.append(
+                    f"WOULD REOPEN #{number} type={candidate.alert_type} "
+                    f"subject={candidate.subject_id} {fires_log} (relapse after close)"
+                )
+                continue
+            if reopen_issue(number, repo=repo) != "reopened":
+                errors += 1
+                lines.append(f"ERROR reopen-failed #{number} type={candidate.alert_type}")
+                continue
+            body = build_reopen_comment(candidate, tracked.closed_at)
+            comment_issue(number, body, repo=repo)
+            reopened += 1
+            lines.append(
+                f"REOPENED #{number} type={candidate.alert_type} subject={candidate.subject_id} "
+                f"{fires_log} (relapse after close; not filing a duplicate)"
+            )
             continue
 
         # status == "absent" → candidate for a NEW issue, under the run cap.
@@ -1306,6 +1526,9 @@ def process(
         "filed": filed,
         "commented": commented,
         "existing": existing,
+        "skipped_closed": skipped_closed,
+        "skipped_acked": skipped_acked,
+        "reopened": reopened,
         "deferred": deferred,
         "collisions": collisions,
         "errors": errors,
@@ -1318,6 +1541,7 @@ def process(
     }
     lines.append(
         "SUMMARY: candidates={candidates} filed={filed} commented={commented} existing={existing} "
+        "skipped_closed={skipped_closed} skipped_acked={skipped_acked} reopened={reopened} "
         "deferred={deferred} collisions={collisions} errors={errors} window_days={window_days} "
         "threshold={threshold} limit={limit} incidents={incidents} absorbed={absorbed} "
         "dry_run={dry_run_flag}".format(
@@ -1421,6 +1645,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         conn = db_connect()
         rows, truncated = fetch_fires(conn, args.window_days, args.max_rows)
+        acked_keys = fetch_acked_keys(conn)
     except Exception as exc:
         print(f"ALARM: repeat-alert-killer could not read alert_fires: {exc}")
         print("SUMMARY: candidates=0 filed=0 commented=0 existing=0 deferred=0 collisions=0 "
@@ -1465,6 +1690,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         affected=affected,
         incident_min_subjects=args.incident_min_subjects,
         incident_cluster_gap=incident_gap,
+        acked=acked_keys,
     )
 
     severity_label = "ALL" if severities is None else ",".join(grouping_stats.escalate_severities)
