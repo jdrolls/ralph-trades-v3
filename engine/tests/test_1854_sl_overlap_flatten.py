@@ -170,6 +170,28 @@ async def test_overlap_dispatch_does_not_arm_async_reject_watcher():
 
 
 @pytest.mark.asyncio
+async def test_tradovate_overlap_keeps_designed_bracket():
+    """#1854 review round-2 MED: the flatten-after-fill and nt_order_events
+    watcher are CrossTrade/NT-addon specific — the Tradovate fallback keeps its
+    designed bracket rather than going unbracketed with no flatten owner."""
+    ex = _make_executor(_OVERLAP_BAR)
+    ex.broker = "tradovate"
+    strat = _make_strategy()
+    signal = {"action": "Sell", "reason": "r", "_bar_time": "t"}
+
+    await ex.execute_signal(strat, signal)
+
+    assert ex._execute_tradovate.await_count == 1
+    call = ex._execute_tradovate.await_args
+    # positional: (strategy, action, quantity, tp_ticks, sl_ticks)
+    assert call.args[3] == 200 and call.args[4] == 10, (
+        "Tradovate fallback must NOT be stripped of its bracket"
+    )
+    assert ex._sl_overlap_flatten_after_fill.await_count == 0
+    assert ex._watch_async_sl_reject.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_no_overlap_keeps_designed_bracket_and_arms_watcher(caplog):
     """Non-overlap sends are unchanged: full bracket dispatched, watcher armed."""
     ex = _make_executor(_NO_OVERLAP_BAR)
@@ -266,6 +288,64 @@ async def test_overlap_flatten_timeout_with_broker_position_failsafe_flattens(ca
     ex._stamp_position_close_reason.assert_called_with(strat, _CLOSE_REASON_SL_OVERLAP)
     assert ex._stamp_position_close_reason.call_count == 2
     assert "sl_overlap_flatten_timeout_position_found" in caplog.text
+    ex.ct_trader.get_positions.assert_awaited_once_with(
+        "SimRalph-24", raise_on_degraded=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlap_flatten_catches_booking_during_final_sleep(caplog, monkeypatch):
+    """#1854 review round-2 HIGH-2: booking landing during the loop's last
+    sleep must still flatten — the post-loop re-sample, not the loop top, owns
+    that race."""
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.3)
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    ex._sl_overlap_flatten_pending.add(strat.id)
+
+    def _lookup_then_book(account, base, act, since):
+        # First lookups miss; the LAST one books the position (simulates the
+        # fast-poll CT-REST fallback booking while we were sleeping).
+        if ex._lookup_broker_fill_price_since.call_count >= 2:
+            strat.current_position = -1
+        return 0.0
+
+    ex._lookup_broker_fill_price_since = MagicMock(side_effect=_lookup_then_book)
+
+    with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+        await StrategyExecutor._sl_overlap_flatten_after_fill(
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+        )
+
+    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
+    ex._stamp_position_close_reason.assert_called_with(strat, _CLOSE_REASON_SL_OVERLAP)
+    assert "sl_overlap_flatten_triggered" in caplog.text
+    assert "booked=True" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_overlap_flatten_task_crash_escalates_to_naked(caplog, monkeypatch):
+    """#1854 review round-2 HIGH-2: a crash in the wait loop itself must page
+    the naked path — it cannot just log (the seat is unbracketed and #1337 is
+    suppressed for this send)."""
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 1.0)
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since = MagicMock(
+        side_effect=RuntimeError("db pool exploded")
+    )
+
+    with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+        await StrategyExecutor._sl_overlap_flatten_after_fill(
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+        )
+
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._handle_naked_bracket.assert_called_once()
+    assert ex._handle_naked_bracket.call_args.kwargs.get("confirmed_naked") is True
+    assert "sl_overlap_flatten_watcher_error" in caplog.text
+    assert strat.id not in ex._sl_overlap_flatten_pending
 
 
 @pytest.mark.asyncio
@@ -535,17 +615,21 @@ def test_lookup_rejected_stop_event_short_sl_side_params(monkeypatch):
     ex = _make_executor(_NO_OVERLAP_BAR)
 
     result = StrategyExecutor._lookup_rejected_stop_event(
-        ex, "SimRalph-24", "SI", "Sell", datetime.utcnow()
+        ex, "SimRalph-24", "SI.v.0", "Sell", datetime.utcnow()
     )
 
     assert result is None
     # #1854 review HARDEN-4: wide protective-side action match (BuyToCover|Buy
-    # for shorts), Reject-state variants, forward-only window, NT-name LIKE.
+    # for shorts), Reject-state variants, forward-only window.
     assert db.last_params["action"] == "Sell"
     assert "'BuyToCover', 'Buy'" in db.last_sql
     assert "'Rejected', 'Reject'" in db.last_sql
     assert "'StopMarket', 'StopLimit', 'Stop'" in db.last_sql
-    assert db.last_params["instr_like"] == "SI%"
+    # #898: instrument identity is split_part root EQUALITY, never LIKE prefix
+    # (LIKE 'SI%' would match a SIL position on the same account).
+    assert "split_part(instrument, ' ', 1) = :base_root" in db.last_sql
+    assert "LIKE" not in db.last_sql.upper().replace("SPLIT_PART", "")
+    assert db.last_params["base_root"] == "SI"
     assert db.last_params["account"] == "SimRalph-24"
 
 
@@ -555,11 +639,23 @@ def test_lookup_rejected_stop_event_maps_long_sl_side(monkeypatch):
     ex = _make_executor(_NO_OVERLAP_BAR)
 
     StrategyExecutor._lookup_rejected_stop_event(
-        ex, "SimRalph-24", "NQ", "Buy", datetime.utcnow()
+        ex, "SimRalph-24", "NQ.v.0", "Buy", datetime.utcnow()
     )
 
     assert db.last_params["action"] == "Buy", "long SL leg is a Sell/SellShort stop"
     assert "'Sell', 'SellShort'" in db.last_sql
+    assert db.last_params["base_root"] == "NQ"
+
+
+def test_ct_position_match_rejects_prefix_collision():
+    """#898: an SI seat must never match a SIL position (or the reverse)."""
+    si = SimpleNamespace(instrument="SI DEC26", net_pos=-1)
+    sil = SimpleNamespace(instrument="SIL DEC26", net_pos=-1)
+    assert executor_mod._ct_position_matches_symbol(si, "SI") is True
+    assert executor_mod._ct_position_matches_symbol(sil, "SI") is False
+    assert executor_mod._ct_position_matches_symbol(si, "SIL") is False
+    empty = SimpleNamespace(instrument="", net_pos=-1)
+    assert executor_mod._ct_position_matches_symbol(empty, "SI") is False
 
 
 def test_lookup_rejected_stop_event_rejects_unknown_action():

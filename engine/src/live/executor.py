@@ -756,17 +756,13 @@ _TRANSIENT_QUOTE_RETRY_MAX_AGE_S = 5.0
 
 
 def _ct_position_matches_symbol(position: object, base_symbol: str) -> bool:
-    """#1854: token-match a CT position's instrument against a Ralph base symbol.
+    """#1854: collision-safe root match of a CT position against a base symbol.
 
-    CT REST returns NT full names ("SI DEC26") with mixed spacing; split on the
-    space FIRST so the token is "SI", then compare. The reverse direction is
-    guarded against empty tokens (an empty instrument must never match every
-    symbol via ``base_symbol.startswith("")``).
+    Delegates to the shared #898 matcher so an SI seat is never matched onto a
+    SIL position (or vice versa) — prefix matching is BANNED for instrument
+    identity in this codebase.
     """
-    token = (getattr(position, "instrument", "") or "").split(" ")[0].replace(" ", "")
-    if not token or not base_symbol:
-        return False
-    return token.startswith(base_symbol) or base_symbol.startswith(token)
+    return instrument_matches(getattr(position, "instrument", "") or "", base_symbol)
 
 
 def _is_transient_quote_error(error_msg: str) -> bool:
@@ -5276,12 +5272,14 @@ class StrategyExecutor:
                 # #1337 poll (~3s) noticed. Dispatch the entry WITHOUT bracket
                 # legs and market-flatten on fill (SL-equivalent exit). The entry
                 # still proceeds — #313's skip-on-overlap is NOT restored.
+                # (CrossTrade only — the Tradovate fallback keeps its designed
+                # bracket and its existing #658/#1337 semantics.)
                 _sl_overlap_exit = True
                 log.error(
                     "sl_bar_overlap_flatten_planned: strategy_id=%d instrument=%s "
-                    "action=%s entry=%.4f sl_ticks=%d — dispatching entry WITHOUT "
-                    "bracket legs; market-flatten on fill (SL-equivalent, issue #1854)",
-                    strategy.id, instrument, action, entry_price, sl_ticks,
+                    "action=%s entry=%.4f sl_ticks=%d broker=%s — dispatching entry "
+                    "WITHOUT bracket legs; market-flatten on fill (SL-equivalent, issue #1854)",
+                    strategy.id, instrument, action, entry_price, sl_ticks, self.broker,
                 )
                 # V4.1.43: no return — control falls through to broker dispatch below.
 
@@ -5328,11 +5326,18 @@ class StrategyExecutor:
         _order_format_used: Optional[str] = None
         execution_ledger = None
         shadow_intent = None
-        # #1854: bracket legs actually DISPATCHED. On an SL-bar overlap the entry
-        # goes out without TP/SL (NT would reject the doomed stop); DB/audit
-        # records keep the DESIGNED tick counts from strategy.parameters.
-        _dispatch_tp_ticks = 0 if _sl_overlap_exit else tp_ticks
-        _dispatch_sl_ticks = 0 if _sl_overlap_exit else sl_ticks
+        # #1854: bracket legs actually DISPATCHED. On an SL-bar overlap the CT
+        # entry goes out without TP/SL (NT would reject the doomed stop); DB and
+        # audit records keep the DESIGNED tick counts from strategy.parameters.
+        # The Tradovate FALLBACK path keeps its designed bracket — the #1854
+        # flatten-after-fill + nt_order_events watcher are CrossTrade-specific
+        # (NT-addon feeds), so stripping the bracket there would lose protection
+        # with no replacement.
+        _dispatch_tp_ticks = tp_ticks
+        _dispatch_sl_ticks = sl_ticks
+        if _sl_overlap_exit and self.broker == "crosstrade":
+            _dispatch_tp_ticks = 0
+            _dispatch_sl_ticks = 0
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
@@ -6180,6 +6185,8 @@ class StrategyExecutor:
         filled_price = 0.0
         booked = False
         try:
+            # Loop shape (review round 2): LOOKUP FIRST, then sleep — a fill
+            # already in nt_executions flattens on the first tick, not +250ms.
             while waited_s < deadline_s:
                 if strategy.id not in self._sl_overlap_flatten_pending:
                     return  # superseded by another flatten owner
@@ -6191,24 +6198,33 @@ class StrategyExecutor:
                 if getattr(strategy, "current_position", 0) != 0:
                     booked = True
                     break
-                await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
-                waited_s += _SL_OVERLAP_POLL_INTERVAL_S
                 filled_price = await asyncio.to_thread(
                     self._lookup_broker_fill_price_since,
                     account, base_symbol, action, placed_at,
                 )
                 if filled_price > 0:
                     break
+                await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
+                waited_s += _SL_OVERLAP_POLL_INTERVAL_S
+            if filled_price <= 0 and not booked:
+                # #1854 review round-2 HIGH-2: booking can land during the final
+                # sleep of the loop — re-sample before declaring the entry
+                # unfilled, or a booked unbracketed seat gets abandoned after
+                # the #1337 skip.
+                if getattr(strategy, "current_position", 0) != 0:
+                    booked = True
             if filled_price <= 0 and not booked:
                 # Fill never appeared within the window. Check CT REST once
                 # before giving up — a missed webhook must not leave an
                 # UNBRACKETED position standing unmanaged.
-                # #1854 review HARDEN-1: a FAILED position query must fail LOUD.
-                # Treating a CT REST error as "never filled" silently abandons a
-                # possibly-open unbracketed seat (the #1337 poll is suppressed
-                # for this send). Escalate to the #575 naked path instead.
+                # #1854 review round-2 HIGH-1: a DEGRADED position response must
+                # fail loud, not normalize to [] and read as "never filled"
+                # (#677/#832 fail-open class). raise_on_degraded funnels
+                # degraded reads into the escalation below.
                 try:
-                    ct_positions = await self.ct_trader.get_positions(account)
+                    ct_positions = await self.ct_trader.get_positions(
+                        account, raise_on_degraded=True,
+                    )
                 except Exception as e:  # noqa: BLE001
                     log.error(
                         "sl_overlap_flatten_timeout_positions_error: strategy_id=%d "
@@ -6307,11 +6323,26 @@ class StrategyExecutor:
             )
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001 — watcher must never break dispatch
+        except Exception as e:  # noqa: BLE001
+            # #1854 review round-2 HIGH-2: this is a BACKGROUND task — a crash
+            # here cannot break dispatch, but it CAN abandon an unbracketed seat
+            # (the #1337 poll is suppressed for this send). Escalate exactly
+            # like the in-loop failure paths.
             log.error(
-                "sl_overlap_flatten_watcher_error: strategy_id=%d instrument=%s error=%s",
+                "sl_overlap_flatten_watcher_error: strategy_id=%d instrument=%s error=%s "
+                "— paging naked-bracket remediation (fail-safe)",
                 strategy.id, instrument, str(e),
             )
+            if strategy.id in self._sl_overlap_flatten_pending:
+                try:
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason=f"sl_overlap flatten-after-fill task crashed: {e} — entry was dispatched without a protective stop (#1854)",
+                        confirmed_naked=True,
+                    )
+                except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                    pass
+                self._sl_overlap_flatten_pending.discard(strategy.id)
         finally:
             self._sl_overlap_flatten_pending.discard(strategy.id)
 
@@ -6427,9 +6458,12 @@ class StrategyExecutor:
         Match is deliberately WIDE on the closing action (BuyToCover|Buy for a
         short's SL, Sell|SellShort for a long's) — #1854 review HARDEN-4: an
         entry leg is never a stop order type, so within the stop-type filter
-        any protective-side rejection is flatten-worthy. DB errors PROPAGATE to
-        the watcher (which warns once per window) instead of being swallowed
-        here — a dead feed must not masquerade as a clean watch.
+        any protective-side rejection is flatten-worthy. Instrument identity is
+        the #898 collision-safe ROOT (exact first-token equality via
+        split_part) — a plain ``LIKE 'SI%'`` would match a SIL position on the
+        same account and flatten the wrong market. DB errors PROPAGATE to the
+        watcher (which warns once per window) instead of being swallowed here —
+        a dead feed must not masquerade as a clean watch.
         """
         from datetime import timedelta
         from sqlalchemy import text
@@ -6437,6 +6471,9 @@ class StrategyExecutor:
         if not account or not action:
             return None
         if action not in ("Sell", "Buy"):
+            return None
+        base_root = instrument_root(base_symbol)
+        if not base_root:
             return None
         end_t = since_ts + timedelta(seconds=120)
         with get_db() as db:
@@ -6446,7 +6483,7 @@ class StrategyExecutor:
                            nt_time, native_reason
                     FROM nt_order_events
                     WHERE LOWER(account) = LOWER(:account)
-                      AND instrument LIKE :instr_like
+                      AND split_part(instrument, ' ', 1) = :base_root
                       AND order_state IN ('Rejected', 'Reject')
                       AND order_type IN ('StopMarket', 'StopLimit', 'Stop')
                       AND ((:action = 'Sell'
@@ -6460,7 +6497,7 @@ class StrategyExecutor:
                 """),
                 {
                     "account": account,
-                    "instr_like": base_symbol + "%",
+                    "base_root": base_root,
                     "action": action,
                     "since_ts": since_ts,
                     "end_t": end_t,
