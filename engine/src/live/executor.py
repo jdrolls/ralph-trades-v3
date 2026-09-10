@@ -108,6 +108,7 @@ from src.live._flatten_recovery import (
 )
 
 log = logging.getLogger(__name__)
+# (comment-only change: CI baseline trigger)
 
 # Deliberately a module seam: evidence uses its own short-lived SQLAlchemy
 # session and must never share the order transaction. Tests monkeypatch this
