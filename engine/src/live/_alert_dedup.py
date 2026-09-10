@@ -438,6 +438,11 @@ def acknowledge_sync(
       a threshold (observed 13-minute ALARM→RESOLVED cycles, #1846) without
       losing the incident: ``record_fire_sync`` clears ``ack_at`` on the next
       real fire, reopening it so a later resolve is possible again.
+      Enforcement note: the value is not bound into the SQL — the cooldown
+      is realized by the ``last_fired`` bump interacting with
+      ``classify_fire_sync``'s reminder window, so callers MUST pass the
+      same interval they use for classification (an arbitrary value would
+      not independently shorten or lengthen suppression).
 
     Fail-OPEN leaves the old row in place if storage is unavailable.
     """
