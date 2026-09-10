@@ -755,6 +755,16 @@ _TRANSIENT_QUOTE_RETRY_DELAY_S = 1.0
 _TRANSIENT_QUOTE_RETRY_MAX_AGE_S = 5.0
 
 
+def _ct_position_matches_symbol(position: object, base_symbol: str) -> bool:
+    """#1854: collision-safe root match of a CT position against a base symbol.
+
+    Delegates to the shared #898 matcher so an SI seat is never matched onto a
+    SIL position (or vice versa) — prefix matching is BANNED for instrument
+    identity in this codebase.
+    """
+    return instrument_matches(getattr(position, "instrument", "") or "", base_symbol)
+
+
 def _is_transient_quote_error(error_msg: str) -> bool:
     """Return True when CrossTrade rejected its pre-placement quote lookup."""
     if not error_msg:
@@ -906,6 +916,27 @@ _EXIT_KIND_FLATTEN = "flatten"
 # "flatten", so the post-market audit could not distinguish a naked-position remediation
 # from a DLL/session/eval flatten. These are the values written to the column.
 _CLOSE_REASON_NAKED_BRACKET = "naked_bracket_remediation"
+
+# #1854: SL-equivalent exit attribution. Both values distinguish a DESIGNED-STOP
+# remediation from the generic naked-bracket incident class:
+#   - sl_overlap_flatten: the signal bar had already traded through the SL level
+#     (sl_bar_overlap_observed), so the entry was dispatched WITHOUT a bracket
+#     (NT would reject the stop leg) and the position is market-flattened on fill.
+#   - sl_reject_flatten: the SL leg was rejected by NT (sync via CT status, or
+#     async via the #752 OrderUpdate webhook) and the open entry was flattened.
+_CLOSE_REASON_SL_OVERLAP = "sl_overlap_flatten"
+_CLOSE_REASON_SL_REJECT = "sl_reject_flatten"
+
+# #1854: bounded windows for the post-dispatch safety tasks. The overlap
+# flatten-after-fill waits this long for the entry fill to appear in
+# nt_executions (200ms-class local DB reads — zero CT REST budget) before
+# falling back to a single CT REST position check; the async SL-reject watcher
+# polls nt_order_events for the same style of window before handing the seat
+# back to #1337 + reconcile.
+_SL_OVERLAP_FILL_WAIT_S = 20.0
+_SL_OVERLAP_POLL_INTERVAL_S = 0.25
+_ASYNC_SL_REJECT_WINDOW_S = 30.0
+_ASYNC_SL_REJECT_POLL_INTERVAL_S = 0.25
 
 # #577: grace floor (seconds) for the exit-window anchor. When THIS position's real
 # entry fill cannot be matched in nt_executions (or fails the price-identity gate),
@@ -1879,6 +1910,15 @@ class StrategyExecutor:
         # #575: strong references to in-flight naked-bracket alert/flatten tasks
         # (bracket filled but TP/SL never became Working orders). Same GC guard.
         self._naked_bracket_tasks: set["asyncio.Task[None]"] = set()
+        # #1854: strategy ids with an SL-overlap entry in flight — the entry was
+        # dispatched WITHOUT bracket legs and must be market-flattened once the
+        # fill lands. Also suppresses the #1337 naked-bracket poll for these
+        # (no bracket was placed, so "no Working STOP" is expected, not naked).
+        self._sl_overlap_flatten_pending: set[int] = set()
+        # #1854: strong references for the overlap flatten-after-fill tasks and
+        # the async SL-reject watchers (GC guard, same pattern as #658).
+        self._sl_overlap_tasks: set["asyncio.Task[None]"] = set()
+        self._async_sl_reject_watchers: set["asyncio.Task[None]"] = set()
         # #1379: retain copy-aware post-master-flatten reconciliation tasks.
         self._copy_reconcile_tasks: set["asyncio.Task[None]"] = set()
         # #472: throttle (position id -> monotonic ts) + strong-ref task set for
@@ -5177,6 +5217,13 @@ class StrategyExecutor:
         sent_time = datetime.now(MT)
         entry_price: Optional[float] = None
         _bars = None  # initialize before try so accessible after the block
+        # #1854: set by the overlap check below. When the signal bar already
+        # traded through the SL level, the entry still goes out (backtest parity,
+        # #313) but WITHOUT bracket legs — NT cannot place a stop on the far side
+        # of a market that has already crossed it (2026-09-10 SI 65.27 /
+        # NQ 29228.5 rejections). The position is market-flattened on fill
+        # instead; see _sl_overlap_flatten_after_fill.
+        _sl_overlap_exit = False
         try:
             _bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
             if not _bars.empty:
@@ -5218,6 +5265,21 @@ class StrategyExecutor:
                     "(proceeding — backtest counts these as SL losses)",
                     strategy.id, instrument, action,
                     entry_price, _bar_high, _bar_low, _sl_dist, sl_ticks,
+                )
+                # #1854: the market has already traded through the SL level, so a
+                # bracket stop leg would be rejected by NT ("can't be placed
+                # below/above the market") — the seat would sit naked until the
+                # #1337 poll (~3s) noticed. Dispatch the entry WITHOUT bracket
+                # legs and market-flatten on fill (SL-equivalent exit). The entry
+                # still proceeds — #313's skip-on-overlap is NOT restored.
+                # (CrossTrade only — the Tradovate fallback keeps its designed
+                # bracket and its existing #658/#1337 semantics.)
+                _sl_overlap_exit = True
+                log.error(
+                    "sl_bar_overlap_flatten_planned: strategy_id=%d instrument=%s "
+                    "action=%s entry=%.4f sl_ticks=%d broker=%s — dispatching entry "
+                    "WITHOUT bracket legs; market-flatten on fill (SL-equivalent, issue #1854)",
+                    strategy.id, instrument, action, entry_price, sl_ticks, self.broker,
                 )
                 # V4.1.43: no return — control falls through to broker dispatch below.
 
@@ -5264,6 +5326,18 @@ class StrategyExecutor:
         _order_format_used: Optional[str] = None
         execution_ledger = None
         shadow_intent = None
+        # #1854: bracket legs actually DISPATCHED. On an SL-bar overlap the CT
+        # entry goes out without TP/SL (NT would reject the doomed stop); DB and
+        # audit records keep the DESIGNED tick counts from strategy.parameters.
+        # The Tradovate FALLBACK path keeps its designed bracket — the #1854
+        # flatten-after-fill + nt_order_events watcher are CrossTrade-specific
+        # (NT-addon feeds), so stripping the bracket there would lose protection
+        # with no replacement.
+        _dispatch_tp_ticks = tp_ticks
+        _dispatch_sl_ticks = sl_ticks
+        if _sl_overlap_exit and self.broker == "crosstrade":
+            _dispatch_tp_ticks = 0
+            _dispatch_sl_ticks = 0
         for attempt in range(1, 3):
             _order_format_used = None
             if self.broker == "crosstrade":
@@ -5278,7 +5352,7 @@ class StrategyExecutor:
                     return
                 _order_format_used = self._resolve_crosstrade_order_format(strategy)
                 if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
-                    tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
+                    _dispatch_tp_ticks, _dispatch_sl_ticks, entry_price, getattr(strategy, "tick_size", None),
                 ):
                     _order_format_used = "atomic"
 
@@ -5307,7 +5381,7 @@ class StrategyExecutor:
 
                 try:
                     result = await self._execute_crosstrade(
-                        strategy, action, quantity, tp_ticks, sl_ticks, instrument,
+                        strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, instrument,
                         entry_price=entry_price, order_format=_order_format_used,
                     )
                 except Exception as exc:
@@ -5324,7 +5398,7 @@ class StrategyExecutor:
                         error=getattr(result, "error", None),
                     )
             else:
-                result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
+                result = await self._execute_tradovate(strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks)
 
             if getattr(result, "status", "") != "Rejected":
                 break
@@ -5460,7 +5534,8 @@ class StrategyExecutor:
             #
             # Scope: detects synchronous rejections only. If CrossTrade returns
             # status="Sent" but NT rejects the SL leg asynchronously, this path
-            # does not fire — the reconcile loop remains the fallback for that case.
+            # does not fire — #1854's async watcher (nt_order_events) plus the
+            # #1337 naked poll are the fallbacks for that case.
             #
             # Note: _consecutive_failures was already incremented above, so 3
             # consecutive stop-throughs trigger the 30-min pause even if the
@@ -5589,12 +5664,53 @@ class StrategyExecutor:
                 # CrossTrade; None for tradovate/legacy). Read by _fast_poll_after_send.
                 "order_format": _order_format_used,
             })
+            # #1854 review round-3 MED: `_placed_at` is the post-ack clock — a
+            # reject/fill that NT stamped BETWEEN the actual send and the CT
+            # acknowledgement (the ~3.5s blocking webhook) would be INVISIBLE
+            # to the forward-only matchers. Seed the #1854 safety tasks from
+            # the PRE-SEND timestamp instead (same normalization as #1379).
+            _since_ts = _placed_at
+            if not outcome_unknown and sent_time is not None:
+                try:
+                    _st = sent_time
+                    _since_ts = (
+                        _st.astimezone(timezone.utc).replace(tzinfo=None)
+                        if _st.tzinfo is not None else _st
+                    )
+                except Exception:  # noqa: BLE001 — tz edge must not break dispatch
+                    _since_ts = _placed_at
             # V4.1.15: Post-send fast poll for CrossTrade to catch tight-SL trades
             # that open and close inside one regular (5s) poll cycle. Addresses
             # 2026-04-21 s54 Tradeify-1 miss where trade opened at T and SL'd at
             # T+5, leaving Ralph with no record of the fill.
             if self.broker == "crosstrade":
                 asyncio.create_task(self._fast_poll_after_send(self._pending_orders[-1]))
+                if _sl_overlap_exit:
+                    # #1854 Fix 1: the entry went out WITHOUT a bracket (doomed
+                    # stop suppressed). Flatten the position as soon as the fill
+                    # lands — SL-equivalent exit, not a naked-bracket incident.
+                    self._sl_overlap_flatten_pending.add(strategy.id)
+                    _overlap_task = asyncio.create_task(
+                        self._sl_overlap_flatten_after_fill(
+                            strategy, instrument, action, _since_ts,
+                        )
+                    )
+                    self._sl_overlap_tasks.add(_overlap_task)
+                    _overlap_task.add_done_callback(self._sl_overlap_tasks.discard)
+                elif _dispatch_tp_ticks > 0 and _dispatch_sl_ticks > 0:
+                    # #1854 Fix 2: CT acknowledged the bracket as Sent, but NT
+                    # can still reject the SL leg asynchronously (stop-through-
+                    # market). Watch the #752 nt_order_events feed for the
+                    # rejection and fire the #658 flatten immediately instead of
+                    # waiting for the #1337 REST poll (~3s) to notice a missing
+                    # Working STOP. Bounded window; #1337 + reconcile backstop.
+                    _watcher_task = asyncio.create_task(
+                        self._watch_async_sl_reject(
+                            strategy, instrument, action, _since_ts,
+                        )
+                    )
+                    self._async_sl_reject_watchers.add(_watcher_task)
+                    _watcher_task.add_done_callback(self._async_sl_reject_watchers.discard)
         elif self.broker == "crosstrade":
             # A successful webhook with no durable live_orders row cannot be
             # reconciled after a restart. Quarantine immediately rather than
@@ -5608,8 +5724,11 @@ class StrategyExecutor:
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
+        # #1854 review round-3 LOW: report the ticks actually DISPATCHED — on an
+        # overlap send no bracket exists, so the operator must not be told one
+        # does (designed ticks stay in live_orders/live_positions for audit).
         await self._notify_trade(
-            strategy, signal, quantity, tp_ticks, sl_ticks, order_status,
+            strategy, signal, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, order_status,
             sent_time=sent_time, entry_price=entry_price,
         )
 
@@ -5956,11 +6075,20 @@ class StrategyExecutor:
         # (matches _flatten_with_verify call sites at lines 4160, 8269, 8359).
         self._flatten_pending.add(strategy.id)
         try:
+            # #1854: attribute the exit as an SL-equivalent remediation, NOT the
+            # generic naked-bracket class. First-writer-wins: if the #1337 poll
+            # already stamped naked_bracket_remediation this is a logged no-op.
+            # Best-effort — the position row may not exist yet (fill not booked).
+            self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_REJECT)
             log.error(
                 "sl_reject_flatten_triggered: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, error_msg,
             )
             ok = await self._flatten_with_verify(strategy, instrument)
+            # Re-stamp: the live_positions row may only have been created while
+            # the flatten ran (first-writer-wins keeps the earliest stamp; this
+            # catches the late-row race on the sync-reject path).
+            self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_REJECT)
             if ok:
                 log.error(
                     "sl_reject_flatten_success: strategy_id=%d instrument=%s",
@@ -5969,14 +6097,36 @@ class StrategyExecutor:
             else:
                 log.error(
                     "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
-                    " — reconcile loop will catch as orphan",
+                    " — paging naked-bracket remediation (fail-safe)",
                     strategy.id, instrument,
+                )
+                # #1854 review round-3 MED: this method is now the PRIMARY
+                # handler for post-Sent NT stop rejections (the async watcher
+                # funnels here) — a failed flatten is a naked seat Ralph may
+                # believe is protected. Page + re-attempt via the #575 path
+                # instead of logs-and-hopes for the ~60s reconcile.
+                self._handle_naked_bracket(
+                    strategy, instrument,
+                    reason="sl_reject_flatten failed — protective stop was rejected and the emergency flatten could not verify flat (#1854)",
+                    confirmed_naked=True,
                 )
         except Exception as e:
             log.error(
-                "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s",
+                "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s "
+                "— paging naked-bracket remediation (fail-safe)",
                 strategy.id, instrument, str(e),
             )
+            # #1854 review round-4: same contract as the ok=False branch — this
+            # method is the primary post-Sent reject handler, so a raised
+            # flatten must page, not logs-and-hopes for the reconcile loop.
+            try:
+                self._handle_naked_bracket(
+                    strategy, instrument,
+                    reason=f"sl_reject_flatten raised: {e} — protective stop was rejected and the emergency flatten crashed (#1854)",
+                    confirmed_naked=True,
+                )
+            except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                pass
         finally:
             self._flatten_pending.discard(strategy.id)
 
@@ -6044,6 +6194,393 @@ class StrategyExecutor:
         record_fire(
             "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
+
+    async def _sl_overlap_flatten_after_fill(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        action: str,
+        since_ts: datetime,
+    ) -> None:
+        """#1854 Fix 1: market-flatten an SL-overlap entry once its fill lands.
+
+        The entry was dispatched WITHOUT bracket legs because the signal bar had
+        already traded through the SL level — NT would reject the stop leg
+        ("can't be placed below/above the market"), leaving the seat naked until
+        the #1337 poll noticed. Backtest prices this trade as an SL loss, so the
+        faithful live counterpart is: take the entry, exit immediately at market
+        (SL-equivalent), and stamp ``live_positions.close_reason`` with
+        ``sl_overlap_flatten`` so the post-market audit never classifies it as a
+        naked-bracket incident.
+
+        Fill detection uses the ROOT-MATCHED variant of the #654 fast-poll
+        primitive (split_part root equality over nt_executions — 200ms-class
+        local DB reads, zero CT REST budget, and an SIL fill can never trigger
+        an SI seat's flatten). ``since_ts`` is the PRE-SEND clock so a fill NT
+        stamped during the blocking webhook window is still visible. On timeout
+        the CT REST position is checked once (raise_on_degraded — a degraded
+        read pages, never reads as flat): a real position flattens, a genuinely
+        unfilled entry exits silently (the pre-dispatch quarantine gate owns
+        that case).
+        """
+        base_symbol = instrument.replace(".v.0", "")
+        account = strategy.broker_account_name
+        deadline_s = _SL_OVERLAP_FILL_WAIT_S
+        waited_s = 0.0
+        filled_price = 0.0
+        booked = False
+        try:
+            # Loop shape (review round 2): LOOKUP FIRST, then sleep — a fill
+            # already in nt_executions flattens on the first tick, not +250ms.
+            while waited_s < deadline_s:
+                if strategy.id not in self._sl_overlap_flatten_pending:
+                    return  # superseded by another flatten owner
+                # #1854 review HARDEN-3: the fill may already be BOOKED by the
+                # fast-poll CT-REST fallback (Path 2) while the nt_executions
+                # webhook is lagged — an nt_executions-only wait would leave the
+                # (unbracketed!) booked position naked for the full window. A
+                # booked row means the fill is known: flatten NOW.
+                if getattr(strategy, "current_position", 0) != 0:
+                    booked = True
+                    break
+                filled_price = await asyncio.to_thread(
+                    self._lookup_broker_fill_price_since_root,
+                    account, base_symbol, action, since_ts,
+                )
+                if filled_price > 0:
+                    break
+                await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
+                waited_s += _SL_OVERLAP_POLL_INTERVAL_S
+            if filled_price <= 0 and not booked:
+                # #1854 review round-2 HIGH-2: booking can land during the final
+                # sleep of the loop — re-sample before declaring the entry
+                # unfilled, or a booked unbracketed seat gets abandoned after
+                # the #1337 skip.
+                if getattr(strategy, "current_position", 0) != 0:
+                    booked = True
+            if filled_price <= 0 and not booked:
+                # Fill never appeared within the window. Check CT REST once
+                # before giving up — a missed webhook must not leave an
+                # UNBRACKETED position standing unmanaged.
+                # #1854 review round-2 HIGH-1: a DEGRADED position response must
+                # fail loud, not normalize to [] and read as "never filled"
+                # (#677/#832 fail-open class). raise_on_degraded funnels
+                # degraded reads into the escalation below.
+                try:
+                    ct_positions = await self.ct_trader.get_positions(
+                        account, raise_on_degraded=True,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log.error(
+                        "sl_overlap_flatten_timeout_positions_error: strategy_id=%d "
+                        "instrument=%s error=%s — cannot confirm flat on an "
+                        "UNBRACKETED send; paging naked-bracket remediation (fail-safe)",
+                        strategy.id, instrument, str(e),
+                    )
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason="sl_overlap flatten timeout: CT REST position query failed on an unbracketed entry (#1854)",
+                        confirmed_naked=True,
+                    )
+                    self._sl_overlap_flatten_pending.discard(strategy.id)
+                    return
+                has_position = any(
+                    _ct_position_matches_symbol(p, base_symbol)
+                    for p in ct_positions
+                    if getattr(p, "net_pos", 0) != 0
+                )
+                if not has_position:
+                    # #1854 review round-3 HIGH: the CT REST call above awaited
+                    # for seconds — a concurrent booker (late Path-1 /
+                    # _check_fills) can land DURING it, skip #1337 (this flag is
+                    # still set), and leave this task as the only flatten owner.
+                    # Re-sample before declaring the seat unfilled.
+                    if getattr(strategy, "current_position", 0) != 0:
+                        log.error(
+                            "sl_overlap_flatten_booked_during_rest_check: "
+                            "strategy_id=%d instrument=%s — position booked while "
+                            "the CT REST check ran; flattening (issue #1854)",
+                            strategy.id, instrument,
+                        )
+                        has_position = True
+                if not has_position:
+                    log.info(
+                        "sl_overlap_flatten_timeout_no_fill: strategy_id=%d "
+                        "instrument=%s waited_s=%.1f — entry never filled; "
+                        "quarantine gate owns the unresolved send",
+                        strategy.id, instrument, waited_s,
+                    )
+                    return
+                log.error(
+                    "sl_overlap_flatten_timeout_position_found: strategy_id=%d "
+                    "instrument=%s — fill missed by nt_executions but CT REST "
+                    "shows a position; flattening (fail-safe, issue #1854)",
+                    strategy.id, instrument,
+                )
+
+            ok = False
+            self._flatten_pending.add(strategy.id)
+            try:
+                # First-writer-wins attribution BEFORE the flatten so the
+                # generic _close_position "flatten" pass can never claim it.
+                self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_OVERLAP)
+                log.error(
+                    "sl_overlap_flatten_triggered: strategy_id=%d instrument=%s "
+                    "fill_price=%.4f booked=%s — SL-equivalent exit (issue #1854)",
+                    strategy.id, instrument, filled_price, booked,
+                )
+                ok = await self._flatten_with_verify(strategy, instrument)
+                # Re-stamp: on a timeout/booked fast-path the live_positions row
+                # may only have been created during the wait (first-writer-wins
+                # keeps whichever stamp landed first; this catches the late row).
+                self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_OVERLAP)
+                if ok:
+                    log.error(
+                        "sl_overlap_flatten_success: strategy_id=%d instrument=%s",
+                        strategy.id, instrument,
+                    )
+                else:
+                    log.error(
+                        "sl_overlap_flatten_failed: strategy_id=%d instrument=%s "
+                        "— position is UNBRACKETED; paging naked-bracket remediation",
+                        strategy.id, instrument,
+                    )
+                    # The flatten failed and there is NO protective stop on this
+                    # position (by design). Escalate to the #575 naked path — it
+                    # pages immediately and re-attempts the flatten when
+                    # ralph_auto_flatten_on_naked_bracket is on.
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason="sl_overlap_flatten failed — entry was dispatched without a protective stop (#1854)",
+                        confirmed_naked=True,
+                    )
+            except Exception as e:  # noqa: BLE001
+                # #1854 review HARDEN-2: an exception here must fail LOUD, not
+                # just log — the seat is unbracketed and #1337 was suppressed
+                # for this send. Escalate exactly like the ok=False branch.
+                log.error(
+                    "sl_overlap_flatten_exception: strategy_id=%d instrument=%s error=%s "
+                    "— paging naked-bracket remediation (fail-safe)",
+                    strategy.id, instrument, str(e),
+                )
+                try:
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason=f"sl_overlap_flatten raised: {e} — entry was dispatched without a protective stop (#1854)",
+                        confirmed_naked=True,
+                    )
+                except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                    pass
+            finally:
+                self._flatten_pending.discard(strategy.id)
+                self._sl_overlap_flatten_pending.discard(strategy.id)
+
+            # Gotcha #112: any flatten of a sim master must reconcile its copy
+            # followers in the same operation.
+            self._schedule_follower_reconcile_after_master_flatten(
+                strategy, instrument, "sl_overlap",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            # #1854 review round-2 HIGH-2: this is a BACKGROUND task — a crash
+            # here cannot break dispatch, but it CAN abandon an unbracketed seat
+            # (the #1337 poll is suppressed for this send). Escalate exactly
+            # like the in-loop failure paths.
+            log.error(
+                "sl_overlap_flatten_watcher_error: strategy_id=%d instrument=%s error=%s "
+                "— paging naked-bracket remediation (fail-safe)",
+                strategy.id, instrument, str(e),
+            )
+            if strategy.id in self._sl_overlap_flatten_pending:
+                try:
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason=f"sl_overlap flatten-after-fill task crashed: {e} — entry was dispatched without a protective stop (#1854)",
+                        confirmed_naked=True,
+                    )
+                except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                    pass
+                self._sl_overlap_flatten_pending.discard(strategy.id)
+        finally:
+            self._sl_overlap_flatten_pending.discard(strategy.id)
+
+    async def _watch_async_sl_reject(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        action: str,
+        since_ts: datetime,
+    ) -> None:
+        """#1854 Fix 2: catch an ASYNC NT rejection of the SL leg after CT 'Sent'.
+
+        #658 only sees SYNCHRONOUS rejections (CT webhook returns status=
+        "Rejected"). When CT returns "Sent" and NT later rejects the stop leg
+        (stop-through-market), the first signals are the #752 OrderUpdate
+        webhook rows landing in nt_order_events (~ms after the rejection). This
+        watcher polls that local feed every 250ms for a bounded 30s window and
+        fires the #658 emergency flatten on a match — instead of waiting for the
+        #1337 REST poll (~3s after fill booking) to notice the missing Working
+        STOP while an NT error modal sits on the operator's screen.
+
+        ``since_ts`` is the PRE-SEND clock (review round 3): an OrderUpdate NT
+        stamped during the blocking webhook window must still match. Match is
+        forward-only (no stale-event trap) and keys on Rejected + stop order
+        type + the protective-side action (BuyToCover/Buy for shorts,
+        Sell/SellShort for longs) at #898 root equality — the exporter does not
+        transmit NT's rejection reason text, so native_reason is informational
+        only. A rejected protective stop on a FILLED entry is flatten-worthy
+        regardless of reason text. #1337 and the reconcile loop remain the
+        backstop when neither overlap nor webhook fires.
+        """
+        base_symbol = instrument.replace(".v.0", "")
+        account = strategy.broker_account_name
+        window_s = _ASYNC_SL_REJECT_WINDOW_S
+        waited_s = 0.0
+        lookup_warned = False
+        try:
+            while waited_s < window_s:
+                if strategy.id in self._flatten_pending:
+                    return  # a flatten already owns this seat
+                # LOOKUP FIRST (review round 3): a reject already persisted must
+                # fire on the first tick, not one poll interval later.
+                try:
+                    event = await asyncio.to_thread(
+                        self._lookup_rejected_stop_event,
+                        account, base_symbol, action, since_ts,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    # #1854 review HARDEN-9: a dead nt_order_events feed must be
+                    # visible, not look like a clean watch_complete. Warn ONCE
+                    # per watcher, then stay quiet while #1337 keeps backstop.
+                    if not lookup_warned:
+                        log.warning(
+                            "async_sl_reject_lookup_error: strategy_id=%d instrument=%s error=%s "
+                            "— #1337 remains the backstop for this send",
+                            strategy.id, instrument, str(e),
+                        )
+                        lookup_warned = True
+                    await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
+                    waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
+                    continue
+                if event is None:
+                    await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
+                    waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
+                    continue
+                # #1854 review HARDEN-5: a rejected protective stop can only
+                # matter once the ENTRY FILLED (NT attaches the stop leg to the
+                # position). If Ralph has not booked a position yet, keep
+                # polling — the event stays inside the forward window and the
+                # flatten fires on a later tick once booking lands. This kills
+                # the false-positive class where an unrelated rejected stop on
+                # an unfilled account pages/flattens nothing-in-particular.
+                if getattr(strategy, "current_position", 0) == 0:
+                    await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
+                    waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
+                    continue
+                native = event.get("native_reason")
+                reason = (
+                    f"NT async SL-leg reject: {event.get('order_action')} "
+                    f"{event.get('order_type')} stop_price={event.get('stop_price')}"
+                    + (f" ({native})" if native else " (no reason text — exporter sends none)")
+                )
+                log.error(
+                    "async_sl_reject_detected: strategy_id=%d instrument=%s "
+                    "waited_s=%.2f order_id=%s — firing #658 emergency flatten "
+                    "(issue #1854)",
+                    strategy.id, instrument, waited_s, event.get("order_id"),
+                )
+                _task = asyncio.create_task(
+                    self._sl_reject_emergency_flatten(strategy, instrument, reason)
+                )
+                self._sl_reject_tasks.add(_task)
+                _task.add_done_callback(self._sl_reject_tasks.discard)
+                return
+            # Window elapsed with no rejection: the bracket's stop is presumed
+            # working; #1337 + the reconcile orphan detector own the rest.
+            log.debug(
+                "async_sl_reject_watch_complete: strategy_id=%d instrument=%s "
+                "window_s=%.0f — no rejected stop event",
+                strategy.id, instrument, window_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — watcher must never break dispatch
+            log.warning(
+                "async_sl_reject_watch_error: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+
+    def _lookup_rejected_stop_event(
+        self, account: str, base_symbol: str, action: str, since_ts,
+    ) -> Optional[dict]:
+        """#1854: forward-only nt_order_events lookup for a rejected SL stop leg.
+
+        Same shape as ``_lookup_broker_fill_price_since`` (#654): sync SQLAlchemy
+        read called via ``asyncio.to_thread``, forward-only window from
+        ``since_ts`` so a prior trade's rejected stop can never match, and
+        ``split_part(instrument,' ',1)`` ROOT equality because the exporter
+        transmits NT full names ("SI DEC26") while Ralph keys on base symbols
+        (#898 — a plain prefix match would let SIL collide with SI).
+
+        Match is deliberately WIDE on the closing action (BuyToCover|Buy for a
+        short's SL, Sell|SellShort for a long's) — #1854 review HARDEN-4: an
+        entry leg is never a stop order type, so within the stop-type filter
+        any protective-side rejection is flatten-worthy. Instrument identity is
+        the #898 collision-safe ROOT (exact first-token equality via
+        split_part) — a plain ``LIKE 'SI%'`` would match a SIL position on the
+        same account and flatten the wrong market. DB errors PROPAGATE to the
+        watcher (which warns once per window) instead of being swallowed here —
+        a dead feed must not masquerade as a clean watch.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or not action:
+            return None
+        if action not in ("Sell", "Buy"):
+            return None
+        base_root = instrument_root(base_symbol)
+        if not base_root:
+            return None
+        end_t = since_ts + timedelta(seconds=120)
+        with get_db() as db:
+            row = db.execute(
+                text("""
+                    SELECT order_id, order_action, order_type, stop_price,
+                           nt_time, native_reason
+                    FROM nt_order_events
+                    WHERE LOWER(account) = LOWER(:account)
+                      AND split_part(instrument, ' ', 1) = :base_root
+                      AND order_state IN ('Rejected', 'Reject')
+                      AND order_type IN ('StopMarket', 'StopLimit', 'Stop')
+                      AND ((:action = 'Sell'
+                            AND order_action IN ('BuyToCover', 'Buy'))
+                           OR (:action = 'Buy'
+                               AND order_action IN ('Sell', 'SellShort')))
+                      AND nt_time >= :since_ts
+                      AND nt_time <= :end_t
+                    ORDER BY nt_time ASC
+                    LIMIT 1
+                """),
+                {
+                    "account": account,
+                    "base_root": base_root,
+                    "action": action,
+                    "since_ts": since_ts,
+                    "end_t": end_t,
+                },
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "order_id": row[0],
+            "order_action": row[1],
+            "order_type": row[2],
+            "stop_price": row[3],
+            "nt_time": row[4],
+            "native_reason": row[5],
+        }
 
     def _stamp_position_close_reason(
         self, strategy: "LiveStrategy", reason: str, pos_id: Optional[int] = None,
@@ -11936,6 +12473,61 @@ class StrategyExecutor:
             )
         return 0.0
 
+    def _lookup_broker_fill_price_since_root(
+        self, account: str, base_symbol: str, action: str, since_ts,
+    ) -> float:
+        """#1854: root-equality variant of ``_lookup_broker_fill_price_since``.
+
+        Identical contract (forward-only entry-fill price from nt_executions,
+        called via ``asyncio.to_thread``), but instrument identity is the #898
+        collision-safe ROOT (``split_part(instrument,' ',1)`` equality) instead
+        of a ``LIKE 'base%'`` prefix — a SIL fill on the same account must never
+        trigger an SI seat's flatten. nt_executions instrument values are NT
+        full names ("SI DEC26"), so first-token equality is the faithful
+        collision-safe match; a glued form would false-NEGATIVE (missed trigger)
+        and fall through to the CT REST failsafe, never false-positive.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or not action:
+            return 0.0
+        entry_side = "Long" if action == "Buy" else "Short"
+        root = instrument_root(base_symbol)
+        if not root:
+            return 0.0
+        try:
+            end_t = since_ts + timedelta(seconds=120)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND split_part(instrument, ' ', 1) = :root
+                          AND side = :side
+                          AND nt_time >= :since_ts
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "root": root,
+                        "side": entry_side,
+                        "since_ts": since_ts,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and row.price is not None:
+                return float(row.price)
+        except Exception as e:  # noqa: BLE001 — detection helper must never break fill handling
+            log.debug(
+                "broker_fill_price_since_root_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return 0.0
+
     def _resolve_entry_fill_price(
         self, strategy: "LiveStrategy", ct_price: float, instrument: str,
         account: str, action: str, placed_at,
@@ -12425,6 +13017,21 @@ class StrategyExecutor:
             log.debug(
                 "bracket_ids_skip_no_bracket: strategy_id=%d tp_ticks=%d sl_ticks=%d",
                 strategy.id, _tp_ticks, _sl_ticks,
+            )
+            return
+
+        # #1854: an SL-overlap entry was deliberately dispatched WITHOUT bracket
+        # legs (the stop would be rejected stop-through-market). Strategy
+        # parameters still carry the DESIGNED tp/sl ticks, so the bracket-intent
+        # gate above is true — but "no Working STOP" is the DESIGNED outcome and
+        # the #1854 flatten owns the exit. Skip before the poll can mislabel the
+        # seat as a naked-bracket incident.
+        if strategy.id in getattr(self, "_sl_overlap_flatten_pending", set()):
+            log.info(
+                "bracket_ids_skip_overlap_flatten: strategy_id=%d — SL-overlap "
+                "entry dispatched without bracket; flatten-after-fill owns the "
+                "exit (#1854)",
+                strategy.id,
             )
             return
 
