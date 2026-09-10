@@ -6,11 +6,17 @@ This monitor is read-only against trading state.  Its only writes are canonical
 intentionally skipped: that is the #1055 disconnected-NinjaTrader condition,
 not evidence of a broken copier pipeline.
 
-Two deliberate refinements to the raw issue wording are safety-critical:
+Three deliberate refinements to the raw issue wording are safety-critical:
 * master activity uses the shared, subtractive copier-fill vocabulary rather than an
   allowlist that can silently lose newly classified strategy fills;
 * the peer gate uses observed copy health (mirror fills), not snapshot freshness,
-  because snapshots continue arriving during a pure copier outage.
+  because snapshots continue arriving during a pure copier outage;
+* mirror attribution tolerates a bounded stamp-provenance skew (#1849): follower
+  mirror stamps come from CrossTrade fill events while master stamps come from the
+  order-pipeline ingest, so a real-time copy can be stamped tens of seconds BEFORE
+  its master fill (measured −0.12s to −55.1s on 2026-09-10). Requiring
+  ``master <= mirror`` turned that provenance skew into hours of false DARK and
+  UNMATCHED_MIRROR pages while the copier was provably executing within one second.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ _DEFAULT_COVERAGE_FLOOR = 0.95
 _DEFAULT_MIN_COVERAGE_SAMPLE = 4
 _DEFAULT_SETTLE_SECONDS = 300
 _DEFAULT_PAIR_WINDOW_SECONDS = 120
+_DEFAULT_STAMP_SKEW_SECONDS = 60
 _DEFAULT_COVERAGE_HISTORY_DAYS = 14
 _DEFAULT_CLOSURE_SESSIONS = 5
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -202,10 +209,15 @@ def _mirror_attribution_predicate(
 ) -> str:
     """Return the conservative master-to-follower fill attribution predicate.
 
-    A follower fill is explained only by the same session's earlier-or-simultaneous
-    master fill with the same instrument, side, and exact fill quantity.  The
-    explicit optional bounds make current-session and completed-window callers
-    refuse a near-boundary master row even when it is inside the lag window.
+    A follower fill is explained only by the same session's master fill with the
+    same instrument, side, and exact fill quantity, stamped within a bounded
+    skew-tolerant window: ``[master - stamp_skew, master + pair_window]``.
+
+    The forward bound is the copier execution lag. The backward bound (#1849)
+    tolerates stamp-provenance skew — mirror stamps come from CrossTrade fill
+    events, master stamps from the order-pipeline ingest, and the master stamp
+    can lag the true fill by up to tens of seconds under load — without which a
+    real-time copy is misread as an unattributed order and its master as dark.
     Exact quantity deliberately fails closed: partial fills are separately recorded
     executions and must not let an unrelated same-symbol fill suppress an alarm.
     """
@@ -213,7 +225,7 @@ def _mirror_attribution_predicate(
         f"{master_alias}.instrument = {mirror_alias}.instrument",
         f"{master_alias}.side = {mirror_alias}.side",
         f"{master_alias}.quantity = {mirror_alias}.quantity",
-        f"{master_alias}.nt_time <= {mirror_alias}.nt_time",
+        f"{mirror_alias}.nt_time >= {master_alias}.nt_time - :stamp_skew",
         f"{mirror_alias}.nt_time <= {master_alias}.nt_time + :pair_window",
         f"{_session_date_sql(master_alias)} = {_session_date_sql(mirror_alias)}",
     ]
@@ -378,6 +390,7 @@ def load_active_followers(
     *,
     settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
     pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
+    stamp_skew_seconds: int = _DEFAULT_STAMP_SKEW_SECONDS,
 ) -> list[FollowerObservation]:
     """Read active follower copy-health facts using bounded LATERAL subqueries.
 
@@ -392,6 +405,8 @@ def load_active_followers(
         raise ValueError("settle_seconds must be > 0")
     if pair_window_seconds <= 0:
         raise ValueError("pair_window_seconds must be > 0")
+    if stamp_skew_seconds <= 0:
+        raise ValueError("stamp_skew_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     query = text(f"""
         SELECT pfa.account_name,
@@ -478,6 +493,7 @@ def load_active_followers(
         "session_start": _to_aware_utc(session_start),
         "settle_cutoff": _to_aware_utc(now_utc) - timedelta(seconds=settle_seconds),
         "pair_window": timedelta(seconds=pair_window_seconds),
+        "stamp_skew": timedelta(seconds=stamp_skew_seconds),
     }
     if account_name:
         params["account_name"] = account_name
@@ -530,6 +546,7 @@ def load_active_followers(
 def load_coverage_history(
     account_name: Optional[str], days: int, now_utc: datetime,
     *, pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
+    stamp_skew_seconds: int = _DEFAULT_STAMP_SKEW_SECONDS,
 ) -> list[CoverageHistoryRow]:
     """Read settled 09:30 ET-session master/mirror totals without bookkeeping.
 
@@ -544,6 +561,8 @@ def load_coverage_history(
         raise ValueError("days must be > 0")
     if pair_window_seconds <= 0:
         raise ValueError("pair_window_seconds must be > 0")
+    if stamp_skew_seconds <= 0:
+        raise ValueError("stamp_skew_seconds must be > 0")
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     # Keep bounds, SELECT, and GROUP BY on the precise 09:30 ET key. Converting the
     # session boundary back to New York yields the prior date before the new session
@@ -615,6 +634,7 @@ def load_coverage_history(
         "first_date": first_date,
         "last_date": last_date,
         "pair_window": timedelta(seconds=pair_window_seconds),
+        "stamp_skew": timedelta(seconds=stamp_skew_seconds),
     }
     if account_name:
         params["account_name"] = account_name
@@ -740,13 +760,14 @@ def run(
     min_coverage_sample: int = _DEFAULT_MIN_COVERAGE_SAMPLE,
     settle_seconds: int = _DEFAULT_SETTLE_SECONDS,
     pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
+    stamp_skew_seconds: int = _DEFAULT_STAMP_SKEW_SECONDS,
 ) -> tuple[int, dict[str, object]]:
     """Load, evaluate, deduplicate, and return a JSON-ready monitor result."""
     now = _to_aware_utc(now_utc if now_utc is not None else datetime.now(timezone.utc))
     session_start = session_start_for(now)
     followers = load_active_followers(
         account_name, stale_minutes, now, session_start, settle_seconds=settle_seconds,
-        pair_window_seconds=pair_window_seconds,
+        pair_window_seconds=pair_window_seconds, stamp_skew_seconds=stamp_skew_seconds,
     )
     evaluation = evaluate_dark_followers(
         followers, min_master_fills, now, session_start,
@@ -793,6 +814,7 @@ def run(
         "unmatched_mirror": evaluation.unmatched_mirror,
         "coverage_floor": coverage_floor,
         "pair_window_seconds": pair_window_seconds,
+        "stamp_skew_seconds": stamp_skew_seconds,
         "suppressed_dedup": suppressed_dedup,
         "session_start": session_start.isoformat(),
         "surfaced": surfaced,
@@ -861,7 +883,8 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
                 "🚨 ALARM: dark-follower-liveness UNMATCHED_MIRROR_FILLS "
                 f"account={finding.account_name} firm={finding.firm} master={finding.master_name} "
                 f"mirror_fills={finding.own_mirror_fills} unmatched={finding.unmatched_mirror_fills} "
-                f"pair_window_s={payload['pair_window_seconds']} session_start={session_start}"
+                f"pair_window_s={payload['pair_window_seconds']} "
+                f"stamp_skew_s={payload['stamp_skew_seconds']} session_start={session_start}"
             )
         else:
             raise RuntimeError("internal payload contained an unknown finding")
@@ -909,6 +932,8 @@ def main() -> int:
         "DARK_FOLLOWER_SETTLE_SECONDS", str(_DEFAULT_SETTLE_SECONDS)))
     parser.add_argument("--pair-window-seconds", default=os.getenv(
         "DARK_FOLLOWER_PAIR_WINDOW_SECONDS", str(_DEFAULT_PAIR_WINDOW_SECONDS)))
+    parser.add_argument("--stamp-skew-seconds", default=os.getenv(
+        "DARK_FOLLOWER_STAMP_SKEW_SECONDS", str(_DEFAULT_STAMP_SKEW_SECONDS)))
     parser.add_argument("--closure-sessions", default=os.getenv(
         "DARK_FOLLOWER_CLOSURE_SESSIONS", str(_DEFAULT_CLOSURE_SESSIONS)))
     parser.add_argument("--account-name", default=None)
@@ -925,11 +950,13 @@ def main() -> int:
     min_coverage_sample = _positive_int(args.min_coverage_sample)
     settle_seconds = _positive_int(args.settle_seconds)
     pair_window_seconds = _positive_int(args.pair_window_seconds)
+    stamp_skew_seconds = _positive_int(args.stamp_skew_seconds)
     closure_sessions = _positive_int(args.closure_sessions)
     days = _positive_int(args.days)
     if (stale_minutes is None or min_master_fills is None or reminder_minutes is None
             or coverage_floor is None or min_coverage_sample is None
             or settle_seconds is None or pair_window_seconds is None
+            or stamp_skew_seconds is None
             or closure_sessions is None or days is None):
         return _error("invalid config (positive integers and coverage floor in (0, 1] required)")
 
@@ -941,6 +968,7 @@ def main() -> int:
                 load_coverage_history(
                     args.account_name, days, datetime.now(timezone.utc),
                     pair_window_seconds=pair_window_seconds,
+                    stamp_skew_seconds=stamp_skew_seconds,
                 ),
                 days, closure_sessions, coverage_floor,
             )
@@ -949,6 +977,7 @@ def main() -> int:
                 stale_minutes, min_master_fills, reminder_minutes, args.dry_run, args.account_name,
                 coverage_floor=coverage_floor, min_coverage_sample=min_coverage_sample,
                 settle_seconds=settle_seconds, pair_window_seconds=pair_window_seconds,
+                stamp_skew_seconds=stamp_skew_seconds,
             )
             lines = _output_lines(payload, args.json)
     except Exception as exc:  # Monitoring cannot prove safety after any read failure.
