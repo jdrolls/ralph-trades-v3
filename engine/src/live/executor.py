@@ -5534,7 +5534,8 @@ class StrategyExecutor:
             #
             # Scope: detects synchronous rejections only. If CrossTrade returns
             # status="Sent" but NT rejects the SL leg asynchronously, this path
-            # does not fire — the reconcile loop remains the fallback for that case.
+            # does not fire — #1854's async watcher (nt_order_events) plus the
+            # #1337 naked poll are the fallbacks for that case.
             #
             # Note: _consecutive_failures was already incremented above, so 3
             # consecutive stop-throughs trigger the 30-min pause even if the
@@ -6111,9 +6112,21 @@ class StrategyExecutor:
                 )
         except Exception as e:
             log.error(
-                "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s",
+                "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s "
+                "— paging naked-bracket remediation (fail-safe)",
                 strategy.id, instrument, str(e),
             )
+            # #1854 review round-4: same contract as the ok=False branch — this
+            # method is the primary post-Sent reject handler, so a raised
+            # flatten must page, not logs-and-hopes for the reconcile loop.
+            try:
+                self._handle_naked_bracket(
+                    strategy, instrument,
+                    reason=f"sl_reject_flatten raised: {e} — protective stop was rejected and the emergency flatten crashed (#1854)",
+                    confirmed_naked=True,
+                )
+            except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                pass
         finally:
             self._flatten_pending.discard(strategy.id)
 
