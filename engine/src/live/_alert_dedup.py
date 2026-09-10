@@ -391,6 +391,10 @@ def record_fire_sync(alert_type: str, subject_id: str) -> None:
     Keeping this separate from classification lets a closed-market reminder stay
     quiet without extending its timer, so the incident remains eligible as soon
     as Globex reopens. Fail-OPEN preserves visibility if dedup storage is down.
+
+    Issue #1846: the upsert also clears ``ack_at``, so a re-fire reopens a
+    cooldown-acked incident — without this, an acked row could never resolve
+    again after a genuine recurrence.
     """
     try:
         from sqlalchemy import text
@@ -402,7 +406,7 @@ def record_fire_sync(alert_type: str, subject_id: str) -> None:
     sql = text("""
         INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired)
         VALUES (:alert_type, :subject_id, NOW(), NOW())
-        ON CONFLICT (alert_type, subject_id) DO UPDATE SET last_fired = NOW()
+        ON CONFLICT (alert_type, subject_id) DO UPDATE SET last_fired = NOW(), ack_at = NULL
     """)
     try:
         with get_db() as db:
@@ -414,12 +418,32 @@ def record_fire_sync(alert_type: str, subject_id: str) -> None:
         )
 
 
-def acknowledge_sync(alert_type: str, subject_id: str) -> None:
-    """Delete a resolved heartbeat incident so a later recurrence is a new edge.
+def acknowledge_sync(
+    alert_type: str,
+    subject_id: str,
+    cooldown_minutes: int | None = None,
+) -> None:
+    """Resolve a heartbeat incident so a later recurrence re-pages.
 
-    A persistent dedup row cannot distinguish a still-open divergence from one
-    that cleared between wrapper runs. Removing it after the single resolution
-    notification restores fail-loud behavior for the next real divergence.
+    Two modes (issue #1846):
+
+    * ``cooldown_minutes is None`` (default, backward compatible): DELETE the
+      dedup row. The next staleness observation classifies as a brand-new
+      edge. Existing callers (``scripts/dark_follower_liveness.py``,
+      ``scripts/overnight_follower_heartbeat.py``) keep this behavior.
+    * ``cooldown_minutes`` given: UPSERT instead of delete — ``ack_at`` is
+      set and ``last_fired`` bumped, so the subject is closed for
+      ``cooldown_minutes`` and only then eligible again as a reminder via
+      ``classify_fire_sync``. This suppresses the ALARM/RESOLVED flap around
+      a threshold (observed 13-minute ALARM→RESOLVED cycles, #1846) without
+      losing the incident: ``record_fire_sync`` clears ``ack_at`` on the next
+      real fire, reopening it so a later resolve is possible again.
+      Enforcement note: the value is not bound into the SQL — the cooldown
+      is realized by the ``last_fired`` bump interacting with
+      ``classify_fire_sync``'s reminder window, so callers MUST pass the
+      same interval they use for classification (an arbitrary value would
+      not independently shorten or lengthen suppression).
+
     Fail-OPEN leaves the old row in place if storage is unavailable.
     """
     try:
@@ -429,13 +453,30 @@ def acknowledge_sync(alert_type: str, subject_id: str) -> None:
         log.warning("alert_dedup_import_failed: %s", str(e))
         return
 
-    sql = text("""
-        DELETE FROM alert_dedup
-         WHERE alert_type = :alert_type AND subject_id = :subject_id
-    """)
+    if cooldown_minutes is None:
+        sql = text("""
+            DELETE FROM alert_dedup
+             WHERE alert_type = :alert_type AND subject_id = :subject_id
+        """)
+        params: dict[str, object] = {
+            "alert_type": alert_type,
+            "subject_id": subject_id,
+        }
+    else:
+        sql = text("""
+            INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired, ack_at)
+            VALUES (:alert_type, :subject_id, NOW(), NOW(), NOW())
+            ON CONFLICT (alert_type, subject_id)
+            DO UPDATE SET last_fired = NOW(), ack_at = NOW()
+        """)
+        params = {
+            "alert_type": alert_type,
+            "subject_id": subject_id,
+        }
+
     try:
         with get_db() as db:
-            db.execute(sql, {"alert_type": alert_type, "subject_id": subject_id})
+            db.execute(sql, params)
     except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
         log.warning(
             "alert_dedup_acknowledge_sync_error: alert_type=%s subject_id=%s error=%s",
@@ -445,6 +486,14 @@ def acknowledge_sync(alert_type: str, subject_id: str) -> None:
 
 def list_open_subjects_sync(alert_type: str) -> list[str]:
     """Return tracked heartbeat incidents so disappeared subjects can resolve.
+
+    Only UNacked rows count as open incidents (``ack_at IS NULL``, #1846): a
+    cooldown-acked row is a deliberately closed incident for its cooldown
+    window, and resolving it again would defeat the flap suppression. This
+    matches the ``ack_at`` convention already used by
+    ``scripts/daily_digest.py`` and ``scripts/critical_alert_promoter.py``,
+    and the partial index ``idx_alert_dedup_ack_at`` supports the filter.
+    DELETE-ack callers are unaffected — their rows never carry ``ack_at``.
 
     The heartbeat compares this durable set with findings from the current run;
     an empty fallback deliberately emits no potentially false resolutions during
@@ -461,6 +510,7 @@ def list_open_subjects_sync(alert_type: str) -> list[str]:
         SELECT subject_id
           FROM alert_dedup
          WHERE alert_type = :alert_type
+           AND ack_at IS NULL
     """)
     try:
         with get_db() as db:
