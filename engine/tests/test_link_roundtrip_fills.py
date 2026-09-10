@@ -10,7 +10,7 @@ import sys
 import types
 import importlib
 import importlib.util
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -384,6 +384,12 @@ class _FakeDB:
         p = params or {}
         if "FROM live_positions lp" in sql:                      # _load_target_positions
             rows = list(self.positions)
+            # Model the EXISTS(>=1 linked fill) gate faithfully (#1853 test fidelity): a
+            # closed position with NO linked fill is NOT cohort-visible (no anchor to
+            # derive account/instrument from). In prod this gate is what makes a position
+            # that receives its FIRST reconciler link MID-RUN invisible to run()'s
+            # snapshot yet visible to verify's re-load.
+            rows = [pos for pos in rows if self._linked_for(pos["pos_id"])]
             # #868 single-leg-only filter: model the SQL that excludes COMPLETE positions (both a
             # buy- and a sell-normalized linked leg) when the real query carries it, so the
             # orchestration tests exercise the incremental cohort exactly as prod would. Keyed on
@@ -720,6 +726,111 @@ def test_run_small_cohort_single_commit():
     res = lk.run(db, _Args(apply=True))
     assert res["applied_links"] == 1
     assert res["commits"] == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #1853 — verify audits the EXAMINED set + fixpoint re-pass for DEFERRED positions.
+# Production trigger: 2026-09-08 the live reconciler linked first legs for 7 bench
+# positions MID-RUN (between run()'s cohort snapshot and verify's re-load) -> verify
+# flagged 7 positions run() never examined -> exit 1 -> whole nightly batch FAILED ->
+# CRITICAL alert. 2026-09-09 (ralph-live 22:35): a qty-ambiguous position was DEFERRED,
+# a later position consumed its competing neighbor fill, and the single pass never
+# revisited -> verify FAILED the batch on the run's own artifacts.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_verify_scoped_to_examined_ids_ignores_mid_run_cohort_additions():
+    # Path A (2026-09-08): position 7 has NO linked fill when run() takes its snapshot
+    # (fails the EXISTS gate -> NOT in the cohort -> never examined). The 60s reconciler
+    # links its first leg mid-run, so verify's re-load sees it as single-leg WITH a
+    # linkable candidate. Scoped to run()'s examined_ids, verify must NOT count it
+    # (next run's work) — the unscoped legacy audit flags it and FAILEDs the batch.
+    _require_real_sqlalchemy()
+    pos10, anchors10 = _mk_short_pos_missing_close(pos_id=10)
+    pos7 = _Row(pos_id=7, quantity=-1, opened_at=O - timedelta(hours=1),
+                closed_at=C - timedelta(hours=1))
+    cand10 = _Row(id=710, side="Long", price=100.0, quantity=1, nt_time=C,
+                  account="SimCT-X", instrument="MNQ")
+    cand7 = _Row(id=707, side="Long", price=101.0, quantity=1, nt_time=C - timedelta(hours=1),
+                 account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos10, pos7], anchors10, [cand10, cand7])
+    res = lk.run(db, _Args(apply=True))
+    assert res["examined_ids"] == {10}      # pos7 invisible: no linked fill yet
+    assert res["applied_links"] == 1
+    assert cand10["_matched"] == 10
+    # ...the reconciler links pos 7's first leg AFTER run()'s snapshot:
+    anchors10[7] = [_Row(id=970, account="SimCT-X", instrument="MNQ", side="Short",
+                         nt_time=O - timedelta(hours=1))]
+    # Scoped audit passes; the not-examined addition is reported and deferred:
+    assert lk.verify_linkage(db, _Args(apply=True), res["examined_ids"]) is True
+    # Legacy unscoped call WOULD flag it — documents exactly what the scoping removes
+    # (kept as documentation of the pre-#1853 false alarm, not a contract).
+    assert lk.verify_linkage(db, _Args(apply=True), None) is False
+
+
+def test_run_repass_links_deferred_position_after_own_link_resolves_ambiguity():
+    # Path B (2026-09-09, pos 18048): two same-side qty-1 fills in-window -> DEFER (sum 2
+    # != leg_size 1); a LATER position consumes the competing neighbor fill; the run's
+    # fixpoint re-pass must now link the remaining unambiguous fill to the earlier
+    # position. Geometry mirrors the dense-session shape: pos 48's close target sees both
+    # fills within MAX_LEG_DELTA_SECS (ambiguous); pos 59's close target sees only 863
+    # within it (835 is 121s away — outside), so 59 links 863 unambiguously.
+    _require_real_sqlalchemy()
+    early = _Row(pos_id=48, quantity=-1, opened_at=O, closed_at=C)
+    late = _Row(pos_id=59, quantity=-1,
+                opened_at=datetime(2026, 6, 3, 16, 55, 0),
+                closed_at=datetime(2026, 6, 3, 16, 55, 9))
+    anchor_early = _Row(id=948, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O)
+    anchor_late = _Row(id=959, account="SimCT-X", instrument="MNQ", side="Short",
+                       nt_time=datetime(2026, 6, 3, 16, 55, 0))
+    leg_early = _Row(id=835, side="Long", price=100.0, quantity=1, nt_time=C,
+                     account="SimCT-X", instrument="MNQ")
+    neighbor = _Row(id=863, side="Long", price=100.2, quantity=1,
+                    nt_time=datetime(2026, 6, 3, 16, 55, 7), account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([early, late], {48: [anchor_early], 59: [anchor_late]}, [leg_early, neighbor])
+    res = lk.run(db, _Args(apply=True))
+    # Main pass: 48 DEFERs (two eligible fills, sum 2 != 1, none consumed); 59 links
+    # its unambiguous candidate 863. Re-pass: 48's ambiguity is resolved -> links 835.
+    assert res["applied_links"] == 2
+    assert res["positions_completed"] == 2
+    assert neighbor["_matched"] == 59
+    assert leg_early["_matched"] == 48
+    assert lk.verify_linkage(db, _Args(apply=True), res["examined_ids"]) is True
+
+
+def test_run_repass_does_not_touch_genuinely_unfixable_defers():
+    # The re-pass must NOT convert the #503 no-candidate class into a link: a deferred
+    # position whose only candidate is contaminant/oversized stays DEFERRED after the
+    # re-pass (and the oversized qty=5 fill is not consumed by anyone).
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close(pos_id=11)
+    oversized = _Row(id=705, side="Long", price=100.0, quantity=5, nt_time=C,
+                     account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [oversized])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 0
+    assert res["skipped_no_candidate"] == 1
+    assert oversized["_matched"] is None
+
+
+def test_run_repass_dry_run_plans_but_does_not_apply():
+    _require_real_sqlalchemy()
+    early = _Row(pos_id=48, quantity=-1, opened_at=O, closed_at=C)
+    late = _Row(pos_id=59, quantity=-1,
+                opened_at=datetime(2026, 6, 3, 16, 55, 0),
+                closed_at=datetime(2026, 6, 3, 16, 55, 9))
+    anchor_early = _Row(id=948, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O)
+    anchor_late = _Row(id=959, account="SimCT-X", instrument="MNQ", side="Short",
+                       nt_time=datetime(2026, 6, 3, 16, 55, 0))
+    leg_early = _Row(id=835, side="Long", price=100.0, quantity=1, nt_time=C,
+                     account="SimCT-X", instrument="MNQ")
+    neighbor = _Row(id=863, side="Long", price=100.2, quantity=1,
+                    nt_time=datetime(2026, 6, 3, 16, 55, 7), account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([early, late], {48: [anchor_early], 59: [anchor_late]}, [leg_early, neighbor])
+    res = lk.run(db, _Args(apply=False))
+    assert res["planned_links"] == 2      # 59's main-pass link + 48's re-pass link
+    assert res["applied_links"] == 0
+    assert db.committed is False
+    assert leg_early["_matched"] is None and neighbor["_matched"] is None
 
 
 if __name__ == "__main__":
