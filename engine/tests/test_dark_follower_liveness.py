@@ -256,6 +256,25 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         )
         self.assertIn("unmatched_mirror=1", lines[-1])
 
+    def test_coverage_history_cli_honors_the_stamp_skew_override(self) -> None:
+        """#1849 review finding: the report path must honor the same knob as run()."""
+        from io import StringIO
+        from unittest.mock import patch
+
+        captured: dict[str, object] = {}
+
+        def fake_history(*args: object, **kwargs: object) -> list[object]:
+            captured.update(kwargs)
+            return []
+
+        with patch.object(sys, "argv", [
+            str(_MONITOR), "--coverage-history", "--stamp-skew-seconds", "17",
+        ]), \
+                patch.object(monitor, "load_coverage_history", fake_history), \
+                patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(0, monitor.main())
+        self.assertEqual(17, captured.get("stamp_skew_seconds"))
+
     def test_invalid_new_cli_knobs_fail_closed_without_traceback(self) -> None:
         from io import StringIO
         from unittest.mock import patch

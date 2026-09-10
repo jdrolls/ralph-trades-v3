@@ -968,6 +968,7 @@ def main() -> int:
                 load_coverage_history(
                     args.account_name, days, datetime.now(timezone.utc),
                     pair_window_seconds=pair_window_seconds,
+                    stamp_skew_seconds=stamp_skew_seconds,
                 ),
                 days, closure_sessions, coverage_floor,
             )
