@@ -109,7 +109,7 @@ def _make_executor(bar_row: dict) -> StrategyExecutor:
     ex._record_news_suppression = MagicMock(return_value=None)
     ex._notify_trade = AsyncMock(return_value=None)
     # #1854 collaborators (overridable per-test; defaults are the happy path).
-    ex._lookup_broker_fill_price_since = MagicMock(return_value=0.0)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
     ex._flatten_with_verify = AsyncMock(return_value=True)
     ex._stamp_position_close_reason = MagicMock(return_value=None)
     ex._schedule_follower_reconcile_after_master_flatten = MagicMock(return_value=None)
@@ -154,6 +154,9 @@ async def test_overlap_short_still_trades_but_dispatches_without_bracket(caplog)
     # The flatten-after-fill task is armed (mocked here; driven for real below).
     await asyncio.gather(*list(ex._sl_overlap_tasks))
     assert ex._sl_overlap_flatten_after_fill.await_count == 1
+    # Operator notify must report the DISPATCHED ticks (no phantom bracket).
+    notify_args = ex._notify_trade.await_args.args
+    assert notify_args[3] == 0 and notify_args[4] == 0
 
 
 @pytest.mark.asyncio
@@ -211,6 +214,10 @@ async def test_no_overlap_keeps_designed_bracket_and_arms_watcher(caplog):
     assert ex._watch_async_sl_reject.await_count == 1, (
         "bracketed sends arm the #1854 async SL-reject watcher"
     )
+    notify_args = ex._notify_trade.await_args.args
+    assert notify_args[3] == 200 and notify_args[4] == 10, (
+        "bracketed sends report the designed ticks"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +230,7 @@ async def test_overlap_flatten_after_fill_stamps_sl_reason_then_flattens():
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
-    ex._lookup_broker_fill_price_since = MagicMock(return_value=65.22)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
 
     manager = MagicMock()
     manager.attach_mock(ex._stamp_position_close_reason, "stamp")
@@ -253,7 +260,7 @@ async def test_overlap_flatten_timeout_no_fill_exits_without_flattening(caplog, 
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
-    # _lookup_broker_fill_price_since stub already returns 0.0; CT REST shows flat.
+    # _lookup_broker_fill_price_since_root stub already returns 0.0; CT REST shows flat.
 
     with caplog.at_level(logging.INFO, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
@@ -306,11 +313,11 @@ async def test_overlap_flatten_catches_booking_during_final_sleep(caplog, monkey
     def _lookup_then_book(account, base, act, since):
         # First lookups miss; the LAST one books the position (simulates the
         # fast-poll CT-REST fallback booking while we were sleeping).
-        if ex._lookup_broker_fill_price_since.call_count >= 2:
+        if ex._lookup_broker_fill_price_since_root.call_count >= 2:
             strat.current_position = -1
         return 0.0
 
-    ex._lookup_broker_fill_price_since = MagicMock(side_effect=_lookup_then_book)
+    ex._lookup_broker_fill_price_since_root = MagicMock(side_effect=_lookup_then_book)
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
@@ -332,7 +339,7 @@ async def test_overlap_flatten_task_crash_escalates_to_naked(caplog, monkeypatch
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
-    ex._lookup_broker_fill_price_since = MagicMock(
+    ex._lookup_broker_fill_price_since_root = MagicMock(
         side_effect=RuntimeError("db pool exploded")
     )
 
@@ -349,12 +356,71 @@ async def test_overlap_flatten_task_crash_escalates_to_naked(caplog, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_overlap_flatten_catches_booking_during_ct_rest_call(caplog, monkeypatch):
+    """#1854 review round-3 HIGH: booking can land DURING the awaited CT REST
+    check (that booker then skips #1337 because the flag is still set) — the
+    post-REST re-sample must catch it instead of declaring the seat unfilled."""
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.3)
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+
+    async def _rest_then_book(account, raise_on_degraded):
+        # Simulate the concurrent booker landing while this REST call runs.
+        strat.current_position = -1
+        return []  # CT REST index lag: shows flat
+
+    ex.ct_trader.get_positions = AsyncMock(side_effect=_rest_then_book)
+
+    with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+        await StrategyExecutor._sl_overlap_flatten_after_fill(
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+        )
+
+    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
+    assert "sl_overlap_flatten_booked_during_rest_check" in caplog.text
+    assert "sl_overlap_flatten_triggered" in caplog.text
+
+
+def test_root_matched_fill_lookup_uses_split_part_root(monkeypatch):
+    """#1854 review round-3 MED: the fill trigger must be root-equality —
+    LIKE 'SI%' would let an SIL fill trigger an SI seat's flatten."""
+    db = _FakeDB(row=SimpleNamespace(price=65.22))
+    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
+    ex = _make_executor(_OVERLAP_BAR)
+
+    price = StrategyExecutor._lookup_broker_fill_price_since_root(
+        ex, "SimRalph-24", "SI", "Sell", datetime.utcnow()
+    )
+
+    assert price == 65.22
+    assert "split_part(instrument, ' ', 1) = :root" in db.last_sql
+    assert "LIKE" not in db.last_sql.upper().replace("SPLIT_PART", "")
+    assert db.last_params["root"] == "SI"
+    assert db.last_params["side"] == "Short"
+
+
+def test_root_matched_fill_lookup_returns_zero_on_error(monkeypatch):
+    db = _FakeDB(row=None)
+    db.execute = MagicMock(side_effect=RuntimeError("db down"))
+    monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
+    ex = _make_executor(_OVERLAP_BAR)
+
+    price = StrategyExecutor._lookup_broker_fill_price_since_root(
+        ex, "SimRalph-24", "SI", "Sell", datetime.utcnow()
+    )
+
+    assert price == 0.0
+
+
+@pytest.mark.asyncio
 async def test_overlap_flatten_failure_escalates_to_naked_remediation(caplog):
     """Flatten failed and the position has NO stop by design — page + re-flatten."""
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
-    ex._lookup_broker_fill_price_since = MagicMock(return_value=65.22)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
     ex._flatten_with_verify = AsyncMock(return_value=False)
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
@@ -374,7 +440,7 @@ async def test_overlap_flatten_exception_escalates_to_naked_remediation(caplog):
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
-    ex._lookup_broker_fill_price_since = MagicMock(return_value=65.22)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
     ex._flatten_with_verify = AsyncMock(side_effect=RuntimeError("ct webhook down"))
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
@@ -416,7 +482,7 @@ async def test_overlap_flatten_booked_position_flattens_immediately(caplog, monk
     strat = _make_strategy()
     strat.current_position = -1  # booked by fast-poll; webhook lagged
     ex._sl_overlap_flatten_pending.add(strat.id)
-    ex._lookup_broker_fill_price_since = MagicMock(return_value=0.0)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
@@ -716,3 +782,21 @@ async def test_sl_reject_flatten_stamps_sl_reject_reason_before_flatten():
     ex._schedule_follower_reconcile_after_master_flatten.assert_called_once_with(
         strat, "SI.v.0", "sl_reject"
     )
+
+
+@pytest.mark.asyncio
+async def test_sl_reject_flatten_failure_escalates_to_naked(caplog):
+    """#1854 review round-3 MED: #658 is now the PRIMARY async-reject handler —
+    a failed flatten must page the #575 naked path, not logs-and-hopes."""
+    ex = _make_executor(_NO_OVERLAP_BAR)
+    strat = _make_strategy()
+    ex._flatten_with_verify = AsyncMock(return_value=False)
+
+    with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+        await StrategyExecutor._sl_reject_emergency_flatten(
+            ex, strat, "SI.v.0", "Buy stop ... below the market"
+        )
+
+    ex._handle_naked_bracket.assert_called_once()
+    assert ex._handle_naked_bracket.call_args.kwargs.get("confirmed_naked") is True
+    assert "sl_reject_flatten_failed" in caplog.text

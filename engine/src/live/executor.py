@@ -5663,6 +5663,21 @@ class StrategyExecutor:
                 # CrossTrade; None for tradovate/legacy). Read by _fast_poll_after_send.
                 "order_format": _order_format_used,
             })
+            # #1854 review round-3 MED: `_placed_at` is the post-ack clock — a
+            # reject/fill that NT stamped BETWEEN the actual send and the CT
+            # acknowledgement (the ~3.5s blocking webhook) would be INVISIBLE
+            # to the forward-only matchers. Seed the #1854 safety tasks from
+            # the PRE-SEND timestamp instead (same normalization as #1379).
+            _since_ts = _placed_at
+            if not outcome_unknown and sent_time is not None:
+                try:
+                    _st = sent_time
+                    _since_ts = (
+                        _st.astimezone(timezone.utc).replace(tzinfo=None)
+                        if _st.tzinfo is not None else _st
+                    )
+                except Exception:  # noqa: BLE001 — tz edge must not break dispatch
+                    _since_ts = _placed_at
             # V4.1.15: Post-send fast poll for CrossTrade to catch tight-SL trades
             # that open and close inside one regular (5s) poll cycle. Addresses
             # 2026-04-21 s54 Tradeify-1 miss where trade opened at T and SL'd at
@@ -5676,7 +5691,7 @@ class StrategyExecutor:
                     self._sl_overlap_flatten_pending.add(strategy.id)
                     _overlap_task = asyncio.create_task(
                         self._sl_overlap_flatten_after_fill(
-                            strategy, instrument, action, _placed_at,
+                            strategy, instrument, action, _since_ts,
                         )
                     )
                     self._sl_overlap_tasks.add(_overlap_task)
@@ -5690,7 +5705,7 @@ class StrategyExecutor:
                     # Working STOP. Bounded window; #1337 + reconcile backstop.
                     _watcher_task = asyncio.create_task(
                         self._watch_async_sl_reject(
-                            strategy, instrument, action, _placed_at,
+                            strategy, instrument, action, _since_ts,
                         )
                     )
                     self._async_sl_reject_watchers.add(_watcher_task)
@@ -5708,8 +5723,11 @@ class StrategyExecutor:
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
+        # #1854 review round-3 LOW: report the ticks actually DISPATCHED — on an
+        # overlap send no bracket exists, so the operator must not be told one
+        # does (designed ticks stay in live_orders/live_positions for audit).
         await self._notify_trade(
-            strategy, signal, quantity, tp_ticks, sl_ticks, order_status,
+            strategy, signal, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, order_status,
             sent_time=sent_time, entry_price=entry_price,
         )
 
@@ -6078,8 +6096,18 @@ class StrategyExecutor:
             else:
                 log.error(
                     "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
-                    " — reconcile loop will catch as orphan",
+                    " — paging naked-bracket remediation (fail-safe)",
                     strategy.id, instrument,
+                )
+                # #1854 review round-3 MED: this method is now the PRIMARY
+                # handler for post-Sent NT stop rejections (the async watcher
+                # funnels here) — a failed flatten is a naked seat Ralph may
+                # believe is protected. Page + re-attempt via the #575 path
+                # instead of logs-and-hopes for the ~60s reconcile.
+                self._handle_naked_bracket(
+                    strategy, instrument,
+                    reason="sl_reject_flatten failed — protective stop was rejected and the emergency flatten could not verify flat (#1854)",
+                    confirmed_naked=True,
                 )
         except Exception as e:
             log.error(
@@ -6159,7 +6187,7 @@ class StrategyExecutor:
         strategy: LiveStrategy,
         instrument: str,
         action: str,
-        placed_at: datetime,
+        since_ts: datetime,
     ) -> None:
         """#1854 Fix 1: market-flatten an SL-overlap entry once its fill lands.
 
@@ -6172,11 +6200,15 @@ class StrategyExecutor:
         ``sl_overlap_flatten`` so the post-market audit never classifies it as a
         naked-bracket incident.
 
-        Fill detection reuses the #654 fast-poll primitive
-        (_lookup_broker_fill_price_since over nt_executions — 200ms-class local DB
-        reads, zero CT REST budget). On timeout the CT REST position is checked
-        once: a real position pages + flattens (fail-safe), a genuinely unfilled
-        entry exits silently (the pre-dispatch quarantine gate owns that case).
+        Fill detection uses the ROOT-MATCHED variant of the #654 fast-poll
+        primitive (split_part root equality over nt_executions — 200ms-class
+        local DB reads, zero CT REST budget, and an SIL fill can never trigger
+        an SI seat's flatten). ``since_ts`` is the PRE-SEND clock so a fill NT
+        stamped during the blocking webhook window is still visible. On timeout
+        the CT REST position is checked once (raise_on_degraded — a degraded
+        read pages, never reads as flat): a real position flattens, a genuinely
+        unfilled entry exits silently (the pre-dispatch quarantine gate owns
+        that case).
         """
         base_symbol = instrument.replace(".v.0", "")
         account = strategy.broker_account_name
@@ -6199,8 +6231,8 @@ class StrategyExecutor:
                     booked = True
                     break
                 filled_price = await asyncio.to_thread(
-                    self._lookup_broker_fill_price_since,
-                    account, base_symbol, action, placed_at,
+                    self._lookup_broker_fill_price_since_root,
+                    account, base_symbol, action, since_ts,
                 )
                 if filled_price > 0:
                     break
@@ -6244,6 +6276,20 @@ class StrategyExecutor:
                     for p in ct_positions
                     if getattr(p, "net_pos", 0) != 0
                 )
+                if not has_position:
+                    # #1854 review round-3 HIGH: the CT REST call above awaited
+                    # for seconds — a concurrent booker (late Path-1 /
+                    # _check_fills) can land DURING it, skip #1337 (this flag is
+                    # still set), and leave this task as the only flatten owner.
+                    # Re-sample before declaring the seat unfilled.
+                    if getattr(strategy, "current_position", 0) != 0:
+                        log.error(
+                            "sl_overlap_flatten_booked_during_rest_check: "
+                            "strategy_id=%d instrument=%s — position booked while "
+                            "the CT REST check ran; flattening (issue #1854)",
+                            strategy.id, instrument,
+                        )
+                        has_position = True
                 if not has_position:
                     log.info(
                         "sl_overlap_flatten_timeout_no_fill: strategy_id=%d "
@@ -6351,7 +6397,7 @@ class StrategyExecutor:
         strategy: LiveStrategy,
         instrument: str,
         action: str,
-        placed_at: datetime,
+        since_ts: datetime,
     ) -> None:
         """#1854 Fix 2: catch an ASYNC NT rejection of the SL leg after CT 'Sent'.
 
@@ -6364,13 +6410,15 @@ class StrategyExecutor:
         #1337 REST poll (~3s after fill booking) to notice the missing Working
         STOP while an NT error modal sits on the operator's screen.
 
-        Match is forward-only from placed_at (no stale-event trap) and keys on
-        Rejected + stop order type + the protective-side action (BuyToCover for
-        shorts, Sell for longs) — the exporter does not transmit NT's rejection
-        reason text, so native_reason is informational only. A rejected
-        protective stop on a filled entry is flatten-worthy regardless of the
-        reason text. #1337 and the reconcile loop remain the backstop when
-        neither overlap nor webhook fires.
+        ``since_ts`` is the PRE-SEND clock (review round 3): an OrderUpdate NT
+        stamped during the blocking webhook window must still match. Match is
+        forward-only (no stale-event trap) and keys on Rejected + stop order
+        type + the protective-side action (BuyToCover/Buy for shorts,
+        Sell/SellShort for longs) at #898 root equality — the exporter does not
+        transmit NT's rejection reason text, so native_reason is informational
+        only. A rejected protective stop on a FILLED entry is flatten-worthy
+        regardless of reason text. #1337 and the reconcile loop remain the
+        backstop when neither overlap nor webhook fires.
         """
         base_symbol = instrument.replace(".v.0", "")
         account = strategy.broker_account_name
@@ -6381,12 +6429,12 @@ class StrategyExecutor:
             while waited_s < window_s:
                 if strategy.id in self._flatten_pending:
                     return  # a flatten already owns this seat
-                await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
-                waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
+                # LOOKUP FIRST (review round 3): a reject already persisted must
+                # fire on the first tick, not one poll interval later.
                 try:
                     event = await asyncio.to_thread(
                         self._lookup_rejected_stop_event,
-                        account, base_symbol, action, placed_at,
+                        account, base_symbol, action, since_ts,
                     )
                 except Exception as e:  # noqa: BLE001
                     # #1854 review HARDEN-9: a dead nt_order_events feed must be
@@ -6399,8 +6447,12 @@ class StrategyExecutor:
                             strategy.id, instrument, str(e),
                         )
                         lookup_warned = True
+                    await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
+                    waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
                     continue
                 if event is None:
+                    await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
+                    waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
                     continue
                 # #1854 review HARDEN-5: a rejected protective stop can only
                 # matter once the ENTRY FILLED (NT attaches the stop leg to the
@@ -6410,6 +6462,8 @@ class StrategyExecutor:
                 # the false-positive class where an unrelated rejected stop on
                 # an unfilled account pages/flattens nothing-in-particular.
                 if getattr(strategy, "current_position", 0) == 0:
+                    await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
+                    waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
                     continue
                 native = event.get("native_reason")
                 reason = (
@@ -6452,8 +6506,9 @@ class StrategyExecutor:
         Same shape as ``_lookup_broker_fill_price_since`` (#654): sync SQLAlchemy
         read called via ``asyncio.to_thread``, forward-only window from
         ``since_ts`` so a prior trade's rejected stop can never match, and
-        ``instrument LIKE base_symbol%`` because the exporter transmits NT full
-        names (e.g. "SI DEC26") while Ralph keys on base symbols.
+        ``split_part(instrument,' ',1)`` ROOT equality because the exporter
+        transmits NT full names ("SI DEC26") while Ralph keys on base symbols
+        (#898 — a plain prefix match would let SIL collide with SI).
 
         Match is deliberately WIDE on the closing action (BuyToCover|Buy for a
         short's SL, Sell|SellShort for a long's) — #1854 review HARDEN-4: an
@@ -12401,6 +12456,61 @@ class StrategyExecutor:
         except Exception as e:  # noqa: BLE001 — detection helper must never break fill handling
             log.debug(
                 "broker_fill_price_since_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return 0.0
+
+    def _lookup_broker_fill_price_since_root(
+        self, account: str, base_symbol: str, action: str, since_ts,
+    ) -> float:
+        """#1854: root-equality variant of ``_lookup_broker_fill_price_since``.
+
+        Identical contract (forward-only entry-fill price from nt_executions,
+        called via ``asyncio.to_thread``), but instrument identity is the #898
+        collision-safe ROOT (``split_part(instrument,' ',1)`` equality) instead
+        of a ``LIKE 'base%'`` prefix — a SIL fill on the same account must never
+        trigger an SI seat's flatten. nt_executions instrument values are NT
+        full names ("SI DEC26"), so first-token equality is the faithful
+        collision-safe match; a glued form would false-NEGATIVE (missed trigger)
+        and fall through to the CT REST failsafe, never false-positive.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or not action:
+            return 0.0
+        entry_side = "Long" if action == "Buy" else "Short"
+        root = instrument_root(base_symbol)
+        if not root:
+            return 0.0
+        try:
+            end_t = since_ts + timedelta(seconds=120)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND split_part(instrument, ' ', 1) = :root
+                          AND side = :side
+                          AND nt_time >= :since_ts
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "root": root,
+                        "side": entry_side,
+                        "since_ts": since_ts,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and row.price is not None:
+                return float(row.price)
+        except Exception as e:  # noqa: BLE001 — detection helper must never break fill handling
+            log.debug(
+                "broker_fill_price_since_root_lookup_error: account=%s instr=%s error=%s",
                 account, base_symbol, str(e),
             )
         return 0.0
