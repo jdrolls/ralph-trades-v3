@@ -755,6 +755,20 @@ _TRANSIENT_QUOTE_RETRY_DELAY_S = 1.0
 _TRANSIENT_QUOTE_RETRY_MAX_AGE_S = 5.0
 
 
+def _ct_position_matches_symbol(position: object, base_symbol: str) -> bool:
+    """#1854: token-match a CT position's instrument against a Ralph base symbol.
+
+    CT REST returns NT full names ("SI DEC26") with mixed spacing; split on the
+    space FIRST so the token is "SI", then compare. The reverse direction is
+    guarded against empty tokens (an empty instrument must never match every
+    symbol via ``base_symbol.startswith("")``).
+    """
+    token = (getattr(position, "instrument", "") or "").split(" ")[0].replace(" ", "")
+    if not token or not base_symbol:
+        return False
+    return token.startswith(base_symbol) or base_symbol.startswith(token)
+
+
 def _is_transient_quote_error(error_msg: str) -> bool:
     """Return True when CrossTrade rejected its pre-placement quote lookup."""
     if not error_msg:
@@ -6047,6 +6061,10 @@ class StrategyExecutor:
                 strategy.id, instrument, error_msg,
             )
             ok = await self._flatten_with_verify(strategy, instrument)
+            # Re-stamp: the live_positions row may only have been created while
+            # the flatten ran (first-writer-wins keeps the earliest stamp; this
+            # catches the late-row race on the sync-reject path).
+            self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_REJECT)
             if ok:
                 log.error(
                     "sl_reject_flatten_success: strategy_id=%d instrument=%s",
@@ -6160,10 +6178,19 @@ class StrategyExecutor:
         deadline_s = _SL_OVERLAP_FILL_WAIT_S
         waited_s = 0.0
         filled_price = 0.0
+        booked = False
         try:
             while waited_s < deadline_s:
                 if strategy.id not in self._sl_overlap_flatten_pending:
                     return  # superseded by another flatten owner
+                # #1854 review HARDEN-3: the fill may already be BOOKED by the
+                # fast-poll CT-REST fallback (Path 2) while the nt_executions
+                # webhook is lagged — an nt_executions-only wait would leave the
+                # (unbracketed!) booked position naked for the full window. A
+                # booked row means the fill is known: flatten NOW.
+                if getattr(strategy, "current_position", 0) != 0:
+                    booked = True
+                    break
                 await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
                 waited_s += _SL_OVERLAP_POLL_INTERVAL_S
                 filled_price = await asyncio.to_thread(
@@ -6172,28 +6199,34 @@ class StrategyExecutor:
                 )
                 if filled_price > 0:
                     break
-            if filled_price <= 0:
-                # Fill never appeared in nt_executions within the window. Check
-                # CT REST once before giving up — a missed webhook must not
-                # leave an UNBRACKETED position standing unmanaged.
+            if filled_price <= 0 and not booked:
+                # Fill never appeared within the window. Check CT REST once
+                # before giving up — a missed webhook must not leave an
+                # UNBRACKETED position standing unmanaged.
+                # #1854 review HARDEN-1: a FAILED position query must fail LOUD.
+                # Treating a CT REST error as "never filled" silently abandons a
+                # possibly-open unbracketed seat (the #1337 poll is suppressed
+                # for this send). Escalate to the #575 naked path instead.
                 try:
                     ct_positions = await self.ct_trader.get_positions(account)
                 except Exception as e:  # noqa: BLE001
-                    log.warning(
+                    log.error(
                         "sl_overlap_flatten_timeout_positions_error: strategy_id=%d "
-                        "instrument=%s error=%s — cannot confirm flat; "
-                        "quarantine + reconcile own the unresolved send",
+                        "instrument=%s error=%s — cannot confirm flat on an "
+                        "UNBRACKETED send; paging naked-bracket remediation (fail-safe)",
                         strategy.id, instrument, str(e),
                     )
-                    ct_positions = []
-                has_position = any(
-                    (getattr(p, "instrument", "") or "").replace(" ", "").split(" ")[0]
-                    .startswith(base_symbol)
-                    or base_symbol.startswith(
-                        (getattr(p, "instrument", "") or "").replace(" ", "").split(" ")[0]
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason="sl_overlap flatten timeout: CT REST position query failed on an unbracketed entry (#1854)",
+                        confirmed_naked=True,
                     )
+                    self._sl_overlap_flatten_pending.discard(strategy.id)
+                    return
+                has_position = any(
+                    _ct_position_matches_symbol(p, base_symbol)
                     for p in ct_positions
-                    if getattr(p, "net_pos", getattr(p, "quantity", 0) or 0) != 0
+                    if getattr(p, "net_pos", 0) != 0
                 )
                 if not has_position:
                     log.info(
@@ -6218,10 +6251,14 @@ class StrategyExecutor:
                 self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_OVERLAP)
                 log.error(
                     "sl_overlap_flatten_triggered: strategy_id=%d instrument=%s "
-                    "fill_price=%.4f — SL-equivalent exit (issue #1854)",
-                    strategy.id, instrument, filled_price,
+                    "fill_price=%.4f booked=%s — SL-equivalent exit (issue #1854)",
+                    strategy.id, instrument, filled_price, booked,
                 )
                 ok = await self._flatten_with_verify(strategy, instrument)
+                # Re-stamp: on a timeout/booked fast-path the live_positions row
+                # may only have been created during the wait (first-writer-wins
+                # keeps whichever stamp landed first; this catches the late row).
+                self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_OVERLAP)
                 if ok:
                     log.error(
                         "sl_overlap_flatten_success: strategy_id=%d instrument=%s",
@@ -6243,10 +6280,22 @@ class StrategyExecutor:
                         confirmed_naked=True,
                     )
             except Exception as e:  # noqa: BLE001
+                # #1854 review HARDEN-2: an exception here must fail LOUD, not
+                # just log — the seat is unbracketed and #1337 was suppressed
+                # for this send. Escalate exactly like the ok=False branch.
                 log.error(
-                    "sl_overlap_flatten_exception: strategy_id=%d instrument=%s error=%s",
+                    "sl_overlap_flatten_exception: strategy_id=%d instrument=%s error=%s "
+                    "— paging naked-bracket remediation (fail-safe)",
                     strategy.id, instrument, str(e),
                 )
+                try:
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason=f"sl_overlap_flatten raised: {e} — entry was dispatched without a protective stop (#1854)",
+                        confirmed_naked=True,
+                    )
+                except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                    pass
             finally:
                 self._flatten_pending.discard(strategy.id)
                 self._sl_overlap_flatten_pending.discard(strategy.id)
@@ -6296,17 +6345,40 @@ class StrategyExecutor:
         account = strategy.broker_account_name
         window_s = _ASYNC_SL_REJECT_WINDOW_S
         waited_s = 0.0
+        lookup_warned = False
         try:
             while waited_s < window_s:
                 if strategy.id in self._flatten_pending:
                     return  # a flatten already owns this seat
                 await asyncio.sleep(_ASYNC_SL_REJECT_POLL_INTERVAL_S)
                 waited_s += _ASYNC_SL_REJECT_POLL_INTERVAL_S
-                event = await asyncio.to_thread(
-                    self._lookup_rejected_stop_event,
-                    account, base_symbol, action, placed_at,
-                )
+                try:
+                    event = await asyncio.to_thread(
+                        self._lookup_rejected_stop_event,
+                        account, base_symbol, action, placed_at,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    # #1854 review HARDEN-9: a dead nt_order_events feed must be
+                    # visible, not look like a clean watch_complete. Warn ONCE
+                    # per watcher, then stay quiet while #1337 keeps backstop.
+                    if not lookup_warned:
+                        log.warning(
+                            "async_sl_reject_lookup_error: strategy_id=%d instrument=%s error=%s "
+                            "— #1337 remains the backstop for this send",
+                            strategy.id, instrument, str(e),
+                        )
+                        lookup_warned = True
+                    continue
                 if event is None:
+                    continue
+                # #1854 review HARDEN-5: a rejected protective stop can only
+                # matter once the ENTRY FILLED (NT attaches the stop leg to the
+                # position). If Ralph has not booked a position yet, keep
+                # polling — the event stays inside the forward window and the
+                # flatten fires on a later tick once booking lands. This kills
+                # the false-positive class where an unrelated rejected stop on
+                # an unfilled account pages/flattens nothing-in-particular.
+                if getattr(strategy, "current_position", 0) == 0:
                     continue
                 native = event.get("native_reason")
                 reason = (
@@ -6352,65 +6424,58 @@ class StrategyExecutor:
         ``instrument LIKE base_symbol%`` because the exporter transmits NT full
         names (e.g. "SI DEC26") while Ralph keys on base symbols.
 
-        Entry legs are never stop orders and the protective action is the exact
-        opposite side of the entry (BuyToCover closes shorts; Sell closes longs),
-        so the type+side+window match cannot collide with the entry leg or the
-        TP limit. Returns None on any error (observability must never break the
-        dispatch loop) — #1337 + reconcile remain the backstop.
+        Match is deliberately WIDE on the closing action (BuyToCover|Buy for a
+        short's SL, Sell|SellShort for a long's) — #1854 review HARDEN-4: an
+        entry leg is never a stop order type, so within the stop-type filter
+        any protective-side rejection is flatten-worthy. DB errors PROPAGATE to
+        the watcher (which warns once per window) instead of being swallowed
+        here — a dead feed must not masquerade as a clean watch.
         """
         from datetime import timedelta
         from sqlalchemy import text
 
         if not account or not action:
             return None
-        if action == "Sell":
-            sl_action = "BuyToCover"
-        elif action == "Buy":
-            sl_action = "Sell"
-        else:
+        if action not in ("Sell", "Buy"):
             return None
-        try:
-            end_t = since_ts + timedelta(seconds=120)
-            with get_db() as db:
-                row = db.execute(
-                    text("""
-                        SELECT order_id, order_action, order_type, stop_price,
-                               nt_time, native_reason
-                        FROM nt_order_events
-                        WHERE LOWER(account) = LOWER(:account)
-                          AND instrument LIKE :instr_like
-                          AND order_state = 'Rejected'
-                          AND order_type IN ('StopMarket', 'StopLimit', 'Stop')
-                          AND order_action = :sl_action
-                          AND nt_time >= :since_ts
-                          AND nt_time <= :end_t
-                        ORDER BY nt_time ASC
-                        LIMIT 1
-                    """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "sl_action": sl_action,
-                        "since_ts": since_ts,
-                        "end_t": end_t,
-                    },
-                ).fetchone()
-            if row is None:
-                return None
-            return {
-                "order_id": row[0],
-                "order_action": row[1],
-                "order_type": row[2],
-                "stop_price": row[3],
-                "nt_time": row[4],
-                "native_reason": row[5],
-            }
-        except Exception as e:  # noqa: BLE001 — detection helper must never break dispatch
-            log.debug(
-                "rejected_stop_event_lookup_error: account=%s instr=%s error=%s",
-                account, base_symbol, str(e),
-            )
+        end_t = since_ts + timedelta(seconds=120)
+        with get_db() as db:
+            row = db.execute(
+                text("""
+                    SELECT order_id, order_action, order_type, stop_price,
+                           nt_time, native_reason
+                    FROM nt_order_events
+                    WHERE LOWER(account) = LOWER(:account)
+                      AND instrument LIKE :instr_like
+                      AND order_state IN ('Rejected', 'Reject')
+                      AND order_type IN ('StopMarket', 'StopLimit', 'Stop')
+                      AND ((:action = 'Sell'
+                            AND order_action IN ('BuyToCover', 'Buy'))
+                           OR (:action = 'Buy'
+                               AND order_action IN ('Sell', 'SellShort')))
+                      AND nt_time >= :since_ts
+                      AND nt_time <= :end_t
+                    ORDER BY nt_time ASC
+                    LIMIT 1
+                """),
+                {
+                    "account": account,
+                    "instr_like": base_symbol + "%",
+                    "action": action,
+                    "since_ts": since_ts,
+                    "end_t": end_t,
+                },
+            ).fetchone()
+        if row is None:
             return None
+        return {
+            "order_id": row[0],
+            "order_action": row[1],
+            "order_type": row[2],
+            "stop_price": row[3],
+            "nt_time": row[4],
+            "native_reason": row[5],
+        }
 
     def _stamp_position_close_reason(
         self, strategy: "LiveStrategy", reason: str, pos_id: Optional[int] = None,
