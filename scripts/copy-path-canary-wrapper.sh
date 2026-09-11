@@ -21,9 +21,6 @@ RETRY_DELAY="${COPY_PATH_CANARY_RETRY_DELAY_SECONDS:-300}"
 [[ "$MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || MAX_ATTEMPTS=3
 [[ "$MAX_ATTEMPTS" -ge 1 ]] || MAX_ATTEMPTS=1
 [[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || RETRY_DELAY=300
-# Deadline-probe budget for the next retry (defaults mirror the canary's own).
-PROBE_HOLD="${COPY_PATH_CANARY_HOLD_SECONDS:-150}"
-PROBE_MARGIN="${COPY_PATH_CANARY_MARGIN_SECONDS:-120}"
 
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
@@ -39,6 +36,12 @@ if [[ -f "$ENV_FILE" ]]; then
         fi
     done
 fi
+
+# Deadline-probe budget for the next retry (defaults mirror the canary's own).
+# Assigned AFTER the .env block so a HOLD/MARGIN tuned only in engine/.env is
+# honoured by the probe, not shadowed by the defaults (#1875 review).
+PROBE_HOLD="${COPY_PATH_CANARY_HOLD_SECONDS:-150}"
+PROBE_MARGIN="${COPY_PATH_CANARY_MARGIN_SECONDS:-120}"
 
 send_telegram() {
     local msg="$1" alert_type="${2:-copy_path_canary}" severity="${3:-WARNING}"

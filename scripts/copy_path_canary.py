@@ -539,16 +539,28 @@ def _contract_root_of(column: str) -> str:
 
 
 async def _recovery_broker_guards_clear(pair: Pair, instrument_id: str) -> Optional[str]:
-    """Broker-side recovery guards: CrossTrade /positions and /orders must be clear.
+    """Broker-side recovery guards: CrossTrade /positions and /orders must be clear
+    on BOTH legs — leader AND follower.
 
     Replicates clear_orphan.broker_position_for / broker_working_orders_for
     (engine/src/live/clear_orphan.py) — that module is NOT imported here because
     its top level has side effects (logging.basicConfig) and eager engine
     imports, and this script deliberately keeps the engine layer lazy. The two
     matchers ARE imported (lazily) from src.live._flatten_recovery, which
-    clear_orphan itself uses, so root-matching cannot drift between them.
+    clear_orphan itself uses, so root-matching cannot drift.
 
-    Fail-closed: any exception from either read is a refusal, never an
+    The follower leg is not optional (#1875): after 13:30 the canary symbol is
+    the live seat's real instrument on the prop follower, and a leader-flat /
+    follower-open state (copier lag, second armed master, leftover Globex size)
+    must refuse — _flatten_and_verify's closeposition would clear ALL follower
+    size on that instrument, not just the canary's 1-lot.
+
+    A working order whose row carries no instrument key is unattributable and
+    REFUSES: the shared matcher skips such rows by design (#1475, fail-open for
+    its own symbol-matching purpose), but an order we cannot attribute to any
+    instrument must never read as clear on this path.
+
+    Fail-closed: any exception from any of the four reads is a refusal, never an
     assumption of flat (#1875).
     """
     from src.live._flatten_recovery import (
@@ -559,25 +571,39 @@ async def _recovery_broker_guards_clear(pair: Pair, instrument_id: str) -> Optio
     base_symbol = instrument_id.split(".")[0]
     trader = _build_trader()
     try:
-        try:
-            positions = await trader.get_positions(
-                account_name=pair.leader, raise_on_degraded=True,
-            )
-        except Exception as exc:
-            return f"broker position unverifiable: {exc}"
-        # /positions is qty-filtered upstream (clear_orphan.py relies on the same
-        # contract), so ANY root-matching row is an open position.
-        for position in positions:
-            if instrument_matches(getattr(position, "instrument", "") or "", base_symbol):
-                return f"open broker position on {pair.leader} {instrument_id}"
-        try:
-            orders = await trader.get_orders(
-                account_name=pair.leader, raise_on_degraded=True,
-            )
-        except Exception as exc:
-            return f"broker orders unverifiable: {exc}"
-        if working_orders_with_remaining_qty(orders, base_symbol):
-            return f"working broker orders on {pair.leader} {instrument_id}"
+        for account, unverifiable_suffix in (
+            (pair.leader, ""),
+            (pair.follower, f" for follower {pair.follower}"),
+        ):
+            try:
+                positions = await trader.get_positions(
+                    account_name=account, raise_on_degraded=True,
+                )
+            except Exception as exc:
+                return f"broker position unverifiable{unverifiable_suffix}: {exc}"
+            # /positions is qty-filtered upstream (clear_orphan.py relies on the
+            # same contract), so ANY root-matching row is an open position.
+            for position in positions:
+                if instrument_matches(getattr(position, "instrument", "") or "", base_symbol):
+                    return f"open broker position on {account} {instrument_id}"
+            try:
+                orders = await trader.get_orders(
+                    account_name=account, raise_on_degraded=True,
+                )
+            except Exception as exc:
+                return f"broker orders unverifiable{unverifiable_suffix}: {exc}"
+            for order in orders:
+                try:
+                    order_instrument = order.get("instrument", "") or ""
+                except AttributeError:
+                    order_instrument = ""
+                if not order_instrument.strip():
+                    return (
+                        "broker orders unverifiable: working order on "
+                        f"{account} has no instrument key"
+                    )
+            if working_orders_with_remaining_qty(orders, base_symbol):
+                return f"working broker orders on {account} {instrument_id}"
         return None
     finally:
         await trader.client.close()
@@ -592,8 +618,14 @@ def recovery_refusal_reason(
     Runs only on the supervised --recovery-after-open path (#1875), which
     deliberately trades AFTER the 13:30 UTC open. The executor's mid-signal
     state is in-memory and not durably observable from a separate process; the
-    open-position and working-order guards below are the durable boundary a
-    supervised recovery can actually prove (issue #1875).
+    open-position, working-order and mid-signal guards below are the durable
+    boundary a supervised recovery can actually prove (issue #1875).
+
+    The mid-signal check is the DURABLE PROXY for that in-memory state: a live
+    strategy whose last_signal_time is inside 15 minutes may be between signal
+    and entry, and its entry→flatten cycle would be mirrored onto live prop
+    size. 15 minutes covers the whole signal→entry→flatten cycle; much longer
+    would refuse every active seat for the entire session.
     """
     symbol = symbol.upper()
     # (a) Defensive re-check. run() gates on this before the deadline gate too;
@@ -641,7 +673,28 @@ def recovery_refusal_reason(
         return f"working live_orders state unverifiable: {exc}"
     if value:
         return f"working live_orders on {pair.leader} {symbol}"
-    # (d)/(e) Broker-side truth, each read fail-closed inside the helper.
+    # (d) Mid-signal durable proxy: an enabled live strategy of this sim account
+    # that signalled within 15 minutes may be between signal and entry — its
+    # entry would be followed by a closeposition that mirrors onto live prop
+    # size once the canary's own hold is running. Durable, DB-visible stand-in
+    # for the executor's in-memory mid-signal state (#1875).
+    try:
+        row = db.execute(_text("""
+            SELECT last_signal_time
+              FROM live_strategies
+             WHERE sim_account_id = :sim_account_id
+               AND is_enabled
+               AND last_signal_time >= NOW() - INTERVAL '15 minutes'
+             ORDER BY last_signal_time DESC
+             LIMIT 1
+        """), {"sim_account_id": pair.sim_account_id}).fetchone()
+        if row is not None:
+            value = _row_value(row, "last_signal_time")
+            return f"live strategy mid-signal on {pair.leader} (last_signal_time {value})"
+    except Exception as exc:
+        return f"live strategy state unverifiable: {exc}"
+    # (e)/(f) Broker-side truth on BOTH legs, each read fail-closed inside the
+    # helper.
     return asyncio.run(_recovery_broker_guards_clear(pair, instrument_id))
 
 
@@ -1376,6 +1429,16 @@ def run(
                     pair, symbol,
                 )
             if has_open_canary_position(db, pair.sim_account_id, symbol):
+                if recovery_after_open and enabled and not dry_run:
+                    # AC (#1875): a supervised recovery must REFUSE here loudly —
+                    # the pre-deadline SKIP would silence exactly the state the
+                    # guards exist to catch. Same string the guard set emits.
+                    return 1, replace(CanaryOutcome(
+                        VERDICT_ERROR,
+                        "recovery-after-open refused: open live position on "
+                        f"{pair.leader} {symbol} (canary position gate)",
+                        pair, symbol,
+                    ), recovery_after_open=True)
                 return 0, CanaryOutcome(
                     VERDICT_SKIP, f"open {symbol} position already on {pair.leader}", pair, symbol,
                 )
@@ -1532,9 +1595,14 @@ def _positive_int(value: str) -> Optional[int]:
     return parsed if parsed > 0 else None
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    # allow_abbrev=False: --recovery-after-open is the unique --r* flag, so the
+    # argparse default would let `--recovery` (or `--r`) arm the deadline
+    # bypass THROUGH the timer wrapper, which refuses only the literal token
+    # (#1875). Every flag must be spelled out.
     parser = argparse.ArgumentParser(
-        description="Prove the sim-master -> copier -> real prop account path (#1268)."
+        description="Prove the sim-master -> copier -> real prop account path (#1268).",
+        allow_abbrev=False,
     )
     parser.add_argument("--dry-run", action="store_true",
                         help="full selection and gating, zero orders placed")
@@ -1560,6 +1628,11 @@ def main() -> int:
         "COPY_PATH_CANARY_MARGIN_SECONDS", str(_DEFAULT_MARGIN_SECONDS)))
     parser.add_argument("--leader", default=None,
                         help="override rotation and target one leader (testing)")
+    return parser
+
+
+def main() -> int:
+    parser = _build_parser()
     args = parser.parse_args()
 
     hold = _positive_int(args.hold_seconds)

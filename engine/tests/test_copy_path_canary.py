@@ -189,43 +189,68 @@ class ClosedClient:
 
 
 class GuardTrader:
-    """Broker read-back for the #1875 recovery guards (positions + working orders)."""
+    """Broker read-back for the #1875 recovery guards (leader AND follower legs).
+
+    `positions`/`orders`/`raise_on_*` script the LEADER leg (the common case);
+    `by_account` overrides any leg per account name with a `_leg()` tuple, so a
+    leader-clear / follower-open state is scriptable — the shape that must
+    refuse (#1875).
+    """
 
     def __init__(
         self, *, positions: list | None = None, orders: list | None = None,
         raise_on_positions: Exception | None = None,
         raise_on_orders: Exception | None = None,
+        by_account: dict | None = None,
     ) -> None:
-        self.positions = list(positions or [])
-        self.orders = list(orders or [])
-        self.raise_on_positions = raise_on_positions
-        self.raise_on_orders = raise_on_orders
+        self.default = _leg(positions, orders, raise_on_positions, raise_on_orders)
+        self.by_account = dict(by_account or {})
         self.client = ClosedClient()
+        self.reads: list[tuple[str, str]] = []
+
+    def _leg_for(self, account_name: str) -> tuple:
+        return self.by_account.get(account_name, self.default)
 
     async def get_positions(self, account_name: str, raise_on_degraded: bool = False) -> list:
         assert raise_on_degraded, "broker position guard MUST fail closed on a degraded read"
-        if self.raise_on_positions:
-            raise self.raise_on_positions
-        return self.positions
+        self.reads.append(("positions", account_name))
+        positions, _, raise_exc, _ = self._leg_for(account_name)
+        if raise_exc:
+            raise raise_exc
+        return positions
 
     async def get_orders(self, account_name: str, raise_on_degraded: bool = False) -> list:
         assert raise_on_degraded, "broker order guard MUST fail closed on a degraded read"
-        if self.raise_on_orders:
-            raise self.raise_on_orders
-        return self.orders
+        self.reads.append(("orders", account_name))
+        _, orders, _, raise_exc = self._leg_for(account_name)
+        if raise_exc:
+            raise raise_exc
+        return orders
+
+
+def _leg(
+    positions: list | None = None, orders: list | None = None,
+    raise_positions: Exception | None = None, raise_orders: Exception | None = None,
+) -> tuple:
+    return (list(positions or []), list(orders or []), raise_positions, raise_orders)
 
 
 class GuardDb:
     """Context-manager DB scripting the #1875 recovery-guard EXISTS answers.
 
-    The recovery guards read live_positions (open rows on the leader identity)
-    and live_orders (in-flight rows on the sim account); every other statement
-    gets a no-row result, mirroring LeaseDb's generality for run-level tests.
+    The recovery guards read live_positions (open rows on the leader identity),
+    live_orders (in-flight rows on the sim account) and live_strategies
+    (mid-signal durable proxy); every other statement gets a no-row result,
+    mirroring LeaseDb's generality for run-level tests.
     """
 
-    def __init__(self, *, open_position: bool = False, working_orders: bool = False) -> None:
+    def __init__(
+        self, *, open_position: bool = False, working_orders: bool = False,
+        mid_signal: object = None,
+    ) -> None:
         self.open_position = open_position
         self.working_orders = working_orders
+        self.mid_signal = mid_signal
         self.queries: list[str] = []
         self.params: list[dict] = []
         self.commits = 0
@@ -245,6 +270,10 @@ class GuardDb:
         self.params.append(dict(params or {}))
         if "FROM live_orders" in sql:
             return FakeResult([FakeRow(has_working=self.working_orders)])
+        if "last_signal_time" in sql:
+            if self.mid_signal is None:
+                return FakeResult([])  # no strategy signalled inside the window
+            return FakeResult([FakeRow(last_signal_time=self.mid_signal)])
         return FakeResult([FakeRow(has_open=self.open_position)])
 
 
@@ -1308,6 +1337,7 @@ class RecoveryAfterOpenTests(unittest.TestCase):
     # -- guard refusals ---------------------------------------------------
 
     def _refusal_cases(self) -> dict[str, dict[str, object]]:
+        follower = _PAIRS[1].follower
         return {
             "canary position gate": dict(
                 has_open_side_effect=[False, True],
@@ -1318,6 +1348,9 @@ class RecoveryAfterOpenTests(unittest.TestCase):
             ),
             "in-flight live_orders row": dict(
                 db=self._db(working_orders=True), trader=self._trader(),
+            ),
+            "mid-signal live strategy": dict(
+                db=self._db(mid_signal="2026-09-11 13:44:00"), trader=self._trader(),
             ),
             "broker position present": dict(
                 db=self._db(),
@@ -1334,6 +1367,24 @@ class RecoveryAfterOpenTests(unittest.TestCase):
             "broker orders unverifiable": dict(
                 db=self._db(),
                 trader=self._trader(raise_on_orders=RuntimeError("CT orders down")),
+            ),
+            "follower broker position present": dict(
+                db=self._db(),
+                trader=self._trader(by_account={follower: _leg(
+                    positions=[FakePosition("MES SEP26", 2)],
+                )}),
+            ),
+            "follower broker working orders present": dict(
+                db=self._db(),
+                trader=self._trader(by_account={follower: _leg(
+                    orders=[{"orderId": "f-1", "instrument": "MES SEP26"}],
+                )}),
+            ),
+            "follower broker read unverifiable": dict(
+                db=self._db(),
+                trader=self._trader(by_account={follower: _leg(
+                    raise_positions=RuntimeError("follower CT down"),
+                )}),
             ),
         }
 
@@ -1362,12 +1413,57 @@ class RecoveryAfterOpenTests(unittest.TestCase):
                 execute.assert_not_awaited()
                 self.assertTrue(outcome.recovery_after_open)
 
+    def test_follower_refusals_name_the_follower(self) -> None:
+        """The follower leg is guarded as hard as the leader (#1875): a
+        leader-flat / follower-open state must refuse, never flatten —
+        closeposition would clear ALL follower size on the instrument."""
+        follower = _PAIRS[1].follower
+        cases = [
+            ("follower broker position present",
+             f"open broker position on {follower} MES.v.0"),
+            ("follower broker working orders present",
+             f"working broker orders on {follower} MES.v.0"),
+            ("follower broker read unverifiable",
+             f"broker position unverifiable for follower {follower}: follower CT down"),
+        ]
+        refusal_cases = self._refusal_cases()
+        for name, expected in cases:
+            with self.subTest(case=name):
+                case = refusal_cases[name]
+                with all_patches(self._patches(case["db"], AsyncMock(), case["trader"])):
+                    _, outcome = self._run(recovery_after_open=True)
+                self.assertEqual(
+                    outcome.reason, f"recovery-after-open refused: {expected}",
+                )
+
     def test_position_refusal_names_the_leader_and_symbol(self) -> None:
         db = self._db(open_position=True)
         with all_patches(self._patches(db, AsyncMock(), self._trader())):
             _, outcome = self._run(recovery_after_open=True)
         self.assertIn(f"on {_PAIRS[1].leader} MES", outcome.reason)
         self.assertIn("(effective_account)", outcome.reason)
+
+    def test_open_canary_position_refuses_a_recovery_but_skips_a_vanilla_run(self) -> None:
+        """The pre-deadline gate must not turn a supervised recovery into a
+        silent SKIP exit 0 — AC: refuse (#1875). Vanilla stays SKIP exit 0."""
+        execute = AsyncMock(return_value=self._pass_outcome())
+        with all_patches(self._patches(self._db(), execute, self._trader())), \
+             patch.object(canary, "has_open_canary_position", return_value=True):
+            code, outcome = self._run(recovery_after_open=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(outcome.verdict, canary.VERDICT_ERROR)
+        self.assertIn("(canary position gate)", outcome.reason)
+        self.assertEqual(outcome.orders_placed, 0)
+        execute.assert_not_awaited()
+
+        vanilla = AsyncMock(return_value=self._pass_outcome())
+        with all_patches(self._patches(self._db(), vanilla, self._trader())), \
+             patch.object(canary, "has_open_canary_position", return_value=True):
+            code, outcome = self._run()
+        self.assertEqual(code, 0)
+        self.assertEqual(outcome.verdict, canary.VERDICT_SKIP)
+        self.assertEqual(outcome.orders_placed, 0)
+        vanilla.assert_not_awaited()
 
     # -- disabled / dry-run fall-through ---------------------------------
 
@@ -1402,6 +1498,17 @@ class RecoveryAfterOpenTests(unittest.TestCase):
         self.assertIn("--dry-run", outcome.reason)
         self.assertEqual(outcome.orders_placed, 0)
         execute.assert_not_awaited()
+
+    def test_recovery_flag_cannot_be_abbreviated(self) -> None:
+        """allow_abbrev=True would let `--recovery` (or `--r`) arm the deadline
+        bypass THROUGH the timer wrapper, which refuses only the literal token
+        (#1875 review). The full flag must still parse."""
+        with self.assertRaises(SystemExit):
+            canary._build_parser().parse_args(["--recovery"])
+        with self.assertRaises(SystemExit):
+            canary._build_parser().parse_args(["--recovery-after"])
+        args = canary._build_parser().parse_args(["--recovery-after-open"])
+        self.assertTrue(args.recovery_after_open)
 
     # -- SUMMARY visibility ------------------------------------------------
 
@@ -1445,7 +1552,25 @@ class RecoveryGuardTests(unittest.TestCase):
         trader = GuardTrader()
         self.assertIsNone(self._refusal(db, trader))
         self.assertEqual(trader.client.closed, 1)
-        self.assertEqual(len(db.queries), 2)  # one open-position, one working-order probe
+        self.assertEqual(len(db.queries), 3)  # open-position, working-order, mid-signal probes
+
+    def test_mid_signal_strategy_refuses_with_its_last_signal_time(self) -> None:
+        db = GuardDb(mid_signal="2026-09-11 13:44:00")
+        refusal = self._refusal(db, GuardTrader())
+        self.assertEqual(
+            refusal,
+            f"live strategy mid-signal on {self._PAIR.leader} (last_signal_time 2026-09-11 13:44:00)",
+        )
+        sql = db.queries[2]
+        self.assertIn("FROM live_strategies", sql)
+        self.assertIn("sim_account_id = :sim_account_id", sql)
+        self.assertIn("is_enabled", sql)
+        self.assertIn("NOW() - INTERVAL '15 minutes'", sql)
+        self.assertEqual(db.params[2]["sim_account_id"], self._PAIR.sim_account_id)
+
+    def test_old_or_absent_last_signal_time_does_not_refuse(self) -> None:
+        # No row inside the 15-minute window (old or NULL last_signal_time) → None.
+        self.assertIsNone(self._refusal(GuardDb(), GuardTrader()))
 
     def test_effective_account_probe_is_bound_and_root_matched(self) -> None:
         db = GuardDb(open_position=True)
@@ -1505,11 +1630,72 @@ class RecoveryGuardTests(unittest.TestCase):
         self.assertEqual(refusal, f"working broker orders on {self._PAIR.leader} MES.v.0")
 
     def test_zero_quantity_broker_orders_do_not_refuse(self) -> None:
-        # working_orders_with_remaining_qty drops rows with nothing left to fill.
+        # working_orders_with_remaining_qty drops rows with nothing left to fill;
+        # the row keeps its instrument key so the qty==0 branch is what runs.
         self.assertIsNone(self._refusal(
             GuardDb(),
-            GuardTrader(orders=[{"orderId": "x", "remainingQuantity": 0}]),
+            GuardTrader(orders=[{
+                "orderId": "x", "instrument": "MES SEP26", "remainingQuantity": 0,
+            }]),
         ))
+
+    def test_working_order_without_an_instrument_key_refuses(self) -> None:
+        """An unattributable working order must never read as clear (#1875
+        review): the shared matcher skips such rows by design, but this guard
+        cannot attribute them, so it refuses."""
+        for row in ({"orderId": "x"}, "not-even-a-dict"):
+            with self.subTest(row=row):
+                refusal = self._refusal(GuardDb(), GuardTrader(orders=[row]))
+                self.assertEqual(
+                    refusal,
+                    "broker orders unverifiable: working order on "
+                    f"{self._PAIR.leader} has no instrument key",
+                )
+
+    def test_follower_broker_position_refuses_by_name(self) -> None:
+        refusal = self._refusal(GuardDb(), GuardTrader(by_account={
+            self._PAIR.follower: _leg(positions=[FakePosition("MES SEP26", 2)]),
+        }))
+        self.assertEqual(refusal, f"open broker position on {self._PAIR.follower} MES.v.0")
+
+    def test_follower_working_orders_refuse_by_name(self) -> None:
+        refusal = self._refusal(GuardDb(), GuardTrader(by_account={
+            self._PAIR.follower: _leg(orders=[{"orderId": "f", "instrument": "MES SEP26"}]),
+        }))
+        self.assertEqual(refusal, f"working broker orders on {self._PAIR.follower} MES.v.0")
+
+    def test_follower_broker_read_failure_refuses_fail_closed(self) -> None:
+        refusal = self._refusal(GuardDb(), GuardTrader(by_account={
+            self._PAIR.follower: _leg(raise_positions=RuntimeError("CT follower down")),
+        }))
+        self.assertEqual(
+            refusal,
+            f"broker position unverifiable for follower {self._PAIR.follower}: CT follower down",
+        )
+        orders_refusal = self._refusal(GuardDb(), GuardTrader(by_account={
+            self._PAIR.follower: _leg(raise_orders=RuntimeError("CT follower orders down")),
+        }))
+        self.assertEqual(
+            orders_refusal,
+            f"broker orders unverifiable for follower {self._PAIR.follower}: CT follower orders down",
+        )
+
+    def test_follower_reads_run_after_a_clear_leader_leg(self) -> None:
+        """Ordering proof: a clear leader leg does not short-circuit the
+        follower leg — both legs are read on every recovery attempt (#1875)."""
+        trader = GuardTrader(by_account={
+            self._PAIR.follower: _leg(positions=[FakePosition("MES SEP26", 1)]),
+        })
+        refusal = self._refusal(GuardDb(), trader)
+        self.assertEqual(refusal, f"open broker position on {self._PAIR.follower} MES.v.0")
+        self.assertEqual(
+            trader.reads,
+            [
+                ("positions", self._PAIR.leader), ("orders", self._PAIR.leader),
+                ("positions", self._PAIR.follower),
+            ],
+            "leader leg must clear BEFORE the follower leg is read",
+        )
 
 
 class BrokerExposureTests(unittest.TestCase):
