@@ -42,11 +42,12 @@ from __future__ import annotations
 import logging
 import warnings
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 from typing import Any, List, Optional, Set
 
 import numpy as np
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -582,6 +583,62 @@ def get_early_close(
         _early_close_cache.clear()
     _early_close_cache[key] = result
     return result
+
+
+# Regular (non-holiday) day-session close per product, in ET wall clock. Some
+# CME products close the day session EARLIER than the 16:00 ET equity close the
+# executor otherwise assumes from the strategy session (default RTH). A grain
+# whose day session ends 13:20 CT = 14:20 ET therefore looks permanently
+# "101 minutes short" against a 16:00 ET expectation and false-alarms Bar
+# Export Short every session (issue #1845: ZS fired 7,760x in 2 days).
+# CBOT grains: day session 08:30-13:20 CT (Mon-Fri), DST-stable vs ET.
+_REGULAR_CLOSE_ET: dict[str, time] = {
+    "ZC": time(14, 20),  # Corn
+    "ZS": time(14, 20),  # Soybeans
+    "ZW": time(14, 20),  # Wheat
+    "ZO": time(14, 20),  # Oats
+    "ZM": time(14, 20),  # Soybean Meal
+    "ZL": time(14, 20),  # Soybean Oil
+}
+
+
+def get_regular_close(
+    d: date, instrument_root: Optional[str] = None
+) -> Optional[datetime]:
+    """Return the regular day-session close (tz-aware UTC) for ``d``/product.
+
+    Companion to :func:`get_early_close` for the opposite mis-fit: products
+    whose NORMAL day session ends before the strategy-derived session end the
+    export otherwise expects. Bars can never exist after the market's close,
+    so a completeness threshold past it false-alarms on complete data every
+    session (issue #1845).
+
+    Same doctrine as the early-close clamp (#911): a root ABSENT from
+    ``_REGULAR_CLOSE_ET`` resolves to ``None`` — no clamp, the safe direction
+    (a tolerated false alarm, never a suppressed real short). Callers clamp
+    their expected session end to ``min(session_end, regular_close)``.
+
+    Args:
+        d: The session-ending trading date.
+        instrument_root: The instrument root (e.g. ``"ZS"``). Case-insensitive.
+
+    Returns:
+        The day-session close instant as a tz-aware UTC ``datetime``, or
+        ``None`` when the product is unmapped (never clamp).
+
+    Note: the ET wall clock is DST-stable against CT (both US zones shift
+    together), but the UTC instant is not — the date localizes the close in
+    America/New_York before converting, so threshold math in UTC stays exact
+    across DST transitions.
+    """
+    close_et = _REGULAR_CLOSE_ET.get((instrument_root or "").upper())
+    if close_et is None:
+        return None  # unmapped/unknown product → never clamp (safe)
+    eastern = ZoneInfo("America/New_York")
+    return (
+        datetime.combine(d, close_et, tzinfo=eastern)
+        .astimezone(timezone.utc)
+    )
 
 
 def count_trading_days(start: date, end: date) -> int:
