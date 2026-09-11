@@ -184,6 +184,10 @@ class CanaryOutcome:
     pnl_divergence: Optional[float] = None
     pnl_tolerance: Optional[float] = None
     parity_verified: bool = False
+    # #1875: this run was a supervised --recovery-after-open recovery, which
+    # bypassed the 13:30 UTC deadline only after the live-position and
+    # working-order guards passed. The wrapper/timer can never set this.
+    recovery_after_open: bool = False
 
 
 def _to_aware_utc(value: datetime) -> datetime:
@@ -512,6 +516,133 @@ def has_open_canary_position(db: object, sim_account_id: int, symbol: str) -> bo
     if not isinstance(value, bool):
         raise RuntimeError("copy-path-canary returned invalid open-position flag")
     return value
+
+
+# The recovery guards must match live_positions.contract_symbol / live_orders.
+# contract_symbol, whatever the executor wrote, root-normalized: bare root
+# ("NQ"), the Tradovate glued name ("NQH6", "MESM6"), or the instrument_id
+# fallback ("NQ.v.0"). This mirrors instrument_root() in
+# engine/src/live/_flatten_recovery.py (#898): strip a ".v.0" suffix, take the
+# first whitespace token, strip a trailing month-code/abbrev + 1-4 digit year
+# IFF that leaves a non-empty root. Verified against the live DB (issue #1875):
+# every distinct contract_symbol in live_positions reduces to its expected root.
+_CONTRACT_ROOT_SQL = (
+    "UPPER(REGEXP_REPLACE("
+    "REPLACE(SPLIT_PART({column}, ' ', 1), '.v.0', ''),"
+    " '^(.+?)(?:[FGHJKMNQUVXZ]|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[0-9]{{1,4}}$',"
+    " '\\1'))"
+)
+
+
+def _contract_root_of(column: str) -> str:
+    return _CONTRACT_ROOT_SQL.format(column=column)
+
+
+async def _recovery_broker_guards_clear(pair: Pair, instrument_id: str) -> Optional[str]:
+    """Broker-side recovery guards: CrossTrade /positions and /orders must be clear.
+
+    Replicates clear_orphan.broker_position_for / broker_working_orders_for
+    (engine/src/live/clear_orphan.py) — that module is NOT imported here because
+    its top level has side effects (logging.basicConfig) and eager engine
+    imports, and this script deliberately keeps the engine layer lazy. The two
+    matchers ARE imported (lazily) from src.live._flatten_recovery, which
+    clear_orphan itself uses, so root-matching cannot drift between them.
+
+    Fail-closed: any exception from either read is a refusal, never an
+    assumption of flat (#1875).
+    """
+    from src.live._flatten_recovery import (
+        instrument_matches,
+        working_orders_with_remaining_qty,
+    )
+
+    base_symbol = instrument_id.split(".")[0]
+    trader = _build_trader()
+    try:
+        try:
+            positions = await trader.get_positions(
+                account_name=pair.leader, raise_on_degraded=True,
+            )
+        except Exception as exc:
+            return f"broker position unverifiable: {exc}"
+        # /positions is qty-filtered upstream (clear_orphan.py relies on the same
+        # contract), so ANY root-matching row is an open position.
+        for position in positions:
+            if instrument_matches(getattr(position, "instrument", "") or "", base_symbol):
+                return f"open broker position on {pair.leader} {instrument_id}"
+        try:
+            orders = await trader.get_orders(
+                account_name=pair.leader, raise_on_degraded=True,
+            )
+        except Exception as exc:
+            return f"broker orders unverifiable: {exc}"
+        if working_orders_with_remaining_qty(orders, base_symbol):
+            return f"working broker orders on {pair.leader} {instrument_id}"
+        return None
+    finally:
+        await trader.client.close()
+
+
+def recovery_refusal_reason(
+    db: object, pair: Pair, symbol: str, instrument_id: str,
+) -> Optional[str]:
+    """All-clear returns None; any trip returns a refusal reason. Fail-closed: an
+    unverifiable broker check is a refusal, never an assumption of flat.
+
+    Runs only on the supervised --recovery-after-open path (#1875), which
+    deliberately trades AFTER the 13:30 UTC open. The executor's mid-signal
+    state is in-memory and not durably observable from a separate process; the
+    open-position and working-order guards below are the durable boundary a
+    supervised recovery can actually prove (issue #1875).
+    """
+    symbol = symbol.upper()
+    # (a) Defensive re-check. run() gates on this before the deadline gate too;
+    # keeping both closes the race where a position lands between the two reads.
+    if has_open_canary_position(db, pair.sim_account_id, symbol):
+        return f"open live position on {pair.leader} {symbol} (canary position gate)"
+    # (b) ANY open live_positions row carried on the leader identity, whatever
+    # strategy owns it. effective_account is COALESCE'd to the leader string in
+    # _create_position, so the bound param is exactly the account the broker knows.
+    try:
+        row = db.execute(_text(f"""
+            SELECT EXISTS(
+                SELECT 1
+                  FROM live_positions lp
+                 WHERE lp.closed_at IS NULL
+                   AND lp.effective_account = :leader
+                   AND {_contract_root_of('lp.contract_symbol')} = :symbol
+            ) AS has_open
+        """), {"leader": pair.leader, "symbol": symbol}).fetchone()
+        value = _row_value(row, "has_open")
+        if not isinstance(value, bool):
+            raise RuntimeError("copy-path-canary returned invalid open-position flag")
+    except Exception as exc:
+        return f"live position state unverifiable: {exc}"
+    if value:
+        return f"open live position on {pair.leader} {symbol} (effective_account)"
+    # (c) In-flight live_orders on any strategy of this sim account. Deliberately
+    # WITHOUT 'Filled': a filled row is a position, covered by (a)/(b), not a
+    # working order. (Status set per executor.py's in-flight vocabulary.)
+    try:
+        row = db.execute(_text(f"""
+            SELECT EXISTS(
+                SELECT 1
+                  FROM live_orders lo
+                  JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+                 WHERE ls.sim_account_id = :sim_account_id
+                   AND lo.status IN ('Sent','Pending','PartiallyFilled','Unknown','Uncertain')
+                   AND {_contract_root_of('lo.contract_symbol')} = :symbol
+            ) AS has_working
+        """), {"sim_account_id": pair.sim_account_id, "symbol": symbol}).fetchone()
+        value = _row_value(row, "has_working")
+        if not isinstance(value, bool):
+            raise RuntimeError("copy-path-canary returned invalid working-order flag")
+    except Exception as exc:
+        return f"working live_orders state unverifiable: {exc}"
+    if value:
+        return f"working live_orders on {pair.leader} {symbol}"
+    # (d)/(e) Broker-side truth, each read fail-closed inside the helper.
+    return asyncio.run(_recovery_broker_guards_clear(pair, instrument_id))
 
 
 def acquire_canary_lease(
@@ -1167,6 +1298,7 @@ def run(
     mirror_wait_seconds: int, margin_seconds: int, dry_run: bool, enabled: bool,
     leader_override: Optional[str] = None, now_utc: Optional[datetime] = None,
     nt_host: str = "nt-windows", skip_route_check: bool = False,
+    recovery_after_open: bool = False,
 ) -> tuple[int, CanaryOutcome]:
     """Select, verify its copier route, and only then fire one round-trip."""
     now = _to_aware_utc(now_utc if now_utc is not None else datetime.now(timezone.utc))
@@ -1247,7 +1379,18 @@ def run(
                 return 0, CanaryOutcome(
                     VERDICT_SKIP, f"open {symbol} position already on {pair.leader}", pair, symbol,
                 )
-            if not fits_completion_deadline(now, hold, margin_seconds):
+            if recovery_after_open:
+                if enabled and not dry_run:
+                    refusal = recovery_refusal_reason(db, pair, symbol, instrument_id)
+                    if refusal:
+                        # Fail closed: with the deadline gone, these guards are
+                        # the only thing in front of a deliberate post-open trade.
+                        return 1, replace(CanaryOutcome(
+                            VERDICT_ERROR, f"recovery-after-open refused: {refusal}", pair, symbol,
+                        ), recovery_after_open=True)
+                    # deadline deliberately bypassed — guards passed (issue #1875)
+                # disabled / dry-run fall through to their existing SKIP checks unchanged
+            elif not fits_completion_deadline(now, hold, margin_seconds):
                 return 0, CanaryOutcome(
                     VERDICT_SKIP,
                     f"entry + {hold}s hold + {margin_seconds}s margin would finish after "
@@ -1289,7 +1432,9 @@ def run(
                     if outcome is not None
                     else "canary run raised before producing an outcome"
                 ))
-            outcome = replace(outcome, lease_run_id=lease_run_id)
+            outcome = replace(
+                outcome, lease_run_id=lease_run_id, recovery_after_open=recovery_after_open,
+            )
     except Exception as exc:
         return 1, CanaryOutcome(VERDICT_ERROR, str(exc), None, symbol)
 
@@ -1368,6 +1513,7 @@ def _output_lines(outcome: CanaryOutcome, include_json: bool) -> list[str]:
         f"lease_run_id={outcome.lease_run_id or 'none'}",
         f"flat_verified={outcome.flat_verified}",
         f"orders_placed={outcome.orders_placed}",
+        f"recovery_after_open={str(outcome.recovery_after_open)}",
         f"mirror_fills_tagged={outcome.mirror_fills_tagged}",
         f"tagging_note={outcome.tagging_note}",
         f"reason={outcome.reason}",
@@ -1400,6 +1546,10 @@ def main() -> int:
     parser.add_argument("--nt-host", default="nt-windows")
     parser.add_argument("--skip-route-check", action="store_true",
                         help="testing-only: do not fetch and verify the copier route")
+    parser.add_argument("--recovery-after-open", action="store_true",
+                        help="supervised after-open recovery: bypass the 13:30 UTC deadline ONLY after "
+                             "live-position and working-order guards pass. Never pass from the "
+                             "wrapper/timer — it refuses this flag. Requires COPY_PATH_CANARY_ENABLED=1.")
     parser.add_argument("--hold-seconds", default=os.getenv(
         "COPY_PATH_CANARY_HOLD_SECONDS", str(_DEFAULT_HOLD_SECONDS)))
     parser.add_argument("--leader-wait-seconds", default=os.getenv(
@@ -1427,6 +1577,7 @@ def main() -> int:
         mirror_wait_seconds=mirror_wait, margin_seconds=margin, dry_run=args.dry_run,
         enabled=os.getenv("COPY_PATH_CANARY_ENABLED") == "1", leader_override=args.leader,
         nt_host=args.nt_host, skip_route_check=args.skip_route_check,
+        recovery_after_open=args.recovery_after_open,
     )
     for line in _output_lines(outcome, args.json):
         print(line)

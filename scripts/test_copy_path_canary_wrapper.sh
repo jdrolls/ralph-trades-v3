@@ -15,6 +15,13 @@
 #   9. an unverifiable route pages too — fail-closed, never assumed armed
 #  10. a refused mirror-fill tag warns without claiming an open position
 #  11. SYSTEM-CRITICAL still outranks the new route-skip branch
+#  12. ERROR then PASS: the canary is retried inside the deadline and the final
+#      PASS is today's verdict, with the failed attempt kept in the log (#1875)
+#  13. a deadline that no longer fits: exactly one attempt, no retry (#1875)
+#  14. FAIL_NO_MIRROR is never retried (real copier miss, not transient) (#1875)
+#  15. the timer wrapper REFUSES --recovery-after-open: zero canary runs (#1875)
+#  16. SYSTEM-CRITICAL on attempt 1 is never retried and wins escalation (#1875)
+#  17. exit 124 is never retried — a timeout may strand a position (#1875)
 set -uo pipefail
 
 WRAPPER="$(cd "$(dirname "$0")" && pwd)/copy-path-canary-wrapper.sh"
@@ -70,10 +77,85 @@ STUB
 }
 
 run_wrapper() {
-    local root="$1"
-    ( PATH="$root/stubs:$PATH" bash "$root/scripts/copy-path-canary-wrapper.sh" \
+    local root="$1"; shift
+    ( PATH="$root/stubs:$PATH" bash "$root/scripts/copy-path-canary-wrapper.sh" "$@" \
         > "$root/stdout.log" 2>&1 )
     echo $?
+}
+
+run_wrapper_env() {
+    local root="$1"; shift
+    ( PATH="$root/stubs:$PATH" env "$@" bash "$root/scripts/copy-path-canary-wrapper.sh" \
+        > "$root/stdout.log" 2>&1 )
+    echo $?
+}
+
+# Retry-case tree (#1875): the python3 stub is STATEFUL. Canary invocations are
+# served scripted per-invocation responses (resp.<n>.out / resp.<n>.code, seeded
+# by add_response) so a first attempt can fail and a second can pass. The same
+# stub also services the wrapper's deadline probe — keying on the
+# COPY_PATH_CANARY_DEADLINE_PROBE sentinel appearing in its argv — and answers
+# from <root>/probe_response (default FITS).
+make_sequence_tree() {
+    local root="$1" with_venv="$2" probe_response="$3"
+    mkdir -p "$root/scripts" "$root/engine" "$root/stubs"
+    cp "$WRAPPER" "$root/scripts/copy-path-canary-wrapper.sh"
+    cp "$(dirname "$WRAPPER")/notify.sh" "$(dirname "$WRAPPER")/notify.endpoint" "$root/scripts/"
+    chmod +x "$root/scripts/notify.sh"
+    printf 'TELEGRAM_BOT_TOKEN=stub-token\nTELEGRAM_CHAT_ID=stub-chat\n' > "$root/engine/.env"
+    if [[ "$with_venv" == "yes" ]]; then
+        mkdir -p "$root/engine/.venv/bin"
+        printf '#!/bin/bash\nexport PATH="%s/engine/.venv/bin:%s/stubs:$PATH"\n' "$root" "$root" > "$root/engine/.venv/bin/activate"
+    fi
+    printf '%s' "${probe_response:-FITS}" > "$root/probe_response"
+    cat > "$root/stubs/python3" <<STUB
+#!/bin/bash
+# Deadline probe: sentinel travels in argv via python3 -c "<source>".
+for arg in "\$@"; do
+    if [[ "\$arg" == *COPY_PATH_CANARY_DEADLINE_PROBE* ]]; then
+        cat "$root/probe_response"
+        exit 0
+    fi
+done
+# Count ONLY canary invocations: notify.sh also shells out to python3 for
+# Telegram delivery, and those calls must not consume scripted responses.
+for arg in "\$@"; do
+    if [[ "\$arg" == *copy_path_canary.py* ]]; then
+        attempt=\$(( \$(cat "$root/py.count" 2>/dev/null || echo 0) + 1 ))
+        echo "\$attempt" > "$root/py.count"
+        cat "$root/resp.\$attempt.out" 2>/dev/null || true
+        exit "\$(cat "$root/resp.\$attempt.code" 2>/dev/null || echo 1)"
+    fi
+done
+exit 0
+STUB
+    cat > "$root/stubs/curl" <<STUB
+#!/bin/bash
+echo "CURL_CALLED \$*" >> "$root/telegram.log"
+exit 0
+STUB
+    cat > "$root/stubs/timeout" <<'STUB'
+#!/bin/bash
+stub_dir="$(cd "$(dirname "$0")" && pwd)"
+shift
+"$stub_dir/python3" "${@:2}"
+STUB
+    printf '#!/bin/bash\nexit 0\n' > "$root/stubs/flock"
+    chmod +x "$root/stubs/python3" "$root/stubs/curl" "$root/stubs/timeout" "$root/stubs/flock"
+    if [[ "$with_venv" == "yes" ]]; then
+        cp "$root/stubs/python3" "$root/engine/.venv/bin/python3"
+        chmod +x "$root/engine/.venv/bin/python3"
+    fi
+}
+
+add_response() {
+    local root="$1" n="$2" code="$3"; shift 3
+    printf '%s\n' "$*" > "$root/resp.$n.out"
+    printf '%s\n' "$code" > "$root/resp.$n.code"
+}
+
+invocations() {
+    cat "$1/py.count" 2>/dev/null || echo 0
 }
 
 echo "── 0. missing flock aborts loudly (never a silent skip) ──────"
@@ -286,6 +368,124 @@ if [[ "$(grep -c CURL_CALLED "$ROOT/telegram.log" 2>/dev/null || echo 0)" == "1"
 else
     fail "route skip masked or duplicated the SYSTEM-CRITICAL page"
 fi
+rm -rf "$ROOT"
+
+echo "── 12. ERROR then PASS: retried inside the deadline (#1875) ──"
+# The 2026-09-11 shape: a transport ERROR at 12:45 must get a second shot while
+# fits_completion_deadline still holds, and the later PASS is today's verdict —
+# with the failed attempt LEFT IN THE LOG, never overwritten.
+ROOT="$(mktemp -d)"
+make_sequence_tree "$ROOT" yes "FITS"
+add_response "$ROOT" 1 1 "🚨 ALARM: copy-path-canary ERROR (fail-closed) — CrossTrade API error 408
+SUMMARY: verdict=ERROR leader=none follower=none instrument=MNQ reason=CrossTrade 408"
+add_response "$ROOT" 2 0 "SUMMARY: verdict=PASS leader=SimCT-Tradeify-1 follower=TDFYSL50820595056 flat_verified=True orders_placed=2"
+RC="$(run_wrapper_env "$ROOT" COPY_PATH_CANARY_MAX_ATTEMPTS=3 COPY_PATH_CANARY_RETRY_DELAY_SECONDS=0)"
+[[ "$RC" == "0" ]] && pass "final PASS exits 0" || fail "expected exit 0, got $RC"
+[[ "$(invocations "$ROOT")" == "2" ]] \
+    && pass "canary invoked exactly twice (one retry)" \
+    || fail "expected 2 invocations, got $(invocations "$ROOT")"
+if grep -q "verdict=ERROR" "$ROOT/engine/copy_path_canary.log" \
+   && grep -q "verdict=PASS" "$ROOT/engine/copy_path_canary.log"; then
+    pass "log keeps BOTH attempts (failed attempt preserved)"
+else
+    fail "earlier FAILED attempt was lost from the log"
+fi
+if grep -q "Retrying in 0s (verdict=ERROR, attempt 1/3)" "$ROOT/engine/copy_path_canary.log"; then
+    pass "retry decision logged with verdict and attempt"
+else
+    fail "retry line missing from the log"
+fi
+if grep -q "Copy-path canary completed (attempt 2/3) (exit 0). SUMMARY: verdict=PASS" \
+    "$ROOT/engine/copy_path_canary.log"; then
+    pass "final completion line is the PASS with attempt count"
+else
+    fail "completion line is not the retry PASS"
+fi
+if [[ ! -f "$ROOT/telegram.log" ]]; then
+    pass "recovered PASS does not page (the retry healed it)"
+else
+    fail "recovered run paged anyway: $(cat "$ROOT/telegram.log")"
+fi
+rm -rf "$ROOT"
+
+echo "── 13. deadline exhausted: one attempt, no retry (#1875) ─────"
+ROOT="$(mktemp -d)"
+make_sequence_tree "$ROOT" yes "NOFITS"
+add_response "$ROOT" 1 1 "SUMMARY: verdict=ERROR leader=none reason=CrossTrade 408"
+RC="$(run_wrapper_env "$ROOT" COPY_PATH_CANARY_MAX_ATTEMPTS=3 COPY_PATH_CANARY_RETRY_DELAY_SECONDS=0)"
+[[ "$RC" == "1" ]] && pass "FAILED run exits 1" || fail "expected exit 1, got $RC"
+[[ "$(invocations "$ROOT")" == "1" ]] \
+    && pass "exactly ONE invocation when the deadline no longer fits" \
+    || fail "expected 1 invocation, got $(invocations "$ROOT")"
+grep -q "Copy-Path-Canary (#1268): FAILED" "$ROOT/telegram.log" 2>/dev/null \
+    && pass "FAILED telegram fired" || fail "no FAILED telegram sent"
+grep -qE "^.*Retrying in" "$ROOT/engine/copy_path_canary.log" \
+    && fail "retry line present despite NOFITS" \
+    || pass "no retry after the deadline probe said NOFITS"
+rm -rf "$ROOT"
+
+echo "── 14. FAIL_NO_MIRROR is never retried (#1875) ───────────────"
+# A real copier miss is not transient; retrying just burns Goat hold time.
+ROOT="$(mktemp -d)"
+make_sequence_tree "$ROOT" yes "FITS"
+add_response "$ROOT" 1 1 "🚨 ALARM: copy-path-canary FAIL_NO_MIRROR — follower silent
+SUMMARY: verdict=FAIL_NO_MIRROR leader=SimCT-Goat-2 flat_verified=True"
+RC="$(run_wrapper_env "$ROOT" COPY_PATH_CANARY_MAX_ATTEMPTS=3 COPY_PATH_CANARY_RETRY_DELAY_SECONDS=0)"
+[[ "$RC" == "1" ]] && pass "FAIL_NO_MIRROR exits 1" || fail "expected exit 1, got $RC"
+[[ "$(invocations "$ROOT")" == "1" ]] \
+    && pass "exactly ONE invocation — no retry on a real copier miss" \
+    || fail "FAIL_NO_MIRROR was retried: $(invocations "$ROOT") invocations"
+grep -q "ALARM" "$ROOT/telegram.log" 2>/dev/null \
+    && pass "ALARM telegram fired" || fail "no ALARM telegram sent"
+rm -rf "$ROOT"
+
+echo "── 15. the timer wrapper refuses --recovery-after-open (#1875)"
+ROOT="$(mktemp -d)"
+make_sequence_tree "$ROOT" yes "FITS"
+RC="$(run_wrapper "$ROOT" --recovery-after-open)"
+if [[ "$RC" -ne 0 ]]; then
+    pass "refusal exits non-zero"
+else
+    fail "wrapper accepted --recovery-after-open (exit 0)"
+fi
+[[ "$(invocations "$ROOT")" == "0" ]] \
+    && pass "canary stub invoked ZERO times — no order path reached" \
+    || fail "canary ran despite refusal: $(invocations "$ROOT")"
+grep -q "the timer wrapper refuses it (issue #1875)" "$ROOT/engine/copy_path_canary.log" \
+    && pass "refusal logged" || fail "refusal not logged"
+grep -q "Copy-Path-Canary (#1875): REFUSED" "$ROOT/telegram.log" 2>/dev/null \
+    && pass "REFUSED telegram fired" || fail "no REFUSED telegram sent"
+rm -rf "$ROOT"
+
+echo "── 16. SYSTEM-CRITICAL on attempt 1 is never retried (#1875) ─"
+# A position may be open — flatten first, never re-enter.
+ROOT="$(mktemp -d)"
+make_sequence_tree "$ROOT" yes "FITS"
+add_response "$ROOT" 1 1 "🚨 SYSTEM-CRITICAL: copy-path-canary COULD NOT VERIFY FLAT — POSITION NOT FLAT
+SUMMARY: verdict=ERROR flat_verified=False orders_placed=2"
+RC="$(run_wrapper_env "$ROOT" COPY_PATH_CANARY_MAX_ATTEMPTS=3 COPY_PATH_CANARY_RETRY_DELAY_SECONDS=0)"
+[[ "$RC" == "1" ]] && pass "critical run exits 1" || fail "expected exit 1, got $RC"
+[[ "$(invocations "$ROOT")" == "1" ]] \
+    && pass "exactly ONE invocation — SYSTEM-CRITICAL blocks the retry" \
+    || fail "critical run was retried: $(invocations "$ROOT")"
+if grep -q "SYSTEM-CRITICAL" "$ROOT/telegram.log" 2>/dev/null; then
+    pass "SYSTEM-CRITICAL escalation wins"
+else
+    fail "SYSTEM-CRITICAL did not reach the operator"
+fi
+rm -rf "$ROOT"
+
+echo "── 17. exit 124 is never retried (#1875) ─────────────────────"
+ROOT="$(mktemp -d)"
+make_sequence_tree "$ROOT" yes "FITS"
+add_response "$ROOT" 1 124 ""
+RC="$(run_wrapper_env "$ROOT" COPY_PATH_CANARY_MAX_ATTEMPTS=3 COPY_PATH_CANARY_RETRY_DELAY_SECONDS=0)"
+[[ "$RC" == "124" ]] && pass "exit 124 propagates" || fail "expected exit 124, got $RC"
+[[ "$(invocations "$ROOT")" == "1" ]] \
+    && pass "exactly ONE invocation — no retry after a timeout" \
+    || fail "timeout was retried: $(invocations "$ROOT")"
+grep -qi "TIMED.OUT" "$ROOT/telegram.log" 2>/dev/null \
+    && pass "TIMED OUT warning fired" || fail "no timeout warning sent"
 rm -rf "$ROOT"
 
 echo
