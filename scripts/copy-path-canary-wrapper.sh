@@ -20,6 +20,14 @@ MAX_ATTEMPTS="${COPY_PATH_CANARY_MAX_ATTEMPTS:-3}"
 RETRY_DELAY="${COPY_PATH_CANARY_RETRY_DELAY_SECONDS:-300}"
 [[ "$MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || MAX_ATTEMPTS=3
 [[ "$MAX_ATTEMPTS" -ge 1 ]] || MAX_ATTEMPTS=1
+# Hard cap at 3 (#1875 security review): the unit's TimeoutStartSec=2100 is
+# sized for exactly 3x420s runs + 2x300s delays = 1860s. The env knob may only
+# LOWER it — a higher value would get this oneshot SIGTERM/KILLed by systemd
+# mid-order, stranding a live position. RETRY_DELAY needs no cap: it only
+# shortens waits, and the 13:30 deadline probe still gates legality.
+if [[ "$MAX_ATTEMPTS" -gt 3 ]]; then
+    MAX_ATTEMPTS=3
+fi
 [[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || RETRY_DELAY=300
 
 TELEGRAM_BOT_TOKEN=""

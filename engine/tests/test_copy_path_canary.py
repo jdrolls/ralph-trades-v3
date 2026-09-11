@@ -1652,6 +1652,58 @@ class RecoveryGuardTests(unittest.TestCase):
                     f"{self._PAIR.leader} has no instrument key",
                 )
 
+    def test_open_position_without_an_instrument_key_refuses(self) -> None:
+        """A qty>0 position row we cannot attribute must never read as flat
+        (#1875 security review) — same fail-closed shape as the orders guard,
+        on BOTH legs."""
+        rows = (
+            ("blank instrument", FakePosition("", 1)),
+            ("whitespace instrument", FakePosition("  ", 1)),
+            ("no instrument attribute", object()),
+        )
+        legs = (
+            ("leader", self._PAIR.leader),
+            ("follower", self._PAIR.follower),
+        )
+        for row_label, row in rows:
+            for leg_label, account in legs:
+                with self.subTest(row=row_label, leg=leg_label):
+                    if leg_label == "follower":
+                        trader = GuardTrader(by_account={account: _leg(positions=[row])})
+                    else:
+                        trader = GuardTrader(positions=[row])
+                    refusal = self._refusal(GuardDb(), trader)
+                    self.assertEqual(
+                        refusal,
+                        "broker position unverifiable: open position on "
+                        f"{account} has no instrument key",
+                    )
+
+    def test_refusal_exception_text_is_bounded(self) -> None:
+        """CT errors carry response bodies and httpx/SQLAlchemy errors carry
+        hostnames; refusal text lands in SUMMARY and Telegram bodies, so it is
+        whitespace-collapsed and capped at 200 chars (#1875 security review)."""
+        long_message = "x" * 500
+        refusal = self._refusal(
+            GuardDb(), GuardTrader(raise_on_positions=RuntimeError(long_message)),
+        )
+        self.assertEqual(refusal, f"broker position unverifiable: {'x' * 200}")
+        self.assertNotIn(long_message, refusal)
+
+        class ExplodingDb(GuardDb):
+            def execute(self, *_a: object, **_k: object) -> object:
+                raise RuntimeError(
+                    "line1\nline2\tconnect to http://internal.host:5432/db " + "y" * 300,
+                )
+
+        refusal = self._refusal(ExplodingDb(), GuardTrader())
+        self.assertTrue(refusal.startswith("live position state unverifiable: "))
+        self.assertIn("line1 line2 connect to http://internal.host:5432/db", refusal)
+        self.assertNotIn("line1\nline2", refusal)
+        self.assertLessEqual(
+            len(refusal), len("live position state unverifiable: ") + 200,
+        )
+
     def test_follower_broker_position_refuses_by_name(self) -> None:
         refusal = self._refusal(GuardDb(), GuardTrader(by_account={
             self._PAIR.follower: _leg(positions=[FakePosition("MES SEP26", 2)]),

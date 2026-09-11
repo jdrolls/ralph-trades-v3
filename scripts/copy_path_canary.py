@@ -538,6 +538,17 @@ def _contract_root_of(column: str) -> str:
     return _CONTRACT_ROOT_SQL.format(column=column)
 
 
+def _exc_text(exc: BaseException) -> str:
+    """Bound exception text before it reaches a refusal → SUMMARY → Telegram.
+
+    CT errors carry response bodies, SQLAlchemy/httpx errors can carry
+    hostnames and internal URLs; all of it otherwise lands unescaped in the
+    run log and operator pages. Collapse whitespace, cap at 200 chars —
+    long enough to keep the diagnostic, short enough to stay a one-line page.
+    """
+    return " ".join(str(exc).split())[:200]
+
+
 async def _recovery_broker_guards_clear(pair: Pair, instrument_id: str) -> Optional[str]:
     """Broker-side recovery guards: CrossTrade /positions and /orders must be clear
     on BOTH legs — leader AND follower.
@@ -555,10 +566,10 @@ async def _recovery_broker_guards_clear(pair: Pair, instrument_id: str) -> Optio
     must refuse — _flatten_and_verify's closeposition would clear ALL follower
     size on that instrument, not just the canary's 1-lot.
 
-    A working order whose row carries no instrument key is unattributable and
-    REFUSES: the shared matcher skips such rows by design (#1475, fail-open for
-    its own symbol-matching purpose), but an order we cannot attribute to any
-    instrument must never read as clear on this path.
+    A position or working order whose row carries no instrument key is
+    unattributable and REFUSES: the shared matcher skips such rows by design
+    (#1475, fail-open for its own symbol-matching purpose), but a row we
+    cannot attribute to any instrument must never read as clear on this path.
 
     Fail-closed: any exception from any of the four reads is a refusal, never an
     assumption of flat (#1875).
@@ -580,18 +591,30 @@ async def _recovery_broker_guards_clear(pair: Pair, instrument_id: str) -> Optio
                     account_name=account, raise_on_degraded=True,
                 )
             except Exception as exc:
-                return f"broker position unverifiable{unverifiable_suffix}: {exc}"
+                return f"broker position unverifiable{unverifiable_suffix}: {_exc_text(exc)}"
             # /positions is qty-filtered upstream (clear_orphan.py relies on the
-            # same contract), so ANY root-matching row is an open position.
+            # same contract), so ANY root-matching row is an open position. A row
+            # with no instrument key is unattributable and REFUSES: a qty>0
+            # position we cannot match to a symbol must never read as flat
+            # (#1875 security review — same shape as the orders guard below).
             for position in positions:
-                if instrument_matches(getattr(position, "instrument", "") or "", base_symbol):
+                try:
+                    position_instrument = getattr(position, "instrument", "") or ""
+                except AttributeError:
+                    position_instrument = ""
+                if not position_instrument.strip():
+                    return (
+                        "broker position unverifiable: open position on "
+                        f"{account} has no instrument key"
+                    )
+                if instrument_matches(position_instrument, base_symbol):
                     return f"open broker position on {account} {instrument_id}"
             try:
                 orders = await trader.get_orders(
                     account_name=account, raise_on_degraded=True,
                 )
             except Exception as exc:
-                return f"broker orders unverifiable{unverifiable_suffix}: {exc}"
+                return f"broker orders unverifiable{unverifiable_suffix}: {_exc_text(exc)}"
             for order in orders:
                 try:
                     order_instrument = order.get("instrument", "") or ""
@@ -649,7 +672,7 @@ def recovery_refusal_reason(
         if not isinstance(value, bool):
             raise RuntimeError("copy-path-canary returned invalid open-position flag")
     except Exception as exc:
-        return f"live position state unverifiable: {exc}"
+        return f"live position state unverifiable: {_exc_text(exc)}"
     if value:
         return f"open live position on {pair.leader} {symbol} (effective_account)"
     # (c) In-flight live_orders on any strategy of this sim account. Deliberately
@@ -670,7 +693,7 @@ def recovery_refusal_reason(
         if not isinstance(value, bool):
             raise RuntimeError("copy-path-canary returned invalid working-order flag")
     except Exception as exc:
-        return f"working live_orders state unverifiable: {exc}"
+        return f"working live_orders state unverifiable: {_exc_text(exc)}"
     if value:
         return f"working live_orders on {pair.leader} {symbol}"
     # (d) Mid-signal durable proxy: an enabled live strategy of this sim account
@@ -692,7 +715,7 @@ def recovery_refusal_reason(
             value = _row_value(row, "last_signal_time")
             return f"live strategy mid-signal on {pair.leader} (last_signal_time {value})"
     except Exception as exc:
-        return f"live strategy state unverifiable: {exc}"
+        return f"live strategy state unverifiable: {_exc_text(exc)}"
     # (e)/(f) Broker-side truth on BOTH legs, each read fail-closed inside the
     # helper.
     return asyncio.run(_recovery_broker_guards_clear(pair, instrument_id))
