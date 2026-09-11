@@ -11,7 +11,9 @@ WorkingDirectory=%h/live/ralph-trades-v3/engine
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/copy-path-canary-wrapper.sh
 # Outer backstop above the wrapper's COPY_PATH_CANARY_TIMEOUT default of 420s.
-TimeoutStartSec=480
+# #1875: must cover the worst legal retry chain — 3x420s runs + 2x300s delays
+# = 1860s — plus slack, so a fully-retried morning is never killed mid-run.
+TimeoutStartSec=2100
 
 [Install]
 WantedBy=default.target
