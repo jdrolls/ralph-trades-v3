@@ -116,6 +116,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -553,13 +554,40 @@ async def _fetch_ct_positions_async(accounts: list[str]) -> dict[str, list[CtPos
 
 
 def fetch_current_ct_positions(accounts: list[str]) -> dict[str, list[CtPos]]:
-    """Sync wrapper around the async CT read (one asyncio.run per heartbeat). The
-    dedup path used afterward is should_fire_sync (sync engine, no event-loop
-    affinity), so it is safe to call after this fresh-loop asyncio.run. Raises on
-    CT failure -> COPIER_UNREACHABLE. Module-level so tests monkeypatch it (mirrors
-    the load_funded_seats / check_seat injection pattern)."""
+    """Sync wrapper around the async CT read (one asyncio.run per heartbeat).
+
+    Retries transient CT /positions failures up to three total attempts before
+    re-raising into the caller's fail-CLOSED COPIER_UNREACHABLE path. Each attempt
+    is capped at 25 seconds, so three attempts plus two retry sleeps remain below
+    the wrapper's 120-second budget; wait_for cancellation unwinds the client's
+    finally block and closes it. The dedup path used afterward is should_fire_sync
+    (sync engine, no event-loop affinity), so it is safe to call after each
+    fresh-loop asyncio.run. Module-level so tests monkeypatch it (mirrors the
+    load_funded_seats / check_seat injection pattern).
+    """
     import asyncio
-    return asyncio.run(_fetch_ct_positions_async(accounts))
+
+    # Keep this bounded beneath the wrapper's 120s FOLLOWER_HEARTBEAT_TIMEOUT;
+    # #1868 leaves the E1 fill phase enough time to complete after CT retries.
+    deadline = time.monotonic() + 75
+    for attempt in range(1, 4):
+        try:
+            async def _bounded() -> dict[str, list[CtPos]]:
+                return await asyncio.wait_for(
+                    _fetch_ct_positions_async(accounts), timeout=25,
+                )
+
+            return asyncio.run(_bounded())
+        except Exception as e:
+            # Do not begin another sleep/retry after consuming the CT portion of
+            # the wrapper budget: re-raise into COPIER_UNREACHABLE immediately.
+            if attempt == 3 or time.monotonic() >= deadline:
+                raise
+            print(f"note: CT /positions read failed (attempt {attempt}/3), retrying: {e}",
+                  file=sys.stderr)
+            time.sleep(5)
+
+    raise AssertionError("unreachable: CT retry loop exhausted")
 
 
 def _latest_fill_age_by_root(fills: list[Fill]) -> dict[str, datetime]:
@@ -593,9 +621,25 @@ def _master_has_open_position(db, strategy_id: int) -> bool:
     ), {"sid": strategy_id}).scalar())
 
 
+def _seat_ct_attribution_trusted(db, strategy_id: int,
+                                  master_ct_positions: list[CtPos]) -> bool:
+    """Whether CT's master attribution can prove absent roots are flat for a seat.
+
+    At least one well-formed master position is positive attribution. Otherwise
+    query Ralph's master ground truth: an open row with only malformed or no CT
+    master positions is degraded attribution and must fail closed (#677, #1868).
+    This deliberately avoids the live_positions query on the common well-formed
+    position path.
+    """
+    if any(not position.is_malformed for position in master_ct_positions):
+        return True
+    return not _master_has_open_position(db, strategy_id)
+
+
 def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
                max_lag_secs: float,
-               ct_positions: Optional[dict[str, list[CtPos]]] = None) -> SeatVerdict:
+               ct_positions: Optional[dict[str, list[CtPos]]] = None,
+               ct_attribution_trusted: Optional[bool] = None) -> SeatVerdict:
     """Resolve one seat's fills and reconcile per-follower, per-root net. When
     ct_positions is provided (E3 --ct-probe), ALSO reconcile each follower's CURRENT
     CrossTrade position against the master's — fill-independent, closing the stale-
@@ -603,25 +647,65 @@ def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
     master_fills, by_follower = fetch_seat_fills(db, seat, now_utc, lookback_minutes)
     sv = SeatVerdict(strategy_id=seat.strategy_id, sim_account=seat.sim_account_name,
                      followers=seat.follower_accounts)
+    master_ct_positions = [] if ct_positions is None else ct_positions.get(
+        seat.sim_account_name, [])
+    if ct_positions is not None:
+        if ct_attribution_trusted is None:
+            ct_attribution_trusted = _seat_ct_attribution_trusted(
+                db, seat.strategy_id, master_ct_positions)
+        # The predicate can only be false when Ralph has an open master row:
+        # only malformed/no CT attribution reached the database fallback.
+        master_has_open_position = not ct_attribution_trusted
+    else:
+        ct_attribution_trusted = False
+        master_has_open_position = False
+
     for follower in seat.follower_accounts:
         f_fills = by_follower.get(follower, [])
-        sv.per_follower.extend(evaluate_follower_propagation(
+        e1_verdicts = evaluate_follower_propagation(
             master_fills, f_fills, follower, now_utc, max_lag_secs,
-        ))
-        if ct_positions is not None:
-            # PENDING grace is driven by THIS follower's OWN recent fills only. A
-            # master fill is shared across a seat's followers and may be for a
-            # DIFFERENT position change — crediting it would downgrade a 2nd
-            # follower's settled POSITION_DIVERGENT to PENDING and mask it
-            # indefinitely while the master keeps trading (Forge HIGH, #677). A
-            # current mismatch with no recent FOLLOWER fill IS the frozen-Copier
-            # signal -> page (fail-closed).
-            latest_by_root = _latest_fill_age_by_root(f_fills)
-            sv.per_follower.extend(evaluate_direct_positions(
-                ct_positions.get(seat.sim_account_name, []),
-                ct_positions.get(follower, []),
-                follower, latest_by_root, now_utc, max_lag_secs,
-            ))
+        )
+        if ct_positions is None:
+            # No successful current-position truth exists: preserve the E1
+            # fail-CLOSED signal exactly as-is.
+            sv.per_follower.extend(e1_verdicts)
+            continue
+
+        # PENDING grace is driven by THIS follower's OWN recent fills only. A
+        # master fill is shared across a seat's followers and may be for a
+        # DIFFERENT position change — crediting it would downgrade a 2nd
+        # follower's settled POSITION_DIVERGENT to PENDING and mask it
+        # indefinitely while the master keeps trading (Forge HIGH, #677). A
+        # current mismatch with no recent FOLLOWER fill IS the frozen-Copier
+        # signal -> page (fail-closed).
+        latest_by_root = _latest_fill_age_by_root(f_fills)
+        e3_verdicts = evaluate_direct_positions(
+            master_ct_positions, ct_positions.get(follower, []),
+            follower, latest_by_root, now_utc, max_lag_secs,
+        )
+        e3_by_root = {verdict.root: verdict for verdict in e3_verdicts}
+        for e1 in e1_verdicts:
+            e3 = e3_by_root.get(e1.root)
+            if e1.status == "divergent":
+                if e3 is None and ct_attribution_trusted:
+                    print(f"note: E1 replay mismatch on {follower}/{e1.root} suppressed: "
+                          "E3 root absent under trusted CT attribution, so both sides are "
+                          "currently flat (stale replay history, #1868)", file=sys.stderr)
+                    continue
+                if e3 is not None and e3.status == "ok" and e3.master_net == e3.follower_net:
+                    print(f"note: E1 replay mismatch on {follower}/{e1.root} suppressed: "
+                          "E3 positions aligned (stale replay history, #1868)",
+                          file=sys.stderr)
+                    continue
+                if e3 is not None and e3.status == "divergent":
+                    # E3's POSITION_DIVERGENT is the same current incident; do
+                    # not turn one propagation failure into two pages (#1868).
+                    continue
+            # PENDING and UNVERIFIABLE E1 verdicts remain fail-CLOSED. An absent
+            # E3 root is aligned only under trusted CT attribution; the #677
+            # zero-attribution case keeps E1 fail-CLOSED and pageable.
+            sv.per_follower.append(e1)
+        sv.per_follower.extend(e3_verdicts)
 
     # Positive-attribution fail-CLOSE: if Ralph holds an OPEN master position but the
     # CT read attributed ZERO positions to the master account, the empty per-seat
@@ -630,8 +714,7 @@ def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
     # per seat rather than report falsely CLEAN (silent-failure-hunter HIGH+MEDIUM
     # #677). A genuinely-flat master (no open row) needs no confirmation -> no false
     # page on a normally-empty fleet.
-    if ct_positions is not None and not ct_positions.get(seat.sim_account_name, []) \
-            and _master_has_open_position(db, seat.strategy_id):
+    if ct_positions is not None and not master_ct_positions and master_has_open_position:
         sv.per_follower.append(FollowerVerdict(
             follower="(master)", root="*", status="divergent", source="position",
             detail=(f"master {seat.sim_account_name} has an OPEN live_positions row but "
@@ -645,8 +728,13 @@ def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
 # Orchestration
 # --------------------------------------------------------------------------- #
 
-def _is_clear_eligible(subject: str, checked_strategy_ids: set[int], ct_probe: bool) -> bool:
-    """Whether this run actually observed enough scope to clear `subject`."""
+def _is_clear_eligible(subject: str, checked_strategy_ids: set[int], ct_probe: bool,
+                       ct_ok: bool) -> bool:
+    """Whether this run observed enough scope and CT truth to clear `subject`.
+
+    Position-derived findings require a successful CT read; Copier liveness keeps
+    its existing probe-enabled eligibility rule.
+    """
     parts = subject.split(":", 3)
     strategy_id_token = parts[0] if parts else ""
     finding_type = parts[3] if len(parts) == 4 else ""
@@ -655,6 +743,11 @@ def _is_clear_eligible(subject: str, checked_strategy_ids: set[int], ct_probe: b
         # With the CT probe disabled, this run never checked Copier liveness, so
         # a prior unreachable incident cannot be truthfully resolved (case c).
         return ct_probe
+
+    if finding_type in {"POSITION_DIVERGENT", "POSITION_MALFORMED"} and not ct_ok:
+        # A failed or disabled CT probe did not observe current positions, so an
+        # absent E3 finding is not evidence that a prior position incident cleared.
+        return False
 
     try:
         strategy_id = int(strategy_id_token)
@@ -762,9 +855,27 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
                       f"liveness this run (frozen NT Copier / CT API / Windows bridge down)")
                 ct_positions = None  # skip per-seat position checks; E1 fill check still runs
 
+        # A position-derived incident is clearable only after a successful CT read
+        # whose master attribution is trusted for EVERY checked seat. A 200 with
+        # empty/account-mismatched (or malformed-only) master positions is not
+        # evidence an existing per-root incident resolved (#677, #1868).
+        ct_ok = ct_probe and ct_positions is not None
+
         for seat in seats:
+            ct_attribution_trusted: Optional[bool] = None
+            if ct_positions is not None:
+                master_ct_positions = ct_positions.get(seat.sim_account_name, [])
+                ct_attribution_trusted = _seat_ct_attribution_trusted(
+                    db, seat.strategy_id, master_ct_positions)
+                if not ct_attribution_trusted:
+                    # One degraded seat makes clearing position-derived subjects
+                    # unsafe for the whole run: preserve frozen-Copier signals.
+                    ct_ok = False
             seats_checked += 1
-            sv = check_seat(db, seat, now_utc, lookback_minutes, max_lag_secs, ct_positions)
+            sv = check_seat(
+                db, seat, now_utc, lookback_minutes, max_lag_secs, ct_positions,
+                ct_attribution_trusted,
+            )
             seat_findings = sv.findings
             if not seat_findings:
                 ok_seats += 1
@@ -776,8 +887,10 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
         open_subjects = list_open_subjects_sync(_ALERT_TYPE)
         for subject in open_subjects:
             if (subject not in current_subjects
-                    and _is_clear_eligible(subject, checked_strategy_ids, ct_probe)):
-                acknowledge_sync(_ALERT_TYPE, subject)
+                    and _is_clear_eligible(subject, checked_strategy_ids, ct_probe, ct_ok)):
+                # #1846 proved cooldown acknowledges suppress flap re-pages in
+                # account_snapshot_liveness; apply the same shape for #1868.
+                acknowledge_sync(_ALERT_TYPE, subject, cooldown_minutes=dedup_minutes)
                 cleared.append(subject)
 
     payload = {
