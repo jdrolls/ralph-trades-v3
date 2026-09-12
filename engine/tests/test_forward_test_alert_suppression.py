@@ -428,6 +428,7 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
 ) -> None:
     """Sanity check the inverse: a real-account cross-close risk still pages."""
     strat = _full_strat("SimCT-Bulenox-2")
+    mock_should_fire = AsyncMock(return_value=True)
 
     fake_post = AsyncMock()
     fake_client = AsyncMock()
@@ -436,7 +437,7 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
 
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
          patch("httpx.AsyncClient", return_value=fake_client), \
-         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
         caplog.set_level(logging.DEBUG, logger="src.live.executor")
         asyncio.run(
             executor._notify_flatten_cross_close_blocked(
@@ -446,6 +447,7 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
 
     assert "telegram_suppressed_forward_test" not in caplog.text
     fake_post.assert_called_once()
+    mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
 
 
 def test_notify_post_session_flatten_stuck_suppressed_on_simralph(
@@ -476,6 +478,7 @@ def test_notify_post_session_flatten_stuck_fires_on_copy_trade(
 ) -> None:
     """Sanity check the inverse: a real-account stuck flatten still pages."""
     strat = _full_strat("SimCT-Bulenox-2")
+    mock_should_fire = AsyncMock(return_value=True)
 
     fake_post = AsyncMock()
     fake_client = AsyncMock()
@@ -484,7 +487,7 @@ def test_notify_post_session_flatten_stuck_fires_on_copy_trade(
 
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
          patch("httpx.AsyncClient", return_value=fake_client), \
-         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
         caplog.set_level(logging.DEBUG, logger="src.live.executor")
         asyncio.run(
             executor._notify_post_session_flatten_stuck(
@@ -494,6 +497,7 @@ def test_notify_post_session_flatten_stuck_fires_on_copy_trade(
 
     assert "telegram_suppressed_forward_test" not in caplog.text
     fake_post.assert_called_once()
+    mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
 
 
 @pytest.mark.parametrize(
