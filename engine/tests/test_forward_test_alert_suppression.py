@@ -376,11 +376,152 @@ def test_notify_flatten_failure_fires_on_copy_trade(
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None
 
+    # #1871: patch the functions this path actually imports — has_fired_once /
+    # record_fired_once, NOT should_fire (should_fire is not used here; the
+    # unpatched has_fired_once escaped to a real Postgres connect and tripped
+    # the #1335 connection guard in any sandbox without a *_test database).
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
          patch("httpx.AsyncClient", return_value=fake_client), \
-         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+         patch("src.live._alert_dedup.has_fired_once", new=AsyncMock(return_value=False)), \
+         patch("src.live._alert_dedup.record_fired_once", new=AsyncMock()) as mock_record:
         caplog.set_level(logging.DEBUG, logger="src.live.executor")
         asyncio.run(executor._notify_flatten_failure(strat, instrument="MES"))
 
     assert "telegram_suppressed_forward_test" not in caplog.text
     fake_post.assert_called_once()
+    mock_record.assert_awaited_once()  # dedup-per-SENT: fired-once recorded only after delivery
+
+
+# ---------------------------------------------------------------------------
+# #1871: the two #906/#916 flatten guards (`flatten_cross_close_blocked`,
+# `post_session_flatten_stuck`) are strategy-bound _notify_* paths too —
+# SimRalph-* suppresses before creds-check AND dedup (#239), and missing
+# Telegram creds returns before dedup (#231 M2).
+# ---------------------------------------------------------------------------
+
+
+def test_notify_flatten_cross_close_blocked_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#1871: a SIM bench seat collision must never page — zero real-money exposure."""
+    strat = _full_strat("SimRalph-24")
+    mock_should_fire = AsyncMock(return_value=True)
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client, \
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_flatten_cross_close_blocked(
+                strat, ct_instrument="SI.v.0", source="reconcile_orphan",
+            )
+        )
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=flatten_cross_close_blocked" in caplog.text
+    mock_client.assert_not_called()
+    mock_should_fire.assert_not_awaited()  # #239: never mutate dedup state on a suppressed row
+
+
+def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Sanity check the inverse: a real-account cross-close risk still pages."""
+    strat = _full_strat("SimCT-Bulenox-2")
+    mock_should_fire = AsyncMock(return_value=True)
+
+    fake_post = AsyncMock()
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_flatten_cross_close_blocked(
+                strat, ct_instrument="MES.v.0", source="post_session",
+            )
+        )
+
+    assert "telegram_suppressed_forward_test" not in caplog.text
+    fake_post.assert_called_once()
+    mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
+
+
+def test_notify_post_session_flatten_stuck_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#1871: the sibling stuck-flatten pager suppresses SimRalph the same way."""
+    strat = _full_strat("SimRalph-4")
+    mock_should_fire = AsyncMock(return_value=True)
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client, \
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_post_session_flatten_stuck(
+                strat, ct_instrument="MES.v.0", consecutive_failures=3,
+            )
+        )
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=post_session_flatten_stuck" in caplog.text
+    mock_client.assert_not_called()
+    mock_should_fire.assert_not_awaited()
+
+
+def test_notify_post_session_flatten_stuck_fires_on_copy_trade(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Sanity check the inverse: a real-account stuck flatten still pages."""
+    strat = _full_strat("SimCT-Bulenox-2")
+    mock_should_fire = AsyncMock(return_value=True)
+
+    fake_post = AsyncMock()
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_post_session_flatten_stuck(
+                strat, ct_instrument="MES.v.0", consecutive_failures=3,
+            )
+        )
+
+    assert "telegram_suppressed_forward_test" not in caplog.text
+    fake_post.assert_called_once()
+    mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
+
+
+@pytest.mark.parametrize(
+    "notify_call",
+    [
+        lambda ex, strat: ex._notify_flatten_cross_close_blocked(
+            strat, ct_instrument="SI.v.0", source="reconcile_orphan",
+        ),
+        lambda ex, strat: ex._notify_post_session_flatten_stuck(
+            strat, ct_instrument="SI.v.0", consecutive_failures=3,
+        ),
+    ],
+    ids=["flatten_cross_close_blocked", "post_session_flatten_stuck"],
+)
+def test_notify_flatten_guards_no_creds_skips_dedup(
+    executor: StrategyExecutor, notify_call: "Callable[[StrategyExecutor, SimpleNamespace], Coroutine[Any, Any, None]]"
+) -> None:
+    """#231 M2 ordering: missing Telegram creds returns BEFORE dedup, so a
+    silent no-op run can never burn the dedup window for #1871's guards."""
+    strat = _full_strat("BX-M103090052061")
+    mock_should_fire = AsyncMock(return_value=True)
+
+    with patch("src.config.get_settings", return_value=SimpleNamespace(telegram_bot_token=None, telegram_chat_id=None)), \
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+        asyncio.run(notify_call(executor, strat))
+
+    mock_should_fire.assert_not_awaited()
