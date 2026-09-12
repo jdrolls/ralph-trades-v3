@@ -3,6 +3,7 @@ import json
 import stat
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +43,27 @@ class ScopedWriteTests(unittest.TestCase):
             if "title" in payload:
                 self.assertEqual(title, payload["title"])
                 self.assertEqual(["P1"], payload["labels"])
+
+
+class ClosedStaleTests(unittest.TestCase):
+    def test_last_seen_before_close_is_stale(self):
+        closed = datetime(2026, 9, 9, 19, 18, tzinfo=timezone.utc)
+        last = datetime(2026, 9, 9, 18, 7, tzinfo=timezone.utc)
+        self.assertTrue(api.is_closed_stale(last, closed))
+
+    def test_last_seen_33s_after_close_is_stale_grace(self):
+        closed = datetime(2026, 9, 9, 17, 33, 18, tzinfo=timezone.utc)
+        last = datetime(2026, 9, 9, 17, 33, 51, tzinfo=timezone.utc)
+        self.assertTrue(api.is_closed_stale(last, closed))
+
+    def test_last_seen_three_hours_after_close_is_relapse(self):
+        closed = datetime(2026, 9, 8, 18, 16, tzinfo=timezone.utc)
+        last = closed + timedelta(hours=3)
+        self.assertFalse(api.is_closed_stale(last, closed))
+
+    def test_missing_closed_at_is_stale_not_a_refile(self):
+        last = datetime(2026, 9, 9, 18, 0, tzinfo=timezone.utc)
+        self.assertTrue(api.is_closed_stale(last, None))
 
     def test_file_removed_when_transport_raises(self):
         paths = []

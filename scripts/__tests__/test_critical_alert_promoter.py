@@ -198,9 +198,13 @@ class FakeGitHub:
         self.comments = dict(comments or {})
         self.created = []
         self.added_comments = []
+        self.reopened = []
         self._next_number = 9000
 
     def list_open_issues(self):
+        return [dict(i) for i in self.issues if str(i.get("state") or "open").upper() != "CLOSED"]
+
+    def list_tracked_issues(self):
         return [dict(i) for i in self.issues]
 
     def issue_comment_bodies(self, number):
@@ -212,12 +216,21 @@ class FakeGitHub:
             {"number": self._next_number, "title": title, "body": body, "labels": list(labels)}
         )
         # A filed issue is immediately visible to any later run.
-        self.issues.append({"number": self._next_number, "title": title, "body": body})
+        self.issues.append({
+            "number": self._next_number, "title": title, "body": body, "state": "OPEN",
+        })
         return self._next_number
 
     def add_comment(self, number, body):
         self.added_comments.append({"number": int(number), "body": body})
         self.comments.setdefault(int(number), []).append(body)
+
+    def reopen_issue(self, number):
+        self.reopened.append(int(number))
+        for issue in self.issues:
+            if issue.get("number") == int(number):
+                issue["state"] = "OPEN"
+                issue["closedAt"] = None
 
 
 def fire(alert_type="engine-stopped", subject_id="global", *, ago_hours=25, **kwargs):
@@ -874,6 +887,9 @@ class ExclusionGateTests(unittest.TestCase):
             def list_open_issues(self):  # pragma: no cover - must not run
                 raise AssertionError("gh must not be called when nothing is actionable")
 
+            def list_tracked_issues(self):  # pragma: no cover - must not run
+                raise AssertionError("gh must not be called when nothing is actionable")
+
         summary = cap.run(conn, ExplodingGitHub(), now=NOW, limit=10)
         self.assertEqual(summary.skipped_excluded, 1)
         self.assertEqual(summary.filed, 0)
@@ -894,7 +910,8 @@ class ExclusionGateTests(unittest.TestCase):
         self.assertEqual(s.candidates, 3)
         self.assertEqual(
             s.filed + s.commented + s.skipped_tracked + s.skipped_noted
-            + s.skipped_excluded + s.deferred_by_limit,
+            + s.skipped_excluded + s.skipped_closed + s.reopened
+            + s.deferred_by_limit,
             s.candidates,
         )
         self.assertIn("skipped_excluded=1", s.line())
@@ -1198,6 +1215,59 @@ class MarkerSanitizationTests(unittest.TestCase):
         summary = cap.run(conn, github, now=NOW, limit=10)
         self.assertEqual(1, summary.filed)
         self.assertEqual([], github.added_comments)
+
+
+class ClosedIssueTests(unittest.TestCase):
+    """#1857: a human close must not look like 'never tracked'."""
+
+    def test_closed_stale_critical_issue_is_not_refiled(self):
+        last = NOW - timedelta(hours=25)
+        closed_at = last.strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = FakeConn(rows=[fire("engine-stopped", "global", fired_at=last)])
+        github = FakeGitHub(issues=[{
+            "number": 1852,
+            "title": "[critical-alert] engine-stopped",
+            "body": cap.render_marker(cap.CRITICAL_ALERT_MARKER, "engine-stopped", "global"),
+            "state": "CLOSED",
+            "closedAt": closed_at,
+        }])
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(0, summary.filed)
+        self.assertEqual(1, summary.skipped_closed)
+        self.assertEqual([], github.created)
+        self.assertEqual([], github.reopened)
+
+    def test_closed_issue_inside_one_hour_grace_is_stale(self):
+        last = NOW - timedelta(hours=25)
+        closed_at = (last - timedelta(seconds=33)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = FakeConn(rows=[fire("engine-stopped", "global", fired_at=last)])
+        github = FakeGitHub(issues=[{
+            "number": 1747,
+            "title": "prior",
+            "body": cap.render_marker(cap.CRITICAL_ALERT_MARKER, "engine-stopped", "global"),
+            "state": "CLOSED",
+            "closedAt": closed_at,
+        }])
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(0, summary.filed)
+        self.assertEqual(1, summary.skipped_closed)
+
+    def test_closed_issue_relapse_reopens_instead_of_filing(self):
+        last = NOW - timedelta(hours=25)
+        closed_at = (last - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = FakeConn(rows=[fire("engine-stopped", "global", fired_at=last)])
+        github = FakeGitHub(issues=[{
+            "number": 1762,
+            "title": "prior",
+            "body": cap.render_marker(cap.CRITICAL_ALERT_MARKER, "engine-stopped", "global"),
+            "state": "CLOSED",
+            "closedAt": closed_at,
+        }])
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(0, summary.filed)
+        self.assertEqual(1, summary.reopened)
+        self.assertEqual([1762], github.reopened)
+        self.assertEqual([], github.created)
 
 
 class ScanWindowTests(unittest.TestCase):
