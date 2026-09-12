@@ -8961,13 +8961,17 @@ class StrategyExecutor:
         """#906 (P2): page when a safety flatten was REFUSED because ≥2 seats share
         the broker account + base instrument, so an account-wide `closeposition`
         would cross-close a sibling's live position. Deduped (per account+base key)
-        so a 5s/300s retry loop doesn't spam."""
-        from src.live._alert_dedup import should_fire
-        acct = (strategy.broker_account_name or "").strip().lower()
-        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
-        if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
-            record_fire(
-                "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+        so a 5s/300s retry loop doesn't spam.
+
+        #1871: strategy-bound like every other `_notify_*` path — forward-test
+        (SimRalph-*) rows suppress before BOTH creds-check and dedup (#239
+        doctrine: SimRalph has zero real-money exposure; the CRITICAL log at the
+        call site is the durable record), and the creds-check runs before dedup
+        (#231 M2) so a silent no-op run can never burn the dedup window."""
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=flatten_cross_close_blocked strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
             )
             return
         from src.config import get_settings
@@ -8975,6 +8979,11 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            return
+        from src.live._alert_dedup import should_fire
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
             record_fire(
                 "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
@@ -9009,13 +9018,16 @@ class StrategyExecutor:
         `_POST_SESSION_FLATTEN_ALERT_AFTER`+ consecutive ticks. The order is kept
         pending and retried every 5s, but a persistent broker/webhook outage would
         otherwise retry silently while a real position stays open outside RTH.
-        Deduped (per account+base key) so the 5s retry loop doesn't spam."""
-        from src.live._alert_dedup import should_fire
-        acct = (strategy.broker_account_name or "").strip().lower()
-        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
-        if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
-            record_fire(
-                "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+        Deduped (per account+base key) so the 5s retry loop doesn't spam.
+
+        #1871: same #239/#231 M2 ordering as `_notify_flatten_cross_close_blocked`
+        — forward-test (SimRalph-*) rows suppress before creds-check and dedup,
+        and the creds-check runs before dedup so a silent no-op run can never
+        burn the dedup window."""
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=post_session_flatten_stuck strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
             )
             return
         from src.config import get_settings
@@ -9023,6 +9035,11 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            return
+        from src.live._alert_dedup import should_fire
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
             record_fire(
                 "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
