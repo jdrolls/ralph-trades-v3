@@ -77,8 +77,8 @@ def captured_db(monkeypatch: pytest.MonkeyPatch) -> _CapturingDb:
 def test_acknowledge_sync_default_deletes_row(captured_db: _CapturingDb) -> None:
     """Backward compat: no cooldown_minutes → DELETE, exactly as before.
 
-    DELETE-ack callers (scripts/dark_follower_liveness.py,
-    scripts/overnight_follower_heartbeat.py) must keep current behavior.
+    DELETE-ack callers (scripts/dark_follower_liveness.py) must keep current
+    behavior; the follower heartbeat now uses cooldown_minutes (#1868).
     """
     dedup.acknowledge_sync("acct-liveness", "APEX-1")
 
