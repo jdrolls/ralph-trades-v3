@@ -116,7 +116,7 @@ from alert_triage_github import (
     ISSUE_SCAN_JSON_FIELDS,
     is_closed_stale,
     issue_number as parse_issue_number,
-    parse_github_datetime,
+    parse_closed_at,
     post_json,
     tracked_issue_from_gh,
 )
@@ -961,9 +961,7 @@ def plan_candidate(candidate: Candidate, tracked_issues: Sequence) -> Plan:
     if closed_number is not None:
         row = _issue_by_number(tracked_issues, closed_number) or {}
         tracked = tracked_issue_from_gh(row)
-        closed_at = tracked.closed_at if tracked is not None else parse_github_datetime(
-            row.get("closedAt")
-        )
+        closed_at = tracked.closed_at if tracked is not None else parse_closed_at(row)
         last_fired = candidate.last_fired or candidate.first_fired
         if last_fired is None or is_closed_stale(last_fired, closed_at):
             return Plan(
@@ -1106,6 +1104,13 @@ def run(
                 render_incident_marker(incident.alert_type, incident.window_start),
                 states=("OPEN",),
             ),
+            "closed": find_issue_with_marker(
+                tracked_issues,
+                render_incident_marker(incident.alert_type, incident.window_start),
+                states=("CLOSED",),
+            ),
+            "closed_action_taken": False,
+            "closed_stale": False,
             "filed_this_run": False,
         }
 
@@ -1163,6 +1168,73 @@ def run(
             if state["filed_this_run"]:
                 summary.skipped_tracked += 1
                 _log(f"skip  {candidate.key}: covered by the incident filed this run")
+                continue
+            if state["closed"] is not None:
+                if not state["closed_action_taken"]:
+                    constituents = [
+                        candidate_by_key[(incident.alert_type, subject)]
+                        for subject in incident.subjects
+                    ]
+                    relapse_times = [
+                        constituent.last_fired or constituent.first_fired
+                        for constituent in constituents
+                    ]
+                    relapse_clock = max(
+                        (moment for moment in relapse_times if moment is not None),
+                        default=incident.window_end,
+                    )
+                    state["closed_action_taken"] = True
+                    if is_closed_stale(
+                        relapse_clock,
+                        parse_closed_at(
+                            _issue_by_number(tracked_issues, state["closed"]) or {}
+                        ),
+                    ):
+                        state["closed_stale"] = True
+                        summary.skipped_closed += 1
+                        _log(
+                            f"skip-closed {candidate.key}: incident #{state['closed']} "
+                            "is sticky"
+                        )
+                        continue
+                    if writes >= limit:
+                        summary.deferred_by_limit += 1
+                        state["closed_action_taken"] = False
+                        _log(
+                            f"defer {candidate.key}: --limit {limit} reached "
+                            "(incident reopen)"
+                        )
+                        continue
+                    writes += 1
+                    if dry_run:
+                        summary.reopened += 1
+                        _log(
+                            f"[dry-run] WOULD REOPEN incident #{state['closed']} "
+                            f"for {incident.alert_type}"
+                        )
+                        continue
+                    try:
+                        github.reopen_issue(int(state["closed"]))
+                        summary.reopened += 1
+                        summary.reopened_issues.append(int(state["closed"]))
+                        _log(
+                            f"reopened incident #{state['closed']} for "
+                            f"{incident.alert_type}"
+                        )
+                    except GitHubError as exc:
+                        summary.errors += 1
+                        _warn(
+                            f"incident {incident.alert_type}: reopen failed ({exc})"
+                        )
+                    continue
+                if state["closed_stale"]:
+                    summary.skipped_closed += 1
+                else:
+                    summary.skipped_tracked += 1
+                _log(
+                    f"skip  {candidate.key}: incident #{state['closed']} "
+                    "already handled this run"
+                )
                 continue
             if writes >= limit:
                 summary.deferred_by_limit += 1

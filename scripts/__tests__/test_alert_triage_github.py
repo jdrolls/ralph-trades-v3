@@ -61,9 +61,42 @@ class ClosedStaleTests(unittest.TestCase):
         last = closed + timedelta(hours=3)
         self.assertFalse(api.is_closed_stale(last, closed))
 
-    def test_missing_closed_at_is_stale_not_a_refile(self):
+    def test_missing_closed_at_is_relapse_eligible(self):
         last = datetime(2026, 9, 9, 18, 0, tzinfo=timezone.utc)
-        self.assertTrue(api.is_closed_stale(last, None))
+        self.assertFalse(api.is_closed_stale(last, None))
+
+    def test_malformed_closed_at_is_relapse_eligible(self):
+        last = datetime(2026, 9, 9, 18, 0, tzinfo=timezone.utc)
+        self.assertIsNone(api.parse_github_datetime("not-a-date"))
+        self.assertFalse(api.is_closed_stale(last, api.parse_github_datetime("not-a-date")))
+
+    def test_closed_issue_uses_rest_closed_at_fallback(self):
+        tracked = api.tracked_issue_from_gh({
+            "number": 10,
+            "state": "CLOSED",
+            "closed_at": "2026-09-09T18:00:00Z",
+        })
+        self.assertEqual(
+            datetime(2026, 9, 9, 18, 0, tzinfo=timezone.utc), tracked.closed_at
+        )
+
+    def test_closed_issue_uses_graphql_closed_at(self):
+        tracked = api.tracked_issue_from_gh({
+            "number": 11,
+            "state": "CLOSED",
+            "closedAt": "2026-09-09T18:00:00Z",
+        })
+        self.assertEqual(
+            datetime(2026, 9, 9, 18, 0, tzinfo=timezone.utc), tracked.closed_at
+        )
+
+    def test_closed_issue_with_unparseable_timestamps_has_none(self):
+        tracked = api.tracked_issue_from_gh({
+            "number": 12,
+            "state": "CLOSED",
+            "closedAt": "not-a-date",
+        })
+        self.assertIsNone(tracked.closed_at)
 
     def test_file_removed_when_transport_raises(self):
         paths = []
