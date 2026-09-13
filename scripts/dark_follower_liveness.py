@@ -60,7 +60,10 @@ _NEW_YORK = ZoneInfo("America/New_York")
 class FollowerObservation:
     """One active follower and the bounded facts needed for pure evaluation.
 
-    Mirror fills fall into THREE disjoint buckets, not two (#1371):
+    The legacy ``*_fills`` names now count logical broker orders: executions with
+    the same nonblank ``order_id`` are one quantity-summed group, while a row with
+    no order id remains a singleton (#1887). Mirror groups fall into THREE disjoint
+    buckets, not two (#1371):
 
     * ``matched_mirror_fills`` — paired with a counted strategy master fill. Only
       these are copier coverage.
@@ -149,7 +152,7 @@ class StaleScopeExit:
 
 @dataclass(frozen=True)
 class CoverageHistoryRow:
-    """One settled 09:30 ET-session coverage aggregate for the history report."""
+    """One settled 09:30 ET-session logical-order aggregate for the history report."""
 
     account_name: str
     master_name: str
@@ -217,37 +220,48 @@ def _session_date_sql(alias: str) -> str:
     )
 
 
-def _mirror_attribution_predicate(
-    master_alias: str, mirror_alias: str, *, session_start_param: Optional[str] = None,
-    session_end_param: Optional[str] = None,
-) -> str:
-    """Return the conservative master-to-follower fill attribution predicate.
+def _logical_order_key_sql(alias: str) -> str:
+    """Return a collision-safe key that groups executions from one broker order.
 
-    A follower fill is explained only by the same session's master fill with the
-    same instrument, side, and exact fill quantity, stamped within a bounded
-    skew-tolerant window: ``[master - stamp_skew, master + pair_window]``.
+    ``order_id`` is populated on the production feed, but remains nullable in the
+    schema.  A row without one stays a singleton keyed by its unique execution id;
+    it can retain the old exact-row attribution, but multiple anonymous partials
+    can never be combined into a possibly unrelated order.
+    """
+    return (
+        f"CASE WHEN NULLIF(BTRIM({alias}.order_id), '') IS NOT NULL "
+        f"THEN 'order:' || BTRIM({alias}.order_id) "
+        f"ELSE 'execution:' || {alias}.execution_id END"
+    )
+
+
+def _group_attribution_predicate(master_alias: str, mirror_alias: str) -> str:
+    """Return the conservative logical-order attribution predicate.
+
+    Both aliases are same-order execution groups.  A follower order is explained
+    only by a master order in the same session with the same instrument, side, and
+    exact aggregate quantity.  Requiring the follower group's first and last fill
+    stamps to fit the bounded skew-tolerant window prevents a far-later partial from
+    hitching onto an otherwise plausible group (#1887).
 
     The forward bound is the copier execution lag. The backward bound (#1849)
     tolerates stamp-provenance skew — mirror stamps come from CrossTrade fill
     events, master stamps from the order-pipeline ingest, and the master stamp
     can lag the true fill by up to tens of seconds under load — without which a
     real-time copy is misread as an unattributed order and its master as dark.
-    Exact quantity deliberately fails closed: partial fills are separately recorded
-    executions and must not let an unrelated same-symbol fill suppress an alarm.
+    Exact *aggregate* quantity deliberately fails closed.  Same-order split fills
+    may compose that total, but partial orders do not prove copier coverage.
     """
-    clauses = [
+    return "\n                        AND ".join((
         f"{master_alias}.instrument = {mirror_alias}.instrument",
         f"{master_alias}.side = {mirror_alias}.side",
+        f"{master_alias}.valid_quantity",
+        f"{mirror_alias}.valid_quantity",
         f"{master_alias}.quantity = {mirror_alias}.quantity",
-        f"{mirror_alias}.nt_time >= {master_alias}.nt_time - :stamp_skew",
-        f"{mirror_alias}.nt_time <= {master_alias}.nt_time + :pair_window",
-        f"{_session_date_sql(master_alias)} = {_session_date_sql(mirror_alias)}",
-    ]
-    if session_start_param is not None:
-        clauses.append(f"{master_alias}.nt_time >= :{session_start_param}")
-    if session_end_param is not None:
-        clauses.append(f"{master_alias}.nt_time <= :{session_end_param}")
-    return "\n                        AND ".join(clauses)
+        f"{mirror_alias}.first_nt_time >= {master_alias}.first_nt_time - :stamp_skew",
+        f"{mirror_alias}.last_nt_time <= {master_alias}.last_nt_time + :pair_window",
+        f"{master_alias}.session_date = {mirror_alias}.session_date",
+    ))
 
 
 def session_start_for(now_utc: datetime) -> datetime:
@@ -406,25 +420,28 @@ def load_active_followers(
     pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
     stamp_skew_seconds: int = _DEFAULT_STAMP_SKEW_SECONDS,
 ) -> list[FollowerObservation]:
-    """Read active follower copy-health facts using bounded LATERAL subqueries.
+    """Read active follower copy-health facts as bounded logical-order counts.
 
     SQLAlchemy's synchronous ``execute`` does not expose a portable per-query
     timeout here; the wrapper's ``timeout`` command bounds this process at 60s
     by default, and the query is restricted to the small active follower fleet.
     """
-    from sqlalchemy import text
-    from src.database.connection import get_db
-
     if settle_seconds <= 0:
         raise ValueError("settle_seconds must be > 0")
     if pair_window_seconds <= 0:
         raise ValueError("pair_window_seconds must be > 0")
     if stamp_skew_seconds <= 0:
         raise ValueError("stamp_skew_seconds must be > 0")
+    from sqlalchemy import text
+    from src.database.connection import get_db
+
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
+    logical_key = _logical_order_key_sql("ne")
+    session_key = _session_date_sql("ne")
     query = text(f"""
-        SELECT pfa.account_name,
-               COALESCE(pfa.firm, 'unknown') AS firm,
+        WITH active_followers AS (
+            SELECT pfa.account_name,
+                   COALESCE(pfa.firm, 'unknown') AS firm,
                -- EFFECTIVE sim-master account = COALESCE(broker_account_name, name),
                -- the same override the executor (executor.py:1314) and the sibling
                -- overnight_follower_heartbeat.py resolve. A seat with a
@@ -433,75 +450,120 @@ def load_active_followers(
                -- fills in nt_executions under the BROKER name; matching on sa.name
                -- alone would read ZERO master fills, never qualify, and silently
                -- exclude that live seat from dark-follower monitoring forever (fail-OPEN).
-               COALESCE(sa.broker_account_name, sa.name) AS master_name,
-               latest_snapshot.received_at,
+                   COALESCE(sa.broker_account_name, sa.name) AS master_name,
+                   latest_snapshot.received_at
+              FROM prop_farm_accounts pfa
+              JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+              LEFT JOIN nt_latest_account_snapshots latest_snapshot
+                ON latest_snapshot.account_name = pfa.account_name
+             WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
+               AND pfa.account_name IS NOT NULL
+               {account_clause}
+        ),
+        relevant_accounts AS (
+            SELECT account_name FROM active_followers
+            UNION
+            SELECT master_name FROM active_followers
+        ),
+        -- One broker order can produce multiple nt_executions rows.  Aggregate
+        -- only within a stable account/order/instrument/side/session identity;
+        -- an absent order_id deliberately leaves each execution as a singleton.
+        master_groups AS (
+            SELECT ne.account,
+                   ne.instrument,
+                   ne.side,
+                   {logical_key} AS logical_order_key,
+                   {session_key} AS session_date,
+                   SUM(ne.quantity)::bigint AS quantity,
+                   BOOL_AND(ne.quantity > 0) AS valid_quantity,
+                   -- Classification is conceptually order-level.  If one partial
+                   -- carries a counted class, an excluded/missing-class sibling
+                   -- must not erase the whole master order and skip the dark gate.
+                   BOOL_OR({master_fill_predicate()}) AS is_counted_master,
+                   MIN(ne.nt_time) AS first_nt_time,
+                   MAX(ne.nt_time) AS last_nt_time
+              FROM nt_executions ne
+              JOIN relevant_accounts ra ON ra.account_name = ne.account
+             WHERE ne.nt_time >= :session_start
+             GROUP BY ne.account, ne.instrument, ne.side,
+                      {logical_key}, {session_key}
+        ),
+        mirror_groups AS (
+            SELECT ne.account,
+                   ne.instrument,
+                   ne.side,
+                   {logical_key} AS logical_order_key,
+                   {session_key} AS session_date,
+                   SUM(ne.quantity)::bigint AS quantity,
+                   BOOL_AND(ne.quantity > 0) AS valid_quantity,
+                   MIN(ne.nt_time) AS first_nt_time,
+                   MAX(ne.nt_time) AS last_nt_time
+              FROM nt_executions ne
+              JOIN active_followers af ON af.account_name = ne.account
+             WHERE ne.classification = '{MIRROR_CLASSIFICATION}'
+               AND ne.nt_time >= :session_start
+             GROUP BY ne.account, ne.instrument, ne.side,
+                      {logical_key}, {session_key}
+        )
+        SELECT af.account_name,
+               af.firm,
+               af.master_name,
+               af.received_at,
                master_fills.fill_count AS master_matched_fills,
                mirror_fills.fill_count AS own_mirror_fills,
                matched_mirror_fills.fill_count AS matched_mirror_fills,
                unmatched_mirror_fills.fill_count AS unmatched_mirror_fills
-          FROM prop_farm_accounts pfa
-          JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
-          LEFT JOIN nt_latest_account_snapshots latest_snapshot
-            ON latest_snapshot.account_name = pfa.account_name
+          FROM active_followers af
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
-                FROM nt_executions ne
-               WHERE ne.account = COALESCE(sa.broker_account_name, sa.name)
-                 AND {master_fill_predicate()}
-                 AND ne.nt_time >= :session_start
+                FROM master_groups mg
+               WHERE mg.account = af.master_name
+                 AND mg.is_counted_master
                  -- A master can arrive before its follower mirror; wait for the
                  -- measured ingestion/copy lag before scoring coverage (#1371).
-                 AND ne.nt_time <= :settle_cutoff
+                 AND mg.last_nt_time <= :settle_cutoff
           ) master_fills ON TRUE
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
-                FROM nt_executions ne
-               WHERE ne.account = pfa.account_name
-                 AND ne.classification = '{MIRROR_CLASSIFICATION}'
-                 AND ne.nt_time >= :session_start
+                FROM mirror_groups mg
+               WHERE mg.account = af.account_name
                  -- Only settled mirrors belong in the denominator. A mirror newer
                  -- than the lag cutoff is still waiting for its master attribution.
-                 AND ne.nt_time <= :settle_cutoff
+                 AND mg.last_nt_time <= :settle_cutoff
           ) mirror_fills ON TRUE
-          -- COVERAGE numerator: mirror fills paired with a COUNTED strategy master
-          -- fill. Measured directly rather than derived, because a mirror of an
-          -- excluded-class master leg (pre_session_test) belongs to neither this
-          -- bucket nor the unattributed one (#1371).
+          -- COVERAGE numerator: logical mirror orders paired with at least one
+          -- COUNTED strategy master order.  A mirror of an excluded-
+          -- class master leg (pre_session_test) belongs to neither this bucket nor
+          -- the unattributed one (#1371); a partial group stays fail-closed. EXISTS
+          -- preserves the pre-#1887 behavior when same-shape master orders overlap.
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
-                FROM nt_executions ne
-               WHERE ne.account = pfa.account_name
-                 AND ne.classification = '{MIRROR_CLASSIFICATION}'
-                 AND ne.nt_time >= :session_start
-                 AND ne.nt_time <= :settle_cutoff
+                FROM mirror_groups mg
+               WHERE mg.account = af.account_name
+                 AND mg.last_nt_time <= :settle_cutoff
                  AND EXISTS (
-                     SELECT 1 FROM nt_executions m
-                      WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
-                        AND {master_fill_predicate("m.classification")}
-                        AND {_mirror_attribution_predicate("m", "ne", session_start_param="session_start", session_end_param="settle_cutoff")}
+                     SELECT 1 FROM master_groups m
+                      WHERE m.account = af.master_name
+                        AND m.is_counted_master
+                        AND m.last_nt_time <= :settle_cutoff
+                        AND {_group_attribution_predicate("m", "mg")}
                  )
           ) matched_mirror_fills ON TRUE
-          -- ANOMALY bucket: mirror fills with NO master-account row of ANY class
-          -- nearby. The absence of a classification filter here is the whole point
-          -- — an order on a funded account that no master action explains. A mirror
-          -- of the master's pre-session test IS explained, so it must not alarm.
+          -- ANOMALY bucket: logical mirror orders with NO master-account order of
+          -- ANY class nearby. The absence of an is_counted_master filter is the
+          -- whole point — a pre-session test mirror is explained and must not alarm.
           LEFT JOIN LATERAL (
               SELECT COUNT(*)::integer AS fill_count
-                FROM nt_executions ne
-               WHERE ne.account = pfa.account_name
-                 AND ne.classification = '{MIRROR_CLASSIFICATION}'
-                 AND ne.nt_time >= :session_start
-                 AND ne.nt_time <= :settle_cutoff
+                FROM mirror_groups mg
+               WHERE mg.account = af.account_name
+                 AND mg.last_nt_time <= :settle_cutoff
                  AND NOT EXISTS (
-                     SELECT 1 FROM nt_executions m
-                      WHERE m.account = COALESCE(sa.broker_account_name, sa.name)
-                        AND {_mirror_attribution_predicate("m", "ne", session_start_param="session_start")}
+                     SELECT 1 FROM master_groups m
+                      WHERE m.account = af.master_name
+                        AND {_group_attribution_predicate("m", "mg")}
                  )
           ) unmatched_mirror_fills ON TRUE
-         WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
-           AND pfa.account_name IS NOT NULL
-           {account_clause}
-         ORDER BY pfa.account_name
+         ORDER BY af.account_name
     """)
     params: dict[str, object] = {
         "session_start": _to_aware_utc(session_start),
@@ -562,26 +624,27 @@ def load_coverage_history(
     *, pair_window_seconds: int = _DEFAULT_PAIR_WINDOW_SECONDS,
     stamp_skew_seconds: int = _DEFAULT_STAMP_SKEW_SECONDS,
 ) -> list[CoverageHistoryRow]:
-    """Read settled 09:30 ET-session master/mirror totals without bookkeeping.
+    """Read settled 09:30 ET-session master/mirror order totals without bookkeeping.
 
     Every date operation uses the same calendar session key as mirror attribution:
     fills before 09:30 ET belong to the prior session.  In particular, a pre-09:30
     report run must include the prior active session rather than a partial new day.
     """
-    from sqlalchemy import text
-    from src.database.connection import get_db
-
     if days <= 0:
         raise ValueError("days must be > 0")
     if pair_window_seconds <= 0:
         raise ValueError("pair_window_seconds must be > 0")
     if stamp_skew_seconds <= 0:
         raise ValueError("stamp_skew_seconds must be > 0")
+    from sqlalchemy import text
+    from src.database.connection import get_db
+
     account_clause = "AND pfa.account_name = :account_name" if account_name else ""
     # Keep bounds, SELECT, and GROUP BY on the precise 09:30 ET key. Converting the
     # session boundary back to New York yields the prior date before the new session
     # opens and remains correct across DST changes.
     session_key = _session_date_sql("ne")
+    logical_key = _logical_order_key_sql("ne")
     last_date = session_start_for(now_utc).astimezone(_NEW_YORK).date()
     first_date = last_date - timedelta(days=days - 1)
     query = text(f"""
@@ -593,56 +656,88 @@ def load_coverage_history(
              WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received')
                AND pfa.account_name IS NOT NULL
                {account_clause}
+        ),
+        relevant_accounts AS (
+            SELECT account_name FROM active_followers
+            UNION
+            SELECT master_name FROM active_followers
+        ),
+        master_groups AS (
+            SELECT ne.account,
+                   ne.instrument,
+                   ne.side,
+                   {logical_key} AS logical_order_key,
+                   {session_key} AS session_date,
+                   SUM(ne.quantity)::bigint AS quantity,
+                   BOOL_AND(ne.quantity > 0) AS valid_quantity,
+                   BOOL_OR({master_fill_predicate()}) AS is_counted_master,
+                   MIN(ne.nt_time) AS first_nt_time,
+                   MAX(ne.nt_time) AS last_nt_time
+              FROM nt_executions ne
+              JOIN relevant_accounts ra ON ra.account_name = ne.account
+             WHERE {session_key} >= :first_date
+               AND {session_key} <= :last_date
+             GROUP BY ne.account, ne.instrument, ne.side,
+                      {logical_key}, {session_key}
+        ),
+        mirror_groups AS (
+            SELECT ne.account,
+                   ne.instrument,
+                   ne.side,
+                   {logical_key} AS logical_order_key,
+                   {session_key} AS session_date,
+                   SUM(ne.quantity)::bigint AS quantity,
+                   BOOL_AND(ne.quantity > 0) AS valid_quantity,
+                   MIN(ne.nt_time) AS first_nt_time,
+                   MAX(ne.nt_time) AS last_nt_time
+              FROM nt_executions ne
+              JOIN active_followers af ON af.account_name = ne.account
+             WHERE ne.classification = '{MIRROR_CLASSIFICATION}'
+               AND {session_key} >= :first_date
+               AND {session_key} <= :last_date
+             GROUP BY ne.account, ne.instrument, ne.side,
+                      {logical_key}, {session_key}
         )
         SELECT af.account_name,
                af.master_name,
-               {session_key} AS session_date,
-               COUNT(*) FILTER (
-                   WHERE ne.account = af.master_name AND {master_fill_predicate()}
-               )::integer AS master_fills,
-               COUNT(*) FILTER (
-                   WHERE ne.account = af.account_name
-                     AND ne.classification = '{MIRROR_CLASSIFICATION}'
-               )::integer AS mirror_fills,
-               -- Coverage numerator: paired with a COUNTED strategy master fill.
-               COUNT(*) FILTER (
-                   WHERE ne.account = af.account_name
-                     AND ne.classification = '{MIRROR_CLASSIFICATION}'
-                     AND EXISTS (
-                         SELECT 1 FROM nt_executions m
-                          WHERE m.account = af.master_name
-                            AND {master_fill_predicate("m.classification")}
-                            AND {_mirror_attribution_predicate("m", "ne")}
-                     )
-               )::integer AS matched_fills,
+               sessions.session_date,
+               (SELECT COUNT(*)::integer FROM master_groups m
+                 WHERE m.account = af.master_name
+                   AND m.session_date = sessions.session_date
+                   AND m.is_counted_master) AS master_fills,
+               (SELECT COUNT(*)::integer FROM mirror_groups mg
+                 WHERE mg.account = af.account_name
+                   AND mg.session_date = sessions.session_date) AS mirror_fills,
+               -- Coverage numerator: paired with at least one COUNTED logical
+               -- strategy-master order (same EXISTS semantics as the live query).
+               (SELECT COUNT(*)::integer FROM mirror_groups mg
+                 WHERE mg.account = af.account_name
+                   AND mg.session_date = sessions.session_date
+                   AND EXISTS (
+                       SELECT 1 FROM master_groups m
+                        WHERE m.account = af.master_name
+                          AND m.is_counted_master
+                          AND {_group_attribution_predicate("m", "mg")}
+                   )) AS matched_fills,
                -- Anomaly bucket: no master-account row of ANY class nearby. The
                -- missing classification filter is deliberate — see the live query.
-               COUNT(*) FILTER (
-                   WHERE ne.account = af.account_name
-                     AND ne.classification = '{MIRROR_CLASSIFICATION}'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM nt_executions m
-                          WHERE m.account = af.master_name
-                            AND {_mirror_attribution_predicate("m", "ne")}
-                     )
-               )::integer AS unmatched_mirror_fills
+               (SELECT COUNT(*)::integer FROM mirror_groups mg
+                 WHERE mg.account = af.account_name
+                   AND mg.session_date = sessions.session_date
+                   AND NOT EXISTS (
+                       SELECT 1 FROM master_groups m
+                        WHERE m.account = af.master_name
+                          AND {_group_attribution_predicate("m", "mg")}
+                   )) AS unmatched_mirror_fills
           FROM active_followers af
-          JOIN nt_executions ne ON (
-                (ne.account = af.master_name AND {master_fill_predicate()})
-             OR (ne.account = af.account_name AND ne.classification = '{MIRROR_CLASSIFICATION}')
-          )
-         WHERE {session_key} >= :first_date
-           AND {session_key} <= :last_date
-         GROUP BY af.account_name, af.master_name,
-                  {session_key}
-         HAVING COUNT(*) FILTER (
-             WHERE ne.account = af.master_name AND {master_fill_predicate()}
-         ) > 0
-             OR COUNT(*) FILTER (
-                 WHERE ne.account = af.account_name
-                   AND ne.classification = '{MIRROR_CLASSIFICATION}'
-             ) > 0
-         ORDER BY af.account_name, session_date
+          JOIN LATERAL (
+              SELECT m.session_date FROM master_groups m
+               WHERE m.account = af.master_name AND m.is_counted_master
+              UNION
+              SELECT mg.session_date FROM mirror_groups mg
+               WHERE mg.account = af.account_name
+          ) sessions ON TRUE
+         ORDER BY af.account_name, sessions.session_date
     """)
     params: dict[str, object] = {
         "first_date": first_date,
