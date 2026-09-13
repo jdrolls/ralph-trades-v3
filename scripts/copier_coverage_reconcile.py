@@ -590,7 +590,7 @@ def evaluate(
     seats: Sequence[Seat],
     tabs: Sequence[CopierTab],
     policy: Sequence[FirmInstrumentPolicy],
-    master_recent_instruments: Mapping[str, str],
+    master_recent_instruments: Mapping[tuple[str, str], str],
     today: Optional[date] = None,
 ) -> Evaluation:
     """Evaluate all coverage checks without I/O or wall-clock access.
@@ -608,10 +608,11 @@ def evaluate(
         for item in policy
         if item.state.strip().lower() == "disallowed"
     }
-    recent_by_master = {
-        normalize_account(master): instrument
-        for master, instrument in master_recent_instruments.items()
-        if isinstance(master, str) and isinstance(instrument, str) and instrument.strip()
+    recent_by_master_root = {
+        (normalize_account(master), root.strip().upper()): instrument
+        for (master, root), instrument in master_recent_instruments.items()
+        if isinstance(master, str) and isinstance(root, str)
+        and root.strip() and isinstance(instrument, str) and instrument.strip()
     }
     covered: set[tuple[str, str]] = set()
 
@@ -633,7 +634,10 @@ def evaluate(
             if not follower_on:
                 critical.append(Finding("follower_off", seat_detail, "CRITICAL"))
 
-            recent = recent_by_master.get(normalize_account(seat.master))
+            # A sim master can trade different roots over time. Compare a copier
+            # tab only with the newest execution for this exact master/root; an
+            # unrelated later fill must not manufacture contract-month drift.
+            recent = recent_by_master_root.get((normalize_account(seat.master), root))
             if recent and any(not _same_contract(tab.instrument, recent) for tab in matches):
                 # One master/root pair is expected to have one tab. If a malformed
                 # duplicate exists, do not claim drift when any matching tab agrees.
@@ -688,7 +692,9 @@ def _required_text(row: object, name: str) -> str:
     return value.strip()
 
 
-def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, str]]:
+def load_db_state() -> tuple[
+    list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str]
+]:
     """Read only the bounded reconciliation facts through the engine DB mechanism."""
     from sqlalchemy import text
     from src.database.connection import get_db
@@ -715,12 +721,21 @@ def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, s
         WHERE state = 'disallowed'
     """)
     recent_sql = text("""
-        SELECT DISTINCT ON (account) account, instrument
+        SELECT DISTINCT ON (
+            account,
+            UPPER(split_part(split_part(BTRIM(instrument), ' ', 1), '.', 1))
+        ) account,
+          UPPER(split_part(split_part(BTRIM(instrument), ' ', 1), '.', 1)) AS instrument_root,
+          instrument
         FROM nt_executions
         WHERE nt_time >= NOW() - INTERVAL '30 days'
           AND account IS NOT NULL
           AND instrument IS NOT NULL
-        ORDER BY account, nt_time DESC
+          AND BTRIM(account) <> ''
+          AND BTRIM(instrument) <> ''
+        ORDER BY account,
+          UPPER(split_part(split_part(BTRIM(instrument), ' ', 1), '.', 1)),
+          nt_time DESC, id DESC
     """)
     with get_db() as db:
         seat_rows = db.execute(seats_sql).fetchall()
@@ -745,11 +760,12 @@ def load_db_state() -> tuple[list[Seat], list[FirmInstrumentPolicy], dict[str, s
         symbol=_required_text(row, "symbol"),
         state=_required_text(row, "state"),
     ) for row in policy_rows]
-    recent: dict[str, str] = {}
+    recent: dict[tuple[str, str], str] = {}
     for row in recent_rows:
         account = _required_text(row, "account")
+        instrument_root = _required_text(row, "instrument_root").upper()
         instrument = _required_text(row, "instrument")
-        recent[normalize_account(account)] = instrument
+        recent[(normalize_account(account), instrument_root)] = instrument
     return seats, policies, recent
 
 
