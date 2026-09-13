@@ -21,12 +21,19 @@ run_case() {
     touch "$LOGFILE"
     cp "$WRAPPER" "$scripts/dark-follower-liveness-wrapper.sh"
     cp "$SCRIPT_DIR/notify.sh" "$SCRIPT_DIR/notify.endpoint" "$scripts/"
+    mv "$scripts/notify.sh" "$scripts/notify-real.sh"
+    cat > "$scripts/notify.sh" <<EOF
+#!/bin/bash
+echo "notify \$@" >> "$TRANSCRIPT"
+exec "$scripts/notify-real.sh" "\$@"
+EOF
     chmod +x "$scripts/notify.sh"
     cat > "$bin/python3" <<EOF
 #!/bin/bash
 echo "python3 \$@" >> "$TRANSCRIPT"
 case "$mode" in
   alarm) echo "🚨 ALARM: dark-follower-liveness DARK_FOLLOWER account=PA-123 firm=Apex master=SIM-1 master_fills=2 session_start=2026-07-13T13:30:00+00:00"; echo "SUMMARY: followers_checked=2 findings=1 ok=1 errors=0"; exit 0 ;;
+  stale) echo "⚠️ STALE_SCOPE_EXIT: dark-follower-liveness subject=__whole_copier_dark__:PA-123 accounts=PA-123"; echo "SUMMARY: followers_checked=1 findings=0 ok=0 errors=0 skipped_stale=1 stale_scope_exits=1"; exit 0 ;;
   error) echo "SUMMARY: followers_checked=0 findings=0 ok=0 errors=1"; exit 1 ;;
   clean) echo "SUMMARY: followers_checked=2 findings=0 ok=2 errors=0"; exit 0 ;;
   *) echo "SUMMARY: followers_checked=0 findings=0 ok=0 errors=0"; exit 0 ;;
@@ -72,6 +79,16 @@ run_case alarm
 [[ "$RC" -eq 0 ]] && pass "finding exits 0" || fail "finding exit was $RC"
 grep -q CRITICAL "$TRANSCRIPT" && pass "CRITICAL Telegram page fired" || fail "CRITICAL page missing"
 grep -q 'DARK_FOLLOWER account=PA-123' "$TRANSCRIPT" && pass "page includes producer alarm" || fail "alarm text missing"
+rm -rf "$TEST_TMP"
+
+echo "── CASE stale scope exit (WARNING) ──"
+run_case stale
+[[ "$RC" -eq 0 ]] && pass "stale-scope finding exits 0" || fail "stale-scope exit was $RC"
+grep -q 'STALE SCOPE' "$TRANSCRIPT" && pass "STALE SCOPE Telegram page fired" || fail "STALE SCOPE page missing"
+grep -q 'STALE_SCOPE_EXIT' "$TRANSCRIPT" && pass "page includes stale-scope notice" || fail "stale-scope notice missing"
+grep -q 'notify --type dark_follower_liveness --subject dark_follower --severity WARNING' "$TRANSCRIPT" \
+    && pass "stale-scope audit classification is actionable liveness WARNING" \
+    || fail "stale-scope audit classification mismatch"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout (TIMED OUT) ──"

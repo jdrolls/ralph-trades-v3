@@ -4,7 +4,10 @@
 This monitor is read-only against trading state.  Its only writes are canonical
 ``alert_dedup`` bookkeeping performed by imported helpers.  A stale snapshot is
 intentionally skipped: that is the #1055 disconnected-NinjaTrader condition,
-not evidence of a broken copier pipeline.
+not evidence of a broken copier pipeline.  An already-open finding whose only
+reason for disappearing is that scope is stale is retained and reported as a
+separate stale-scope exit; it is never called RESOLVED until fresh data proves
+the follower healthy (#1888).
 
 Three deliberate refinements to the raw issue wording are safety-critical:
 * master activity uses the shared, subtractive copier-fill vocabulary rather than an
@@ -37,6 +40,8 @@ sys.path.insert(0, os.path.join(_SCRIPT_DIR, "..", "engine"))
 from copier_fill_classes import MIRROR_CLASSIFICATION, master_fill_predicate
 
 _ALERT_TYPE = "dark-follower-liveness"
+_STALE_SCOPE_ALERT_TYPE = "dark-follower-liveness-stale-scope-exit"
+_STALE_SCOPE_SUBJECT_PREFIX = "stale-scope:"
 _WHOLE_HOST_SUBJECT_PREFIX = "__whole_copier_dark__"
 _DEFAULT_STALE_MINUTES = 90
 _DEFAULT_MIN_MASTER_FILLS = 1
@@ -131,6 +136,15 @@ class UnmatchedMirrorFinding:
     master_name: str
     own_mirror_fills: int
     unmatched_mirror_fills: int
+
+
+@dataclass(frozen=True)
+class StaleScopeExit:
+    """An open finding temporarily left unverifiable by a stale snapshot (#1888)."""
+
+    subject_id: str
+    original_subject_id: str
+    account_names: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -748,6 +762,49 @@ def _dedup_helpers() -> tuple[object, object, object, object]:
     return classify_fire_sync, record_fire_sync, list_open_subjects_sync, acknowledge_sync
 
 
+def stale_scope_subject_id(original_subject_id: str) -> str:
+    """Return the separate edge-dedup key for a stale-scope transition (#1888)."""
+    if not isinstance(original_subject_id, str) or not original_subject_id:
+        raise ValueError("original_subject_id must be a non-empty string")
+    return f"{_STALE_SCOPE_SUBJECT_PREFIX}{original_subject_id}"
+
+
+def _subject_account_names(subject_id: str) -> tuple[str, ...]:
+    """Extract the follower account scope represented by an alert subject.
+
+    Account-level findings use either a bare account, ``coverage:account``, or
+    ``unmatched:account``.  Whole-host subjects carry their sorted membership
+    after the prefix.  The legacy bare whole-host key has no membership, so an
+    empty tuple deliberately means "unknown scope" and is handled fail-safe by
+    the caller when stale rows exist.
+    """
+    if not isinstance(subject_id, str) or not subject_id:
+        return ()
+    if subject_id.startswith(f"{_STALE_SCOPE_SUBJECT_PREFIX}"):
+        subject_id = subject_id[len(_STALE_SCOPE_SUBJECT_PREFIX):]
+    if subject_id.startswith(f"{_WHOLE_HOST_SUBJECT_PREFIX}:"):
+        members = subject_id.split(":", 1)[1]
+        return tuple(account for account in members.split(",") if account)
+    if subject_id == _WHOLE_HOST_SUBJECT_PREFIX:
+        return ()
+    for prefix in ("coverage:", "unmatched:"):
+        if subject_id.startswith(prefix):
+            account = subject_id[len(prefix):]
+            return (account,) if account else ()
+    return (subject_id,)
+
+
+def _subject_is_stale_scoped(subject_id: str, stale_accounts: set[str]) -> bool:
+    """Whether an open subject cannot be resolved because its follower is stale."""
+    scope = _subject_account_names(subject_id)
+    # The old bare whole-host subject predates membership-keyed subjects and
+    # cannot identify its account set.  If any active follower is stale, retain
+    # it rather than fabricating a RESOLVED event from incomplete scope data.
+    return bool(set(scope) & stale_accounts) or (
+        subject_id == _WHOLE_HOST_SUBJECT_PREFIX and bool(stale_accounts)
+    )
+
+
 def run(
     stale_minutes: int,
     min_master_fills: int,
@@ -778,28 +835,140 @@ def run(
         current.append(evaluation.whole_host_finding)
     current.extend(evaluation.partial_findings)
     current.extend(evaluation.unmatched_findings)
+    current_subjects = {getattr(finding, "subject_id") for finding in current}
 
     surfaced: list[object] = []
     resolved: list[str] = []
     suppressed_dedup = 0
+    stale_scope_suppressed = 0
+    stale_scope_exits: list[StaleScopeExit] = []
     if dry_run:
         # Strict dry-run contract: no classify, record, list, or acknowledge call.
         surfaced = current
     else:
         classify_fire, record_fire, list_open, acknowledge = _dedup_helpers()
+        # Take both snapshots before mutating either alert type.  The original
+        # finding row is intentionally retained while its follower is stale;
+        # this separate row is the durable edge state for the warning notice.
+        open_subjects = set(list_open(_ALERT_TYPE))
+        open_stale_scope_subjects = set(list_open(_STALE_SCOPE_ALERT_TYPE))
+        stale_scope_subjects = {
+            subject_id[len(_STALE_SCOPE_SUBJECT_PREFIX):]
+            for subject_id in open_stale_scope_subjects
+            if subject_id.startswith(_STALE_SCOPE_SUBJECT_PREFIX)
+        }
+        stale_accounts = {
+            follower.account_name for follower in followers
+            if not follower.snapshot_fresh
+        }
+        fresh_accounts = {
+            follower.account_name for follower in followers
+            if follower.snapshot_fresh
+        }
+
+        # A finding which was hidden during a stale interval gets one explicit
+        # fresh-data edge on re-open.  Without this bypass, the preserved
+        # original dedup row would classify the first unhealthy fresh run as
+        # "suppressed" and the operator would never see the re-evaluation.
+        stale_reopened_subjects = {
+            subject_id for subject_id in current_subjects
+            if stale_scope_subject_id(subject_id) in open_stale_scope_subjects
+        }
         for finding in current:
             subject_id = getattr(finding, "subject_id")
-            classification = classify_fire(_ALERT_TYPE, subject_id, reminder_minutes)
-            if classification in ("new", "reminder"):
+            if subject_id in stale_reopened_subjects:
                 surfaced.append(finding)
                 record_fire(_ALERT_TYPE, subject_id)
-            elif classification == "suppressed":
-                suppressed_dedup += 1
             else:
-                raise RuntimeError(f"unexpected alert dedup classification: {classification!r}")
-        current_subjects = {getattr(finding, "subject_id") for finding in current}
-        for subject_id in list_open(_ALERT_TYPE):
+                classification = classify_fire(_ALERT_TYPE, subject_id, reminder_minutes)
+                if classification in ("new", "reminder"):
+                    surfaced.append(finding)
+                    record_fire(_ALERT_TYPE, subject_id)
+                elif classification == "suppressed":
+                    suppressed_dedup += 1
+                else:
+                    raise RuntimeError(f"unexpected alert dedup classification: {classification!r}")
+
+        # Preserve every original incident whose affected follower is stale.
+        # Emit one edge-deduped warning for each subject, without touching the
+        # original row.  This keeps the eventual fresh re-open tied to the
+        # same subject and prevents a false RESOLVED during an NT disconnect.
+        for subject_id in sorted(open_subjects):
+            if not _subject_is_stale_scoped(subject_id, stale_accounts):
+                continue
+            stale_id = stale_scope_subject_id(subject_id)
+            stale_scope_subjects.add(subject_id)
+            # Presence of the separate open row is the entire edge state.  Do
+            # not apply reminder timing to a scope-transition notice: it must
+            # fire once per stale interval and remain quiet until fresh data
+            # closes the marker.  If listing dedup state fails open (returns an
+            # empty set), a duplicate warning is safer than a missed warning.
+            if stale_id not in open_stale_scope_subjects:
+                scope = _subject_account_names(subject_id)
+                stale_scope_exits.append(StaleScopeExit(
+                    subject_id=stale_id,
+                    original_subject_id=subject_id,
+                    # For a membership-keyed whole-host subject, identify only
+                    # the members whose snapshots actually went stale.  Naming
+                    # every member would overstate the affected scope when a
+                    # mixed fresh/stale fleet is being monitored.
+                    account_names=(
+                        tuple(sorted(set(scope) & stale_accounts))
+                        if scope
+                        else tuple(sorted(stale_accounts))
+                    ),
+                ))
+                record_fire(_STALE_SCOPE_ALERT_TYPE, stale_id)
+            else:
+                stale_scope_suppressed += 1
+
+        # A stale-scope row is closed only after every account in its subject
+        # has appeared fresh in this run.  If the subject is unhealthy now,
+        # the bypass above re-surfaces it; if it is absent, fresh data proves a
+        # true recovery and only then may the original row be acknowledged.
+        for subject_id in sorted(stale_scope_subjects):
+            scope = _subject_account_names(subject_id)
+            # The legacy pre-#1502 whole-host key has no encoded membership.
+            # A full unfiltered run with a non-empty, entirely fresh active
+            # fleet is the only safe proof boundary for retiring it.  A scoped
+            # diagnostic run or empty fleet cannot make that claim.
+            if not scope:
+                if (subject_id != _WHOLE_HOST_SUBJECT_PREFIX
+                        or account_name is not None or not followers or stale_accounts):
+                    continue
+                stale_id = stale_scope_subject_id(subject_id)
+                if subject_id in open_subjects:
+                    acknowledge(_ALERT_TYPE, subject_id)
+                    resolved.append(subject_id)
+                if stale_id in open_stale_scope_subjects:
+                    acknowledge(_STALE_SCOPE_ALERT_TYPE, stale_id)
+                continue
+            if not set(scope).issubset(fresh_accounts):
+                continue
+            stale_id = stale_scope_subject_id(subject_id)
             if subject_id not in current_subjects:
+                if subject_id in open_subjects:
+                    acknowledge(_ALERT_TYPE, subject_id)
+                    resolved.append(subject_id)
+            if stale_id in open_stale_scope_subjects:
+                acknowledge(_STALE_SCOPE_ALERT_TYPE, stale_id)
+
+        # The normal resolve sweep remains for subjects that never entered
+        # stale scope.  Stale-associated subjects are skipped until the fresh
+        # proof above, even when their snapshot is still stale.
+        for subject_id in sorted(open_subjects):
+            if subject_id not in current_subjects:
+                # A targeted diagnostic cannot prove anything about a
+                # multi-account or unrelated subject omitted by its DB filter.
+                # Leave such lifecycle rows untouched; only a full monitor run
+                # may resolve them.
+                scope = _subject_account_names(subject_id)
+                if account_name is not None and (
+                        not scope or not set(scope).issubset(fresh_accounts | stale_accounts)):
+                    continue
+                if (subject_id in stale_scope_subjects
+                        or _subject_is_stale_scoped(subject_id, stale_accounts)):
+                    continue
                 acknowledge(_ALERT_TYPE, subject_id)
                 resolved.append(subject_id)
 
@@ -816,9 +985,11 @@ def run(
         "pair_window_seconds": pair_window_seconds,
         "stamp_skew_seconds": stamp_skew_seconds,
         "suppressed_dedup": suppressed_dedup,
+        "stale_scope_suppressed": stale_scope_suppressed,
         "session_start": session_start.isoformat(),
         "surfaced": surfaced,
         "resolved": resolved,
+        "stale_scope_exits": stale_scope_exits,
     }
     return 0, payload
 
@@ -892,6 +1063,17 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
     if not isinstance(resolved, list) or not all(isinstance(item, str) for item in resolved):
         raise RuntimeError("internal payload has invalid resolved subjects")
     lines.extend(f"✅ RESOLVED: dark-follower-liveness account={subject_id}" for subject_id in resolved)
+    stale_scope_exits = payload.get("stale_scope_exits", [])
+    if not isinstance(stale_scope_exits, list):
+        raise RuntimeError("internal payload has invalid stale_scope_exits")
+    for notice in stale_scope_exits:
+        if not isinstance(notice, StaleScopeExit):
+            raise RuntimeError("internal payload contained an invalid stale-scope notice")
+        lines.append(
+            "⚠️ STALE_SCOPE_EXIT: dark-follower-liveness "
+            f"subject={notice.original_subject_id} "
+            f"accounts={','.join(notice.account_names)}"
+        )
     summary = (f"SUMMARY: followers_checked={payload['followers_checked']} "
                f"findings={payload['findings']} ok={payload['ok']} errors={payload['errors']}")
     if payload["skipped_stale"]:
@@ -904,10 +1086,15 @@ def _output_lines(payload: dict[str, object], include_json: bool) -> list[str]:
         summary += f" unmatched_mirror={payload['unmatched_mirror']}"
     if payload["suppressed_dedup"]:
         summary += f" suppressed_dedup={payload['suppressed_dedup']}"
+    if payload.get("stale_scope_suppressed", 0):
+        summary += f" stale_scope_suppressed={payload['stale_scope_suppressed']}"
+    if stale_scope_exits:
+        summary += f" stale_scope_exits={len(stale_scope_exits)}"
     lines.append(summary)
     if include_json:
         serializable = dict(payload)
         serializable["surfaced"] = [finding.__dict__ for finding in surfaced]
+        serializable["stale_scope_exits"] = [notice.__dict__ for notice in stale_scope_exits]
         lines.append(json.dumps(serializable, default=str))
     return lines
 
