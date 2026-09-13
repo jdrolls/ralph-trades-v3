@@ -5,6 +5,7 @@ import importlib.util
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,7 @@ plan_copier_state = MODULE.plan_copier_state
 evaluate = MODULE.evaluate
 parse_copier_tabs = MODULE.parse_copier_tabs
 gate_evaluation = MODULE._gate_evaluation
+load_db_state = MODULE.load_db_state
 
 
 def seat(
@@ -164,7 +166,7 @@ def test_contract_month_drift_uses_canonical_nt_contracts(
         [seat(instrument_id="MGC.v.0")],
         [tab(instrument="MGC DEC26")],
         [],
-        {"SimCT-Tradeify-2": recent_contract},
+        {("SimCT-Tradeify-2", "MGC"): recent_contract},
     )
 
     assert ("contract_month_drift" in codes(result, "warning")) is expected_drift
@@ -183,7 +185,7 @@ def test_identical_invalid_numeric_or_malformed_contracts_retain_drift_warning(
         [seat(instrument_id="MGC.v.0")],
         [tab(instrument=contract)],
         [],
-        {"SimCT-Tradeify-2": contract},
+        {("SimCT-Tradeify-2", "MGC"): contract},
     )
 
     assert "contract_month_drift" in codes(result, "warning")
@@ -201,13 +203,90 @@ def test_warning_checks_cover_contract_drift_missing_eval_date_and_orphan_tab() 
             ),
         ],
         [],
-        {"SimCT-Tradeify-2": "GC DEC26"},
+        {("SimCT-Tradeify-2", "GC"): "GC DEC26"},
     )
 
     assert result.critical == ()
     assert codes(result, "warning") == [
         "contract_month_drift", "missing_eval_start_date", "orphan_armed_tab",
     ]
+
+
+def test_contract_month_drift_ignores_newer_execution_for_an_unrelated_root() -> None:
+    """Regression for #1880: a later GC fill cannot make a healthy MYM tab drift."""
+    result = evaluate(
+        [seat(instrument_id="MYM.v.0")],
+        [tab(instrument="MYM SEP26")],
+        [],
+        {
+            ("SimCT-Tradeify-2", "MYM"): "MYM SEP26",
+            ("SimCT-Tradeify-2", "GC"): "GC DEC26",
+        },
+    )
+
+    assert "contract_month_drift" not in codes(result, "warning")
+
+
+def test_loader_indexes_continuous_and_month_contracts_by_canonical_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin the SQL/Python boundary: `MNQ.v.0` and `MNQ SEP26` share root MNQ."""
+    seat_row = SimpleNamespace(_mapping={
+        "ls_id": 1,
+        "master": "SimCT-Tradeify-2",
+        "instrument_id": "MNQ.v.0",
+        "pfa_id": 33,
+        "follower": "TDFY-1",
+        "firm": "tradeify",
+        "status": "eval_passed",
+        "eval_start_date": date(2026, 7, 1),
+        "role": "live",
+        "execution_status": "execution_verified",
+        "account_active": True,
+    })
+    recent_rows = [
+        SimpleNamespace(_mapping={
+            "account": "SimCT-Tradeify-2",
+            "instrument_root": "MNQ",
+            "instrument": "MNQ.v.0",
+        }),
+        SimpleNamespace(_mapping={
+            "account": "SimCT-Tradeify-2",
+            "instrument_root": "MGC",
+            "instrument": "MGC DEC26",
+        }),
+    ]
+
+    class FakeDb:
+        def __init__(self) -> None:
+            self.results = iter(([seat_row], [], recent_rows))
+            self.sql: list[str] = []
+
+        def __enter__(self) -> "FakeDb":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, statement: object) -> object:
+            self.sql.append(str(statement))
+            return SimpleNamespace(fetchall=lambda: next(self.results))
+
+    fake_db = FakeDb()
+    monkeypatch.setitem(
+        sys.modules,
+        "src.database.connection",
+        SimpleNamespace(get_db=lambda: fake_db),
+    )
+
+    _, _, recent = load_db_state()
+
+    assert recent == {
+        ("simcttradeify2", "MNQ"): "MNQ.v.0",
+        ("simcttradeify2", "MGC"): "MGC DEC26",
+    }
+    assert "split_part(split_part(BTRIM(instrument), ' ', 1), '.', 1)" in fake_db.sql[2]
+    assert "nt_time DESC, id DESC" in fake_db.sql[2]
 
 
 def test_zero_roots_is_not_a_silent_clean_parse() -> None:
