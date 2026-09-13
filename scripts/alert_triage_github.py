@@ -75,6 +75,13 @@ def issue_state(raw) -> str:
     return "CLOSED" if text == "CLOSED" else "OPEN"
 
 
+def parse_closed_at(item: dict) -> Optional[datetime]:
+    """Parse GraphQL ``closedAt``, falling back to REST ``closed_at``."""
+    return parse_github_datetime(item.get("closedAt")) or parse_github_datetime(
+        item.get("closed_at")
+    )
+
+
 def tracked_issue_from_gh(item: dict) -> Optional[TrackedIssue]:
     """Build a :class:`TrackedIssue` from a ``gh issue list --json`` row."""
     try:
@@ -84,7 +91,7 @@ def tracked_issue_from_gh(item: dict) -> Optional[TrackedIssue]:
     if number <= 0:
         return None
     state = issue_state(item.get("state"))
-    closed_at = parse_github_datetime(item.get("closedAt")) if state == "CLOSED" else None
+    closed_at = parse_closed_at(item) if state == "CLOSED" else None
     return TrackedIssue(number=number, state=state, closed_at=closed_at)
 
 
@@ -96,12 +103,11 @@ def is_closed_stale(
 ) -> bool:
     """True when ``last_seen`` is not a relapse after close.
 
-    Missing ``closedAt`` is treated as stale (do not re-file): a closed issue
-    we cannot date is still a human close, and minting a duplicate is worse
-    than waiting for the next fire to prove a relapse.
+    Missing or unparseable ``closedAt`` is relapse-eligible: a closed issue we
+    cannot date must be reopened rather than silencing the alert key.
     """
     if closed_at is None:
-        return True
+        return False
     last = last_seen if last_seen.tzinfo else last_seen.replace(tzinfo=timezone.utc)
     closed = closed_at if closed_at.tzinfo else closed_at.replace(tzinfo=timezone.utc)
     return last <= closed + grace

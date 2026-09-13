@@ -607,6 +607,53 @@ class IncidentAggregationTests(unittest.TestCase):
         self.assertEqual(second.commented, 0)
         self.assertEqual(second.skipped_tracked, 6, "absorbed keys skip via the incident marker")
 
+    def _closed_incident(self, number, closed_at):
+        incidents, _ = cap.alert_incidents.correlate(
+            {"ibkr-disconnected": [
+                (f"strat-{i}:NQ", NOW - timedelta(hours=30, minutes=i * 2))
+                for i in range(6)
+            ]},
+            min_subjects=5,
+            cluster_gap=timedelta(minutes=15),
+        )
+        incident = incidents[0]
+        return {
+            "number": number,
+            "body": cap.render_incident_marker(
+                incident.alert_type, incident.window_start
+            ),
+            "state": "CLOSED",
+            "closedAt": closed_at,
+        }
+
+    def test_closed_stale_incident_is_not_refiled_on_second_pass(self):
+        github = FakeGitHub(issues=[self._closed_incident(1900, "2026-07-27T03:00:00Z")])
+        conn = FakeConn(rows=burst_rows(count=6))
+        first = cap.run(conn, github, now=NOW, limit=10)
+        second = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(0, first.filed)
+        self.assertGreaterEqual(first.skipped_closed, 1)
+        self.assertEqual(0, second.filed)
+        self.assertGreaterEqual(second.skipped_closed, 1)
+        self.assertEqual([], github.created)
+        self.assertEqual([], github.reopened)
+
+    def test_closed_relapsed_incident_reopens_once(self):
+        github = FakeGitHub(issues=[self._closed_incident(1901, "2026-07-27T00:00:00Z")])
+        summary = cap.run(FakeConn(rows=burst_rows(count=6)), github, now=NOW, limit=10)
+        self.assertEqual(0, summary.filed)
+        self.assertEqual(1, summary.reopened)
+        self.assertEqual([1901], github.reopened)
+        self.assertEqual([], github.created)
+
+    def test_closed_incident_with_missing_closed_at_reopens(self):
+        github = FakeGitHub(issues=[self._closed_incident(1902, None)])
+        summary = cap.run(FakeConn(rows=burst_rows(count=6)), github, now=NOW, limit=10)
+        self.assertEqual(0, summary.filed)
+        self.assertEqual(1, summary.reopened)
+        self.assertEqual([1902], github.reopened)
+        self.assertEqual([], github.created)
+
     def test_absorbed_subject_with_a_repeat_alert_issue_still_gets_the_comment(self):
         """#1311 wins per key even inside a burst; the incident still carries
         the full blast radius."""
@@ -1267,6 +1314,21 @@ class ClosedIssueTests(unittest.TestCase):
         self.assertEqual(0, summary.filed)
         self.assertEqual(1, summary.reopened)
         self.assertEqual([1762], github.reopened)
+        self.assertEqual([], github.created)
+
+    def test_closed_issue_with_missing_closed_at_reopens_instead_of_filing(self):
+        last = NOW - timedelta(hours=25)
+        conn = FakeConn(rows=[fire("engine-stopped", "global", fired_at=last)])
+        github = FakeGitHub(issues=[{
+            "number": 1763,
+            "body": cap.render_marker(cap.CRITICAL_ALERT_MARKER, "engine-stopped", "global"),
+            "state": "CLOSED",
+            "closedAt": None,
+        }])
+        summary = cap.run(conn, github, now=NOW, limit=10)
+        self.assertEqual(0, summary.filed)
+        self.assertEqual(1, summary.reopened)
+        self.assertEqual([1763], github.reopened)
         self.assertEqual([], github.created)
 
 
