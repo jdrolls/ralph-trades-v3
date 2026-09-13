@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 import unittest
@@ -347,17 +348,17 @@ class DarkFollowerLivenessTests(unittest.TestCase):
             unmatched_lines[-2],
         )
 
-    def test_attribution_requires_causal_side_quantity_and_current_session(self) -> None:
-        """Same-symbol fills within the window cannot be credited or suppressed by themselves."""
-        predicate = monitor._mirror_attribution_predicate(
-            "m", "ne", session_start_param="session_start", session_end_param="settle_cutoff",
-        )
-        self.assertIn("m.side = ne.side", predicate)
-        self.assertIn("m.quantity = ne.quantity", predicate)
-        self.assertIn("ne.nt_time >= m.nt_time - :stamp_skew", predicate)
-        self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
-        self.assertIn("m.nt_time >= :session_start", predicate)
-        self.assertIn("m.nt_time <= :settle_cutoff", predicate)
+    def test_attribution_requires_side_aggregate_quantity_and_current_session(self) -> None:
+        """Same-symbol groups within the window cannot be credited by themselves."""
+        predicate = monitor._group_attribution_predicate("m", "mg")
+        self.assertIn("m.instrument = mg.instrument", predicate)
+        self.assertIn("m.side = mg.side", predicate)
+        self.assertIn("m.valid_quantity", predicate)
+        self.assertIn("mg.valid_quantity", predicate)
+        self.assertIn("m.quantity = mg.quantity", predicate)
+        self.assertIn("mg.first_nt_time >= m.first_nt_time - :stamp_skew", predicate)
+        self.assertIn("mg.last_nt_time <= m.last_nt_time + :pair_window", predicate)
+        self.assertIn("m.session_date = mg.session_date", predicate)
 
     def test_attribution_tolerates_bounded_pre_master_stamp_skew(self) -> None:
         """#1849: a real-time copy stamped BEFORE its master still pairs.
@@ -367,11 +368,17 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         one-directional ``master <= mirror`` clause misread all of them as dark
         and unattributed while the copier executed within one second.
         """
-        predicate = monitor._mirror_attribution_predicate("m", "ne")
+        predicate = monitor._group_attribution_predicate("m", "mg")
         # The window is two-sided: a bounded backward skew, not unbounded history.
-        self.assertIn("ne.nt_time >= m.nt_time - :stamp_skew", predicate)
-        self.assertIn("ne.nt_time <= m.nt_time + :pair_window", predicate)
-        self.assertNotIn("m.nt_time <= ne.nt_time", predicate)
+        self.assertIn("mg.first_nt_time >= m.first_nt_time - :stamp_skew", predicate)
+        self.assertIn("mg.last_nt_time <= m.last_nt_time + :pair_window", predicate)
+        self.assertNotIn("m.first_nt_time <= mg.first_nt_time", predicate)
+
+    def test_logical_order_key_groups_only_nonblank_order_ids(self) -> None:
+        key = monitor._logical_order_key_sql("ne")
+        self.assertIn("NULLIF(BTRIM(ne.order_id), '')", key)
+        self.assertIn("'order:' || BTRIM(ne.order_id)", key)
+        self.assertIn("'execution:' || ne.execution_id", key)
 
     def test_active_attribution_counts_only_settled_mirrors(self) -> None:
         from unittest.mock import patch
@@ -406,9 +413,13 @@ class DarkFollowerLivenessTests(unittest.TestCase):
 
         self.assertEqual(1, len(calls))
         sql, params = calls[0]
-        self.assertGreaterEqual(sql.count("ne.nt_time <= :settle_cutoff"), 4)
-        self.assertIn("m.nt_time <= :settle_cutoff", sql)
-        self.assertIn("ne.nt_time >= m.nt_time - :stamp_skew", sql)
+        self.assertGreaterEqual(sql.count("last_nt_time <= :settle_cutoff"), 4)
+        self.assertIn("SUM(ne.quantity)::bigint AS quantity", sql)
+        self.assertIn("MIN(ne.nt_time) AS first_nt_time", sql)
+        self.assertIn("MAX(ne.nt_time) AS last_nt_time", sql)
+        self.assertIn("BOOL_OR(", sql)
+        self.assertIn("AND EXISTS (", sql)
+        self.assertIn("mg.first_nt_time >= m.first_nt_time - :stamp_skew", sql)
         self.assertEqual(self.now - timedelta(seconds=300), params["settle_cutoff"])
         self.assertEqual(timedelta(seconds=60), params["stamp_skew"])
         self.assertEqual(timedelta(seconds=120), params["pair_window"])
@@ -420,10 +431,8 @@ class DarkFollowerLivenessTests(unittest.TestCase):
 
     def test_history_attribution_rejects_cross_session_near_boundary_fills(self) -> None:
         """The NY 09:30 boundary, not a symmetric lag window, defines a session."""
-        predicate = monitor._mirror_attribution_predicate("m", "ne")
-        self.assertIn("CASE WHEN (m.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
-        self.assertIn("CASE WHEN (ne.nt_time AT TIME ZONE 'America/New_York')::time >= TIME '09:30'", predicate)
-        self.assertIn("= (CASE WHEN", predicate)
+        predicate = monitor._group_attribution_predicate("m", "mg")
+        self.assertIn("m.session_date = mg.session_date", predicate)
 
     def test_coverage_history_uses_0930_session_key_for_rows_and_bounds(self) -> None:
         """A pre-open report addresses the prior 09:30 ET session consistently."""
@@ -460,7 +469,10 @@ class DarkFollowerLivenessTests(unittest.TestCase):
         self.assertIn(f"{session_key} AS session_date", sql)
         self.assertIn(f"WHERE {session_key} >= :first_date", sql)
         self.assertIn(f"AND {session_key} <= :last_date", sql)
-        self.assertIn(f"GROUP BY af.account_name, af.master_name,\n                  {session_key}", sql)
+        self.assertIn(f"{monitor._logical_order_key_sql('ne')}, {session_key}", sql)
+        self.assertIn("SUM(ne.quantity)::bigint AS quantity", sql)
+        self.assertIn("AND EXISTS (", sql)
+        self.assertIn("m.session_date = mg.session_date", sql)
         self.assertNotIn("(ne.nt_time AT TIME ZONE 'America/New_York')::date AS session_date", sql)
         self.assertEqual(datetime(2026, 7, 12, tzinfo=timezone.utc).date(), params["last_date"])
         self.assertEqual(datetime(2026, 6, 29, tzinfo=timezone.utc).date(), params["first_date"])
@@ -588,6 +600,219 @@ class DarkFollowerLivenessTests(unittest.TestCase):
     def test_load_active_followers_rejects_nonpositive_pair_window(self) -> None:
         with self.assertRaisesRegex(ValueError, "pair_window_seconds must be > 0"):
             monitor.load_active_followers(None, 90, self.now, self.session_start, pair_window_seconds=0)
+
+
+@unittest.skipUnless(
+    os.environ.get("RALPH_TEST_PG") == "docker",
+    "split-fill SQL replay requires the explicit ephemeral Postgres fixture",
+)
+class SplitFillPostgresTests(unittest.TestCase):
+    """#1887 regression replay against PostgreSQL's actual grouping semantics."""
+
+    def setUp(self) -> None:
+        from sqlalchemy import create_engine, text
+
+        url = (
+            f"postgresql+psycopg2://{os.environ['POSTGRES_USER']}:"
+            f"{os.environ['POSTGRES_PASSWORD']}@{os.environ['POSTGRES_HOST']}:"
+            f"{os.environ['POSTGRES_PORT']}/{os.environ['POSTGRES_DB']}"
+        )
+        self.engine = create_engine(url)
+        self.connection = self.engine.connect()
+        self.connection.execute(text("""
+            CREATE TEMP TABLE sim_accounts (
+                id integer PRIMARY KEY, name text NOT NULL,
+                broker_account_name text
+            );
+            CREATE TEMP TABLE prop_farm_accounts (
+                id integer PRIMARY KEY, firm text NOT NULL, account_name text,
+                sim_account_id integer, status text NOT NULL
+            );
+            CREATE TEMP TABLE nt_latest_account_snapshots (
+                account_name text PRIMARY KEY, received_at timestamptz
+            );
+            CREATE TEMP TABLE nt_executions (
+                id integer PRIMARY KEY, execution_id text NOT NULL UNIQUE,
+                order_id text, account text NOT NULL, instrument text NOT NULL,
+                side text NOT NULL, price numeric NOT NULL, quantity integer NOT NULL,
+                nt_time timestamptz NOT NULL, classification text
+            );
+            INSERT INTO sim_accounts VALUES (1887, 'SIM-ISSUE-1887', 'SIM-ISSUE-1887');
+            INSERT INTO prop_farm_accounts
+            VALUES (1887, 'bulenox', 'PA-ISSUE-1887', 1887, 'pa_active');
+            INSERT INTO nt_latest_account_snapshots
+            VALUES ('PA-ISSUE-1887', TIMESTAMPTZ '2026-09-11 15:39:00+00');
+        """))
+        self.connection.commit()
+        self.now = datetime(2026, 9, 11, 15, 40, tzinfo=timezone.utc)
+        self.session_start = monitor.session_start_for(self.now)
+
+    def tearDown(self) -> None:
+        self.connection.close()
+        self.engine.dispose()
+
+    def _load(self) -> object:
+        from unittest.mock import patch
+
+        connection = self.connection
+
+        class BoundDb:
+            def __enter__(self) -> object:
+                return connection
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        database = types.ModuleType("src.database.connection")
+        database.get_db = BoundDb
+        with patch.dict(sys.modules, {"src.database.connection": database}):
+            rows = monitor.load_active_followers(
+                "PA-ISSUE-1887", 90, self.now, self.session_start,
+                settle_seconds=300, pair_window_seconds=120, stamp_skew_seconds=60,
+            )
+        self.assertEqual(1, len(rows))
+        return rows[0]
+
+    def _history(self) -> object:
+        from unittest.mock import patch
+
+        connection = self.connection
+
+        class BoundDb:
+            def __enter__(self) -> object:
+                return connection
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        database = types.ModuleType("src.database.connection")
+        database.get_db = BoundDb
+        with patch.dict(sys.modules, {"src.database.connection": database}):
+            rows = monitor.load_coverage_history(
+                "PA-ISSUE-1887", 14, self.now,
+                pair_window_seconds=120, stamp_skew_seconds=60,
+            )
+        self.assertEqual(1, len(rows))
+        return rows[0]
+
+    def _insert_executions(self, rows: list[dict[str, object]]) -> None:
+        from sqlalchemy import text
+
+        self.connection.execute(text("""
+            INSERT INTO nt_executions
+                (id, execution_id, order_id, account, instrument, side,
+                 price, quantity, nt_time, classification)
+            VALUES
+                (:id, :execution_id, :order_id, :account, 'GC DEC26', 'Long',
+                 :price, :quantity, :nt_time, :classification)
+        """), rows)
+        self.connection.commit()
+
+    def test_two_one_lot_mirror_executions_match_one_two_lot_master_order(self) -> None:
+        """Replay the 2026-09-11 production shape named in issue #1887."""
+        self._insert_executions([
+            {"id": 1, "execution_id": "mirror-1", "order_id": "2628978850",
+             "account": "PA-ISSUE-1887", "price": 4411.1, "quantity": 1,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 24, 225000, tzinfo=timezone.utc),
+             "classification": "mirror"},
+            {"id": 2, "execution_id": "mirror-2", "order_id": "2628978850",
+             "account": "PA-ISSUE-1887", "price": 4411.2, "quantity": 1,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 24, 226000, tzinfo=timezone.utc),
+             "classification": "mirror"},
+            {"id": 3, "execution_id": "master-1", "order_id": "master-order-1",
+             "account": "SIM-ISSUE-1887", "price": 4411.1, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 26, 335619, tzinfo=timezone.utc),
+             "classification": "matched_position_backfill"},
+        ])
+        row = self._load()
+        self.assertEqual(1, row.master_matched_fills)
+        self.assertEqual(1, row.own_mirror_fills)
+        self.assertEqual(1, row.matched_mirror_fills)
+        self.assertEqual(0, row.unmatched_mirror_fills)
+        history = self._history()
+        self.assertEqual((1, 1, 1, 0), (
+            history.master_fills, history.mirror_fills,
+            history.matched_fills, history.unmatched_mirror_fills,
+        ))
+
+    def test_one_of_two_partial_copy_remains_unmatched_and_dark(self) -> None:
+        self._insert_executions([
+            {"id": 1, "execution_id": "mirror-partial", "order_id": "mirror-order-1",
+             "account": "PA-ISSUE-1887", "price": 4411.1, "quantity": 1,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 24, tzinfo=timezone.utc),
+             "classification": "mirror"},
+            {"id": 2, "execution_id": "master-full", "order_id": "master-order-1",
+             "account": "SIM-ISSUE-1887", "price": 4411.1, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 26, tzinfo=timezone.utc),
+             "classification": "matched_position_backfill"},
+        ])
+        row = self._load()
+        self.assertEqual(1, row.master_matched_fills)
+        self.assertEqual(1, row.own_mirror_fills)
+        self.assertEqual(0, row.matched_mirror_fills)
+        self.assertEqual(1, row.unmatched_mirror_fills)
+        history = self._history()
+        self.assertEqual((1, 1, 0, 1), (
+            history.master_fills, history.mirror_fills,
+            history.matched_fills, history.unmatched_mirror_fills,
+        ))
+        evaluation = monitor.evaluate_dark_followers(
+            [row], 1, self.now, self.session_start,
+        )
+        self.assertTrue(evaluation.whole_host)
+        self.assertEqual(1, evaluation.unmatched_mirror)
+
+    def test_overlapping_same_shape_master_orders_do_not_false_page(self) -> None:
+        """Preserve pre-#1887 EXISTS behavior for high-frequency scale-ins."""
+        self._insert_executions([
+            {"id": 1, "execution_id": "mirror-a", "order_id": "mirror-order-a",
+             "account": "PA-ISSUE-1887", "price": 4411.1, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 1, tzinfo=timezone.utc),
+             "classification": "mirror"},
+            {"id": 2, "execution_id": "mirror-b", "order_id": "mirror-order-b",
+             "account": "PA-ISSUE-1887", "price": 4411.2, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 31, tzinfo=timezone.utc),
+             "classification": "mirror"},
+            {"id": 3, "execution_id": "master-a", "order_id": "master-order-a",
+             "account": "SIM-ISSUE-1887", "price": 4411.1, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 26, tzinfo=timezone.utc),
+             "classification": "matched_position_backfill"},
+            {"id": 4, "execution_id": "master-b", "order_id": "master-order-b",
+             "account": "SIM-ISSUE-1887", "price": 4410.9, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 30, tzinfo=timezone.utc),
+             "classification": "matched_position_backfill"},
+        ])
+        row = self._load()
+        self.assertEqual(2, row.master_matched_fills)
+        self.assertEqual(2, row.own_mirror_fills)
+        self.assertEqual(2, row.matched_mirror_fills)
+        self.assertEqual(0, row.unmatched_mirror_fills)
+        evaluation = monitor.evaluate_dark_followers(
+            [row], 1, self.now, self.session_start,
+        )
+        self.assertFalse(evaluation.whole_host)
+        self.assertEqual(0, evaluation.findings)
+
+    def test_one_counted_partial_keeps_mixed_class_master_order_in_scope(self) -> None:
+        """An excluded-class sibling cannot erase strategy activity fail-open."""
+        self._insert_executions([
+            {"id": 1, "execution_id": "mirror-a", "order_id": "mirror-order-a",
+             "account": "PA-ISSUE-1887", "price": 4411.1, "quantity": 2,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 1, tzinfo=timezone.utc),
+             "classification": "mirror"},
+            {"id": 2, "execution_id": "master-a", "order_id": "master-order-a",
+             "account": "SIM-ISSUE-1887", "price": 4411.1, "quantity": 1,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 2, tzinfo=timezone.utc),
+             "classification": "matched_position_backfill"},
+            {"id": 3, "execution_id": "master-b", "order_id": "master-order-a",
+             "account": "SIM-ISSUE-1887", "price": 4411.1, "quantity": 1,
+             "nt_time": datetime(2026, 9, 11, 15, 30, 3, tzinfo=timezone.utc),
+             "classification": "pre_session_test"},
+        ])
+        row = self._load()
+        self.assertEqual(1, row.master_matched_fills)
+        self.assertEqual(1, row.matched_mirror_fills)
+        self.assertEqual(0, row.unmatched_mirror_fills)
 
 
 class WholeHostDedupSubjectTests(unittest.TestCase):
