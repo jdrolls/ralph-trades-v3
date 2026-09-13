@@ -73,6 +73,7 @@ SUMMARY="$(grep -E '^SUMMARY:' "$RUN_OUT" || true)"
 [[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see log)"
 ALARMS="$(grep -E '^🚨 ALARM: dark-follower-liveness' "$RUN_OUT" || true)"
 RESOLVED="$(grep -E '^✅ RESOLVED: dark-follower-liveness' "$RUN_OUT" || true)"
+STALE_SCOPE_EXITS="$(grep -E '^⚠️ STALE_SCOPE_EXIT: dark-follower-liveness' "$RUN_OUT" || true)"
 if [[ -n "$ALARMS" ]]; then
     send_telegram "🚨 <b>Dark-Follower-Liveness (#1057): CRITICAL</b>
 Connected follower copier health failed.
@@ -85,6 +86,12 @@ if [[ -n "$RESOLVED" ]]; then
 Copier dark-follower incident(s) cleared.
 <pre>$(html_escape "$RESOLVED")</pre>
 Time: ${END_TS} · Host: $(hostname)"
+fi
+if [[ -n "$STALE_SCOPE_EXITS" ]]; then
+    send_telegram "⚠️ <b>Dark-Follower-Liveness (#1888): STALE SCOPE</b>
+An open copier finding fell out of fresh evaluation because the follower snapshot is stale. It is NOT resolved; the original incident remains open until fresh data proves recovery.
+<pre>$(html_escape "$STALE_SCOPE_EXITS")</pre>
+Time: ${END_TS} · Host: $(hostname)" dark_follower_liveness WARNING
 fi
 if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Dark-follower-liveness completed (exit 0). ${SUMMARY}" >> "$LOG_FILE"

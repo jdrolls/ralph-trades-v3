@@ -715,5 +715,208 @@ class WholeHostDedupReplayTests(unittest.TestCase):
         self.assertEqual(0, reminder["suppressed_dedup"])
 
 
+class StaleScopeExitReplayTests(unittest.TestCase):
+    """#1888: stale scope is not a recovery and a fresh re-open is actionable."""
+
+    def setUp(self) -> None:
+        self.now = datetime(2026, 9, 12, 14, 0, tzinfo=timezone.utc)
+        self.open_subjects: dict[str, set[str]] = {}
+        self.recorded: list[tuple[str, str]] = []
+        self.acknowledged: list[tuple[str, str]] = []
+
+    def _dedup_helpers(self) -> tuple[object, object, object, object]:
+        def classify_fire(alert_type: str, subject_id: str, reminder_minutes: int) -> str:
+            return "suppressed" if subject_id in self.open_subjects.get(alert_type, set()) else "new"
+
+        def record_fire(alert_type: str, subject_id: str) -> None:
+            self.open_subjects.setdefault(alert_type, set()).add(subject_id)
+            self.recorded.append((alert_type, subject_id))
+
+        def list_open(alert_type: str) -> list[str]:
+            return sorted(self.open_subjects.get(alert_type, set()))
+
+        def acknowledge(alert_type: str, subject_id: str) -> None:
+            self.open_subjects.setdefault(alert_type, set()).discard(subject_id)
+            self.acknowledged.append((alert_type, subject_id))
+
+        return classify_fire, record_fire, list_open, acknowledge
+
+    def run_followers(self, when: datetime, followers: list[object]) -> dict[str, object]:
+        from unittest.mock import patch
+
+        self.now = when
+        with patch.object(monitor, "load_active_followers", lambda *a, **k: followers), \
+             patch.object(monitor, "_dedup_helpers", self._dedup_helpers):
+            _, payload = monitor.run(90, 1, 240, False, None, now_utc=when)
+        return payload
+
+    def run_at(self, when: datetime, *, fresh: bool, mirror: int = 0,
+               master: int = 2, matched: int | None = None,
+               unmatched: int = 0) -> dict[str, object]:
+        resolved_matched = mirror - unmatched if matched is None else matched
+        follower = monitor.FollowerObservation(
+            "PA-stale", "Apex", "SIM-1", fresh, master, mirror,
+            resolved_matched, unmatched,
+        )
+        return self.run_followers(when, [follower])
+
+    def test_stale_scope_exit_preserves_original_and_is_edge_deduped(self) -> None:
+        first = self.run_at(self.now, fresh=True)
+        self.assertEqual(1, first["findings"])
+        original = monitor.whole_host_subject_id(["PA-stale"])
+        self.assertIn((monitor._ALERT_TYPE, original), self.recorded)
+
+        stale = self.run_at(self.now.replace(minute=15), fresh=False)
+        self.assertEqual([], stale["resolved"])
+        self.assertEqual(1, len(stale["stale_scope_exits"]))
+        notice = stale["stale_scope_exits"][0]
+        self.assertEqual(original, notice.original_subject_id)
+        self.assertIn(original, self.open_subjects[monitor._ALERT_TYPE])
+        self.assertIn(
+            (monitor._STALE_SCOPE_ALERT_TYPE, monitor.stale_scope_subject_id(original)),
+            self.recorded,
+        )
+
+        repeated = self.run_at(self.now.replace(minute=30), fresh=False)
+        self.assertEqual([], repeated["stale_scope_exits"])
+        self.assertEqual(1, repeated["stale_scope_suppressed"])
+        self.assertEqual([], repeated["resolved"])
+
+    def test_fresh_unhealthy_reopens_and_fresh_healthy_resolves(self) -> None:
+        original = monitor.whole_host_subject_id(["PA-stale"])
+        self.run_at(self.now, fresh=True)
+        self.run_at(self.now.replace(minute=15), fresh=False)
+
+        reopened = self.run_at(self.now.replace(minute=45), fresh=True)
+        self.assertEqual(1, reopened["findings"],
+                         "first unhealthy fresh observation must re-surface")
+        self.assertEqual([], reopened["resolved"])
+        self.assertEqual([], reopened["stale_scope_exits"])
+
+        healthy = self.run_at(self.now + timedelta(minutes=60), fresh=True, mirror=1)
+        self.assertEqual([], healthy["surfaced"])
+        self.assertEqual([original], healthy["resolved"])
+        self.assertNotIn(original, self.open_subjects[monitor._ALERT_TYPE])
+        self.assertNotIn(
+            monitor.stale_scope_subject_id(original),
+            self.open_subjects[monitor._STALE_SCOPE_ALERT_TYPE],
+        )
+
+    def test_account_findings_survive_stale_scope_and_reopen(self) -> None:
+        """Both account-level finding families must get the same stale proof."""
+        for finding_kind, unhealthy, healthy, prefix in (
+            (
+                "coverage",
+                {"master": 8, "mirror": 4, "matched": 4, "unmatched": 0},
+                {"master": 8, "mirror": 8, "matched": 8, "unmatched": 0},
+                "coverage:",
+            ),
+            (
+                "unmatched",
+                {"master": 8, "mirror": 9, "matched": 8, "unmatched": 1},
+                {"master": 8, "mirror": 8, "matched": 8, "unmatched": 0},
+                "unmatched:",
+            ),
+        ):
+            with self.subTest(finding_kind=finding_kind):
+                self.open_subjects = {}
+                self.recorded = []
+                self.acknowledged = []
+                first = self.run_at(self.now, fresh=True, **unhealthy)
+                self.assertEqual(1, first["findings"])
+                original = f"{prefix}PA-stale"
+
+                stale = self.run_at(self.now.replace(minute=15), fresh=False, **unhealthy)
+                self.assertEqual([], stale["resolved"])
+                self.assertEqual(1, len(stale["stale_scope_exits"]))
+                self.assertEqual(original, stale["stale_scope_exits"][0].original_subject_id)
+                self.assertEqual(("PA-stale",), stale["stale_scope_exits"][0].account_names)
+
+                reopened = self.run_at(self.now.replace(minute=45), fresh=True, **unhealthy)
+                self.assertEqual(1, reopened["findings"])
+                self.assertEqual([], reopened["resolved"])
+
+                healthy_result = self.run_at(
+                    self.now + timedelta(minutes=15), fresh=True, **healthy,
+                )
+                self.assertEqual([], healthy_result["surfaced"])
+                self.assertEqual([original], healthy_result["resolved"])
+
+    def test_mixed_whole_host_notice_names_only_stale_members(self) -> None:
+        first_followers = [
+            monitor.FollowerObservation("PA-stale", "Apex", "SIM-1", True, 2, 0, 0, 0),
+            monitor.FollowerObservation("PA-fresh", "Apex", "SIM-1", True, 2, 0, 0, 0),
+        ]
+        original = monitor.whole_host_subject_id(["PA-fresh", "PA-stale"])
+        first = self.run_followers(self.now, first_followers)
+        self.assertEqual(1, first["findings"])
+
+        mixed = self.run_followers(self.now.replace(minute=15), [
+            monitor.FollowerObservation("PA-stale", "Apex", "SIM-1", False, 2, 0, 0, 0),
+            monitor.FollowerObservation("PA-fresh", "Apex", "SIM-1", True, 2, 1, 1, 0),
+        ])
+        self.assertEqual([], mixed["resolved"])
+        self.assertEqual(1, len(mixed["stale_scope_exits"]))
+        notice = mixed["stale_scope_exits"][0]
+        self.assertEqual(original, notice.original_subject_id)
+        self.assertEqual(("PA-stale",), notice.account_names)
+        self.assertIn(original, self.open_subjects[monitor._ALERT_TYPE])
+
+    def test_legacy_whole_host_subject_closes_only_after_full_fleet_is_fresh(self) -> None:
+        """A pre-#1502 bare subject must not leak forever after stale scope."""
+        legacy = monitor._WHOLE_HOST_SUBJECT_PREFIX
+        self.open_subjects[monitor._ALERT_TYPE] = {legacy}
+
+        stale = self.run_at(self.now, fresh=False)
+        self.assertEqual([], stale["resolved"])
+        self.assertIn(legacy, self.open_subjects[monitor._ALERT_TYPE])
+        self.assertEqual(legacy, stale["stale_scope_exits"][0].original_subject_id)
+
+        healthy = self.run_at(self.now + timedelta(minutes=15), fresh=True, mirror=1)
+        self.assertEqual([legacy], healthy["resolved"])
+        self.assertNotIn(legacy, self.open_subjects[monitor._ALERT_TYPE])
+        self.assertNotIn(
+            monitor.stale_scope_subject_id(legacy),
+            self.open_subjects[monitor._STALE_SCOPE_ALERT_TYPE],
+        )
+
+    def test_targeted_run_does_not_resolve_unobserved_subject(self) -> None:
+        """The account-name diagnostic cannot mutate an unrelated lifecycle."""
+        from unittest.mock import patch
+
+        unrelated = "coverage:PA-other"
+        self.open_subjects[monitor._ALERT_TYPE] = {unrelated}
+        follower = monitor.FollowerObservation(
+            "PA-target", "Apex", "SIM-1", True, 2, 1, 1, 0,
+        )
+        with patch.object(monitor, "load_active_followers", lambda *a, **k: [follower]), \
+             patch.object(monitor, "_dedup_helpers", self._dedup_helpers):
+            _, payload = monitor.run(
+                90, 1, 240, False, "PA-target", now_utc=self.now,
+            )
+
+        self.assertEqual([], payload["resolved"])
+        self.assertIn(unrelated, self.open_subjects[monitor._ALERT_TYPE])
+
+    def test_stale_scope_notice_rendering_is_distinct_from_resolved(self) -> None:
+        original = monitor.whole_host_subject_id(["PA-stale"])
+        notice = monitor.StaleScopeExit(
+            monitor.stale_scope_subject_id(original), original, ("PA-stale",),
+        )
+        payload = {
+            "followers_checked": 1, "findings": 0, "ok": 0, "errors": 0,
+            "skipped_stale": 1, "whole_host": False, "partial_coverage": 0,
+            "unmatched_mirror": 0, "coverage_floor": 0.95, "pair_window_seconds": 120,
+            "stamp_skew_seconds": 60, "suppressed_dedup": 0,
+            "stale_scope_suppressed": 0,
+            "session_start": self.now.isoformat(), "surfaced": [], "resolved": [],
+            "stale_scope_exits": [notice],
+        }
+        lines = monitor._output_lines(payload, False)
+        self.assertTrue(lines[0].startswith("⚠️ STALE_SCOPE_EXIT:"))
+        self.assertNotIn("✅ RESOLVED", lines[0])
+        self.assertIn("stale_scope_exits=1", lines[-1])
+
+
 if __name__ == "__main__":
     unittest.main()
