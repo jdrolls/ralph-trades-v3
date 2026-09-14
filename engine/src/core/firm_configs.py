@@ -74,7 +74,7 @@ from src.utils.trading_calendar import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 10
+CURRENT_SCORE_VERSION = 11
 # #1899 is the first producer epoch that publishes corrected execution/cash
 # economics.  Keep the identity explicit: consumers must not compare a legacy
 # proxy score with a corrected lifecycle result merely because both are numeric.
