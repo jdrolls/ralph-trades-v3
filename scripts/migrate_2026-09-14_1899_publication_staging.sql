@@ -98,6 +98,8 @@ DECLARE
     eval_firm TEXT;
     eval_account_size INTEGER;
     eval_objective TEXT;
+    eval_mode TEXT;
+    declared_winner_mode TEXT;
     eval_evaluated_at TIMESTAMPTZ;
     eval_available_at TIMESTAMPTZ;
     old_payload JSONB;
@@ -119,8 +121,10 @@ BEGIN
     END IF;
     IF TG_OP <> 'DELETE' AND NEW.economic_evaluation_id IS NOT NULL THEN
         SELECT epoch_id, winner_id, firm, account_size, objective_identity,
+               optimization_mode,
                evaluated_at, available_at
           INTO eval_epoch, eval_winner, eval_firm, eval_account_size, eval_objective,
+               eval_mode,
                eval_evaluated_at, eval_available_at
           FROM public.winner_economic_evaluations
          WHERE id = NEW.economic_evaluation_id;
@@ -132,6 +136,12 @@ BEGIN
            OR NEW.economic_evaluated_at IS DISTINCT FROM eval_evaluated_at
            OR NEW.economic_available_at IS DISTINCT FROM eval_available_at THEN
             RAISE EXCEPTION '#1899 epoch result evaluation identity/timestamps do not match' USING ERRCODE = '23514';
+        END IF;
+        SELECT winner_mode INTO declared_winner_mode
+          FROM public.winners
+         WHERE id = NEW.winner_id;
+        IF NOT FOUND OR eval_mode IS DISTINCT FROM declared_winner_mode THEN
+            RAISE EXCEPTION '#1899 epoch result evaluation mode does not match winner mode' USING ERRCODE = '23514';
         END IF;
     END IF;
     IF TG_OP <> 'DELETE' AND NEW.economic_publication_status = 'published' AND (
@@ -328,12 +338,14 @@ SELECT s.*,
   FROM public.winner_firm_score_epoch_results s
   JOIN public.economic_active_model_epoch e ON e.id = s.economic_epoch_id
   JOIN public.winner_economic_evaluations ev ON ev.id = s.economic_evaluation_id
+  JOIN public.winners w ON w.id = s.winner_id
  WHERE s.economic_publication_status = 'published'
    AND e.objective_identity = 'firm-score:eval-pass-plus-pa-net-cash:v1'
    AND e.model_version = 'firm-economic-evaluation-v2'
    AND e.cost_model_version = 'round-trip-cost/v2'
    AND e.fill_model_version = 'explicit-baseline-fill/v3'
    AND e.rule_version = 'firm-simulation-v3-declared-equity-path'
+   AND ev.optimization_mode = w.winner_mode
    AND s.economic_evaluation_id IS NOT NULL
    AND s.economic_objective_identity IS NOT NULL
    AND s.economic_provenance IS NOT NULL

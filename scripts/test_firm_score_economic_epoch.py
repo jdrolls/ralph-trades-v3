@@ -143,6 +143,22 @@ def test_unsupported_lifecycle_is_not_published_as_zero_evidence():
     assert db.calls == []
 
 
+def test_failure_retry_key_is_stable_when_error_detail_changes():
+    db = _DB()
+    worker.record_economic_failure(
+        db, "winner-1", "tradeify", 50000, "transient timeout after 10s",
+        optimization_mode="pa",
+    )
+    first = db.calls[-1][1]
+    worker.record_economic_failure(
+        db, "winner-1", "tradeify", 50000, "transient timeout after 30s",
+        optimization_mode="pa",
+    )
+    second = db.calls[-1][1]
+    assert first["attempt_key"] == second["attempt_key"]
+    assert first["reason"] != second["reason"]
+
+
 def test_missing_dataset_identity_or_complete_distribution_fails_closed(monkeypatch):
     monkeypatch.setenv("RALPH_CODE_REVISION", "abc123")
     execution = {

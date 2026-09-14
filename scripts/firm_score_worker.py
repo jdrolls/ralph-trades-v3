@@ -622,7 +622,11 @@ def record_economic_failure(
     )
     status = "deferred" if any(marker in reason.lower() for marker in deferred_markers) else "error"
     mode = optimization_mode if optimization_mode in {"eval", "pa"} else None
-    attempt_key = f"{winner_id}:{firm}:{int(account_size)}:{hashlib.sha256(reason.encode()).hexdigest()[:16]}"
+    # The retry identity describes the logical candidate, not the mutable error
+    # wording.  Status remains part of the database uniqueness key, so a
+    # deferred candidate may later record one error state without accumulating
+    # a new row every time an exception message changes.
+    attempt_key = f"{winner_id}:{firm}:{int(account_size)}:{mode or 'unknown'}"
     provenance = {
         "producer": "scripts/firm_score_worker.py",
         "objective_identity": objective_identity,

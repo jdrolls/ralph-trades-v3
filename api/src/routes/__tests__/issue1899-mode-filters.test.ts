@@ -29,4 +29,14 @@ describe('#1899 discovery objective mode boundaries', () => {
       /optimization_mode\s+IS\s+NULL\s+OR\s+optimization_mode\s+NOT\s+IN\s*\(\s*'eval'\s*,\s*'pa'\s*\)/i,
     );
   });
+
+  test('winner-backed run consumers bind source mode explicitly', () => {
+    for (const file of ['leaderboard.ts', 'winners.ts', 'prop-farm.ts']) {
+      const blocks = runsSqlBlocks(file);
+      expect(blocks.length).toBeGreaterThan(0);
+      for (const block of blocks) {
+        expect(block).toMatch(/optimization_mode\s*=\s*/i);
+      }
+    }
+  });
 });

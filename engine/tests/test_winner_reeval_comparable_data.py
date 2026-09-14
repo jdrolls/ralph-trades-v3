@@ -268,6 +268,11 @@ class _WinnerRow:
         self.optimization_mode = "eval"
         self.provenance = {
             "mode": "eval",
+            "objective_identity": "test-objective",
+            "objective_settings": {
+                "apex_account_size": 50_000,
+                "apex_drawdown_type": "eod",
+            },
             "versions": {
                 "economics_epoch": "corrected-cash-economics-v1",
                 "cost_model_version": "round-trip-cost/v2",
@@ -348,6 +353,9 @@ def _thin_current():
         "apex_score": 10.0, "p1_pass_rate": 0.1, "p2_pass_rate": 0.1,
         "p3_pass_rate": 0.1, "data_days": 5,
         "winner_mode": "eval",
+        "objective_identity": "test-objective",
+        "apex_account_size": 50_000,
+        "apex_drawdown_type": "eod",
         "economics_epoch": "corrected-cash-economics-v1",
         "cost_model_version": "round-trip-cost/v2",
         "fill_model_version": FILL_MODEL_VERSION,
@@ -378,6 +386,11 @@ def test_epoch_mismatch_suppresses_every_comparison():
     current = _thin_current()
     original = {
         "mode": "eval",
+        "objective_identity": "test-objective",
+        "objective_settings": {
+            "apex_account_size": 50_000,
+            "apex_drawdown_type": "eod",
+        },
         "versions": {
             "economics_epoch": "legacy-v5",
             "cost_model_version": current["cost_model_version"],
@@ -385,7 +398,9 @@ def test_epoch_mismatch_suppresses_every_comparison():
             "lifecycle_model_version": current["lifecycle_model_version"],
         }
     }
-    comparable, reason = wr.economic_epochs_comparable(original, current, "eval")
+    comparable, reason = wr.economic_epochs_comparable(
+        original, current, "eval", "test-objective"
+    )
     assert comparable is False
     assert "economics_epoch" in reason
 
@@ -395,6 +410,28 @@ def test_missing_epoch_is_not_treated_as_legacy_compatible():
     comparable, reason = wr.economic_epochs_comparable({}, current, "eval")
     assert comparable is False
     assert "original provenance is missing" in reason
+
+
+def test_objective_identity_mismatch_suppresses_comparison():
+    current = _thin_current()
+    original = _WinnerRow(original_window_days=366).provenance
+    current["objective_identity"] = "different-objective"
+    comparable, reason = wr.economic_epochs_comparable(
+        original, current, "eval", "test-objective"
+    )
+    assert comparable is False
+    assert "objective identity mismatch" in reason
+
+
+def test_account_contract_mismatch_suppresses_comparison():
+    current = _thin_current()
+    original = _WinnerRow(original_window_days=366).provenance
+    current["apex_account_size"] = 100_000
+    comparable, reason = wr.economic_epochs_comparable(
+        original, current, "eval", "test-objective"
+    )
+    assert comparable is False
+    assert "apex_account_size" in reason
 
 
 def test_reeval_thin_window_suppresses_would_be_degradation(monkeypatch):

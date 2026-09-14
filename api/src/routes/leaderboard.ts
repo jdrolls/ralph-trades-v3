@@ -251,7 +251,7 @@ router.get('/api/leaderboard', async (c) => {
           ${profitColumn} as period_profit,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
         ${verdictFilter}
@@ -308,7 +308,7 @@ router.get('/api/leaderboard', async (c) => {
           ) as trades_per_day,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
         ${verdictFilter}
@@ -601,7 +601,7 @@ router.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c
         r.profit_factor,
         r.max_drawdown
       FROM winners w
-      JOIN runs r ON r.id = w.run_id
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
         AND COALESCE(w.base_timeframe, extract_timeframe(w.parameters), '1m') = ${timeframe}
@@ -696,7 +696,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
           END AS uncapped_risk_adjusted,
           CASE WHEN w.fresh_net_profit < 0 OR w.fresh_profit_factor < 1.0 THEN 1 ELSE 0 END AS loser_tier
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE w.winner_mode = ${winnerMode}
           AND w.status IN ('discovered', 'validated')
           -- Fail closed: only current, persisted floor passes may define a deployable category.
@@ -867,7 +867,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         wfs.contract_compatible,
         (wfs.winner_id IS NOT NULL) AS has_firm_score_row
       FROM winners w
-      JOIN runs r ON r.id = w.run_id
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
       LEFT JOIN winner_firm_scores_current wfs
         ON wfs.winner_id = w.id
        AND wfs.firm = ${firm}

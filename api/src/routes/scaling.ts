@@ -173,6 +173,7 @@ router.get('/api/scaling/scenarios', async (c) => {
            COUNT(*) AS scored_count
     FROM winner_firm_scores_current
     WHERE eval_score >= 80
+      AND economic_optimization_mode = 'eval'
       AND error_message IS NULL
       AND eval_avg_days IS NOT NULL
       AND eval_avg_days > 0
@@ -234,6 +235,7 @@ router.get('/api/scaling/optimize', async (c) => {
            ROUND(AVG(eval_avg_days)::numeric, 1) AS avg_days
     FROM winner_firm_scores_current
     WHERE eval_score >= 80
+      AND economic_optimization_mode = 'eval'
       AND error_message IS NULL
       AND eval_avg_days IS NOT NULL
       AND eval_avg_days > 0

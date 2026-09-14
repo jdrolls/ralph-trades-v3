@@ -407,7 +407,12 @@ def _provenance_versions(provenance) -> dict:
     return dict(versions) if isinstance(versions, dict) else {}
 
 
-def economic_epochs_comparable(original_provenance, current: dict, original_mode: str) -> tuple[bool, str]:
+def economic_epochs_comparable(
+    original_provenance,
+    current: dict,
+    original_mode: str,
+    original_objective_identity: str | None = None,
+) -> tuple[bool, str]:
     """Check the strict epoch/mode fence used by degradation and kill paths."""
     if not isinstance(original_provenance, dict) or not original_provenance:
         return False, "economic_epoch_incomparable: original provenance is missing"
@@ -417,6 +422,18 @@ def economic_epochs_comparable(original_provenance, current: dict, original_mode
             "economic_epoch_incomparable: original provenance mode does not "
             f"match winner mode ({original_provenance.get('mode')!r} != {original_mode!r})"
         )
+    provenance_objective = original_provenance.get("objective_identity")
+    current_objective = current.get("objective_identity")
+    if not original_objective_identity or not provenance_objective or not current_objective:
+        return False, "economic_epoch_incomparable: objective identity is missing"
+    if len({original_objective_identity, provenance_objective, current_objective}) != 1:
+        return False, "economic_epoch_incomparable: objective identity mismatch"
+    original_settings = original_provenance.get("objective_settings")
+    if not isinstance(original_settings, dict):
+        return False, "economic_epoch_incomparable: objective settings are missing"
+    for field in ("apex_account_size", "apex_drawdown_type"):
+        if original_settings.get(field) != current.get(field):
+            return False, f"economic_epoch_incomparable: mismatched {field}"
     current_values = {field: current.get(field) for field in ECONOMIC_EPOCH_FIELDS}
     original_values = {field: original_versions.get(field) for field in ECONOMIC_EPOCH_FIELDS}
     if original_mode not in {"eval", "pa"}:
@@ -503,6 +520,7 @@ def run_reeval_backtest(
     loader = loader or DataLoader()
     params = dict(params or {})
     winner_mode = params.pop("_reeval_winner_mode", None)
+    reeval_objective_identity = params.pop("_reeval_objective_identity", None)
     if winner_mode not in {"eval", "pa"}:
         return {"error": f"winner_mode must be explicitly eval or pa, got {winner_mode!r}"}
     try:
@@ -589,6 +607,9 @@ def run_reeval_backtest(
             "data_days": data_days,
             "backtest_execution_contract": bt.execution_assumptions,
             "winner_mode": winner_mode,
+            "objective_identity": reeval_objective_identity,
+            "apex_account_size": account_size,
+            "apex_drawdown_type": drawdown_type,
             "economics_epoch": ECONOMICS_EPOCH,
             "cost_model_version": COST_MODEL_VERSION,
             "fill_model_version": FILL_MODEL_VERSION,
@@ -673,6 +694,9 @@ def run_reeval_backtest(
         "data_days": data_days,
         "backtest_execution_contract": bt.execution_assumptions,
         "winner_mode": winner_mode,
+        "objective_identity": reeval_objective_identity,
+        "apex_account_size": account_size,
+        "apex_drawdown_type": drawdown_type,
         "economics_epoch": ECONOMICS_EPOCH,
         "cost_model_version": COST_MODEL_VERSION,
         "fill_model_version": FILL_MODEL_VERSION,
@@ -758,6 +782,7 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     reeval_params.update(
         {
             "_reeval_winner_mode": winner_mode,
+            "_reeval_objective_identity": getattr(winner, "objective_identity", None),
             "_reeval_account_size": getattr(settings, "ralph_apex_account_size", 50000),
             "_reeval_drawdown_type": getattr(settings, "ralph_apex_drawdown_type", "eod"),
         }
@@ -788,7 +813,10 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     # component until both sides carry a comparable typed version.
     original_provenance = getattr(winner, "provenance", None)
     epochs_match, epoch_reason = economic_epochs_comparable(
-        original_provenance, current, winner_mode
+        original_provenance,
+        current,
+        winner_mode,
+        getattr(winner, "objective_identity", None),
     )
     if epochs_match:
         comparison_original = dict(original)

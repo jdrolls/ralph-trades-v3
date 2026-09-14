@@ -543,7 +543,7 @@ router.get('/api/prop-farm/candidates', async (c) => {
                ELSE 'scored'
              END as firm_score_status
       FROM winners w
-      JOIN runs r ON r.id = w.run_id
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
       LEFT JOIN winner_firm_scores_current wfs
         ON wfs.winner_id = w.id
        AND wfs.firm = ${firm}
@@ -566,7 +566,7 @@ router.get('/api/prop-farm/candidates', async (c) => {
            r.base_timeframe, r.contract_size,
            r.net_profit, r.max_drawdown, r.win_rate, r.profit_factor
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE w.status IN ('discovered', 'validated')
       AND w.apex_pass_rate >= 0.70
       AND w.fresh_score_at >= NOW() - INTERVAL '14 days'

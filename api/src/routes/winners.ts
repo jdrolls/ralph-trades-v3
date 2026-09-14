@@ -66,7 +66,7 @@ router.get('/api/export/report/:id', async (c) => {
       r.apex_potential_score,
       r.raw_results
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE w.id = ${id}
   `;
   
@@ -160,7 +160,7 @@ router.get('/api/export/ninjascript/:id', async (c) => {
       r.parameters,
       st.parameter_schema
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     JOIN strategy_types st ON st.id = w.strategy_type_id
     WHERE w.id = ${id}
   `;
@@ -197,7 +197,7 @@ router.get('/api/export/trades/:id', async (c) => {
   
   // Get the winner's run_id and name
   const winners = await sql`
-    SELECT w.run_id, w.name, w.id
+    SELECT w.run_id, w.name, w.id, w.winner_mode
     FROM winners w
     WHERE w.id = ${id}
   `;
@@ -244,6 +244,7 @@ router.get('/api/export/trades/:id', async (c) => {
       FROM runs r
       LEFT JOIN run_trade_artifacts rta ON rta.run_id = r.id
       WHERE r.id = ${runId}
+        AND r.optimization_mode = ${winner.winner_mode}
     `;
 
     if (runs.length > 0) {
@@ -737,7 +738,7 @@ router.get('/api/winners', async (c) => {
            COALESCE(w.base_timeframe, '1m') as base_timeframe,
            COALESCE(w.required_timeframes, ARRAY['1m']) as required_timeframes
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
   `;
 
   if (status) {
@@ -811,7 +812,7 @@ router.get('/api/winners/:id', async (c) => {
            ELSE NULL END AS sl_ticks,
       slf.min_sl_ticks
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     LEFT JOIN regimes reg ON reg.id = r.regime_id
     LEFT JOIN strategy_types st ON st.id = w.strategy_type_id
     LEFT JOIN instruments i ON i.id = w.instrument_id
@@ -881,7 +882,7 @@ async function getApexWinners(phase: number) {
   const rows = await sql`
     SELECT w.*, r.raw_results 
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE w.apex_phase = ${phase} AND w.apex_pass_rate >= 0.30
       AND w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
     ORDER BY w.apex_pass_rate DESC
@@ -986,6 +987,9 @@ router.get('/api/winners/:id/refinement', async (c) => {
     WHERE r.refinement_parent_id = (
       SELECT run_id FROM winners WHERE id = ${id}
     )
+      AND r.optimization_mode = (
+        SELECT winner_mode FROM winners WHERE id = ${id}
+      )
     ORDER BY r.optimization_score DESC
     LIMIT 50
   `;
@@ -1036,7 +1040,7 @@ router.get('/api/winners/:id/firm-scores', async (c) => {
            r.contract_size
     FROM winner_firm_scores_current wfs
     JOIN winners w ON w.id = wfs.winner_id
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE wfs.winner_id = ${id}
       AND r.optimization_mode = w.winner_mode
       AND wfs.economic_optimization_mode = w.winner_mode
@@ -1159,7 +1163,7 @@ router.get('/api/winners/:id/best-firm', async (c) => {
            r.apex_phase1_avg_days,
            r.contract_size, w.winner_mode
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE w.id = ${id}
   `;
   if (winnerRows.length === 0) {

@@ -38,6 +38,7 @@ _CANDIDATES_CTE = """
           AND wfs.contract_compatible = true
           AND wfs.error_message IS NULL
           AND w.winner_mode = 'pa'
+          AND wfs.economic_optimization_mode = w.winner_mode
           AND wfs.score_version >= 6
           AND COALESCE(wfs.pa_survival_rate, 0.0) >= :min_survival
           AND (:account_size IS NULL OR wfs.account_size = :account_size)

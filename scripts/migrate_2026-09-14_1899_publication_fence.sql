@@ -456,6 +456,8 @@ DECLARE
     eval_firm TEXT;
     eval_account_size INTEGER;
     eval_objective TEXT;
+    eval_mode TEXT;
+    declared_winner_mode TEXT;
     eval_evaluated_at TIMESTAMPTZ;
     eval_available_at TIMESTAMPTZ;
     old_payload JSONB;
@@ -486,8 +488,10 @@ BEGIN
     END IF;
     IF NEW.economic_evaluation_id IS NOT NULL THEN
         SELECT epoch_id, winner_id, firm, account_size, objective_identity,
+               optimization_mode,
                evaluated_at, available_at
           INTO eval_epoch, eval_winner, eval_firm, eval_account_size, eval_objective,
+               eval_mode,
                eval_evaluated_at, eval_available_at
           FROM public.winner_economic_evaluations
          WHERE id = NEW.economic_evaluation_id;
@@ -499,6 +503,12 @@ BEGIN
         END IF;
         IF eval_objective IS DISTINCT FROM NEW.economic_objective_identity THEN
             RAISE EXCEPTION '#1899 score objective identity does not match its evaluation' USING ERRCODE = '23514';
+        END IF;
+        SELECT winner_mode INTO declared_winner_mode
+          FROM public.winners
+         WHERE id = NEW.winner_id;
+        IF NOT FOUND OR eval_mode IS DISTINCT FROM declared_winner_mode THEN
+            RAISE EXCEPTION '#1899 score evaluation mode does not match winner mode' USING ERRCODE = '23514';
         END IF;
         IF NEW.economic_evaluated_at IS DISTINCT FROM eval_evaluated_at
            OR NEW.economic_available_at IS DISTINCT FROM eval_available_at THEN
@@ -540,7 +550,9 @@ SELECT wfs.*,
   FROM public.winner_firm_scores wfs
   JOIN public.economic_active_model_epoch e ON e.id = wfs.economic_epoch_id
   JOIN public.winner_economic_evaluations ev ON ev.id = wfs.economic_evaluation_id
+  JOIN public.winners w ON w.id = wfs.winner_id
  WHERE wfs.economic_publication_status = 'published'
+   AND ev.optimization_mode = w.winner_mode
    AND wfs.economic_evaluation_id IS NOT NULL
    AND wfs.economic_objective_identity IS NOT NULL
    AND wfs.economic_provenance IS NOT NULL
