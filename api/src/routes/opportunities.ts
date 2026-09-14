@@ -225,8 +225,8 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
              recent.computed_at AS recent_computed_at,
              recent.recent_data_days, recent.recent_net_profit,
              recent.recent_total_trades,
-             similar.outcome_groups AS similar_outcome_groups,
-             similar.failure_groups AS similar_failure_groups,
+             similar_evidence.outcome_groups AS similar_outcome_groups,
+             similar_evidence.failure_groups AS similar_failure_groups,
              target.archetype_key, target.key_schema_version,
              target.execution_fingerprint, target.fingerprint_schema_version,
              target.strategy_type_id AS target_strategy_type_id,
@@ -275,7 +275,7 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
           ORDER BY COALESCE(r2.trial_identity, r2.parameter_hash, w2.id::text),
                    wsh2.computed_at DESC, wsh2.id DESC
         ) cohort
-      ) similar ON TRUE
+      ) similar_evidence ON TRUE
       LEFT JOIN LATERAL (
         SELECT t.archetype_key, t.key_schema_version, t.execution_fingerprint,
                t.fingerprint_schema_version, t.strategy_type_id, t.instrument_id,
