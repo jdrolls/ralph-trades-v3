@@ -106,7 +106,11 @@ def main() -> int:
             entry_offset_bars=entry_offset,
         )
         evaluation = evaluate_strategy_v5(
-            trades, symbol, evaluated_bars=data, account_size=50000
+            trades,
+            symbol,
+            evaluated_bars=data,
+            account_size=50000,
+            expected_equity_path_contract=backtester.equity_path_contract,
         )
         output["scenarios"][name] = {
             "trades": len(trades),

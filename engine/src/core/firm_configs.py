@@ -74,13 +74,13 @@ from src.utils.trading_calendar import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 9
+CURRENT_SCORE_VERSION = 10
 # #1899 is the first producer epoch that publishes corrected execution/cash
 # economics.  Keep the identity explicit: consumers must not compare a legacy
 # proxy score with a corrected lifecycle result merely because both are numeric.
-FIRM_SCORE_EPOCH = "firm-score-corrected-economics-v1"
-FIRM_ECONOMIC_EVALUATION_VERSION = "firm-economic-evaluation-v1"
-FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v2-corrected-economics"
+FIRM_SCORE_EPOCH = "firm-score-corrected-economics-v2"
+FIRM_ECONOMIC_EVALUATION_VERSION = "firm-economic-evaluation-v2"
+FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v3-declared-equity-path"
 
 # A firm name and account size do not identify payout rules.  These are the
 # only product/program identities for which this repository currently has a
@@ -1053,11 +1053,17 @@ def _check_eval_consistency(
     return adjusted
 
 
+def _equity_path_contract_from_backtester(bt) -> dict[str, str]:
+    """Return the independent identity expected on paths emitted by ``bt``."""
+    return dict(bt.equity_path_contract)
+
+
 def run_eval_sim_firm(
     trades_df: pd.DataFrame,
     instrument: str,
     firm_config: FirmConfig,
     lookback_days: int = 90,
+    expected_equity_path_contract: Optional[Mapping[str, str]] = None,
 ) -> dict:
     """Run eval simulation with firm-specific rules.
 
@@ -1112,7 +1118,9 @@ def run_eval_sim_firm(
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
     transaction_costs = _transaction_costs_for_eval(sim_data)
-    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(
+        sim_data, expected_equity_path_contract
+    )
     if not paths_verified or transaction_costs is None:
         return {
             "pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False,
@@ -1176,6 +1184,7 @@ def run_pa_sim_firm(
     lookback_days: int = 90,
     lifecycle_contract: Optional[PALifecycleContract] = None,
     lifecycle_strategy_identity: Optional[str] = None,
+    expected_equity_path_contract: Optional[Mapping[str, str]] = None,
 ) -> dict:
     """Run PA simulation with firm-specific rules.
 
@@ -1262,7 +1271,9 @@ def run_pa_sim_firm(
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
     transaction_costs = _transaction_costs_for_eval(sim_data)
-    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(
+        sim_data, expected_equity_path_contract
+    )
     if not paths_verified or transaction_costs is None:
         return {
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
@@ -1615,15 +1626,19 @@ def score_winner_for_firm(
         except (TypeError, ValueError) as error:
             return {"error": f"Contract scaling: {error}"}
 
+    expected_equity_path_contract = _equity_path_contract_from_backtester(bt)
+
     # Run firm-specific eval simulation
     eval_result = run_eval_sim_firm(
         trades_df, instrument_id, firm_config, lookback_days=90,
+        expected_equity_path_contract=expected_equity_path_contract,
     )
 
     # Run firm-specific PA simulation
     pa_kwargs = {
         "strategy_contracts": contract_size,
         "lookback_days": 90,
+        "expected_equity_path_contract": expected_equity_path_contract,
     }
     if lifecycle_contract is not None:
         pa_kwargs.update({
@@ -1924,6 +1939,8 @@ def score_winner_all_firms_batched(
                 results[pair] = {"error": f"Contract scaling: {error}"}
             return results
 
+    expected_equity_path_contract = _equity_path_contract_from_backtester(bt)
+
     # Market-edge metrics are calendar-dependent. Keep the selected session
     # calendar in the cache key so future firm/product calendars cannot reuse
     # a result computed under a different session boundary.
@@ -1987,10 +2004,17 @@ def score_winner_all_firms_batched(
                     session_calendar_id=firm_config.session_calendar_id,
                 )
                 market_edges_by_account_size[market_edge_key] = market_edge
-            eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
+            eval_result = run_eval_sim_firm(
+                trades_df,
+                instrument_id,
+                firm_config,
+                lookback_days=90,
+                expected_equity_path_contract=expected_equity_path_contract,
+            )
             pa_kwargs = {
                 "strategy_contracts": contract_size,
                 "lookback_days": 90,
+                "expected_equity_path_contract": expected_equity_path_contract,
             }
             if lifecycle_contract is not None:
                 pa_kwargs.update({

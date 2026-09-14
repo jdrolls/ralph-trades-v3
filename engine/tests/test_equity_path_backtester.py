@@ -15,6 +15,7 @@ from src.backtest.vectorized import (
     run_backtest_equity_path_numba,
     run_backtest_numba,
 )
+from src.core.apex import evaluate_strategy_v5
 
 
 def _arrays(
@@ -212,5 +213,76 @@ def test_primary_and_legacy_share_utc_gap_path_contract():
         assert primary.iloc[0][column] == pytest.approx(legacy.iloc[0][column])
     np.testing.assert_allclose(primary.iloc[0]["EquityPath"], legacy.iloc[0]["EquityPath"])
     assert primary.iloc[0]["EquityPath"][-1] == pytest.approx(primary.iloc[0]["Profit"])
-    assert primary.iloc[0]["EquityPathVersion"] == legacy.iloc[0]["EquityPathVersion"] == 1
+    assert primary.iloc[0]["EquityPathVersion"] == legacy.iloc[0]["EquityPathVersion"] == 2
+    assert primary.iloc[0]["EquityPathAmbiguityPolicy"] == "stop_first"
+    assert legacy.iloc[0]["EquityPathAmbiguityPolicy"] == "stop_first"
     assert not primary.iloc[0]["EquityPathAmbiguous"]
+
+
+def test_primary_dataframe_declares_conservative_dual_touch_policy():
+    data = _frame(
+        [100.0, 100.0, 100.0, 100.0],
+        [100.0, 100.0, 106.0, 100.0],
+        [100.0, 100.0, 94.0, 100.0],
+        [100.0, 100.0, 100.0, 100.0],
+    )
+    backtester = VectorizedBacktester({
+        "symbol": "NQ",
+        "tick_size": 1.0,
+        "point_value": 1.0,
+        "fee": 1.0,
+        "slippage_eta": 0.0,
+    })
+
+    trades = backtester.run(data, _signals(data.index), 5, 5)
+
+    assert len(trades) == 1
+    assert bool(trades.iloc[0]["EquityPathAmbiguous"])
+    assert trades.iloc[0]["EquityPathAmbiguityPolicy"] == "stop_first"
+    assert trades.iloc[0]["EquityPathVersion"] == 2
+    assert trades.iloc[0]["FillModelVersion"] == backtester.fill_model.version
+    assert trades.iloc[0]["FillModelHash"] == backtester.fill_model.identity_hash
+    assert np.max(trades.iloc[0]["EquityPath"]) <= 0.0
+
+
+def test_dual_touch_artifact_flows_through_v5_evaluation_as_stop_first():
+    config = {
+        "symbol": "NQ",
+        "tick_size": 1.0,
+        "point_value": 1000.0,
+        "fee": 1.0,
+        "slippage_eta": 0.0,
+    }
+    backtester = VectorizedBacktester(config)
+    losing_data = _frame(
+        [100.0, 100.0, 100.0, 100.0],
+        [100.0, 100.0, 106.0, 100.0],
+        [100.0, 100.0, 94.0, 100.0],
+        [100.0, 100.0, 100.0, 100.0],
+    )
+    winning_data = _frame(
+        [100.0, 100.0, 100.0, 100.0],
+        [100.0, 100.0, 106.0, 100.0],
+        [100.0, 100.0, 100.0, 100.0],
+        [100.0, 100.0, 100.0, 100.0],
+    )
+    losing = backtester.run(losing_data, _signals(losing_data.index), 5, 5)
+    winning = backtester.run(winning_data, _signals(winning_data.index), 5, 5)
+    rows = [losing.copy()] + [winning.copy() for _ in range(69)]
+    trades = pd.concat(rows, ignore_index=True)
+    trades["CloseTime"] = pd.date_range(
+        "2025-01-01 21:00", periods=len(trades), freq="D", tz="UTC"
+    )
+    trades["ExitTime"] = trades["CloseTime"]
+
+    result = evaluate_strategy_v5(
+        trades,
+        "NQ.v.0",
+        account_size=50000,
+        expected_equity_path_contract=backtester.equity_path_contract,
+    )
+
+    assert bool(trades.iloc[0]["EquityPathAmbiguous"])
+    assert trades.iloc[0]["Profit"] < 0.0
+    assert result["equity_path_verified"] is True
+    assert result["eval"]["pass_rate_90d"] > 0.0

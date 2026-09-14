@@ -102,6 +102,7 @@ def resim_winner(engine: RalphEngine, winner: dict, dry_run: bool = False):
         base_contracts=1.0,
         account_size=settings.ralph_apex_account_size,
         drawdown_type=settings.ralph_apex_drawdown_type,
+        expected_equity_path_contract=result.get("equity_path_contract"),
     )
 
     # Score for both modes

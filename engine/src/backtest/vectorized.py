@@ -861,6 +861,12 @@ class VectorizedBacktester:
                 self.symbol, self.tod_slippage
             ),
         )
+        self.equity_path_contract = {
+            "ambiguity_policy": self.fill_model.intrabar_order,
+            "fill_model_version": self.fill_model.version,
+            "fill_model_hash": self.fill_model.identity_hash,
+            "execution_assumptions_hash": self.execution_assumptions["identity_hash"],
+        }
         # #1388: trading-day entry model. OFF by default -> byte-identical to the
         # calendar-day model every stored winner metric was computed under.
         self.trading_day_entries = bool(
@@ -1004,6 +1010,7 @@ class VectorizedBacktester:
                     "EquityPath",
                     "EquityPathVersion",
                     "EquityPathAmbiguous",
+                    "EquityPathAmbiguityPolicy",
                     "SessionDate",
                     "Duration",
                     "CloseTime",
@@ -1057,8 +1064,15 @@ class VectorizedBacktester:
                     path_values[path_offsets[trade_index]:path_offsets[trade_index + 1]].copy()
                     for trade_index in range(trade_count)
                 ],
-                "EquityPathVersion": np.full(trade_count, 1, dtype=np.int64),
+                # v2 makes the already-declared stop-first dual-touch policy
+                # self-describing at the per-trade path boundary.  The source
+                # bar remains marked ambiguous; the selected conservative
+                # ordering is not.
+                "EquityPathVersion": np.full(trade_count, 2, dtype=np.int64),
                 "EquityPathAmbiguous": path_ambiguous,
+                "EquityPathAmbiguityPolicy": np.full(
+                    trade_count, self.fill_model.intrabar_order, dtype=object
+                ),
                 "SessionDate": [
                     session_dates[idx] for idx in exit_indices[:trade_count]
                 ],
@@ -1185,6 +1199,12 @@ class VectorizedBacktesterLegacy:
                 self.symbol, self.tod_slippage
             ),
         )
+        self.equity_path_contract = {
+            "ambiguity_policy": self.fill_model.intrabar_order,
+            "fill_model_version": self.fill_model.version,
+            "fill_model_hash": self.fill_model.identity_hash,
+            "execution_assumptions_hash": self.execution_assumptions["identity_hash"],
+        }
         # #1388: trading-day entry model. OFF by default -> byte-identical to the
         # calendar-day model every stored winner metric was computed under.
         self.trading_day_entries = bool(
@@ -1506,6 +1526,7 @@ class VectorizedBacktesterLegacy:
                     "EquityPath",
                     "EquityPathVersion",
                     "EquityPathAmbiguous",
+                    "EquityPathAmbiguityPolicy",
                     "SessionDate",
                     "Duration",
                     "CloseTime",
@@ -1522,7 +1543,8 @@ class VectorizedBacktesterLegacy:
                 float(tp_dist),
                 float(sl_dist),
             )
-            df["EquityPathVersion"] = 1
+            df["EquityPathVersion"] = 2
+            df["EquityPathAmbiguityPolicy"] = self.fill_model.intrabar_order
             df["SessionDate"] = apex_session_dates(df["ExitTime"])
             df["CostModelVersion"] = self.cost_model.version
             df["FillModelVersion"] = self.fill_model.version
