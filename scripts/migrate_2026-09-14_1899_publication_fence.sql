@@ -41,7 +41,8 @@ END $$;
 
 ALTER TABLE public.winner_economic_evaluations
     ADD COLUMN IF NOT EXISTS objective_identity TEXT,
-    ADD COLUMN IF NOT EXISTS optimization_mode TEXT;
+    ADD COLUMN IF NOT EXISTS optimization_mode TEXT,
+    ADD COLUMN IF NOT EXISTS product_rule_version TEXT;
 
 DO $$
 BEGIN
@@ -53,6 +54,15 @@ BEGIN
         ALTER TABLE public.winner_economic_evaluations
             ADD CONSTRAINT winner_economic_evaluations_optimization_mode_check
             CHECK (optimization_mode IS NULL OR optimization_mode IN ('eval', 'pa'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'winner_economic_evaluations_product_rule_version_check'
+           AND conrelid = 'public.winner_economic_evaluations'::regclass
+    ) THEN
+        ALTER TABLE public.winner_economic_evaluations
+            ADD CONSTRAINT winner_economic_evaluations_product_rule_version_check
+            CHECK (product_rule_version IS NULL OR BTRIM(product_rule_version) <> '');
     END IF;
 END $$;
 
@@ -106,6 +116,7 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
     currency               TEXT,
     objective_identity     TEXT,
     optimization_mode      TEXT,
+    product_rule_version   TEXT,
     status                 TEXT NOT NULL CHECK (status IN ('completed', 'pending', 'deferred', 'error')),
     reason                 TEXT,
     evaluated_at           TIMESTAMPTZ,
@@ -120,6 +131,9 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
     CONSTRAINT economic_evaluation_attempt_mode_check CHECK (
         optimization_mode IS NULL OR optimization_mode IN ('eval', 'pa')
     ),
+    CONSTRAINT economic_evaluation_attempt_product_rule_check CHECK (
+        product_rule_version IS NULL OR BTRIM(product_rule_version) <> ''
+    ),
     CONSTRAINT economic_evaluation_attempt_completed_fk CHECK (
         status <> 'completed' OR economic_evaluation_id IS NOT NULL
     ),
@@ -133,7 +147,8 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
 );
 
 ALTER TABLE public.economic_evaluation_attempts
-    ADD COLUMN IF NOT EXISTS optimization_mode TEXT;
+    ADD COLUMN IF NOT EXISTS optimization_mode TEXT,
+    ADD COLUMN IF NOT EXISTS product_rule_version TEXT;
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -144,6 +159,15 @@ BEGIN
         ALTER TABLE public.economic_evaluation_attempts
             ADD CONSTRAINT economic_evaluation_attempt_mode_check
             CHECK (optimization_mode IS NULL OR optimization_mode IN ('eval', 'pa'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'economic_evaluation_attempt_product_rule_check'
+           AND conrelid = 'public.economic_evaluation_attempts'::regclass
+    ) THEN
+        ALTER TABLE public.economic_evaluation_attempts
+            ADD CONSTRAINT economic_evaluation_attempt_product_rule_check
+            CHECK (product_rule_version IS NULL OR BTRIM(product_rule_version) <> '');
     END IF;
 END $$;
 
@@ -377,7 +401,8 @@ END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.retain_1899_winner_firm_score_snapshot()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public AS $$
 BEGIN
     INSERT INTO public.winner_firm_score_snapshot_history_1899 (
         score_row_id, winner_id, firm, account_size, score_version,
@@ -476,6 +501,7 @@ SELECT wfs.*,
        e.objective_identity AS economic_epoch_objective_identity,
        ev.stage AS economic_evaluation_stage,
        ev.optimization_mode AS economic_optimization_mode,
+       ev.product_rule_version AS economic_product_rule_version,
        ev.net_received_cash AS pa_net_received_cash
   FROM public.winner_firm_scores wfs
   JOIN public.economic_active_model_epoch e ON e.id = wfs.economic_epoch_id
@@ -494,5 +520,31 @@ COMMENT ON VIEW public.winner_firm_scores_current IS
 REVOKE EXECUTE ON FUNCTION public.ralph_prepare_economic_model_epoch(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, JSONB) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.ralph_activate_economic_model_epoch(BIGINT, TEXT, TEXT) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.ralph_rollback_economic_model_epoch(BIGINT, TEXT, TEXT) FROM PUBLIC;
+
+-- Runtime DCL is intentionally narrow.  The worker reads the prepared target
+-- and appends immutable evaluations/attempts; transition functions remain
+-- operator-only.  The API/read role sees only the no-fallback current view.
+DO $$
+DECLARE role_name TEXT;
+BEGIN
+    FOREACH role_name IN ARRAY ARRAY['ralph', 'dora_ro'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+            EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', role_name);
+            EXECUTE format('GRANT SELECT ON public.winner_firm_scores_current TO %I', role_name);
+            EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.economic_model_epochs, public.economic_model_epoch_events, public.winner_economic_evaluations, public.economic_evaluation_attempts, public.winner_firm_score_snapshot_history_1899 FROM %I', role_name);
+            EXECUTE format('REVOKE EXECUTE ON FUNCTION public.ralph_prepare_economic_model_epoch(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, JSONB) FROM %I', role_name);
+            EXECUTE format('REVOKE EXECUTE ON FUNCTION public.ralph_activate_economic_model_epoch(BIGINT, TEXT, TEXT) FROM %I', role_name);
+            EXECUTE format('REVOKE EXECUTE ON FUNCTION public.ralph_rollback_economic_model_epoch(BIGINT, TEXT, TEXT) FROM %I', role_name);
+        END IF;
+    END LOOP;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ralph') THEN
+        GRANT SELECT ON TABLE public.economic_model_epochs, public.economic_model_epoch_events,
+            public.winner_economic_evaluations, public.economic_evaluation_attempts TO ralph;
+        GRANT SELECT ON public.economic_model_epoch_current_state, public.economic_active_model_epoch TO ralph;
+        GRANT INSERT ON TABLE public.winner_economic_evaluations, public.economic_evaluation_attempts TO ralph;
+        REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.winner_economic_evaluations, public.economic_evaluation_attempts FROM ralph;
+        GRANT USAGE, SELECT ON SEQUENCE public.winner_economic_evaluations_id_seq, public.economic_evaluation_attempts_attempt_id_seq TO ralph;
+    END IF;
+END $$;
 
 COMMIT;

@@ -660,10 +660,15 @@ def insert_economic_evaluation(
     dataset = dataset_provenance or {}
     cost_model = execution.get("cost") or {}
     fill_model = execution.get("fill") or {}
-    rule_version = str(lifecycle_result.get("rule_version") or "").strip()
+    product_rule_version = str(lifecycle_result.get("rule_version") or "").strip()
+    rule_version = str(
+        simulation_contract.get("simulation_contract_version")
+        or FIRM_SIMULATION_CONTRACT_VERSION
+    ).strip()
     data_as_of = data_end_ts
     required_identity = {
         "rule_version": rule_version,
+        "product_rule_version": product_rule_version,
         "cost_model_version": cost_model.get("version"),
         "fill_model_version": fill_model.get("version"),
         "execution_assumptions_hash": execution.get("identity_hash"),
@@ -809,6 +814,7 @@ def insert_economic_evaluation(
         "lifecycle_resolution_error": result.get("lifecycle_resolution_error"),
         "winner_mode": result.get("winner_mode"),
         "objective_identity": objective_identity,
+        "product_rule_version": product_rule_version,
         "fee_component_method": "mean-complete-start-ledgers-v1",
         "transaction_fee_note": (
             "transaction costs are already included in trade Profit and are "
@@ -828,6 +834,7 @@ def insert_economic_evaluation(
              firm, product, plan, stage,
              account_size, horizon_days, currency,
              model_version, cost_model_version, fill_model_version, rule_version,
+             product_rule_version,
              source_snapshot_id, source_snapshot_hash, source_revision,
              data_start_at, data_end_at, data_as_of, evaluated_at,
              gross_cash_received, trader_cash_received, account_withdrawal_debits,
@@ -842,7 +849,8 @@ def insert_economic_evaluation(
             (:evaluation_key, :winner_id, :epoch_id, :objective_identity, :optimization_mode,
              :firm, :product, :plan, :stage,
              :account_size, :horizon_days, :currency,
-             :model_version, :cost_model_version, :fill_model_version, :rule_version,
+            :model_version, :cost_model_version, :fill_model_version, :rule_version,
+            :product_rule_version,
              :source_snapshot_id, :source_snapshot_hash, :source_revision,
              :data_start_at, :data_end_at, :data_as_of, :evaluated_at,
              :gross_cash_received, :trader_cash_received, :account_withdrawal_debits,
@@ -865,11 +873,13 @@ def insert_economic_evaluation(
           INSERT INTO economic_evaluation_attempts
             (attempt_key, epoch_id, economic_evaluation_id, winner_id, firm,
              product, plan, stage, account_size, horizon_days, currency,
-             objective_identity, optimization_mode, status, evaluated_at, available_at,
+            objective_identity, optimization_mode, product_rule_version,
+            status, evaluated_at, available_at,
              provenance, result)
           SELECT :evaluation_key, :epoch_id, id, :winner_id, :firm,
                  :product, :plan, :stage, :account_size, :horizon_days, :currency,
-                 :objective_identity, :optimization_mode, 'completed', :evaluated_at, :available_at,
+                 :objective_identity, :optimization_mode, :product_rule_version,
+                 'completed', :evaluated_at, :available_at,
                  CAST(:provenance AS jsonb), CAST(:lifecycle_result AS jsonb)
             FROM evaluation_row
           ON CONFLICT (attempt_key, status, available_at) DO NOTHING
@@ -882,6 +892,7 @@ def insert_economic_evaluation(
         "epoch_id": epoch_id,
         "objective_identity": objective_identity,
         "optimization_mode": optimization_mode,
+        "product_rule_version": product_rule_version,
         "firm": firm,
         "product": str(lifecycle_result["product"]),
         "plan": str(lifecycle_result["plan"]),

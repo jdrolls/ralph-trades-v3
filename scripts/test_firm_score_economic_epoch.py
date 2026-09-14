@@ -33,7 +33,7 @@ class _DB:
             return _Result(row=(7, worker.TARGET_EPOCH_OBJECTIVE_IDENTITY,
                                 self.epoch_model, "round-trip-cost/v2",
                                 "explicit-baseline-fill/v2",
-                                "tradeify-select-flex-2026-09-01-v1",
+                                worker.FIRM_SIMULATION_CONTRACT_VERSION,
                                 "abc123", "target-snapshot", "target-hash",
                                 datetime(2026, 9, 14, tzinfo=timezone.utc)))
         if "FROM economic_model_epoch_current_state" in sql:
@@ -125,6 +125,8 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
     assert evaluation["effective_sample_size"] == 2.0
     assert evaluation["integrity_status"] == "partial"
     assert evaluation["objective_identity"] == "pa:net_received_cash:v1"
+    assert evaluation["optimization_mode"] == "pa"
+    assert evaluation["product_rule_version"] == "tradeify-select-flex-2026-09-01-v1"
 
 
 def test_unsupported_lifecycle_is_not_published_as_zero_evidence():
