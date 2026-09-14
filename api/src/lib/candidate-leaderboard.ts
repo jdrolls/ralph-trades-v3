@@ -63,6 +63,8 @@ export interface CandidateLeaderboardRow {
   pa_avg_cycles: number | string | null;
   scored_at: string | Date | null;
   data_end_timestamp: string | Date | null;
+  /** Active corrected economic epoch; absent on every pre-#1899 legacy view. */
+  economic_publication_epoch_key: string;
   ft_graduated_eval_at: string | Date | null;
   ft_graduated_pa_at: string | Date | null;
   ft_forward_score_eval: number | string | null;

@@ -72,6 +72,7 @@ WITH live_agg AS (
            wfs.pa_avg_cycles,
            wfs.scored_at,
            wfs.data_end_timestamp,
+           wfs.economic_epoch_key AS economic_publication_epoch_key,
            ftb.ft_graduated_eval_at,
            ftb.ft_graduated_pa_at,
            ftb.ft_forward_score_eval,
@@ -126,7 +127,8 @@ SELECT winner_id, firm, winner_name, strategy_type_id, instrument_id, winner_mod
        CASE WHEN news_safe IS NULL THEN 'not_scored' WHEN news_safe THEN 'passed' ELSE 'failed' END AS gate_news_safe,
        CASE WHEN contract_compatible IS NULL THEN 'not_scored' WHEN contract_compatible THEN 'passed' ELSE 'failed' END AS gate_contract_compatible,
        account_size, eval_pass_rate, pa_survival_rate, eval_avg_days, pa_avg_cycles,
-       scored_at, data_end_timestamp, sl_floor_status, edge_status
+       scored_at, data_end_timestamp, sl_floor_status, edge_status,
+       economic_publication_epoch_key
   FROM base;
 
 COMMENT ON VIEW public.candidate_leaderboard IS

@@ -173,6 +173,7 @@ expect "$(q 'SELECT count(*) FROM winner_firm_scores_current')" '2'
 expect "$(q 'SELECT count(*) FROM candidate_leaderboard')" '2'
 expect "$(q "SELECT count(*) FROM candidate_leaderboard WHERE firm='legacy'")" '0'
 expect "$(q "SELECT pa_score::integer FROM candidate_leaderboard WHERE firm='tradeify'")" '4321'
+expect "$(q "SELECT economic_publication_epoch_key FROM candidate_leaderboard WHERE firm='tradeify'")" 'firm-score-v1'
 expect "$(q "SELECT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_rewrite rw ON rw.oid=d.objid WHERE rw.ev_class='candidate_leaderboard'::regclass AND d.refobjid='winner_firm_scores_current'::regclass)")" 't'
 if p -c "UPDATE winner_firm_score_epoch_results SET eval_score=91 WHERE firm='tradeify' AND economic_epoch_id=$EPOCH" >/dev/null 2>&1; then
     echo 'FAIL: active staging score replacement bypassed fence' >&2; exit 1

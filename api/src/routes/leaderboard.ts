@@ -1090,6 +1090,10 @@ router.get('/api/leaderboard/candidates', async (c) => {
     minTpd !== null && Number.isFinite(minTpd)
       ? sql`AND trades_per_tradeable_day >= ${minTpd}`
       : sql``;
+  // This marker exists only on the corrected #1899 candidate view. An older
+  // candidate_leaderboard relation still exists on pre-cutover databases and
+  // would otherwise return legacy/raw scores instead of reaching the 503.
+  const correctedPublicationFilter = sql`AND economic_publication_epoch_key IS NOT NULL`;
 
   // #1325 — a winner that hard degradation barred from NEW account assignment must
   // not be recommended for one. This endpoint is FindStrategy's pick source, so the
@@ -1119,6 +1123,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${newsFilter}
       ${contractFilter}
       ${minTpdFilter}
+      ${correctedPublicationFilter}
       ${assignmentEligibleFilter}
       ORDER BY ${sql(sortColumn)} ${sortOrder} NULLS LAST, winner_id ASC
       LIMIT ${limit} OFFSET ${offset}
@@ -1139,6 +1144,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${newsFilter}
       ${contractFilter}
       ${minTpdFilter}
+      ${correctedPublicationFilter}
       ${assignmentEligibleFilter}
     `;
     const total = parseInt(countResult[0].count);

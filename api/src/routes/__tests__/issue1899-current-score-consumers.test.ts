@@ -30,6 +30,7 @@ describe('#1899 no-fallback score consumers', () => {
     const source = readFileSync(resolve(apiRoot, 'src/routes/leaderboard.ts'), 'utf8');
     expect(source).toContain('migrate_2026-09-14_1899_z_candidate_publication.sql');
     expect(source).not.toContain('Run migrate_2026-06-23_candidate_leaderboard.sql');
+    expect(source).toContain('economic_publication_epoch_key IS NOT NULL');
     expect(source).toMatch(/Corrected candidate publication is unavailable[\s\S]*?}, 503\);/);
   });
 });
