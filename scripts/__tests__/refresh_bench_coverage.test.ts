@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
   coverageCandidateIsPlannable,
+  coverageCandidateCanAccrue,
   coverageTargetFromVerdict,
   loadCoverageRegimeCapacity,
   orderCoverageDemandForDigest,
@@ -23,6 +24,7 @@ function makeTarget(overrides: Partial<ArchetypeTarget> & Pick<ArchetypeTarget, 
     currentDistinctBenchWinners: overrides.currentDistinctBenchWinners ?? 0,
     regimeVerdict: overrides.regimeVerdict ?? 'reachable',
     gatesRemaining: overrides.gatesRemaining ?? 5,
+    verifiedSeatsRemaining: overrides.verifiedSeatsRemaining,
   };
 }
 
@@ -31,6 +33,7 @@ function makeCandidate(overrides: Partial<{
   akey: string;
   firm: string;
   score: number;
+  expected_weekly_trades: number | null;
 }>): CoverageCandidate {
   return {
     winner_id: overrides.winner_id ?? 'WIN_X',
@@ -40,7 +43,7 @@ function makeCandidate(overrides: Partial<{
     backtest_pa_score_at_enrollment: 0.9,
     backtest_eval_score_at_enrollment: 0.9,
     backtest_training_end_date: '2026-04-01',
-    expected_weekly_trades: 10,
+    expected_weekly_trades: overrides.expected_weekly_trades === undefined ? 10 : overrides.expected_weekly_trades,
     instrument_id: 'ES.v.0',
     strategy_type_id: 'orb',
     score: overrides.score ?? 100,
@@ -85,6 +88,33 @@ function nearVerified(...keys: string[]): Map<string, NearVerifiedArchetype> {
 }
 
 describe('planCoverageEnrollment — globally capacity-ranked coverage', () => {
+  test('prefers the last contributor over a higher-volume equal-gate target', () => {
+    const plan = planCoverageEnrollment({
+      targets: [
+        makeTarget({ akey: 'NEAR', discoveryVolume: 1, gatesRemaining: 1, verifiedSeatsRemaining: 1 }),
+        makeTarget({ akey: 'FAR', discoveryVolume: 999, gatesRemaining: 1, verifiedSeatsRemaining: 3 }),
+      ],
+      validatedCandidates: [makeCandidate({ akey: 'NEAR', winner_id: 'N' }), makeCandidate({ akey: 'FAR', winner_id: 'F' })],
+      verificationSeatCapacity: 1, quorum: 3,
+    });
+    expect(plan.picks).toEqual([{ akey: 'NEAR', winner_id: 'N' }]);
+  });
+
+  test('prefers evidence-window viable candidates, but retains slower research supply', () => {
+    const plan = planCoverageEnrollment({
+      targets: [makeTarget({ akey: 'A' })],
+      validatedCandidates: [
+        makeCandidate({ akey: 'A', winner_id: 'SLOW', score: 999, expected_weekly_trades: 0.25 }),
+        makeCandidate({ akey: 'A', winner_id: 'FAST', score: 1, expected_weekly_trades: 10 }),
+        makeCandidate({ akey: 'A', winner_id: 'UNKNOWN', score: 2, expected_weekly_trades: null }),
+      ],
+      verificationSeatCapacity: 3, quorum: 3,
+    });
+    expect(plan.picks.map(p => p.winner_id)).toEqual(['FAST', 'SLOW', 'UNKNOWN']);
+    expect(coverageCandidateCanAccrue(10 * 7 / 90)).toBe(true);
+    for (const rate of [null, 0, -1, NaN, Infinity, 0.25]) expect(coverageCandidateCanAccrue(rate)).toBe(false);
+  });
+
   test('fills physical global capacity even when every per-firm quota would be exhausted', () => {
     const plan = planCoverageEnrollment({
       targets: [
