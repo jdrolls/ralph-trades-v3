@@ -42,6 +42,13 @@ from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA_VERSION = "inventory-cutover-v1"
 DEFAULT_WORKER = "scripts/firm_score_worker.py"
+ACTIVE_ASSIGNMENT_STATES = frozenset({"active", "eval", "eval_passed", "funded", "pa"})
+RAW_MODES = ("eval", "pa")
+CANONICAL_TRADING_DAY_SETS = {
+    ("Mon", "Tue", "Wed", "Thu", "Fri"),
+    ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri"),
+    ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"),
+}
 _EPOCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 _SECRET_KEY_RE = re.compile(
     r"(?:pass(word)?|secret|token|api[_-]?key|credential|dsn|database[_-]?url|private[_-]?key)",
@@ -102,10 +109,109 @@ class Candidate:
     assignment_identity: dict[str, Any]
     execution_identity: dict[str, Any]
     evidence_identity: dict[str, Any]
+    assignment_issues: tuple[str, ...]
     worker_args: tuple[str, ...]
 
 
-def _row_key(row: Mapping[str, Any]) -> str:
+def _is_active_assignment(row: Mapping[str, Any]) -> bool:
+    return bool(row.get("active_assignment")) or row.get("assignment_status") in ACTIVE_ASSIGNMENT_STATES
+
+
+def _assignment_value(row: Mapping[str, Any], assignment: Mapping[str, Any], *names: str) -> Any:
+    """Read canonical assignment fields from a nested identity or DB-shaped row."""
+    for name in names:
+        value = assignment.get(name)
+        if value is None and name in row:
+            value = row.get(name)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _canonical_trading_days(value: Any) -> tuple[str, ...] | None:
+    if isinstance(value, str):
+        value = tuple(part.strip() for part in value.split(",") if part.strip())
+    elif isinstance(value, (list, tuple)):
+        value = tuple(str(part).strip() for part in value if str(part).strip())
+    else:
+        return None
+    return value if value in CANONICAL_TRADING_DAY_SETS else None
+
+
+def _normalized_assignment(row: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Return public seat identity and fail-closed validation issues.
+
+    The inventory is intentionally stricter than the legacy leaderboard shape:
+    an active seat must be a single, completely addressable assignment.  A
+    missing field is deferred later, rather than silently becoming a winner-wide
+    identity or being allowed to activate.
+    """
+    supplied = _safe_identity(row.get("assignment_identity", {}))
+    assignment = dict(supplied) if isinstance(supplied, Mapping) else {}
+    fields = {
+        "winner_id": row.get("winner_id"),
+        "firm": row.get("firm"),
+        "account_size": row.get("account_size"),
+        "assigned_contract_size": _assignment_value(
+            row, assignment, "assigned_contract_size", "contract_size", "contracts"
+        ),
+        "session_start": _assignment_value(row, assignment, "session_start"),
+        "session_end": _assignment_value(row, assignment, "session_end"),
+        "trading_days": _assignment_value(row, assignment, "trading_days"),
+        "is_enabled": _assignment_value(row, assignment, "is_enabled", "enabled"),
+        "sim_account_active": _assignment_value(
+            row, assignment, "sim_account_active", "sim_active", "liveness"
+        ),
+        "sim_account_id": _assignment_value(row, assignment, "sim_account_id"),
+        "prop_account_id": _assignment_value(row, assignment, "prop_account_id"),
+        "prop_winner_id": _assignment_value(row, assignment, "prop_winner_id"),
+        "live_strategy_id": _assignment_value(
+            row, assignment, "live_strategy_id", "strategy_id", "strategy_lineage_id"
+        ),
+        "strategy_type_id": _assignment_value(row, assignment, "strategy_type_id"),
+    }
+    for name, value in fields.items():
+        if value is not None:
+            assignment[name] = _safe_identity(value)
+
+    issues: list[str] = []
+    required = (
+        "winner_id", "firm", "account_size", "assigned_contract_size", "session_start",
+        "session_end", "trading_days", "is_enabled", "sim_account_active", "sim_account_id",
+        "prop_account_id", "prop_winner_id", "live_strategy_id", "strategy_type_id",
+    )
+    for name in required:
+        value = fields[name]
+        if value is None or value == "" or (name == "trading_days" and _canonical_trading_days(value) is None):
+            issues.append(f"missing_{name}")
+    if fields["trading_days"] is not None and _canonical_trading_days(fields["trading_days"]) is None:
+        issues.append("unknown_or_custom_trading_days")
+    if fields["prop_winner_id"] is not None and str(fields["prop_winner_id"]) != str(row.get("winner_id")):
+        issues.append("prop_winner_mismatch")
+    if isinstance(fields["live_strategy_id"], (list, tuple, set)):
+        issues.append("multiple_live_strategy_ids")
+    if isinstance(fields["strategy_type_id"], (list, tuple, set)):
+        issues.append("multiple_strategy_type_ids")
+    if fields["is_enabled"] is not None and not isinstance(fields["is_enabled"], bool):
+        issues.append("is_enabled_not_boolean")
+    if fields["sim_account_active"] is not None and not isinstance(fields["sim_account_active"], bool):
+        issues.append("sim_account_active_not_boolean")
+    return assignment, tuple(sorted(set(issues)))
+
+
+def _assignment_key_identity(row: Mapping[str, Any], ambiguous_hint: str | None = None) -> Any:
+    assignment, _ = _normalized_assignment(row)
+    if not any(name in assignment for name in ("sim_account_id", "prop_account_id", "live_strategy_id")):
+        if ambiguous_hint is not None:
+            return {"unidentified_row": ambiguous_hint}
+    if assignment:
+        return assignment
+    # Keep an unidentifiable seat as its own deterministic row.  This is only a
+    # dedupe key; validation below still defers it and never permits activation.
+    return _safe_identity({str(k): v for k, v in row.items() if str(k) != "coverage_status"})
+
+
+def _row_key(row: Mapping[str, Any], *, ambiguous_hint: str | None = None) -> str:
     winner = str(row.get("winner_id", "")).strip()
     firm = str(row.get("firm", "")).strip()
     try:
@@ -115,22 +221,16 @@ def _row_key(row: Mapping[str, Any]) -> str:
     if not winner or not firm or size <= 0:
         raise InventoryError("each row needs winner_id, firm, and positive account_size")
     base = f"{winner}|{firm}|{size}"
-    if bool(row.get("active_assignment")) or row.get("assignment_status") in {
-        "active", "eval", "eval_passed", "funded", "pa",
-    }:
-        assignment = _safe_identity(row.get("assignment_identity", {}))
-        if not isinstance(assignment, Mapping) or not assignment:
-            raise InventoryError(
-                f"active assignment {base} needs a non-empty assignment_identity"
-            )
-        return f"{base}|seat:{sha256_json(assignment)[:16]}"
+    if _is_active_assignment(row):
+        # Never collapse seats to winner|firm|size.  An incomplete assignment
+        # receives a stable opaque key and is deferred fail-closed by status
+        # validation; this preserves one record per supplied seat for review.
+        return f"{base}|seat:{sha256_json(_assignment_key_identity(row, ambiguous_hint))[:16]}"
     return base
 
 
 def _priority(row: Mapping[str, Any]) -> tuple[int, str]:
-    if bool(row.get("active_assignment")) or row.get("assignment_status") in {
-        "active", "eval", "eval_passed", "funded", "pa",
-    }:
+    if _is_active_assignment(row):
         return 0, "active_assignment"
     if bool(row.get("shortlist")) or row.get("edge_status") == "edge_validated":
         return 1, "edge_validated_shortlist"
@@ -158,16 +258,20 @@ def normalize_rows(rows: Iterable[Mapping[str, Any]], target_epoch: str, worker:
     """
     validate_epoch(target_epoch)
     result: dict[str, Candidate] = {}
-    for raw in rows:
+    for index, raw in enumerate(rows):
         if not isinstance(raw, Mapping):
             raise InventoryError("inventory rows must be objects")
-        key = _row_key(raw)
+        key = _row_key(raw, ambiguous_hint=str(index))
         priority, cohort = _priority(raw)
         winner = str(raw["winner_id"]).strip()
         firm = str(raw["firm"]).strip()
         size = int(raw["account_size"])
         strategy = _safe_identity(raw.get("strategy_identity", {}))
-        assignment = _safe_identity(raw.get("assignment_identity", {}))
+        assignment, assignment_issues = _normalized_assignment(raw) if _is_active_assignment(raw) else (
+            _safe_identity(raw.get("assignment_identity", {})), ()
+        )
+        if not isinstance(assignment, Mapping):
+            assignment = {}
         execution = _safe_identity(raw.get("execution_identity", {}))
         evidence = _safe_identity({
             "edge_status": raw.get("edge_status"),
@@ -190,25 +294,45 @@ def normalize_rows(rows: Iterable[Mapping[str, Any]], target_epoch: str, worker:
             strategy_identity=dict(strategy), assignment_identity=dict(assignment),
             execution_identity=dict(execution),
             evidence_identity=dict(evidence), worker_args=_worker_args(raw, target_epoch, worker),
+            assignment_issues=assignment_issues,
         )
         old = result.get(key)
-        if old is None or (candidate.priority, candidate.cohort) < (old.priority, old.cohort):
+        if old is None or (
+            candidate.priority, candidate.cohort, len(candidate.assignment_issues)
+        ) < (old.priority, old.cohort, len(old.assignment_issues)):
             result[key] = candidate
     return sorted(result.values(), key=lambda item: (item.priority, item.cohort, item.key))
 
 
+def _complete_evidence_valid(value: Mapping[str, Any], target_epoch: str, *, require_score_epoch: bool = False) -> bool:
+    required = (
+        value.get("economic_evaluation_key"),
+        value.get("source_snapshot_hash"),
+        value.get("source_revision"),
+    )
+    if not all(isinstance(item, str) and item.strip() for item in required):
+        return False
+    score_epoch = value.get("score_epoch")
+    if require_score_epoch and score_epoch != target_epoch:
+        return False
+    return score_epoch in (None, target_epoch)
+
+
 def _initial_status(raw: Mapping[str, Any], target_epoch: str) -> tuple[str, str | None]:
+    if _is_active_assignment(raw):
+        _, assignment_issues = _normalized_assignment(raw)
+        if assignment_issues:
+            return "deferred", "ambiguous_or_incomplete_active_assignment:" + ",".join(assignment_issues)
     supplied = str(raw.get("coverage_status", raw.get("status", ""))).lower()
-    if supplied in {"complete", "pending", "deferred", "error"}:
+    if supplied == "complete":
+        if _complete_evidence_valid(raw, target_epoch, require_score_epoch=True):
+            return "complete", "existing_immutable_evaluation_at_target_epoch"
+        return "error", "complete_claim_missing_or_mismatched_immutable_evidence_identity"
+    if supplied in {"pending", "deferred", "error"}:
         reason = raw.get("coverage_reason") or raw.get("reason")
         return supplied, str(reason) if reason is not None else None
     if raw.get("score_epoch") == target_epoch:
-        required = (
-            raw.get("economic_evaluation_key"),
-            raw.get("source_snapshot_hash"),
-            raw.get("source_revision"),
-        )
-        if all(isinstance(value, str) and value.strip() for value in required):
+        if _complete_evidence_valid(raw, target_epoch, require_score_epoch=True):
             return "complete", "existing_immutable_evaluation_at_target_epoch"
         return "error", "target_epoch_claim_missing_immutable_evidence_identity"
     if raw.get("error_reason"):
@@ -238,12 +362,17 @@ def build_manifest(
     for value in (source_hashes, config_hashes, data_hashes):
         _require_public(value)
     rows_by_key: dict[str, Mapping[str, Any]] = {}
-    for raw in raw_rows:
-        key = _row_key(raw)
+    for index, raw in enumerate(raw_rows):
+        key = _row_key(raw, ambiguous_hint=str(index))
         old = rows_by_key.get(key)
         # Status comes from the same highest-priority source as the identity.  A
         # lower-priority leaderboard copy must not downgrade an active seat.
-        if old is None or _priority(raw)[0] < _priority(old)[0]:
+        raw_rank = (_priority(raw)[0], len(_normalized_assignment(raw)[1]) if _is_active_assignment(raw) else 0)
+        old_rank = (
+            (_priority(old)[0], len(_normalized_assignment(old)[1]) if _is_active_assignment(old) else 0)
+            if old is not None else None
+        )
+        if old is None or raw_rank < old_rank:
             rows_by_key[key] = raw
     coverage: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
@@ -355,12 +484,289 @@ def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any]
             raise InventoryError("checkpoint is for a different manifest")
         if checkpoint.get("target_epoch") != manifest.get("target_epoch"):
             raise InventoryError("checkpoint target epoch mismatch")
+    entries = dict(manifest.get("coverage", {}))
+    if checkpoint:
+        entries.update(checkpoint.get("coverage", {}))
+    candidate_by_key = {str(item["key"]): item for item in manifest.get("candidates", [])}
+    for key, entry in entries.items():
+        if entry.get("status") != "complete":
+            continue
+        evidence = entry.get("evidence") or candidate_by_key.get(key, {}).get("evidence_identity", {})
+        if not isinstance(evidence, Mapping) or not _complete_evidence_valid(
+            evidence, str(manifest["target_epoch"])
+        ):
+            raise InventoryError(f"complete coverage for {key} lacks immutable evaluation evidence")
     summary = coverage_summary(manifest, checkpoint)
     if not summary["priority_resolved"]:
         raise InventoryError(
             "activation refused: priority coverage still has pending, unexplained, or errored rows"
         )
     return summary
+
+
+def _result_map(value: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    if isinstance(value, Mapping):
+        # Accept either {candidate_key: result} or {results: [...]} for a
+        # fixture-friendly report interface.
+        value = value.get("results", value)
+        if isinstance(value, Mapping):
+            return {str(key): item for key, item in value.items() if isinstance(item, Mapping)}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        output = {}
+        for item in value:
+            if not isinstance(item, Mapping):
+                raise InventoryError("evaluation report rows must be objects")
+            key = item.get("candidate_key", item.get("key"))
+            if not isinstance(key, str) or not key:
+                raise InventoryError("evaluation report row needs candidate_key")
+            output[key] = item
+        return output
+    raise InventoryError("evaluation report must be an object or list")
+
+
+def _validate_report_result(result: Mapping[str, Any], key: str, target_epoch: str, role: str) -> None:
+    result_key = result.get("candidate_key", result.get("key"))
+    if result_key != key:
+        raise InventoryError(f"{role} result key mismatch for {key}")
+    if role in {"new", "fresh"} and result.get("target_epoch") != target_epoch:
+        raise InventoryError(f"{role} result for {key} is for a different target epoch")
+    if role == "old" and not isinstance(result.get("target_epoch"), str):
+        raise InventoryError(f"old result for {key} needs its source target epoch")
+    if "window" not in result:
+        raise InventoryError(f"{role} result for {key} needs an evaluation window")
+
+
+def build_attribution_report(
+    manifest: Mapping[str, Any], old_results: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    new_results: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    fresh_results: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a same-window paired and fresh-window attribution report.
+
+    Results are references/metrics only; the report does not copy raw trades.
+    A row is paired only when both old and new evidence names the same candidate
+    and exact window.  Missing or mismatched rows remain visible in the
+    denominator and cannot be mistaken for a zero effect.
+    """
+    validate_epoch(str(manifest.get("target_epoch", "")))
+    candidates = {str(item["key"]): item for item in manifest.get("candidates", [])}
+    old = _result_map(old_results)
+    new = _result_map(new_results)
+    fresh = _result_map(fresh_results) if fresh_results is not None else {}
+    rows: list[dict[str, Any]] = []
+    for key, candidate in sorted(candidates.items(), key=lambda pair: (pair[1]["priority"], pair[0])):
+        old_item, new_item, fresh_item = old.get(key), new.get(key), fresh.get(key)
+        if old_item:
+            _validate_report_result(old_item, key, str(manifest["target_epoch"]), "old")
+        if new_item:
+            _validate_report_result(new_item, key, str(manifest["target_epoch"]), "new")
+        if fresh_item:
+            _validate_report_result(fresh_item, key, str(manifest["target_epoch"]), "fresh")
+        paired = bool(old_item and new_item and old_item["window"] == new_item["window"])
+        fresh_paired = bool(new_item and fresh_item and new_item["window"] != fresh_item["window"])
+        row = {
+            "candidate_key": key,
+            "winner_id": candidate["winner_id"],
+            "cohort": candidate["cohort"],
+            "priority": candidate["priority"],
+            "old": old_item,
+            "new": new_item,
+            "fresh": fresh_item,
+            "paired_same_window": paired,
+            "fresh_window_paired": fresh_paired,
+        }
+        if paired:
+            row["same_window"] = old_item["window"]
+            row["attribution"] = _metric_delta(old_item, new_item)
+        if fresh_paired:
+            row["fresh_window"] = fresh_item["window"]
+            row["fresh_attribution"] = _metric_delta(new_item, fresh_item)
+        rows.append(row)
+    return {
+        "schema_version": SCHEMA_VERSION + "-attribution",
+        "manifest_hash": manifest.get("manifest_hash"),
+        "target_epoch": manifest["target_epoch"],
+        "denominator": len(candidates),
+        "paired_same_window": sum(1 for item in rows if item["paired_same_window"]),
+        "fresh_window_paired": sum(1 for item in rows if item["fresh_window_paired"]),
+        "unpaired": sum(1 for item in rows if not item["paired_same_window"]),
+        "by_cohort": {
+            cohort: {
+                "denominator": sum(1 for item in rows if item["cohort"] == cohort),
+                "paired_same_window": sum(1 for item in rows if item["cohort"] == cohort and item["paired_same_window"]),
+            }
+            for cohort in sorted({str(item["cohort"]) for item in rows})
+        },
+        "rows": rows,
+    }
+
+
+def _metric_delta(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, float]:
+    delta: dict[str, float] = {}
+    old_metrics = old.get("metrics", {})
+    new_metrics = new.get("metrics", {})
+    if not isinstance(old_metrics, Mapping) or not isinstance(new_metrics, Mapping):
+        return delta
+    for name in sorted(set(old_metrics) & set(new_metrics)):
+        left, right = old_metrics[name], new_metrics[name]
+        if isinstance(left, (int, float)) and not isinstance(left, bool) and isinstance(right, (int, float)) and not isinstance(right, bool):
+            delta[str(name)] = float(right) - float(left)
+    return delta
+
+
+# These queries deliberately return aggregate count/digest rows for unbounded
+# populations.  They never json_aggregate raw runs/trials.  Every runs query is
+# mode-scoped so eval and PA workers cannot consume each other's population.
+RAW_RUNS_DIGEST_SQL = """
+SELECT COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', r.id::text, r.strategy_type_id::text,
+           r.instrument_id::text, r.parameter_hash::text, r.dataset_hash::text,
+           r.code_revision::text)), '' ORDER BY r.id), '')) AS digest
+FROM runs r
+WHERE r.optimization_mode = :mode
+"""
+ACTIVE_ASSIGNMENTS_SQL = """
+SELECT ls.id::text AS live_strategy_id, ls.winner_id::text AS winner_id,
+       pfa.firm::text AS firm, pfa.account_size::bigint AS account_size,
+       ls.contract_size::numeric AS assigned_contract_size,
+       ls.session_start::text AS session_start, ls.session_end::text AS session_end,
+       ls.trading_days AS trading_days, ls.is_enabled AS is_enabled,
+       sa.id::text AS sim_account_id, sa.is_active AS sim_account_active,
+       pfa.id::text AS prop_account_id, pfa.winner_id::text AS prop_winner_id,
+       w.strategy_type_id::text AS strategy_type_id,
+       pfa.status::text AS prop_status
+FROM live_strategies ls
+JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+JOIN winners w ON w.id = ls.winner_id
+LEFT JOIN prop_farm_accounts pfa ON pfa.sim_account_id = sa.id AND pfa.winner_id = ls.winner_id
+WHERE ls.is_enabled IS TRUE AND sa.is_active IS TRUE
+ORDER BY ls.id, pfa.id
+"""
+PRIORITIZED_WINNERS_SQL = """
+SELECT w.id::text AS winner_id, w.strategy_type_id::text AS strategy_type_id,
+       w.instrument_id::text AS instrument_id, w.run_id::text AS source_run_id,
+       md5(COALESCE(w.parameters::text, '')) AS parameters_hash,
+       w.status::text AS status, w.winner_mode::text AS winner_mode,
+       w.live_enabled AS live_enabled, w.created_at::text AS created_at
+FROM winners w
+WHERE w.status <> 'archived' OR w.live_enabled IS TRUE
+ORDER BY w.id
+"""
+WINNERS_POPULATION_SQL = """
+SELECT COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', w.id::text, w.status::text,
+           w.winner_mode::text, w.live_enabled::text, w.strategy_type_id::text,
+           w.instrument_id::text)), '' ORDER BY w.id), '')) AS digest
+FROM winners w
+"""
+WINNER_COHORTS_SQL = """
+SELECT CASE WHEN w.status = 'archived' THEN 'archived' ELSE 'nonarchived' END AS cohort,
+       COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', w.id::text, w.status::text,
+           w.winner_mode::text, w.live_enabled::text)), '' ORDER BY w.id), '')) AS digest
+FROM winners w
+GROUP BY CASE WHEN w.status = 'archived' THEN 'archived' ELSE 'nonarchived' END
+ORDER BY 1
+"""
+BANDIT_SNAPSHOT_SQL = """
+SELECT bw.mode::text AS mode, COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', bw.id::text, bw.strategy_type_id::text,
+           bw.instrument_id::text, bw.regime_id::text)), '' ORDER BY bw.id), '')) AS digest
+FROM bandit_weights bw
+WHERE bw.mode = :mode
+GROUP BY bw.mode
+"""
+OPTIMIZER_SNAPSHOT_SQL = """
+SELECT os.mode::text AS mode, COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', os.id::text, os.strategy_type_id::text,
+           os.instrument_id::text, os.regime_id::text,
+           md5(COALESCE(encode(os.model_pickle, 'hex'), ''))), '' ORDER BY os.id), '')) AS digest
+FROM optimizer_state os
+WHERE os.mode = :mode
+GROUP BY os.mode
+"""
+SCORE_SNAPSHOT_SQL = """
+SELECT COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', s.id::text, s.winner_id::text,
+           s.score_version::text, s.error_message::text)), '' ORDER BY s.id), '')) AS digest
+FROM winner_firm_scores s
+"""
+
+
+def _db_execute(db: Any, statement: str, params: Mapping[str, Any] | None = None) -> Any:
+    try:
+        from sqlalchemy import text  # type: ignore
+        statement = text(statement)
+    except ImportError:
+        pass
+    return db.execute(statement, params or {})
+
+
+def _db_rows(result: Any) -> list[dict[str, Any]]:
+    if hasattr(result, "mappings"):
+        return [dict(row) for row in result.mappings().all()]
+    rows = result.fetchall() if hasattr(result, "fetchall") else list(result)
+    return [dict(row) if isinstance(row, Mapping) else dict(zip(result.keys(), row)) for row in rows]
+
+
+def _aggregate(db: Any, sql: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    rows = _db_rows(_db_execute(db, sql, params))
+    if not rows:
+        return {"row_count": 0, "digest": sha256_json([])}
+    row = rows[0]
+    return {"row_count": int(row.get("row_count", 0)), "digest": str(row.get("digest", ""))}
+
+
+def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
+    """Capture a repeatable-read, read-only population fence without raw JSON.
+
+    ``db`` is an already-open DB-API/SQLAlchemy connection.  This function only
+    issues SET/SELECT statements and intentionally never commits.  The caller
+    should close or roll back the connection after serializing the result.
+    """
+    validate_epoch(target_epoch)
+    _db_execute(db, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    snapshot_rows = _db_rows(_db_execute(db, "SELECT txid_current_snapshot()::text AS snapshot_id"))
+    snapshot_id = str(snapshot_rows[0].get("snapshot_id", "")) if snapshot_rows else ""
+    active_result = _db_rows(_db_execute(db, ACTIVE_ASSIGNMENTS_SQL))
+    winner_result = _db_rows(_db_execute(db, PRIORITIZED_WINNERS_SQL))
+    raw_by_mode = {mode: _aggregate(db, RAW_RUNS_DIGEST_SQL, {"mode": mode}) for mode in RAW_MODES}
+    bandit = {mode: _aggregate(db, BANDIT_SNAPSHOT_SQL, {"mode": mode}) for mode in RAW_MODES}
+    optimizer = {mode: _aggregate(db, OPTIMIZER_SNAPSHOT_SQL, {"mode": mode}) for mode in RAW_MODES}
+    winners = _aggregate(db, WINNERS_POPULATION_SQL)
+    winner_cohort_rows = _db_rows(_db_execute(db, WINNER_COHORTS_SQL))
+    winner_cohorts = {
+        str(row.get("cohort")): {"row_count": int(row.get("row_count", 0)), "digest": str(row.get("digest", ""))}
+        for row in winner_cohort_rows
+    }
+    scores = _aggregate(db, SCORE_SNAPSHOT_SQL)
+    active_public = [{**_safe_identity(row), "active_assignment": True} for row in active_result]
+    winner_public = [_safe_identity(row) for row in winner_result]
+    for value in (active_public, winner_public):
+        _require_public(value)
+    raw_count = sum(item["row_count"] for item in raw_by_mode.values())
+    raw_digest = sha256_json(raw_by_mode)
+    learning = {"bandit_weights": bandit, "optimizer_state": optimizer}
+    return {
+        "schema_version": SCHEMA_VERSION + "-db-capture",
+        "target_epoch": target_epoch,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "transaction": {"isolation": "repeatable_read", "snapshot_id": snapshot_id},
+        "populations": {
+            "active_assignments": {"row_count": len(active_public), "rows": active_public,
+                                   "digest": sha256_json(active_public)},
+            "prioritized_winners": {"row_count": len(winner_public), "rows": winner_public,
+                                     "digest": sha256_json(winner_public)},
+            "winners": winners,
+            "winner_cohorts": winner_cohorts,
+            "raw_trials": {"row_count": raw_count, "digest": raw_digest, "by_mode": raw_by_mode},
+            "winner_firm_scores": scores,
+        },
+        "learning_snapshots": learning,
+        "source_hashes": {"snapshot_id": sha256_json(snapshot_id), "winner_population": winners["digest"]},
+        "config_hashes": {"capture_sql": sha256_json({"raw": RAW_RUNS_DIGEST_SQL, "active": ACTIVE_ASSIGNMENTS_SQL})},
+        "data_hashes": {"raw_trials": raw_digest, "scores": scores["digest"]},
+    }
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -401,6 +807,17 @@ def _parser() -> argparse.ArgumentParser:
     activate.add_argument("--manifest", type=Path, required=True)
     activate.add_argument("--checkpoint", type=Path)
     activate.add_argument("--receipt", type=Path)
+    report = sub.add_parser("report", help="pair old/new same-window and fresh-window results")
+    report.add_argument("--manifest", type=Path, required=True)
+    report.add_argument("--old-results", type=Path, required=True)
+    report.add_argument("--new-results", type=Path, required=True)
+    report.add_argument("--fresh-results", type=Path)
+    report.add_argument("--output", type=Path, required=True)
+    capture = sub.add_parser("capture-db", help="read-only repeatable-read population capture")
+    capture.add_argument("--target-epoch", required=True)
+    capture.add_argument("--output", type=Path, required=True)
+    capture.add_argument("--dsn-env", default="RALPH_DATABASE_URL",
+                         help="environment variable containing a DB URL (never written to output)")
     return parser
 
 
@@ -447,6 +864,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                     checkpoint_value["summary"] = coverage_summary(manifest, checkpoint_value)
                 _write_json(checkpoint, checkpoint_value)
                 print(f"published manifest={args.output} checkpoint={checkpoint}")
+            return 0
+        if args.command == "report":
+            manifest = _load_json(args.manifest)
+            report = build_attribution_report(
+                manifest, _load_json(args.old_results), _load_json(args.new_results),
+                _load_json(args.fresh_results) if args.fresh_results else None,
+            )
+            _write_json(args.output, report)
+            print(json.dumps({key: report[key] for key in (
+                "manifest_hash", "target_epoch", "denominator", "paired_same_window",
+                "fresh_window_paired", "unpaired",
+            )}, indent=2, sort_keys=True))
+            return 0
+        if args.command == "capture-db":
+            dsn = os.environ.get(args.dsn_env)
+            if not dsn:
+                raise InventoryError(f"database URL environment variable {args.dsn_env} is not set")
+            try:
+                from sqlalchemy import create_engine  # type: ignore
+            except ImportError as exc:
+                raise InventoryError("capture-db requires SQLAlchemy in the runtime environment") from exc
+            engine = create_engine(dsn)
+            try:
+                with engine.connect() as db:
+                    capture = capture_database(db, args.target_epoch)
+                    _write_json(args.output, capture)
+                    db.rollback()
+            finally:
+                engine.dispose()
+            print(json.dumps({"target_epoch": capture["target_epoch"],
+                              "snapshot_id": capture["transaction"]["snapshot_id"],
+                              "output": str(args.output)}, indent=2, sort_keys=True))
             return 0
         manifest = _load_json(args.manifest)
         checkpoint = _load_json(args.checkpoint) if args.checkpoint else None

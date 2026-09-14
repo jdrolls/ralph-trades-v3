@@ -41,6 +41,13 @@ using the same winner are never collapsed into one review row. Rows are ordered 
 Every row has one of `complete`, `pending`, `deferred`, or `error`, with a reason
 for deferred/error work. Missing artifacts are deferred rather than scored as zero.
 The denominator and all four counts are included in the manifest/checkpoint summary.
+An active seat is complete only when its immutable evaluation evidence names the
+target epoch, economic evaluation, source snapshot, and source revision. A
+`complete` status supplied by an upstream snapshot is not trusted by itself.
+Active seats must also be one-to-one and contain winner, firm, account size,
+assigned contract size, session start/end, canonical trading days, enabled and
+sim liveness state, and unambiguous sim/prop/strategy lineage. Missing or
+ambiguous fields are preserved as a seat row and deferred fail-closed.
 
 Activation is a separate, fail-closed check:
 
@@ -63,6 +70,36 @@ python scripts/inventory_cutover.py activate \
   --checkpoint inventory-manifest.json.checkpoint.json \
   --receipt inventory-activation.json
 ```
+
+For a bounded, read-only database population fence, use a repeatable-read
+connection. The URL is read only from the named environment variable and is
+never serialized:
+
+```bash
+RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py capture-db \
+  --target-epoch firm-score-corrected-economics-v1 \
+  --output inventory-db-capture.json
+```
+
+`capture-db` records active/prioritized rows by identity, but records raw runs,
+learning state, and score populations as deterministic counts/digests. Every
+`runs` query is explicitly filtered by `eval` or `pa`; no raw million-row JSON is
+materialized. It never commits a transaction.
+
+After old and corrected workers produce result references, generate the paired
+same-window and fresh-window attribution denominator:
+
+```bash
+python scripts/inventory_cutover.py report \
+  --manifest inventory-manifest.json \
+  --old-results old-results.json \
+  --new-results corrected-results.json \
+  --fresh-results fresh-results.json \
+  --output inventory-attribution.json
+```
+
+Only exact same-window pairs count as paired attribution. Missing/mismatched
+results stay in the denominator rather than being interpreted as zero effect.
 
 `activate` refuses to produce a successful receipt while any active assignment or
 edge-validated shortlist row is pending, errored, or deferred without a specific

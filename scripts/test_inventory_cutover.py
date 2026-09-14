@@ -26,7 +26,14 @@ def row(winner_id: str, *, active: bool = False, edge: str | None = None, archiv
         "edge_status": edge,
         "archived": archived,
         "strategy_identity": {"instrument": "NQ", "session": "us"},
-        "assignment_identity": {"sim_account_id": f"sim-{winner_id}"} if active else {},
+        "assignment_identity": ({
+            "sim_account_id": f"sim-{winner_id}", "prop_account_id": f"prop-{winner_id}",
+            "prop_winner_id": winner_id, "live_strategy_id": f"live-{winner_id}",
+            "strategy_type_id": "trend", "assigned_contract_size": 1,
+            "session_start": "09:30:00", "session_end": "16:00:00",
+            "trading_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+            "is_enabled": True, "sim_account_active": True,
+        } if active else {}),
         "artifact_available": True,
     }
     value.update(extra)
@@ -53,7 +60,7 @@ class InventoryCutoverTests(unittest.TestCase):
         ], "cash-v2")
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].cohort, "active_assignment")
-        self.assertEqual(candidates[0].assignment_identity, {"sim_account_id": "money-seat-7"})
+        self.assertEqual(candidates[0].assignment_identity["sim_account_id"], "money-seat-7")
 
     def test_secret_shaped_identity_keys_are_not_exported(self):
         manifest = inventory.build_manifest({"rows": [row(
@@ -77,6 +84,15 @@ class InventoryCutoverTests(unittest.TestCase):
         self.assertEqual(summary["counts"], {"complete": 1, "pending": 1, "deferred": 0, "error": 0})
         self.assertFalse(summary["priority_complete"])
         self.assertFalse(summary["priority_resolved"])
+
+    def test_self_asserted_complete_without_target_epoch_evidence_is_error(self):
+        manifest = inventory.build_manifest({"rows": [row(
+            "claimed", active=True, coverage_status="complete", coverage_reason="worker said so",
+        )]}, "cash-v2")
+        key = manifest["candidates"][0]["key"]
+        self.assertEqual(manifest["coverage"][key]["status"], "error")
+        with self.assertRaisesRegex(inventory.InventoryError, "priority coverage"):
+            inventory.verify_activation(manifest)
 
     def test_worker_plan_pins_exact_target_epoch(self):
         candidate = inventory.normalize_rows([row("w1")], "firm-score-corrected-economics-v1")[0]
@@ -147,11 +163,25 @@ class InventoryCutoverTests(unittest.TestCase):
         self.assertEqual(len(candidates), 2)
         self.assertNotEqual(candidates[0].key, candidates[1].key)
 
-    def test_active_assignment_without_identity_fails_closed(self):
-        with self.assertRaisesRegex(inventory.InventoryError, "assignment_identity"):
-            inventory.normalize_rows([
-                row("w1", active=True, assignment_identity={}),
-            ], "cash-v2")
+    def test_active_assignment_without_identity_is_preserved_and_deferred(self):
+        manifest = inventory.build_manifest({"rows": [row(
+            "w1", active=True, assignment_identity={}, prop_account_id=None,
+            prop_winner_id=None, live_strategy_id=None, strategy_type_id=None,
+            assigned_contract_size=None, session_start=None, session_end=None,
+            trading_days=None, is_enabled=None, sim_account_active=None,
+        )]}, "cash-v2")
+        self.assertEqual(len(manifest["candidates"]), 1)
+        self.assertEqual(manifest["coverage"][manifest["candidates"][0]["key"]]["status"], "deferred")
+
+    def test_custom_trading_days_are_deferred_fail_closed(self):
+        manifest = inventory.build_manifest({"rows": [row(
+            "w1", active=True,
+            assignment_identity={**row("w1", active=True)["assignment_identity"],
+                                 "trading_days": ["Tue", "Wed"]},
+        )]}, "cash-v2")
+        key = manifest["candidates"][0]["key"]
+        self.assertEqual(manifest["coverage"][key]["status"], "deferred")
+        self.assertIn("trading_days", manifest["coverage"][key]["reason"])
 
     def test_complete_checkpoint_requires_immutable_evidence_identity(self):
         manifest = inventory.build_manifest({"rows": [row("active", active=True)]}, "cash-v2")
@@ -170,6 +200,70 @@ class InventoryCutoverTests(unittest.TestCase):
                 "--output", str(output_path),
             ]), 0)
             self.assertFalse(output_path.exists())
+
+    def test_attribution_report_keeps_same_window_pair_and_fresh_window_denominator(self):
+        manifest = inventory.build_manifest({"rows": [row("w1"), row("w2", edge="edge_validated")]}, "cash-v2")
+        keys = [item["key"] for item in manifest["candidates"]]
+        old = [{"candidate_key": key, "target_epoch": "legacy-v1", "window": "2026-01", "metrics": {"score": 1}}
+               for key in keys]
+        new = [{"candidate_key": keys[0], "target_epoch": "cash-v2", "window": "2026-01",
+                "metrics": {"score": 3}},
+               {"candidate_key": keys[1], "target_epoch": "cash-v2", "window": "2026-02",
+                "metrics": {"score": 2}}]
+        fresh = [{"candidate_key": keys[0], "target_epoch": "cash-v2", "window": "2026-03",
+                  "metrics": {"score": 4}}]
+        report = inventory.build_attribution_report(manifest, old, new, fresh)
+        self.assertEqual(report["denominator"], 2)
+        self.assertEqual(report["paired_same_window"], 1)
+        self.assertEqual(report["fresh_window_paired"], 1)
+        self.assertEqual(report["rows"][0]["attribution"], {"score": 2.0})
+        self.assertEqual(report["by_cohort"]["nonarchived"]["denominator"], 1)
+
+    def test_capture_is_repeatable_read_mode_filtered_and_does_not_expand_raw_rows(self):
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+            def mappings(self):
+                return self
+            def all(self):
+                return self.rows
+
+        class DB:
+            def __init__(self):
+                self.calls = []
+            def execute(self, statement, params):
+                sql = str(statement)
+                self.calls.append((sql, dict(params)))
+                if "txid_current_snapshot" in sql:
+                    return Result([{"snapshot_id": "1:2:"}])
+                if "FROM live_strategies" in sql:
+                    return Result([{"live_strategy_id": "7", "winner_id": "w1"}])
+                if "FROM winners w" in sql and "COUNT(*)" not in sql:
+                    return Result([{"winner_id": "w1", "status": "discovered"}])
+                if "FROM runs" in sql:
+                    return Result([{"row_count": 5, "digest": "run-digest-" + str(params["mode"])}])
+                if "FROM bandit_weights" in sql or "FROM optimizer_state" in sql:
+                    return Result([{"row_count": 1, "digest": "learning-" + str(params["mode"])}])
+                if "FROM winner_firm_scores" in sql:
+                    return Result([{"row_count": 2, "digest": "score-digest"}])
+                if "GROUP BY CASE WHEN w.status" in sql:
+                    return Result([
+                        {"cohort": "archived", "row_count": 1, "digest": "archived-digest"},
+                        {"cohort": "nonarchived", "row_count": 2, "digest": "active-digest"},
+                    ])
+                if "FROM winners" in sql:
+                    return Result([{"row_count": 3, "digest": "winner-digest"}])
+                return Result([])
+
+        db = DB()
+        capture = inventory.capture_database(db, "cash-v2")
+        self.assertEqual(capture["transaction"]["isolation"], "repeatable_read")
+        self.assertEqual(capture["populations"]["raw_trials"]["row_count"], 10)
+        self.assertEqual(set(capture["populations"]["winner_cohorts"]), {"archived", "nonarchived"})
+        self.assertNotIn("rows", capture["populations"]["raw_trials"])
+        run_calls = [(sql, params) for sql, params in db.calls if "FROM runs" in sql]
+        self.assertEqual({params["mode"] for _, params in run_calls}, {"eval", "pa"})
+        self.assertTrue(all("optimization_mode =" in sql for sql, _ in run_calls))
 
 
 if __name__ == "__main__":
