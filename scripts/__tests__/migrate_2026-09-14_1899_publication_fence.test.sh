@@ -20,6 +20,8 @@ ACTUAL_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE" "$ABA
   || { echo 'FAIL: migration writes a money-path account table' >&2; exit 1; }
 ! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$STAGING" \
   || { echo 'FAIL: staging migration writes a money-path account table' >&2; exit 1; }
+! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$ABANDON" \
+  || { echo 'FAIL: abandonment migration writes a money-path account table' >&2; exit 1; }
 
 docker run -d --name "$CONTAINER" -e POSTGRES_PASSWORD=test postgres:16 >/dev/null
 for _ in $(seq 1 60); do
