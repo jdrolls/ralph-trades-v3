@@ -1161,8 +1161,8 @@ router.get('/api/leaderboard/candidates', async (c) => {
     return c.json({
       candidates: [],
       pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false },
-      error: 'candidate_leaderboard view may not exist yet. Run migrate_2026-06-23_candidate_leaderboard.sql',
-    });
+      error: 'Corrected candidate publication is unavailable. Apply the #1899 four-migration sequence through migrate_2026-09-14_1899_candidate_publication.sql',
+    }, 503);
   }
 });
 

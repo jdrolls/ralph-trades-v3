@@ -14,8 +14,8 @@
 export type GateStatus = 'passed' | 'pending' | 'failed' | 'not_scored';
 
 /**
- * One row of the read-only `candidate_leaderboard` view created in #771
- * (migrate_2026-06-23_candidate_leaderboard.sql). Grain: one row per
+ * One row of the read-only `candidate_leaderboard` view, fenced to corrected
+ * economics by migrate_2026-09-14_1899_candidate_publication.sql. Grain: one row per
  * (winner_id, firm). postgres.js returns NUMERIC/int8 as strings and float8/int4
  * as numbers; the mapper coerces, so numeric fields are typed loosely here.
  */
