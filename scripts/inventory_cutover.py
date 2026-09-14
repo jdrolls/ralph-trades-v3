@@ -973,7 +973,7 @@ OPTIMIZER_SNAPSHOT_SQL = """
 SELECT os.mode::text AS mode, COUNT(*)::bigint AS row_count,
        md5(COALESCE(string_agg(md5(concat_ws('|', os.id::text, os.strategy_type_id::text,
            os.instrument_id::text, os.regime_id::text,
-           md5(COALESCE(encode(os.model_pickle, 'hex'), ''))), '' ORDER BY os.id), '')) AS digest
+           md5(COALESCE(encode(os.model_pickle, 'hex'), '')))), '' ORDER BY os.id), '')) AS digest
 FROM optimizer_state os
 WHERE os.mode = :mode
 GROUP BY os.mode
