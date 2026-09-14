@@ -1,4 +1,4 @@
--- #1899 follow-up: epoch-keyed score staging for separate computation and
+-- #1899 ordered follow-up (after publication_fence): epoch-keyed score staging for separate computation and
 -- publication.  The old winner_firm_scores grain cannot hold two epochs for
 -- one candidate, so it is never used as the current publication surface.
 \set ON_ERROR_STOP on
@@ -282,15 +282,9 @@ BEGIN
     END IF;
     INSERT INTO public.economic_model_epoch_events (epoch_id, event_type, actor, reason)
     VALUES (p_epoch_id, 'activated', COALESCE(NULLIF(p_actor, ''), current_user), p_reason);
-    PERFORM set_config('ralph_1899.transition', 'on', true);
-    UPDATE public.winner_firm_scores
-       SET economic_publication_status = CASE WHEN economic_epoch_id IS NULL THEN 'legacy_unavailable' ELSE 'epoch_unavailable' END
-     WHERE economic_epoch_id IS DISTINCT FROM p_epoch_id
-       AND economic_publication_status <> 'legacy_unavailable';
-    -- Do not mutate rows belonging to the retired epoch.  The active-epoch
-    -- join below is the visibility fence, and preserving those rows is what
-    -- makes rollback able to restore the immediately prior publication.
-    PERFORM set_config('ralph_1899.transition', 'off', true);
+    -- Do not mutate legacy or retired-epoch rows.  The active-epoch join below
+    -- is the visibility fence, and preserving staged rows is what makes
+    -- rollback able to restore the immediately prior publication.
     RETURN p_epoch_id;
 END;
 $$;
@@ -311,14 +305,10 @@ BEGIN
      ORDER BY ev.event_id DESC LIMIT 1;
     INSERT INTO public.economic_model_epoch_events (epoch_id, event_type, actor, reason)
     VALUES (p_epoch_id, 'rolled_back', COALESCE(NULLIF(p_actor, ''), current_user), p_reason);
-    PERFORM set_config('ralph_1899.transition', 'on', true);
-    UPDATE public.winner_firm_scores SET economic_publication_status = 'rolled_back_unavailable'
-     WHERE economic_epoch_id = p_epoch_id;
     -- Preserve staged rows: the active-epoch join hides B after rollback and
     -- reactivation of A makes its immutable rows visible again.  Mutating B
     -- here would both destroy rollback evidence and trip its retired-state
     -- fence in the same transaction.
-    PERFORM set_config('ralph_1899.transition', 'off', true);
     IF prior_id IS NOT NULL THEN
         INSERT INTO public.economic_model_epoch_events (epoch_id, event_type, actor, reason)
         VALUES (prior_id, 'activated', COALESCE(NULLIF(p_actor, ''), current_user), 'restored by rollback');
@@ -339,6 +329,11 @@ SELECT s.*,
   JOIN public.economic_active_model_epoch e ON e.id = s.economic_epoch_id
   JOIN public.winner_economic_evaluations ev ON ev.id = s.economic_evaluation_id
  WHERE s.economic_publication_status = 'published'
+   AND e.objective_identity = 'firm-score:eval-pass-plus-pa-net-cash:v1'
+   AND e.model_version = 'firm-economic-evaluation-v2'
+   AND e.cost_model_version = 'round-trip-cost/v2'
+   AND e.fill_model_version = 'explicit-baseline-fill/v3'
+   AND e.rule_version = 'firm-simulation-v3-declared-equity-path'
    AND s.economic_evaluation_id IS NOT NULL
    AND s.economic_objective_identity IS NOT NULL
    AND s.economic_provenance IS NOT NULL

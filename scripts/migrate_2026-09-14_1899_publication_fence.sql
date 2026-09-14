@@ -12,6 +12,19 @@
 BEGIN;
 SET LOCAL search_path = public;
 
+DO $$
+BEGIN
+    IF to_regclass('public.winner_firm_score_epoch_results') IS NOT NULL THEN
+        RAISE EXCEPTION '#1899 publication_fence must not be re-applied after publication_staging; apply the ordered migration set only once';
+    END IF;
+END $$;
+
+-- The base ledger originally constrained one result per firm/product grain.
+-- Corrected evaluations are immutable snapshots, so a newer data window in the
+-- same epoch has a different evaluation_key and must append rather than collide.
+ALTER TABLE public.winner_economic_evaluations
+    DROP CONSTRAINT IF EXISTS winner_economic_evaluations_identity;
+
 ALTER TABLE public.economic_model_epochs
     ADD COLUMN IF NOT EXISTS objective_identity TEXT;
 
@@ -143,14 +156,39 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
     CONSTRAINT economic_evaluation_attempt_json_shapes CHECK (
         jsonb_typeof(provenance) = 'object' AND jsonb_typeof(result) = 'object'
     ),
-    UNIQUE (attempt_key, status, available_at)
+    -- A logical outcome is recorded once per immutable epoch.  ``available_at``
+    -- is evidence time, not retry identity; including it here would make every
+    -- retry a distinct row and defeat resume idempotency.
+    UNIQUE (epoch_id, attempt_key, status)
 );
 
 ALTER TABLE public.economic_evaluation_attempts
     ADD COLUMN IF NOT EXISTS optimization_mode TEXT,
     ADD COLUMN IF NOT EXISTS product_rule_version TEXT;
 DO $$
+DECLARE stale_constraint NAME;
 BEGIN
+    SELECT conname INTO stale_constraint
+      FROM pg_constraint
+     WHERE conrelid = 'public.economic_evaluation_attempts'::regclass
+       AND contype = 'u'
+       AND pg_get_constraintdef(oid) = 'UNIQUE (attempt_key, status, available_at)'
+     LIMIT 1;
+    IF stale_constraint IS NOT NULL THEN
+        EXECUTE format(
+            'ALTER TABLE public.economic_evaluation_attempts DROP CONSTRAINT %I',
+            stale_constraint
+        );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'economic_evaluation_attempts_epoch_attempt_status_key'
+           AND conrelid = 'public.economic_evaluation_attempts'::regclass
+    ) THEN
+        ALTER TABLE public.economic_evaluation_attempts
+            ADD CONSTRAINT economic_evaluation_attempts_epoch_attempt_status_key
+            UNIQUE (epoch_id, attempt_key, status);
+    END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
          WHERE conname = 'economic_evaluation_attempt_mode_check'
@@ -368,15 +406,6 @@ BEGIN
     END IF;
     INSERT INTO public.economic_model_epoch_events (epoch_id, event_type, actor, reason)
     VALUES (p_epoch_id, 'activated', COALESCE(NULLIF(p_actor, ''), current_user), p_reason);
-    PERFORM set_config('ralph_1899.transition', 'on', true);
-    UPDATE public.winner_firm_scores
-       SET economic_publication_status = CASE
-           WHEN economic_epoch_id IS NULL THEN 'legacy_unavailable'
-           ELSE 'epoch_unavailable'
-       END
-     WHERE economic_epoch_id IS DISTINCT FROM p_epoch_id
-       AND economic_publication_status <> 'legacy_unavailable';
-    PERFORM set_config('ralph_1899.transition', 'off', true);
     RETURN p_epoch_id;
 END;
 $$;
@@ -391,11 +420,6 @@ BEGIN
     END IF;
     INSERT INTO public.economic_model_epoch_events (epoch_id, event_type, actor, reason)
     VALUES (p_epoch_id, 'rolled_back', COALESCE(NULLIF(p_actor, ''), current_user), p_reason);
-    PERFORM set_config('ralph_1899.transition', 'on', true);
-    UPDATE public.winner_firm_scores
-       SET economic_publication_status = 'rolled_back_unavailable'
-     WHERE economic_epoch_id = p_epoch_id;
-    PERFORM set_config('ralph_1899.transition', 'off', true);
     RETURN p_epoch_id;
 END;
 $$;
@@ -437,8 +461,13 @@ DECLARE
     old_payload JSONB;
     new_payload JSONB;
 BEGIN
-    IF current_setting('ralph_1899.transition', true) = 'on' THEN RETURN NEW; END IF;
     SELECT id INTO active_id FROM public.economic_active_model_epoch LIMIT 1;
+    IF TG_OP = 'DELETE' THEN
+        IF active_id = OLD.economic_epoch_id THEN
+            RAISE EXCEPTION '#1899 active score cannot be deleted; publish an explicit unavailable/replacement state' USING ERRCODE = '55006';
+        END IF;
+        RETURN OLD;
+    END IF;
     IF active_id IS NULL THEN
         SELECT id INTO prepared_id FROM public.economic_model_epoch_current_state
          WHERE state = 'prepared' ORDER BY event_at DESC, id DESC LIMIT 1;
@@ -491,9 +520,6 @@ BEGIN
         OR NEW.economic_available_at < NEW.economic_evaluated_at
     ) THEN
         RAISE EXCEPTION '#1899 published score requires complete epoch/evaluation/provenance timestamps' USING ERRCODE = '23514';
-    END IF;
-    IF TG_OP = 'DELETE' AND active_id = OLD.economic_epoch_id THEN
-        RAISE EXCEPTION '#1899 active score cannot be deleted; publish an explicit unavailable/replacement state' USING ERRCODE = '55006';
     END IF;
     RETURN NEW;
 END;

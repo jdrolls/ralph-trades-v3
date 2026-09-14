@@ -24,8 +24,21 @@ is accepted only for the same manifest hash and exact epoch.
 The existing firm-score worker is intentionally not started by this tool. Its
 commands are emitted as a deterministic work plan, with the manifest epoch as the
 publication fence. An operator can run/review the existing worker under its normal
-quiescence and model checks, then record each result in the checkpoint. This avoids
+quiescence and model checks, then reconcile its database results into the checkpoint. This avoids
 silently launching a broad production writer from an inventory command.
+
+## Required migration order
+
+Apply these migrations in this exact lexical order before deploying any consumer
+of `winner_firm_scores_current` or starting the corrected worker:
+
+1. `migrate_2026-09-14_1899_economic_epochs.sql`
+2. `migrate_2026-09-14_1899_publication_fence.sql`
+3. `migrate_2026-09-14_1899_publication_staging.sql`
+
+The staging migration depends on columns and functions created by the publication
+fence, and it deliberately installs the final no-fallback current view. Abort the
+deployment if any migration fails or if that view is absent afterward.
 
 ## Priority and coverage
 
@@ -127,6 +140,21 @@ its canonical source identity, and carries capture population digests into the
 manifest. Raw trials remain count/digest-only; active and prioritized rows are
 the row-addressable work set.
 
+After each bounded worker batch (and after an interrupted batch), rebuild the
+checkpoint directly from immutable database evidence. This command is read-only
+against PostgreSQL and atomically replaces only the local checkpoint file:
+
+```bash
+RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py reconcile \
+  --manifest inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json
+```
+
+Published evidence must name the exact target epoch, evaluation key, source
+snapshot hash, and source revision. One economic result is mapped to every
+row-addressable paid seat that uses that winner/firm/size; unrelated database rows
+cannot enter the manifest denominator.
+
 `capture-db` drives the active-seat population from active
 `prop_farm_accounts` (including eval/PA-active states), then left-joins sim,
 live, and winner records. An unassigned prop account or missing live mapping is
@@ -181,6 +209,32 @@ commit/configuration/data snapshot used to assemble the inventory.
 The tool is resumable because the immutable manifest does not change while
 checkpoints do. Checkpoint updates must use only manifest keys and one of the four
 coverage states. A checkpoint from another epoch or manifest is rejected.
+
+## Maintenance-window drill
+
+Before real activation, record the enabled/active state of the engine, firm-score
+timer, and firm-score service, then stop only discovery and score writers. Leave
+live execution, market data, reconciliation, and payout monitoring running. Retain
+receipts for each fail-closed case:
+
+1. Run `activate` against the initial pending checkpoint; require exit 2 and verify
+   that no active epoch changed.
+2. Start one bounded manifest worker command, interrupt it, rerun the same command,
+   and run `reconcile`; evaluation and attempt counts must converge without a
+   duplicate logical outcome.
+3. Invoke the retired persisted legacy scorer and require its pre-database exit 2.
+   If canonical workers overlap, verify epoch/result unique keys converge and the
+   current view exposes only the corrected identity.
+4. Activate the prepared epoch, verify manifest/source/model identities and the
+   assignment hash, then rehearse rollback in a transaction (or against the prior
+   corrected epoch when one exists). Verify prior-state visibility and immutable
+   staged rows.
+5. Restore every service/timer to its captured enabled/active state and verify the
+   deployed Git revision on both hosts.
+
+A failed preflight, missing view, changed assignment hash, unresolved priority row,
+or service-state mismatch aborts activation. Store commands, exit codes, row counts,
+epoch states, and hashes in the cutover artifact directory.
 
 ## Rollback
 

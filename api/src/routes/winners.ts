@@ -1039,6 +1039,7 @@ router.get('/api/winners/:id/firm-scores', async (c) => {
     JOIN runs r ON r.id = w.run_id
     WHERE wfs.winner_id = ${id}
       AND r.optimization_mode = w.winner_mode
+      AND wfs.economic_optimization_mode = w.winner_mode
     ORDER BY wfs.firm
   `;
   return c.json(scores);
@@ -1156,7 +1157,7 @@ router.get('/api/winners/:id/best-firm', async (c) => {
            w.apex_potential_score, w.apex_pass_rate,
            w.phase1_score, w.phase2_score, w.phase3_score,
            r.apex_phase1_avg_days,
-           r.contract_size
+           r.contract_size, w.winner_mode
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     WHERE w.id = ${id}
@@ -1173,6 +1174,7 @@ router.get('/api/winners/:id/best-firm', async (c) => {
            contract_compatible, error_message
     FROM winner_firm_scores_current
     WHERE winner_id = ${id}
+      AND economic_optimization_mode = ${winner.winner_mode}
     ORDER BY firm, account_size
   `;
 
@@ -1512,6 +1514,7 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
                ${scoreColumn} AS decision_score
         FROM winner_firm_scores_current wfs
         WHERE wfs.winner_id = ${id}
+          AND wfs.economic_optimization_mode = ${winner.winner_mode}
         ORDER BY wfs.contract_compatible DESC NULLS LAST,
                  (wfs.account_size = 50000) DESC,
                  ${scoreColumn} DESC NULLS LAST,

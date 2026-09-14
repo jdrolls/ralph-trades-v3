@@ -117,6 +117,21 @@ class InventoryCutoverTests(unittest.TestCase):
         ], "cash-v2")[0]
         self.assertEqual(candidate.execution_identity["certificate_key"], "cert-1")
 
+    def test_flat_db_capture_fields_form_complete_strategy_and_run_identity(self):
+        candidate = inventory.normalize_rows([row(
+            "w1", active=True, strategy_identity=None, execution_identity=None,
+            strategy_type_id="trend", instrument_id="NQ",
+            strategy_parameters={"fast": 9}, parameters_hash="params-hash",
+            winner_mode="pa", source_run_id="run-1",
+            source_contract_policy="strict", fill_model_version="fill-v3",
+            calendar_version="calendar-v1", rule_version="rules-v1",
+            metric_version="metrics-v1",
+        )], "cash-v2")[0]
+        self.assertEqual(candidate.strategy_identity["instrument_id"], "NQ")
+        self.assertEqual(candidate.strategy_identity["parameters"], {"fast": 9})
+        self.assertEqual(candidate.evidence_identity["source_run_id"], "run-1")
+        self.assertEqual(candidate.execution_identity["fill_model_version"], "fill-v3")
+
     def test_checkpoint_resumes_without_mutating_manifest(self):
         manifest = inventory.build_manifest({"rows": [row("active", active=True)]}, "cash-v2",
                                             generated_at="2026-09-14T00:00:00Z")
@@ -124,6 +139,7 @@ class InventoryCutoverTests(unittest.TestCase):
         key = manifest["candidates"][0]["key"]
         checkpoint = inventory.checkpoint_for(manifest, {
             key: {"status": "complete", "reason": "worker-ok", "evidence": {
+                "score_epoch": "cash-v2",
                 "economic_evaluation_key": "eval-1",
                 "source_snapshot_hash": "snap-hash",
                 "source_revision": "deadbeef",
@@ -188,6 +204,15 @@ class InventoryCutoverTests(unittest.TestCase):
         key = manifest["candidates"][0]["key"]
         with self.assertRaisesRegex(inventory.InventoryError, "immutable economic evidence"):
             inventory.checkpoint_for(manifest, {key: {"status": "complete"}})
+
+    def test_complete_checkpoint_requires_exact_target_epoch(self):
+        manifest = inventory.build_manifest({"rows": [row("active", active=True)]}, "cash-v2")
+        key = manifest["candidates"][0]["key"]
+        with self.assertRaisesRegex(inventory.InventoryError, "target-epoch"):
+            inventory.checkpoint_for(manifest, {key: {"status": "complete", "evidence": {
+                "score_epoch": "cash-v1", "economic_evaluation_key": "eval-1",
+                "source_snapshot_hash": "snap-hash", "source_revision": "deadbeef",
+            }}})
 
     def test_cli_plan_is_dry_run_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -351,6 +376,7 @@ class InventoryCutoverTests(unittest.TestCase):
                 if "WHERE epoch_key" in sql:
                     return Result([{
                         "id": 77, "epoch_key": "cash-v2", "objective_identity": "obj",
+                        **inventory.CORRECTED_EPOCH_IDENTITY,
                         **{key: identity[key] for key in (
                             "source_revision", "source_snapshot_id", "source_snapshot_hash"
                         )}, "state": "prepared",
@@ -386,7 +412,8 @@ class InventoryCutoverTests(unittest.TestCase):
                 if "ralph_activate_economic_model_epoch" in sql:
                     return Result([{"epoch_id": 11}])
                 if "WHERE epoch_key" in sql:
-                    return Result([{"id": 11, "epoch_key": "cash-v2", "objective_identity": "obj",
+                    return Result([{"id": 11, "epoch_key": "cash-v2",
+                                     **inventory.CORRECTED_EPOCH_IDENTITY,
                                      "source_revision": "rev-1", "source_snapshot_id": "snap-1",
                                      "source_snapshot_hash": "hash-1", "state": "prepared"}])
                 return Result([{"id": 11, "epoch_key": "cash-v2", "state": "activated",
@@ -396,6 +423,46 @@ class InventoryCutoverTests(unittest.TestCase):
         receipt = inventory.activate_database(DB(), manifest, None, epoch_key="cash-v2")
         self.assertEqual(receipt["db_activation"]["epoch_id"], 11)
         self.assertEqual(receipt["db_activation"]["state"], "activated")
+
+    def test_db_reconciliation_populates_complete_evidence_for_each_matching_seat(self):
+        rows = [row("w1", active=True, assignment_identity={
+            **row("w1", active=True)["assignment_identity"], "sim_account_id": seat,
+            "prop_account_id": f"prop-{seat}", "live_strategy_id": f"live-{seat}",
+        }) for seat in ("seat-a", "seat-b")]
+        manifest = inventory.build_manifest({"source_hashes": {
+            "source_revision": "rev-1", "source_snapshot_id": "snap-1",
+            "source_snapshot_hash": "hash-1",
+        }, "rows": rows}, "cash-v2")
+
+        class Result:
+            def __init__(self, rows): self.rows = rows
+            def mappings(self): return self
+            def all(self): return self.rows
+
+        class DB:
+            def execute(self, statement, params):
+                sql = str(statement)
+                if "economic_model_epoch_current_state" in sql:
+                    return Result([{
+                        "id": 9, "epoch_key": "cash-v2", "state": "prepared",
+                        **inventory.CORRECTED_EPOCH_IDENTITY,
+                        "source_revision": "rev-1", "source_snapshot_id": "snap-1",
+                        "source_snapshot_hash": "hash-1",
+                    }])
+                return Result([{
+                    "winner_id": "w1", "firm": "apex", "account_size": 50000,
+                    "publication_status": "published", "error_message": None,
+                    "economic_evaluation_key": "eval-1",
+                    "source_snapshot_hash": "evidence-hash", "source_revision": "rev-1",
+                }])
+
+        checkpoint = inventory.reconcile_checkpoint(DB(), manifest)
+        self.assertEqual(checkpoint["summary"]["priority_counts"]["complete"], 2)
+        self.assertTrue(checkpoint["summary"]["priority_complete"])
+        self.assertTrue(all(
+            entry["evidence"]["score_epoch"] == "cash-v2"
+            for entry in checkpoint["coverage"].values()
+        ))
 
 
 if __name__ == "__main__":

@@ -636,7 +636,7 @@ def record_economic_failure(
             (:attempt_key, :epoch_id, :winner_id, :firm, :account_size,
              :objective_identity, :optimization_mode, :status, :reason, :available_at,
              CAST(:provenance AS jsonb), '{}'::jsonb)
-        ON CONFLICT (attempt_key, status, available_at) DO NOTHING
+        ON CONFLICT (epoch_id, attempt_key, status) DO NOTHING
     """), {
         "attempt_key": attempt_key,
         "epoch_id": epoch_id,
@@ -908,7 +908,7 @@ def insert_economic_evaluation(
                  'completed', :evaluated_at, :available_at,
                  CAST(:provenance AS jsonb), CAST(:lifecycle_result AS jsonb)
             FROM evaluation_row
-          ON CONFLICT (attempt_key, status, available_at) DO NOTHING
+          ON CONFLICT (epoch_id, attempt_key, status) DO NOTHING
           RETURNING attempt_id
         )
         SELECT id FROM evaluation_row LIMIT 1

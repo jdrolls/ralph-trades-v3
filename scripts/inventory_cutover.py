@@ -43,6 +43,13 @@ from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA_VERSION = "inventory-cutover-v1"
 DEFAULT_WORKER = "scripts/firm_score_worker.py"
+CORRECTED_EPOCH_IDENTITY = {
+    "objective_identity": "firm-score:eval-pass-plus-pa-net-cash:v1",
+    "model_version": "firm-economic-evaluation-v2",
+    "cost_model_version": "round-trip-cost/v2",
+    "fill_model_version": "explicit-baseline-fill/v3",
+    "rule_version": "firm-simulation-v3-declared-equity-path",
+}
 ACTIVE_ASSIGNMENT_STATES = frozenset({"active", "eval", "eval_passed", "funded", "pa"})
 RAW_MODES = ("eval", "pa")
 RAW_UNRECONCILABLE_MODE = "unknown_or_legacy"
@@ -306,13 +313,27 @@ def normalize_rows(rows: Iterable[Mapping[str, Any]], target_epoch: str, worker:
             size = 0
         if not _allows_incomplete_identity(raw) and (not winner or not firm or size <= 0):
             raise InventoryError("each row needs winner_id, firm, and positive account_size")
-        strategy = _safe_identity(raw.get("strategy_identity", {}))
+        supplied_strategy = raw.get("strategy_identity")
+        strategy = _safe_identity(supplied_strategy if isinstance(supplied_strategy, Mapping) else {
+            "strategy_type_id": raw.get("strategy_type_id"),
+            "instrument_id": raw.get("instrument_id"),
+            "parameters": raw.get("strategy_parameters"),
+            "parameters_hash": raw.get("parameters_hash"),
+            "winner_mode": raw.get("winner_mode"),
+        })
         assignment, assignment_issues = _normalized_assignment(raw) if _is_active_assignment(raw) else (
             _safe_identity(raw.get("assignment_identity", {})), ()
         )
         if not isinstance(assignment, Mapping):
             assignment = {}
-        execution = _safe_identity(raw.get("execution_identity", {}))
+        supplied_execution = raw.get("execution_identity")
+        execution = _safe_identity(supplied_execution if isinstance(supplied_execution, Mapping) else {
+            "source_contract_policy": raw.get("source_contract_policy"),
+            "fill_model_version": raw.get("fill_model_version"),
+            "calendar_version": raw.get("calendar_version"),
+            "rule_version": raw.get("rule_version"),
+            "metric_version": raw.get("metric_version"),
+        })
         evidence = _safe_identity({
             "edge_status": raw.get("edge_status"),
             "edge_reason": raw.get("edge_reason"),
@@ -503,13 +524,14 @@ def checkpoint_for(manifest: Mapping[str, Any], updates: Mapping[str, Mapping[st
         evidence = _safe_identity(entry.get("evidence", {}))
         if status == "complete":
             required = (
+                evidence.get("score_epoch") if isinstance(evidence, Mapping) else None,
                 evidence.get("economic_evaluation_key") if isinstance(evidence, Mapping) else None,
                 evidence.get("source_snapshot_hash") if isinstance(evidence, Mapping) else None,
                 evidence.get("source_revision") if isinstance(evidence, Mapping) else None,
             )
-            if not all(isinstance(value, str) and value.strip() for value in required):
+            if not all(isinstance(value, str) and value.strip() for value in required) or required[0] != manifest["target_epoch"]:
                 raise InventoryError(
-                    f"complete checkpoint for {key} needs immutable economic evidence identity"
+                    f"complete checkpoint for {key} needs exact target-epoch immutable economic evidence identity"
                 )
         coverage[key] = {
             "status": status,
@@ -526,7 +548,10 @@ def checkpoint_for(manifest: Mapping[str, Any], updates: Mapping[str, Mapping[st
     }
 
 
-def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def _validate_manifest_binding(
+    manifest: Mapping[str, Any], checkpoint: Mapping[str, Any] | None = None,
+) -> None:
+    """Validate immutable manifest/checkpoint identity without requiring completion."""
     if manifest.get("schema_version") != SCHEMA_VERSION:
         raise InventoryError("unsupported manifest schema")
     validate_epoch(str(manifest.get("target_epoch", "")))
@@ -542,6 +567,10 @@ def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any]
             raise InventoryError("checkpoint is for a different manifest")
         if checkpoint.get("target_epoch") != manifest.get("target_epoch"):
             raise InventoryError("checkpoint target epoch mismatch")
+
+
+def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    _validate_manifest_binding(manifest, checkpoint)
     entries = dict(manifest.get("coverage", {}))
     if checkpoint:
         entries.update(checkpoint.get("coverage", {}))
@@ -551,7 +580,7 @@ def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any]
             continue
         evidence = entry.get("evidence") or candidate_by_key.get(key, {}).get("evidence_identity", {})
         if not isinstance(evidence, Mapping) or not _complete_evidence_valid(
-            evidence, str(manifest["target_epoch"])
+            evidence, str(manifest["target_epoch"]), require_score_epoch=True
         ):
             raise InventoryError(f"complete coverage for {key} lacks immutable evaluation evidence")
     summary = coverage_summary(manifest, checkpoint)
@@ -560,6 +589,92 @@ def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any]
             "activation refused: priority coverage still has pending, unexplained, or errored rows"
         )
     return summary
+
+
+def reconcile_checkpoint(
+    db: Any, manifest: Mapping[str, Any], checkpoint: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Rebuild resumable coverage from the epoch-keyed database evidence.
+
+    This is a read-only reconciliation.  It binds the database epoch to the
+    immutable manifest source identity, maps one score result to every matching
+    active seat, and never trusts a published cache row without its immutable
+    evaluation identity.
+    """
+    _validate_manifest_binding(manifest, checkpoint)
+    target_epoch = str(manifest["target_epoch"])
+    source = _manifest_source_identity(manifest)
+    epoch_rows = _db_rows(_db_execute(db, """
+        SELECT id, epoch_key, state, objective_identity, model_version,
+               cost_model_version, fill_model_version, rule_version, source_revision,
+               source_snapshot_id, source_snapshot_hash
+          FROM public.economic_model_epoch_current_state
+         WHERE epoch_key = :target_epoch
+           AND state IN ('prepared', 'activated')
+    """, {"target_epoch": target_epoch}))
+    if len(epoch_rows) != 1:
+        raise InventoryError(f"expected one prepared/active DB epoch for {target_epoch}")
+    epoch = epoch_rows[0]
+    for field in ("source_revision", "source_snapshot_id", "source_snapshot_hash"):
+        if str(epoch.get(field) or "") != source[field]:
+            raise InventoryError(f"DB epoch {target_epoch} {field} does not match manifest")
+    for field, expected in CORRECTED_EPOCH_IDENTITY.items():
+        if str(epoch.get(field) or "") != expected:
+            raise InventoryError(
+                f"DB epoch {target_epoch} {field} is not corrected identity {expected!r}"
+            )
+
+    result_rows = _db_rows(_db_execute(db, """
+        SELECT s.winner_id::text AS winner_id, s.firm::text AS firm,
+               s.account_size::bigint AS account_size,
+               s.economic_publication_status::text AS publication_status,
+               s.error_message::text AS error_message,
+               e.evaluation_key::text AS economic_evaluation_key,
+               e.source_snapshot_hash::text AS source_snapshot_hash,
+               e.source_revision::text AS source_revision
+          FROM public.winner_firm_score_epoch_results s
+          LEFT JOIN public.winner_economic_evaluations e
+            ON e.id = s.economic_evaluation_id
+         WHERE s.economic_epoch_id = :epoch_id
+    """, {"epoch_id": epoch["id"]}))
+    by_identity = {
+        (str(row.get("winner_id") or ""), str(row.get("firm") or ""), int(row.get("account_size") or 0)): row
+        for row in result_rows
+    }
+    updates: dict[str, Mapping[str, Any]] = dict(
+        checkpoint.get("coverage", {}) if checkpoint else {}
+    )
+    for candidate in manifest.get("candidates", []):
+        identity = (
+            str(candidate.get("winner_id") or ""), str(candidate.get("firm") or ""),
+            int(candidate.get("account_size") or 0),
+        )
+        row = by_identity.get(identity)
+        if row is None:
+            continue
+        publication_status = str(row.get("publication_status") or "")
+        if publication_status == "published":
+            updates[str(candidate["key"])] = {
+                "status": "complete",
+                "reason": "database_epoch_result_published",
+                "evidence": {
+                    "score_epoch": target_epoch,
+                    "economic_evaluation_key": row.get("economic_evaluation_key"),
+                    "source_snapshot_hash": row.get("source_snapshot_hash"),
+                    "source_revision": row.get("source_revision"),
+                },
+            }
+        elif publication_status in {"deferred", "error"}:
+            updates[str(candidate["key"])] = {
+                "status": publication_status,
+                "reason": str(row.get("error_message") or f"database_{publication_status}"),
+            }
+        else:
+            updates[str(candidate["key"])] = {
+                "status": "pending",
+                "reason": f"database_publication_status:{publication_status or 'missing'}",
+            }
+    return checkpoint_for(manifest, updates)
 
 
 def _result_map(value: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
@@ -727,6 +842,22 @@ SELECT ls.live_strategy_id::text AS live_strategy_id,
        sa.id::text AS sim_account_id, sa.is_active AS sim_account_active,
        pfa.id::text AS prop_account_id, pfa.winner_id::text AS prop_winner_id,
        w.strategy_type_id::text AS strategy_type_id,
+       w.instrument_id::text AS instrument_id,
+       w.parameters AS strategy_parameters,
+       md5(COALESCE(w.parameters::text, '')) AS parameters_hash,
+       w.winner_mode::text AS winner_mode,
+       w.run_id::text AS source_run_id,
+       r.optimization_mode::text AS source_optimization_mode,
+       r.code_revision::text AS source_code_revision,
+       r.dataset_hash::text AS source_dataset_hash,
+       r.objective_identity::text AS source_objective_identity,
+       r.source_contract_policy::text AS source_contract_policy,
+       r.fill_model_version::text AS fill_model_version,
+       r.calendar_version::text AS calendar_version,
+       r.rule_version::text AS rule_version,
+       r.metric_version::text AS metric_version,
+       r.evaluated_start::text AS source_data_start,
+       r.evaluated_end::text AS source_data_end,
        pfa.status::text AS prop_status
 FROM prop_farm_accounts pfa
 LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
@@ -742,6 +873,7 @@ LEFT JOIN LATERAL (
       AND ls0.winner_id = pfa.winner_id
 ) ls ON TRUE
 LEFT JOIN winners w ON w.id = pfa.winner_id
+LEFT JOIN runs r ON r.id = w.run_id
 WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded')
 ORDER BY pfa.id
 """
@@ -1045,7 +1177,8 @@ def activate_database(
         raise InventoryError("DB epoch key must equal the manifest target epoch")
     source = _manifest_source_identity(manifest)
     rows = _db_rows(_db_execute(db, """
-        SELECT id, epoch_key, objective_identity, source_revision,
+        SELECT id, epoch_key, objective_identity, model_version,
+               cost_model_version, fill_model_version, rule_version, source_revision,
                source_snapshot_id, source_snapshot_hash, state
         FROM economic_model_epoch_current_state
         WHERE epoch_key = :epoch_key
@@ -1058,6 +1191,11 @@ def activate_database(
     for field in ("source_revision", "source_snapshot_id", "source_snapshot_hash"):
         if str(epoch.get(field) or "") != source[field]:
             raise InventoryError(f"DB epoch {epoch_key} {field} does not match manifest")
+    for field, expected in CORRECTED_EPOCH_IDENTITY.items():
+        if str(epoch.get(field) or "") != expected:
+            raise InventoryError(
+                f"DB epoch {epoch_key} {field} is not corrected identity {expected!r}"
+            )
     activated_rows = _db_rows(_db_execute(db, """
         SELECT public.ralph_activate_economic_model_epoch(
             :epoch_id, :actor, :reason
@@ -1138,6 +1276,13 @@ def _parser() -> argparse.ArgumentParser:
                          help="environment variable containing a DB URL (never written to output)")
     capture.add_argument("--source-revision",
                          help="deployed source revision; defaults to local git HEAD")
+    reconcile = sub.add_parser(
+        "reconcile", help="read epoch evidence from DB and update a local resume checkpoint"
+    )
+    reconcile.add_argument("--manifest", type=Path, required=True)
+    reconcile.add_argument("--checkpoint", type=Path, required=True)
+    reconcile.add_argument("--dsn-env", default="RALPH_DATABASE_URL",
+                           help="environment variable containing a read-only/app DB URL")
     return parser
 
 
@@ -1218,6 +1363,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"target_epoch": capture["target_epoch"],
                               "snapshot_id": capture["transaction"]["snapshot_id"],
                               "output": str(args.output)}, indent=2, sort_keys=True))
+            return 0
+        if args.command == "reconcile":
+            manifest = _load_json(args.manifest)
+            checkpoint = _load_json(args.checkpoint) if args.checkpoint.exists() else None
+            dsn = os.environ.get(args.dsn_env)
+            if not dsn:
+                raise InventoryError(f"database URL environment variable {args.dsn_env} is not set")
+            try:
+                from sqlalchemy import create_engine  # type: ignore
+            except ImportError as exc:
+                raise InventoryError("reconcile requires SQLAlchemy in the runtime environment") from exc
+            engine = create_engine(dsn)
+            try:
+                with engine.connect() as db:
+                    reconciled = reconcile_checkpoint(db, manifest, checkpoint)
+                    db.rollback()
+            finally:
+                engine.dispose()
+            _write_json(args.checkpoint, reconciled)
+            print(json.dumps({"manifest_hash": reconciled["manifest_hash"],
+                              "target_epoch": reconciled["target_epoch"],
+                              "summary": reconciled["summary"],
+                              "checkpoint": str(args.checkpoint)}, indent=2, sort_keys=True))
             return 0
         manifest = _load_json(args.manifest)
         checkpoint = _load_json(args.checkpoint) if args.checkpoint else None

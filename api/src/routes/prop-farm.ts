@@ -521,6 +521,7 @@ router.get('/api/prop-farm/candidates', async (c) => {
         FROM winner_firm_scores_current
         WHERE firm = ${firm}
           AND error_message IS NULL
+          AND economic_optimization_mode = ${phase}
       )
       SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
              w.apex_potential_score, w.apex_pass_rate,
@@ -549,6 +550,8 @@ router.get('/api/prop-farm/candidates', async (c) => {
        AND wfs.account_size = 50000
        AND wfs.economic_optimization_mode = ${phase}
       WHERE w.status IN ('discovered', 'validated')
+        AND w.winner_mode = ${phase}
+        AND r.optimization_mode = ${phase}
       ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `;
