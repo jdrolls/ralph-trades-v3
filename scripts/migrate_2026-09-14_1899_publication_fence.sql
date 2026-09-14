@@ -432,6 +432,8 @@ DECLARE
     eval_firm TEXT;
     eval_account_size INTEGER;
     eval_objective TEXT;
+    eval_evaluated_at TIMESTAMPTZ;
+    eval_available_at TIMESTAMPTZ;
     old_payload JSONB;
     new_payload JSONB;
 BEGIN
@@ -454,8 +456,10 @@ BEGIN
         RAISE EXCEPTION '#1899 publication fence: epoch % is not prepared or active', NEW.economic_epoch_id USING ERRCODE = '55006';
     END IF;
     IF NEW.economic_evaluation_id IS NOT NULL THEN
-        SELECT epoch_id, winner_id, firm, account_size, objective_identity
-          INTO eval_epoch, eval_winner, eval_firm, eval_account_size, eval_objective
+        SELECT epoch_id, winner_id, firm, account_size, objective_identity,
+               evaluated_at, available_at
+          INTO eval_epoch, eval_winner, eval_firm, eval_account_size, eval_objective,
+               eval_evaluated_at, eval_available_at
           FROM public.winner_economic_evaluations
          WHERE id = NEW.economic_evaluation_id;
         IF NOT FOUND OR eval_epoch IS DISTINCT FROM NEW.economic_epoch_id
@@ -466,6 +470,10 @@ BEGIN
         END IF;
         IF eval_objective IS DISTINCT FROM NEW.economic_objective_identity THEN
             RAISE EXCEPTION '#1899 score objective identity does not match its evaluation' USING ERRCODE = '23514';
+        END IF;
+        IF NEW.economic_evaluated_at IS DISTINCT FROM eval_evaluated_at
+           OR NEW.economic_available_at IS DISTINCT FROM eval_available_at THEN
+            RAISE EXCEPTION '#1899 score publication timestamps do not match immutable evaluation' USING ERRCODE = '23514';
         END IF;
     END IF;
     IF TG_OP = 'UPDATE' AND active_id = NEW.economic_epoch_id
@@ -512,7 +520,8 @@ SELECT wfs.*,
    AND wfs.economic_provenance IS NOT NULL
    AND wfs.economic_evaluated_at IS NOT NULL
    AND wfs.economic_available_at IS NOT NULL
-   AND wfs.economic_available_at <= clock_timestamp();
+   AND wfs.economic_available_at <= clock_timestamp()
+   AND ev.available_at <= clock_timestamp();
 
 COMMENT ON VIEW public.winner_firm_scores_current IS
     '#1899 sole no-fallback score surface: exact active epoch, evaluation, provenance, and availability only.';

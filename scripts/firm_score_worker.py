@@ -460,8 +460,6 @@ def upsert_score(
                 economic_publication_status = EXCLUDED.economic_publication_status,
                 scored_at = NOW()
             WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
-              AND (winner_firm_scores.economic_epoch_id IS NULL
-                   OR winner_firm_scores.economic_epoch_id = EXCLUDED.economic_epoch_id)
         """), {
             "wid": winner_id, "firm": firm, "acct": account_size,
             "err": str(result["error"])[:500],
@@ -537,8 +535,6 @@ def upsert_score(
             news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
             scored_at = NOW()
         WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
-          AND (winner_firm_scores.economic_epoch_id IS NULL
-               OR winner_firm_scores.economic_epoch_id = EXCLUDED.economic_epoch_id)
     """), {
         "wid": winner_id, "firm": firm, "acct": account_size,
         "epr": result["eval_pass_rate"], "ead": result["eval_avg_days"],
