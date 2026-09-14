@@ -361,8 +361,23 @@ _PERSIST_PROVENANCE = {
 
 
 def test_fill_model_tags_and_measured_gate_version_are_literal_contracts():
-    assert ev.edge_fill_model_tag(True) == "pessimistic+conservative_tp"
-    assert ev.edge_fill_model_tag(False) == "pessimistic+optimistic_tp"
+    assert ev.edge_fill_model_tag(True) == (
+        "legacy-single-charge/v1+legacy-fill/v1+"
+        "stop-at_stop+tp-trade_through+tod-off:eta=pessimistic;"
+        "stop_gap=at_stop;tp=trade_through;tod=off;intrabar=stop_first"
+    )
+    assert ev.edge_fill_model_tag(False) == (
+        "legacy-single-charge/v1+legacy-fill/v1+"
+        "stop-at_stop+tp-touch+tod-off:eta=pessimistic;"
+        "stop_gap=at_stop;tp=touch;tod=off;intrabar=stop_first"
+    )
+    assert ev.edge_fill_model_tag(
+        True, tod_slippage=True, stop_gap_through=True
+    ) == (
+        "legacy-single-charge/v1+legacy-fill/v1+"
+        "stop-observed_open+tp-trade_through+tod-on:eta=pessimistic;"
+        "stop_gap=observed_open;tp=trade_through;tod=on;intrabar=stop_first"
+    )
     assert not ev.EDGE_GATE_VERSION.endswith("?")
     assert not ev.EDGE_GATE_VERSION_APPEAL.endswith("?")
 
@@ -470,26 +485,28 @@ def test_compute_winner_verdict_stamps_provenance_on_every_exit(monkeypatch):
         assert result["edge_gate_version"] == ev.EDGE_GATE_VERSION
         assert result["edge_fill_model"] == fill_model
 
+    conservative = ev.edge_fill_model_tag(True)
+    optimistic = ev.edge_fill_model_tag(False)
     # NULL discovery_data_end returns before a backtest, but is still a known scoring attempt.
     assert_provenance(ev.compute_winner_verdict(
         {**winner, "discovery_data_end": None}, _Args(), 0.10),
-        "pessimistic+conservative_tp")
+        conservative)
 
     monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"error": "backtest boom"})
     assert_provenance(ev.compute_winner_verdict(
         winner, _Args(tp_optimistic_fill=True), 0.10),
-        "pessimistic+optimistic_tp")
+        optimistic)
 
     monkeypatch.setattr(ev, "run_full_backtest", _bt_normal_regime)
     monkeypatch.setattr(ev, "_split_oos_insample_full",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("split boom")))
     assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
-                      "pessimistic+conservative_tp")
+                      conservative)
 
     monkeypatch.setattr(ev, "_split_oos_insample_full",
                         lambda *a, **k: ([], [], [], True, None, None))
     assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
-                      "pessimistic+conservative_tp")
+                      conservative)
 
     monkeypatch.setattr(ev, "_split_oos_insample_full",
                         lambda *a, **k: ([1.0, 1.0], ["2026-05-02", "2026-05-03"], [1.0, 1.0], False,
@@ -497,11 +514,11 @@ def test_compute_winner_verdict_stamps_provenance_on_every_exit(monkeypatch):
     monkeypatch.setattr(ev, "compute_expectancy_ci",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CI boom")))
     assert_provenance(ev.compute_winner_verdict(winner, _Args(), 0.10),
-                      "pessimistic+conservative_tp")
+                      conservative)
 
     monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (1.0, 0.5, 2))
     assert_provenance(ev.compute_winner_verdict(winner, _Args(min_oos_trades=2), 0.10),
-                      "pessimistic+conservative_tp")
+                      conservative)
 
 
 def test_compute_error_defer_stamps_gate_and_fill_provenance():
@@ -509,7 +526,7 @@ def test_compute_error_defer_stamps_gate_and_fill_provenance():
     result = ev._compute_error_defer(winner, RuntimeError("worker boom"),
                                      _Args(tp_optimistic_fill=True))
     assert result["edge_gate_version"] == ev.EDGE_GATE_VERSION
-    assert result["edge_fill_model"] == "pessimistic+optimistic_tp"
+    assert result["edge_fill_model"] == ev.edge_fill_model_tag(False)
     assert result["edge_oos_start"] is None and result["edge_oos_end"] is None
 
 
@@ -544,7 +561,8 @@ def test_get_instrument_config_resolves_agriculture_symbols():
         assert cfg is not None, f"{symbol}: no instrument config resolved — #1362 regression"
         assert cfg["point_value"] == 50.0
         assert cfg["tick_size"] == pytest.approx(0.25)
-        assert cfg["fee"] == 2.5
+        assert cfg["normalized_round_trip_fee"] == 2.5
+        assert cfg["cost_model_version"] == "legacy-single-charge/v1"
 
 
 def test_persist_raises_on_multi_row_update():

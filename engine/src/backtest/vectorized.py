@@ -34,6 +34,10 @@ from src.utils.trading_calendar import (
     trading_session_dates,
 )
 from src.backtest.prepared_inputs import prepare_backtest_arrays
+from src.backtest.execution_profile import (
+    execution_assumptions,
+    resolve_execution_assumptions,
+)
 
 log = structlog.get_logger()
 
@@ -278,13 +282,10 @@ def run_backtest_equity_path_numba(
         tp_dist, sl_dist: Take profit / stop loss in price terms
         point_value, fee, eta: Instrument config
         eta_mult: Per-bar eta multiplier. All-ones preserves prior slippage exactly.
-        conservative_tp_fill: When True, apply adverse volatility slippage to
-            take-profit exits (worst-case fill) — long TP fills at
-            target*(1 - eta*vol), short TP at target*(1 + eta*vol). When False
-            (default for every existing caller), TP exits fill at the exact
-            target with no slippage, preserving prior behavior byte-for-byte.
-            See issue #494 (S8) — entries/stops/session exits already adverse;
-            this closes the TP-optimistic gap behind an explicit flag.
+        conservative_tp_fill: When True, a touched resting limit requires
+            trade-through by the modeled impact (or an open already beyond the
+            limit) before filling. A fill remains at the limit price, never an
+            impossible worse price. When False, a touch fills at the limit.
         entry_offset_bars: Number of 1m bars after a signal-bar label at which
             to enter. Native 1m signals use 1 because their bar must close first;
             right-edge-labelled HTF signals use 0 because their label is already
@@ -299,9 +300,8 @@ def run_backtest_equity_path_numba(
             (H8): losses were tail-truncated because the fill was anchored to
             the stop even when the bar traded far beyond it, overstating Apex
             trailing-DD survival. TP realism is governed separately by
-            ``conservative_tp_fill``; the round-trip fee correction lives in
-            ``VectorizedBacktester.__init__`` (both flip together under the
-            ``realistic_fill`` master switch there).
+            ``conservative_tp_fill``. Round-trip fee normalization is independent
+            of both switches in ``VectorizedBacktester.__init__``.
 
     Returns:
         Tuple of result arrays and trade count
@@ -418,6 +418,7 @@ def run_backtest_equity_path_numba(
         bar_adverse = 0.0
         exit_at_open = False
         ambiguous_exit = False
+        tp_filled = False
 
         if position == 1:
             stop_price = entry_price - sl_dist
@@ -437,18 +438,23 @@ def run_backtest_equity_path_numba(
                 exit_price = fill_ref * (1.0 - impact)
                 exit_reason = EXIT_SL
                 bar_adverse = max(0.0, entry_price - fill_ref)
-            elif current_high >= target_price:
+            else:
+                vol = volatility[i]
+                impact = eta * eta_mult[i] * vol
+                tp_filled = current_high >= target_price and (
+                    not conservative_tp_fill
+                    or opens[i] >= target_price
+                    or current_high >= target_price * (1.0 + impact)
+                )
+            if exit_reason == EXIT_NONE and tp_filled:
                 exit_at_open = opens[i] >= target_price
-                if conservative_tp_fill:
-                    vol = volatility[i]
-                    impact = eta * eta_mult[i] * vol
-                    exit_price = target_price * (1.0 - impact)
-                else:
-                    exit_price = target_price
+                # A resting sell-limit cannot fill below its limit. The stress
+                # model changes fill/no-fill via trade-through, never the price.
+                exit_price = target_price
                 exit_reason = EXIT_TP
                 if not exit_at_open:
                     bar_adverse = max(0.0, entry_price - current_low)
-            else:
+            elif exit_reason == EXIT_NONE:
                 bar_adverse = max(0.0, entry_price - current_low)
                 if is_session_close:
                     vol = volatility[i]
@@ -473,18 +479,22 @@ def run_backtest_equity_path_numba(
                 exit_price = fill_ref * (1.0 + impact)
                 exit_reason = EXIT_SL
                 bar_adverse = max(0.0, fill_ref - entry_price)
-            elif current_low <= target_price:
+            else:
+                vol = volatility[i]
+                impact = eta * eta_mult[i] * vol
+                tp_filled = current_low <= target_price and (
+                    not conservative_tp_fill
+                    or opens[i] <= target_price
+                    or current_low <= target_price * (1.0 - impact)
+                )
+            if exit_reason == EXIT_NONE and tp_filled:
                 exit_at_open = opens[i] <= target_price
-                if conservative_tp_fill:
-                    vol = volatility[i]
-                    impact = eta * eta_mult[i] * vol
-                    exit_price = target_price * (1.0 + impact)
-                else:
-                    exit_price = target_price
+                # A resting buy-limit cannot fill above its limit.
+                exit_price = target_price
                 exit_reason = EXIT_TP
                 if not exit_at_open:
                     bar_adverse = max(0.0, current_high - entry_price)
-            else:
+            elif exit_reason == EXIT_NONE:
                 bar_adverse = max(0.0, current_high - entry_price)
                 if is_session_close:
                     vol = volatility[i]
@@ -689,6 +699,38 @@ def build_eta_mult(times, symbol: str = None) -> np.ndarray:
     return eta_mult.astype(np.float64)
 
 
+def _time_of_day_assumption_contract(
+    symbol: str | None, enabled: bool
+) -> dict[str, object]:
+    """Return the serializable identity of the applied multiplier table."""
+    if not enabled:
+        return {"enabled": False, "version": None, "bands": []}
+
+    from src.live.session import (
+        SESSION_SLIPPAGE_BANDS,
+        SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES,
+        SESSION_SLIPPAGE_VERSION,
+    )
+
+    base_symbol = symbol.split(".")[0] if symbol else None
+    bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get(
+        base_symbol, SESSION_SLIPPAGE_BANDS
+    )
+    return {
+        "enabled": True,
+        "version": f"session-slippage/v{SESSION_SLIPPAGE_VERSION}",
+        "instrument": base_symbol,
+        "bands": [
+            {
+                "start": start.isoformat(timespec="minutes"),
+                "end": end.isoformat(timespec="minutes"),
+                "multiplier": float(multiplier),
+            }
+            for start, end, multiplier in bands
+        ],
+    }
+
+
 def max_adverse_session_gap_ticks(
     data: pd.DataFrame,
     tick_size: float,
@@ -794,56 +836,36 @@ class VectorizedBacktester:
         """
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
-        # A configured `fee` is a PER-SIDE commission (apex.py INSTRUMENT_CONFIG,
-        # ES=1.55/side). The class fallback default 4.0 is a legacy ROUND-TRIP
-        # figure for unknown instruments — so it must NOT be doubled below.
-        _fee_provided = "fee" in instrument_config
-        raw_fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get(
             "slippage_eta", 0.1
         )  # Volatility impact constant
-        # #834 (H8): realistic_fill is the MASTER SWITCH for the conservative
-        # discovery fill/fee model. OFF (default) → byte-identical to prior
-        # behavior. When ON it flips three levers together (each still
-        # individually overridable): adverse TP fills (conservative_tp_fill),
-        # time-of-day slippage (tod_slippage), STOP-LOSS gap-through (threaded
-        # into the numba core), and a corrected ROUND-TRIP commission.
-        self.realistic_fill = bool(instrument_config.get("realistic_fill", False))
-        # #494 (S8): adverse TP-exit slippage. Defaults to the realistic_fill
-        # master switch so one flag flips the full profile; still overridable.
-        # Only edge_validate opted in historically (worst-case fill).
-        self.conservative_tp_fill = bool(
-            instrument_config.get("conservative_tp_fill", self.realistic_fill)
-        )
-        self.tod_slippage = bool(
-            instrument_config.get("tod_slippage", self.realistic_fill)
+        # #1900: costs and fills are independently resolved, explicitly
+        # versioned contracts.  The Numba kernel receives an already-normalized
+        # full round-trip fee and must never normalize it again.
+        self.cost_model, self.fill_model = resolve_execution_assumptions(instrument_config)
+        self.fee = self.cost_model.round_trip_per_contract
+        self.stop_gap_through = self.fill_model.stop_gap_model == "observed_open"
+        self.conservative_tp_fill = self.fill_model.tp_limit_model == "trade_through"
+        self.tod_slippage = self.fill_model.time_of_day_impact
+        self.symbol = instrument_config.get("symbol")
+        # Backward-compatible public attribute; it now means only the supported
+        # gap-through mechanic and no longer controls fees or sibling levers.
+        self.realistic_fill = self.stop_gap_through
+        self.execution_assumptions = execution_assumptions(
+            self.cost_model,
+            self.fill_model,
+            tick_size=self.tick_size,
+            point_value=self.point_value,
+            slippage_eta=self.eta,
+            time_of_day_contract=_time_of_day_assumption_contract(
+                self.symbol, self.tod_slippage
+            ),
         )
         # #1388: trading-day entry model. OFF by default -> byte-identical to the
         # calendar-day model every stored winner metric was computed under.
         self.trading_day_entries = bool(
             instrument_config.get("trading_day_entries", _env_trading_day_entries())
         )
-        # #834 (H8): fee correction. INSTRUMENT_CONFIG.fee (apex.py) is a
-        # PER-SIDE commission (ES=1.55/side), but the P&L loop subtracts `fee`
-        # ONCE per round-trip → ~⅓ of the true RT cost, flipping marginal
-        # scalpers positive at the PF 1.05 floor. Under realistic_fill we charge
-        # both legs plus an optional exchange+NFA adder (default 0.0 — the exact
-        # per-side exchange/NFA figure is a broker-statement reconciliation
-        # tracked in #834 and left as a config knob so it is not fabricated).
-        # OFF: fee is used verbatim (byte-identical to prior behavior).
-        if self.realistic_fill:
-            per_side_extra = float(
-                instrument_config.get("fee_exchange_nfa_per_side", 0.0)
-            )
-            if _fee_provided:
-                # configured per-side commission → charge both legs (+ adder/side)
-                self.fee = (float(raw_fee) + per_side_extra) * 2.0
-            else:
-                # 4.0 fallback is already round-trip → don't double it
-                self.fee = float(raw_fee) + per_side_extra * 2.0
-        else:
-            self.fee = raw_fee
-        self.symbol = instrument_config.get("symbol")
 
         # V3.9: Performance timing (optional debug)
         self._last_timing = {}
@@ -950,7 +972,7 @@ class VectorizedBacktester:
             float(self.eta),
             eta_mult,
             bool(self.conservative_tp_fill),
-            bool(self.realistic_fill),
+            bool(self.stop_gap_through),
             int(entry_offset_bars),
         )
 
@@ -969,6 +991,16 @@ class VectorizedBacktester:
                     "Profit",
                     "MAE",
                     "TransactionCost",
+                    "CostModelVersion",
+                    "FillModelVersion",
+                    "CostModelHash",
+                    "CostModelInstrument",
+                    "CostModelContractQuantity",
+                    "FillModelHash",
+                    "ExecutionAssumptionsHash",
+                    "SourceContractQuantity",
+                    "ContractQuantity",
+                    "ContractQuantityUnit",
                     "EquityPath",
                     "EquityPathVersion",
                     "EquityPathAmbiguous",
@@ -1005,6 +1037,22 @@ class VectorizedBacktester:
                 "Profit": profits[:trade_count],
                 "MAE": maes[:trade_count],
                 "TransactionCost": np.full(trade_count, float(self.fee)),
+                "CostModelVersion": np.full(trade_count, self.cost_model.version, dtype=object),
+                "FillModelVersion": np.full(trade_count, self.fill_model.version, dtype=object),
+                "CostModelHash": np.full(trade_count, self.cost_model.identity_hash, dtype=object),
+                "CostModelInstrument": np.full(
+                    trade_count, self.cost_model.instrument, dtype=object
+                ),
+                "CostModelContractQuantity": np.ones(trade_count, dtype=np.float64),
+                "FillModelHash": np.full(trade_count, self.fill_model.identity_hash, dtype=object),
+                "ExecutionAssumptionsHash": np.full(
+                    trade_count, self.execution_assumptions["identity_hash"], dtype=object
+                ),
+                "SourceContractQuantity": np.ones(trade_count, dtype=np.float64),
+                "ContractQuantity": np.ones(trade_count, dtype=np.float64),
+                "ContractQuantityUnit": np.full(
+                    trade_count, "mini_contract_equivalent", dtype=object
+                ),
                 "EquityPath": [
                     path_values[path_offsets[trade_index]:path_offsets[trade_index + 1]].copy()
                     for trade_index in range(trade_count)
@@ -1114,34 +1162,35 @@ class VectorizedBacktesterLegacy:
     def __init__(self, instrument_config: Dict[str, Any]):
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
-        _fee_provided = "fee" in instrument_config
-        raw_fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get("slippage_eta", 0.1)
-        # #834 (H8): mirror the primary engine's realistic_fill master switch
-        # (OFF by default → byte-identical). See VectorizedBacktester.__init__.
-        self.realistic_fill = bool(instrument_config.get("realistic_fill", False))
-        # #494 (S8): mirror the primary engine's adverse-TP flag; defaults to the
-        # realistic_fill master switch (OFF by default), still overridable.
-        self.conservative_tp_fill = bool(
-            instrument_config.get("conservative_tp_fill", self.realistic_fill)
+        self.cost_model, self.fill_model = resolve_execution_assumptions(instrument_config)
+        self.fee = self.cost_model.round_trip_per_contract
+        self.stop_gap_through = self.fill_model.stop_gap_model == "observed_open"
+        self.realistic_fill = self.stop_gap_through
+        self.conservative_tp_fill = self.fill_model.tp_limit_model == "trade_through"
+        self.tod_slippage = self.fill_model.time_of_day_impact
+        self.symbol = instrument_config.get("symbol")
+        if self.tod_slippage:
+            raise ValueError(
+                "VectorizedBacktesterLegacy does not support time_of_day_impact; "
+                "use the primary backend or a compatible fill profile"
+            )
+        self.execution_assumptions = execution_assumptions(
+            self.cost_model,
+            self.fill_model,
+            tick_size=self.tick_size,
+            point_value=self.point_value,
+            slippage_eta=self.eta,
+            time_of_day_contract=_time_of_day_assumption_contract(
+                self.symbol, self.tod_slippage
+            ),
         )
         # #1388: trading-day entry model. OFF by default -> byte-identical to the
         # calendar-day model every stored winner metric was computed under.
         self.trading_day_entries = bool(
             instrument_config.get("trading_day_entries", _env_trading_day_entries())
         )
-        # #834 (H8): round-trip fee correction — mirror the primary engine.
-        if self.realistic_fill:
-            per_side_extra = float(
-                instrument_config.get("fee_exchange_nfa_per_side", 0.0)
-            )
-            if _fee_provided:
-                self.fee = (float(raw_fee) + per_side_extra) * 2.0
-            else:
-                self.fee = float(raw_fee) + per_side_extra * 2.0
-        else:
-            self.fee = raw_fee
-        # #598: tod_slippage is primary-path-only; legacy Python fallback does not apply it.
+        # #598: tod_slippage is primary-path-only and is rejected above.
 
     def run(
         self,
@@ -1289,20 +1338,19 @@ class VectorizedBacktesterLegacy:
                     impact = self.eta * vol
                     # #834 (H8): gap-through — fill at gapped open if bar opened
                     # below the stop, else at the resting stop.
-                    if self.realistic_fill and opens[i] < stop_price:
+                    if self.stop_gap_through and opens[i] < stop_price:
                         fill_ref = opens[i]
                     else:
                         fill_ref = stop_price
                     exit_price = fill_ref * (1 - impact)
                     exit_reason = "SL"
-                    mae = (entry_price - current_low) if self.realistic_fill else sl_dist
-                elif current_high >= target_price:
-                    if self.conservative_tp_fill:
-                        vol = volatility[i]
-                        impact = self.eta * vol
-                        exit_price = target_price * (1 - impact)
-                    else:
-                        exit_price = target_price
+                    mae = (entry_price - current_low) if self.stop_gap_through else sl_dist
+                elif current_high >= target_price and (
+                    not self.conservative_tp_fill
+                    or opens[i] >= target_price
+                    or current_high >= target_price * (1 + self.eta * volatility[i])
+                ):
+                    exit_price = target_price
                     exit_reason = "TP"
                     mae = max(0.0, entry_price - current_low)
                 elif is_session_close:
@@ -1326,20 +1374,19 @@ class VectorizedBacktesterLegacy:
                     impact = self.eta * vol
                     # #834 (H8): gap-through — fill at gapped open if bar opened
                     # above the stop, else at the resting stop.
-                    if self.realistic_fill and opens[i] > stop_price:
+                    if self.stop_gap_through and opens[i] > stop_price:
                         fill_ref = opens[i]
                     else:
                         fill_ref = stop_price
                     exit_price = fill_ref * (1 + impact)
                     exit_reason = "SL"
-                    mae = (current_high - entry_price) if self.realistic_fill else sl_dist
-                elif current_low <= target_price:
-                    if self.conservative_tp_fill:
-                        vol = volatility[i]
-                        impact = self.eta * vol
-                        exit_price = target_price * (1 + impact)
-                    else:
-                        exit_price = target_price
+                    mae = (current_high - entry_price) if self.stop_gap_through else sl_dist
+                elif current_low <= target_price and (
+                    not self.conservative_tp_fill
+                    or opens[i] <= target_price
+                    or current_low <= target_price * (1 - self.eta * volatility[i])
+                ):
+                    exit_price = target_price
                     exit_reason = "TP"
                     mae = max(0.0, current_high - entry_price)
                 elif is_session_close:
@@ -1434,7 +1481,38 @@ class VectorizedBacktesterLegacy:
 
         df = pd.DataFrame(trades)
 
-        if not df.empty and "ExitTime" in df.columns:
+        if df.empty:
+            return pd.DataFrame(
+                columns=[
+                    "EntryTime",
+                    "ExitTime",
+                    "Direction",
+                    "EntryPrice",
+                    "ExitPrice",
+                    "ExitReason",
+                    "Profit",
+                    "MAE",
+                    "TransactionCost",
+                    "CostModelVersion",
+                    "FillModelVersion",
+                    "CostModelHash",
+                    "CostModelInstrument",
+                    "CostModelContractQuantity",
+                    "FillModelHash",
+                    "ExecutionAssumptionsHash",
+                    "SourceContractQuantity",
+                    "ContractQuantity",
+                    "ContractQuantityUnit",
+                    "EquityPath",
+                    "EquityPathVersion",
+                    "EquityPathAmbiguous",
+                    "SessionDate",
+                    "Duration",
+                    "CloseTime",
+                ]
+            )
+
+        if "ExitTime" in df.columns:
             df["CloseTime"] = df["ExitTime"]
             df["EquityPath"] = _legacy_equity_paths(
                 data,
@@ -1446,5 +1524,15 @@ class VectorizedBacktesterLegacy:
             )
             df["EquityPathVersion"] = 1
             df["SessionDate"] = apex_session_dates(df["ExitTime"])
+            df["CostModelVersion"] = self.cost_model.version
+            df["FillModelVersion"] = self.fill_model.version
+            df["CostModelHash"] = self.cost_model.identity_hash
+            df["CostModelInstrument"] = self.cost_model.instrument
+            df["CostModelContractQuantity"] = 1.0
+            df["FillModelHash"] = self.fill_model.identity_hash
+            df["ExecutionAssumptionsHash"] = self.execution_assumptions["identity_hash"]
+            df["SourceContractQuantity"] = 1.0
+            df["ContractQuantity"] = 1.0
+            df["ContractQuantityUnit"] = "mini_contract_equivalent"
 
         return df

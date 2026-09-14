@@ -215,12 +215,10 @@ def _instrument_config(symbol: str):
         # scales backtest slippage, identically across all windows, so it cannot change
         # WHICH window a winner nominates (the only thing the spike compares).
         eta = 0.1
-    return {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": eta,
-    }
+    from src.backtest.execution_profile import build_instrument_backtest_config
+    return build_instrument_backtest_config(
+        base, apex_cfg, slippage_eta=eta, historical_replay=True
+    )
 
 
 def _winner_in_sample_trades(winner: dict):

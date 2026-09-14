@@ -47,6 +47,7 @@ from src.core.apex import (
 )
 from src.core.news_exposure import compute_news_exposure
 from src.backtest.signal_align import align_signals_to_1m
+from src.backtest.execution_profile import build_instrument_backtest_config
 from src.utils.trading_calendar import (
     get_trading_session_calendar,
     apex_entry_window_contract,
@@ -1219,12 +1220,12 @@ def score_winner_for_firm(
     if not apex_cfg:
         return {"error": f"No instrument config for {base_symbol}"}
 
-    inst_config = {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
-    }
+    inst_config = build_instrument_backtest_config(
+        base_symbol,
+        apex_cfg,
+        slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
+        historical_replay=True,  # #1899 owns the score-producer cutover.
+    )
 
     # Load strategy and data
     try:
@@ -1314,6 +1315,7 @@ def score_winner_for_firm(
             ),
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
             "simulation_contract": firm_simulation_contract(firm_config),
+            "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
         }
 
     if contract_size != 1.0:
@@ -1342,6 +1344,7 @@ def score_winner_for_firm(
             "data_end_timestamp": data_end_timestamp,
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
             "simulation_contract": firm_simulation_contract(firm_config),
+            "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
         }
 
     # Compute market edge for eval scoring
@@ -1394,6 +1397,7 @@ def score_winner_for_firm(
         ),
         "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
         "simulation_contract": firm_simulation_contract(firm_config),
+        "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
     }
 
 
@@ -1451,12 +1455,12 @@ def score_winner_all_firms_batched(
             results[p] = {"error": f"No instrument config for {base_symbol}"}
         return results
 
-    inst_config = {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
-    }
+    inst_config = build_instrument_backtest_config(
+        base_symbol,
+        apex_cfg,
+        slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
+        historical_replay=True,  # #1899 owns the score-producer cutover.
+    )
 
     # Load strategy
     try:
@@ -1566,6 +1570,7 @@ def score_winner_all_firms_batched(
                 else None
             ),
             "session_calendar_contracts": calendar_contracts,
+            "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
         }
         return results
 
@@ -1693,5 +1698,6 @@ def score_winner_all_firms_batched(
             else None
         ),
         "session_calendar_contracts": calendar_contracts,
+        "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
     }
     return results

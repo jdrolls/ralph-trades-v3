@@ -88,6 +88,9 @@ def install_import_shims() -> None:
     signal_align = types.ModuleType("src.backtest.signal_align")
     signal_align.align_signals_to_1m = lambda *args, **kwargs: None
     sys.modules["src.backtest.signal_align"] = signal_align
+    execution_profile = types.ModuleType("src.backtest.execution_profile")
+    execution_profile.build_instrument_backtest_config = lambda *args, **kwargs: {}
+    sys.modules["src.backtest.execution_profile"] = execution_profile
 
     core = types.ModuleType("src.core")
     core.__path__ = []
@@ -158,17 +161,30 @@ def test_record_shape_and_types():
         "ExitPrice": [101],
         "ExitReason": ["TP"],
         "Profit": [12],
+        "TransactionCost": [3.1],
+        "CostModelVersion": ["round-trip-cost/v2"],
+        "FillModelVersion": ["explicit-baseline-fill/v2"],
+        "CostModelHash": ["cost-hash"],
+        "FillModelHash": ["fill-hash"],
+        "ExecutionAssumptionsHash": ["execution-hash"],
+        "ContractQuantity": [1.0],
+        "ContractQuantityUnit": ["mini_contract_equivalent"],
     })
 
     record = build_payload(df, datetime(2026, 3, 2))["trades"][0]
 
     assert set(record) == {
         "EntryTime", "ExitTime", "CloseTime", "Direction", "EntryPrice",
-        "ExitPrice", "ExitReason", "Profit",
+        "ExitPrice", "ExitReason", "Profit", "TransactionCost",
+        "CostModelVersion", "FillModelVersion", "CostModelHash",
+        "FillModelHash", "ExecutionAssumptionsHash", "ContractQuantity",
+        "ContractQuantityUnit",
     }
     assert all(isinstance(record[key], str) for key in ("EntryTime", "ExitTime", "CloseTime"))
     assert all(type(record[key]) is float for key in ("EntryPrice", "ExitPrice", "Profit"))
     assert record["CloseTime"] == record["ExitTime"]
+    assert record["TransactionCost"] == 3.1
+    assert record["ExecutionAssumptionsHash"] == "execution-hash"
 
     missing = build_payload(pd.DataFrame({
         "EntryTime": [pd.NaT],
@@ -183,6 +199,9 @@ def test_record_shape_and_types():
     assert missing["ExitTime"] == missing["CloseTime"]
     assert all(missing[key] is None for key in (
         "Direction", "EntryPrice", "ExitPrice", "ExitReason", "Profit",
+        "TransactionCost", "CostModelVersion", "FillModelVersion",
+        "CostModelHash", "FillModelHash", "ExecutionAssumptionsHash",
+        "ContractQuantity", "ContractQuantityUnit",
     ))
 
 
@@ -428,6 +447,7 @@ def test_bulk_refresh_payload_scope_and_timestamp_sync():
         fresh=_bulk_fresh(),
         trigger="weekly",
         fresh_trades_payload=payload,
+        entry_model="calendar_day",
         text_fn=lambda sql: sql,
     )
     db.commit()
@@ -452,6 +472,7 @@ def test_bulk_refresh_payload_failure_preserves_score_history_commit():
         fresh=_bulk_fresh(),
         trigger="weekly",
         fresh_trades_payload=payload,
+        entry_model="calendar_day",
         text_fn=lambda sql: sql,
     )
     db.commit()
@@ -556,6 +577,7 @@ def test_bulk_history_row_carries_recent_window_columns():
         fresh=_bulk_fresh(),
         trigger="weekly",
         fresh_trades_payload=build_payload(pd.DataFrame(), datetime(2026, 3, 3)),
+        entry_model="calendar_day",
         text_fn=lambda sql: sql,
         recent=_bulk_recent(),
     )
@@ -588,6 +610,7 @@ def test_fresh_failure_still_writes_a_recency_record():
         fresh=None,
         trigger="weekly",
         fresh_trades_payload=None,
+        entry_model="calendar_day",
         text_fn=lambda sql: sql,
         recent=_bulk_recent(),
     )

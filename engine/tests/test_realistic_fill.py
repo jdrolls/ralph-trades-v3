@@ -11,14 +11,14 @@ commissions:
     commission (apex.py: ES=1.55/side) but the P&L loop subtracted it ONCE per
     round-trip.
 
-Both are now gated behind the ``realistic_fill`` master switch (default OFF →
-byte-identical to prior behavior). These tests pin:
+Fill behavior remains replayable through the legacy ``realistic_fill`` adapter,
+but round-trip cost normalization is independent of that switch. These tests pin:
 
   * SL gap-through fills at the gapped open (worse) ON, at the stop OFF;
   * a non-gap stop-out is byte-identical ON vs OFF;
-  * the master switch flips conservative_tp_fill / tod_slippage defaults;
+  * named profiles make the independent fill mechanics reproducible;
   * the round-trip fee = 2× the per-side commission (+ optional exchange/NFA
-    adder), and is verbatim when the switch is OFF.
+    adder) for every fill profile.
 
 Numba-direct calls use hand-crafted OHLC so the fill arithmetic is exact.
 
@@ -177,10 +177,10 @@ def _cfg(**overrides):
     return base
 
 
-def test_fee_verbatim_when_realistic_off():
-    """OFF: fee used exactly as supplied (byte-identical to prior behavior)."""
+def test_fee_round_trip_when_fill_adapter_is_off():
+    """The historical fill adapter no longer undercharges a per-side fee."""
     bt = VectorizedBacktester(_cfg())
-    assert bt.fee == pytest.approx(1.55)
+    assert bt.fee == pytest.approx(3.10)
     assert bt.realistic_fill is False
     assert bt.conservative_tp_fill is False
     assert bt.tod_slippage is False
@@ -193,6 +193,45 @@ def test_fee_round_trip_doubles_per_side_when_realistic_on():
     # master switch flips the sibling levers on by default
     assert bt.conservative_tp_fill is True
     assert bt.tod_slippage is True
+
+
+@pytest.mark.parametrize(
+    "fill_overrides",
+    [
+        {"fill_profile": "baseline"},
+        {"fill_profile": "stress"},
+        {"fill_profile": "historical"},
+        {"realistic_fill": False},
+        {"realistic_fill": True},
+        {"conservative_tp_fill": True, "tod_slippage": False},
+    ],
+)
+def test_per_side_fee_is_round_trip_for_every_fill_combination(fill_overrides):
+    bt = VectorizedBacktester(_cfg(**fill_overrides))
+    assert bt.fee == pytest.approx(3.10)
+
+
+@pytest.mark.parametrize("backend", [VectorizedBacktester, VectorizedBacktesterLegacy])
+@pytest.mark.parametrize(
+    "fill_overrides",
+    [
+        {"fill_profile": "baseline"},
+        {"fill_profile": "historical"},
+        {"realistic_fill": False},
+        {"conservative_tp_fill": True, "tod_slippage": False},
+    ],
+)
+def test_fee_normalization_matches_both_backends_for_supported_profiles(
+    backend, fill_overrides
+):
+    assert backend(_cfg(**fill_overrides)).fee == pytest.approx(3.10)
+
+
+def test_explicit_round_trip_all_in_rate_stays_round_trip():
+    bt = VectorizedBacktester(
+        _cfg(fee=4.0, fee_basis="round_trip", fee_rate_kind="all_in")
+    )
+    assert bt.fee == pytest.approx(4.0)
 
 
 def test_fee_exchange_nfa_adder_included_per_side():
@@ -211,7 +250,7 @@ def test_master_switch_overridable():
 
 def test_fee_4_0_fallback_default_not_doubled():
     """No `fee` key → the 4.0 fallback is round-trip already and must NOT double."""
-    cfg = {"tick_size": 0.25, "point_value": 50.0, "realistic_fill": True}
+    cfg = {"tick_size": 0.25, "point_value": 50.0, "fill_profile": "baseline"}
     bt = VectorizedBacktester(cfg)
     assert bt.fee == pytest.approx(4.0)                       # not 8.0
     bt2 = VectorizedBacktester({**cfg, "fee_exchange_nfa_per_side": 0.5})
@@ -269,8 +308,27 @@ def test_legacy_sl_gap_through_fills_worse_than_stop():
         index=data.index,
     )
     base = {"tick_size": TICK, "point_value": POINT_VALUE, "fee": 1.55, "slippage_eta": ETA}
-    off = VectorizedBacktesterLegacy(base).run(data, signals, tp_ticks=TP_TICKS, sl_ticks=SL_TICKS)
-    on = VectorizedBacktesterLegacy({**base, "realistic_fill": True}).run(
+    off_config = {**base, "fill_profile": "historical"}
+    off = VectorizedBacktesterLegacy(off_config).run(
+        data, signals, tp_ticks=TP_TICKS, sl_ticks=SL_TICKS
+    )
+    on_config = {
+        **base,
+        "fill_model": {
+            "version": "test-fill/v1",
+            "name": "legacy-compatible-gap",
+            "stop_gap_model": "observed_open",
+            "tp_limit_model": "touch",
+            "entry_slippage_model": "volatility_impact",
+            "stop_slippage_model": "volatility_impact",
+            "forced_close_slippage_model": "volatility_impact",
+            "time_of_day_impact": False,
+            "spread_model": "included_in_slippage",
+            "intrabar_order": "stop_first",
+            "evidence_source": "synthetic regression",
+        },
+    }
+    on = VectorizedBacktesterLegacy(on_config).run(
         data, signals, tp_ticks=TP_TICKS, sl_ticks=SL_TICKS
     )
     assert len(off) == 1 and len(on) == 1
@@ -279,8 +337,52 @@ def test_legacy_sl_gap_through_fills_worse_than_stop():
     assert on.iloc[0]["ExitPrice"] < off.iloc[0]["ExitPrice"]
     assert on.iloc[0]["Profit"] < off.iloc[0]["Profit"]
     # ON also charges the round-trip fee (1.55 per side ×2) vs OFF's single 1.55.
-    assert VectorizedBacktesterLegacy({**base, "realistic_fill": True}).fee == pytest.approx(3.10)
-    assert VectorizedBacktesterLegacy(base).fee == pytest.approx(1.55)
+    assert VectorizedBacktesterLegacy(on_config).fee == pytest.approx(3.10)
+    assert VectorizedBacktesterLegacy({**base, "realistic_fill": False}).fee == pytest.approx(3.10)
+
+
+def test_legacy_rejects_unsupported_time_of_day_profile():
+    with pytest.raises(ValueError, match="does not support time_of_day_impact"):
+        VectorizedBacktesterLegacy(_cfg(fill_profile="stress"))
+
+
+def test_zero_price_pnl_is_exactly_negative_transaction_cost_in_both_backends():
+    data = _legacy_df([100.0, 100.0], [100.0, 100.0], [100.0, 100.0], [100.0, 100.0])
+    signals = pd.DataFrame(
+        {"entry_long": [True, False], "entry_short": [False, False]}, index=data.index
+    )
+    config = _cfg(slippage_eta=0.0, fill_profile="historical")
+    primary = VectorizedBacktester(config).run(data, signals, TP_TICKS, SL_TICKS)
+    legacy = VectorizedBacktesterLegacy(config).run(data, signals, TP_TICKS, SL_TICKS)
+    for trades in (primary, legacy):
+        assert len(trades) == 1
+        assert trades.iloc[0]["TransactionCost"] == pytest.approx(3.10)
+        assert trades.iloc[0]["Profit"] == pytest.approx(-3.10)
+        assert trades.iloc[0]["EquityPath"][-1] == pytest.approx(-3.10)
+        assert trades.iloc[0]["CostModelVersion"] == "round-trip-cost/v2"
+        assert trades.iloc[0]["ExecutionAssumptionsHash"]
+
+
+def test_zero_trade_artifact_schema_matches_in_both_backends():
+    data = _legacy_df([100.0, 100.0], [100.0, 100.0], [100.0, 100.0], [100.0, 100.0])
+    signals = pd.DataFrame(
+        {"entry_long": [False, False], "entry_short": [False, False]}, index=data.index
+    )
+    config = _cfg(fill_profile="historical")
+    primary = VectorizedBacktester(config).run(data, signals, TP_TICKS, SL_TICKS)
+    legacy = VectorizedBacktesterLegacy(config).run(data, signals, TP_TICKS, SL_TICKS)
+    expected = {
+        "CostModelVersion",
+        "FillModelVersion",
+        "CostModelHash",
+        "CostModelInstrument",
+        "CostModelContractQuantity",
+        "FillModelHash",
+        "ExecutionAssumptionsHash",
+        "TransactionCost",
+    }
+    assert expected <= set(primary.columns)
+    assert expected <= set(legacy.columns)
 
 
 if __name__ == "__main__":

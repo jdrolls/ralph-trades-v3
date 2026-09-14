@@ -50,13 +50,10 @@ def _instrument_config(symbol: str) -> Dict[str, Any]:
     config = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base)
     if not config:
         raise ValueError("no Apex instrument configuration for %s" % symbol)
-    return {
-        "symbol": base,
-        "tick_size": float(config["tick_value"]) / float(config["point_value"]),
-        "point_value": float(config["point_value"]),
-        "fee": float(config["fee"]),
-        "slippage_eta": 0.1,
-    }
+    from src.backtest.execution_profile import build_instrument_backtest_config
+    return build_instrument_backtest_config(
+        base, config, slippage_eta=0.1, historical_replay=True
+    )
 
 
 def _load_strategy_data(

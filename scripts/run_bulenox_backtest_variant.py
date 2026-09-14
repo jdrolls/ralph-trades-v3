@@ -33,6 +33,7 @@ from src.database.connection import get_db  # noqa: E402
 def _backtest_winner(db, winner_id: str, params: dict, instrument: str, strategy_type_id: str):
     """Re-run backtest for a winner. Returns (trades_df, error_str)."""
     from src.backtest.vectorized import VectorizedBacktester
+    from src.backtest.execution_profile import build_instrument_backtest_config
     from src.config import SLIPPAGE_TIERS
     from src.core.apex import ApexPhaseSimulator
     from src.data.loader import DataLoader
@@ -43,12 +44,12 @@ def _backtest_winner(db, winner_id: str, params: dict, instrument: str, strategy
     if not apex_cfg:
         return None, f"no inst cfg for {base_symbol}"
 
-    inst_config = {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
-    }
+    inst_config = build_instrument_backtest_config(
+        base_symbol,
+        apex_cfg,
+        slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
+        historical_replay=True,
+    )
     try:
         strategy = get_strategy(strategy_type_id)
     except Exception as e:

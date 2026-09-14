@@ -273,6 +273,7 @@ def _worker_process_instruments(args):
     from src.data.loader import DataLoader
     from src.strategies import get_strategy
     from src.backtest.vectorized import VectorizedBacktester
+    from src.backtest.execution_profile import build_instrument_backtest_config
     from src.backtest.session_entry_model import (
         ENTRY_MODEL_CALENDAR_DAY,
         ENTRY_MODEL_TRADING_DAY,
@@ -309,12 +310,12 @@ def _worker_process_instruments(args):
         apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
         if not apex_cfg:
             return None
-        return {
-            "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-            "point_value": apex_cfg["point_value"],
-            "fee": apex_cfg["fee"],
-            "slippage_eta": SLIPPAGE_ETA_STD,
-        }
+        return build_instrument_backtest_config(
+            base,
+            apex_cfg,
+            slippage_eta=SLIPPAGE_ETA_STD,
+            historical_replay=True,
+        )
 
     def _compute_score(net_profit, max_drawdown, total_trades):
         if total_trades < 10:

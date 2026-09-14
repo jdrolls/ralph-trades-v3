@@ -109,12 +109,10 @@ def get_instrument_config(symbol: str) -> dict:
     base = symbol.split(".")[0]
     apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
     if apex_cfg:
-        return {
-            "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-            "point_value": apex_cfg["point_value"],
-            "fee": apex_cfg["fee"],
-            "slippage_eta": 0.1,
-        }
+        from src.backtest.execution_profile import build_instrument_backtest_config
+        return build_instrument_backtest_config(
+            base, apex_cfg, slippage_eta=0.1, historical_replay=True
+        )
     raise ValueError(f"No config for {symbol}")
 
 

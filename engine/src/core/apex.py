@@ -22,6 +22,13 @@ from numba import njit
 from typing import Optional, Dict, Any, List
 from dataclasses import dataclass
 import structlog
+import hashlib
+import json
+
+from src.backtest.execution_profile import (
+    LEGACY_COST_MODEL_VERSION,
+    resolve_transaction_cost,
+)
 
 from src.utils.trading_calendar import (
     DEFAULT_TRADING_SESSION_CALENDAR_ID,
@@ -41,6 +48,11 @@ from src.core.session_metrics import (
 )
 
 log = structlog.get_logger()
+
+# The phase simulator consumes already-net trade profits.  Version the removal
+# of its historical second fee subtraction independently from the backtest
+# cost/fill contract so downstream artifacts can identify the evaluator epoch.
+PHASE_SIMULATION_COST_VERSION = "net-profit-no-second-charge/v2"
 
 
 # ==============================================================================
@@ -634,42 +646,88 @@ def calculate_fee_for_contract_size(
         Total fee per trade for the given contract size
 
     Examples:
-        - ES at 1.0 contracts: $1.55
-        - ES at 0.1 contracts (1 MES): $0.52
-        - ES at 0.2 contracts (2 MES): $1.04
-        - ES at 0.5 contracts (5 MES): $2.60
-        - ES at 2.0 contracts: $3.10
+        - ES at 1.0 contracts: $3.10 round trip (1.55 per side)
+        - ES at 0.1 contracts (1 MES): $1.04 round trip
+        - ES at 0.2 contracts (2 MES): $2.08 round trip
+        - ES at 0.5 contracts (5 MES): $5.20 round trip
+        - ES at 2.0 contracts: $6.20 round trip
     """
     if instrument_config is None:
         instrument_config = ApexPhaseSimulator.INSTRUMENT_CONFIG
 
+    if isinstance(contract_size, bool):
+        raise TypeError("contract_size must be numeric")
+    try:
+        contract_size = float(contract_size)
+    except (TypeError, ValueError) as error:
+        raise TypeError("contract_size must be numeric") from error
+    if not np.isfinite(contract_size) or contract_size <= 0.0:
+        raise ValueError("contract_size must be finite and positive")
+
     # Get base symbol (remove .v.0 suffix if present)
-    base_symbol = instrument.split(".")[0] if instrument else "ES"
+    if not instrument:
+        raise ValueError("instrument is required for transaction-cost scaling")
+    base_symbol = instrument.split(".")[0]
     config = instrument_config.get(base_symbol, {})
 
     if not config:
-        # Default to ES-like fees
-        return (
-            1.55 * contract_size
-            if contract_size >= 1.0
-            else 0.52 * (contract_size * 10)
-        )
+        raise ValueError(f"No economically declared fee config for {base_symbol}")
 
-    if contract_size >= 1.0:
-        # Full contracts: standard fee per contract
-        return config.get("fee", 1.55) * contract_size
+    cost_model, cost_contracts = _cost_model_for_contract_size(
+        base_symbol,
+        contract_size,
+        instrument_config,
+    )
+    return cost_model.round_trip_per_contract * cost_contracts
+
+
+def _cost_model_for_contract_size(
+    instrument: str,
+    contract_size: float,
+    instrument_config: dict,
+    *,
+    historical_replay: bool = False,
+):
+    """Return the actual product cost model and number of its contracts."""
+    base_symbol = instrument.split(".")[0]
+    config = instrument_config.get(base_symbol, {})
+    if not config:
+        raise ValueError(f"No economically declared fee config for {base_symbol}")
+
+    cost_symbol = base_symbol
+    cost_config = config
+    cost_contracts = contract_size
+    if contract_size < 1.0 and config.get("micro_equivalent"):
+        cost_symbol = config["micro_equivalent"]
+        cost_config = instrument_config.get(cost_symbol, {})
+        if not cost_config:
+            raise ValueError(f"No economically declared fee config for {cost_symbol}")
+        base_point_value = float(config.get("point_value", 0.0))
+        micro_point_value = float(cost_config.get("point_value", 0.0))
+        if (
+            not np.isfinite(base_point_value)
+            or not np.isfinite(micro_point_value)
+            or base_point_value <= 0.0
+            or micro_point_value <= 0.0
+        ):
+            raise ValueError("instrument point values must be finite and positive")
+        cost_contracts = contract_size * base_point_value / micro_point_value
+
+    if historical_replay:
+        model = resolve_transaction_cost(
+            {
+                "symbol": cost_symbol,
+                "normalized_round_trip_fee": cost_config.get("fee"),
+                "cost_model_version": LEGACY_COST_MODEL_VERSION,
+                "fee_evidence_source": (
+                    "legacy single-charge replay; not corrected economics"
+                ),
+                "fee_economically_verified": False,
+            }
+        )
     else:
-        # Fractional: use micro equivalent fee
-        micro_symbol = config.get("micro_equivalent")
-        if micro_symbol:
-            micro_config = instrument_config.get(micro_symbol, {})
-            micro_fee = micro_config.get("fee", 0.52)
-            # Number of micros = contract_size * 10 (since micro = 1/10 of full)
-            num_micros = contract_size * 10
-            return micro_fee * num_micros
-        else:
-            # No micro equivalent - scale full fee proportionally
-            return config.get("fee", 1.55) * contract_size
+        model = resolve_transaction_cost({"symbol": cost_symbol, **cost_config})
+    return model, cost_contracts
 
 
 def scale_trades_for_contract_size(
@@ -716,30 +774,99 @@ def scale_trades_for_contract_size(
         raise ValueError("Profit must be finite")
 
     scale = target_size / source_size
-    source_fee = calculate_fee_for_contract_size(instrument, source_size)
-    target_fee = calculate_fee_for_contract_size(instrument, target_size)
-    if not np.isfinite(source_fee) or not np.isfinite(target_fee) or source_fee <= 0.0 or target_fee < 0.0:
-        raise ValueError("contract fee calculation must be finite and positive")
-    if "TransactionCost" in df.columns:
-        try:
-            source_costs = df["TransactionCost"].to_numpy(dtype=np.float64)
-        except (TypeError, ValueError) as error:
-            raise ValueError("TransactionCost must be finite numeric data") from error
-        if len(source_costs) != len(df) or not np.all(np.isfinite(source_costs)) or np.any(source_costs < 0.0):
-            raise ValueError("TransactionCost must be finite and non-negative")
-    else:
-        source_costs = np.full(len(df), source_fee, dtype=np.float64)
+    versions = (
+        {str(value) for value in df["CostModelVersion"].dropna().unique()}
+        if "CostModelVersion" in df.columns
+        else set()
+    )
+    if len(versions) > 1:
+        raise ValueError("mixed cost model versions cannot be scaled together")
+    historical_replay = versions == {LEGACY_COST_MODEL_VERSION}
+    source_model, source_cost_contracts = _cost_model_for_contract_size(
+        instrument,
+        source_size,
+        ApexPhaseSimulator.INSTRUMENT_CONFIG,
+        historical_replay=historical_replay,
+    )
+    target_model, target_cost_contracts = _cost_model_for_contract_size(
+        instrument,
+        target_size,
+        ApexPhaseSimulator.INSTRUMENT_CONFIG,
+        historical_replay=historical_replay,
+    )
+    source_fee = source_model.round_trip_per_contract * source_cost_contracts
+    target_fee = target_model.round_trip_per_contract * target_cost_contracts
+    if (
+        not np.isfinite(source_fee)
+        or not np.isfinite(target_fee)
+        or source_fee < 0.0
+        or target_fee < 0.0
+    ):
+        raise ValueError("contract fee calculation must be finite and non-negative")
+    if "TransactionCost" not in df.columns:
+        raise ValueError(
+            "trades must contain TransactionCost; choose an explicit legacy "
+            "adapter before scaling metadata-free artifacts"
+        )
+    try:
+        source_costs = df["TransactionCost"].to_numpy(dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError("TransactionCost must be finite numeric data") from error
+    if (
+        len(source_costs) != len(df)
+        or not np.all(np.isfinite(source_costs))
+        or np.any(source_costs < 0.0)
+    ):
+        raise ValueError("TransactionCost must be finite and non-negative")
 
-    fee_ratio = target_fee / source_fee
-    target_costs = source_costs * fee_ratio
+    source_product = source_model.instrument
+    target_product = target_model.instrument
+    same_product = source_product == target_product
+    declared_source_hashes = (
+        {str(value) for value in df["CostModelHash"].dropna().unique()}
+        if "CostModelHash" in df.columns
+        else set()
+    )
+    if len(declared_source_hashes) > 1:
+        raise ValueError("mixed cost model hashes cannot be scaled together")
+    if declared_source_hashes == {source_model.identity_hash} and not np.allclose(
+        source_costs, source_fee, rtol=0.0, atol=1e-9
+    ):
+        raise ValueError("TransactionCost does not match its declared cost model")
+
+    if same_product:
+        target_costs = source_costs * target_cost_contracts / source_cost_contracts
+    elif declared_source_hashes:
+        if declared_source_hashes != {source_model.identity_hash}:
+            raise ValueError(
+                "custom cost model cannot be converted to a different product "
+                "without a declared target model"
+            )
+        target_costs = np.full(len(df), target_fee, dtype=np.float64)
+    elif source_fee > 0.0:
+        # Unversioned historical artifacts retain their observed cost ratio and
+        # are labeled artifact-derived below; they never masquerade as verified
+        # current economics.
+        target_costs = source_costs * (target_fee / source_fee)
+    else:
+        target_costs = np.zeros(len(df), dtype=np.float64)
+
     scaled_profits = (profits + source_costs) * scale - target_costs
-    if not np.all(np.isfinite(scaled_profits)) or not np.all(np.isfinite(target_costs)) or np.any(target_costs < 0.0):
+    if (
+        not np.all(np.isfinite(scaled_profits))
+        or not np.all(np.isfinite(target_costs))
+        or np.any(target_costs < 0.0)
+    ):
         raise ValueError("scaled Profit and TransactionCost must be finite")
     df["Profit"] = scaled_profits
     if "MAE" in df.columns:
         mae = df["MAE"].to_numpy(dtype=np.float64)
         scaled_mae = mae * scale
-        if not np.all(np.isfinite(mae)) or np.any(mae < 0.0) or not np.all(np.isfinite(scaled_mae)):
+        if (
+            not np.all(np.isfinite(mae))
+            or np.any(mae < 0.0)
+            or not np.all(np.isfinite(scaled_mae))
+        ):
             raise ValueError("MAE must be finite and non-negative")
         df["MAE"] = scaled_mae
     if "EquityPath" in df.columns:
@@ -756,14 +883,102 @@ def scale_trades_for_contract_size(
             numeric_values = values.astype(np.float64, copy=False)
             if not np.all(np.isfinite(numeric_values)):
                 raise ValueError("EquityPath must contain finite non-empty numeric arrays")
-            if not np.isclose(numeric_values[-1], profits[row_index], rtol=0.0, atol=1e-9):
+            if not np.isclose(
+                numeric_values[-1], profits[row_index], rtol=0.0, atol=1e-9
+            ):
                 raise ValueError("EquityPath terminal value must equal Profit")
-            transformed = (numeric_values + source_costs[row_index]) * scale - target_costs[row_index]
-            if not np.all(np.isfinite(transformed)) or not np.isclose(transformed[-1], scaled_profits[row_index], rtol=0.0, atol=1e-9):
+            transformed = (
+                (numeric_values + source_costs[row_index]) * scale
+                - target_costs[row_index]
+            )
+            if not np.all(np.isfinite(transformed)) or not np.isclose(
+                transformed[-1], scaled_profits[row_index], rtol=0.0, atol=1e-9
+            ):
                 raise ValueError("scaled EquityPath must be finite and terminally aligned")
             transformed_paths.append(transformed)
         df["EquityPath"] = transformed_paths
     df["TransactionCost"] = target_costs
+    df["SourceContractQuantity"] = source_size
+    df["ContractQuantity"] = target_size
+    df["ContractQuantityUnit"] = "mini_contract_equivalent"
+    if "CostModelVersion" in df.columns:
+        df["DeclaredSourceCostModelVersion"] = df["CostModelVersion"]
+    source_version = (
+        df["CostModelVersion"]
+        if declared_source_hashes
+        else "artifact-derived-cost/v1"
+    )
+    source_hash = df.get(
+        "CostModelHash",
+        hashlib.sha256(
+            json.dumps(
+                {
+                    "version": "artifact-derived-cost/v1",
+                    "instrument": source_product,
+                    "transaction_costs": source_costs.tolist(),
+                    "cost_contract_quantity": source_cost_contracts,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest(),
+    )
+    df["SourceCostModelVersion"] = source_version
+    df["SourceCostModelHash"] = source_hash
+    df["SourceCostModelInstrument"] = df.get(
+        "CostModelInstrument", source_model.instrument
+    )
+    if same_product and declared_source_hashes:
+        target_version = source_version
+        target_hash = source_hash
+    elif declared_source_hashes:
+        target_version = target_model.version
+        target_hash = target_model.identity_hash
+    else:
+        target_version = "artifact-derived-cost/v1"
+        target_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "version": target_version,
+                    "instrument": target_product,
+                    "transaction_costs": target_costs.tolist(),
+                    "cost_contract_quantity": target_cost_contracts,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    df["CostModelVersion"] = target_version
+    df["CostModelHash"] = target_hash
+    df["CostModelInstrument"] = target_product
+    df["SourceCostModelContractQuantity"] = source_cost_contracts
+    df["CostModelContractQuantity"] = target_cost_contracts
+    if "ExecutionAssumptionsHash" in df.columns:
+        scaled_hashes = []
+        fill_hashes = df.get(
+            "FillModelHash", pd.Series(["unknown"] * len(df), index=df.index)
+        )
+        for original_hash, fill_hash, target_cost, target_cost_hash in zip(
+            df["ExecutionAssumptionsHash"],
+            fill_hashes,
+            target_costs,
+            df["CostModelHash"],
+        ):
+            payload = json.dumps(
+                {
+                    "source_execution_assumptions_hash": str(original_hash),
+                    "target_cost_model_hash": str(target_cost_hash),
+                    "fill_model_hash": str(fill_hash),
+                    "target_transaction_cost": float(target_cost),
+                    "source_contract_quantity": source_size,
+                    "contract_quantity": target_size,
+                    "quantity_unit": "mini_contract_equivalent",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            scaled_hashes.append(hashlib.sha256(payload.encode("utf-8")).hexdigest())
+        df["ExecutionAssumptionsHash"] = scaled_hashes
     return df
 
 
@@ -1018,6 +1233,24 @@ class ApexPhaseSimulator:
         },
     }
 
+    # #1900: make the unit contract explicit at the authoritative source.  The
+    # numeric rates predate statement-level reconciliation, so they remain
+    # intentionally unverified rather than being presented as today's tariff.
+    for _symbol, _instrument_cost in INSTRUMENT_CONFIG.items():
+        _instrument_cost.setdefault("fee_basis", "per_side")
+        _instrument_cost.setdefault("fee_rate_kind", "commission_only")
+        _instrument_cost.setdefault("fee_currency", "USD")
+        _instrument_cost.setdefault("fee_exchange_nfa_per_side", 0.0)
+        _instrument_cost.setdefault("fee_effective_from", None)
+        _instrument_cost.setdefault("fee_effective_through", None)
+        _instrument_cost.setdefault(
+            "fee_evidence_source",
+            "historical instrument table; broker statement reconciliation pending",
+        )
+        _instrument_cost.setdefault("fee_economically_verified", False)
+        _instrument_cost.setdefault("fee_evidence_sample_count", 0)
+    del _symbol, _instrument_cost
+
     def __init__(
         self,
         trades_df: pd.DataFrame,
@@ -1074,55 +1307,22 @@ class ApexPhaseSimulator:
 
     def set_contracts(self, contracts: float):
         """
-        Scale trades to a specific contract size and apply fees.
+        Scale already-net trades to a specific contract size.
 
         If contracts < 1.0 and a micro equivalent exists, automatically
-        switches to the micro version.
+        switches to the micro version. Transaction costs are reconstructed and
+        scaled by ``scale_trades_for_contract_size``; this evaluator must never
+        subtract a second fee from net backtest Profit.
         """
-        self.df = self.original_df.copy()
-
-        # Determine if we should use micro
-        use_micro = contracts < 1.0 and "micro_equivalent" in self.inst_config
-
-        if use_micro:
-            # Get micro config
-            micro_symbol = self.inst_config["micro_equivalent"]
-            micro_config = self.INSTRUMENT_CONFIG.get(micro_symbol, {})
-
-            # Calculate PnL multiplier (micro point value / standard point value)
-            pnl_multiplier = micro_config.get("point_value", 1) / self.inst_config.get(
-                "point_value", 1
-            )
-
-            # Number of micros = contracts / pnl_multiplier
-            num_micros = contracts / pnl_multiplier
-
-            # Scale profit
-            self.df["Profit"] = self.df["Profit"] * pnl_multiplier * num_micros
-
-            # Apply micro fees
-            fee = micro_config.get("fee", 0.0) * num_micros
-            self.df["Profit"] = self.df["Profit"] - fee
-
-            # Scale MAE
-            self.df["MAE_Scaled"] = self.df["MAE"] * pnl_multiplier * num_micros
-        else:
-            # Standard scaling
-            multiplier = (
-                contracts / self.base_contracts if self.base_contracts > 0 else 1.0
-            )
-            self.df["Profit"] = self.df["Profit"] * multiplier
-
-            # Apply standard fees
-            fee = self.inst_config.get("fee", 0.0) * (
-                contracts / self.base_contracts
-                if self.base_contracts > 0
-                else contracts
-            )
-            self.df["Profit"] = self.df["Profit"] - fee
-
-            # Scale MAE
-            self.df["MAE_Scaled"] = self.df["MAE"] * multiplier
+        if not self.instrument:
+            raise ValueError("instrument is required for contract scaling")
+        self.df = scale_trades_for_contract_size(
+            self.original_df,
+            contracts,
+            self.instrument,
+            base_contract_size=self.base_contracts,
+        )
+        self.df["MAE_Scaled"] = self.df["MAE"]
 
         self.current_contracts = contracts
 
@@ -1400,6 +1600,7 @@ def evaluate_strategy_for_apex(
         "best_phase": best_phase,
         "best_pr": best_pr,
         "potential_score": potential_score,
+        "simulation_cost_treatment_version": PHASE_SIMULATION_COST_VERSION,
     }
 
 
@@ -1517,6 +1718,7 @@ def evaluate_strategy_for_apex_v310(
             "best_pr": quick_pr,
             "potential_score": 0.0,
             "early_exit": True,
+            "simulation_cost_treatment_version": PHASE_SIMULATION_COST_VERSION,
         }
 
     # Full evaluation (only for viable strategies)

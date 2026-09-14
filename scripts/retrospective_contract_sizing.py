@@ -215,7 +215,12 @@ def analyze_run_at_contract_size(
     # Run Apex simulation
     try:
         apex_result = evaluate_strategy_for_apex(
-            scaled_df, instrument, base_contracts=1.0
+            # ``scaled_df`` is already expressed at ``contract_size``. Declare
+            # that source quantity so the simulator's absolute contract options
+            # do not reinterpret and scale the artifact a second time.
+            scaled_df,
+            instrument,
+            base_contracts=contract_size,
         )
     except Exception as e:
         print(f"    Apex simulation failed: {e}")

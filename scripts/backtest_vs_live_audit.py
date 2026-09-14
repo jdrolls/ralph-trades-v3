@@ -56,12 +56,13 @@ def get_instrument_config(symbol: str) -> dict:
     apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
     if not apex_cfg:
         return None
-    return {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
-    }
+    from src.backtest.execution_profile import build_instrument_backtest_config
+    return build_instrument_backtest_config(
+        base,
+        apex_cfg,
+        slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
+        historical_replay=True,
+    )
 
 
 async def fetch_ibkr_bars(ib: IB, instrument_id: str) -> pd.DataFrame:

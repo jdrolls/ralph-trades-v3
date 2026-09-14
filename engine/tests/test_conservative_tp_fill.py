@@ -7,9 +7,9 @@ only on the losing side. These tests pin the new `conservative_tp_fill` flag:
 
   * OFF (default for every existing caller) → TP fills at the exact target,
     byte-identical to prior behavior.
-  * ON → long TP fills at target*(1 - eta*vol), short TP at target*(1 + eta*vol);
-    the flag touches ONLY take-profit exits — SL / session / data-end exits are
-    unchanged.
+  * ON → a mere touch remains live until trade-through (or an open beyond the
+    limit), then fills at the exact limit price; limit-price semantics are never
+    violated. The flag touches ONLY take-profit fill/no-fill behavior.
 
 These call `run_backtest_numba` directly with a hand-crafted volatility array so the
 assertions are exact (no dependence on the internal 14-period ATR proxy).
@@ -98,8 +98,8 @@ def test_long_tp_optimistic_default_fills_exact_target():
     assert exit_px[0] == pytest.approx(target, rel=0, abs=1e-9)
 
 
-def test_long_tp_adverse_fills_below_target():
-    """Flag ON: long TP fills at target*(1 - eta*vol) — strictly worse."""
+def test_long_tp_trade_through_fills_at_limit_not_below_it():
+    """A traded-through long TP respects the resting sell-limit price."""
     highs = [100.0, 200.0, 100.0, 100.0]
     lows = [100.0, 99.0, 100.0, 100.0]
     closes = [100.0, 100.0, 100.0, 100.0]
@@ -109,15 +109,12 @@ def test_long_tp_adverse_fills_below_target():
     assert n == 1 and reasons[0] == EXIT_TP
     entry = 100.0 * (1.0 + IMPACT)
     target = entry + TP_DIST
-    assert exit_px[0] == pytest.approx(target * (1.0 - IMPACT), abs=1e-9)
-    assert exit_px[0] < target                      # adverse: filled below target
-    # profit is strictly lower than the optimistic fill by target*impact*point_value
-    opt_profit = (target - entry) * POINT_VALUE - FEE
-    assert profits[0] < opt_profit
+    assert exit_px[0] == pytest.approx(target, abs=1e-9)
+    assert profits[0] == pytest.approx((target - entry) * POINT_VALUE - FEE)
 
 
-def test_short_tp_adverse_fills_above_target():
-    """Flag ON: short TP fills at target*(1 + eta*vol) — strictly worse for a short."""
+def test_short_tp_trade_through_fills_at_limit_not_above_it():
+    """A traded-through short TP respects the resting buy-limit price."""
     # entry_short at bar0 → fills at open[1]=100*(1-impact); TP drop at bar1.
     highs = [100.0, 100.0, 100.0, 100.0]
     lows = [100.0, 50.0, 100.0, 100.0]
@@ -128,8 +125,21 @@ def test_short_tp_adverse_fills_above_target():
     assert n == 1 and reasons[0] == EXIT_TP
     entry = 100.0 * (1.0 - IMPACT)
     target = entry - TP_DIST
-    assert exit_px[0] == pytest.approx(target * (1.0 + IMPACT), abs=1e-9)
-    assert exit_px[0] > target                      # adverse: bought back above target
+    assert exit_px[0] == pytest.approx(target, abs=1e-9)
+
+
+def test_touched_but_not_traded_through_tp_remains_live_until_next_exit():
+    entry = 100.0 * (1.0 + IMPACT)
+    target = entry + TP_DIST
+    highs = [100.0, target, target * (1.0 + IMPACT) + 0.01, 100.0]
+    lows = [100.0, 99.5, 99.5, 100.0]
+    closes = [100.0, 100.0, 100.0, 100.0]
+    result = _run(
+        [True, False, False, False], [False] * 4, highs, lows, closes, True
+    )
+    assert result[8] == 1 and result[5][0] == EXIT_TP
+    assert result[1][0] == 2  # bar 1 touch was rejected; bar 2 traded through
+    assert result[4][0] == pytest.approx(target, abs=1e-9)
 
 
 def test_short_tp_optimistic_default_fills_exact_target():

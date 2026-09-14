@@ -58,6 +58,7 @@ from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
 from src.backtest.signal_align import align_signals_to_1m
+from src.backtest.execution_profile import build_instrument_backtest_config
 from src.core.apex import ApexPhaseSimulator
 from src.live.session import get_session_config
 
@@ -209,12 +210,9 @@ def get_instrument_config(symbol: str) -> Optional[dict]:
         eta = SLIPPAGE_TIERS.get("standard", 0.1)
     except Exception:
         eta = 0.1
-    return {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": eta,
-    }
+    return build_instrument_backtest_config(
+        base, apex_cfg, slippage_eta=eta, historical_replay=True
+    )
 
 
 def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: int) -> float:
@@ -347,6 +345,14 @@ def build_fresh_trades_payload(
             "ExitPrice": _finite_float(exit_price),
             "ExitReason": str(exit_reason) if pd.notna(exit_reason) else None,
             "Profit": _finite_float(profit),
+            "TransactionCost": _finite_float(row.get("TransactionCost")),
+            "CostModelVersion": row.get("CostModelVersion"),
+            "FillModelVersion": row.get("FillModelVersion"),
+            "CostModelHash": row.get("CostModelHash"),
+            "FillModelHash": row.get("FillModelHash"),
+            "ExecutionAssumptionsHash": row.get("ExecutionAssumptionsHash"),
+            "ContractQuantity": _finite_float(row.get("ContractQuantity")),
+            "ContractQuantityUnit": row.get("ContractQuantityUnit"),
         })
 
     return {
@@ -470,6 +476,7 @@ def run_backtest_on_window(
             "data_start": df_1m_filtered.index[0] if not df_1m_filtered.empty else None,
             "data_end": df_1m_filtered.index[-1] if not df_1m_filtered.empty else None,
             "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days if not df_1m_filtered.empty else 0,
+            "backtest_execution_contract": bt.execution_assumptions,
         }
 
     total_trades = len(trades_df)
@@ -503,6 +510,7 @@ def run_backtest_on_window(
         "data_start": df_1m_filtered.index[0],
         "data_end": df_1m_filtered.index[-1],
         "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days,
+        "backtest_execution_contract": bt.execution_assumptions,
     }
     if return_trades:
         result["trades_df"] = trades_df
@@ -619,6 +627,9 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
             "rth_forward_score": rth_forward_score,
             "rth_total_trades": rth_total_trades,
             "rth_net_ratio": rth_net_ratio,
+            "backtest_execution_contract": fresh.get(
+                "backtest_execution_contract"
+            ),
         })
         result["fresh_trades_payload"] = build_fresh_trades_payload(
             recent.get("trades_df") if "error" not in recent else None,

@@ -14,6 +14,7 @@ from database.connection import sync_engine as engine
 from data.loader import DataLoader
 from strategies import get_strategy
 from backtest.vectorized import VectorizedBacktester
+from backtest.execution_profile import build_instrument_backtest_config
 from core.apex import ApexPhaseSimulator
 
 DLL = 1000.0
@@ -27,10 +28,10 @@ def run_bt(st, inst, params, dl):
     if df is None or df.empty:
         return None
     cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(symbol, {})
-    config = (
-        {"tick_size": cfg["tick_value"] / cfg["point_value"], "point_value": cfg["point_value"], "fee": cfg["fee"]}
-        if cfg
-        else {"tick_size": 0.25, "point_value": 50.0, "fee": 1.55}
+    if not cfg:
+        raise ValueError(f"No economically declared instrument config for {symbol}")
+    config = build_instrument_backtest_config(
+        symbol, cfg, slippage_eta=0.1, historical_replay=True
     )
     strat = get_strategy(st)
     signals = strat.generate_signals(df, params)
