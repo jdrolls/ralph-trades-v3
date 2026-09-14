@@ -99,6 +99,7 @@ DECLARE
     eval_account_size INTEGER;
     eval_objective TEXT;
     eval_mode TEXT;
+    eval_integrity TEXT;
     declared_winner_mode TEXT;
     eval_evaluated_at TIMESTAMPTZ;
     eval_available_at TIMESTAMPTZ;
@@ -121,10 +122,10 @@ BEGIN
     END IF;
     IF TG_OP <> 'DELETE' AND NEW.economic_evaluation_id IS NOT NULL THEN
         SELECT epoch_id, winner_id, firm, account_size, objective_identity,
-               optimization_mode,
+               optimization_mode, integrity_status,
                evaluated_at, available_at
           INTO eval_epoch, eval_winner, eval_firm, eval_account_size, eval_objective,
-               eval_mode,
+               eval_mode, eval_integrity,
                eval_evaluated_at, eval_available_at
           FROM public.winner_economic_evaluations
          WHERE id = NEW.economic_evaluation_id;
@@ -146,6 +147,7 @@ BEGIN
     END IF;
     IF TG_OP <> 'DELETE' AND NEW.economic_publication_status = 'published' AND (
         NEW.economic_evaluation_id IS NULL OR NEW.economic_objective_identity IS NULL
+        OR eval_integrity IS DISTINCT FROM 'valid'
         OR NEW.economic_provenance IS NULL OR jsonb_typeof(NEW.economic_provenance) <> 'object'
         OR NEW.economic_evaluated_at IS NULL OR NEW.economic_available_at IS NULL
         OR NEW.economic_available_at < NEW.economic_evaluated_at
@@ -346,6 +348,7 @@ SELECT s.*,
    AND e.fill_model_version = 'explicit-baseline-fill/v3'
    AND e.rule_version = 'firm-simulation-v3-declared-equity-path'
    AND ev.optimization_mode = w.winner_mode
+   AND ev.integrity_status = 'valid'
    AND s.economic_evaluation_id IS NOT NULL
    AND s.economic_objective_identity IS NOT NULL
    AND s.economic_provenance IS NOT NULL

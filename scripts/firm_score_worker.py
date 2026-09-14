@@ -67,6 +67,7 @@ from src.core.honest_floor import (
     DEFAULT_MIN_FRESH_PF,
     DEFAULT_MIN_FRESH_SCORE,
 )
+from src.utils.research_provenance import COST_MODEL_VERSION, FILL_MODEL_VERSION
 
 
 DEFAULT_ACCOUNT_SIZES = [50000, 100000]
@@ -137,6 +138,7 @@ def economic_evaluation_key(
     data_end_ts,
     execution_contract: dict | None,
     dataset_hash: str,
+    target_epoch: str,
     source_revision: str | None = None,
 ) -> str:
     """Derive an immutable idempotency key from all economic input identity."""
@@ -145,7 +147,7 @@ def economic_evaluation_key(
         "winner_id": str(winner_id),
         "firm": firm,
         "account_size": int(account_size),
-        "score_epoch": FIRM_SCORE_EPOCH,
+        "score_epoch": target_epoch,
         "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
         "objective_identity": economic_objective_identity(result),
         "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
@@ -409,7 +411,9 @@ def resolve_target_epoch(db, epoch_key: str) -> int:
     hard failure rather than a legacy-cache fallback.
     """
     row = db.execute(text("""
-        SELECT id
+        SELECT id, objective_identity, model_version, cost_model_version,
+               fill_model_version, rule_version, source_revision,
+               source_snapshot_id, source_snapshot_hash, data_as_of
           FROM economic_model_epoch_current_state
          WHERE epoch_key = :epoch_key
            AND state IN ('activated', 'prepared')
@@ -420,6 +424,23 @@ def resolve_target_epoch(db, epoch_key: str) -> int:
         raise RuntimeError(
             f"no prepared/active economic model epoch for target {epoch_key!r}; "
             "refusing to compute or write unbound scores"
+        )
+    expected = (
+        TARGET_EPOCH_OBJECTIVE_IDENTITY,
+        FIRM_ECONOMIC_EVALUATION_VERSION,
+        COST_MODEL_VERSION,
+        FILL_MODEL_VERSION,
+        FIRM_SIMULATION_CONTRACT_VERSION,
+    )
+    if tuple(row[1:6]) != expected:
+        raise RuntimeError(
+            f"prepared target epoch {epoch_key!r} does not match the corrected producer contract"
+        )
+    if any(not value for value in row[6:10]):
+        raise RuntimeError(f"prepared target epoch {epoch_key!r} has incomplete source identity")
+    if str(row[6]) != current_source_revision():
+        raise RuntimeError(
+            f"prepared target epoch {epoch_key!r} source revision does not match this worker"
         )
     return int(row[0])
 
@@ -688,6 +709,7 @@ def insert_economic_evaluation(
     starts = result.get("pa_cash_lifecycle_starts") or ()
     execution = execution_contract or {}
     dataset = dataset_provenance or {}
+    epoch_key = target_epoch or FIRM_SCORE_EPOCH
     cost_model = execution.get("cost") or {}
     fill_model = execution.get("fill") or {}
     product_rule_version = str(lifecycle_result.get("rule_version") or "").strip()
@@ -715,7 +737,7 @@ def insert_economic_evaluation(
             + ", ".join((["data_as_of"] if data_as_of is None else []) + missing_identity)
         )
     source_revision = current_source_revision()
-    candidate_source_snapshot_id = f"{FIRM_SCORE_EPOCH}:{dataset['dataset_hash']}"
+    candidate_source_snapshot_id = f"{epoch_key}:{dataset['dataset_hash']}"
     candidate_source_snapshot_hash = hashlib.sha256(json.dumps({
         "source_snapshot_id": candidate_source_snapshot_id,
         "source_revision": source_revision,
@@ -736,7 +758,6 @@ def insert_economic_evaluation(
         raise RuntimeError(f"unsupported optimization mode {optimization_mode!r}")
     # The epoch is an operator-prepared cutover boundary, never a per-candidate
     # hash.  Candidate dataset/mode identity remains on the immutable result.
-    epoch_key = target_epoch or FIRM_SCORE_EPOCH
     # The inventory activation owns prepare/activate.  A producer may only use
     # that exact target and must inherit the epoch's immutable source identity.
     epoch_row = db.execute(text("""
@@ -829,7 +850,7 @@ def insert_economic_evaluation(
         lifecycle_result.get("mean_incremental_prop_costs") or 0.0
     )
     provenance = {
-        "score_epoch": FIRM_SCORE_EPOCH,
+        "score_epoch": epoch_key,
         "epoch_key": epoch_key,
         "epoch_id": epoch_id,
         "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
@@ -853,7 +874,7 @@ def insert_economic_evaluation(
     }
     evaluation_key = economic_evaluation_key(
         winner_id, firm, account_size, result, data_end_ts, execution_contract,
-        str(dataset["dataset_hash"]), source_revision,
+        str(dataset["dataset_hash"]), epoch_key, source_revision,
     )
     evaluated_at = datetime.now(timezone.utc)
     available_at = evaluated_at
@@ -985,7 +1006,7 @@ def insert_economic_evaluation(
         "provenance": provenance,
         "evaluated_at": evaluated_at,
         "available_at": available_at,
-        "publication_status": "published",
+        "publication_status": "published" if integrity_status == "valid" else "deferred",
     }
 
 
@@ -1024,6 +1045,7 @@ def persist_winner_outcome(outcome: dict) -> None:
                                 outcome["data_end_ts"],
                                 outcome.get("backtest_execution_contract"),
                                 outcome.get("dataset_provenance"),
+                                outcome.get("target_epoch"),
                             )
                             upsert_score(
                                 db, winner_id, firm, size,
@@ -1139,7 +1161,7 @@ def main():
                    help="Score but don't persist")
     p.add_argument(
         "--target-epoch", type=str, default=None,
-        help=f"Exact corrected producer epoch (must be {FIRM_SCORE_EPOCH!r})",
+        help=f"Exact prepared/active corrected producer epoch (default {FIRM_SCORE_EPOCH!r})",
     )
     p.add_argument("--limit", type=int, default=0,
                    help="Cap total winners processed (0 = no cap)")
@@ -1167,13 +1189,6 @@ def main():
         except ValueError:
             print("ERROR: --winner-id must be a UUID")
             sys.exit(1)
-
-    if args.target_epoch is not None and args.target_epoch != FIRM_SCORE_EPOCH:
-        print(
-            f"ERROR: target epoch {args.target_epoch!r} does not match the "
-            f"producer epoch {FIRM_SCORE_EPOCH!r}"
-        )
-        sys.exit(1)
 
     try:
         only_priority = parse_only_priorities(args.only_priority)
@@ -1221,7 +1236,7 @@ def main():
     print(f"Latest data date (from daily_bars): {data_end_date}")
     print(f"Max hours: {args.max_hours}")
     print(f"Score version: {CURRENT_SCORE_VERSION}")
-    print(f"Target epoch: {FIRM_SCORE_EPOCH}")
+    print(f"Target epoch: {args.target_epoch or FIRM_SCORE_EPOCH}")
     print(f"Priority filter: {sorted(only_priority) if only_priority is not None else 'all'}")
     scope_key = queue_scope_key(
         firms, sizes, only_priority, shard, args.winner_id,

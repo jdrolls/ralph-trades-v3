@@ -519,7 +519,7 @@ router.get('/api/stats/enhanced', async (c) => {
           w.apex_phase,
           COALESCE(r.optimization_score, r.apex_potential_score) as optimization_score
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
           AND r.optimization_mode IN ('eval', 'pa')
         ORDER BY COALESCE(r.optimization_score, r.apex_potential_score) DESC NULLS LAST

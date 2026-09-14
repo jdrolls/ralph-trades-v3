@@ -9,15 +9,13 @@
 
 \set ON_ERROR_STOP on
 
+-- Once the ordered staging migration exists, this migration's final view has
+-- already been superseded. A full-sequence retry must be a safe no-op here,
+-- not reinstall the transitional legacy-cache view.
+SELECT (to_regclass('public.winner_firm_score_epoch_results') IS NULL) AS apply_publication_fence \gset
+\if :apply_publication_fence
 BEGIN;
 SET LOCAL search_path = public;
-
-DO $$
-BEGIN
-    IF to_regclass('public.winner_firm_score_epoch_results') IS NOT NULL THEN
-        RAISE EXCEPTION '#1899 publication_fence must not be re-applied after publication_staging; apply the ordered migration set only once';
-    END IF;
-END $$;
 
 -- The base ledger originally constrained one result per firm/product grain.
 -- Corrected evaluations are immutable snapshots, so a newer data window in the
@@ -457,6 +455,7 @@ DECLARE
     eval_account_size INTEGER;
     eval_objective TEXT;
     eval_mode TEXT;
+    eval_integrity TEXT;
     declared_winner_mode TEXT;
     eval_evaluated_at TIMESTAMPTZ;
     eval_available_at TIMESTAMPTZ;
@@ -488,10 +487,10 @@ BEGIN
     END IF;
     IF NEW.economic_evaluation_id IS NOT NULL THEN
         SELECT epoch_id, winner_id, firm, account_size, objective_identity,
-               optimization_mode,
+               optimization_mode, integrity_status,
                evaluated_at, available_at
           INTO eval_epoch, eval_winner, eval_firm, eval_account_size, eval_objective,
-               eval_mode,
+               eval_mode, eval_integrity,
                eval_evaluated_at, eval_available_at
           FROM public.winner_economic_evaluations
          WHERE id = NEW.economic_evaluation_id;
@@ -525,6 +524,7 @@ BEGIN
     END IF;
     IF NEW.economic_publication_status = 'published' AND (
         NEW.economic_evaluation_id IS NULL OR NEW.economic_objective_identity IS NULL
+        OR eval_integrity IS DISTINCT FROM 'valid'
         OR NEW.economic_provenance IS NULL OR jsonb_typeof(NEW.economic_provenance) <> 'object'
         OR NEW.economic_evaluated_at IS NULL OR NEW.economic_available_at IS NULL
         OR NEW.economic_available_at < NEW.economic_evaluated_at
@@ -553,6 +553,7 @@ SELECT wfs.*,
   JOIN public.winners w ON w.id = wfs.winner_id
  WHERE wfs.economic_publication_status = 'published'
    AND ev.optimization_mode = w.winner_mode
+   AND ev.integrity_status = 'valid'
    AND wfs.economic_evaluation_id IS NOT NULL
    AND wfs.economic_objective_identity IS NOT NULL
    AND wfs.economic_provenance IS NOT NULL
@@ -595,3 +596,6 @@ BEGIN
 END $$;
 
 COMMIT;
+\else
+\echo '#1899 publication_fence already superseded by publication_staging; no-op'
+\endif

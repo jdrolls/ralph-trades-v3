@@ -53,9 +53,11 @@ from src.utils.research_provenance import (
     code_revision,
     deterministic_seed,
     engine_version,
+    current_research_objective_identity,
     objective_identity,
     optimizer_compatibility_identity,
     research_code_identity,
+    research_objective_settings,
     timestamp_or_none,
     trial_identity,
 )
@@ -261,50 +263,12 @@ class RalphEngine:
         # Persist and hash effective runtime settings that can alter scores,
         # gates, explored parameter domains, or optimizer observations.  Env
         # changes therefore cannot silently reuse incompatible evidence.
-        self._research_objective_settings = {
-            "apex_account_size": self.settings.ralph_apex_account_size,
-            "apex_drawdown_type": self.settings.ralph_apex_drawdown_type,
-            "contract_size_exploration": self.settings.ralph_contract_size_exploration,
-            "contract_sizes": self.settings.ralph_contract_sizes,
-            "dsr_gate_enabled": self.settings.ralph_dsr_gate_enabled,
-            "engine_min_profit_factor": self.settings.engine_min_profit_factor,
-            "engine_min_sharpe": self.settings.engine_min_sharpe,
-            "engine_min_trades": self.settings.engine_min_trades,
-            "eval_min_pass_rate": self.settings.ralph_eval_min_pass_rate,
-            "eval_min_sharpe": self.settings.ralph_eval_min_sharpe,
-            "exploration_epsilon": self.settings.ralph_exploration_epsilon,
-            "exploration_timeframes": self.settings.ralph_exploration_timeframes,
-            "hierarchical_prior_weight": self.settings.ralph_hierarchical_prior_weight,
-            "htf_entry_index_fix": self.settings.htf_entry_index_fix,
-            "min_pa_extraction_ev": self.settings.ralph_min_pa_extraction_ev,
-            "min_pa_payouts": self.settings.ralph_min_pa_payouts,
-            "min_pa_survival": self.settings.ralph_min_pa_survival,
-            "min_trials_per_instrument": self.settings.ralph_min_trials_per_instrument,
-            "min_trials_per_pair": self.settings.ralph_min_trials_per_pair,
-            "quick_filter_sharpe": self.settings.ralph_quick_filter_sharpe,
-            "realism_threshold": self.settings.ralph_realism_threshold,
-            "tiered_eval": self.settings.ralph_tiered_eval,
-            "timeframe_exploration": self.settings.ralph_timeframe_exploration,
-            "ucb_kappa": self.settings.ralph_ucb_kappa,
-            "use_hierarchical_bandit": self.settings.ralph_use_hierarchical_bandit,
-            "use_ucb_acquisition": self.settings.ralph_use_ucb_acquisition,
-            "winner_min_profit_factor": self.settings.winner_min_profit_factor,
-        }
-        self._research_objective_identity = objective_identity(
+        self._research_objective_settings = research_objective_settings(self.settings)
+        self._research_objective_identity = current_research_objective_identity(
             mode=getattr(self, "mode", "eval"),
+            settings=self.settings,
             metric_version=self._research_metric_version,
-            fill_model_version=FILL_MODEL_VERSION,
-            cost_model_version=COST_MODEL_VERSION,
-            lifecycle_model_version=LIFECYCLE_MODEL_VERSION,
-            economics_epoch=ECONOMICS_EPOCH,
-            calendar_version=CALENDAR_VERSION,
-            rule_version=RESEARCH_RULE_VERSION,
-            wfv_enabled=self.settings.ralph_wfv_enabled,
-            wfv_exclude_holdout=self.settings.ralph_wfv_exclude_holdout_from_selection,
-            wfv_train_pct=self.settings.ralph_wfv_train_pct,
-            wfv_min_pf=self.settings.ralph_wfv_oos_min_pf,
             research_code_identity_value=self.research_code_identity,
-            objective_settings=self._research_objective_settings,
         )
 
         # V3.11: Use hierarchical bandit if configured (for transfer learning)

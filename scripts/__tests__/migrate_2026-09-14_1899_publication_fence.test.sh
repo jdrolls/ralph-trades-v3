@@ -52,6 +52,7 @@ p < "$MIGRATION" >/dev/null
 p < "$MIGRATION" >/dev/null
 p < "$STAGING" >/dev/null
 p < "$STAGING" >/dev/null
+p < "$MIGRATION" >/dev/null
 
 expect "$(q "SELECT has_table_privilege('ralph','economic_model_epochs','SELECT') AND has_table_privilege('ralph','economic_model_epoch_events','SELECT') AND has_table_privilege('ralph','winner_economic_evaluations','SELECT,INSERT') AND has_table_privilege('ralph','economic_evaluation_attempts','SELECT,INSERT')")" 't'
 expect "$(q "SELECT has_sequence_privilege('ralph','winner_economic_evaluations_id_seq','USAGE') AND has_sequence_privilege('ralph','economic_evaluation_attempts_attempt_id_seq','USAGE')")" 't'
@@ -70,6 +71,7 @@ q "INSERT INTO winner_economic_evaluations (evaluation_key,winner_id,epoch_id,fi
 WINNER2="$(q "SELECT id FROM winners WHERE winner_mode='eval' LIMIT 1")"
 EVAL2="$(q "INSERT INTO winner_economic_evaluations (evaluation_key,winner_id,epoch_id,firm,product,plan,stage,account_size,horizon_days,currency,model_version,cost_model_version,fill_model_version,rule_version,product_rule_version,source_snapshot_id,source_snapshot_hash,source_revision,data_as_of,evaluated_at,available_at,objective_identity,optimization_mode,integrity_status,provenance) VALUES ('eval-b','$WINNER2',$EPOCH,'apex','eval','standard','new_eval_attempt',50000,30,'USD','firm-economic-evaluation-v2','round-trip-cost/v2','explicit-baseline-fill/v3','firm-simulation-v3-declared-equity-path','apex-eval-v1','snapshot-a','hash-a','commit-a','2026-09-14 00:00+00','2026-09-14 01:00+00','2026-09-14 02:00+00','eval:pass_rate:v1','eval','valid','{\"dataset_hash\":\"dataset-eval\"}') RETURNING id")"
 EVAL_BAD_MODE="$(q "INSERT INTO winner_economic_evaluations (evaluation_key,winner_id,epoch_id,firm,product,plan,stage,account_size,horizon_days,currency,model_version,cost_model_version,fill_model_version,rule_version,product_rule_version,source_snapshot_id,source_snapshot_hash,source_revision,data_as_of,evaluated_at,available_at,objective_identity,optimization_mode,integrity_status,provenance) VALUES ('eval-b-wrong-mode','$WINNER2',$EPOCH,'apex','funded','standard','fresh_pa_conditional',50000,90,'USD','firm-economic-evaluation-v2','round-trip-cost/v2','explicit-baseline-fill/v3','firm-simulation-v3-declared-equity-path','apex-pa-v1','snapshot-a','hash-a','commit-a','2026-09-14 00:00+00','2026-09-14 01:00+00','2026-09-14 02:00+00','pa:net_received_cash:v1','pa','valid','{\"dataset_hash\":\"dataset-wrong-mode\"}') RETURNING id")"
+EVAL_PARTIAL="$(q "INSERT INTO winner_economic_evaluations (evaluation_key,winner_id,epoch_id,firm,product,plan,stage,account_size,horizon_days,currency,model_version,cost_model_version,fill_model_version,rule_version,product_rule_version,source_snapshot_id,source_snapshot_hash,source_revision,data_as_of,evaluated_at,available_at,objective_identity,optimization_mode,integrity_status,provenance) VALUES ('eval-partial','$WINNER',$EPOCH,'partial-firm','funded','standard','fresh_pa_conditional',50000,90,'USD','firm-economic-evaluation-v2','round-trip-cost/v2','explicit-baseline-fill/v3','firm-simulation-v3-declared-equity-path','partial-v1','snapshot-a','hash-a','commit-a','2026-09-14 00:00+00','2026-09-14 01:00+00','2026-09-14 02:00+00','pa:net_received_cash:v1','pa','partial','{\"dataset_hash\":\"dataset-partial\"}') RETURNING id")"
 expect "$(q "SELECT status FROM economic_evaluation_attempts WHERE attempt_id=$ATTEMPT")" 'deferred'
 
 if p -c "INSERT INTO winner_firm_score_epoch_results (winner_id,firm,account_size,economic_epoch_id,economic_evaluation_id,economic_objective_identity,economic_provenance,economic_evaluated_at,economic_available_at,economic_publication_status) VALUES ('$WINNER','timestamp-mismatch',50000,$EPOCH,$EVAL,'pa:net_received_cash:v1','{}','2026-09-14 00:00+00','2026-09-14 01:00+00','published')" >/dev/null 2>&1; then
@@ -77,6 +79,9 @@ if p -c "INSERT INTO winner_firm_score_epoch_results (winner_id,firm,account_siz
 fi
 if p -c "INSERT INTO winner_firm_score_epoch_results (winner_id,firm,account_size,economic_epoch_id,economic_evaluation_id,economic_objective_identity,economic_provenance,economic_evaluated_at,economic_available_at,economic_publication_status) VALUES ('$WINNER2','mode-mismatch',50000,$EPOCH,$EVAL_BAD_MODE,'pa:net_received_cash:v1','{}','2026-09-14 01:00+00','2026-09-14 02:00+00','published')" >/dev/null 2>&1; then
     echo 'FAIL: published PA evaluation for an Eval winner' >&2; exit 1
+fi
+if p -c "INSERT INTO winner_firm_score_epoch_results (winner_id,firm,account_size,economic_epoch_id,economic_evaluation_id,economic_objective_identity,economic_provenance,economic_evaluated_at,economic_available_at,economic_publication_status) VALUES ('$WINNER','partial-firm',50000,$EPOCH,$EVAL_PARTIAL,'pa:net_received_cash:v1','{}','2026-09-14 01:00+00','2026-09-14 02:00+00','published')" >/dev/null 2>&1; then
+    echo 'FAIL: published partial economic evaluation as current' >&2; exit 1
 fi
 p >/dev/null <<SQL
 INSERT INTO winner_firm_score_epoch_results (
@@ -96,7 +101,7 @@ INSERT INTO winner_firm_score_epoch_results (
 SQL
 expect "$(q "SELECT economic_publication_status FROM winner_firm_scores WHERE firm='legacy'")" 'legacy_unavailable'
 expect "$(q 'SELECT count(*) FROM winner_firm_scores_current')" '0'
-expect "$(q "SELECT count(*) FROM winner_economic_evaluations WHERE epoch_id=$EPOCH AND optimization_mode IN ('eval','pa')")" '4'
+expect "$(q "SELECT count(*) FROM winner_economic_evaluations WHERE epoch_id=$EPOCH AND optimization_mode IN ('eval','pa')")" '5'
 
 q "SELECT ralph_activate_economic_model_epoch($EPOCH,'test','cutover')" >/dev/null
 expect "$(q 'SELECT count(*) FROM economic_active_model_epoch')" '1'

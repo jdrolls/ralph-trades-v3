@@ -15,6 +15,7 @@ import requests
 from sqlalchemy import text
 
 from src.config import get_settings
+from src.utils.research_provenance import current_research_objective_identity
 from src.monitoring.degradation import (
     check_degradation,
     check_hard_degradation,
@@ -779,10 +780,14 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     # #865). run_reeval_backtest returns {"error": ...} on any failure and never
     # raises, so a single bad winner cannot sink the nightly run.
     reeval_params = dict(winner.parameters or {})
+    current_objective_identity = current_research_objective_identity(
+        mode=winner_mode,
+        settings=settings,
+    )
     reeval_params.update(
         {
             "_reeval_winner_mode": winner_mode,
-            "_reeval_objective_identity": getattr(winner, "objective_identity", None),
+            "_reeval_objective_identity": current_objective_identity,
             "_reeval_account_size": getattr(settings, "ralph_apex_account_size", 50000),
             "_reeval_drawdown_type": getattr(settings, "ralph_apex_drawdown_type", "eod"),
         }

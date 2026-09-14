@@ -92,7 +92,7 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
         "cost": {"version": "round-trip-cost/v2"},
         "fill": {"version": "explicit-baseline-fill/v2"},
     }
-    worker.insert_economic_evaluation(
+    publication = worker.insert_economic_evaluation(
         db, "00000000-0000-0000-0000-000000000001", "tradeify", 50000,
         _supported_result(), datetime(2026, 9, 14, tzinfo=timezone.utc), execution,
         {
@@ -127,6 +127,41 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
     assert evaluation["objective_identity"] == "pa:net_received_cash:v1"
     assert evaluation["optimization_mode"] == "pa"
     assert evaluation["product_rule_version"] == "tradeify-select-flex-2026-09-01-v1"
+    assert publication["publication_status"] == "deferred"
+
+
+def test_evaluation_key_isolated_by_operator_target_epoch():
+    result = _supported_result()
+    arguments = (
+        "00000000-0000-0000-0000-000000000001", "tradeify", 50000,
+        result, datetime(2026, 9, 14, tzinfo=timezone.utc),
+        {"identity_hash": "execution-hash"}, "dataset-hash",
+    )
+    first = worker.economic_evaluation_key(*arguments, "epoch-a", "revision")
+    second = worker.economic_evaluation_key(*arguments, "epoch-b", "revision")
+    assert first != second
+
+
+def test_future_target_epoch_is_accepted_only_with_exact_producer_contract(monkeypatch):
+    monkeypatch.setattr(worker, "current_source_revision", lambda: "future-revision")
+
+    class EpochDB:
+        def execute(self, statement, params=None):
+            assert (params or {})["epoch_key"] == "future-epoch-b"
+            return _Result(row=(
+                42,
+                worker.TARGET_EPOCH_OBJECTIVE_IDENTITY,
+                worker.FIRM_ECONOMIC_EVALUATION_VERSION,
+                worker.COST_MODEL_VERSION,
+                worker.FILL_MODEL_VERSION,
+                worker.FIRM_SIMULATION_CONTRACT_VERSION,
+                "future-revision",
+                "snapshot-b",
+                "hash-b",
+                datetime(2026, 9, 15, tzinfo=timezone.utc),
+            ))
+
+    assert worker.resolve_target_epoch(EpochDB(), "future-epoch-b") == 42
 
 
 def test_unsupported_lifecycle_is_not_published_as_zero_evidence():

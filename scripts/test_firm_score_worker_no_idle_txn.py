@@ -256,7 +256,13 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
         def execute(self, sql, params=None):
             s = str(sql)
             if "FROM economic_model_epoch_current_state" in s:
-                return _Result(rows=[(1, "prepared")])
+                return _Result(rows=[(
+                    1, fsw.TARGET_EPOCH_OBJECTIVE_IDENTITY,
+                    fsw.FIRM_ECONOMIC_EVALUATION_VERSION,
+                    fsw.COST_MODEL_VERSION, fsw.FILL_MODEL_VERSION,
+                    fsw.FIRM_SIMULATION_CONTRACT_VERSION,
+                    "test-revision", "snapshot", "hash", "2026-09-14",
+                )])
             if "INSERT INTO firm_score_runs" in s:
                 return _Result(scalar_val=7)
             if "id = ANY" in s:
@@ -282,6 +288,7 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
         return _Ctx(_ReadDb())
 
     monkeypatch.setattr(fsw, "get_db", _fake_get_db)
+    monkeypatch.setattr(fsw, "current_source_revision", lambda: "test-revision")
     # The persist helper owns the per-winner transaction. Simulate its failed commit
     # here so main must retain the durable count at zero and exit non-zero.
     monkeypatch.setattr(
@@ -321,6 +328,7 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
     monkeypatch.setattr(fsw, "ALL_FIRM_CONFIGS", {"apex": {50000: {}}})
     monkeypatch.setattr(fsw, "get_firm_config", lambda firm, size: {})
     monkeypatch.setattr(fsw, "latest_data_date", lambda: None)
+    monkeypatch.setattr(fsw, "current_source_revision", lambda: "test-revision")
     monkeypatch.setattr(
         fsw, "build_priority_queue",
         lambda db, firms, sizes, data_end_date, shard=None, **kwargs: queue,
@@ -338,7 +346,13 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
         def execute(self, sql, params=None):
             statement = str(sql)
             if "FROM economic_model_epoch_current_state" in statement:
-                return _Result(rows=[(1, "prepared")])
+                return _Result(rows=[(
+                    1, fsw.TARGET_EPOCH_OBJECTIVE_IDENTITY,
+                    fsw.FIRM_ECONOMIC_EVALUATION_VERSION,
+                    fsw.COST_MODEL_VERSION, fsw.FILL_MODEL_VERSION,
+                    fsw.FIRM_SIMULATION_CONTRACT_VERSION,
+                    "test-revision", "snapshot", "hash", "2026-09-14",
+                )])
             if "INSERT INTO firm_score_runs" in statement:
                 return _Result(scalar_val=99)
             if "id = ANY" in statement:

@@ -378,6 +378,10 @@ def _run_reeval(monkeypatch, *, current, original_window_days, prior=None):
         wr, "run_reeval_backtest",
         lambda *a, **k: dict(current),
     )
+    monkeypatch.setattr(
+        wr, "current_research_objective_identity",
+        lambda **kwargs: "test-objective",
+    )
     result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
     return result, db
 
@@ -432,6 +436,26 @@ def test_account_contract_mismatch_suppresses_comparison():
     )
     assert comparable is False
     assert "apex_account_size" in reason
+
+
+def test_reeval_independently_recomputed_objective_mismatch_is_neutral(monkeypatch):
+    db = _ReevalFakeDB(_WinnerRow(original_window_days=366))
+    monkeypatch.setattr(wr, "_get_db", lambda: db)
+    monkeypatch.setattr(
+        wr, "current_research_objective_identity",
+        lambda **kwargs: "current-runtime-objective",
+    )
+
+    def current_from_requested_params(_strategy, _instrument, params, _tf, _size):
+        current = _comparable_current()
+        current["objective_identity"] = params["_reeval_objective_identity"]
+        return current
+
+    monkeypatch.setattr(wr, "run_reeval_backtest", current_from_requested_params)
+    result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
+    assert result["economic_epoch_comparable"] is False
+    assert result["degradation"]["is_degraded"] is False
+    assert "objective identity mismatch" in result["apex_epoch_note"]
 
 
 def test_reeval_thin_window_suppresses_would_be_degradation(monkeypatch):
@@ -490,6 +514,10 @@ def test_reeval_end_to_end_real_backtest_span_drives_guard(monkeypatch):
     )
     db = _ReevalFakeDB(_WinnerRow(original_window_days=366))
     monkeypatch.setattr(wr, "_get_db", lambda: db)
+    monkeypatch.setattr(
+        wr, "current_research_objective_identity",
+        lambda **kwargs: "test-objective",
+    )
 
     result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
 
