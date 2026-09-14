@@ -67,7 +67,6 @@ from src.core.honest_floor import (
     DEFAULT_MIN_FRESH_PF,
     DEFAULT_MIN_FRESH_SCORE,
 )
-from src.utils.research_provenance import COST_MODEL_VERSION, FILL_MODEL_VERSION
 
 
 DEFAULT_ACCOUNT_SIZES = [50000, 100000]
@@ -79,6 +78,8 @@ DEFAULT_MAX_HOURS = 4.0
 # score in place.
 UNSCORED_SCORE_VERSION = CURRENT_SCORE_VERSION
 TARGET_EPOCH_OBJECTIVE_IDENTITY = "firm-score:eval-pass-plus-pa-net-cash:v1"
+TARGET_COST_MODEL_VERSION = "round-trip-cost/v2"
+TARGET_FILL_MODEL_VERSION = "explicit-baseline-fill/v3"
 
 
 def lifecycle_contracts_for_pairs(
@@ -428,8 +429,8 @@ def resolve_target_epoch(db, epoch_key: str) -> int:
     expected = (
         TARGET_EPOCH_OBJECTIVE_IDENTITY,
         FIRM_ECONOMIC_EVALUATION_VERSION,
-        COST_MODEL_VERSION,
-        FILL_MODEL_VERSION,
+        TARGET_COST_MODEL_VERSION,
+        TARGET_FILL_MODEL_VERSION,
         FIRM_SIMULATION_CONTRACT_VERSION,
     )
     if tuple(row[1:6]) != expected:

@@ -259,7 +259,7 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
                 return _Result(rows=[(
                     1, fsw.TARGET_EPOCH_OBJECTIVE_IDENTITY,
                     fsw.FIRM_ECONOMIC_EVALUATION_VERSION,
-                    fsw.COST_MODEL_VERSION, fsw.FILL_MODEL_VERSION,
+                    fsw.TARGET_COST_MODEL_VERSION, fsw.TARGET_FILL_MODEL_VERSION,
                     fsw.FIRM_SIMULATION_CONTRACT_VERSION,
                     "test-revision", "snapshot", "hash", "2026-09-14",
                 )])
@@ -349,7 +349,7 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
                 return _Result(rows=[(
                     1, fsw.TARGET_EPOCH_OBJECTIVE_IDENTITY,
                     fsw.FIRM_ECONOMIC_EVALUATION_VERSION,
-                    fsw.COST_MODEL_VERSION, fsw.FILL_MODEL_VERSION,
+                    fsw.TARGET_COST_MODEL_VERSION, fsw.TARGET_FILL_MODEL_VERSION,
                     fsw.FIRM_SIMULATION_CONTRACT_VERSION,
                     "test-revision", "snapshot", "hash", "2026-09-14",
                 )])
