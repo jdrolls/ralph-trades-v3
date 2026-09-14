@@ -171,7 +171,7 @@ router.get('/api/scaling/scenarios', async (c) => {
     SELECT firm, account_size,
            ROUND(AVG(eval_avg_days)::numeric, 1) AS avg_days,
            COUNT(*) AS scored_count
-    FROM winner_firm_scores
+    FROM winner_firm_scores_current
     WHERE eval_score >= 80
       AND error_message IS NULL
       AND eval_avg_days IS NOT NULL
@@ -232,7 +232,7 @@ router.get('/api/scaling/optimize', async (c) => {
   const dayRows = await sql`
     SELECT firm, account_size,
            ROUND(AVG(eval_avg_days)::numeric, 1) AS avg_days
-    FROM winner_firm_scores
+    FROM winner_firm_scores_current
     WHERE eval_score >= 80
       AND error_message IS NULL
       AND eval_avg_days IS NOT NULL

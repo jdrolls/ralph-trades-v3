@@ -124,7 +124,7 @@ describe('GET /api/categories/firm/:firm normalized contract', () => {
     expect(body.semantics.universe).toContain('All active winner categories');
     expect(body.semantics.pass_rate).toContain('Representative winner');
     expect(body.semantics.duration).toContain('PA cycles');
-    expect(allSql()).toContain('LEFT JOIN winner_firm_scores');
+    expect(allSql()).toContain('LEFT JOIN winner_firm_scores_current');
     expect(allSql()).toContain('firm_data_end AS fresh_data_end');
     expect(allSql()).not.toContain('COALESCE(firm_data_end, fresh_data_end)');
     expect(allSql()).not.toContain('COALESCE(wfs.data_end_timestamp');

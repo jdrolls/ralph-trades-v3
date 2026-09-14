@@ -455,6 +455,7 @@ def test_persist_helper_rolls_back_only_the_failed_winner_and_next_can_commit(mo
             raise RuntimeError("simulated winner-one write failure")
 
     monkeypatch.setattr(fsw, "upsert_score", upsert)
+    monkeypatch.setattr(fsw, "record_economic_failure", lambda *args: {})
     failed = {"winner_id": "w1", "pairs": [("apex", 50000)], "error": "compute failed",
               "batch": None, "data_end_ts": None, "per_pair_ms": 0}
     succeeded = {**failed, "winner_id": "w2"}

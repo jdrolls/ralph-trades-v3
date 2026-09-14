@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Hermetic PostgreSQL contract test for the #1899 publication follow-up.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+BASE="$ROOT/scripts/migrate_2026-09-14_1899_economic_epochs.sql"
+MIGRATION="$ROOT/scripts/migrate_2026-09-14_1899_publication_fence.sql"
+CONTAINER="ralph-1899-fence-test-$$"
+cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+[[ -f "$BASE" && -f "$MIGRATION" ]] || { echo 'FAIL: migration missing' >&2; exit 1; }
+! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$MIGRATION" \
+  || { echo 'FAIL: migration writes a money-path account table' >&2; exit 1; }
+
+docker run -d --name "$CONTAINER" -e POSTGRES_PASSWORD=test postgres:16 >/dev/null
+for _ in $(seq 1 60); do
+    docker exec "$CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break
+    sleep 1
+done
+docker exec "$CONTAINER" pg_isready -U postgres >/dev/null
+p() { docker exec -e PGPASSWORD=test -i "$CONTAINER" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"; }
+q() { p -tAq -c "$1"; }
+expect() { [[ "$1" == "$2" ]] || { echo "FAIL: expected [$2], got [$1]" >&2; exit 1; }; }
+
+p >/dev/null <<'SQL'
+CREATE TABLE winners (id UUID PRIMARY KEY);
+CREATE TABLE winner_firm_scores (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    winner_id UUID NOT NULL REFERENCES winners(id),
+    firm TEXT NOT NULL,
+    account_size INTEGER NOT NULL,
+    eval_score DOUBLE PRECISION,
+    score_version SMALLINT NOT NULL DEFAULT 1,
+    UNIQUE (winner_id, firm, account_size)
+);
+INSERT INTO winners VALUES ('00000000-0000-0000-0000-000000000001');
+INSERT INTO winner_firm_scores (winner_id, firm, account_size, eval_score)
+VALUES ('00000000-0000-0000-0000-000000000001', 'legacy', 50000, 10);
+SQL
+p < "$BASE" >/dev/null
+p < "$MIGRATION" >/dev/null
+p < "$MIGRATION" >/dev/null
+
+EPOCH="$(q "SELECT ralph_prepare_economic_model_epoch('epoch-a','pa-cash/objective-v1','model-v1','cost-v1','fill-v1','rules-v1','commit-a','snapshot-a','hash-a','2026-09-14 00:00+00')")"
+WINNER="$(q 'SELECT id FROM winners LIMIT 1')"
+EVAL="$(q "INSERT INTO winner_economic_evaluations (evaluation_key,winner_id,epoch_id,firm,product,plan,stage,account_size,horizon_days,currency,model_version,cost_model_version,fill_model_version,rule_version,source_snapshot_id,source_snapshot_hash,source_revision,data_as_of,evaluated_at,objective_identity,integrity_status) VALUES ('eval-a','$WINNER',$EPOCH,'tradeify','select','flex','fresh_pa_conditional',50000,90,'USD','model-v1','cost-v1','fill-v1','rules-v1','snapshot-a','hash-a','commit-a','2026-09-14 00:00+00','2026-09-14 01:00+00','pa-cash/objective-v1','valid') RETURNING id")"
+ATTEMPT="$(q "INSERT INTO economic_evaluation_attempts (attempt_key,epoch_id,status,reason) VALUES ('candidate-a',$EPOCH,'pending','awaiting corrected evaluator') RETURNING attempt_id")"
+expect "$(q "SELECT status FROM economic_evaluation_attempts WHERE attempt_id=$ATTEMPT")" 'pending'
+
+p >/dev/null <<SQL
+INSERT INTO winner_firm_scores (
+  winner_id, firm, account_size, eval_score, score_version,
+  economic_epoch_id, economic_evaluation_id, economic_objective_identity,
+  economic_provenance, economic_evaluated_at, economic_available_at,
+  economic_publication_status
+) VALUES ('$WINNER','tradeify',50000,90,9,$EPOCH,$EVAL,'pa-cash/objective-v1','{}',
+          '2026-09-14 01:00+00','2026-09-14 02:00+00','published');
+SQL
+expect "$(q "SELECT economic_publication_status FROM winner_firm_scores WHERE firm='legacy'")" 'legacy_unavailable'
+expect "$(q 'SELECT count(*) FROM winner_firm_scores_current')" '0'
+
+q "SELECT ralph_activate_economic_model_epoch($EPOCH,'test','cutover')" >/dev/null
+expect "$(q 'SELECT count(*) FROM economic_active_model_epoch')" '1'
+expect "$(q 'SELECT count(*) FROM winner_firm_scores_current')" '1'
+if p -c "UPDATE winner_firm_scores SET eval_score=91 WHERE firm='tradeify'" >/dev/null 2>&1; then
+    echo 'FAIL: same-evaluation score replacement bypassed fence' >&2; exit 1
+fi
+if p -c "INSERT INTO winner_firm_scores (winner_id,firm,account_size,economic_epoch_id) VALUES ('$WINNER','wrong',50000,999999)" >/dev/null 2>&1; then
+    echo 'FAIL: wrong-epoch writer bypassed fence' >&2; exit 1
+fi
+expect "$(q 'SELECT count(*) FROM winner_firm_score_snapshot_history_1899')" '0'
+
+EPOCH2="$(q "SELECT ralph_prepare_economic_model_epoch('epoch-b','pa-cash/objective-v2','model-v2','cost-v2','fill-v2','rules-v2','commit-b','snapshot-b','hash-b','2026-09-14 03:00+00')")"
+q "SELECT ralph_activate_economic_model_epoch($EPOCH2,'test','replacement')" >/dev/null
+expect "$(q 'SELECT count(*) FROM economic_active_model_epoch')" '1'
+expect "$(q "SELECT id FROM economic_active_model_epoch")" "$EPOCH2"
+expect "$(q 'SELECT count(*) FROM winner_firm_scores_current')" '0'
+q "SELECT ralph_rollback_economic_model_epoch($EPOCH2,'test','verification')" >/dev/null
+expect "$(q 'SELECT count(*) FROM winner_firm_scores_current')" '0'
+expect "$(q "SELECT state FROM economic_model_epoch_current_state WHERE id=$EPOCH2")" 'rolled_back'
+
+echo 'PASS migrate_2026-09-14_1899_publication_fence'

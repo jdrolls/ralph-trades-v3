@@ -827,7 +827,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     }
   }
 
-  const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
+  const scoreCol = phase === 'pa' ? sql`wfs.pa_net_received_cash` : sql`wfs.eval_score`;
   const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
   const durationCol = phase === 'pa' ? sql`wfs.pa_avg_cycles` : sql`wfs.eval_avg_days`;
   const sortExprMap: Record<string, ReturnType<typeof sql>> = {
@@ -868,7 +868,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         (wfs.winner_id IS NOT NULL) AS has_firm_score_row
       FROM winners w
       JOIN runs r ON r.id = w.run_id
-      LEFT JOIN winner_firm_scores wfs
+      LEFT JOIN winner_firm_scores_current wfs
         ON wfs.winner_id = w.id
        AND wfs.firm = ${firm}
        AND wfs.account_size = 50000

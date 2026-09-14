@@ -24,14 +24,14 @@ _CANDIDATES_CTE = """
             w.name,
             st.name AS strategy_type,
             w.instrument_id AS instrument,
-            wfs.pa_score,
+            wfs.pa_net_received_cash AS pa_score,
             wfs.pa_survival_rate,
             wfs.pa_avg_extracted,
             wfs.pa_avg_cycles,
             wfs.pa_consistency_violation_rate,
             (COALESCE(wfs.pa_survival_rate, 0.0)
              * COALESCE(wfs.pa_avg_extracted, 0.0)) AS old_score
-        FROM winner_firm_scores wfs
+        FROM winner_firm_scores_current wfs
         JOIN winners w ON w.id = wfs.winner_id
         LEFT JOIN strategy_types st ON st.id = w.strategy_type_id
         WHERE wfs.firm = :firm

@@ -26,6 +26,8 @@ class _DB:
         self.calls.append((sql, params or {}))
         if "INSERT INTO economic_model_epochs" in sql:
             return _Result(7)
+        if "INSERT INTO winner_economic_evaluations" in sql:
+            return _Result(8)
         return _Result()
 
 
@@ -93,6 +95,8 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
     combined_sql = "\n".join(call[0] for call in db.calls)
     assert "INSERT INTO economic_model_epochs" in combined_sql
     assert "INSERT INTO winner_economic_evaluations" in combined_sql
+    assert "INSERT INTO economic_model_epoch_events" in combined_sql
+    assert "INSERT INTO economic_evaluation_attempts" in combined_sql
     assert "UPDATE live_strategies" not in combined_sql
     assert "UPDATE prop_farm_accounts" not in combined_sql
     evaluation = db.calls[1][1]
@@ -109,6 +113,7 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
     assert evaluation["expected_purchase_outlay"] == 0.0
     assert evaluation["effective_sample_size"] == 2.0
     assert evaluation["integrity_status"] == "partial"
+    assert evaluation["objective_identity"] == "pa:net_received_cash:v1"
 
 
 def test_unsupported_lifecycle_is_not_published_as_zero_evidence():

@@ -20,7 +20,7 @@ router.get('/api/firm-score/coverage', async (c) => {
   const byFirm = await sql`
     WITH latest_data AS (
       SELECT firm, MAX(data_end_timestamp) AS latest
-      FROM winner_firm_scores
+      FROM winner_firm_scores_current
       WHERE error_message IS NULL
       GROUP BY firm
     )
@@ -36,7 +36,7 @@ router.get('/api/firm-score/coverage', async (c) => {
           AND wfs.data_end_timestamp < ld.latest - interval '1 day'
       )::int as stale,
       MAX(wfs.scored_at) as last_scored
-    FROM winner_firm_scores wfs
+    FROM winner_firm_scores_current wfs
     LEFT JOIN latest_data ld ON ld.firm = wfs.firm
     GROUP BY wfs.firm, wfs.account_size
     ORDER BY wfs.firm, wfs.account_size

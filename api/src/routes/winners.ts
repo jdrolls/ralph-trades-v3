@@ -1034,7 +1034,7 @@ router.get('/api/winners/:id/firm-scores', async (c) => {
            w.apex_potential_score,
            w.apex_pass_rate,
            r.contract_size
-    FROM winner_firm_scores wfs
+    FROM winner_firm_scores_current wfs
     JOIN winners w ON w.id = wfs.winner_id
     JOIN runs r ON r.id = w.run_id
     WHERE wfs.winner_id = ${id}
@@ -1169,9 +1169,9 @@ router.get('/api/winners/:id/best-firm', async (c) => {
   // Pull every firm score for this winner, prefer 50K (default deployment size).
   const firmScoreRows = await sql`
     SELECT firm, account_size, eval_score, eval_pass_rate, eval_avg_days,
-           pa_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
+           pa_net_received_cash AS pa_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
            contract_compatible, error_message
-    FROM winner_firm_scores
+    FROM winner_firm_scores_current
     WHERE winner_id = ${id}
     ORDER BY firm, account_size
   `;
@@ -1506,11 +1506,11 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
       `;
 
       const winner = winnerRows[0];
-      const scoreColumn = winner.winner_mode === 'pa' ? q`wfs.pa_score` : q`wfs.eval_score`;
+      const scoreColumn = winner.winner_mode === 'pa' ? q`wfs.pa_net_received_cash` : q`wfs.eval_score`;
       const firmRows = await q<FirmCandidateRow[]>`
         SELECT wfs.firm, wfs.account_size, wfs.contract_compatible,
                ${scoreColumn} AS decision_score
-        FROM winner_firm_scores wfs
+        FROM winner_firm_scores_current wfs
         WHERE wfs.winner_id = ${id}
         ORDER BY wfs.contract_compatible DESC NULLS LAST,
                  (wfs.account_size = 50000) DESC,
