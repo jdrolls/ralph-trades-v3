@@ -10,22 +10,34 @@ import firm_score_worker as worker
 
 
 class _Result:
-    def __init__(self, scalar_value=None):
+    def __init__(self, scalar_value=None, row=None):
         self._scalar_value = scalar_value
+        self._row = row
 
     def scalar(self):
         return self._scalar_value
 
+    def fetchone(self):
+        return self._row
+
 
 class _DB:
-    def __init__(self):
+    def __init__(self, epoch_model=None):
         self.calls = []
+        self.epoch_model = epoch_model or worker.FIRM_ECONOMIC_EVALUATION_VERSION
 
     def execute(self, statement, params=None):
         sql = str(statement)
         self.calls.append((sql, params or {}))
-        if "INSERT INTO economic_model_epochs" in sql:
-            return _Result(7)
+        if "FROM economic_model_epochs e" in sql:
+            return _Result(row=(7, worker.TARGET_EPOCH_OBJECTIVE_IDENTITY,
+                                self.epoch_model, "round-trip-cost/v2",
+                                "explicit-baseline-fill/v2",
+                                "tradeify-select-flex-2026-09-01-v1",
+                                "abc123", "target-snapshot", "target-hash",
+                                datetime(2026, 9, 14, tzinfo=timezone.utc)))
+        if "FROM economic_model_epoch_current_state" in sql:
+            return _Result(row=(7, worker.TARGET_EPOCH_OBJECTIVE_IDENTITY))
         if "INSERT INTO winner_economic_evaluations" in sql:
             return _Result(8)
         return _Result()
@@ -93,9 +105,8 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
 
     assert len(db.calls) == 2
     combined_sql = "\n".join(call[0] for call in db.calls)
-    assert "INSERT INTO economic_model_epochs" in combined_sql
+    assert "FROM economic_model_epochs e" in combined_sql
     assert "INSERT INTO winner_economic_evaluations" in combined_sql
-    assert "INSERT INTO economic_model_epoch_events" in combined_sql
     assert "INSERT INTO economic_evaluation_attempts" in combined_sql
     assert "UPDATE live_strategies" not in combined_sql
     assert "UPDATE prop_farm_accounts" not in combined_sql
@@ -143,7 +154,6 @@ def test_missing_dataset_identity_or_complete_distribution_fails_closed(monkeypa
             _supported_result(), datetime(2026, 9, 14, tzinfo=timezone.utc),
             execution, {},
         )
-
     result = _supported_result()
     result["pa_cash_lifecycle"]["complete_count"] = 0
     result["pa_cash_lifecycle"]["net_cash_distribution"] = []
@@ -154,6 +164,34 @@ def test_missing_dataset_identity_or_complete_distribution_fails_closed(monkeypa
             {"dataset_hash": "dataset-hash", "start": "2026-01-01T00:00:00Z"},
         )
 
+
+def test_producer_rejects_changed_model_identity_for_prepared_epoch(monkeypatch):
+    monkeypatch.setenv("RALPH_CODE_REVISION", "abc123")
+    execution = {
+        "identity_hash": "execution-hash",
+        "cost": {"version": "round-trip-cost/v2"},
+        "fill": {"version": "explicit-baseline-fill/v2"},
+    }
+    with pytest.raises(RuntimeError, match="identity"):
+        worker.insert_economic_evaluation(
+            _DB(epoch_model="stale-model"),
+            "00000000-0000-0000-0000-000000000001", "tradeify", 50000,
+            _supported_result(), datetime(2026, 9, 14, tzinfo=timezone.utc),
+            execution, {"dataset_hash": "dataset-hash", "start": "2026-01-01T00:00:00Z"},
+        )
+
+
+def test_deferred_attempt_is_recorded_under_explicit_target_before_success(monkeypatch):
+    monkeypatch.setenv("RALPH_CODE_REVISION", "abc123")
+    db = _DB()
+    publication = worker.record_economic_failure(
+        db, "00000000-0000-0000-0000-000000000001", "tradeify", 50000,
+        "Ineligible equity-path data", worker.FIRM_SCORE_EPOCH, "pa",
+    )
+    assert publication["epoch_id"] == 7
+    attempt = db.calls[-1][1]
+    assert attempt["status"] == "deferred"
+    assert attempt["optimization_mode"] == "pa"
 
 def test_evaluation_and_snapshot_identity_use_dataset_bytes_not_host_path(monkeypatch):
     monkeypatch.setenv("RALPH_CODE_REVISION", "abc123")
@@ -174,7 +212,7 @@ def test_evaluation_and_snapshot_identity_use_dataset_bytes_not_host_path(monkey
         db_b, "00000000-0000-0000-0000-000000000001", "tradeify", 50000,
         _supported_result(), timestamp, execution, {**common, "path": "/host-b/data"},
     )
-    assert db_a.calls[0][1]["source_snapshot_hash"] == db_b.calls[0][1]["source_snapshot_hash"]
+    assert db_a.calls[1][1]["source_snapshot_hash"] == db_b.calls[1][1]["source_snapshot_hash"]
     assert db_a.calls[1][1]["evaluation_key"] == db_b.calls[1][1]["evaluation_key"]
 
     db_c = _DB()

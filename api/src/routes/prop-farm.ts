@@ -547,6 +547,7 @@ router.get('/api/prop-farm/candidates', async (c) => {
         ON wfs.winner_id = w.id
        AND wfs.firm = ${firm}
        AND wfs.account_size = 50000
+       AND wfs.economic_optimization_mode = ${phase}
       WHERE w.status IN ('discovered', 'validated')
       ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}

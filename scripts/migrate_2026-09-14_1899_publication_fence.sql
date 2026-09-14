@@ -40,11 +40,25 @@ BEGIN
 END $$;
 
 ALTER TABLE public.winner_economic_evaluations
-    ADD COLUMN IF NOT EXISTS objective_identity TEXT;
+    ADD COLUMN IF NOT EXISTS objective_identity TEXT,
+    ADD COLUMN IF NOT EXISTS optimization_mode TEXT;
 
--- Extend the original epoch-identity trigger to include the objective.  A
--- legacy row with NULL objective identity remains historical and cannot pass
--- the current score view's completeness checks.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'winner_economic_evaluations_optimization_mode_check'
+           AND conrelid = 'public.winner_economic_evaluations'::regclass
+    ) THEN
+        ALTER TABLE public.winner_economic_evaluations
+            ADD CONSTRAINT winner_economic_evaluations_optimization_mode_check
+            CHECK (optimization_mode IS NULL OR optimization_mode IN ('eval', 'pa'));
+    END IF;
+END $$;
+
+-- Extend the original epoch-identity trigger for the shared target epoch.
+-- Candidate objective/mode identity is immutable evaluation metadata; it is
+-- intentionally distinct from the composite epoch cutover objective.
 CREATE OR REPLACE FUNCTION public.validate_winner_economic_evaluation_epoch()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE epoch public.economic_model_epochs%ROWTYPE;
@@ -59,8 +73,7 @@ BEGIN
        OR NEW.rule_version IS DISTINCT FROM epoch.rule_version
        OR NEW.source_revision IS DISTINCT FROM epoch.source_revision
        OR NEW.source_snapshot_id IS DISTINCT FROM epoch.source_snapshot_id
-       OR NEW.source_snapshot_hash IS DISTINCT FROM epoch.source_snapshot_hash
-       OR NEW.objective_identity IS DISTINCT FROM epoch.objective_identity THEN
+       OR NEW.source_snapshot_hash IS DISTINCT FROM epoch.source_snapshot_hash THEN
         RAISE EXCEPTION 'winner_economic_evaluations identity does not match economic_model_epochs %', NEW.epoch_id
             USING ERRCODE = '22000';
     END IF;
@@ -92,6 +105,7 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
     horizon_days           INTEGER,
     currency               TEXT,
     objective_identity     TEXT,
+    optimization_mode      TEXT,
     status                 TEXT NOT NULL CHECK (status IN ('completed', 'pending', 'deferred', 'error')),
     reason                 TEXT,
     evaluated_at           TIMESTAMPTZ,
@@ -102,6 +116,9 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
     CONSTRAINT economic_evaluation_attempt_key_present CHECK (BTRIM(attempt_key) <> ''),
     CONSTRAINT economic_evaluation_attempt_reason CHECK (
         status = 'completed' OR NULLIF(BTRIM(reason), '') IS NOT NULL
+    ),
+    CONSTRAINT economic_evaluation_attempt_mode_check CHECK (
+        optimization_mode IS NULL OR optimization_mode IN ('eval', 'pa')
     ),
     CONSTRAINT economic_evaluation_attempt_completed_fk CHECK (
         status <> 'completed' OR economic_evaluation_id IS NOT NULL
@@ -114,6 +131,21 @@ CREATE TABLE IF NOT EXISTS public.economic_evaluation_attempts (
     ),
     UNIQUE (attempt_key, status, available_at)
 );
+
+ALTER TABLE public.economic_evaluation_attempts
+    ADD COLUMN IF NOT EXISTS optimization_mode TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'economic_evaluation_attempt_mode_check'
+           AND conrelid = 'public.economic_evaluation_attempts'::regclass
+    ) THEN
+        ALTER TABLE public.economic_evaluation_attempts
+            ADD CONSTRAINT economic_evaluation_attempt_mode_check
+            CHECK (optimization_mode IS NULL OR optimization_mode IN ('eval', 'pa'));
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_economic_evaluation_attempts_latest
     ON public.economic_evaluation_attempts (attempt_key, created_at DESC, attempt_id DESC);
@@ -375,7 +407,6 @@ DECLARE
     eval_firm TEXT;
     eval_account_size INTEGER;
     eval_objective TEXT;
-    epoch_objective TEXT;
     old_payload JSONB;
     new_payload JSONB;
 BEGIN
@@ -408,11 +439,8 @@ BEGIN
            OR eval_account_size IS DISTINCT FROM NEW.account_size THEN
             RAISE EXCEPTION '#1899 score evaluation does not match its epoch/winner/firm/account identity' USING ERRCODE = '23514';
         END IF;
-        SELECT objective_identity INTO epoch_objective
-          FROM public.economic_model_epochs WHERE id = NEW.economic_epoch_id;
-        IF eval_objective IS DISTINCT FROM epoch_objective
-           OR NEW.economic_objective_identity IS DISTINCT FROM epoch_objective THEN
-            RAISE EXCEPTION '#1899 score objective identity does not match its evaluation/epoch' USING ERRCODE = '23514';
+        IF eval_objective IS DISTINCT FROM NEW.economic_objective_identity THEN
+            RAISE EXCEPTION '#1899 score objective identity does not match its evaluation' USING ERRCODE = '23514';
         END IF;
     END IF;
     IF TG_OP = 'UPDATE' AND active_id = NEW.economic_epoch_id
@@ -447,6 +475,7 @@ SELECT wfs.*,
        e.epoch_key AS economic_epoch_key,
        e.objective_identity AS economic_epoch_objective_identity,
        ev.stage AS economic_evaluation_stage,
+       ev.optimization_mode AS economic_optimization_mode,
        ev.net_received_cash AS pa_net_received_cash
   FROM public.winner_firm_scores wfs
   JOIN public.economic_active_model_epoch e ON e.id = wfs.economic_epoch_id
