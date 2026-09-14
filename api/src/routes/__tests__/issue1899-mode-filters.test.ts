@@ -20,6 +20,17 @@ describe('#1899 discovery objective mode boundaries', () => {
     }
   });
 
+  test('bandit state requires and filters one explicit mode', () => {
+    const source = readFileSync(resolve(routesDir, 'engine.ts'), 'utf8');
+    const endpoint = source.slice(
+      source.indexOf("router.get('/api/bandits'"),
+      source.indexOf("router.get('/api/regimes'"),
+    );
+    expect(endpoint).toContain("parseEnum(c.req.query('mode'), MODES");
+    expect(endpoint).toContain('AND b.mode = ${mode}');
+    expect(endpoint).not.toContain("sql``");
+  });
+
   test('health freshness and known throughput exclude unknown modes', () => {
     const blocks = runsSqlBlocks('health.ts');
     expect(blocks.length).toBeGreaterThan(0);

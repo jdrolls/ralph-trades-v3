@@ -274,14 +274,13 @@ router.get('/api/runs/:id', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/api/bandits', async (c) => {
-  // V5.1: Filter by mode ('eval' or 'pa'). Omit = unfiltered; invalid = 400.
-  const modeParsed = c.req.query('mode')
-    ? parseEnum(c.req.query('mode'), MODES, { name: 'mode' })
-    : null;
-  if (modeParsed && !modeParsed.ok) {
+  // Eval and PA rewards are incompatible learning states. Mode is mandatory;
+  // an unfiltered aggregation would manufacture a third, meaningless model.
+  const modeParsed = parseEnum(c.req.query('mode'), MODES, { name: 'mode' });
+  if (!modeParsed.ok) {
     return c.json({ error: modeParsed.error }, 400);
   }
-  const mode = modeParsed?.ok ? modeParsed.value : undefined;
+  const mode = modeParsed.value;
 
   // V3.14.4: Aggregate across regimes for heatmap display
   // Each strategy-instrument pair should show combined stats
@@ -301,7 +300,7 @@ router.get('/api/bandits', async (c) => {
       MAX(b.last_updated) as last_updated
     FROM bandit_weights b
     WHERE b.total_trials > 0
-    ${mode ? sql`AND b.mode = ${mode}` : sql``}
+      AND b.mode = ${mode}
     GROUP BY b.strategy_type_id, b.instrument_id
     ORDER BY total_wins DESC, total_trials DESC
   `;
