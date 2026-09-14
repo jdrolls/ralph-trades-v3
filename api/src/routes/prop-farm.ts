@@ -555,7 +555,16 @@ router.get('/api/prop-farm/candidates', async (c) => {
       ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `;
-    return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
+    return c.json({
+      candidates,
+      ranking_contract: {
+        status: 'legacy_analytics_only',
+        recommendation_allowed: false,
+        canonical_url: '/api/opportunities',
+        reason: 'Firm scores do not implement corrected net-received-cash opportunity ranking.',
+      },
+      pagination: { total: candidates.length, limit, offset, hasMore: false },
+    });
   }
 
   // Default Apex scoring (backwards compatible)
@@ -573,7 +582,16 @@ router.get('/api/prop-farm/candidates', async (c) => {
     ORDER BY w.apex_potential_score DESC
     LIMIT ${limit} OFFSET ${offset}
   `;
-  return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
+  return c.json({
+    candidates,
+    ranking_contract: {
+      status: 'legacy_analytics_only',
+      recommendation_allowed: false,
+      canonical_url: '/api/opportunities',
+      reason: 'Apex potential scores are historical analytics, not purchase recommendations.',
+    },
+    pagination: { total: candidates.length, limit, offset, hasMore: false },
+  });
 });
 
 type PayoutEligibilitySnapshotRow = {

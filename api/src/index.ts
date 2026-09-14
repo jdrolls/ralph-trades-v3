@@ -28,6 +28,7 @@ import scalingRouter from './routes/scaling';
 import homeRouter from './routes/home';
 import forwardTestRouter from './routes/forward-test';
 import evidenceVelocityCampaignRouter from './routes/evidence-velocity-campaign';
+import opportunitiesRouter from './routes/opportunities';
 
 const app = new Hono();
 
@@ -49,6 +50,7 @@ app.route('/', scalingRouter);
 app.route('/', homeRouter);
 app.route('/', forwardTestRouter);
 app.route('/', evidenceVelocityCampaignRouter);
+app.route('/', opportunitiesRouter);
 
 const port = parseInt(process.env.PORT || '4000');
 

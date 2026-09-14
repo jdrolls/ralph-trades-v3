@@ -523,6 +523,12 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
       phase,
       firm: firm || null,
       requires_bypass_bench_to_deploy: true,
+      ranking_contract: {
+        status: 'provisional_execution_analytics_only',
+        recommendation_allowed: false,
+        canonical_url: '/api/opportunities',
+        reason: 'Bench graduation distance is not corrected net-received-cash opportunity evidence.',
+      },
       thresholds: {
         trades: TRADES_THRESHOLD,
         forward_score: SCORE_THRESHOLD,
@@ -536,6 +542,12 @@ router.get('/api/forward-test/bench/provisional', async (c) => {
       phase,
       firm: firm || null,
       requires_bypass_bench_to_deploy: true,
+      ranking_contract: {
+        status: 'provisional_execution_analytics_only',
+        recommendation_allowed: false,
+        canonical_url: '/api/opportunities',
+        reason: 'Bench graduation distance is not corrected net-received-cash opportunity evidence.',
+      },
       thresholds: {
         trades: TRADES_THRESHOLD,
         forward_score: SCORE_THRESHOLD,
