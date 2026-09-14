@@ -2745,6 +2745,14 @@ export function benchSeatAccruing(sql: Sql) {
                AND EXISTS (
                  SELECT 1 FROM winners w
                  JOIN archetype_verdicts av ON av.archetype_key = ls.archetype_key
+                 JOIN archetype_catalog_targets target ON target.archetype_key = av.archetype_key
+                   AND target.key_schema_version = av.key_schema_version
+                   AND target.execution_fingerprint = av.execution_fingerprint
+                   AND target.fingerprint_schema_version = av.fingerprint_schema_version
+                   AND target.strategy_type_id = w.strategy_type_id
+                   AND target.instrument_id = w.instrument_id
+                 JOIN archetype_catalog_snapshots snapshot ON snapshot.id = target.snapshot_id
+                   AND snapshot.is_current = true
                   WHERE w.id = ls.winner_id AND w.edge_status = 'edge_validated'
                     AND w.assignment_eligible = true
                     AND av.status <> 'archetype_verified'

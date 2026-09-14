@@ -62,6 +62,7 @@ beforeAll(async () => {
 // #987 — delete every marked row in FK-safe order. The global candidate pool (fetchTopCandidates
 // ignores firm) means leftover winners would pollute later tests, so clean after EACH test.
 async function cleanup(): Promise<void> {
+  await sql`DELETE FROM archetype_catalog_snapshots WHERE snapshot_hash LIKE ${MARKER + '%'}`;
   await sql`DELETE FROM archetype_verdicts WHERE archetype_key LIKE ${MARKER + '|%'}`;
   await sql`DELETE FROM live_positions WHERE live_strategy_id IN (
       SELECT id FROM live_strategies WHERE winner_id IN (SELECT id FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE}))`;
@@ -189,12 +190,35 @@ describe('#987 rotation immunity', () => {
     await sql`INSERT INTO archetype_verdicts (archetype_key, status, pooled_matched, pooled_t0,
       pooled_regimes, distinct_seats, verified_seats, every_contributor_t0_zero, source_run_at, execution_fingerprint)
       VALUES (${key}, 'archetype_unverified', 37, 0, 2, 3, 2, true, now(), 'issue987-test')`;
+    const snapshot = await sql`INSERT INTO archetype_catalog_snapshots
+      (snapshot_hash, catalog_schema_version, key_schema_version, fingerprint_schema_version,
+       baseline_version, baseline_denominator, current_denominator, denominator_delta,
+       reconciliation, source_versions, is_current)
+      VALUES (${firm}, 'catalog/v1', 'archetype-key/v1', 'execution-fingerprint/v1',
+        'test', 1, 1, 0, '{}', '{}', true) RETURNING id`;
+    await sql`INSERT INTO archetype_catalog_targets
+      (snapshot_id, target_id, archetype_key, key_schema_version, execution_fingerprint,
+       fingerprint_schema_version, lifecycle_status, lane, target_identity,
+       strategy_type_id, instrument_id, contract_scale, bracket_band)
+      VALUES (${snapshot[0].id}, ${firm}, ${key}, 'archetype-key/v1', 'issue987-test',
+        'execution-fingerprint/v1', 'certifying', 1,
+        ${sql.json({ strategy_type_id: STRATEGY_TYPE, instrument_id: 'NQ.v.0', contract_scale: 'standard', bracket_band: 'wide' })},
+        ${STRATEGY_TYPE}, 'NQ.v.0', 'standard', 'wide')`;
     const protectedNow = async () => {
       const result = await sql`SELECT ${benchSeatAccruing(sql as never)} AS protected
         FROM forward_test_bench WHERE id=${candidate.benchId}`;
       return result[0].protected;
     };
     expect(await protectedNow()).toBe(true);
+    for (const column of ['execution_fingerprint', 'key_schema_version', 'fingerprint_schema_version']) {
+      const original = await sql`SELECT ${sql(column)} AS value FROM archetype_verdicts WHERE archetype_key=${key}`;
+      await sql`UPDATE archetype_verdicts SET ${sql({ [column]: 'superseded' })} WHERE archetype_key=${key}`;
+      expect(await protectedNow()).toBe(false);
+      await sql`UPDATE archetype_verdicts SET ${sql({ [column]: original[0].value })} WHERE archetype_key=${key}`;
+    }
+    await sql`UPDATE archetype_catalog_snapshots SET is_current=false WHERE id=${snapshot[0].id}`;
+    expect(await protectedNow()).toBe(false);
+    await sql`UPDATE archetype_catalog_snapshots SET is_current=true WHERE id=${snapshot[0].id}`;
     await sql`UPDATE winners SET assignment_eligible=false WHERE id=${candidate.winnerId}`;
     expect(await protectedNow()).toBe(false);
     await sql`UPDATE winners SET assignment_eligible=true, edge_status='edge_rejected' WHERE id=${candidate.winnerId}`;

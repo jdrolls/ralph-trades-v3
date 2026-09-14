@@ -24,6 +24,7 @@ ordinary exploration available.
   rotation protection when its realized rate can reach ten matches within 90 days,
   even if it misses the ordinary 21-day forecast. The pool must already have two
   verified contributors, 20 pooled matches, two regimes and no contributor T0.
+  Its key/schema/execution fingerprint must match the current catalog target.
   Existing minimum-five-match and 60% immune-share limits remain in force.
 
 **Write-path disclosure:** the existing nightly verifier's unattended write
