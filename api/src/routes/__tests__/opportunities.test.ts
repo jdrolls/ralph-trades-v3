@@ -85,7 +85,10 @@ describe('GET /api/opportunities canonical decision contract', () => {
       't.instrument_id = w.instrument_id',
       'COUNT(*) OVER (PARTITION BY wee.winner_id)',
       'ROW_NUMBER() OVER', 'WHERE e.evidence_ordinal = 1',
+      'similar_evidence.outcome_groups AS similar_outcome_groups',
+      ') similar_evidence ON TRUE',
     ]) expect(queryText).toContain(fragment);
+    expect(queryText).not.toMatch(/\bsimilar\./i);
     expect(queryValues).toEqual(expect.arrayContaining([
       fixture.request.snapshot_id,
       fixture.request.snapshot_hash,
