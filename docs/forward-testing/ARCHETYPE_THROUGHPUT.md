@@ -26,6 +26,10 @@ ordinary exploration available.
   verified contributors, 20 pooled matches, two regimes and no contributor T0.
   Its key/schema/execution fingerprint must match the current catalog target.
   Existing minimum-five-match and 60% immune-share limits remain in force.
+- The manual verification-cohort picker now requires active bench accounts and
+  checks both ledgers. An enabled strategy of any role occupies its account,
+  including a strategy promoted in place; NULL ledger accounts cannot hide free
+  capacity. This aligns the preview with the existing write-time occupancy guard.
 
 **Write-path disclosure:** the existing nightly verifier's unattended write
 population expands to independent verified bench anchors. No new unattended
@@ -67,11 +71,13 @@ Retirement must preserve historical evidence, affect exact winner/account pairs,
 respect position/order and real-account protections, and remain bounded. Do not
 clear every pin or run a blanket bench disable.
 
-An explicit session-aware enrollment dry-run on the existing discovery-host CLI
-found 15 admissible candidates among 16 checked candidates in already-certified
-keys. The RTY ORB candidate was correctly blocked by its stop-loss floor. Three
-additional candidates with unscored sessions were excluded from that batch.
-The dry-run does not reserve seats or simulate each earlier pick's lane-cap write;
+An initial session-aware enrollment dry-run reported 15 candidate passes among
+16 checked candidates in already-certified keys. The RTY ORB candidate was
+correctly blocked by its stop-loss floor; three additional unscored-session
+candidates were excluded. Cross-ledger validation then exposed false free-seat
+reports: the manual picker missed promoted occupants, although its write-time
+guard would refuse them. The picker correction above must precede a fresh preview.
+The dry-run also does not reserve seats or simulate earlier picks' lane-cap writes;
 therefore it is **not** permission to enroll all 15 at once. Favor a small batch
 of distinct exact targets, then rerun guarded admission after every write. SI's
 missing roll date remains an operational uncertainty despite CLI admission.

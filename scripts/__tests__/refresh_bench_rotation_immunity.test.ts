@@ -177,6 +177,25 @@ async function rotate(firm: string): Promise<{ retirements: Array<{ bench_row_id
 }
 
 describe('#987 rotation immunity', () => {
+  test('manual cohort picker excludes promoted occupants and inactive accounts, retaining genuine free seats', async () => {
+    const { loadEligibleVerificationSeats } = await import('../refresh_bench.ts');
+    const firm = uniqueFirm('picker');
+    await seedFirm(firm);
+    const promoted = await seedSeat(firm, { executionStatus: 'execution_verified', matchedTrades: 12, t0Count: 0, ageDays: 10, score: 1 });
+    await sql`UPDATE forward_test_bench SET status='retired', retired_at=now(), retire_reason='rotated_out'
+      WHERE id=${promoted.benchId}`;
+    await sql`UPDATE live_strategies SET role='live' WHERE winner_id=${promoted.winnerId}`;
+    await seedSeat(firm, { executionStatus: 'pending', matchedTrades: 0, t0Count: 0, ageDays: 1, score: 1 });
+    const free = await sql`INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
+      VALUES (${MARKER + '_free'}, 'I987-free', 'demo', true, 50000, 'bench') RETURNING id`;
+    await sql`INSERT INTO sim_accounts (name, tradovate_account_id, environment, is_active, balance, role)
+      VALUES (${MARKER + '_inactive'}, 'I987-inactive', 'demo', false, 50000, 'bench'),
+             (${MARKER + '_master'}, 'I987-master', 'demo', true, 50000, 'copy_master')`;
+    expect((await loadEligibleVerificationSeats(sql as never, MARKER)).map(row => row.id))
+      .toEqual([free[0].id]);
+    expect(await loadEligibleVerificationSeats(sql as never, 'not-a-fixture-account')).toEqual([]);
+  });
+
   test('protects a viable final contributor, never failed/rejected/degraded or incomplete pools', async () => {
     const { benchSeatAccruing } = await import('../refresh_bench.ts');
     const firm = uniqueFirm('near');

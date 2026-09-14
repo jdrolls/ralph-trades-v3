@@ -4633,16 +4633,22 @@ async function resolveVerificationCohortFirm(sql: Sql, opts: CliOptions): Promis
   return rows[0]?.firm ?? null;
 }
 
-async function loadEligibleVerificationSeats(sql: Sql, accountPattern: string | null): Promise<VerificationSeat[]> {
+export async function loadEligibleVerificationSeats(sql: Sql, accountPattern: string | null): Promise<VerificationSeat[]> {
   const rows = await sql<{ id: number; name: string }[]>`
-    SELECT id, name FROM sim_accounts
-    WHERE role = 'bench'
-      ${accountPattern === null ? sql`` : sql`AND name LIKE ${accountPattern + '%'}`}
-      AND id NOT IN (
-        SELECT sim_account_id FROM forward_test_bench
-        WHERE status IN ('testing','graduated')
+    SELECT sa.id, sa.name FROM sim_accounts sa
+    WHERE sa.role = 'bench' AND sa.is_active = true
+      ${accountPattern === null ? sql`` : sql`AND sa.name LIKE ${accountPattern + '%'}`}
+      AND NOT EXISTS (
+        SELECT 1 FROM forward_test_bench b
+        WHERE b.sim_account_id = sa.id AND b.status IN ('testing','graduated')
       )
-    ORDER BY id
+      -- Match the write-time occupancy check, including in-place promotions.
+      -- NOT EXISTS also avoids a NULL ledger account poisoning every free seat.
+      AND NOT EXISTS (
+        SELECT 1 FROM live_strategies ls
+        WHERE ls.sim_account_id = sa.id AND ls.is_enabled = true
+      )
+    ORDER BY sa.id
   `;
   return rows.map((row): VerificationSeat => ({ id: row.id, name: row.name }));
 }
