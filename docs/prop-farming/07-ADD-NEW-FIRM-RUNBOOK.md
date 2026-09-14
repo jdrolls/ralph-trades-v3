@@ -171,7 +171,7 @@ curl -s https://ralph.rhds.dev/api/firms | jq '.'
 ssh ralph-discovery 'tmux new-session -d -s firm-backfill \
   "cd ~/live/ralph-trades-v3/engine && \
    python ../scripts/firm_score_worker.py --run-mode manual \
-     --target-epoch firm-score-corrected-economics-v2-path-abi2 \
+     --target-epoch firm-score-corrected-economics-v2 \
      --firm topstep \
      --account-sizes 50000 \
      2>&1 | tee ~/logs/topstep-backfill-50k.log"'

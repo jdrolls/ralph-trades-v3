@@ -54,14 +54,14 @@ Activation is a separate, fail-closed check:
 ```bash
 python scripts/inventory_cutover.py plan \
   --input inventory-snapshot.json \
-  --target-epoch firm-score-corrected-economics-v1 \
+  --target-epoch firm-score-corrected-economics-v2 \
   --output inventory-manifest.json
 
 # Review the deterministic output. Add --publish only after the dry-run receipt
 # and source hashes are approved.
 python scripts/inventory_cutover.py plan \
   --input inventory-snapshot.json \
-  --target-epoch firm-score-corrected-economics-v1 \
+  --target-epoch firm-score-corrected-economics-v2 \
   --output inventory-manifest.json \
   --publish
 
@@ -80,7 +80,7 @@ implicit:
 RALPH_CUTOVER_DATABASE_URL="$OPERATOR_DATABASE_URL" python scripts/inventory_cutover.py activate \
   --manifest inventory-manifest.json \
   --checkpoint inventory-manifest.json.checkpoint.json \
-  --activate-db --epoch-key firm-score-corrected-economics-v1 \
+  --activate-db --epoch-key firm-score-corrected-economics-v2 \
   --receipt inventory-activation.json
 ```
 
@@ -96,7 +96,7 @@ never serialized:
 
 ```bash
 RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py capture-db \
-  --target-epoch firm-score-corrected-economics-v1 \
+  --target-epoch firm-score-corrected-economics-v2 \
   --source-revision "$(git rev-parse HEAD)" \
   --output inventory-db-capture.json
 ```
@@ -116,7 +116,7 @@ deferred rows:
 ```bash
 python scripts/inventory_cutover.py plan \
   --input inventory-db-capture.json \
-  --target-epoch firm-score-corrected-economics-v1 \
+  --target-epoch firm-score-corrected-economics-v2 \
   --output inventory-manifest.json \
   --checkpoint inventory-manifest.json.checkpoint.json \
   --publish
