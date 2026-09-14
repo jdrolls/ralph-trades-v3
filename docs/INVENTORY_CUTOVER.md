@@ -36,12 +36,17 @@ of `winner_firm_scores_current` or starting the corrected worker:
 2. `migrate_2026-09-14_1899_publication_fence.sql`
 3. `migrate_2026-09-14_1899_publication_staging.sql`
 4. `migrate_2026-09-14_1899_z_candidate_publication.sql`
+5. `migrate_2026-09-14_1899_zz_prepared_epoch_abandonment.sql`
 
 The staging migration depends on columns and functions created by the publication
 fence, and it deliberately installs the final no-fallback current score view.
 The fourth migration rewires the deployable candidate leaderboard to that view,
 including Apex rows, so it has no legacy cache or `runs`-score fallback. Abort
 the deployment if any migration fails or either view is absent afterward.
+The fifth adds an operator-only terminal transition for a prepared epoch whose
+cutover was aborted before activation. Use it only with a specific reason; it
+does not activate or delete staged evidence and the application role cannot call
+it. Capture and prepare a new immutable epoch after any source-revision change.
 
 ## Priority and coverage
 
