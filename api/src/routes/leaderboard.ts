@@ -1146,6 +1146,12 @@ router.get('/api/leaderboard/candidates', async (c) => {
 
     return c.json({
       candidates,
+      ranking_contract: {
+        status: 'legacy_gate_analytics_only',
+        recommendation_allowed: false,
+        canonical_url: '/api/opportunities',
+        reason: 'Candidate leaderboard scores are not corrected net-received-cash opportunity rankings.',
+      },
       pagination: {
         limit,
         offset,

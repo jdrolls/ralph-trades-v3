@@ -1359,7 +1359,16 @@ router.get('/api/winners/:id/best-firm', async (c) => {
       instrument: winner.instrument_id,
       contract_size: winner.contract_size != null ? Number(winner.contract_size) : null,
     },
+    ranking_contract: {
+      status: 'legacy_analytics_only',
+      recommendation_allowed: false,
+      canonical_url: '/api/opportunities',
+      reason: 'This legacy comparison uses firm scores and cannot authorize a purchase decision.',
+    },
+    purchase_recommendation: null,
     recommendation: {
+      authoritative: false,
+      contract_status: 'legacy_analytics_only',
       firm: top.firm,
       firm_label: top.firm_label,
       account_size: top.account_size,
