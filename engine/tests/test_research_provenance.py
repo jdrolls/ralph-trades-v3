@@ -26,7 +26,7 @@ trial_identity = _MODULE.trial_identity
 
 
 def test_corrected_cash_epoch_isolates_both_mode_specific_optimizer_states():
-    assert _MODULE.OBJECTIVE_VERSION == "dual-mode-corrected-cash-objective-v2"
+    assert _MODULE.OBJECTIVE_VERSION == "dual-mode-corrected-cash-objective-v3"
     eval_objective = objective_identity(mode="eval", metric_version="metric-v1")
     pa_objective = objective_identity(mode="pa", metric_version="metric-v1")
     assert eval_objective != pa_objective

@@ -1183,6 +1183,7 @@ class RalphEngine:
                     else 10.0
                 ),
                 "trades": trades_df,
+                "equity_path_contract": bt.equity_path_contract,
                 # V3.8: Timeframe tracking
                 "base_timeframe": base_tf,
                 "required_timeframes": result_timeframes,
@@ -1360,6 +1361,7 @@ class RalphEngine:
                         drawdown_type=self.settings.ralph_apex_drawdown_type,
                         evaluated_session_labels=res.get("evaluated_session_labels"),
                         session_calendar_id=session_calendar_id,
+                        expected_equity_path_contract=res.get("equity_path_contract"),
                     )
                     if self.mode == "eval":
                         return score_for_eval(v5_res["eval"], v5_res["market_edge"])
@@ -3111,6 +3113,7 @@ class RalphEngine:
                             drawdown_type=self.settings.ralph_apex_drawdown_type,
                             evaluated_session_labels=evaluated_session_labels,
                             session_calendar_id=session_calendar_id,
+                            expected_equity_path_contract=result.get("equity_path_contract"),
                         )
 
                         result["v5"] = v5_results
@@ -3787,6 +3790,7 @@ class RalphEngine:
                                 session_calendar_id=require_apex_account_config(
                                     self.settings.ralph_apex_account_size
                                 ).session_calendar_id,
+                                expected_equity_path_contract=result.get("equity_path_contract"),
                             )
                             score = (
                                 score_for_eval(v5_ref["eval"], v5_ref["market_edge"])

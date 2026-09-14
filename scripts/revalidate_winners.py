@@ -232,7 +232,11 @@ def run_full_backtest(
         "data_days": (df_1m.index[-1] - df_1m.index[0]).days,
     }
     try:
-        v5 = evaluate_strategy_v5(trades_df, symbol)
+        v5 = evaluate_strategy_v5(
+            trades_df,
+            symbol,
+            expected_equity_path_contract=bt.equity_path_contract,
+        )
         eval_score = score_for_eval(v5["eval"], v5["market_edge"])
         pa_score = score_for_pa(v5["pa"])
         results.update({

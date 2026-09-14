@@ -19,10 +19,10 @@ from typing import Any, Iterable, Mapping
 
 PROVENANCE_SCHEMA_VERSION = "research-provenance/v1"
 SOURCE_CONTRACT_POLICY = "nt-history-roll-v1"
-OBJECTIVE_VERSION = "dual-mode-corrected-cash-objective-v2"
+OBJECTIVE_VERSION = "dual-mode-corrected-cash-objective-v3"
 # The complete explicit execution contract is carried separately in each run;
 # this compatibility label identifies the corrected producer epoch.
-FILL_MODEL_VERSION = "explicit-baseline-fill/v2"
+FILL_MODEL_VERSION = "explicit-baseline-fill/v3"
 CALENDAR_VERSION = "cme-calendar-v1"
 
 # Files whose executable semantics determine discovery results.  Hashing the

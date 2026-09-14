@@ -258,6 +258,115 @@ def make_verified_trades(profits):
     })
 
 
+def make_declared_v2_trades(profits):
+    trades = make_verified_trades(profits)
+    fill_hash = "f" * 64
+    execution_hash = "e" * 64
+    trades["TransactionCost"] = 3.0
+    trades["MAE"] = 1.0
+    trades["EquityPath"] = [
+        np.asarray([-4.0, profit], dtype=np.float64) for profit in profits
+    ]
+    trades["EquityPathVersion"] = 2
+    trades["EquityPathAmbiguous"] = True
+    trades["EquityPathAmbiguityPolicy"] = "stop_first"
+    trades["FillModelVersion"] = "test-fill/v2"
+    trades["FillModelHash"] = fill_hash
+    trades["ExecutionAssumptionsHash"] = execution_hash
+    expected = {
+        "ambiguity_policy": "stop_first",
+        "fill_model_version": "test-fill/v2",
+        "fill_model_hash": fill_hash,
+        "execution_assumptions_hash": execution_hash,
+    }
+    return trades, expected
+
+
+def test_v2_ambiguous_paths_require_and_match_independent_producer_contract():
+    trades, expected = make_declared_v2_trades([500.0] * 12)
+
+    _, _, without_expected = apex._equity_paths_for_simulation(trades)
+    _, _, verified = apex._equity_paths_for_simulation(trades, expected)
+
+    assert without_expected is False
+    assert verified is True
+
+
+def test_legacy_v1_ambiguous_path_remains_rejected():
+    trades = make_verified_trades([500.0] * 12)
+    trades.loc[trades.index[0], "EquityPathAmbiguous"] = True
+
+    _, _, verified = apex._equity_paths_for_simulation(trades)
+
+    assert verified is False
+
+
+@pytest.mark.parametrize(
+    "column,bad_value",
+    [
+        ("EquityPathAmbiguityPolicy", "target_first"),
+        ("FillModelVersion", "different-fill/v1"),
+        ("FillModelHash", "a" * 64),
+        ("ExecutionAssumptionsHash", "b" * 64),
+    ],
+)
+def test_v2_paths_reject_forged_or_mismatched_provenance(column, bad_value):
+    trades, expected = make_declared_v2_trades([500.0] * 12)
+    trades.loc[trades.index[0], column] = bad_value
+
+    _, _, verified = apex._equity_paths_for_simulation(trades, expected)
+
+    assert verified is False
+
+
+def test_scaled_v2_paths_preserve_source_execution_identity_for_verification():
+    trades, expected = make_declared_v2_trades([500.0] * 12)
+    scaled = apex.scale_trades_for_contract_size(trades, 2.0, "NQ.v.0")
+
+    assert set(scaled["SourceExecutionAssumptionsHash"]) == {
+        expected["execution_assumptions_hash"]
+    }
+    assert set(scaled["ExecutionAssumptionsHash"]) != {
+        expected["execution_assumptions_hash"]
+    }
+    _, _, verified = apex._equity_paths_for_simulation(scaled, expected)
+    assert verified is True
+
+    rescaled = apex.scale_trades_for_contract_size(
+        scaled, 3.0, "NQ.v.0", base_contract_size=2.0
+    )
+    assert set(rescaled["SourceExecutionAssumptionsHash"]) == {
+        expected["execution_assumptions_hash"]
+    }
+    _, _, rescaled_verified = apex._equity_paths_for_simulation(rescaled, expected)
+    assert rescaled_verified is True
+
+
+def test_v2_paths_reject_mixed_versions_and_incomplete_expected_contract():
+    trades, expected = make_declared_v2_trades([500.0] * 12)
+    mixed = trades.copy(deep=True)
+    mixed.loc[mixed.index[0], "EquityPathVersion"] = 1
+
+    _, _, mixed_verified = apex._equity_paths_for_simulation(mixed, expected)
+    incomplete = dict(expected)
+    incomplete.pop("fill_model_hash")
+    _, _, incomplete_verified = apex._equity_paths_for_simulation(trades, incomplete)
+
+    assert mixed_verified is False
+    assert incomplete_verified is False
+
+
+def test_v2_path_rejects_entry_mark_beyond_declared_adverse_excursion():
+    trades, expected = make_declared_v2_trades([500.0] * 12)
+    trades.at[trades.index[0], "EquityPath"] = np.asarray(
+        [-5.0, 500.0], dtype=np.float64
+    )
+
+    _, _, verified = apex._equity_paths_for_simulation(trades, expected)
+
+    assert verified is False
+
+
 @pytest.mark.parametrize("column,value", [
     ("EquityPathVersion", 1.5),
     ("EquityPathVersion", "1"),
@@ -397,6 +506,12 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
                 "cost": {"version": "test-cost-v1"},
                 "fill": {"version": "test-fill-v1"},
             }
+            self.equity_path_contract = {
+                "ambiguity_policy": "stop_first",
+                "fill_model_version": "test-fill-v1",
+                "fill_model_hash": "f" * 64,
+                "execution_assumptions_hash": "e" * 64,
+            }
 
         def run(self, data, signals, tp_ticks, sl_ticks, entry_offset_bars):
             return verified_trades.copy()
@@ -428,7 +543,7 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
             "trades_per_day": 1.0,
         }
 
-    def fake_eval_simulation(trades, instrument_id, firm_config, lookback_days):
+    def fake_eval_simulation(trades, instrument_id, firm_config, lookback_days, **kwargs):
         return {"pass_rate": 0.75, "avg_days_to_pass": 3.0, "equity_path_verified": True}
 
     def fake_pa_simulation(

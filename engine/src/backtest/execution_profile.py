@@ -22,9 +22,9 @@ RateKind = Literal["all_in", "commission_only"]
 
 CORRECTED_COST_MODEL_VERSION = "round-trip-cost/v2"
 LEGACY_COST_MODEL_VERSION = "legacy-single-charge/v1"
-BASELINE_FILL_MODEL_VERSION = "explicit-baseline-fill/v2"
-STRESS_FILL_MODEL_VERSION = "explicit-stress-fill/v2"
-LEGACY_FILL_MODEL_VERSION = "legacy-fill/v1"
+BASELINE_FILL_MODEL_VERSION = "explicit-baseline-fill/v3"
+STRESS_FILL_MODEL_VERSION = "explicit-stress-fill/v3"
+LEGACY_FILL_MODEL_VERSION = "legacy-fill/v2"
 
 
 def _finite_non_negative(value: Any, field: str) -> float:

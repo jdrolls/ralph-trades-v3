@@ -19,7 +19,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from numba import njit
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Mapping
 from dataclasses import dataclass
 import structlog
 import hashlib
@@ -955,6 +955,12 @@ def scale_trades_for_contract_size(
     df["SourceCostModelContractQuantity"] = source_cost_contracts
     df["CostModelContractQuantity"] = target_cost_contracts
     if "ExecutionAssumptionsHash" in df.columns:
+        # Preserve the exact producer contract before quantity/cost scaling
+        # derives a new execution identity.  Equity-path consumers can then
+        # verify lineage against the backtester that actually emitted the
+        # path rather than trusting row metadata in isolation.
+        if "SourceExecutionAssumptionsHash" not in df.columns:
+            df["SourceExecutionAssumptionsHash"] = df["ExecutionAssumptionsHash"]
         scaled_hashes = []
         fill_hashes = df.get(
             "FillModelHash", pd.Series(["unknown"] * len(df), index=df.index)
@@ -1849,7 +1855,7 @@ APEX_EOD_DAILY_LOSS_LIMIT = {
 # session on which the simulated account starts.  Keep this separate from the
 # lookback used to choose representative starts.
 APEX_EVAL_ACCESS_DAYS = 30
-APEX_SIMULATION_CONTRACT_VERSION = "apex-simulation-v2-corrected-economics"
+APEX_SIMULATION_CONTRACT_VERSION = "apex-simulation-v3-declared-equity-path"
 APEX_EOD_PA_RULE_VERSION = "apex-eod-pa-25k-150k-verified-2026-09-14-v1"
 
 
@@ -2465,7 +2471,7 @@ def score_for_pa(pa_result: dict) -> float:
     return survival_rate * avg_extracted * consistency_factor * cycle_factor
 
 
-EQUITY_PATH_METRICS_VERSION = "equity-path-v1"
+EQUITY_PATH_METRICS_VERSION = "equity-path-declared-ambiguity-policy-v2"
 LEGACY_PA_PROXY_VERSION = "pa-legacy-proxy-v1"
 EQUITY_PATH_FLOAT_TOLERANCE = 1e-9
 FLOAT64_MAXIMUM = np.finfo(np.float64).max
@@ -2497,7 +2503,14 @@ def _finite_float64_array(values: np.ndarray) -> Optional[np.ndarray]:
 
 
 def _path_matches_declared_trade(path: np.ndarray, profit: float, mae: float, cost: float) -> bool:
-    if not np.isclose(path[0], -cost, rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE):
+    # The first mark includes both the full round-trip cost and adverse entry
+    # impact.  Requiring exactly -cost rejects every non-zero-slippage path.
+    # Positive initial equity would be impossible under the supported adverse
+    # entry model and remains fail-closed.
+    if (
+        path[0] > -cost + EQUITY_PATH_FLOAT_TOLERANCE
+        or path[0] < -(mae + cost) - EQUITY_PATH_FLOAT_TOLERANCE
+    ):
         return False
     if not np.isclose(path[-1], profit, rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE):
         return False
@@ -2514,8 +2527,18 @@ def _session_date_ordinals(
     return trading_session_ordinals(close_times, calendar_id=calendar_id)
 
 
-def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Validate and flatten exact, non-ambiguous net-equity paths by trade row."""
+def _equity_paths_for_simulation(
+    trades_df: pd.DataFrame,
+    expected_contract: Optional[Mapping[str, str]] = None,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Validate and flatten exact net-equity paths by trade row.
+
+    Version 2 paths may retain ``EquityPathAmbiguous=True`` to record that a
+    bar touched both stop and target.  They are accepted only when the caller
+    supplies the exact backtester fill identity and the artifact declares the
+    supported conservative ``stop_first`` resolution.  Metadata without that
+    independent expected contract is deliberately insufficient.
+    """
     empty_values = np.empty(0, dtype=np.float64)
     empty_offsets = np.empty(0, dtype=np.int64)
     required_columns = {
@@ -2536,12 +2559,65 @@ def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, n
         return empty_values, empty_offsets, False
     if np.any(maes < 0.0) or np.any(costs < 0.0):
         return empty_values, empty_offsets, False
-    for version, ambiguous in zip(trades_df["EquityPathVersion"], trades_df["EquityPathAmbiguous"]):
+    v2_metadata = {
+        "EquityPathAmbiguityPolicy", "FillModelVersion", "FillModelHash",
+        "ExecutionAssumptionsHash",
+    }
+    expected_keys = {
+        "ambiguity_policy", "fill_model_version", "fill_model_hash",
+        "execution_assumptions_hash",
+    }
+    if expected_contract is not None and not isinstance(expected_contract, Mapping):
+        return empty_values, empty_offsets, False
+    path_versions: set[int] = set()
+    for row_index, (version, ambiguous) in enumerate(zip(
+        trades_df["EquityPathVersion"], trades_df["EquityPathAmbiguous"]
+    )):
         if isinstance(version, (bool, np.bool_)) or not isinstance(version, (int, float, np.integer, np.floating)):
             return empty_values, empty_offsets, False
-        if not np.isfinite(version) or int(version) != 1 or version != 1:
+        if not np.isfinite(version) or int(version) != version or int(version) not in (1, 2):
             return empty_values, empty_offsets, False
-        if not isinstance(ambiguous, (bool, np.bool_)) or bool(ambiguous):
+        path_versions.add(int(version))
+        if len(path_versions) != 1:
+            return empty_values, empty_offsets, False
+        if not isinstance(ambiguous, (bool, np.bool_)):
+            return empty_values, empty_offsets, False
+        if version == 1:
+            # Historical v1 did not carry an ordering policy.  It is usable
+            # only when the source bar was unambiguous and entry impact was
+            # exactly zero, matching the old validated contract.
+            if bool(ambiguous):
+                return empty_values, empty_offsets, False
+            continue
+        if not v2_metadata.issubset(trades_df.columns):
+            return empty_values, empty_offsets, False
+        if expected_contract is None or not expected_keys.issubset(expected_contract):
+            return empty_values, empty_offsets, False
+        intrabar_order = trades_df["EquityPathAmbiguityPolicy"].iloc[row_index]
+        fill_version = trades_df["FillModelVersion"].iloc[row_index]
+        fill_hash = trades_df["FillModelHash"].iloc[row_index]
+        execution_hash = trades_df["ExecutionAssumptionsHash"].iloc[row_index]
+        source_execution_hash = (
+            trades_df["SourceExecutionAssumptionsHash"].iloc[row_index]
+            if "SourceExecutionAssumptionsHash" in trades_df.columns
+            else execution_hash
+        )
+        if (
+            intrabar_order != "stop_first"
+            or intrabar_order != expected_contract["ambiguity_policy"]
+            or fill_version != expected_contract["fill_model_version"]
+            or fill_hash != expected_contract["fill_model_hash"]
+            or source_execution_hash != expected_contract["execution_assumptions_hash"]
+        ):
+            return empty_values, empty_offsets, False
+        if not isinstance(fill_version, str) or not fill_version.strip():
+            return empty_values, empty_offsets, False
+        if any(
+            not isinstance(value, str)
+            or len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)
+            for value in (fill_hash, execution_hash, source_execution_hash)
+        ):
             return empty_values, empty_offsets, False
     flattened_values: list[float] = []
     offsets = np.zeros(len(trades_df) + 1, dtype=np.int64)
@@ -2555,6 +2631,11 @@ def _equity_paths_for_simulation(trades_df: pd.DataFrame) -> tuple[np.ndarray, n
         if raw_path.ndim != 1 or len(raw_path) == 0 or raw_path.dtype.kind not in "fiu":
             return empty_values, empty_offsets, False
         numeric_path = _finite_float64_array(raw_path)
+        if int(trades_df["EquityPathVersion"].iloc[row_index]) == 1 and not np.isclose(
+            numeric_path[0] if numeric_path is not None else np.nan,
+            -costs[row_index], rtol=0.0, atol=EQUITY_PATH_FLOAT_TOLERANCE,
+        ):
+            return empty_values, empty_offsets, False
         if numeric_path is None or not _path_matches_declared_trade(
             numeric_path, profits[row_index], maes[row_index], costs[row_index]
         ):
@@ -3025,6 +3106,7 @@ def _run_eval_simulation(
     instrument: str,
     account_config: ApexAccountConfig,
     lookback_days: int = 90,
+    expected_equity_path_contract: Optional[Mapping[str, str]] = None,
 ) -> dict:
     """
     Run Apex 4.0 Eval simulation on trade data.
@@ -3087,7 +3169,9 @@ def _run_eval_simulation(
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
     transaction_costs = _transaction_costs_for_eval(sim_data)
-    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(
+        sim_data, expected_equity_path_contract
+    )
 
     if not paths_verified:
         return {
@@ -3146,6 +3230,7 @@ def _run_pa_simulation(
     lookback_days: int = 90,
     lifecycle_contract=None,
     lifecycle_strategy_identity=None,
+    expected_equity_path_contract: Optional[Mapping[str, str]] = None,
 ) -> dict:
     """
     Run Apex 4.0 PA sustainability simulation.
@@ -3208,7 +3293,9 @@ def _run_pa_simulation(
     dates_arr = sim_data["DateInt"].values.astype(np.int64)
     mae_arr = sim_data["MAE"].values.astype(np.float64)
     transaction_costs = _transaction_costs_for_eval(sim_data)
-    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(sim_data)
+    path_values, path_offsets, paths_verified = _equity_paths_for_simulation(
+        sim_data, expected_equity_path_contract
+    )
     if not paths_verified or transaction_costs is None:
         return {
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
@@ -3311,6 +3398,7 @@ def evaluate_strategy_v5(
     session_calendar_id: Optional[str] = None,
     lifecycle_contract=None,
     lifecycle_strategy_identity=None,
+    expected_equity_path_contract: Optional[Mapping[str, str]] = None,
 ) -> dict:
     """
     Ralph 5.0 strategy evaluation.
@@ -3458,8 +3546,14 @@ def evaluate_strategy_v5(
         }
 
     # 3. Eval simulation (90-day and 365-day lookbacks)
-    eval_90 = _run_eval_simulation(trades_df, instrument, config, lookback_days=90)
-    eval_365 = _run_eval_simulation(trades_df, instrument, config, lookback_days=365)
+    eval_90 = _run_eval_simulation(
+        trades_df, instrument, config, lookback_days=90,
+        expected_equity_path_contract=expected_equity_path_contract,
+    )
+    eval_365 = _run_eval_simulation(
+        trades_df, instrument, config, lookback_days=365,
+        expected_equity_path_contract=expected_equity_path_contract,
+    )
 
     eval_result = {
         "pass_rate_90d": eval_90["pass_rate"],
@@ -3492,10 +3586,12 @@ def evaluate_strategy_v5(
             }
         pa_90 = _run_pa_simulation(
             trades_df, instrument, config, base_contracts, lookback_days=90,
+            expected_equity_path_contract=expected_equity_path_contract,
             **lifecycle_kwargs,
         )
         pa_365 = _run_pa_simulation(
             trades_df, instrument, config, base_contracts, lookback_days=365,
+            expected_equity_path_contract=expected_equity_path_contract,
             **lifecycle_kwargs,
         )
         pa_cash_90 = pa_90.get(

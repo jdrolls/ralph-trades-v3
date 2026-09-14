@@ -794,9 +794,10 @@ class TestApexEodDllIntegration:
             },
             index=data.index,
         )
-        trades = VectorizedBacktester(
+        backtester = VectorizedBacktester(
             {"tick_size": 0.25, "point_value": 1.0, "fee": 7.0, "slippage_eta": 0.0}
-        ).run(data, signals, tp_ticks=4, sl_ticks=40)
+        )
+        trades = backtester.run(data, signals, tp_ticks=4, sl_ticks=40)
         captured = {}
 
         def fake_path_eval_batch(profits, dates, mae, start_indices, start_balance,
@@ -823,7 +824,12 @@ class TestApexEodDllIntegration:
             payout_min_day_profit=150,
         )
 
-        result = apex._run_eval_simulation(trades, "NQ.v.0", account_config)
+        result = apex._run_eval_simulation(
+            trades,
+            "NQ.v.0",
+            account_config,
+            expected_equity_path_contract=backtester.equity_path_contract,
+        )
 
         assert len(trades) >= 10
         assert result["transaction_costs_verified"] is True
