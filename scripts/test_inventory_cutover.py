@@ -275,10 +275,99 @@ class InventoryCutoverTests(unittest.TestCase):
         self.assertIn("NOT IN ('eval', 'pa')", unknown_calls[0][0])
         self.assertEqual(set(capture["populations"]["winner_cohorts"]), {"archived", "nonarchived"})
         self.assertNotIn("rows", capture["populations"]["raw_trials"])
+        self.assertEqual(capture["source_hashes"]["source_revision"], inventory._resolve_source_revision())
+        self.assertEqual(capture["source_hashes"]["source_snapshot_id"], "1:2:")
+        self.assertRegex(capture["source_hashes"]["source_snapshot_hash"], r"^[0-9a-f]{64}$")
+        repeated = inventory.capture_database(db, "cash-v2", source_revision="deployed-revision-1")
+        self.assertEqual(repeated["source_hashes"]["source_snapshot_hash"],
+                         capture["source_hashes"]["source_snapshot_hash"])
+        self.assertEqual(
+            inventory.build_manifest(capture, "cash-v2")["source_hashes"],
+            capture["source_hashes"],
+        )
         run_calls = [(sql, params) for sql, params in db.calls
                      if "FROM runs" in sql and "optimization_mode = :mode" in sql]
         self.assertEqual({params["mode"] for _, params in run_calls}, {"eval", "pa"})
         self.assertTrue(all("optimization_mode =" in sql for sql, _ in run_calls))
+
+    def test_capture_manifest_prepare_activate_round_trip_uses_canonical_identity(self):
+        class Result:
+            def __init__(self, rows): self.rows = rows
+            def mappings(self): return self
+            def all(self): return self.rows
+
+        class CaptureDB:
+            def execute(self, statement, params):
+                sql = str(statement)
+                if "txid_current_snapshot" in sql:
+                    return Result([{"snapshot_id": "10:20:"}])
+                if "FROM prop_farm_accounts" in sql:
+                    return Result([{
+                        "prop_account_id": "seat-1", "winner_id": "w1", "firm": "apex",
+                        "account_size": 50000, "active_assignment": True,
+                    }])
+                if "FROM winners w" in sql and "COUNT(*)" not in sql:
+                    return Result([{"winner_id": "w1", "status": "discovered"}])
+                if "FROM runs" in sql and "GROUP BY r.code_revision" in sql:
+                    return Result([])
+                if "FROM runs" in sql:
+                    return Result([{"row_count": 0, "digest": "empty"}])
+                if "FROM bandit_weights" in sql or "FROM optimizer_state" in sql:
+                    return Result([])
+                if "FROM winner_firm_scores" in sql:
+                    return Result([{"row_count": 0, "digest": "empty"}])
+                if "GROUP BY CASE WHEN w.status" in sql:
+                    return Result([])
+                if "FROM winners" in sql:
+                    return Result([{"row_count": 0, "digest": "empty"}])
+                return Result([])
+
+        capture = inventory.capture_database(
+            CaptureDB(), "cash-v2", source_revision="deployed-revision-1"
+        )
+        manifest = inventory.build_manifest(capture, "cash-v2", generated_at="2026-09-14T00:00:00Z")
+        self.assertEqual(len(manifest["candidates"]), 2)
+        self.assertEqual({candidate["priority"] for candidate in manifest["candidates"]}, {0, 1})
+        self.assertEqual(
+            inventory._manifest_source_identity(manifest),
+            {
+                "source_revision": "deployed-revision-1",
+                "source_snapshot_id": "10:20:",
+                "source_snapshot_hash": capture["source_hashes"]["source_snapshot_hash"],
+            },
+        )
+        updates = {
+            candidate["key"]: {"status": "deferred", "reason": "operator review required"}
+            for candidate in manifest["candidates"]
+        }
+        checkpoint = inventory.checkpoint_for(manifest, updates)
+
+        class ActivationDB:
+            def execute(self, statement, params):
+                sql = str(statement)
+                identity = capture["source_hashes"]
+                if "ralph_activate_economic_model_epoch" in sql:
+                    return Result([{"epoch_id": 77}])
+                if "WHERE epoch_key" in sql:
+                    return Result([{
+                        "id": 77, "epoch_key": "cash-v2", "objective_identity": "obj",
+                        **{key: identity[key] for key in (
+                            "source_revision", "source_snapshot_id", "source_snapshot_hash"
+                        )}, "state": "prepared",
+                    }])
+                return Result([{
+                    "id": 77, "epoch_key": "cash-v2", "state": "activated",
+                    **{key: identity[key] for key in (
+                        "source_revision", "source_snapshot_id", "source_snapshot_hash"
+                    )},
+                }])
+
+        receipt = inventory.activate_database(
+            ActivationDB(), manifest, checkpoint, epoch_key="cash-v2"
+        )
+        self.assertEqual(receipt["db_activation"]["state"], "activated")
+        self.assertEqual(receipt["db_activation"]["source_snapshot_hash"],
+                         capture["source_hashes"]["source_snapshot_hash"])
 
     def test_optional_db_activation_matches_prepared_epoch_and_records_state(self):
         manifest = inventory.build_manifest({"source_hashes": {

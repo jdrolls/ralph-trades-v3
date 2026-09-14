@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -116,6 +117,17 @@ class Candidate:
 
 def _is_active_assignment(row: Mapping[str, Any]) -> bool:
     return bool(row.get("active_assignment")) or row.get("assignment_status") in ACTIVE_ASSIGNMENT_STATES
+
+
+def _allows_incomplete_identity(row: Mapping[str, Any]) -> bool:
+    """Return whether a source view may be retained as a deferred placeholder.
+
+    The DB capture intentionally keeps every active seat and every shortlisted
+    winner, even when a join cannot reconstruct its complete identity.  Such
+    rows are useful for denominator/accounting purposes but must never produce
+    worker arguments or become activation-complete.
+    """
+    return _is_active_assignment(row) or bool(row.get("shortlist")) or row.get("edge_status") == "edge_validated"
 
 
 def _assignment_value(row: Mapping[str, Any], assignment: Mapping[str, Any], *names: str) -> Any:
@@ -225,7 +237,7 @@ def _row_key(row: Mapping[str, Any], *, ambiguous_hint: str | None = None) -> st
     try:
         size = int(row.get("account_size"))
     except (TypeError, ValueError) as exc:
-        if _is_active_assignment(row):
+        if _allows_incomplete_identity(row):
             size = 0
         else:
             raise InventoryError("each row needs an integer account_size") from exc
@@ -235,6 +247,9 @@ def _row_key(row: Mapping[str, Any], *, ambiguous_hint: str | None = None) -> st
         # validation below marks the row deferred.
         base = f"{winner or '<unassigned>'}|{firm or '<unknown-firm>'}|{size if size > 0 else '<unknown-size>'}"
         return f"{base}|seat:{sha256_json(_assignment_key_identity(row, ambiguous_hint))[:16]}"
+    if _allows_incomplete_identity(row) and (not winner or not firm or size <= 0):
+        base = f"{winner or '<unassigned>'}|{firm or '<unknown-firm>'}|{size if size > 0 else '<unknown-size>'}"
+        return f"{base}|candidate:{sha256_json(_safe_identity(dict(row)))[:16]}"
     if not winner or not firm or size <= 0:
         raise InventoryError("each row needs winner_id, firm, and positive account_size")
     base = f"{winner}|{firm}|{size}"
@@ -289,7 +304,7 @@ def normalize_rows(rows: Iterable[Mapping[str, Any]], target_epoch: str, worker:
             size = int(raw.get("account_size"))
         except (TypeError, ValueError):
             size = 0
-        if not _is_active_assignment(raw) and (not winner or not firm or size <= 0):
+        if not _allows_incomplete_identity(raw) and (not winner or not firm or size <= 0):
             raise InventoryError("each row needs winner_id, firm, and positive account_size")
         strategy = _safe_identity(raw.get("strategy_identity", {}))
         assignment, assignment_issues = _normalized_assignment(raw) if _is_active_assignment(raw) else (
@@ -348,6 +363,16 @@ def _initial_status(raw: Mapping[str, Any], target_epoch: str) -> tuple[str, str
         _, assignment_issues = _normalized_assignment(raw)
         if assignment_issues:
             return "deferred", "ambiguous_or_incomplete_active_assignment:" + ",".join(assignment_issues)
+    if bool(raw.get("shortlist")) or raw.get("edge_status") == "edge_validated":
+        missing = [name for name in ("winner_id", "firm", "account_size")
+                   if raw.get(name) in (None, "")]
+        try:
+            if raw.get("account_size") is not None and int(raw.get("account_size")) <= 0:
+                missing.append("account_size")
+        except (TypeError, ValueError):
+            missing.append("account_size")
+        if missing:
+            return "deferred", "incomplete_prioritized_identity:" + ",".join(sorted(set(missing)))
     supplied = str(raw.get("coverage_status", raw.get("status", ""))).lower()
     if supplied == "complete":
         if _complete_evidence_valid(raw, target_epoch, require_score_epoch=True):
@@ -375,6 +400,10 @@ def build_manifest(
 ) -> dict[str, Any]:
     """Build the immutable portion and initial coverage of a manifest."""
     validate_epoch(target_epoch)
+    if snapshot.get("schema_version") == SCHEMA_VERSION + "-db-capture":
+        if snapshot.get("target_epoch") != target_epoch:
+            raise InventoryError("DB capture target epoch does not match requested manifest epoch")
+        snapshot = capture_to_snapshot(snapshot)
     if not isinstance(batch_size, int) or batch_size < 1:
         raise InventoryError("batch_size must be a positive integer")
     raw_rows = snapshot.get("rows", [])
@@ -413,6 +442,8 @@ def build_manifest(
         "batch_size": batch_size,
         "candidates": [asdict(candidate) for candidate in candidates],
     }
+    if "capture_identity" in snapshot:
+        immutable["capture_identity"] = _safe_identity(snapshot["capture_identity"])
     # worker_args are tuples in Python but lists in JSON; canonicalize before hashing.
     immutable_hash = sha256_json(immutable)
     manifest = {
@@ -502,6 +533,8 @@ def verify_activation(manifest: Mapping[str, Any], checkpoint: Mapping[str, Any]
     immutable = {key: manifest.get(key) for key in (
         "schema_version", "target_epoch", "source_hashes", "config_hashes", "data_hashes", "worker", "batch_size", "candidates"
     )}
+    if "capture_identity" in manifest:
+        immutable["capture_identity"] = manifest["capture_identity"]
     if sha256_json(immutable) != manifest.get("manifest_hash"):
         raise InventoryError("manifest hash mismatch; immutable inventory was changed")
     if checkpoint is not None:
@@ -717,7 +750,8 @@ SELECT w.id::text AS winner_id, w.strategy_type_id::text AS strategy_type_id,
        w.instrument_id::text AS instrument_id, w.run_id::text AS source_run_id,
        md5(COALESCE(w.parameters::text, '')) AS parameters_hash,
        w.status::text AS status, w.winner_mode::text AS winner_mode,
-       w.live_enabled AS live_enabled, w.created_at::text AS created_at
+       w.live_enabled AS live_enabled, w.created_at::text AS created_at,
+       TRUE AS shortlist
 FROM winners w
 WHERE w.status <> 'archived' OR w.live_enabled IS TRUE
 ORDER BY w.id
@@ -787,7 +821,107 @@ def _aggregate(db: Any, sql: str, params: Mapping[str, Any] | None = None) -> di
     return {"row_count": int(row.get("row_count", 0)), "digest": str(row.get("digest", ""))}
 
 
-def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
+def _resolve_source_revision(source_revision: str | None = None) -> str:
+    """Resolve the deployed code identity without reading shell/environment secrets."""
+    supplied = str(source_revision or "").strip()
+    if supplied:
+        _require_public(supplied)
+        return supplied
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo_root, check=True,
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InventoryError(
+            "capture requires --source-revision when local git HEAD is unavailable"
+        ) from exc
+    resolved = result.stdout.strip()
+    if not resolved:
+        raise InventoryError("capture requires a non-empty deployed source revision")
+    _require_public(resolved)
+    return resolved
+
+
+def capture_to_snapshot(capture: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a DB capture into the input shape accepted by ``build_manifest``.
+
+    Active seats are emitted first and retained one-for-one; prioritized rows
+    are then appended and stably deduplicated.  Missing joins are intentionally
+    retained as deferred placeholders rather than being silently dropped.
+    """
+    expected_schema = SCHEMA_VERSION + "-db-capture"
+    if capture.get("schema_version") != expected_schema:
+        raise InventoryError(f"unsupported DB capture schema: {capture.get('schema_version')!r}")
+    target_epoch = validate_epoch(str(capture.get("target_epoch") or ""))
+    transaction = capture.get("transaction")
+    populations = capture.get("populations")
+    if not isinstance(transaction, Mapping) or transaction.get("isolation") != "repeatable_read":
+        raise InventoryError("DB capture needs a repeatable-read transaction identity")
+    if not str(transaction.get("snapshot_id") or "").strip():
+        raise InventoryError("DB capture needs a non-empty snapshot_id")
+    if not isinstance(populations, Mapping):
+        raise InventoryError("DB capture populations are required")
+    active_population = populations.get("active_assignments", {})
+    prioritized_population = populations.get("prioritized_winners", {})
+    active_rows = active_population.get("rows") if isinstance(active_population, Mapping) else None
+    prioritized_rows = prioritized_population.get("rows") if isinstance(prioritized_population, Mapping) else None
+    if not isinstance(active_rows, list) or not isinstance(prioritized_rows, list):
+        raise InventoryError("DB capture needs active_assignments.rows and prioritized_winners.rows")
+
+    combined: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for source_rows, active in ((active_rows, True), (prioritized_rows, False)):
+        for index, source_row in enumerate(source_rows):
+            if not isinstance(source_row, Mapping):
+                raise InventoryError("DB capture population rows must be objects")
+            row = dict(source_row)
+            if active:
+                row["active_assignment"] = True
+            else:
+                # The query is a shortlist view even if a future schema omits
+                # its explicit marker.  This allows incomplete joins to remain
+                # visible and deferred in the manifest denominator.
+                row["shortlist"] = True
+            key = _row_key(row, ambiguous_hint=f"{'active' if active else 'prioritized'}-{index}")
+            if key in seen:
+                continue
+            seen.add(key)
+            combined.append(row)
+
+    source_hashes = _safe_identity(capture.get("source_hashes", {}))
+    _manifest_source_identity({"source_hashes": source_hashes})
+    return {
+        "rows": combined,
+        "source_hashes": source_hashes,
+        "config_hashes": _safe_identity(capture.get("config_hashes", {})),
+        "data_hashes": _safe_identity(capture.get("data_hashes", {})),
+        "capture_identity": {
+            "schema_version": expected_schema,
+            "target_epoch": target_epoch,
+            "transaction": _safe_identity(transaction),
+            "population_digests": _safe_identity({
+                key: {
+                    "row_count": value.get("row_count"),
+                    "digest": value.get("digest"),
+                }
+                for key, value in populations.items()
+                if isinstance(value, Mapping)
+            }),
+            "populations": _safe_identity({
+                key: value for key, value in populations.items() if key not in {
+                    "active_assignments", "prioritized_winners"
+                }
+            }),
+            "learning_snapshots": _safe_identity(capture.get("learning_snapshots", {})),
+        },
+    }
+
+
+def capture_database(
+    db: Any, target_epoch: str, *, source_revision: str | None = None,
+) -> dict[str, Any]:
     """Capture a repeatable-read, read-only population fence without raw JSON.
 
     ``db`` is an already-open DB-API/SQLAlchemy connection.  This function only
@@ -795,9 +929,12 @@ def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
     should close or roll back the connection after serializing the result.
     """
     validate_epoch(target_epoch)
+    resolved_source_revision = _resolve_source_revision(source_revision)
     _db_execute(db, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     snapshot_rows = _db_rows(_db_execute(db, "SELECT txid_current_snapshot()::text AS snapshot_id"))
     snapshot_id = str(snapshot_rows[0].get("snapshot_id", "")) if snapshot_rows else ""
+    if not snapshot_id.strip():
+        raise InventoryError("capture requires a non-empty repeatable-read snapshot_id")
     active_result = _db_rows(_db_execute(db, ACTIVE_ASSIGNMENTS_SQL))
     winner_result = _db_rows(_db_execute(db, PRIORITIZED_WINNERS_SQL))
     raw_by_mode = {mode: _aggregate(db, RAW_RUNS_DIGEST_SQL, {"mode": mode}) for mode in RAW_MODES}
@@ -827,6 +964,26 @@ def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
     raw_count = sum(item["row_count"] for item in raw_by_mode.values()) + raw_unreconcilable["row_count"]
     raw_digest = sha256_json({"reconstructible": raw_by_mode, "unreconcilable": raw_unreconcilable})
     learning = {"bandit_weights": bandit, "optimizer_state": optimizer}
+    immutable_capture = {
+        "schema_version": SCHEMA_VERSION + "-db-capture",
+        "target_epoch": target_epoch,
+        "transaction": {"isolation": "repeatable_read", "snapshot_id": snapshot_id},
+        "populations": {
+            "active_assignments": {"row_count": len(active_public), "rows": active_public,
+                                   "digest": sha256_json(active_public)},
+            "prioritized_winners": {"row_count": len(winner_public), "rows": winner_public,
+                                     "digest": sha256_json(winner_public)},
+            "winners": winners,
+            "winner_cohorts": winner_cohorts,
+            "raw_trials": {"row_count": raw_count, "digest": raw_digest, "by_mode": {
+                **raw_by_mode, RAW_UNRECONCILABLE_MODE: raw_unreconcilable,
+            }},
+            "winner_firm_scores": scores,
+        },
+        "learning_snapshots": learning,
+        "run_provenance": provenance_distribution,
+    }
+    source_snapshot_hash = sha256_json(immutable_capture)
     return {
         "schema_version": SCHEMA_VERSION + "-db-capture",
         "target_epoch": target_epoch,
@@ -845,7 +1002,10 @@ def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
             "winner_firm_scores": scores,
         },
         "learning_snapshots": learning,
-        "source_hashes": {"run_provenance": provenance_distribution,
+        "source_hashes": {"source_revision": resolved_source_revision,
+                          "source_snapshot_id": snapshot_id,
+                          "source_snapshot_hash": source_snapshot_hash,
+                          "run_provenance": provenance_distribution,
                           "run_provenance_digest": provenance_by_mode,
                           "winner_population": winners["digest"]},
         "config_hashes": {"run_provenance": sha256_json(provenance_distribution),
@@ -960,8 +1120,8 @@ def _parser() -> argparse.ArgumentParser:
     activate.add_argument("--receipt", type=Path)
     activate.add_argument("--activate-db", action="store_true",
                           help="atomically activate a matching prepared DB epoch")
-    activate.add_argument("--dsn-env", default="RALPH_DATABASE_URL",
-                          help="environment variable containing the DB URL")
+    activate.add_argument("--dsn-env", default="RALPH_CUTOVER_DATABASE_URL",
+                          help="operator/admin environment variable containing the DB URL")
     activate.add_argument("--epoch-key", help="prepared epoch key (must equal manifest target epoch)")
     activate.add_argument("--actor", default="inventory-cutover")
     activate.add_argument("--reason")
@@ -976,6 +1136,8 @@ def _parser() -> argparse.ArgumentParser:
     capture.add_argument("--output", type=Path, required=True)
     capture.add_argument("--dsn-env", default="RALPH_DATABASE_URL",
                          help="environment variable containing a DB URL (never written to output)")
+    capture.add_argument("--source-revision",
+                         help="deployed source revision; defaults to local git HEAD")
     return parser
 
 
@@ -1046,7 +1208,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             engine = create_engine(dsn)
             try:
                 with engine.connect() as db:
-                    capture = capture_database(db, args.target_epoch)
+                    capture = capture_database(
+                        db, args.target_epoch, source_revision=args.source_revision
+                    )
                     _write_json(args.output, capture)
                     db.rollback()
             finally:

@@ -77,14 +77,16 @@ the manifest and calls the migration's atomic activation function. It is never
 implicit:
 
 ```bash
-RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py activate \
+RALPH_CUTOVER_DATABASE_URL="$OPERATOR_DATABASE_URL" python scripts/inventory_cutover.py activate \
   --manifest inventory-manifest.json \
   --checkpoint inventory-manifest.json.checkpoint.json \
   --activate-db --epoch-key firm-score-corrected-economics-v1 \
   --receipt inventory-activation.json
 ```
 
-The resulting receipt includes the activated DB epoch state. The function's
+`--activate-db` requires an operator/admin DSN with the migration's activation
+privilege; do not point it at the application `RALPH_DATABASE_URL`. The
+resulting receipt includes the activated DB epoch state. The function's
 transaction retires any prior active epoch and is rolled back if the post-call
 state is not `activated`; this command does not publish account assignments.
 
@@ -95,8 +97,35 @@ never serialized:
 ```bash
 RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py capture-db \
   --target-epoch firm-score-corrected-economics-v1 \
+  --source-revision "$(git rev-parse HEAD)" \
   --output inventory-db-capture.json
 ```
+
+`--source-revision` is required whenever the capture host is not a checked-out
+deployment; otherwise it defaults safely to the local repository's `git HEAD`.
+The capture records that revision, the repeatable-read transaction snapshot ID,
+and a SHA-256 `source_snapshot_hash` over the immutable populations/learning
+payload. These three canonical values are the source fence used by prepare and
+activation.
+
+The capture is directly consumable by `plan`; no hand-authored intermediate
+JSON is needed. Active seats are combined first with prioritized winners and
+deduplicated while preserving each active seat. Missing joins remain explicit
+deferred rows:
+
+```bash
+python scripts/inventory_cutover.py plan \
+  --input inventory-db-capture.json \
+  --target-epoch firm-score-corrected-economics-v1 \
+  --output inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json \
+  --publish
+```
+
+The command recognizes the `inventory-cutover-v1-db-capture` schema, validates
+its canonical source identity, and carries capture population digests into the
+manifest. Raw trials remain count/digest-only; active and prioritized rows are
+the row-addressable work set.
 
 `capture-db` drives the active-seat population from active
 `prop_farm_accounts` (including eval/PA-active states), then left-joins sim,
