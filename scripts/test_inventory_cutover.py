@@ -41,6 +41,15 @@ def row(winner_id: str, *, active: bool = False, edge: str | None = None, archiv
 
 
 class InventoryCutoverTests(unittest.TestCase):
+    def test_optimizer_digest_closes_nested_hash_before_string_agg_separator(self):
+        # Regression for the production cutover gate: PostgreSQL must receive
+        # the separator as string_agg's second argument, not as an argument to
+        # the nested md5 call.
+        self.assertIn(
+            "md5(COALESCE(encode(os.model_pickle, 'hex'), '')))), '' ORDER BY os.id",
+            inventory.OPTIMIZER_SNAPSHOT_SQL,
+        )
+
     def test_priority_order_is_active_then_edge_then_nonarchived_then_archived(self):
         candidates = inventory.normalize_rows([
             row("archive", archived=True), row("ordinary"), row("short", edge="edge_validated"),
