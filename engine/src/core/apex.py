@@ -1120,6 +1120,13 @@ class ApexPhaseSimulator:
             "fee": 1.77,
             "slippage_ticks": 2,
         },
+        "6S": {
+            # Swiss Franc: 125,000 CHF contract, 0.0001 minimum tick.
+            "tick_value": 12.5,
+            "point_value": 125000.0,
+            "fee": 2.5,
+            "slippage_ticks": 2,
+        },
         # Treasuries (Rates)
         "ZB": {
             "tick_value": 31.25,

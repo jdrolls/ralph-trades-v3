@@ -164,3 +164,40 @@ def test_historical_replay_is_explicit_and_unverified():
     assert cost.version == LEGACY_COST_MODEL_VERSION
     assert cost.economically_verified is False
     assert fill.name == "historical"
+
+
+def test_active_swiss_franc_contract_has_declared_economics():
+    from src.core.apex import ApexPhaseSimulator
+
+    config = build_instrument_backtest_config(
+        "6S",
+        ApexPhaseSimulator.INSTRUMENT_CONFIG["6S"],
+        slippage_eta=0.1,
+        historical_replay=True,
+    )
+    historical_cost, _ = resolve_execution_assumptions(config)
+    corrected = build_instrument_backtest_config(
+        "6S",
+        ApexPhaseSimulator.INSTRUMENT_CONFIG["6S"],
+        slippage_eta=0.1,
+    )
+    corrected_cost, _ = resolve_execution_assumptions(corrected)
+
+    assert config["tick_size"] == pytest.approx(0.0001)
+    assert config["point_value"] == pytest.approx(125000.0)
+    assert historical_cost.round_trip_per_contract == pytest.approx(2.5)
+    assert corrected_cost.round_trip_per_contract == pytest.approx(5.0)
+
+
+def test_deploy_active_instrument_snapshot_has_cost_contracts():
+    """The 32 active roots observed while deploying #1900 must resolve."""
+    from src.core.apex import ApexPhaseSimulator
+
+    active_roots = {
+        "6A", "6B", "6C", "6J", "6S", "CL", "ES", "GC", "HG", "M2K",
+        "M6A", "M6E", "MCL", "MES", "MGC", "MNG", "MNQ", "MYM", "NG",
+        "NQ", "PL", "QM", "RTY", "SI", "UB", "YM", "ZB", "ZC", "ZF",
+        "ZN", "ZS", "ZT",
+    }
+
+    assert active_roots <= set(ApexPhaseSimulator.INSTRUMENT_CONFIG)
