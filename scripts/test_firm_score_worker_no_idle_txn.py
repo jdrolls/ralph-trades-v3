@@ -246,12 +246,17 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
         def scalar(self):
             return self._scalar
 
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
         def fetchall(self):
             return self._rows
 
     class _ReadDb:
         def execute(self, sql, params=None):
             s = str(sql)
+            if "FROM economic_model_epoch_current_state" in s:
+                return _Result(rows=[(1, "prepared")])
             if "INSERT INTO firm_score_runs" in s:
                 return _Result(scalar_val=7)
             if "id = ANY" in s:
@@ -326,11 +331,14 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
             self._scalar, self._rows = scalar_val, rows or []
 
         def scalar(self): return self._scalar
+        def fetchone(self): return self._rows[0] if self._rows else None
         def fetchall(self): return self._rows
 
     class _Db:
         def execute(self, sql, params=None):
             statement = str(sql)
+            if "FROM economic_model_epoch_current_state" in statement:
+                return _Result(rows=[(1, "prepared")])
             if "INSERT INTO firm_score_runs" in statement:
                 return _Result(scalar_val=99)
             if "id = ANY" in statement:

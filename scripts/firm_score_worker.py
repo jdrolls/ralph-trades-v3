@@ -254,6 +254,7 @@ def build_priority_queue(
     winner_id: str | None = None,
     include_archived: bool = False,
     include_honest_floor_failures: bool = False,
+    target_epoch_id: int | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Return list of (winner_id, firm, account_size, priority) needing work.
 
@@ -346,10 +347,11 @@ def build_priority_queue(
                END AS priority,
                n.apex_potential_score, n.fresh_score, n.fresh_profit_factor
         FROM needed n
-        LEFT JOIN winner_firm_scores wfs
+        LEFT JOIN winner_firm_score_epoch_results wfs
           ON wfs.winner_id::text = n.winner_id
          AND wfs.firm = n.firm
          AND wfs.account_size = n.account_size
+         AND wfs.economic_epoch_id = COALESCE(:target_epoch_id, -1)
         WHERE
           {selection_sql}
         ORDER BY
@@ -361,7 +363,12 @@ def build_priority_queue(
           n.account_size ASC
     """
 
-    query_params = {"current_version": CURRENT_SCORE_VERSION}
+    query_params = {
+        "current_version": CURRENT_SCORE_VERSION,
+        # A missing target must fail closed as an entirely unscored queue,
+        # never accidentally read another epoch's cache rows.
+        "target_epoch_id": target_epoch_id,
+    }
     if winner_id:
         query_params["winner_id"] = winner_id
     rows = db.execute(text(sql), query_params).fetchall()
@@ -394,6 +401,29 @@ def build_priority_queue(
     return [(r[0], r[1], r[2], int(r[3])) for r in kept]
 
 
+def resolve_target_epoch(db, epoch_key: str) -> int:
+    """Resolve the one explicit prepared/active producer epoch.
+
+    The worker must establish this fence before creating run telemetry or
+    computing a candidate.  No epoch means no safe write target, so this is a
+    hard failure rather than a legacy-cache fallback.
+    """
+    row = db.execute(text("""
+        SELECT id
+          FROM economic_model_epoch_current_state
+         WHERE epoch_key = :epoch_key
+           AND state IN ('activated', 'prepared')
+         ORDER BY CASE WHEN state = 'activated' THEN 0 ELSE 1 END, id DESC
+         LIMIT 1
+    """), {"epoch_key": epoch_key}).fetchone()
+    if row is None:
+        raise RuntimeError(
+            f"no prepared/active economic model epoch for target {epoch_key!r}; "
+            "refusing to compute or write unbound scores"
+        )
+    return int(row[0])
+
+
 def upsert_score(
     db, winner_id: str, firm: str, account_size: int,
     result: dict, data_end_ts, duration_ms: int, publication: dict | None = None,
@@ -413,7 +443,7 @@ def upsert_score(
     }
     if result.get("error"):
         db.execute(text("""
-            INSERT INTO winner_firm_scores
+            INSERT INTO winner_firm_score_epoch_results
                 (winner_id, firm, account_size, contract_compatible,
                  error_message, score_version, scoring_duration_ms, scored_at,
                  economic_epoch_id, economic_evaluation_id,
@@ -426,7 +456,7 @@ def upsert_score(
                  :economic_objective_identity, CAST(:economic_provenance AS jsonb),
                  :economic_evaluated_at, :economic_available_at,
                  :economic_publication_status)
-            ON CONFLICT (winner_id, firm, account_size)
+            ON CONFLICT (winner_id, firm, account_size, economic_epoch_id)
             DO UPDATE SET
                 eval_pass_rate = NULL,
                 eval_avg_days = NULL,
@@ -459,7 +489,7 @@ def upsert_score(
                 economic_available_at = EXCLUDED.economic_available_at,
                 economic_publication_status = EXCLUDED.economic_publication_status,
                 scored_at = NOW()
-            WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
+            WHERE EXCLUDED.score_version >= winner_firm_score_epoch_results.score_version
         """), {
             "wid": winner_id, "firm": firm, "acct": account_size,
             "err": str(result["error"])[:500],
@@ -474,7 +504,7 @@ def upsert_score(
     payout_rule = simulation_contract.get("payout_qualifying_rule") or {}
 
     db.execute(text("""
-        INSERT INTO winner_firm_scores
+        INSERT INTO winner_firm_score_epoch_results
             (winner_id, firm, account_size, eval_pass_rate, eval_avg_days,
              eval_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
              pa_score, pa_consistency_violation_rate, contract_compatible, data_end_timestamp,
@@ -498,7 +528,7 @@ def upsert_score(
              :economic_epoch_id, :economic_evaluation_id, :economic_objective_identity,
              CAST(:economic_provenance AS jsonb), :economic_evaluated_at,
              :economic_available_at, :economic_publication_status)
-        ON CONFLICT (winner_id, firm, account_size)
+        ON CONFLICT (winner_id, firm, account_size, economic_epoch_id)
         DO UPDATE SET
             eval_pass_rate = EXCLUDED.eval_pass_rate,
             eval_avg_days = EXCLUDED.eval_avg_days,
@@ -534,7 +564,7 @@ def upsert_score(
             news_pct_pnl = EXCLUDED.news_pct_pnl,
             news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
             scored_at = NOW()
-        WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
+        WHERE EXCLUDED.score_version >= winner_firm_score_epoch_results.score_version
     """), {
         "wid": winner_id, "firm": firm, "acct": account_size,
         "epr": result["eval_pass_rate"], "ead": result["eval_avg_days"],
@@ -1200,6 +1230,7 @@ def main():
     started_at = datetime.now()
 
     with get_db() as db:
+        target_epoch_id = resolve_target_epoch(db, args.target_epoch or FIRM_SCORE_EPOCH)
         if not args.dry_run:
             result = db.execute(text("""
                 INSERT INTO firm_score_runs
@@ -1216,6 +1247,7 @@ def main():
             "winner_id": args.winner_id,
             "include_archived": args.include_archived,
             "include_honest_floor_failures": args.include_honest_floor_failures,
+            "target_epoch_id": target_epoch_id,
         }
         if only_priority is not None:
             queue_kwargs["only_priority"] = only_priority
