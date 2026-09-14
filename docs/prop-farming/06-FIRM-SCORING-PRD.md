@@ -236,7 +236,7 @@ Dashboard shows sparkline of nightly throughput. Health check alerts if `unscore
 
 ```bash
 ssh ralph-discovery 'cd ~/live/ralph-trades-v3/engine && \
-  time python ../scripts/score_winners_for_firms.py --top 20 --account-size 50000'
+  time python ../scripts/score_winners_for_firms.py --top 20 --account-size 50000 --dry-run'
 ```
 
 - Record: seconds/winner/firm × firms × sizes.

@@ -1,9 +1,10 @@
 #!/bin/bash
 # winner_firm_scores Staleness Watchdog (issue #822)
 #
-# Fires a SINGLE Telegram alert when the firm-scoring chain has gone silent —
-# i.e. winner_firm_scores.max(scored_at) is older than STALE_HOURS (default 48h).
-# FindStrategy / /api/leaderboard/candidates read winner_firm_scores; when the
+# Fires a SINGLE Telegram alert when the active corrected firm-scoring chain has
+# gone silent — i.e. winner_firm_scores_current.max(scored_at) is older than
+# STALE_HOURS (default 48h). FindStrategy / /api/leaderboard/candidates read the
+# same no-fallback view; when the
 # nightly firm-score sweep stops producing (issue #822: the run-firm-score.sh
 # wrapper `cd`-failed under set -e for ~3 weeks and nobody was paged), every
 # recommendation silently rots to weeks-stale scores. This watchdog makes that
@@ -87,10 +88,10 @@ send_telegram() {
 }
 
 # --------------------------------------------------------------------------
-# 1. Query the freshest signal: winner_firm_scores.max(scored_at).
+# 1. Query the freshest active corrected signal.
 #    Output: "<iso_scored_at>|<seconds_stale>". Empty iso => table has no rows.
 # --------------------------------------------------------------------------
-QUERY="SELECT COALESCE(to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS'), '') || '|' || COALESCE(EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text, '-1') FROM winner_firm_scores;"
+QUERY="SELECT COALESCE(to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS'), '') || '|' || COALESCE(EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text, '-1') FROM winner_firm_scores_current;"
 
 # Capture stdout and stderr SEPARATELY. A `2>&1` capture would fold a psql
 # NOTICE/WARNING (server-side notice, connection teardown, async message) into
