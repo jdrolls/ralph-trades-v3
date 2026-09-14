@@ -258,6 +258,7 @@ router.get('/api/health/ibkr-freshness', async (c) => {
       FROM runs
       WHERE run_timestamp > NOW() - INTERVAL '7 days'
         AND instrument_id IS NOT NULL
+        AND optimization_mode IN ('eval', 'pa')
       GROUP BY split_part(instrument_id, '.', 1)
     `;
     for (const r of rows as any[]) dbFreshness[r.sym] = r.latest_bt;
@@ -376,16 +377,26 @@ router.get('/api/health/rejections', async (c) => {
 router.get('/api/health/throughput', async (c) => {
   try {
     const byMode = await sql`
-      SELECT COALESCE(optimization_mode, 'unknown') AS mode,
+      SELECT optimization_mode AS mode,
              COUNT(*)::int AS runs_24h
       FROM runs
       WHERE run_timestamp > NOW() - INTERVAL '24 hours'
+        AND optimization_mode IN ('eval', 'pa')
       GROUP BY optimization_mode
     `;
     const last1h = await sql`
       SELECT COUNT(*)::int AS runs_1h
       FROM runs
       WHERE run_timestamp > NOW() - INTERVAL '1 hour'
+        AND optimization_mode IN ('eval', 'pa')
+    `;
+    // Keep unknown/corrupt mode rows visible as a separate deliberate count;
+    // they must never be silently mixed into either objective's throughput.
+    const unknown24h = await sql`
+      SELECT COUNT(*)::int AS runs_24h
+      FROM runs
+      WHERE run_timestamp > NOW() - INTERVAL '24 hours'
+        AND (optimization_mode IS NULL OR optimization_mode NOT IN ('eval', 'pa'))
     `;
     const refinementQueue = await sql`
       SELECT COUNT(*) FILTER (WHERE refinement_status = 'pending')::int AS pending,
@@ -395,9 +406,7 @@ router.get('/api/health/throughput', async (c) => {
 
     const evalCount = (byMode as any[]).find((r) => r.mode === 'eval')?.runs_24h ?? 0;
     const paCount = (byMode as any[]).find((r) => r.mode === 'pa')?.runs_24h ?? 0;
-    const otherCount = (byMode as any[])
-      .filter((r) => r.mode !== 'eval' && r.mode !== 'pa')
-      .reduce((s, r) => s + (r.runs_24h ?? 0), 0);
+    const otherCount = unknown24h[0]?.runs_24h ?? 0;
 
     return c.json({
       runs_24h: {

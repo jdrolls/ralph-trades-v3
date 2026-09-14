@@ -87,6 +87,7 @@ async function liveStatsAggregate() {
       )                                                                    AS avg_30d
     FROM runs
     WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
+      AND optimization_mode IN ('eval', 'pa')
   `;
   return rows[0] || {};
 }
@@ -174,6 +175,7 @@ router.get('/api/trades/:runId', async (c) => {
       FROM runs r
       LEFT JOIN run_trade_artifacts rta ON rta.run_id = r.id
       WHERE r.id = ${runId}
+        AND r.optimization_mode IN ('eval', 'pa')
     `;
 
     if (runs.length > 0) {
@@ -225,7 +227,9 @@ export async function engineHeartbeat(): Promise<{
     SELECT strategy_type_id, instrument_id, optimization_mode,
            to_char(run_timestamp, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS iso_ts,
            (now() AT TIME ZONE 'utc') - run_timestamp < ${HEARTBEAT_WINDOW}::interval AS fresh
-    FROM runs ORDER BY run_timestamp DESC LIMIT 1
+    FROM runs
+    WHERE optimization_mode IN ('eval', 'pa')
+    ORDER BY run_timestamp DESC LIMIT 1
   `;
   if (rows.length === 0) return { running: false, current_task: 'Idle', last_update: null };
   const r = rows[0];
@@ -253,7 +257,9 @@ router.get('/api/runs/:id', async (c) => {
   const id = c.req.param('id');
   
   const runs = await sql`
-    SELECT * FROM runs WHERE id = ${id}
+    SELECT * FROM runs
+     WHERE id = ${id}
+       AND optimization_mode IN ('eval', 'pa')
   `;
   
   if (runs.length === 0) {
@@ -327,6 +333,7 @@ router.get('/api/regimes/current', async (c) => {
     FROM runs r
     JOIN regimes reg ON reg.id = r.regime_id
     WHERE r.regime_id IS NOT NULL
+      AND r.optimization_mode IN ('eval', 'pa')
     ORDER BY r.instrument_id, r.run_timestamp DESC
   `;
 
@@ -489,6 +496,7 @@ router.get('/api/stats/enhanced', async (c) => {
         WITH total AS (
           SELECT COUNT(*) as cnt FROM runs
           WHERE optimization_score IS NOT NULL
+            AND optimization_mode IN ('eval', 'pa')
             AND run_timestamp >= ${V5_RESET}::timestamp
             AND run_timestamp > NOW() - INTERVAL '30 days'
         )
@@ -498,6 +506,7 @@ router.get('/api/stats/enhanced', async (c) => {
           ROUND((count(*) * 100.0 / NULLIF(t.cnt, 0))::numeric, 1) as percentage
         FROM runs, total t
         WHERE optimization_score IS NOT NULL
+          AND optimization_mode IN ('eval', 'pa')
           AND run_timestamp >= ${V5_RESET}::timestamp
           AND run_timestamp > NOW() - INTERVAL '30 days'
         GROUP BY floor(LEAST(optimization_score, 100) / 10) * 10, t.cnt
@@ -513,6 +522,7 @@ router.get('/api/stats/enhanced', async (c) => {
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
+          AND r.optimization_mode IN ('eval', 'pa')
         ORDER BY COALESCE(r.optimization_score, r.apex_potential_score) DESC NULLS LAST
         LIMIT 5
       `,
@@ -582,6 +592,7 @@ router.get('/api/stats/enhanced', async (c) => {
         COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours')   AS runs_today
       FROM runs
       WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
+        AND optimization_mode IN ('eval', 'pa')
     `;
     const winners = await sql`
       SELECT COUNT(*) AS apex_winners
