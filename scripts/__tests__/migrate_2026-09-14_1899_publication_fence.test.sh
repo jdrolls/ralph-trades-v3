@@ -6,12 +6,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BASE="$ROOT/scripts/migrate_2026-09-14_1899_economic_epochs.sql"
 MIGRATION="$ROOT/scripts/migrate_2026-09-14_1899_publication_fence.sql"
 STAGING="$ROOT/scripts/migrate_2026-09-14_1899_publication_staging.sql"
-CANDIDATE="$ROOT/scripts/migrate_2026-09-14_1899_candidate_publication.sql"
+CANDIDATE="$ROOT/scripts/migrate_2026-09-14_1899_z_candidate_publication.sql"
 CONTAINER="ralph-1899-fence-test-$$"
 cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 [[ -f "$BASE" && -f "$MIGRATION" && -f "$STAGING" && -f "$CANDIDATE" ]] || { echo 'FAIL: migration missing' >&2; exit 1; }
+EXPECTED_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE")"
+ACTUAL_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE" | sort)"
+[[ "$ACTUAL_ORDER" == "$EXPECTED_ORDER" ]] || { echo 'FAIL: #1899 migrations are not lexically ordered' >&2; exit 1; }
 ! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$MIGRATION" \
   || { echo 'FAIL: migration writes a money-path account table' >&2; exit 1; }
 ! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$STAGING" \

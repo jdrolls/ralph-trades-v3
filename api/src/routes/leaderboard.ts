@@ -1161,7 +1161,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
     return c.json({
       candidates: [],
       pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false },
-      error: 'Corrected candidate publication is unavailable. Apply the #1899 four-migration sequence through migrate_2026-09-14_1899_candidate_publication.sql',
+      error: 'Corrected candidate publication is unavailable. Apply the #1899 four-migration sequence through migrate_2026-09-14_1899_z_candidate_publication.sql',
     }, 503);
   }
 });
