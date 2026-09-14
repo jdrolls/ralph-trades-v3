@@ -44,6 +44,7 @@ SCHEMA_VERSION = "inventory-cutover-v1"
 DEFAULT_WORKER = "scripts/firm_score_worker.py"
 ACTIVE_ASSIGNMENT_STATES = frozenset({"active", "eval", "eval_passed", "funded", "pa"})
 RAW_MODES = ("eval", "pa")
+RAW_UNRECONCILABLE_MODE = "unknown_or_legacy"
 CANONICAL_TRADING_DAY_SETS = {
     ("Mon", "Tue", "Wed", "Thu", "Fri"),
     ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri"),
@@ -168,6 +169,7 @@ def _normalized_assignment(row: Mapping[str, Any]) -> tuple[dict[str, Any], tupl
         "live_strategy_id": _assignment_value(
             row, assignment, "live_strategy_id", "strategy_id", "strategy_lineage_id"
         ),
+        "live_strategy_count": _assignment_value(row, assignment, "live_strategy_count"),
         "strategy_type_id": _assignment_value(row, assignment, "strategy_type_id"),
     }
     for name, value in fields.items():
@@ -192,6 +194,12 @@ def _normalized_assignment(row: Mapping[str, Any]) -> tuple[dict[str, Any], tupl
         issues.append("multiple_live_strategy_ids")
     if isinstance(fields["strategy_type_id"], (list, tuple, set)):
         issues.append("multiple_strategy_type_ids")
+    if fields["live_strategy_count"] is not None:
+        try:
+            if int(fields["live_strategy_count"]) != 1:
+                issues.append("multiple_or_missing_live_strategy_mapping")
+        except (TypeError, ValueError):
+            issues.append("invalid_live_strategy_count")
     if fields["is_enabled"] is not None and not isinstance(fields["is_enabled"], bool):
         issues.append("is_enabled_not_boolean")
     if fields["sim_account_active"] is not None and not isinstance(fields["sim_account_active"], bool):
@@ -212,20 +220,24 @@ def _assignment_key_identity(row: Mapping[str, Any], ambiguous_hint: str | None 
 
 
 def _row_key(row: Mapping[str, Any], *, ambiguous_hint: str | None = None) -> str:
-    winner = str(row.get("winner_id", "")).strip()
-    firm = str(row.get("firm", "")).strip()
+    winner = str(row.get("winner_id") or "").strip()
+    firm = str(row.get("firm") or "").strip()
     try:
         size = int(row.get("account_size"))
     except (TypeError, ValueError) as exc:
-        raise InventoryError("each row needs an integer account_size") from exc
+        if _is_active_assignment(row):
+            size = 0
+        else:
+            raise InventoryError("each row needs an integer account_size") from exc
+    if _is_active_assignment(row):
+        # Active prop rows are seat records even when their winner/live mapping
+        # is absent.  Placeholder fields are never sent to a worker and status
+        # validation below marks the row deferred.
+        base = f"{winner or '<unassigned>'}|{firm or '<unknown-firm>'}|{size if size > 0 else '<unknown-size>'}"
+        return f"{base}|seat:{sha256_json(_assignment_key_identity(row, ambiguous_hint))[:16]}"
     if not winner or not firm or size <= 0:
         raise InventoryError("each row needs winner_id, firm, and positive account_size")
     base = f"{winner}|{firm}|{size}"
-    if _is_active_assignment(row):
-        # Never collapse seats to winner|firm|size.  An incomplete assignment
-        # receives a stable opaque key and is deferred fail-closed by status
-        # validation; this preserves one record per supplied seat for review.
-        return f"{base}|seat:{sha256_json(_assignment_key_identity(row, ambiguous_hint))[:16]}"
     return base
 
 
@@ -240,10 +252,18 @@ def _priority(row: Mapping[str, Any]) -> tuple[int, str]:
 
 
 def _worker_args(row: Mapping[str, Any], target_epoch: str, worker: str) -> tuple[str, ...]:
-    args = [worker, "--run-mode", "backfill", "--firm", str(row["firm"]),
-            "--account-sizes", str(int(row["account_size"])),
+    try:
+        firm = str(row["firm"]).strip()
+        account_size = int(row["account_size"])
+        winner_id = str(row["winner_id"]).strip()
+    except (KeyError, TypeError, ValueError):
+        return ()
+    if not firm or not winner_id or account_size <= 0:
+        return ()
+    args = [worker, "--run-mode", "backfill", "--firm", firm,
+            "--account-sizes", str(account_size),
             "--target-epoch", target_epoch,
-            "--winner-id", str(row["winner_id"]),
+            "--winner-id", winner_id,
             "--include-honest-floor-failures"]
     if row.get("archived") or row.get("status") == "archived":
         args.append("--include-archived")
@@ -263,9 +283,14 @@ def normalize_rows(rows: Iterable[Mapping[str, Any]], target_epoch: str, worker:
             raise InventoryError("inventory rows must be objects")
         key = _row_key(raw, ambiguous_hint=str(index))
         priority, cohort = _priority(raw)
-        winner = str(raw["winner_id"]).strip()
-        firm = str(raw["firm"]).strip()
-        size = int(raw["account_size"])
+        winner = str(raw.get("winner_id") or "<unassigned>").strip()
+        firm = str(raw.get("firm") or "<unknown-firm>").strip()
+        try:
+            size = int(raw.get("account_size"))
+        except (TypeError, ValueError):
+            size = 0
+        if not _is_active_assignment(raw) and (not winner or not firm or size <= 0):
+            raise InventoryError("each row needs winner_id, firm, and positive account_size")
         strategy = _safe_identity(raw.get("strategy_identity", {}))
         assignment, assignment_issues = _normalized_assignment(raw) if _is_active_assignment(raw) else (
             _safe_identity(raw.get("assignment_identity", {})), ()
@@ -625,9 +650,44 @@ SELECT COUNT(*)::bigint AS row_count,
 FROM runs r
 WHERE r.optimization_mode = :mode
 """
+RAW_RUNS_UNRECONCILABLE_SQL = """
+SELECT COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', r.id::text, r.strategy_type_id::text,
+           r.instrument_id::text, r.parameter_hash::text, r.dataset_hash::text,
+           r.code_revision::text, r.optimization_mode::text)), '' ORDER BY r.id), '')) AS digest
+FROM runs r
+WHERE r.optimization_mode IS NULL OR r.optimization_mode NOT IN ('eval', 'pa')
+"""
+RUN_PROVENANCE_DIGEST_SQL = """
+SELECT COUNT(*)::bigint AS row_count,
+       md5(COALESCE(string_agg(md5(concat_ws('|', r.code_revision::text,
+           r.dataset_hash::text, md5(COALESCE(r.dataset_manifest::text, '')),
+           r.objective_identity::text, r.source_contract_policy::text,
+           r.fill_model_version::text, r.calendar_version::text, r.rule_version::text,
+           r.metric_version::text)), '' ORDER BY r.id), '')) AS digest
+FROM runs r
+WHERE r.optimization_mode = :mode
+"""
+RUN_PROVENANCE_DISTRIBUTION_SQL = """
+SELECT r.code_revision::text AS code_revision, r.dataset_hash::text AS dataset_hash,
+       r.objective_identity::text AS objective_identity,
+       r.source_contract_policy::text AS source_contract_policy,
+       r.fill_model_version::text AS fill_model_version,
+       r.calendar_version::text AS calendar_version,
+       r.rule_version::text AS rule_version,
+       r.metric_version::text AS metric_version, COUNT(*)::bigint AS row_count
+FROM runs r
+WHERE r.optimization_mode = :mode
+GROUP BY r.code_revision, r.dataset_hash, r.objective_identity,
+         r.source_contract_policy, r.fill_model_version, r.calendar_version,
+         r.rule_version, r.metric_version
+ORDER BY r.code_revision, r.dataset_hash, r.objective_identity
+"""
 ACTIVE_ASSIGNMENTS_SQL = """
-SELECT ls.id::text AS live_strategy_id, ls.winner_id::text AS winner_id,
-       pfa.firm::text AS firm, pfa.account_size::bigint AS account_size,
+SELECT ls.live_strategy_id::text AS live_strategy_id,
+       ls.live_strategy_count::int AS live_strategy_count,
+       pfa.winner_id::text AS winner_id, pfa.firm::text AS firm,
+       pfa.account_size::bigint AS account_size,
        ls.contract_size::numeric AS assigned_contract_size,
        ls.session_start::text AS session_start, ls.session_end::text AS session_end,
        ls.trading_days AS trading_days, ls.is_enabled AS is_enabled,
@@ -635,12 +695,22 @@ SELECT ls.id::text AS live_strategy_id, ls.winner_id::text AS winner_id,
        pfa.id::text AS prop_account_id, pfa.winner_id::text AS prop_winner_id,
        w.strategy_type_id::text AS strategy_type_id,
        pfa.status::text AS prop_status
-FROM live_strategies ls
-JOIN sim_accounts sa ON sa.id = ls.sim_account_id
-JOIN winners w ON w.id = ls.winner_id
-LEFT JOIN prop_farm_accounts pfa ON pfa.sim_account_id = sa.id AND pfa.winner_id = ls.winner_id
-WHERE ls.is_enabled IS TRUE AND sa.is_active IS TRUE
-ORDER BY ls.id, pfa.id
+FROM prop_farm_accounts pfa
+LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+LEFT JOIN LATERAL (
+    SELECT MIN(ls0.id) AS live_strategy_id, COUNT(ls0.id) AS live_strategy_count,
+           BOOL_OR(ls0.is_enabled) AS is_enabled,
+           MAX(ls0.contract_size) AS contract_size,
+           MIN(ls0.session_start)::text AS session_start,
+           MAX(ls0.session_end)::text AS session_end,
+           MIN(ls0.trading_days) AS trading_days
+    FROM live_strategies ls0
+    WHERE ls0.sim_account_id = pfa.sim_account_id
+      AND ls0.winner_id = pfa.winner_id
+) ls ON TRUE
+LEFT JOIN winners w ON w.id = pfa.winner_id
+WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded')
+ORDER BY pfa.id
 """
 PRIORITIZED_WINNERS_SQL = """
 SELECT w.id::text AS winner_id, w.strategy_type_id::text AS strategy_type_id,
@@ -731,6 +801,16 @@ def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
     active_result = _db_rows(_db_execute(db, ACTIVE_ASSIGNMENTS_SQL))
     winner_result = _db_rows(_db_execute(db, PRIORITIZED_WINNERS_SQL))
     raw_by_mode = {mode: _aggregate(db, RAW_RUNS_DIGEST_SQL, {"mode": mode}) for mode in RAW_MODES}
+    raw_unreconcilable = _aggregate(db, RAW_RUNS_UNRECONCILABLE_SQL)
+    provenance_by_mode = {
+        mode: _aggregate(db, RUN_PROVENANCE_DIGEST_SQL, {"mode": mode}) for mode in RAW_MODES
+    }
+    provenance_distribution = {
+        mode: [_safe_identity(row) for row in _db_rows(
+            _db_execute(db, RUN_PROVENANCE_DISTRIBUTION_SQL, {"mode": mode})
+        )]
+        for mode in RAW_MODES
+    }
     bandit = {mode: _aggregate(db, BANDIT_SNAPSHOT_SQL, {"mode": mode}) for mode in RAW_MODES}
     optimizer = {mode: _aggregate(db, OPTIMIZER_SNAPSHOT_SQL, {"mode": mode}) for mode in RAW_MODES}
     winners = _aggregate(db, WINNERS_POPULATION_SQL)
@@ -744,8 +824,8 @@ def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
     winner_public = [_safe_identity(row) for row in winner_result]
     for value in (active_public, winner_public):
         _require_public(value)
-    raw_count = sum(item["row_count"] for item in raw_by_mode.values())
-    raw_digest = sha256_json(raw_by_mode)
+    raw_count = sum(item["row_count"] for item in raw_by_mode.values()) + raw_unreconcilable["row_count"]
+    raw_digest = sha256_json({"reconstructible": raw_by_mode, "unreconcilable": raw_unreconcilable})
     learning = {"bandit_weights": bandit, "optimizer_state": optimizer}
     return {
         "schema_version": SCHEMA_VERSION + "-db-capture",
@@ -759,13 +839,84 @@ def capture_database(db: Any, target_epoch: str) -> dict[str, Any]:
                                      "digest": sha256_json(winner_public)},
             "winners": winners,
             "winner_cohorts": winner_cohorts,
-            "raw_trials": {"row_count": raw_count, "digest": raw_digest, "by_mode": raw_by_mode},
+            "raw_trials": {"row_count": raw_count, "digest": raw_digest, "by_mode": {
+                **raw_by_mode, RAW_UNRECONCILABLE_MODE: raw_unreconcilable,
+            }},
             "winner_firm_scores": scores,
         },
         "learning_snapshots": learning,
-        "source_hashes": {"snapshot_id": sha256_json(snapshot_id), "winner_population": winners["digest"]},
-        "config_hashes": {"capture_sql": sha256_json({"raw": RAW_RUNS_DIGEST_SQL, "active": ACTIVE_ASSIGNMENTS_SQL})},
-        "data_hashes": {"raw_trials": raw_digest, "scores": scores["digest"]},
+        "source_hashes": {"run_provenance": provenance_distribution,
+                          "run_provenance_digest": provenance_by_mode,
+                          "winner_population": winners["digest"]},
+        "config_hashes": {"run_provenance": sha256_json(provenance_distribution),
+                           "capture_sql": sha256_json({"raw": RAW_RUNS_DIGEST_SQL, "active": ACTIVE_ASSIGNMENTS_SQL})},
+        "data_hashes": {"raw_trials": raw_digest, "scores": scores["digest"],
+                        "snapshot_id": sha256_json(snapshot_id)},
+    }
+
+
+def _manifest_source_identity(manifest: Mapping[str, Any]) -> dict[str, str]:
+    source = manifest.get("source_hashes")
+    if not isinstance(source, Mapping):
+        raise InventoryError("manifest source_hashes are required for DB activation")
+    aliases = {
+        "source_revision": ("source_revision", "revision", "code_revision"),
+        "source_snapshot_id": ("source_snapshot_id", "snapshot_id"),
+        "source_snapshot_hash": ("source_snapshot_hash", "snapshot_hash", "data_hash"),
+    }
+    identity: dict[str, str] = {}
+    for canonical, names in aliases.items():
+        value = next((source.get(name) for name in names if source.get(name)), None)
+        if not isinstance(value, str) or not value.strip():
+            raise InventoryError(f"manifest source_hashes missing {canonical}")
+        identity[canonical] = value.strip()
+    return identity
+
+
+def activate_database(
+    db: Any, manifest: Mapping[str, Any], checkpoint: Mapping[str, Any] | None,
+    *, epoch_key: str, actor: str = "inventory-cutover", reason: str | None = None,
+) -> dict[str, Any]:
+    """Atomically activate a prepared epoch after manifest/DB identity matching."""
+    summary = verify_activation(manifest, checkpoint)
+    target_epoch = str(manifest["target_epoch"])
+    validate_epoch(epoch_key)
+    if epoch_key != target_epoch:
+        raise InventoryError("DB epoch key must equal the manifest target epoch")
+    source = _manifest_source_identity(manifest)
+    rows = _db_rows(_db_execute(db, """
+        SELECT id, epoch_key, objective_identity, source_revision,
+               source_snapshot_id, source_snapshot_hash, state
+        FROM economic_model_epoch_current_state
+        WHERE epoch_key = :epoch_key
+    """, {"epoch_key": epoch_key}))
+    if len(rows) != 1:
+        raise InventoryError(f"expected exactly one prepared DB epoch for {epoch_key}")
+    epoch = rows[0]
+    if epoch.get("state") != "prepared":
+        raise InventoryError(f"DB epoch {epoch_key} is not prepared")
+    for field in ("source_revision", "source_snapshot_id", "source_snapshot_hash"):
+        if str(epoch.get(field) or "") != source[field]:
+            raise InventoryError(f"DB epoch {epoch_key} {field} does not match manifest")
+    activated_rows = _db_rows(_db_execute(db, """
+        SELECT public.ralph_activate_economic_model_epoch(
+            :epoch_id, :actor, :reason
+        ) AS epoch_id
+    """, {"epoch_id": epoch["id"], "actor": actor, "reason": reason}))
+    state_rows = _db_rows(_db_execute(db, """
+        SELECT id, epoch_key, state, source_revision,
+               source_snapshot_id, source_snapshot_hash
+        FROM economic_model_epoch_current_state
+        WHERE id = :epoch_id
+    """, {"epoch_id": epoch["id"]}))
+    if len(state_rows) != 1 or state_rows[0].get("state") != "activated":
+        raise InventoryError("DB epoch activation did not produce activated state")
+    return {
+        "summary": summary,
+        "db_activation": {
+            "epoch_id": activated_rows[0].get("epoch_id") if activated_rows else epoch["id"],
+            **_safe_identity(state_rows[0]),
+        },
     }
 
 
@@ -807,6 +958,13 @@ def _parser() -> argparse.ArgumentParser:
     activate.add_argument("--manifest", type=Path, required=True)
     activate.add_argument("--checkpoint", type=Path)
     activate.add_argument("--receipt", type=Path)
+    activate.add_argument("--activate-db", action="store_true",
+                          help="atomically activate a matching prepared DB epoch")
+    activate.add_argument("--dsn-env", default="RALPH_DATABASE_URL",
+                          help="environment variable containing the DB URL")
+    activate.add_argument("--epoch-key", help="prepared epoch key (must equal manifest target epoch)")
+    activate.add_argument("--actor", default="inventory-cutover")
+    activate.add_argument("--reason")
     report = sub.add_parser("report", help="pair old/new same-window and fresh-window results")
     report.add_argument("--manifest", type=Path, required=True)
     report.add_argument("--old-results", type=Path, required=True)
@@ -902,6 +1060,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary = verify_activation(manifest, checkpoint)
         receipt = {"manifest_hash": manifest["manifest_hash"], "target_epoch": manifest["target_epoch"],
                    "activated_at": datetime.now(timezone.utc).isoformat(), "summary": summary}
+        if args.activate_db:
+            if not args.epoch_key:
+                raise InventoryError("--activate-db requires --epoch-key")
+            dsn = os.environ.get(args.dsn_env)
+            if not dsn:
+                raise InventoryError(f"database URL environment variable {args.dsn_env} is not set")
+            try:
+                from sqlalchemy import create_engine  # type: ignore
+            except ImportError as exc:
+                raise InventoryError("--activate-db requires SQLAlchemy in the runtime environment") from exc
+            engine = create_engine(dsn)
+            try:
+                # The SQL function takes the advisory lock and retires any
+                # prior active epoch in the same transaction as activation.
+                with engine.begin() as db:
+                    receipt["activation"] = activate_database(
+                        db, manifest, checkpoint, epoch_key=args.epoch_key,
+                        actor=args.actor, reason=args.reason,
+                    )
+            finally:
+                engine.dispose()
         print(json.dumps(receipt, indent=2, sort_keys=True))
         if args.receipt:
             _write_json(args.receipt, receipt)

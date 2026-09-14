@@ -236,12 +236,17 @@ class InventoryCutoverTests(unittest.TestCase):
                 self.calls.append((sql, dict(params)))
                 if "txid_current_snapshot" in sql:
                     return Result([{"snapshot_id": "1:2:"}])
-                if "FROM live_strategies" in sql:
-                    return Result([{"live_strategy_id": "7", "winner_id": "w1"}])
+                if "FROM prop_farm_accounts" in sql:
+                    return Result([{"prop_account_id": "9", "winner_id": None, "firm": "apex",
+                                     "account_size": 50000, "active_assignment": True}])
                 if "FROM winners w" in sql and "COUNT(*)" not in sql:
                     return Result([{"winner_id": "w1", "status": "discovered"}])
+                if "FROM runs" in sql and "GROUP BY r.code_revision" in sql:
+                    return Result([{"code_revision": "rev", "dataset_hash": "data",
+                                     "objective_identity": "obj", "row_count": 5}])
                 if "FROM runs" in sql:
-                    return Result([{"row_count": 5, "digest": "run-digest-" + str(params["mode"])}])
+                    return Result([{"row_count": 201000 if "IS NULL" in sql else 5,
+                                     "digest": "run-digest-" + str(params.get("mode", "unknown"))}])
                 if "FROM bandit_weights" in sql or "FROM optimizer_state" in sql:
                     return Result([{"row_count": 1, "digest": "learning-" + str(params["mode"])}])
                 if "FROM winner_firm_scores" in sql:
@@ -258,12 +263,50 @@ class InventoryCutoverTests(unittest.TestCase):
         db = DB()
         capture = inventory.capture_database(db, "cash-v2")
         self.assertEqual(capture["transaction"]["isolation"], "repeatable_read")
-        self.assertEqual(capture["populations"]["raw_trials"]["row_count"], 10)
+        self.assertEqual(capture["populations"]["active_assignments"]["row_count"], 1)
+        seat = capture["populations"]["active_assignments"]["rows"][0]
+        seat_manifest = inventory.build_manifest({"rows": [seat]}, "cash-v2")
+        seat_key = seat_manifest["candidates"][0]["key"]
+        self.assertEqual(seat_manifest["coverage"][seat_key]["status"], "deferred")
+        self.assertEqual(capture["populations"]["raw_trials"]["row_count"], 201010)
+        unknown_calls = [(sql, params) for sql, params in db.calls
+                         if "FROM runs" in sql and "IS NULL" in sql]
+        self.assertEqual(len(unknown_calls), 1)
+        self.assertIn("NOT IN ('eval', 'pa')", unknown_calls[0][0])
         self.assertEqual(set(capture["populations"]["winner_cohorts"]), {"archived", "nonarchived"})
         self.assertNotIn("rows", capture["populations"]["raw_trials"])
-        run_calls = [(sql, params) for sql, params in db.calls if "FROM runs" in sql]
+        run_calls = [(sql, params) for sql, params in db.calls
+                     if "FROM runs" in sql and "optimization_mode = :mode" in sql]
         self.assertEqual({params["mode"] for _, params in run_calls}, {"eval", "pa"})
         self.assertTrue(all("optimization_mode =" in sql for sql, _ in run_calls))
+
+    def test_optional_db_activation_matches_prepared_epoch_and_records_state(self):
+        manifest = inventory.build_manifest({"source_hashes": {
+            "source_revision": "rev-1", "source_snapshot_id": "snap-1",
+            "source_snapshot_hash": "hash-1",
+        }, "rows": [row("w1")]}, "cash-v2")
+
+        class Result:
+            def __init__(self, rows): self.rows = rows
+            def mappings(self): return self
+            def all(self): return self.rows
+
+        class DB:
+            def execute(self, statement, params):
+                sql = str(statement)
+                if "ralph_activate_economic_model_epoch" in sql:
+                    return Result([{"epoch_id": 11}])
+                if "WHERE epoch_key" in sql:
+                    return Result([{"id": 11, "epoch_key": "cash-v2", "objective_identity": "obj",
+                                     "source_revision": "rev-1", "source_snapshot_id": "snap-1",
+                                     "source_snapshot_hash": "hash-1", "state": "prepared"}])
+                return Result([{"id": 11, "epoch_key": "cash-v2", "state": "activated",
+                                 "source_revision": "rev-1", "source_snapshot_id": "snap-1",
+                                 "source_snapshot_hash": "hash-1"}])
+
+        receipt = inventory.activate_database(DB(), manifest, None, epoch_key="cash-v2")
+        self.assertEqual(receipt["db_activation"]["epoch_id"], 11)
+        self.assertEqual(receipt["db_activation"]["state"], "activated")
 
 
 if __name__ == "__main__":

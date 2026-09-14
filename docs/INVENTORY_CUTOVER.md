@@ -71,6 +71,23 @@ python scripts/inventory_cutover.py activate \
   --receipt inventory-activation.json
 ```
 
+Once the prepared epoch has been independently reviewed, the optional database
+integration verifies that its source revision/snapshot identity exactly matches
+the manifest and calls the migration's atomic activation function. It is never
+implicit:
+
+```bash
+RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py activate \
+  --manifest inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json \
+  --activate-db --epoch-key firm-score-corrected-economics-v1 \
+  --receipt inventory-activation.json
+```
+
+The resulting receipt includes the activated DB epoch state. The function's
+transaction retires any prior active epoch and is rolled back if the post-call
+state is not `activated`; this command does not publish account assignments.
+
 For a bounded, read-only database population fence, use a repeatable-read
 connection. The URL is read only from the named environment variable and is
 never serialized:
@@ -81,10 +98,15 @@ RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py capture-d
   --output inventory-db-capture.json
 ```
 
-`capture-db` records active/prioritized rows by identity, but records raw runs,
-learning state, and score populations as deterministic counts/digests. Every
-`runs` query is explicitly filtered by `eval` or `pa`; no raw million-row JSON is
-materialized. It never commits a transaction.
+`capture-db` drives the active-seat population from active
+`prop_farm_accounts` (including eval/PA-active states), then left-joins sim,
+live, and winner records. An unassigned prop account or missing live mapping is
+retained as one explicit deferred seat. It records prioritized rows by identity,
+but records raw runs, learning state, and score populations as deterministic
+counts/digests. Every reconstructible `runs` query is explicitly filtered by
+`eval` or `pa`; NULL/unknown legacy modes are recorded separately as an
+unreconstructible count/digest. No raw million-row JSON is materialized. It
+never commits a transaction.
 
 After old and corrected workers produce result references, generate the paired
 same-window and fresh-window attribution denominator:
