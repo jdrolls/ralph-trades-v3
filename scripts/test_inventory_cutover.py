@@ -245,6 +245,9 @@ class InventoryCutoverTests(unittest.TestCase):
         self.assertEqual(report["by_cohort"]["nonarchived"]["denominator"], 1)
 
     def test_capture_is_repeatable_read_mode_filtered_and_does_not_expand_raw_rows(self):
+        self.assertIn("w.edge_status = 'edge_validated'", inventory.PRIORITIZED_WINNERS_SQL)
+        self.assertIn("fs.account_size", inventory.PRIORITIZED_WINNERS_SQL)
+        self.assertIn("r.optimization_mode = w.winner_mode", inventory.PRIORITIZED_WINNERS_SQL)
         class Result:
             def __init__(self, rows):
                 self.rows = rows

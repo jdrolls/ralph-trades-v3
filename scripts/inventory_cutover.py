@@ -338,8 +338,16 @@ def normalize_rows(rows: Iterable[Mapping[str, Any]], target_epoch: str, worker:
             "edge_status": raw.get("edge_status"),
             "edge_reason": raw.get("edge_reason"),
             "source_run_id": raw.get("source_run_id"),
+            "source_optimization_mode": raw.get("source_optimization_mode"),
+            "source_code_revision": raw.get("source_code_revision"),
+            "source_dataset_hash": raw.get("source_dataset_hash"),
+            "source_objective_identity": raw.get("source_objective_identity"),
             "source_data_start": raw.get("source_data_start"),
             "source_data_end": raw.get("source_data_end"),
+            "existing_scored_at": raw.get("existing_scored_at"),
+            "existing_score_data_end": raw.get("existing_score_data_end"),
+            "existing_score_error": raw.get("existing_score_error"),
+            "existing_publication_status": raw.get("existing_publication_status"),
             "artifact_hash": raw.get("artifact_hash"),
             "score_epoch": raw.get("score_epoch"),
             "score_version": raw.get("score_version"),
@@ -858,6 +866,14 @@ SELECT ls.live_strategy_id::text AS live_strategy_id,
        r.metric_version::text AS metric_version,
        r.evaluated_start::text AS source_data_start,
        r.evaluated_end::text AS source_data_end,
+       wfs.score_version::int AS score_version,
+       wfs.scored_at::text AS existing_scored_at,
+       wfs.data_end_timestamp::text AS existing_score_data_end,
+       wfs.error_message::text AS existing_score_error,
+       wfs.economic_publication_status::text AS existing_publication_status,
+       we.evaluation_key::text AS economic_evaluation_key,
+       we.source_snapshot_hash::text AS source_snapshot_hash,
+       we.source_revision::text AS source_revision,
        pfa.status::text AS prop_status
 FROM prop_farm_accounts pfa
 LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
@@ -873,20 +889,61 @@ LEFT JOIN LATERAL (
       AND ls0.winner_id = pfa.winner_id
 ) ls ON TRUE
 LEFT JOIN winners w ON w.id = pfa.winner_id
-LEFT JOIN runs r ON r.id = w.run_id
+LEFT JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+LEFT JOIN winner_firm_scores wfs
+  ON wfs.winner_id = pfa.winner_id
+ AND wfs.firm = pfa.firm
+ AND wfs.account_size = pfa.account_size
+LEFT JOIN winner_economic_evaluations we ON we.id = wfs.economic_evaluation_id
 WHERE pfa.status IN ('eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded')
 ORDER BY pfa.id
 """
 PRIORITIZED_WINNERS_SQL = """
-SELECT w.id::text AS winner_id, w.strategy_type_id::text AS strategy_type_id,
+SELECT w.id::text AS winner_id, fs.firm::text AS firm,
+       fs.account_size::bigint AS account_size,
+       w.strategy_type_id::text AS strategy_type_id,
        w.instrument_id::text AS instrument_id, w.run_id::text AS source_run_id,
+       w.parameters AS strategy_parameters,
        md5(COALESCE(w.parameters::text, '')) AS parameters_hash,
        w.status::text AS status, w.winner_mode::text AS winner_mode,
        w.live_enabled AS live_enabled, w.created_at::text AS created_at,
+       r.optimization_mode::text AS source_optimization_mode,
+       r.code_revision::text AS source_code_revision,
+       r.dataset_hash::text AS source_dataset_hash,
+       r.objective_identity::text AS source_objective_identity,
+       r.source_contract_policy::text AS source_contract_policy,
+       r.fill_model_version::text AS fill_model_version,
+       r.calendar_version::text AS calendar_version,
+       r.rule_version::text AS rule_version,
+       r.metric_version::text AS metric_version,
+       r.evaluated_start::text AS source_data_start,
+       r.evaluated_end::text AS source_data_end,
+       wfs.score_version::int AS score_version,
+       wfs.scored_at::text AS existing_scored_at,
+       wfs.data_end_timestamp::text AS existing_score_data_end,
+       wfs.error_message::text AS existing_score_error,
+       wfs.economic_publication_status::text AS existing_publication_status,
+       we.evaluation_key::text AS economic_evaluation_key,
+       we.source_snapshot_hash::text AS source_snapshot_hash,
+       we.source_revision::text AS source_revision,
        TRUE AS shortlist
 FROM winners w
-WHERE w.status <> 'archived' OR w.live_enabled IS TRUE
-ORDER BY w.id
+LEFT JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+CROSS JOIN (
+    SELECT s.firm::text AS firm, s.account_size::bigint AS account_size
+      FROM winner_firm_scores s
+     WHERE NULLIF(BTRIM(s.firm), '') IS NOT NULL AND s.account_size > 0
+     GROUP BY s.firm, s.account_size
+    UNION SELECT 'apex'::text, 50000::bigint
+    UNION SELECT 'apex'::text, 100000::bigint
+) fs
+LEFT JOIN winner_firm_scores wfs
+  ON wfs.winner_id = w.id AND wfs.firm = fs.firm
+ AND wfs.account_size = fs.account_size
+LEFT JOIN winner_economic_evaluations we ON we.id = wfs.economic_evaluation_id
+WHERE (w.edge_status = 'edge_validated' OR w.live_enabled IS TRUE)
+  AND w.winner_mode IN ('eval', 'pa')
+ORDER BY w.id, fs.firm, fs.account_size
 """
 WINNERS_POPULATION_SQL = """
 SELECT COUNT(*)::bigint AS row_count,

@@ -159,7 +159,11 @@ cannot enter the manifest denominator.
 `prop_farm_accounts` (including eval/PA-active states), then left-joins sim,
 live, and winner records. An unassigned prop account or missing live mapping is
 retained as one explicit deferred seat. It records prioritized rows by identity,
-but records raw runs, learning state, and score populations as deterministic
+crossed with the firm/size combinations already present in the score inventory
+(plus Apex 50K/100K), so every emitted shortlist row has executable worker
+arguments. The remaining nonarchived/archive winner cohorts are retained as
+count/digest denominators for the post-activation tail. Raw runs, learning state,
+and score populations are recorded as deterministic
 counts/digests. Every reconstructible `runs` query is explicitly filtered by
 `eval` or `pa`; NULL/unknown legacy modes are recorded separately as an
 unreconstructible count/digest. No raw million-row JSON is materialized. It
