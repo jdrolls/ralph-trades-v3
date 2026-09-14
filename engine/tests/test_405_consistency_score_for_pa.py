@@ -1,13 +1,21 @@
 """Regression tests for issue #405 consistency-aware PA scoring."""
 
 from dataclasses import replace
+import json
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from src.core.apex import score_for_pa
-from src.core.firm_configs import ALL_FIRM_CONFIGS, run_pa_sim_firm
+from src.core.firm_configs import (
+    ALL_FIRM_CONFIGS,
+    CURRENT_SCORE_VERSION,
+    FIRM_SIMULATION_CONTRACT_VERSION,
+    firm_simulation_contract,
+    pa_lifecycle_contract_for_firm,
+    run_pa_sim_firm,
+)
 
 
 def _synthetic_winning_trades(daily_profit: float, huge_day_profit: float = 0.0):
@@ -83,10 +91,31 @@ def test_firm_threshold_parameterizes_score():
     )
     no_rule_cfg = replace(bulenox_cfg, pa_consistency_threshold=0.0)
 
-    bulenox_result = run_pa_sim_firm(df, "SI", bulenox_cfg, strategy_contracts=1.0)
+    lifecycle_contract, error = pa_lifecycle_contract_for_firm(
+        bulenox_cfg,
+        product="master",
+        plan="legacy-eod",
+        rules_effective_date="2026-09-14",
+    )
+    assert error is None
+    assert lifecycle_contract is not None
+    bulenox_result = run_pa_sim_firm(
+        df, "SI", bulenox_cfg, strategy_contracts=1.0,
+        lifecycle_contract=lifecycle_contract,
+        lifecycle_strategy_identity="synthetic-winner-v1",
+    )
     no_rule_result = run_pa_sim_firm(df, "SI", no_rule_cfg, strategy_contracts=1.0)
 
     assert bulenox_result["consistency_violation_rate"] > 0
+    assert bulenox_result["cash_lifecycle"]["supported"] is True
+    assert bulenox_result["cash_lifecycle"]["rule_version"].startswith(
+        "bulenox-legacy-master"
+    )
+    assert bulenox_result["cash_lifecycle_starts"]
+    assert bulenox_result["cash_lifecycle_starts"][0]["ledger"]
+    assert bulenox_result["pa_economic_score"] == pytest.approx(
+        bulenox_result["cash_lifecycle"]["mean_net_cash"]
+    )
     assert no_rule_result["consistency_violation_rate"] == 0
     assert score_for_pa(_score_input(bulenox_result)) < score_for_pa(
         _score_input(no_rule_result)
@@ -110,3 +139,61 @@ def test_qualifying_day_gate():
     assert result["avg_payout_cycles"] == 0
     assert result["avg_total_extracted"] == 0
     assert score_for_pa(_score_input(result)) == 0
+
+
+def test_cash_contract_requires_identity_and_serializes_without_guessing():
+    bulenox_cfg = ALL_FIRM_CONFIGS["bulenox"][50000]
+    unknown, error = pa_lifecycle_contract_for_firm(bulenox_cfg)
+    assert unknown is None
+    assert "firm name plus account size is ambiguous" in error
+
+    lifecycle_contract, error = pa_lifecycle_contract_for_firm(
+        bulenox_cfg,
+        product="master",
+        plan="legacy-eod",
+        rules_effective_date="2026-09-14",
+    )
+    assert error is None
+    assert lifecycle_contract is not None
+    assert lifecycle_contract.payout.reserve_balance == pytest.approx(52_600.0)
+    assert lifecycle_contract.locked_floor_balance == pytest.approx(50_100.0)
+
+    payload = firm_simulation_contract(
+        bulenox_cfg, lifecycle_contract=lifecycle_contract
+    )
+    restored = json.loads(json.dumps(payload))
+    assert restored["cash_lifecycle"]["supported"] is True
+    assert restored["cash_lifecycle"]["payout"]["denied_ordinals"] == []
+    # #1898 is shadow evidence only; #1899 owns the persisted score cutover.
+    assert CURRENT_SCORE_VERSION == 8
+    assert restored["simulation_contract_version"] == FIRM_SIMULATION_CONTRACT_VERSION
+    assert FIRM_SIMULATION_CONTRACT_VERSION == "firm-simulation-v1"
+
+
+def test_cash_contract_fails_closed_for_wrong_firm_or_account_bundle():
+    bulenox_cfg = ALL_FIRM_CONFIGS["bulenox"][50000]
+    tradeify_cfg = ALL_FIRM_CONFIGS["tradeify"][50000]
+    lifecycle_contract, error = pa_lifecycle_contract_for_firm(
+        bulenox_cfg,
+        product="master",
+        plan="legacy-eod",
+        rules_effective_date="2026-09-14",
+    )
+    assert error is None
+    assert lifecycle_contract is not None
+
+    payload = firm_simulation_contract(
+        tradeify_cfg, lifecycle_contract=lifecycle_contract
+    )
+    assert payload["cash_lifecycle"]["supported"] is False
+    assert "unsupported lifecycle rules" in payload["cash_lifecycle"]["unsupported_reason"]
+
+    result = run_pa_sim_firm(
+        _synthetic_winning_trades(120.0),
+        "SI",
+        tradeify_cfg,
+        lifecycle_contract=lifecycle_contract,
+        lifecycle_strategy_identity="synthetic-winner-v1",
+    )
+    assert result["cash_lifecycle"]["supported"] is False
+    assert result["pa_economic_score"] is None

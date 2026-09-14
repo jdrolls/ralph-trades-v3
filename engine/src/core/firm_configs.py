@@ -22,7 +22,7 @@ Architecture:
 
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
-from typing import Optional
+from typing import Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -37,6 +37,8 @@ from src.core.apex import (
     run_pa_sim_batch,
     run_equity_path_eval_batch,
     run_equity_path_pa_batch,
+    run_pa_cash_lifecycle_batch,
+    _unsupported_pa_cash_metrics,
     _equity_paths_for_simulation,
     _transaction_costs_for_eval,
     scale_trades_for_contract_size,
@@ -44,7 +46,9 @@ from src.core.apex import (
     score_for_eval,
     score_for_pa,
     ApexPhaseSimulator,
+    LEGACY_PA_PROXY_VERSION,
 )
+from src.core.pa_lifecycle import PALifecycleContract, PayoutRule, SplitTier, economic_score
 from src.core.news_exposure import compute_news_exposure
 from src.backtest.signal_align import align_signals_to_1m
 from src.backtest.execution_profile import build_instrument_backtest_config
@@ -63,11 +67,32 @@ from src.utils.trading_calendar import (
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
 CURRENT_SCORE_VERSION = 8
+# The persisted score contract remains v1 until #1899 migrates its producers.
+# The independently versioned nested cash lifecycle is shadow-only here.
 FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v1"
 
 
-def firm_simulation_contract(firm_config: "FirmConfig") -> dict:
+def firm_simulation_contract(
+    firm_config: "FirmConfig",
+    strategy_contracts: float = 1.0,
+    lifecycle_contract: Optional[PALifecycleContract] = None,
+) -> dict:
     """Return the versioned rule contract persisted with a firm score."""
+    lifecycle_error = (
+        "product, plan and effective rule identity were not supplied"
+        if lifecycle_contract is None else None
+    )
+    lifecycle_payload = None
+    if lifecycle_contract is not None:
+        lifecycle_error = _lifecycle_contract_compatibility_error(
+            firm_config, strategy_contracts, lifecycle_contract
+        )
+        if lifecycle_error is None:
+            lifecycle_payload = asdict(lifecycle_contract)
+            # ``frozenset`` is useful in the pure contract but not JSON-serializable.
+            lifecycle_payload["payout"]["denied_ordinals"] = sorted(
+                lifecycle_contract.payout.denied_ordinals
+            )
     return {
         "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
         "session_calendar": trading_session_contract(firm_config.session_calendar_id),
@@ -83,6 +108,11 @@ def firm_simulation_contract(firm_config: "FirmConfig") -> dict:
             "identity": "trading_session_id",
             "minimum_profit": float(firm_config.payout_min_day_profit),
         },
+        "cash_lifecycle": (
+            {"supported": True, **lifecycle_payload}
+            if lifecycle_payload is not None
+            else {"supported": False, "unsupported_reason": lifecycle_error}
+        ),
     }
 
 
@@ -626,6 +656,140 @@ APEX_ACCOUNTS = {
 }
 
 
+def pa_lifecycle_contract_for_firm(
+    firm_config: FirmConfig,
+    strategy_contracts: float = 1.0,
+    *,
+    product: Optional[str] = None,
+    plan: Optional[str] = None,
+    rules_effective_date: Optional[str] = None,
+) -> tuple[Optional[PALifecycleContract], Optional[str]]:
+    """Resolve only product/rule bundles supported by current evidence.
+
+    A firm name plus account size is not universally sufficient.  The existing
+    dictionaries identify Tradeify Select Flex and the operator-verified
+    Bulenox Master products, so those can be modeled.  Other historical firm
+    rows remain explicit ``unsupported`` results until their plan/effective
+    agreement is represented; they must not become zero-dollar evidence.
+    """
+    if not product or not plan or not rules_effective_date:
+        return None, (
+            "product, plan and effective rule identity are required; "
+            "firm name plus account size is ambiguous"
+        )
+
+    size = int(firm_config.account_size)
+    effective_contracts = max(float(strategy_contracts), 0.1)
+    maximum_ratio = min(1.0, firm_config.pa_max_contracts / effective_contracts)
+    starting_ratio = min(maximum_ratio, firm_config.pa_scaling_start_contracts / effective_contracts)
+    lock_trigger = size + float(firm_config.trailing_drawdown) + 100.0
+    locked_floor = size + float(firm_config.lock_drawdown_after)
+
+    if (firm_config.firm_name == "tradeify" and size in {50000, 100000}
+            and product == "select" and plan == "flex-5-day-post-2026-09-01"
+            and rules_effective_date == "2026-09-01"):
+        # Select Flex rules effective for purchases after 2026-09-01.  This is
+        # intentionally a different identity from Select Daily or older Select.
+        minimum_day = {50000: 150.0, 100000: 200.0}[size]
+        payout_cap = {50000: 2500.0, 100000: 3500.0}[size]
+        return PALifecycleContract(
+            firm="tradeify", product="select", plan="flex-5-day-post-2026-09-01",
+            account_size=float(size), phase="funded", drawdown_mode="eod",
+            trailing_distance=float(firm_config.trailing_drawdown),
+            daily_loss_limit=0.0, maximum_contract_ratio=maximum_ratio,
+            starting_contract_ratio=starting_ratio,
+            scaling_trigger_balance=lock_trigger, lock_trigger_balance=lock_trigger,
+            locked_floor_balance=locked_floor, post_payout_floor_balance=locked_floor,
+            payout=PayoutRule(
+                qualifying_days=5, minimum_qualifying_profit=minimum_day,
+                consistency_threshold=None, consistency_equality="allowed",
+                minimum_gross=250.0, reserve_balance=locked_floor,
+                ordinal_caps=(payout_cap,), cap_after_schedule=payout_cap,
+                split_tiers=(SplitTier(None, 0.90),), request_fraction=0.50,
+                request_basis="total_profit", settlement_delay_days=2,
+                debit_timing="settlement",
+            ),
+            rule_version="tradeify-select-flex-2026-09-01-v1",
+            effective_date="2026-09-01",
+            session_calendar_id=firm_config.session_calendar_id,
+            evidence=(
+                "https://help.tradeify.co/en/articles/12853966-select-flex-and-select-daily-payout-policies",
+                "settlement-delay=2 is a labeled 24-48h immediate-approval scenario",
+            ),
+        ), None
+
+    if (firm_config.firm_name == "bulenox" and size in {50000, 100000}
+            and product == "master" and plan == "legacy-eod"
+            and rules_effective_date == "2026-09-14"):
+        # The public Master page establishes a distinct post-review activation;
+        # payout values below are the repository's operator-confirmed legacy
+        # Master agreement.  They are not applied to Momentum or future plans.
+        return PALifecycleContract(
+            firm="bulenox", product="master", plan="legacy-eod",
+            account_size=float(size), phase="funded", drawdown_mode="eod",
+            trailing_distance=float(firm_config.trailing_drawdown),
+            daily_loss_limit=float(firm_config.daily_loss_limit),
+            maximum_contract_ratio=maximum_ratio,
+            starting_contract_ratio=starting_ratio,
+            scaling_trigger_balance=lock_trigger, lock_trigger_balance=lock_trigger,
+            locked_floor_balance=locked_floor, post_payout_floor_balance=locked_floor,
+            payout=PayoutRule(
+                qualifying_days=int(firm_config.payout_qualifying_days),
+                minimum_qualifying_profit=float(firm_config.payout_min_day_profit),
+                consistency_threshold=float(firm_config.pa_consistency_threshold),
+                consistency_equality="allowed", minimum_gross=1000.0,
+                reserve_balance=lock_trigger,
+                ordinal_caps=(float(firm_config.payout_first_cap),) * 3,
+                cap_after_schedule=None,
+                split_tiers=(SplitTier(10000.0, 1.0), SplitTier(None, 0.90)),
+                request_fraction=1.0, request_basis="available_above_reserve",
+                request_cadence_days=7, settlement_delay_days=0,
+                debit_timing="request", request_weekdays=(2,),
+            ),
+            rule_version="bulenox-legacy-master-operator-2026-09-14-v1",
+            effective_date="2026-09-14",
+            session_calendar_id=firm_config.session_calendar_id,
+            evidence=(
+                "operator-confirmed legacy Master agreement; private identifiers excluded",
+                "https://bulenox.com/help-center/master",
+                "settlement-delay=0 is a labeled immediate/full-payment scenario",
+            ),
+        ), None
+
+    return None, (
+        f"unsupported lifecycle rules for firm={firm_config.firm_name!r}, "
+        f"size={size}, product={product!r}, plan={plan!r}, "
+        f"effective_date={rules_effective_date!r}"
+    )
+
+
+def _lifecycle_contract_compatibility_error(
+    firm_config: FirmConfig,
+    strategy_contracts: float,
+    lifecycle_contract: PALifecycleContract,
+) -> Optional[str]:
+    """Fail closed unless a supplied contract is the exact supported bundle."""
+    try:
+        lifecycle_contract.validate()
+    except (TypeError, ValueError) as error:
+        return f"invalid lifecycle contract: {error}"
+    resolved, error = pa_lifecycle_contract_for_firm(
+        firm_config,
+        strategy_contracts,
+        product=lifecycle_contract.product,
+        plan=lifecycle_contract.plan,
+        rules_effective_date=lifecycle_contract.effective_date,
+    )
+    if error is not None or resolved is None:
+        return error or "lifecycle contract is unsupported for this firm account"
+    if resolved != lifecycle_contract:
+        return (
+            "lifecycle contract does not match the supported firm/account/rule "
+            "bundle and strategy sizing"
+        )
+    return None
+
+
 # ==============================================================================
 # Pre-market rules — used by PreMarketCheck skill to catch firm-specific
 # rejections before market open. Apex is NOT in the firm-scoring system
@@ -972,6 +1136,8 @@ def run_pa_sim_firm(
     firm_config: FirmConfig,
     strategy_contracts: float = 1.0,
     lookback_days: int = 90,
+    lifecycle_contract: Optional[PALifecycleContract] = None,
+    lifecycle_strategy_identity: Optional[str] = None,
 ) -> dict:
     """Run PA simulation with firm-specific rules.
 
@@ -981,11 +1147,32 @@ def run_pa_sim_firm(
 
     Returns dict matching _run_pa_simulation output format.
     """
+    lifecycle_error = None
+    if lifecycle_contract is None:
+        lifecycle_error = (
+            "product, plan and effective rule contract were not supplied"
+        )
+    elif not lifecycle_strategy_identity:
+        lifecycle_error = "fixed strategy identity was not supplied"
+        lifecycle_contract = None
+    else:
+        lifecycle_error = _lifecycle_contract_compatibility_error(
+            firm_config, strategy_contracts, lifecycle_contract
+        )
+        if lifecycle_error is not None:
+            lifecycle_contract = None
+    unavailable_cash = _unsupported_pa_cash_metrics(
+        lifecycle_error or "cash lifecycle unavailable before validated trade input"
+    )
+
     if trades_df is None or trades_df.empty or len(trades_df) < 10:
         return {
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0,
+            "cash_lifecycle": unavailable_cash,
+            "cash_lifecycle_starts": (),
+            "pa_economic_score": None,
             **_horizon_result(0, lookback_days),
         }
 
@@ -1008,6 +1195,9 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0,
+            "cash_lifecycle": unavailable_cash,
+            "cash_lifecycle_starts": (),
+            "pa_economic_score": None,
             **_horizon_result(0, lookback_days),
         }
 
@@ -1017,6 +1207,9 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0,
+            "cash_lifecycle": unavailable_cash,
+            "cash_lifecycle_starts": (),
+            "pa_economic_score": None,
             **_horizon_result(0, lookback_days),
         }
 
@@ -1037,6 +1230,9 @@ def run_pa_sim_firm(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            "cash_lifecycle": _unsupported_pa_cash_metrics("unverified equity-path data"),
+            "cash_lifecycle_starts": (),
+            "pa_economic_score": None,
             **_horizon_result(censored_count, lookback_days),
         }
 
@@ -1096,12 +1292,37 @@ def run_pa_sim_firm(
     consistency_score = max(0, 20 * (1.0 - violation_rate))
     pa_score = survival_score + cycle_score + consistency_score
 
+    if lifecycle_contract is None:
+        cash_lifecycle = unavailable_cash
+        cash_lifecycle_starts = ()
+        pa_economic_score = None
+    else:
+        cash_lifecycle, cash_lifecycle_starts = run_pa_cash_lifecycle_batch(
+            profits_arr, dates_arr, mae_arr, start_indices[complete_mask],
+            transaction_costs, path_values, path_offsets, lifecycle_contract,
+            follow_up_days=lookback_days,
+            complete_horizons_verified=True,
+            strategy_identity=lifecycle_strategy_identity,
+        )
+        cash_lifecycle_starts = tuple(
+            result.to_dict() for result in cash_lifecycle_starts
+        )
+        pa_economic_score = (
+            economic_score(cash_lifecycle)
+            if cash_lifecycle.get("supported") is True
+            else None
+        )
+
     return {
         "survival_rate": survival_rate,
         "avg_payout_cycles": avg_cycles,
         "avg_total_extracted": avg_extracted,
         "consistency_violation_rate": violation_rate,
         "pa_score": pa_score,
+        "cash_lifecycle": cash_lifecycle,
+        "cash_lifecycle_starts": cash_lifecycle_starts,
+        "pa_economic_score": pa_economic_score,
+        "legacy_proxy_version": LEGACY_PA_PROXY_VERSION,
         "equity_path_verified": True,
         "observation_days": lookback_days,
         "complete_count": count,
@@ -1145,6 +1366,8 @@ def score_winner_for_firm(
     firm: str,
     account_size: int,
     db_session,
+    *,
+    lifecycle_contract: Optional[PALifecycleContract] = None,
 ) -> dict:
     """Score a winner against a specific firm's rules.
 
@@ -1192,6 +1415,9 @@ def score_winner_for_firm(
 
     # Contract compatibility check
     contract_size = float(params.get("contract_size", 1.0))
+    lifecycle_strategy_identity = (
+        f"winner:{winner_id};strategy:{strategy_type_id};contracts:{contract_size:g}"
+    )
     compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
 
     if not compatible:
@@ -1206,13 +1432,20 @@ def score_winner_for_firm(
             "pa_avg_extracted": 0.0,
             "pa_score": 0.0,
             "pa_violation_rate": 0.0,
+            "pa_economic_score": None,
+            "pa_cash_lifecycle": _unsupported_pa_cash_metrics(
+                "contract-incompatible strategy size or instrument"
+            ),
+            "pa_cash_lifecycle_starts": (),
             "apex_score": apex_score,
             "winner_mode": winner_mode,
             "news_safe": None,
             "news_pct_pnl": None,
             "news_n_trades_in_lockout": None,
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
-            "simulation_contract": firm_simulation_contract(firm_config),
+            "simulation_contract": firm_simulation_contract(
+                firm_config, contract_size, lifecycle_contract
+            ),
         }
 
     # Get instrument config for backtesting
@@ -1299,6 +1532,9 @@ def score_winner_for_firm(
             "pa_avg_extracted": 0.0,
             "pa_score": 0.0,
             "pa_violation_rate": 0.0,
+            "pa_economic_score": None,
+            "pa_cash_lifecycle": _unsupported_pa_cash_metrics("no backtest trades"),
+            "pa_cash_lifecycle_starts": (),
             "apex_score": apex_score,
             "winner_mode": winner_mode,
             "data_end_timestamp": data_end_timestamp,
@@ -1314,7 +1550,9 @@ def score_winner_for_firm(
                 if news_exposure is not None else None
             ),
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
-            "simulation_contract": firm_simulation_contract(firm_config),
+            "simulation_contract": firm_simulation_contract(
+                firm_config, contract_size, lifecycle_contract
+            ),
             "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
         }
 
@@ -1330,9 +1568,17 @@ def score_winner_for_firm(
     )
 
     # Run firm-specific PA simulation
+    pa_kwargs = {
+        "strategy_contracts": contract_size,
+        "lookback_days": 90,
+    }
+    if lifecycle_contract is not None:
+        pa_kwargs.update({
+            "lifecycle_contract": lifecycle_contract,
+            "lifecycle_strategy_identity": lifecycle_strategy_identity,
+        })
     pa_result = run_pa_sim_firm(
-        trades_df, instrument_id, firm_config,
-        strategy_contracts=contract_size, lookback_days=90,
+        trades_df, instrument_id, firm_config, **pa_kwargs,
     )
 
     if not eval_result.get("equity_path_verified", False) or not pa_result.get("equity_path_verified", False):
@@ -1343,7 +1589,9 @@ def score_winner_for_firm(
             "winner_mode": winner_mode,
             "data_end_timestamp": data_end_timestamp,
             "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
-            "simulation_contract": firm_simulation_contract(firm_config),
+            "simulation_contract": firm_simulation_contract(
+                firm_config, contract_size, lifecycle_contract
+            ),
             "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
         }
 
@@ -1381,6 +1629,14 @@ def score_winner_for_firm(
         "pa_avg_extracted": pa_result["avg_total_extracted"],
         "pa_score": pa_score_val,
         "pa_violation_rate": pa_result["consistency_violation_rate"],
+        # New versioned economics remain separate from pa_avg_extracted and the
+        # persisted legacy score until #1899 performs the epoch migration.
+        "pa_economic_score": pa_result.get("pa_economic_score"),
+        "pa_cash_lifecycle": pa_result.get(
+            "cash_lifecycle",
+            _unsupported_pa_cash_metrics("legacy PA adapter result"),
+        ),
+        "pa_cash_lifecycle_starts": pa_result.get("cash_lifecycle_starts", ()),
         "apex_score": apex_score,
         "winner_mode": winner_mode,
         "data_end_timestamp": data_end_timestamp,
@@ -1396,7 +1652,9 @@ def score_winner_for_firm(
             if news_exposure is not None else None
         ),
         "session_calendar_contract": trading_session_contract(firm_config.session_calendar_id),
-        "simulation_contract": firm_simulation_contract(firm_config),
+        "simulation_contract": firm_simulation_contract(
+            firm_config, contract_size, lifecycle_contract
+        ),
         "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
     }
 
@@ -1409,6 +1667,10 @@ def score_winner_all_firms_batched(
     winner_id: str,
     firm_size_pairs: list,  # [(firm, account_size), ...]
     winner_row,
+    *,
+    lifecycle_contracts: Optional[
+        Mapping[tuple[str, int], PALifecycleContract]
+    ] = None,
 ) -> dict:
     """Score a winner against many (firm, account_size) pairs with a shared
     backtest. The expensive work (data load, signal generation, backtest) runs
@@ -1447,6 +1709,10 @@ def score_winner_all_firms_batched(
     winner_mode = winner_row[4] or "eval"
     base_symbol = instrument_id.split(".")[0]
     contract_size = float(params.get("contract_size", 1.0))
+    lifecycle_strategy_identity = (
+        f"winner:{winner_id};strategy:{strategy_type_id};contracts:{contract_size:g}"
+    )
+    lifecycle_contracts = lifecycle_contracts or {}
 
     # Instrument config for backtester
     apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
@@ -1538,6 +1804,9 @@ def score_winner_all_firms_batched(
             "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
             "pa_avg_extracted": 0.0, "pa_score": 0.0,
             "pa_violation_rate": 0.0,
+            "pa_economic_score": None,
+            "pa_cash_lifecycle": _unsupported_pa_cash_metrics("no backtest trades"),
+            "pa_cash_lifecycle_starts": (),
             "apex_score": apex_score, "winner_mode": winner_mode,
         }
         for p in valid_pairs:
@@ -1548,7 +1817,9 @@ def score_winner_all_firms_batched(
                 "session_calendar_contract": trading_session_contract(
                     configs[p].session_calendar_id
                 ),
-                "simulation_contract": firm_simulation_contract(configs[p]),
+                "simulation_contract": firm_simulation_contract(
+                    configs[p], contract_size, lifecycle_contracts.get(p)
+                ),
                 "news_safe": (
                     bool(exposure["news_safe"]) if exposure is not None else None
                 ),
@@ -1591,10 +1862,13 @@ def score_winner_all_firms_batched(
     # Per (firm, size): check compatibility, then run eval + PA sims
     for (firm, size) in valid_pairs:
         firm_config = configs[(firm, size)]
+        lifecycle_contract = lifecycle_contracts.get((firm, size))
         session_calendar_contract = trading_session_contract(
             firm_config.session_calendar_id
         )
-        simulation_contract = firm_simulation_contract(firm_config)
+        simulation_contract = firm_simulation_contract(
+            firm_config, contract_size, lifecycle_contract
+        )
         compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
         news_safe = None
         news_pct_pnl = None
@@ -1614,6 +1888,11 @@ def score_winner_all_firms_batched(
                 "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
                 "pa_avg_extracted": 0.0, "pa_score": 0.0,
                 "pa_violation_rate": 0.0,
+                "pa_economic_score": None,
+                "pa_cash_lifecycle": _unsupported_pa_cash_metrics(
+                    "contract-incompatible strategy size or instrument"
+                ),
+                "pa_cash_lifecycle_starts": (),
                 "apex_score": apex_score, "winner_mode": winner_mode,
                 "news_safe": news_safe,
                 "news_pct_pnl": news_pct_pnl,
@@ -1638,9 +1917,17 @@ def score_winner_all_firms_batched(
                 )
                 market_edges_by_account_size[market_edge_key] = market_edge
             eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
+            pa_kwargs = {
+                "strategy_contracts": contract_size,
+                "lookback_days": 90,
+            }
+            if lifecycle_contract is not None:
+                pa_kwargs.update({
+                    "lifecycle_contract": lifecycle_contract,
+                    "lifecycle_strategy_identity": lifecycle_strategy_identity,
+                })
             pa_result = run_pa_sim_firm(
-                trades_df, instrument_id, firm_config,
-                strategy_contracts=contract_size, lookback_days=90,
+                trades_df, instrument_id, firm_config, **pa_kwargs,
             )
             if not eval_result.get("equity_path_verified", False) or not pa_result.get("equity_path_verified", False):
                 results[(firm, size)] = {
@@ -1676,6 +1963,14 @@ def score_winner_all_firms_batched(
                 "pa_avg_extracted": pa_result["avg_total_extracted"],
                 "pa_score": pa_score_val,
                 "pa_violation_rate": pa_result["consistency_violation_rate"],
+                "pa_economic_score": pa_result.get("pa_economic_score"),
+                "pa_cash_lifecycle": pa_result.get(
+                    "cash_lifecycle",
+                    _unsupported_pa_cash_metrics("legacy PA adapter result"),
+                ),
+                "pa_cash_lifecycle_starts": pa_result.get(
+                    "cash_lifecycle_starts", ()
+                ),
                 "apex_score": apex_score,
                 "winner_mode": winner_mode,
                 "news_safe": news_safe,
