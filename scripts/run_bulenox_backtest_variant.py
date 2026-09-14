@@ -112,7 +112,7 @@ def main() -> int:
         sql = """
             SELECT DISTINCT w.id::text, w.strategy_type_id, w.instrument_id,
                    w.parameters, w.apex_potential_score
-              FROM winner_firm_scores wfs
+              FROM winner_firm_scores_current wfs
               JOIN winners w ON w.id = wfs.winner_id
              WHERE wfs.firm = :firm
                AND w.status != 'archived'

@@ -24,8 +24,24 @@ is accepted only for the same manifest hash and exact epoch.
 The existing firm-score worker is intentionally not started by this tool. Its
 commands are emitted as a deterministic work plan, with the manifest epoch as the
 publication fence. An operator can run/review the existing worker under its normal
-quiescence and model checks, then record each result in the checkpoint. This avoids
+quiescence and model checks, then reconcile its database results into the checkpoint. This avoids
 silently launching a broad production writer from an inventory command.
+
+## Required migration order
+
+Apply these migrations in this exact lexical order before deploying any consumer
+of `winner_firm_scores_current` or starting the corrected worker:
+
+1. `migrate_2026-09-14_1899_economic_epochs.sql`
+2. `migrate_2026-09-14_1899_publication_fence.sql`
+3. `migrate_2026-09-14_1899_publication_staging.sql`
+4. `migrate_2026-09-14_1899_z_candidate_publication.sql`
+
+The staging migration depends on columns and functions created by the publication
+fence, and it deliberately installs the final no-fallback current score view.
+The fourth migration rewires the deployable candidate leaderboard to that view,
+including Apex rows, so it has no legacy cache or `runs`-score fallback. Abort
+the deployment if any migration fails or either view is absent afterward.
 
 ## Priority and coverage
 
@@ -41,20 +57,27 @@ using the same winner are never collapsed into one review row. Rows are ordered 
 Every row has one of `complete`, `pending`, `deferred`, or `error`, with a reason
 for deferred/error work. Missing artifacts are deferred rather than scored as zero.
 The denominator and all four counts are included in the manifest/checkpoint summary.
+An active seat is complete only when its immutable evaluation evidence names the
+target epoch, economic evaluation, source snapshot, and source revision. A
+`complete` status supplied by an upstream snapshot is not trusted by itself.
+Active seats must also be one-to-one and contain winner, firm, account size,
+assigned contract size, session start/end, canonical trading days, enabled and
+sim liveness state, and unambiguous sim/prop/strategy lineage. Missing or
+ambiguous fields are preserved as a seat row and deferred fail-closed.
 
 Activation is a separate, fail-closed check:
 
 ```bash
 python scripts/inventory_cutover.py plan \
   --input inventory-snapshot.json \
-  --target-epoch firm-score-corrected-economics-v1 \
+  --target-epoch firm-score-corrected-economics-v2 \
   --output inventory-manifest.json
 
 # Review the deterministic output. Add --publish only after the dry-run receipt
 # and source hashes are approved.
 python scripts/inventory_cutover.py plan \
   --input inventory-snapshot.json \
-  --target-epoch firm-score-corrected-economics-v1 \
+  --target-epoch firm-score-corrected-economics-v2 \
   --output inventory-manifest.json \
   --publish
 
@@ -63,6 +86,106 @@ python scripts/inventory_cutover.py activate \
   --checkpoint inventory-manifest.json.checkpoint.json \
   --receipt inventory-activation.json
 ```
+
+Once the prepared epoch has been independently reviewed, the optional database
+integration verifies that its source revision/snapshot identity exactly matches
+the manifest and calls the migration's atomic activation function. It is never
+implicit:
+
+```bash
+RALPH_CUTOVER_DATABASE_URL="$OPERATOR_DATABASE_URL" python scripts/inventory_cutover.py activate \
+  --manifest inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json \
+  --activate-db --epoch-key firm-score-corrected-economics-v2 \
+  --receipt inventory-activation.json
+```
+
+`--activate-db` requires an operator/admin DSN with the migration's activation
+privilege; do not point it at the application `RALPH_DATABASE_URL`. The
+resulting receipt includes the activated DB epoch state. The function's
+transaction retires any prior active epoch and is rolled back if the post-call
+state is not `activated`; this command does not publish account assignments.
+
+For a bounded, read-only database population fence, use a repeatable-read
+connection. The URL is read only from the named environment variable and is
+never serialized:
+
+```bash
+RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py capture-db \
+  --target-epoch firm-score-corrected-economics-v2 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --output inventory-db-capture.json
+```
+
+`--source-revision` is required whenever the capture host is not a checked-out
+deployment; otherwise it defaults safely to the local repository's `git HEAD`.
+The capture records that revision, the repeatable-read transaction snapshot ID,
+and a SHA-256 `source_snapshot_hash` over the immutable populations/learning
+payload. These three canonical values are the source fence used by prepare and
+activation.
+
+The capture is directly consumable by `plan`; no hand-authored intermediate
+JSON is needed. Active seats are combined first with prioritized winners and
+deduplicated while preserving each active seat. Missing joins remain explicit
+deferred rows:
+
+```bash
+python scripts/inventory_cutover.py plan \
+  --input inventory-db-capture.json \
+  --target-epoch firm-score-corrected-economics-v2 \
+  --output inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json \
+  --publish
+```
+
+The command recognizes the `inventory-cutover-v1-db-capture` schema, validates
+its canonical source identity, and carries capture population digests into the
+manifest. Raw trials remain count/digest-only; active and prioritized rows are
+the row-addressable work set.
+
+After each bounded worker batch (and after an interrupted batch), rebuild the
+checkpoint directly from immutable database evidence. This command is read-only
+against PostgreSQL and atomically replaces only the local checkpoint file:
+
+```bash
+RALPH_DATABASE_URL="$DATABASE_URL" python scripts/inventory_cutover.py reconcile \
+  --manifest inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json
+```
+
+Published evidence must name the exact target epoch, evaluation key, source
+snapshot hash, and source revision. One economic result is mapped to every
+row-addressable paid seat that uses that winner/firm/size; unrelated database rows
+cannot enter the manifest denominator.
+
+`capture-db` drives the active-seat population from active
+`prop_farm_accounts` (including eval/PA-active states), then left-joins sim,
+live, and winner records. An unassigned prop account or missing live mapping is
+retained as one explicit deferred seat. It records prioritized rows by identity,
+crossed with the firm/size combinations already present in the score inventory
+(plus Apex 50K/100K), so every emitted shortlist row has executable worker
+arguments. The remaining nonarchived/archive winner cohorts are retained as
+count/digest denominators for the post-activation tail. Raw runs, learning state,
+and score populations are recorded as deterministic
+counts/digests. Every reconstructible `runs` query is explicitly filtered by
+`eval` or `pa`; NULL/unknown legacy modes are recorded separately as an
+unreconstructible count/digest. No raw million-row JSON is materialized. It
+never commits a transaction.
+
+After old and corrected workers produce result references, generate the paired
+same-window and fresh-window attribution denominator:
+
+```bash
+python scripts/inventory_cutover.py report \
+  --manifest inventory-manifest.json \
+  --old-results old-results.json \
+  --new-results corrected-results.json \
+  --fresh-results fresh-results.json \
+  --output inventory-attribution.json
+```
+
+Only exact same-window pairs count as paired attribution. Missing/mismatched
+results stay in the denominator rather than being interpreted as zero effect.
 
 `activate` refuses to produce a successful receipt while any active assignment or
 edge-validated shortlist row is pending, errored, or deferred without a specific
@@ -93,6 +216,32 @@ commit/configuration/data snapshot used to assemble the inventory.
 The tool is resumable because the immutable manifest does not change while
 checkpoints do. Checkpoint updates must use only manifest keys and one of the four
 coverage states. A checkpoint from another epoch or manifest is rejected.
+
+## Maintenance-window drill
+
+Before real activation, record the enabled/active state of the engine, firm-score
+timer, and firm-score service, then stop only discovery and score writers. Leave
+live execution, market data, reconciliation, and payout monitoring running. Retain
+receipts for each fail-closed case:
+
+1. Run `activate` against the initial pending checkpoint; require exit 2 and verify
+   that no active epoch changed.
+2. Start one bounded manifest worker command, interrupt it, rerun the same command,
+   and run `reconcile`; evaluation and attempt counts must converge without a
+   duplicate logical outcome.
+3. Invoke the retired persisted legacy scorer and require its pre-database exit 2.
+   If canonical workers overlap, verify epoch/result unique keys converge and the
+   current view exposes only the corrected identity.
+4. Activate the prepared epoch, verify manifest/source/model identities and the
+   assignment hash, then rehearse rollback in a transaction (or against the prior
+   corrected epoch when one exists). Verify prior-state visibility and immutable
+   staged rows.
+5. Restore every service/timer to its captured enabled/active state and verify the
+   deployed Git revision on both hosts.
+
+A failed preflight, missing view, changed assignment hash, unresolved priority row,
+or service-state mismatch aborts activation. Store commands, exit codes, row counts,
+epoch states, and hashes in the cutover artifact directory.
 
 ## Rollback
 

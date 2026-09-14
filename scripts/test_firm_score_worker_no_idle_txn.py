@@ -246,12 +246,23 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
         def scalar(self):
             return self._scalar
 
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
         def fetchall(self):
             return self._rows
 
     class _ReadDb:
         def execute(self, sql, params=None):
             s = str(sql)
+            if "FROM economic_model_epoch_current_state" in s:
+                return _Result(rows=[(
+                    1, fsw.TARGET_EPOCH_OBJECTIVE_IDENTITY,
+                    fsw.FIRM_ECONOMIC_EVALUATION_VERSION,
+                    fsw.TARGET_COST_MODEL_VERSION, fsw.TARGET_FILL_MODEL_VERSION,
+                    fsw.FIRM_SIMULATION_CONTRACT_VERSION,
+                    "test-revision", "snapshot", "hash", "2026-09-14",
+                )])
             if "INSERT INTO firm_score_runs" in s:
                 return _Result(scalar_val=7)
             if "id = ANY" in s:
@@ -277,6 +288,7 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
         return _Ctx(_ReadDb())
 
     monkeypatch.setattr(fsw, "get_db", _fake_get_db)
+    monkeypatch.setattr(fsw, "current_source_revision", lambda: "test-revision")
     # The persist helper owns the per-winner transaction. Simulate its failed commit
     # here so main must retain the durable count at zero and exit non-zero.
     monkeypatch.setattr(
@@ -316,6 +328,7 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
     monkeypatch.setattr(fsw, "ALL_FIRM_CONFIGS", {"apex": {50000: {}}})
     monkeypatch.setattr(fsw, "get_firm_config", lambda firm, size: {})
     monkeypatch.setattr(fsw, "latest_data_date", lambda: None)
+    monkeypatch.setattr(fsw, "current_source_revision", lambda: "test-revision")
     monkeypatch.setattr(
         fsw, "build_priority_queue",
         lambda db, firms, sizes, data_end_date, shard=None, **kwargs: queue,
@@ -326,11 +339,20 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
             self._scalar, self._rows = scalar_val, rows or []
 
         def scalar(self): return self._scalar
+        def fetchone(self): return self._rows[0] if self._rows else None
         def fetchall(self): return self._rows
 
     class _Db:
         def execute(self, sql, params=None):
             statement = str(sql)
+            if "FROM economic_model_epoch_current_state" in statement:
+                return _Result(rows=[(
+                    1, fsw.TARGET_EPOCH_OBJECTIVE_IDENTITY,
+                    fsw.FIRM_ECONOMIC_EVALUATION_VERSION,
+                    fsw.TARGET_COST_MODEL_VERSION, fsw.TARGET_FILL_MODEL_VERSION,
+                    fsw.FIRM_SIMULATION_CONTRACT_VERSION,
+                    "test-revision", "snapshot", "hash", "2026-09-14",
+                )])
             if "INSERT INTO firm_score_runs" in statement:
                 return _Result(scalar_val=99)
             if "id = ANY" in statement:
@@ -455,6 +477,7 @@ def test_persist_helper_rolls_back_only_the_failed_winner_and_next_can_commit(mo
             raise RuntimeError("simulated winner-one write failure")
 
     monkeypatch.setattr(fsw, "upsert_score", upsert)
+    monkeypatch.setattr(fsw, "record_economic_failure", lambda *args: {})
     failed = {"winner_id": "w1", "pairs": [("apex", 50000)], "error": "compute failed",
               "batch": None, "data_end_ts": None, "per_pair_ms": 0}
     succeeded = {**failed, "winner_id": "w2"}

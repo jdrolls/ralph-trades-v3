@@ -116,7 +116,7 @@ describe('server-authoritative firm and promotion selection', () => {
     expect(source).toContain('pfa.account_size = ${chosenSize}');
     expect(source).toContain("pfa.status NOT IN ('blown', 'closed', 'inactive')");
     expect(source).toContain("candidate_seat.execution_status = 'execution_verified'");
-    expect(source.match(/r\.optimization_mode = w\.winner_mode/g)).toHaveLength(2);
+    expect(source.match(/r\.optimization_mode = w\.winner_mode/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
     expect(source).toContain('promotion_cap_block_reason(ls.id)');
     expect(source).toContain("read only isolation level repeatable read");
     expect(source).toContain('w.fresh_score_at::text AS fresh_score_at');

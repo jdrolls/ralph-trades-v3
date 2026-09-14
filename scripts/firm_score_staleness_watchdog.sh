@@ -1,9 +1,10 @@
 #!/bin/bash
 # winner_firm_scores Staleness Watchdog (issue #822)
 #
-# Fires a SINGLE Telegram alert when the firm-scoring chain has gone silent —
-# i.e. winner_firm_scores.max(scored_at) is older than STALE_HOURS (default 48h).
-# FindStrategy / /api/leaderboard/candidates read winner_firm_scores; when the
+# Fires a SINGLE Telegram alert when the active corrected firm-scoring chain has
+# gone silent — i.e. winner_firm_scores_current.max(scored_at) is older than
+# STALE_HOURS (default 48h). FindStrategy / /api/leaderboard/candidates read the
+# same no-fallback view; when the
 # nightly firm-score sweep stops producing (issue #822: the run-firm-score.sh
 # wrapper `cd`-failed under set -e for ~3 weeks and nobody was paged), every
 # recommendation silently rots to weeks-stale scores. This watchdog makes that
@@ -87,10 +88,11 @@ send_telegram() {
 }
 
 # --------------------------------------------------------------------------
-# 1. Query the freshest signal: winner_firm_scores.max(scored_at).
-#    Output: "<iso_scored_at>|<seconds_stale>". Empty iso => table has no rows.
+# 1. Query the freshest active corrected signal.
+#    Output: "<iso_scored_at>|<seconds_stale>|<epoch_state>".
+#    Empty scores with a prepared/active epoch are an outage, not startup noise.
 # --------------------------------------------------------------------------
-QUERY="SELECT COALESCE(to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS'), '') || '|' || COALESCE(EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text, '-1') FROM winner_firm_scores;"
+QUERY="SELECT COALESCE(to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS'), '') || '|' || COALESCE(EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text, '-1') || '|' || COALESCE((SELECT state FROM economic_model_epoch_current_state WHERE state IN ('prepared','activated') ORDER BY event_at DESC, id DESC LIMIT 1), '') FROM winner_firm_scores_current;"
 
 # Capture stdout and stderr SEPARATELY. A `2>&1` capture would fold a psql
 # NOTICE/WARNING (server-side notice, connection teardown, async message) into
@@ -117,8 +119,7 @@ rm -f "$PSQL_ERR"
 # already stripped trailing newlines, so ROW_RAW carries no trailing blank line.
 # An empty ROW_RAW -> ROW="" -> the numeric check below loud-exits with a log.
 ROW=$(printf '%s\n' "$ROW_RAW" | tail -n1)
-MAX_SCORED_AT="${ROW%%|*}"
-SECONDS_STALE="${ROW##*|}"
+IFS='|' read -r MAX_SCORED_AT SECONDS_STALE EPOCH_STATE <<< "$ROW"
 
 # Validate numeric BEFORE any arithmetic. A non-numeric value means the query
 # returned something unexpected — treat it as watchdog-impaired (loud exit 1,
@@ -129,8 +130,26 @@ if ! [[ "$SECONDS_STALE" =~ ^-?[0-9]+$ ]]; then
 fi
 
 if [[ -z "$MAX_SCORED_AT" || "$SECONDS_STALE" == "-1" ]]; then
-    # Empty table — no scores yet. Don't false-fire; just log.
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: winner_firm_scores has no rows; nothing to compare. Skipping."
+    if [[ "$EPOCH_STATE" == "prepared" || "$EPOCH_STATE" == "activated" ]]; then
+        EMPTY_KEY="empty-current-view:${EPOCH_STATE}"
+        ALERTED_FOR=$(cat "$STATE_FILE" 2>/dev/null || echo "")
+        if [[ "$ALERTED_FOR" != "$EMPTY_KEY" ]]; then
+            MSG="🚨 <b>Firm-scoring current view is empty</b>%0A%0A"
+            MSG="${MSG}Economic epoch state: ${EPOCH_STATE}%0A"
+            MSG="${MSG}The corrected worker/current publication chain is unavailable.%0A"
+            if send_telegram "$MSG"; then
+                echo "$EMPTY_KEY" > "$STATE_FILE"
+                echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog FIRED: empty current view with epoch ${EPOCH_STATE}"
+            else
+                echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog FIRE-FAILED: empty-current-view alert delivery failed" >&2
+            fi
+        else
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: empty current view already alerted for epoch ${EPOCH_STATE}. Suppressing."
+        fi
+        exit 0
+    fi
+    # No prepared/active epoch means the corrected publication has not started.
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: current view has no rows and no prepared/active epoch; skipping."
     exit 0
 fi
 

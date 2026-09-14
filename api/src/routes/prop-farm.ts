@@ -514,20 +514,21 @@ router.get('/api/prop-farm/candidates', async (c) => {
     // Firm-specific scoring: LEFT JOIN winner_firm_scores so unscored
     // winners stay visible with firm_score_status='pending' instead of
     // silently disappearing.
-    const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
+    const scoreCol = phase === 'pa' ? sql`wfs.pa_net_received_cash` : sql`wfs.eval_score`;
     const candidates = await sql`
       WITH latest_data AS (
         SELECT MAX(data_end_timestamp) AS latest
-        FROM winner_firm_scores
+        FROM winner_firm_scores_current
         WHERE firm = ${firm}
           AND error_message IS NULL
+          AND economic_optimization_mode = ${phase}
       )
       SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
              w.apex_potential_score, w.apex_pass_rate,
              r.base_timeframe, r.contract_size, r.max_drawdown,
              ${firm} as firm,
              wfs.eval_score as firm_eval_score, wfs.eval_pass_rate as firm_eval_pass_rate,
-             wfs.eval_avg_days as firm_eval_avg_days, wfs.pa_score as firm_pa_score,
+             wfs.eval_avg_days as firm_eval_avg_days, wfs.pa_net_received_cash as firm_pa_score,
              wfs.pa_survival_rate as firm_pa_survival_rate, wfs.pa_avg_cycles as firm_pa_avg_cycles,
              wfs.contract_compatible as firm_compatible, wfs.scored_at as firm_scored_at,
              wfs.data_end_timestamp as firm_data_end, wfs.error_message as firm_error,
@@ -542,12 +543,15 @@ router.get('/api/prop-farm/candidates', async (c) => {
                ELSE 'scored'
              END as firm_score_status
       FROM winners w
-      JOIN runs r ON r.id = w.run_id
-      LEFT JOIN winner_firm_scores wfs
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+      LEFT JOIN winner_firm_scores_current wfs
         ON wfs.winner_id = w.id
        AND wfs.firm = ${firm}
        AND wfs.account_size = 50000
+       AND wfs.economic_optimization_mode = ${phase}
       WHERE w.status IN ('discovered', 'validated')
+        AND w.winner_mode = ${phase}
+        AND r.optimization_mode = ${phase}
       ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `;
@@ -571,7 +575,7 @@ router.get('/api/prop-farm/candidates', async (c) => {
            r.base_timeframe, r.contract_size,
            r.net_profit, r.max_drawdown, r.win_rate, r.profit_factor
     FROM winners w
-    JOIN runs r ON r.id = w.run_id
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE w.status IN ('discovered', 'validated')
       AND w.apex_pass_rate >= 0.70
       AND w.fresh_score_at >= NOW() - INTERVAL '14 days'

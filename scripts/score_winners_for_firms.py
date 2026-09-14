@@ -210,6 +210,20 @@ def main():
     )
     args = parser.parse_args()
 
+    # #1899: this older one-connection scorer cannot publish into the
+    # epoch-keyed cache safely.  Keep it as a read-only comparison tool, but
+    # make every persisted invocation fail before opening a database session
+    # or computing a backtest.  The canonical worker owns economic ledger,
+    # attempt, and score-cache publication as one short transaction.
+    if not args.dry_run:
+        print(
+            "ERROR: persisted manual scoring is retired by economic epoch fencing; "
+            "use scripts/firm_score_worker.py --run-mode manual "
+            "--target-epoch <prepared-epoch> instead (or pass --dry-run here).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # Determine which firms to score
     if args.firm:
         firm_name = args.firm.lower()

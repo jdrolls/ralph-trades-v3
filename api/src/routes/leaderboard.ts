@@ -251,7 +251,7 @@ router.get('/api/leaderboard', async (c) => {
           ${profitColumn} as period_profit,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
         ${verdictFilter}
@@ -308,7 +308,7 @@ router.get('/api/leaderboard', async (c) => {
           ) as trades_per_day,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
         ${verdictFilter}
@@ -601,7 +601,7 @@ router.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c
         r.profit_factor,
         r.max_drawdown
       FROM winners w
-      JOIN runs r ON r.id = w.run_id
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
         AND COALESCE(w.base_timeframe, extract_timeframe(w.parameters), '1m') = ${timeframe}
@@ -696,7 +696,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
           END AS uncapped_risk_adjusted,
           CASE WHEN w.fresh_net_profit < 0 OR w.fresh_profit_factor < 1.0 THEN 1 ELSE 0 END AS loser_tier
         FROM winners w
-        JOIN runs r ON r.id = w.run_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE w.winner_mode = ${winnerMode}
           AND w.status IN ('discovered', 'validated')
           -- Fail closed: only current, persisted floor passes may define a deployable category.
@@ -827,7 +827,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
     }
   }
 
-  const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
+  const scoreCol = phase === 'pa' ? sql`wfs.pa_net_received_cash` : sql`wfs.eval_score`;
   const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
   const durationCol = phase === 'pa' ? sql`wfs.pa_avg_cycles` : sql`wfs.eval_avg_days`;
   const sortExprMap: Record<string, ReturnType<typeof sql>> = {
@@ -867,11 +867,12 @@ router.get('/api/categories/firm/:firm', async (c) => {
         wfs.contract_compatible,
         (wfs.winner_id IS NOT NULL) AS has_firm_score_row
       FROM winners w
-      JOIN runs r ON r.id = w.run_id
-      LEFT JOIN winner_firm_scores wfs
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+      LEFT JOIN winner_firm_scores_current wfs
         ON wfs.winner_id = w.id
        AND wfs.firm = ${firm}
        AND wfs.account_size = 50000
+       AND wfs.economic_optimization_mode = ${phase}
       WHERE w.status IN ('discovered', 'validated')
         AND w.winner_mode = ${winnerMode}
         -- Floor failures and unknowns cannot affect counts, representatives, or Eligible status.
@@ -1089,6 +1090,10 @@ router.get('/api/leaderboard/candidates', async (c) => {
     minTpd !== null && Number.isFinite(minTpd)
       ? sql`AND trades_per_tradeable_day >= ${minTpd}`
       : sql``;
+  // This marker exists only on the corrected #1899 candidate view. An older
+  // candidate_leaderboard relation still exists on pre-cutover databases and
+  // would otherwise return legacy/raw scores instead of reaching the 503.
+  const correctedPublicationFilter = sql`AND economic_publication_epoch_key IS NOT NULL`;
 
   // #1325 — a winner that hard degradation barred from NEW account assignment must
   // not be recommended for one. This endpoint is FindStrategy's pick source, so the
@@ -1118,6 +1123,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${newsFilter}
       ${contractFilter}
       ${minTpdFilter}
+      ${correctedPublicationFilter}
       ${assignmentEligibleFilter}
       ORDER BY ${sql(sortColumn)} ${sortOrder} NULLS LAST, winner_id ASC
       LIMIT ${limit} OFFSET ${offset}
@@ -1138,6 +1144,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${newsFilter}
       ${contractFilter}
       ${minTpdFilter}
+      ${correctedPublicationFilter}
       ${assignmentEligibleFilter}
     `;
     const total = parseInt(countResult[0].count);
@@ -1166,8 +1173,8 @@ router.get('/api/leaderboard/candidates', async (c) => {
     return c.json({
       candidates: [],
       pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false },
-      error: 'candidate_leaderboard view may not exist yet. Run migrate_2026-06-23_candidate_leaderboard.sql',
-    });
+      error: 'Corrected candidate publication is unavailable. Apply the #1899 four-migration sequence through migrate_2026-09-14_1899_z_candidate_publication.sql',
+    }, 503);
   }
 });
 

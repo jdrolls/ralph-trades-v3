@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -77,6 +77,9 @@ DEFAULT_MAX_HOURS = 4.0
 # the retry queue; a failed refresh therefore cannot leave a healthy-looking old
 # score in place.
 UNSCORED_SCORE_VERSION = CURRENT_SCORE_VERSION
+TARGET_EPOCH_OBJECTIVE_IDENTITY = "firm-score:eval-pass-plus-pa-net-cash:v1"
+TARGET_COST_MODEL_VERSION = "round-trip-cost/v2"
+TARGET_FILL_MODEL_VERSION = "explicit-baseline-fill/v3"
 
 
 def lifecycle_contracts_for_pairs(
@@ -136,6 +139,7 @@ def economic_evaluation_key(
     data_end_ts,
     execution_contract: dict | None,
     dataset_hash: str,
+    target_epoch: str,
     source_revision: str | None = None,
 ) -> str:
     """Derive an immutable idempotency key from all economic input identity."""
@@ -144,8 +148,9 @@ def economic_evaluation_key(
         "winner_id": str(winner_id),
         "firm": firm,
         "account_size": int(account_size),
-        "score_epoch": FIRM_SCORE_EPOCH,
+        "score_epoch": target_epoch,
         "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
+        "objective_identity": economic_objective_identity(result),
         "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
         "data_end_timestamp": data_end_ts,
         "dataset_hash": dataset_hash,
@@ -159,6 +164,14 @@ def economic_evaluation_key(
     }
     payload = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=_json_default)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def economic_objective_identity(result: dict) -> str:
+    """Return the explicit objective fence for a corrected economic result."""
+    mode = str(result.get("winner_mode") or "pa").strip().lower()
+    if mode == "pa":
+        return "pa:net_received_cash:v1"
+    return f"{mode}:evaluation_score:v1"
 
 
 def latest_data_date() -> datetime | None:
@@ -244,6 +257,7 @@ def build_priority_queue(
     winner_id: str | None = None,
     include_archived: bool = False,
     include_honest_floor_failures: bool = False,
+    target_epoch_id: int | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Return list of (winner_id, firm, account_size, priority) needing work.
 
@@ -336,10 +350,11 @@ def build_priority_queue(
                END AS priority,
                n.apex_potential_score, n.fresh_score, n.fresh_profit_factor
         FROM needed n
-        LEFT JOIN winner_firm_scores wfs
+        LEFT JOIN winner_firm_score_epoch_results wfs
           ON wfs.winner_id::text = n.winner_id
          AND wfs.firm = n.firm
          AND wfs.account_size = n.account_size
+         AND wfs.economic_epoch_id = COALESCE(:target_epoch_id, -1)
         WHERE
           {selection_sql}
         ORDER BY
@@ -351,7 +366,12 @@ def build_priority_queue(
           n.account_size ASC
     """
 
-    query_params = {"current_version": CURRENT_SCORE_VERSION}
+    query_params = {
+        "current_version": CURRENT_SCORE_VERSION,
+        # A missing target must fail closed as an entirely unscored queue,
+        # never accidentally read another epoch's cache rows.
+        "target_epoch_id": target_epoch_id,
+    }
     if winner_id:
         query_params["winner_id"] = winner_id
     rows = db.execute(text(sql), query_params).fetchall()
@@ -384,19 +404,81 @@ def build_priority_queue(
     return [(r[0], r[1], r[2], int(r[3])) for r in kept]
 
 
+def resolve_target_epoch(db, epoch_key: str) -> int:
+    """Resolve the one explicit prepared/active producer epoch.
+
+    The worker must establish this fence before creating run telemetry or
+    computing a candidate.  No epoch means no safe write target, so this is a
+    hard failure rather than a legacy-cache fallback.
+    """
+    row = db.execute(text("""
+        SELECT id, objective_identity, model_version, cost_model_version,
+               fill_model_version, rule_version, source_revision,
+               source_snapshot_id, source_snapshot_hash, data_as_of
+          FROM economic_model_epoch_current_state
+         WHERE epoch_key = :epoch_key
+           AND state IN ('activated', 'prepared')
+         ORDER BY CASE WHEN state = 'activated' THEN 0 ELSE 1 END, id DESC
+         LIMIT 1
+    """), {"epoch_key": epoch_key}).fetchone()
+    if row is None:
+        raise RuntimeError(
+            f"no prepared/active economic model epoch for target {epoch_key!r}; "
+            "refusing to compute or write unbound scores"
+        )
+    expected = (
+        TARGET_EPOCH_OBJECTIVE_IDENTITY,
+        FIRM_ECONOMIC_EVALUATION_VERSION,
+        TARGET_COST_MODEL_VERSION,
+        TARGET_FILL_MODEL_VERSION,
+        FIRM_SIMULATION_CONTRACT_VERSION,
+    )
+    if tuple(row[1:6]) != expected:
+        raise RuntimeError(
+            f"prepared target epoch {epoch_key!r} does not match the corrected producer contract"
+        )
+    if any(not value for value in row[6:10]):
+        raise RuntimeError(f"prepared target epoch {epoch_key!r} has incomplete source identity")
+    if str(row[6]) != current_source_revision():
+        raise RuntimeError(
+            f"prepared target epoch {epoch_key!r} source revision does not match this worker"
+        )
+    return int(row[0])
+
+
 def upsert_score(
     db, winner_id: str, firm: str, account_size: int,
-    result: dict, data_end_ts, duration_ms: int,
+    result: dict, data_end_ts, duration_ms: int, publication: dict | None = None,
 ):
     """Upsert one (winner, firm, size) row with full metadata."""
+    publication = publication or {}
+    params_publication = {
+        "economic_epoch_id": publication.get("epoch_id"),
+        "economic_evaluation_id": publication.get("evaluation_id"),
+        "economic_objective_identity": publication.get("objective_identity"),
+        "economic_provenance": json.dumps(publication.get("provenance") or {}),
+        "economic_evaluated_at": publication.get("evaluated_at"),
+        "economic_available_at": publication.get("available_at"),
+        "economic_publication_status": publication.get(
+            "publication_status", "error" if result.get("error") else "published"
+        ),
+    }
     if result.get("error"):
         db.execute(text("""
-            INSERT INTO winner_firm_scores
+            INSERT INTO winner_firm_score_epoch_results
                 (winner_id, firm, account_size, contract_compatible,
-                 error_message, score_version, scoring_duration_ms, scored_at)
+                 error_message, score_version, scoring_duration_ms, scored_at,
+                 economic_epoch_id, economic_evaluation_id,
+                 economic_objective_identity, economic_provenance,
+                 economic_evaluated_at, economic_available_at,
+                 economic_publication_status)
             VALUES
-                (:wid, :firm, :acct, false, :err, :ver, :dur, NOW())
-            ON CONFLICT (winner_id, firm, account_size)
+                (:wid, :firm, :acct, false, :err, :ver, :dur, NOW(),
+                 :economic_epoch_id, :economic_evaluation_id,
+                 :economic_objective_identity, CAST(:economic_provenance AS jsonb),
+                 :economic_evaluated_at, :economic_available_at,
+                 :economic_publication_status)
+            ON CONFLICT (winner_id, firm, account_size, economic_epoch_id)
             DO UPDATE SET
                 eval_pass_rate = NULL,
                 eval_avg_days = NULL,
@@ -421,12 +503,20 @@ def upsert_score(
                 payout_qualifying_rule_version = NULL,
                 payout_qualifying_days = NULL,
                 payout_min_day_profit = NULL,
+                economic_epoch_id = EXCLUDED.economic_epoch_id,
+                economic_evaluation_id = EXCLUDED.economic_evaluation_id,
+                economic_objective_identity = EXCLUDED.economic_objective_identity,
+                economic_provenance = EXCLUDED.economic_provenance,
+                economic_evaluated_at = EXCLUDED.economic_evaluated_at,
+                economic_available_at = EXCLUDED.economic_available_at,
+                economic_publication_status = EXCLUDED.economic_publication_status,
                 scored_at = NOW()
-            WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
+            WHERE EXCLUDED.score_version >= winner_firm_score_epoch_results.score_version
         """), {
             "wid": winner_id, "firm": firm, "acct": account_size,
             "err": str(result["error"])[:500],
             "ver": UNSCORED_SCORE_VERSION, "dur": duration_ms,
+            **params_publication,
         })
         return
 
@@ -436,7 +526,7 @@ def upsert_score(
     payout_rule = simulation_contract.get("payout_qualifying_rule") or {}
 
     db.execute(text("""
-        INSERT INTO winner_firm_scores
+        INSERT INTO winner_firm_score_epoch_results
             (winner_id, firm, account_size, eval_pass_rate, eval_avg_days,
              eval_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
              pa_score, pa_consistency_violation_rate, contract_compatible, data_end_timestamp,
@@ -445,7 +535,10 @@ def upsert_score(
              simulation_contract_version, entry_window_version, early_closes_version,
              evaluation_expiry_version, evaluation_expiry_days,
              payout_qualifying_rule_version, payout_qualifying_days, payout_min_day_profit,
-             news_safe, news_pct_pnl, news_n_trades_in_lockout, scored_at)
+             news_safe, news_pct_pnl, news_n_trades_in_lockout, scored_at,
+             economic_epoch_id, economic_evaluation_id, economic_objective_identity,
+             economic_provenance, economic_evaluated_at, economic_available_at,
+             economic_publication_status)
         VALUES
             (:wid, :firm, :acct, :epr, :ead, :es, :psr, :pac, :pae, :ps, :pvr,
              :cc, :det, :ver, NULL, :dur,
@@ -453,8 +546,11 @@ def upsert_score(
              :simulation_contract_version, :entry_window_version, :early_closes_version,
              :evaluation_expiry_version, :evaluation_expiry_days,
              :payout_qualifying_rule_version, :payout_qualifying_days, :payout_min_day_profit,
-             :news_safe, :news_pct_pnl, :news_n, NOW())
-        ON CONFLICT (winner_id, firm, account_size)
+             :news_safe, :news_pct_pnl, :news_n, NOW(),
+             :economic_epoch_id, :economic_evaluation_id, :economic_objective_identity,
+             CAST(:economic_provenance AS jsonb), :economic_evaluated_at,
+             :economic_available_at, :economic_publication_status)
+        ON CONFLICT (winner_id, firm, account_size, economic_epoch_id)
         DO UPDATE SET
             eval_pass_rate = EXCLUDED.eval_pass_rate,
             eval_avg_days = EXCLUDED.eval_avg_days,
@@ -479,11 +575,18 @@ def upsert_score(
             payout_qualifying_rule_version = EXCLUDED.payout_qualifying_rule_version,
             payout_qualifying_days = EXCLUDED.payout_qualifying_days,
             payout_min_day_profit = EXCLUDED.payout_min_day_profit,
+            economic_epoch_id = EXCLUDED.economic_epoch_id,
+            economic_evaluation_id = EXCLUDED.economic_evaluation_id,
+            economic_objective_identity = EXCLUDED.economic_objective_identity,
+            economic_provenance = EXCLUDED.economic_provenance,
+            economic_evaluated_at = EXCLUDED.economic_evaluated_at,
+            economic_available_at = EXCLUDED.economic_available_at,
+            economic_publication_status = EXCLUDED.economic_publication_status,
             news_safe = EXCLUDED.news_safe,
             news_pct_pnl = EXCLUDED.news_pct_pnl,
             news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
             scored_at = NOW()
-        WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
+        WHERE EXCLUDED.score_version >= winner_firm_score_epoch_results.score_version
     """), {
         "wid": winner_id, "firm": firm, "acct": account_size,
         "epr": result["eval_pass_rate"], "ead": result["eval_avg_days"],
@@ -512,13 +615,81 @@ def upsert_score(
         "news_safe": result.get("news_safe"),
         "news_pct_pnl": result.get("news_pct_pnl"),
         "news_n": result.get("news_n_trades_in_lockout"),
+        **params_publication,
     })
+
+
+def record_economic_failure(
+    db, winner_id: str, firm: str, account_size: int, error: object,
+    target_epoch: str | None = None, optimization_mode: str | None = None,
+) -> dict:
+    """Record a retryable non-result against the prepared/active epoch."""
+    epoch = db.execute(text("""
+        SELECT id, objective_identity
+          FROM economic_model_epoch_current_state
+         WHERE epoch_key = :target_epoch
+           AND state IN ('prepared', 'activated')
+         LIMIT 1
+    """), {"target_epoch": target_epoch or FIRM_SCORE_EPOCH}).fetchone()
+    if epoch is None:
+        raise RuntimeError("cannot record economic failure before an epoch is prepared")
+    epoch_id, objective_identity = epoch[0], epoch[1]
+    if objective_identity != TARGET_EPOCH_OBJECTIVE_IDENTITY:
+        raise RuntimeError("prepared target epoch has the wrong composite objective")
+    now = datetime.now(timezone.utc)
+    reason = str(error)[:500]
+    deferred_markers = (
+        "unavailable", "unsupported", "ineligible", "missing", "insufficient",
+        "not eligible", "no artifact",
+    )
+    status = "deferred" if any(marker in reason.lower() for marker in deferred_markers) else "error"
+    mode = optimization_mode if optimization_mode in {"eval", "pa"} else None
+    # The retry identity describes the logical candidate, not the mutable error
+    # wording.  Status remains part of the database uniqueness key, so a
+    # deferred candidate may later record one error state without accumulating
+    # a new row every time an exception message changes.
+    attempt_key = f"{winner_id}:{firm}:{int(account_size)}:{mode or 'unknown'}"
+    provenance = {
+        "producer": "scripts/firm_score_worker.py",
+        "objective_identity": objective_identity,
+        "error": reason,
+    }
+    db.execute(text("""
+        INSERT INTO economic_evaluation_attempts
+            (attempt_key, epoch_id, winner_id, firm, account_size,
+            objective_identity, optimization_mode, status, reason, available_at, provenance, result)
+        VALUES
+            (:attempt_key, :epoch_id, :winner_id, :firm, :account_size,
+             :objective_identity, :optimization_mode, :status, :reason, :available_at,
+             CAST(:provenance AS jsonb), '{}'::jsonb)
+        ON CONFLICT (epoch_id, attempt_key, status) DO NOTHING
+    """), {
+        "attempt_key": attempt_key,
+        "epoch_id": epoch_id,
+        "winner_id": winner_id,
+        "firm": firm,
+        "account_size": int(account_size),
+        "objective_identity": objective_identity,
+        "optimization_mode": mode,
+        "status": status,
+        "reason": reason,
+        "available_at": now,
+        "provenance": json.dumps(provenance, sort_keys=True),
+    })
+    return {
+        "epoch_id": epoch_id,
+        "objective_identity": objective_identity,
+        "provenance": provenance,
+        "evaluated_at": None,
+        "available_at": now,
+        "publication_status": status,
+    }
 
 
 def insert_economic_evaluation(
     db, winner_id: str, firm: str, account_size: int,
     result: dict, data_end_ts, execution_contract: dict | None,
-    dataset_provenance: dict | None,
+    dataset_provenance: dict | None, target_epoch: str | None = None,
 ) -> None:
     """Append one corrected lifecycle result to the immutable economics ledger.
 
@@ -539,12 +710,18 @@ def insert_economic_evaluation(
     starts = result.get("pa_cash_lifecycle_starts") or ()
     execution = execution_contract or {}
     dataset = dataset_provenance or {}
+    epoch_key = target_epoch or FIRM_SCORE_EPOCH
     cost_model = execution.get("cost") or {}
     fill_model = execution.get("fill") or {}
-    rule_version = str(lifecycle_result.get("rule_version") or "").strip()
+    product_rule_version = str(lifecycle_result.get("rule_version") or "").strip()
+    rule_version = str(
+        simulation_contract.get("simulation_contract_version")
+        or FIRM_SIMULATION_CONTRACT_VERSION
+    ).strip()
     data_as_of = data_end_ts
     required_identity = {
         "rule_version": rule_version,
+        "product_rule_version": product_rule_version,
         "cost_model_version": cost_model.get("version"),
         "fill_model_version": fill_model.get("version"),
         "execution_assumptions_hash": execution.get("identity_hash"),
@@ -561,9 +738,9 @@ def insert_economic_evaluation(
             + ", ".join((["data_as_of"] if data_as_of is None else []) + missing_identity)
         )
     source_revision = current_source_revision()
-    source_snapshot_id = f"{FIRM_SCORE_EPOCH}:{dataset['dataset_hash']}"
-    source_snapshot_hash = hashlib.sha256(json.dumps({
-        "source_snapshot_id": source_snapshot_id,
+    candidate_source_snapshot_id = f"{epoch_key}:{dataset['dataset_hash']}"
+    candidate_source_snapshot_hash = hashlib.sha256(json.dumps({
+        "source_snapshot_id": candidate_source_snapshot_id,
         "source_revision": source_revision,
         # Hash stable semantic identities only.  Full provenance remains in
         # the ledger below, but it can contain host-specific absolute paths.
@@ -576,46 +753,46 @@ def insert_economic_evaluation(
     cost_model_version = str(cost_model["version"])
     fill_model_version = str(fill_model["version"])
     model_version = FIRM_ECONOMIC_EVALUATION_VERSION
-    epoch_key = ":".join((
-        FIRM_SCORE_EPOCH, model_version, cost_model_version,
-        fill_model_version, rule_version, source_snapshot_hash,
-    ))
-    epoch_metadata = {
-        "execution_assumptions_hash": execution.get("identity_hash"),
-        "simulation_contract_version": simulation_contract.get(
-            "simulation_contract_version", FIRM_SIMULATION_CONTRACT_VERSION
-        ),
-    }
-    epoch_result = db.execute(text("""
-        INSERT INTO economic_model_epochs
-            (epoch_key, model_version, cost_model_version, fill_model_version,
-             rule_version, source_revision, source_snapshot_id,
-             source_snapshot_hash, data_as_of, effective_at, metadata)
-        VALUES
-            (:epoch_key, :model_version, :cost_model_version, :fill_model_version,
-             :rule_version, :source_revision, :source_snapshot_id,
-             :source_snapshot_hash, :data_as_of, NOW(), CAST(:metadata AS jsonb))
-        ON CONFLICT (epoch_key) DO NOTHING
-        RETURNING id
-    """), {
-        "epoch_key": epoch_key,
-        "model_version": model_version,
-        "cost_model_version": cost_model_version,
-        "fill_model_version": fill_model_version,
-        "rule_version": rule_version,
-        "source_revision": source_revision,
-        "source_snapshot_id": source_snapshot_id,
-        "source_snapshot_hash": source_snapshot_hash,
-        "data_as_of": data_as_of,
-        "metadata": json.dumps(epoch_metadata, sort_keys=True, default=_json_default),
-    })
-    epoch_id = epoch_result.scalar()
-    if epoch_id is None:
-        epoch_id = db.execute(text("""
-            SELECT id FROM economic_model_epochs WHERE epoch_key = :epoch_key
-        """), {"epoch_key": epoch_key}).scalar()
-    if epoch_id is None:
-        raise RuntimeError(f"economic epoch {epoch_key!r} was not published")
+    objective_identity = economic_objective_identity(result)
+    optimization_mode = str(result.get("winner_mode") or "pa").strip().lower()
+    if optimization_mode not in {"eval", "pa"}:
+        raise RuntimeError(f"unsupported optimization mode {optimization_mode!r}")
+    # The epoch is an operator-prepared cutover boundary, never a per-candidate
+    # hash.  Candidate dataset/mode identity remains on the immutable result.
+    # The inventory activation owns prepare/activate.  A producer may only use
+    # that exact target and must inherit the epoch's immutable source identity.
+    epoch_row = db.execute(text("""
+        SELECT e.id, e.objective_identity, e.model_version,
+               e.cost_model_version, e.fill_model_version, e.rule_version,
+               e.source_revision, e.source_snapshot_id, e.source_snapshot_hash,
+               e.data_as_of
+          FROM economic_model_epochs e
+          JOIN economic_model_epoch_current_state s ON s.id = e.id
+         WHERE e.epoch_key = :epoch_key
+           AND s.state IN ('prepared', 'activated')
+         LIMIT 1
+    """), {"epoch_key": epoch_key}).fetchone()
+    if epoch_row is None:
+        raise RuntimeError(f"economic target epoch {epoch_key!r} is not prepared or active")
+    epoch_id, epoch_objective, epoch_model, epoch_cost, epoch_fill, epoch_rule, epoch_revision, epoch_snapshot_id, epoch_snapshot_hash, epoch_data_as_of = epoch_row
+    if epoch_objective != TARGET_EPOCH_OBJECTIVE_IDENTITY:
+        raise RuntimeError(
+            f"economic target epoch {epoch_key!r} has objective {epoch_objective!r}, "
+            f"expected {TARGET_EPOCH_OBJECTIVE_IDENTITY!r}"
+        )
+    if epoch_data_as_of is None:
+        raise RuntimeError(f"economic target epoch {epoch_key!r} has incomplete identity")
+    actual_identity = (
+        model_version, cost_model_version, fill_model_version, rule_version, source_revision
+    )
+    epoch_identity = (epoch_model, epoch_cost, epoch_fill, epoch_rule, epoch_revision)
+    if actual_identity != epoch_identity:
+        raise RuntimeError("producer economic identity does not match prepared target epoch")
+    # Only manifest-level source snapshot/data-as-of identity comes from the
+    # target epoch. Per-candidate dataset hashes remain in provenance.
+    source_snapshot_id = epoch_snapshot_id
+    source_snapshot_hash = epoch_snapshot_hash
+    data_as_of = epoch_data_as_of
 
     net_distribution = lifecycle_result.get("net_cash_distribution") or ()
     numeric_distribution = sorted(float(value) for value in net_distribution)
@@ -674,18 +851,22 @@ def insert_economic_evaluation(
         lifecycle_result.get("mean_incremental_prop_costs") or 0.0
     )
     provenance = {
-        "score_epoch": FIRM_SCORE_EPOCH,
+        "score_epoch": epoch_key,
         "epoch_key": epoch_key,
         "epoch_id": epoch_id,
         "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
         "simulation_contract": simulation_contract,
         "execution_contract": execution_contract,
         "dataset_provenance": dataset,
+        "candidate_source_snapshot_id": candidate_source_snapshot_id,
+        "candidate_source_snapshot_hash": candidate_source_snapshot_hash,
         "data_end_timestamp": data_end_ts,
         "trade_count": result.get("trade_count"),
         "strategy_contracts": result.get("strategy_contracts"),
         "lifecycle_resolution_error": result.get("lifecycle_resolution_error"),
         "winner_mode": result.get("winner_mode"),
+        "objective_identity": objective_identity,
+        "product_rule_version": product_rule_version,
         "fee_component_method": "mean-complete-start-ledgers-v1",
         "transaction_fee_note": (
             "transaction costs are already included in trade Profit and are "
@@ -694,13 +875,18 @@ def insert_economic_evaluation(
     }
     evaluation_key = economic_evaluation_key(
         winner_id, firm, account_size, result, data_end_ts, execution_contract,
-        str(dataset["dataset_hash"]), source_revision,
+        str(dataset["dataset_hash"]), epoch_key, source_revision,
     )
-    db.execute(text("""
-        INSERT INTO winner_economic_evaluations
-            (evaluation_key, winner_id, epoch_id, firm, product, plan, stage,
+    evaluated_at = datetime.now(timezone.utc)
+    available_at = evaluated_at
+    evaluation_result = db.execute(text("""
+        WITH evaluation_insert AS (
+          INSERT INTO winner_economic_evaluations
+            (evaluation_key, winner_id, epoch_id, objective_identity, optimization_mode,
+             firm, product, plan, stage,
              account_size, horizon_days, currency,
              model_version, cost_model_version, fill_model_version, rule_version,
+             product_rule_version,
              source_snapshot_id, source_snapshot_hash, source_revision,
              data_start_at, data_end_at, data_as_of, evaluated_at,
              gross_cash_received, trader_cash_received, account_withdrawal_debits,
@@ -711,12 +897,14 @@ def insert_economic_evaluation(
              net_cash_stddev, net_cash_p05, net_cash_p50, net_cash_p95,
              integrity_status, integrity_reasons, source_completeness,
              lifecycle_result, lifecycle_starts, provenance)
-        VALUES
-            (:evaluation_key, :winner_id, :epoch_id, :firm, :product, :plan, :stage,
+          VALUES
+            (:evaluation_key, :winner_id, :epoch_id, :objective_identity, :optimization_mode,
+             :firm, :product, :plan, :stage,
              :account_size, :horizon_days, :currency,
-             :model_version, :cost_model_version, :fill_model_version, :rule_version,
+            :model_version, :cost_model_version, :fill_model_version, :rule_version,
+            :product_rule_version,
              :source_snapshot_id, :source_snapshot_hash, :source_revision,
-             :data_start_at, :data_end_at, :data_as_of, NOW(),
+             :data_start_at, :data_end_at, :data_as_of, :evaluated_at,
              :gross_cash_received, :trader_cash_received, :account_withdrawal_debits,
              :evaluation_fees,
              :activation_fees, :renewal_fees, :payout_fees, NULL,
@@ -726,11 +914,37 @@ def insert_economic_evaluation(
              :integrity_status, CAST(:integrity_reasons AS jsonb), :source_completeness,
              CAST(:lifecycle_result AS jsonb), CAST(:lifecycle_starts AS jsonb),
              CAST(:provenance AS jsonb))
-        ON CONFLICT (evaluation_key) DO NOTHING
+          ON CONFLICT (evaluation_key) DO NOTHING
+          RETURNING id
+        ), evaluation_row AS (
+          SELECT id FROM evaluation_insert
+          UNION ALL
+          SELECT id FROM winner_economic_evaluations
+           WHERE evaluation_key = :evaluation_key
+        ), attempt AS (
+          INSERT INTO economic_evaluation_attempts
+            (attempt_key, epoch_id, economic_evaluation_id, winner_id, firm,
+             product, plan, stage, account_size, horizon_days, currency,
+            objective_identity, optimization_mode, product_rule_version,
+            status, evaluated_at, available_at,
+             provenance, result)
+          SELECT :evaluation_key, :epoch_id, id, :winner_id, :firm,
+                 :product, :plan, :stage, :account_size, :horizon_days, :currency,
+                 :objective_identity, :optimization_mode, :product_rule_version,
+                 'completed', :evaluated_at, :available_at,
+                 CAST(:provenance AS jsonb), CAST(:lifecycle_result AS jsonb)
+            FROM evaluation_row
+          ON CONFLICT (epoch_id, attempt_key, status) DO NOTHING
+          RETURNING attempt_id
+        )
+        SELECT id FROM evaluation_row LIMIT 1
     """), {
         "evaluation_key": evaluation_key,
         "winner_id": winner_id,
         "epoch_id": epoch_id,
+        "objective_identity": objective_identity,
+        "optimization_mode": optimization_mode,
+        "product_rule_version": product_rule_version,
         "firm": firm,
         "product": str(lifecycle_result["product"]),
         "plan": str(lifecycle_result["plan"]),
@@ -748,6 +962,8 @@ def insert_economic_evaluation(
         "data_start_at": dataset["start"],
         "data_end_at": data_end_ts,
         "data_as_of": data_as_of,
+        "evaluated_at": evaluated_at,
+        "available_at": available_at,
         "gross_cash_received": lifecycle_result.get("mean_gross_withdrawals"),
         "trader_cash_received": lifecycle_result.get("mean_received_cash"),
         "account_withdrawal_debits": lifecycle_result.get("mean_gross_withdrawals"),
@@ -781,6 +997,18 @@ def insert_economic_evaluation(
         "lifecycle_starts": json.dumps(starts, sort_keys=True, default=_json_default),
         "provenance": json.dumps(provenance, sort_keys=True, default=_json_default),
     })
+    evaluation_id = evaluation_result.scalar()
+    if evaluation_id is None:
+        raise RuntimeError(f"economic evaluation {evaluation_key!r} was not published")
+    return {
+        "epoch_id": epoch_id,
+        "evaluation_id": evaluation_id,
+        "objective_identity": objective_identity,
+        "provenance": provenance,
+        "evaluated_at": evaluated_at,
+        "available_at": available_at,
+        "publication_status": "published" if integrity_status == "valid" else "deferred",
+    }
 
 
 def persist_winner_outcome(outcome: dict) -> None:
@@ -800,24 +1028,40 @@ def persist_winner_outcome(outcome: dict) -> None:
             with db.begin_nested():
                 if outcome["error"] is not None:
                     for firm, size in pairs:
+                        publication = record_economic_failure(
+                            db, winner_id, firm, size, outcome["error"],
+                            outcome.get("target_epoch"), outcome.get("optimization_mode"),
+                        )
                         upsert_score(
                             db, winner_id, firm, size,
-                            {"error": outcome["error"]}, None, 0,
+                            {"error": outcome["error"]}, None, 0, publication,
                         )
                 else:
                     batch = outcome["batch"] or {}
                     for firm, size in pairs:
                         result = batch.get((firm, size), {"error": "missing from batch"})
-                        upsert_score(
-                            db, winner_id, firm, size,
-                            result, outcome["data_end_ts"], outcome["per_pair_ms"],
-                        )
                         if result.get("error") is None:
-                            insert_economic_evaluation(
+                            publication = insert_economic_evaluation(
                                 db, winner_id, firm, size, result,
                                 outcome["data_end_ts"],
                                 outcome.get("backtest_execution_contract"),
                                 outcome.get("dataset_provenance"),
+                                outcome.get("target_epoch"),
+                            )
+                            upsert_score(
+                                db, winner_id, firm, size,
+                                result, outcome["data_end_ts"], outcome["per_pair_ms"],
+                                publication,
+                            )
+                        else:
+                            publication = record_economic_failure(
+                                db, winner_id, firm, size, result.get("error"),
+                                outcome.get("target_epoch"), result.get("winner_mode") or outcome.get("optimization_mode"),
+                            )
+                            upsert_score(
+                                db, winner_id, firm, size,
+                                result, outcome["data_end_ts"], outcome["per_pair_ms"],
+                                publication,
                             )
             db.commit()
         except Exception:
@@ -918,7 +1162,7 @@ def main():
                    help="Score but don't persist")
     p.add_argument(
         "--target-epoch", type=str, default=None,
-        help=f"Exact corrected producer epoch (must be {FIRM_SCORE_EPOCH!r})",
+        help=f"Exact prepared/active corrected producer epoch (default {FIRM_SCORE_EPOCH!r})",
     )
     p.add_argument("--limit", type=int, default=0,
                    help="Cap total winners processed (0 = no cap)")
@@ -946,13 +1190,6 @@ def main():
         except ValueError:
             print("ERROR: --winner-id must be a UUID")
             sys.exit(1)
-
-    if args.target_epoch is not None and args.target_epoch != FIRM_SCORE_EPOCH:
-        print(
-            f"ERROR: target epoch {args.target_epoch!r} does not match the "
-            f"producer epoch {FIRM_SCORE_EPOCH!r}"
-        )
-        sys.exit(1)
 
     try:
         only_priority = parse_only_priorities(args.only_priority)
@@ -1000,7 +1237,7 @@ def main():
     print(f"Latest data date (from daily_bars): {data_end_date}")
     print(f"Max hours: {args.max_hours}")
     print(f"Score version: {CURRENT_SCORE_VERSION}")
-    print(f"Target epoch: {FIRM_SCORE_EPOCH}")
+    print(f"Target epoch: {args.target_epoch or FIRM_SCORE_EPOCH}")
     print(f"Priority filter: {sorted(only_priority) if only_priority is not None else 'all'}")
     scope_key = queue_scope_key(
         firms, sizes, only_priority, shard, args.winner_id,
@@ -1013,6 +1250,7 @@ def main():
     started_at = datetime.now()
 
     with get_db() as db:
+        target_epoch_id = resolve_target_epoch(db, args.target_epoch or FIRM_SCORE_EPOCH)
         if not args.dry_run:
             result = db.execute(text("""
                 INSERT INTO firm_score_runs
@@ -1029,6 +1267,7 @@ def main():
             "winner_id": args.winner_id,
             "include_archived": args.include_archived,
             "include_honest_floor_failures": args.include_honest_floor_failures,
+            "target_epoch_id": target_epoch_id,
         }
         if only_priority is not None:
             queue_kwargs["only_priority"] = only_priority
@@ -1126,6 +1365,11 @@ def main():
             # winners that actually committed toward the durable telemetry totals (#541).
             "n_scored": 0,
             "n_errors": 0,
+            "target_epoch": args.target_epoch or FIRM_SCORE_EPOCH,
+            "optimization_mode": (
+                winner_rows.get(winner_id)[4]
+                if winner_rows.get(winner_id) else None
+            ),
         }
         try:
             lifecycle_contracts, lifecycle_errors = lifecycle_contracts_for_pairs(

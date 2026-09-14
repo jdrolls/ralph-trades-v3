@@ -11,6 +11,7 @@
 #   T5  psql query failure               -> exit != 0, NO false fire
 #   T6  empty winner_firm_scores table   -> exit 0, no fire
 #   T7  stale but Telegram HTTP != 200   -> exit 0, state NOT written (retry next run)
+#   T11 empty view + prepared epoch      -> fires (cutover chain is down)
 #
 # Run on any host (macOS dev included): no real psql/curl/DB needed.
 
@@ -167,6 +168,16 @@ grep -qi "non-numeric staleness\|unexpected psql output" "$WORK/out.log" \
     && pass "T10 loud diagnostic logged (not a silent red unit)" || fail "T10 silent exit (no diagnostic)"
 AFTER=$(wc -l < "$TRANSCRIPT")
 [ "$BEFORE" = "$AFTER" ] && pass "T10 no false alert on blank stdout" || fail "T10 fired a false alert"
+
+# ===== T11: empty current view with prepared epoch is a real outage =====
+STATE_DIR="$WORK/state11"
+STATE_FILE11="$STATE_DIR/firm-score-staleness-alerted-at"
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_OUT="|-1|prepared" run_wd)
+[ "$RC" = "0" ] && pass "T11 empty prepared view -> alert handled" || fail "T11 exit $RC"
+grep -q "current view is empty" "$TRANSCRIPT" && pass "T11 Telegram fired" || fail "T11 Telegram NOT fired"
+[ -f "$STATE_FILE11" ] && [ "$(cat "$STATE_FILE11")" = "empty-current-view:prepared" ] \
+    && pass "T11 state file records epoch outage" || fail "T11 state file wrong/missing"
 
 echo ""
 echo "════════════════════════════════════════"

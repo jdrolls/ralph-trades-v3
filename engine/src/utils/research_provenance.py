@@ -24,6 +24,12 @@ OBJECTIVE_VERSION = "dual-mode-corrected-cash-objective-v3"
 # this compatibility label identifies the corrected producer epoch.
 FILL_MODEL_VERSION = "explicit-baseline-fill/v3"
 CALENDAR_VERSION = "cme-calendar-v1"
+# These identities are part of the executable objective fence.  A change to
+# transaction costs or funded-account cash rules must never reuse optimizer
+# observations from the prior economic epoch.
+COST_MODEL_VERSION = "round-trip-cost/v2"
+LIFECYCLE_MODEL_VERSION = "pa-cash-lifecycle-v1"
+ECONOMICS_EPOCH = "corrected-cash-economics-v1"
 
 # Files whose executable semantics determine discovery results.  Hashing the
 # normalized AST makes strategy/backtest changes invalidate research state
@@ -247,6 +253,9 @@ def objective_identity(
     mode: str,
     metric_version: str,
     fill_model_version: str = FILL_MODEL_VERSION,
+    cost_model_version: str = COST_MODEL_VERSION,
+    lifecycle_model_version: str = LIFECYCLE_MODEL_VERSION,
+    economics_epoch: str = ECONOMICS_EPOCH,
     calendar_version: str = CALENDAR_VERSION,
     rule_version: str = "apex-v4",
     objective_version: str = OBJECTIVE_VERSION,
@@ -265,6 +274,9 @@ def objective_identity(
                 "mode": mode,
                 "metric_version": metric_version,
                 "fill_model_version": fill_model_version,
+                "cost_model_version": cost_model_version,
+                "lifecycle_model_version": lifecycle_model_version,
+                "economics_epoch": economics_epoch,
                 "calendar_version": calendar_version,
                 "rule_version": rule_version,
                 "wfv_enabled": bool(wfv_enabled),
@@ -275,6 +287,73 @@ def objective_identity(
                 "objective_settings": dict(objective_settings or {}),
             }
         ).encode("utf-8")
+    )
+
+
+def research_objective_settings(settings: Any) -> dict[str, Any]:
+    """Return every effective runtime setting hashed into discovery identity."""
+    return {
+        "apex_account_size": settings.ralph_apex_account_size,
+        "apex_drawdown_type": settings.ralph_apex_drawdown_type,
+        "contract_size_exploration": settings.ralph_contract_size_exploration,
+        "contract_sizes": settings.ralph_contract_sizes,
+        "dsr_gate_enabled": settings.ralph_dsr_gate_enabled,
+        "engine_min_profit_factor": settings.engine_min_profit_factor,
+        "engine_min_sharpe": settings.engine_min_sharpe,
+        "engine_min_trades": settings.engine_min_trades,
+        "eval_min_pass_rate": settings.ralph_eval_min_pass_rate,
+        "eval_min_sharpe": settings.ralph_eval_min_sharpe,
+        "exploration_epsilon": settings.ralph_exploration_epsilon,
+        "exploration_timeframes": settings.ralph_exploration_timeframes,
+        "hierarchical_prior_weight": settings.ralph_hierarchical_prior_weight,
+        "htf_entry_index_fix": settings.htf_entry_index_fix,
+        "min_pa_extraction_ev": settings.ralph_min_pa_extraction_ev,
+        "min_pa_payouts": settings.ralph_min_pa_payouts,
+        "min_pa_survival": settings.ralph_min_pa_survival,
+        "min_trials_per_instrument": settings.ralph_min_trials_per_instrument,
+        "min_trials_per_pair": settings.ralph_min_trials_per_pair,
+        "quick_filter_sharpe": settings.ralph_quick_filter_sharpe,
+        "realism_threshold": settings.ralph_realism_threshold,
+        "tiered_eval": settings.ralph_tiered_eval,
+        "timeframe_exploration": settings.ralph_timeframe_exploration,
+        "ucb_kappa": settings.ralph_ucb_kappa,
+        "use_hierarchical_bandit": settings.ralph_use_hierarchical_bandit,
+        "use_ucb_acquisition": settings.ralph_use_ucb_acquisition,
+        "winner_min_profit_factor": settings.winner_min_profit_factor,
+    }
+
+
+def current_research_objective_identity(
+    *,
+    mode: str,
+    settings: Any,
+    metric_version: str | None = None,
+    research_code_identity_value: str | None = None,
+) -> str:
+    """Independently derive the executable objective used by this runtime."""
+    if metric_version is None:
+        from src.core.session_metrics import metric_contract
+
+        metric_version = metric_contract().get("metric_version", "unknown")
+    if research_code_identity_value is None:
+        research_code_identity_value = research_code_identity()
+    from src.core.firm_configs import CURRENT_SCORE_VERSION
+
+    return objective_identity(
+        mode=mode,
+        metric_version=metric_version,
+        fill_model_version=FILL_MODEL_VERSION,
+        cost_model_version=COST_MODEL_VERSION,
+        lifecycle_model_version=LIFECYCLE_MODEL_VERSION,
+        economics_epoch=ECONOMICS_EPOCH,
+        calendar_version=CALENDAR_VERSION,
+        rule_version=f"apex-v4-score-{CURRENT_SCORE_VERSION}",
+        wfv_enabled=settings.ralph_wfv_enabled,
+        wfv_exclude_holdout=settings.ralph_wfv_exclude_holdout_from_selection,
+        wfv_train_pct=settings.ralph_wfv_train_pct,
+        wfv_min_pf=settings.ralph_wfv_oos_min_pf,
+        research_code_identity_value=research_code_identity_value,
+        objective_settings=research_objective_settings(settings),
     )
 
 
@@ -374,6 +453,9 @@ def build_provenance(
     metric_version: str,
     rule_version: str,
     fill_model_version: str,
+    cost_model_version: str = COST_MODEL_VERSION,
+    lifecycle_model_version: str = LIFECYCLE_MODEL_VERSION,
+    economics_epoch: str = ECONOMICS_EPOCH,
     calendar_version: str,
     seed: int,
     code_revision_value: str,
@@ -398,6 +480,9 @@ def build_provenance(
             "code_revision": code_revision_value,
             "metric_version": metric_version,
             "fill_model_version": fill_model_version,
+            "cost_model_version": cost_model_version,
+            "lifecycle_model_version": lifecycle_model_version,
+            "economics_epoch": economics_epoch,
             "calendar_version": calendar_version,
             "rule_version": rule_version,
         },

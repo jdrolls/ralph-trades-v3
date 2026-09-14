@@ -54,6 +54,7 @@ if _ENGINE not in sys.path:
 from datetime import date  # noqa: E402
 
 from src.jobs import winner_reeval as wr  # noqa: E402
+from src.utils.research_provenance import FILL_MODEL_VERSION  # noqa: E402
 
 
 # ==========================================================================
@@ -211,8 +212,9 @@ def test_run_reeval_backtest_reports_data_days(monkeypatch):
     # 120 x 1min bars from one start => span within a single day => data_days == 1.
     loader = _FakeLoader(_climbing_1m_frame(bars=120))
     out = wr.run_reeval_backtest(
-        "fake_strat", "MCL.v.0", {"tp_ticks": 40, "sl_ticks": 20}, "1m", 1.0,
-        loader=loader,
+        "fake_strat", "MCL.v.0",
+        {"tp_ticks": 40, "sl_ticks": 20, "_reeval_winner_mode": "eval"},
+        "1m", 1.0, loader=loader,
     )
     assert "error" not in out, out
     assert out["data_days"] == 1
@@ -229,7 +231,9 @@ def test_run_reeval_backtest_no_trades_still_reports_data_days(monkeypatch):
         index=idx,
     )
     out = wr.run_reeval_backtest(
-        "fake_strat", "MCL.v.0", {}, "1m", 1.0, loader=_FakeLoader(frame)
+        "fake_strat", "MCL.v.0",
+        {"_reeval_winner_mode": "eval"}, "1m", 1.0,
+        loader=_FakeLoader(frame),
     )
     assert out["total_trades"] == 0
     assert out["data_days"] == 4
@@ -260,6 +264,24 @@ class _WinnerRow:
         self.apex_phase2_pr90 = 0.9
         self.apex_phase3_pr365 = 0.9
         self.optimization_score = 80.0
+        self.winner_mode = "eval"
+        self.optimization_mode = "eval"
+        self.provenance = {
+            "mode": "eval",
+            "objective_identity": "test-objective",
+            "objective_settings": {
+                "apex_account_size": 50_000,
+                "apex_drawdown_type": "eod",
+            },
+            "versions": {
+                "economics_epoch": "corrected-cash-economics-v1",
+                "cost_model_version": "round-trip-cost/v2",
+                "fill_model_version": FILL_MODEL_VERSION,
+                "lifecycle_model_version": "pa-cash-lifecycle-v1",
+            }
+        }
+        self.objective_identity = "test-objective"
+        self.fill_model_version = FILL_MODEL_VERSION
         self.backtest_start = date(2026, 1, 1)
         self.backtest_end = date(2026, 1, 1) + \
             __import__("datetime").timedelta(days=original_window_days - 1)
@@ -330,6 +352,15 @@ def _thin_current():
         "win_rate": 0.4, "profit_factor": 0.9, "total_trades": 64,
         "apex_score": 10.0, "p1_pass_rate": 0.1, "p2_pass_rate": 0.1,
         "p3_pass_rate": 0.1, "data_days": 5,
+        "winner_mode": "eval",
+        "objective_identity": "test-objective",
+        "apex_account_size": 50_000,
+        "apex_drawdown_type": "eod",
+        "economics_epoch": "corrected-cash-economics-v1",
+        "cost_model_version": "round-trip-cost/v2",
+        "fill_model_version": FILL_MODEL_VERSION,
+        "lifecycle_model_version": "pa-cash-lifecycle-v1",
+        "comparison_eligible": True,
     }
 
 
@@ -347,8 +378,84 @@ def _run_reeval(monkeypatch, *, current, original_window_days, prior=None):
         wr, "run_reeval_backtest",
         lambda *a, **k: dict(current),
     )
+    monkeypatch.setattr(
+        wr, "current_research_objective_identity",
+        lambda **kwargs: "test-objective",
+    )
     result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
     return result, db
+
+
+def test_epoch_mismatch_suppresses_every_comparison():
+    current = _thin_current()
+    original = {
+        "mode": "eval",
+        "objective_identity": "test-objective",
+        "objective_settings": {
+            "apex_account_size": 50_000,
+            "apex_drawdown_type": "eod",
+        },
+        "versions": {
+            "economics_epoch": "legacy-v5",
+            "cost_model_version": current["cost_model_version"],
+            "fill_model_version": current["fill_model_version"],
+            "lifecycle_model_version": current["lifecycle_model_version"],
+        }
+    }
+    comparable, reason = wr.economic_epochs_comparable(
+        original, current, "eval", "test-objective"
+    )
+    assert comparable is False
+    assert "economics_epoch" in reason
+
+
+def test_missing_epoch_is_not_treated_as_legacy_compatible():
+    current = _thin_current()
+    comparable, reason = wr.economic_epochs_comparable({}, current, "eval")
+    assert comparable is False
+    assert "original provenance is missing" in reason
+
+
+def test_objective_identity_mismatch_suppresses_comparison():
+    current = _thin_current()
+    original = _WinnerRow(original_window_days=366).provenance
+    current["objective_identity"] = "different-objective"
+    comparable, reason = wr.economic_epochs_comparable(
+        original, current, "eval", "test-objective"
+    )
+    assert comparable is False
+    assert "objective identity mismatch" in reason
+
+
+def test_account_contract_mismatch_suppresses_comparison():
+    current = _thin_current()
+    original = _WinnerRow(original_window_days=366).provenance
+    current["apex_account_size"] = 100_000
+    comparable, reason = wr.economic_epochs_comparable(
+        original, current, "eval", "test-objective"
+    )
+    assert comparable is False
+    assert "apex_account_size" in reason
+
+
+def test_reeval_independently_recomputed_objective_mismatch_is_neutral(monkeypatch):
+    db = _ReevalFakeDB(_WinnerRow(original_window_days=366))
+    monkeypatch.setattr(wr, "_get_db", lambda: db)
+    monkeypatch.setattr(
+        wr, "current_research_objective_identity",
+        lambda **kwargs: "current-runtime-objective",
+    )
+
+    def current_from_requested_params(_strategy, _instrument, params, _tf, _size):
+        current = _comparable_current()
+        current["objective_identity"] = params["_reeval_objective_identity"]
+        return current
+
+    monkeypatch.setattr(wr, "run_reeval_backtest", current_from_requested_params)
+    result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
+    assert result["economic_epoch_comparable"] is False
+    assert result["degradation"]["is_degraded"] is False
+    assert "objective identity mismatch" in result["apex_epoch_note"]
 
 
 def test_reeval_thin_window_suppresses_would_be_degradation(monkeypatch):
@@ -365,9 +472,9 @@ def test_reeval_thin_window_suppresses_would_be_degradation(monkeypatch):
     assert db.insert_params is not None
     assert db.insert_params["flag"] is False
     assert db.insert_params["reason"].startswith(wr.INSUFFICIENT_COMPARABLE_PREFIX)
-    assert "apex_epoch_incomparable" in db.insert_params["reason"]
+    assert "economic_epoch_comparable" in db.insert_params["reason"]
     assert db.insert_params["ad"] is None
-    assert result["apex_epoch_comparable"] is False
+    assert result["apex_epoch_comparable"] is True
 
 
 def test_reeval_comparable_window_flags_real_degradation(monkeypatch):
@@ -380,8 +487,8 @@ def test_reeval_comparable_window_flags_real_degradation(monkeypatch):
     assert result["hard_degradation"]["is_hard"] is True
     assert db.insert_params["flag"] is True
     assert not db.insert_params["reason"].startswith(wr.INSUFFICIENT_COMPARABLE_PREFIX)
-    assert "apex_epoch_incomparable" in db.insert_params["reason"]
-    assert db.insert_params["ad"] is None
+    assert "economic_epoch_comparable" in db.insert_params["reason"]
+    assert db.insert_params["ad"] == pytest.approx(-70.0)
 
 
 def test_reeval_end_to_end_real_backtest_span_drives_guard(monkeypatch):
@@ -407,6 +514,10 @@ def test_reeval_end_to_end_real_backtest_span_drives_guard(monkeypatch):
     )
     db = _ReevalFakeDB(_WinnerRow(original_window_days=366))
     monkeypatch.setattr(wr, "_get_db", lambda: db)
+    monkeypatch.setattr(
+        wr, "current_research_objective_identity",
+        lambda **kwargs: "test-objective",
+    )
 
     result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
 

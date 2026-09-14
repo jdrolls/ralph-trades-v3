@@ -15,6 +15,7 @@ import { resolve as pathResolve } from 'node:path';
 type LogEntry = { q: string; vals: unknown[] };
 const queryLog: LogEntry[] = [];
 const identifierLog: string[] = [];
+let legacyCandidateView = false;
 
 const fixtureRow = {
   winner_id: 'w-1',
@@ -45,6 +46,7 @@ const fixtureRow = {
   pa_avg_cycles: '2.6',
   scored_at: '2026-06-23T14:05:00Z',
   data_end_timestamp: '2026-06-22T00:00:00Z',
+  economic_publication_epoch_key: 'firm-score-corrected-economics-v2',
   ft_graduated_eval_at: '2026-05-22T00:00:00Z',
   ft_graduated_pa_at: null,
   ft_forward_score_eval: '0.74',
@@ -76,9 +78,11 @@ function makeSqlStub() {
     const joined = Array.isArray(strings) ? strings.join('?') : String(strings);
     queryLog.push({ q: joined, vals });
     if (joined.includes('COUNT(*)')) {
+      if (legacyCandidateView) return Promise.reject(new Error('column economic_publication_epoch_key does not exist'));
       return Promise.resolve([{ count: '57' }]);
     }
-    if (joined.includes('candidate_leaderboard')) {
+    if (joined.includes('SELECT * FROM candidate_leaderboard')) {
+      if (legacyCandidateView) return Promise.reject(new Error('column economic_publication_epoch_key does not exist'));
       return Promise.resolve([fixtureRow]);
     }
     // Filter fragment / sort keyword — interpolated, never awaited.
@@ -101,6 +105,7 @@ beforeAll(async () => {
 beforeEach(() => {
   queryLog.length = 0;
   identifierLog.length = 0;
+  legacyCandidateView = false;
 });
 
 /** All recorded fragment/query text concatenated, for substring assertions. */
@@ -120,6 +125,7 @@ describe('GET /api/leaderboard/candidates — envelope + source (ISC-1)', () => 
     expect(Array.isArray(body.candidates)).toBe(true);
     expect(body.candidates.length).toBe(1);
     expect(body.pagination.total).toBe(57);
+    expect(allSql()).toContain('economic_publication_epoch_key IS NOT NULL');
   });
 
   test('each entry carries the structured gates object (ISC-2)', async () => {
@@ -137,6 +143,21 @@ describe('GET /api/leaderboard/candidates — envelope + source (ISC-1)', () => 
     // numeric/timestamp coercion through the route
     expect(e.pa_score).toBe(91.2);
     expect(e.data_end_timestamp).toBe('2026-06-22T00:00:00.000Z');
+  });
+
+  test('an existing pre-#1899 view fails closed instead of serving legacy rows', async () => {
+    legacyCandidateView = true;
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      const res = await router.request('/api/leaderboard/candidates');
+      expect(res.status).toBe(503);
+      const body = await res.json();
+      expect(body.candidates).toEqual([]);
+      expect(body.error).toContain('migrate_2026-09-14_1899_z_candidate_publication.sql');
+    } finally {
+      console.error = originalError;
+    }
   });
 });
 

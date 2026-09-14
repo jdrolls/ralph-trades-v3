@@ -15,6 +15,7 @@ import requests
 from sqlalchemy import text
 
 from src.config import get_settings
+from src.utils.research_provenance import current_research_objective_identity
 from src.monitoring.degradation import (
     check_degradation,
     check_hard_degradation,
@@ -388,6 +389,82 @@ def assess_window_comparability(
     return False, ""
 
 
+# Economic comparisons are meaningful only when both observations identify the
+# same executable cash model.  A numeric score from a legacy row is not an
+# approximation of the corrected result; it is a different measurement.
+ECONOMIC_EPOCH_FIELDS = (
+    "economics_epoch",
+    "cost_model_version",
+    "fill_model_version",
+    "lifecycle_model_version",
+)
+
+
+def _provenance_versions(provenance) -> dict:
+    """Return the typed version block from a persisted run provenance document."""
+    if not isinstance(provenance, dict):
+        return {}
+    versions = provenance.get("versions")
+    return dict(versions) if isinstance(versions, dict) else {}
+
+
+def economic_epochs_comparable(
+    original_provenance,
+    current: dict,
+    original_mode: str,
+    original_objective_identity: str | None = None,
+) -> tuple[bool, str]:
+    """Check the strict epoch/mode fence used by degradation and kill paths."""
+    if not isinstance(original_provenance, dict) or not original_provenance:
+        return False, "economic_epoch_incomparable: original provenance is missing"
+    original_versions = _provenance_versions(original_provenance)
+    if original_provenance.get("mode") != original_mode:
+        return False, (
+            "economic_epoch_incomparable: original provenance mode does not "
+            f"match winner mode ({original_provenance.get('mode')!r} != {original_mode!r})"
+        )
+    provenance_objective = original_provenance.get("objective_identity")
+    current_objective = current.get("objective_identity")
+    if not original_objective_identity or not provenance_objective or not current_objective:
+        return False, "economic_epoch_incomparable: objective identity is missing"
+    if len({original_objective_identity, provenance_objective, current_objective}) != 1:
+        return False, "economic_epoch_incomparable: objective identity mismatch"
+    original_settings = original_provenance.get("objective_settings")
+    if not isinstance(original_settings, dict):
+        return False, "economic_epoch_incomparable: objective settings are missing"
+    for field in ("apex_account_size", "apex_drawdown_type"):
+        if original_settings.get(field) != current.get(field):
+            return False, f"economic_epoch_incomparable: mismatched {field}"
+    current_values = {field: current.get(field) for field in ECONOMIC_EPOCH_FIELDS}
+    original_values = {field: original_versions.get(field) for field in ECONOMIC_EPOCH_FIELDS}
+    if original_mode not in {"eval", "pa"}:
+        return False, f"economic_epoch_incomparable: invalid winner mode {original_mode!r}"
+    missing = [field for field, value in original_values.items() if not value]
+    missing += [field for field, value in current_values.items() if not value]
+    if missing:
+        return False, (
+            "economic_epoch_incomparable: missing typed economics fields "
+            + ", ".join(sorted(set(missing)))
+        )
+    mismatched = [
+        field for field in ECONOMIC_EPOCH_FIELDS
+        if original_values[field] != current_values[field]
+    ]
+    if mismatched:
+        return False, (
+            "economic_epoch_incomparable: mismatched "
+            + ", ".join(mismatched)
+        )
+    if current.get("winner_mode") not in {None, original_mode}:
+        return False, (
+            "economic_epoch_incomparable: mode mismatch "
+            f"original={original_mode!r} current={current.get('winner_mode')!r}"
+        )
+    if current.get("comparison_eligible") is False:
+        return False, "economic_epoch_incomparable: current evaluation is not eligible"
+    return True, ""
+
+
 def run_reeval_backtest(
     strategy_type_id,
     instrument_id,
@@ -416,8 +493,20 @@ def run_reeval_backtest(
     from src.backtest.vectorized import VectorizedBacktester
     from src.backtest.signal_align import align_signals_to_1m
     from src.core.apex import (
+        APEX_SIMULATION_CONTRACT_VERSION,
         PHASE_SIMULATION_COST_VERSION,
-        evaluate_strategy_for_apex,
+        evaluate_strategy_v5,
+        score_for_eval,
+    )
+    from src.core.firm_configs import (
+        APEX_ACCOUNTS,
+        canonical_pa_lifecycle_contract_for_firm,
+    )
+    from src.utils.research_provenance import (
+        COST_MODEL_VERSION,
+        ECONOMICS_EPOCH,
+        FILL_MODEL_VERSION,
+        LIFECYCLE_MODEL_VERSION,
     )
 
     strategy = STRATEGY_REGISTRY.get(strategy_type_id)
@@ -431,6 +520,24 @@ def run_reeval_backtest(
 
     loader = loader or DataLoader()
     params = dict(params or {})
+    winner_mode = params.pop("_reeval_winner_mode", None)
+    reeval_objective_identity = params.pop("_reeval_objective_identity", None)
+    if winner_mode not in {"eval", "pa"}:
+        return {"error": f"winner_mode must be explicitly eval or pa, got {winner_mode!r}"}
+    try:
+        # reeval_winner injects the operator settings explicitly.  The pure
+        # compute core keeps the current production default when called by a
+        # direct test/tool, avoiding an ambient settings fallback.
+        account_size = int(params.pop("_reeval_account_size", 50000))
+    except (TypeError, ValueError):
+        return {"error": "unsupported Apex account size for re-evaluation"}
+    drawdown_type = str(
+        params.pop("_reeval_drawdown_type", "eod")
+    ).lower()
+    if account_size not in APEX_ACCOUNTS:
+        return {"error": f"unsupported Apex account_size={account_size}"}
+    if drawdown_type not in {"eod", "intraday"}:
+        return {"error": f"unsupported Apex drawdown_type={drawdown_type!r}"}
     params.pop("contract_size", None)
     base_tf = base_timeframe or params.get("base_timeframe", "1m")
 
@@ -500,6 +607,16 @@ def run_reeval_backtest(
             "apex_evaluation_error": None,
             "data_days": data_days,
             "backtest_execution_contract": bt.execution_assumptions,
+            "winner_mode": winner_mode,
+            "objective_identity": reeval_objective_identity,
+            "apex_account_size": account_size,
+            "apex_drawdown_type": drawdown_type,
+            "economics_epoch": ECONOMICS_EPOCH,
+            "cost_model_version": COST_MODEL_VERSION,
+            "fill_model_version": FILL_MODEL_VERSION,
+            "lifecycle_model_version": LIFECYCLE_MODEL_VERSION,
+            "apex_simulation_contract_version": APEX_SIMULATION_CONTRACT_VERSION,
+            "comparison_eligible": winner_mode == "eval",
         }
 
     # Raw metrics — same formulas as src/main.py:791-825 (the discovery engine).
@@ -515,19 +632,33 @@ def run_reeval_backtest(
     profit_factor = float(wins_sum / losses_sum) if losses_sum > 0 else 10.0
     total_trades = int(len(trades_df))
 
-    # Apex phase pass rates. evaluate_strategy_for_apex needs CloseTime/Profit/MAE
-    # columns — all emitted by VectorizedBacktester.run. A failure here remains
-    # observe-only, but is returned explicitly rather than silently presenting the
-    # zeroed metrics as a successful Apex evaluation.
+    # Run the same corrected V5 evaluator as discovery.  In PA mode the
+    # product-specific lifecycle contract is mandatory; never fall back to the
+    # legacy Apex phase score when the cash model cannot be resolved.
     apex_evaluation_error = None
+    lifecycle_contract = None
+    if winner_mode == "pa":
+        if drawdown_type != "eod":
+            return {
+                "error": "PA re-evaluation requires the supported Apex EOD contract"
+            }
+        lifecycle_contract, lifecycle_error = canonical_pa_lifecycle_contract_for_firm(
+            APEX_ACCOUNTS[account_size], 1.0
+        )
+        if lifecycle_contract is None:
+            return {"error": f"unsupported PA lifecycle economics: {lifecycle_error}"}
     try:
-        apex = evaluate_strategy_for_apex(
-            # VectorizedBacktester always emits a one-mini-equivalent source
-            # artifact. The winner's requested size is a downstream target, not
-            # the base size of this freshly generated trade frame.
+        apex = evaluate_strategy_v5(
             trades_df,
             str(instrument_id),
-            1.0,
+            base_contracts=1.0,
+            account_size=account_size,
+            drawdown_type=drawdown_type,
+            lifecycle_contract=lifecycle_contract,
+            lifecycle_strategy_identity=(
+                f"apex:{instrument_id};contracts:1;fixed"
+                if lifecycle_contract is not None else None
+            ),
         )
     except Exception as e:  # noqa: BLE001
         apex_evaluation_error = str(e)
@@ -536,6 +667,17 @@ def run_reeval_backtest(
         )
         apex = {}
 
+    if winner_mode == "pa":
+        pa = apex.get("pa") or {}
+        economic_score = pa.get("pa_economic_score_90d")
+        if economic_score is None:
+            apex_evaluation_error = (
+                "corrected PA cash lifecycle score unavailable; comparison suppressed"
+            )
+    else:
+        eval_result = apex.get("eval") or {}
+        economic_score = score_for_eval(eval_result, apex.get("market_edge") or {})
+
     return {
         "net_profit": net_profit,
         "sharpe_ratio": sharpe,
@@ -543,16 +685,25 @@ def run_reeval_backtest(
         "win_rate": win_rate,
         "profit_factor": profit_factor,
         "total_trades": total_trades,
-        "apex_score": float(apex.get("potential_score", 0.0) or 0.0),
-        "p1_pass_rate": float((apex.get("phase1") or {}).get("pr90", 0.0) or 0.0),
-        "p2_pass_rate": float((apex.get("phase2") or {}).get("pr90", 0.0) or 0.0),
-        "p3_pass_rate": float((apex.get("phase3") or {}).get("pr365", 0.0) or 0.0),
-        "apex_simulation_cost_version": apex.get(
-            "simulation_cost_treatment_version"
-        ),
+        "apex_score": float(economic_score or 0.0),
+        "optimization_score": float(economic_score or 0.0),
+        "p1_pass_rate": float((apex.get("eval") or {}).get("pass_rate_90d", 0.0) or 0.0),
+        "p2_pass_rate": float((apex.get("pa") or {}).get("survival_rate_90d", 0.0) or 0.0),
+        "p3_pass_rate": float((apex.get("pa") or {}).get("survival_rate_365d", 0.0) or 0.0),
+        "apex_simulation_cost_version": PHASE_SIMULATION_COST_VERSION,
         "apex_evaluation_error": apex_evaluation_error,
         "data_days": data_days,
         "backtest_execution_contract": bt.execution_assumptions,
+        "winner_mode": winner_mode,
+        "objective_identity": reeval_objective_identity,
+        "apex_account_size": account_size,
+        "apex_drawdown_type": drawdown_type,
+        "economics_epoch": ECONOMICS_EPOCH,
+        "cost_model_version": COST_MODEL_VERSION,
+        "fill_model_version": FILL_MODEL_VERSION,
+        "lifecycle_model_version": LIFECYCLE_MODEL_VERSION,
+        "apex_simulation_contract_version": APEX_SIMULATION_CONTRACT_VERSION,
+        "comparison_eligible": apex_evaluation_error is None,
     }
 
 
@@ -578,10 +729,14 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
                        r.max_drawdown, r.win_rate, r.profit_factor, r.total_trades,
                        r.apex_phase1_pr90, r.apex_phase2_pr90, r.apex_phase3_pr365,
                        r.optimization_score,
-                       r.backtest_start, r.backtest_end
+                       r.backtest_start, r.backtest_end,
+                       w.winner_mode, r.optimization_mode, r.provenance,
+                       r.objective_identity, r.fill_model_version
                 FROM winners w
                 JOIN runs r ON r.id = w.run_id
                 WHERE w.id = :wid
+                  AND w.winner_mode IN ('eval', 'pa')
+                  AND r.optimization_mode = w.winner_mode
             """),
             {"wid": winner_id},
         ).fetchone()
@@ -616,13 +771,31 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         except (ValueError, TypeError):
             pass
 
+    winner_mode = getattr(winner, "winner_mode", None)
+    optimization_mode = getattr(winner, "optimization_mode", None)
+    if winner_mode not in {"eval", "pa"} or optimization_mode != winner_mode:
+        return {"error": "winner has no exact supported optimization mode"}
+
     # Re-backtest on current data + evaluate Apex phases (real entry points —
     # #865). run_reeval_backtest returns {"error": ...} on any failure and never
     # raises, so a single bad winner cannot sink the nightly run.
+    reeval_params = dict(winner.parameters or {})
+    current_objective_identity = current_research_objective_identity(
+        mode=winner_mode,
+        settings=settings,
+    )
+    reeval_params.update(
+        {
+            "_reeval_winner_mode": winner_mode,
+            "_reeval_objective_identity": current_objective_identity,
+            "_reeval_account_size": getattr(settings, "ralph_apex_account_size", 50000),
+            "_reeval_drawdown_type": getattr(settings, "ralph_apex_drawdown_type", "eod"),
+        }
+    )
     current = run_reeval_backtest(
         winner.strategy_type_id,
         winner.instrument_id,
-        winner.parameters or {},
+        reeval_params,
         winner.base_timeframe,
         winner.contract_size,
     )
@@ -643,19 +816,34 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     # without risking a false degradation alert/feedback write. Keep storing the
     # current score for observation, but neutralize only the cross-epoch Apex
     # component until both sides carry a comparable typed version.
-    comparison_original = dict(original)
-    comparison_original["apex_score"] = 0.0
-    degradation = check_degradation(comparison_original, current)
-    hard = check_hard_degradation(
-        comparison_original,
+    original_provenance = getattr(winner, "provenance", None)
+    epochs_match, epoch_reason = economic_epochs_comparable(
+        original_provenance,
         current,
-        HardDegradationThresholds(
-            profit_ratio=getattr(settings, "ralph_hard_degradation_profit_ratio", 0.25),
-            sharpe_floor=getattr(settings, "ralph_hard_degradation_sharpe_floor", 0.0),
-            apex_score_ratio=getattr(settings, "ralph_hard_degradation_apex_ratio", 0.5),
-            min_trades=getattr(settings, "ralph_hard_degradation_min_trades", 20),
-        ),
+        winner_mode,
+        getattr(winner, "objective_identity", None),
     )
+    if epochs_match:
+        comparison_original = dict(original)
+        degradation = check_degradation(comparison_original, current)
+        hard = check_hard_degradation(
+            comparison_original,
+            current,
+            HardDegradationThresholds(
+                profit_ratio=getattr(settings, "ralph_hard_degradation_profit_ratio", 0.25),
+                sharpe_floor=getattr(settings, "ralph_hard_degradation_sharpe_floor", 0.0),
+                apex_score_ratio=getattr(settings, "ralph_hard_degradation_apex_ratio", 0.5),
+                min_trades=getattr(settings, "ralph_hard_degradation_min_trades", 20),
+            ),
+        )
+    else:
+        # No degradation, kill, transition, or feedback comparison is valid
+        # across missing/mismatched typed economic epochs.
+        comparison_original = dict(original)
+        degradation = DegradationResult(
+            is_degraded=False, reasons=[epoch_reason], metrics={}
+        )
+        hard = HardDegradationResult(is_hard=False, reasons=[], metrics={})
 
     # #878: comparable-data guard. The degradation verdicts above compare ABSOLUTE
     # metrics (net profit, Apex score) of the current re-backtest to the winner's
@@ -681,7 +869,7 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         original_days,
         getattr(settings, "ralph_reeval_min_comparable_ratio", 0.9),
     )
-    if insufficient:
+    if insufficient and epochs_match:
         degradation = DegradationResult(
             is_degraded=False, reasons=[insufficient_reason], metrics=degradation.metrics
         )
@@ -693,12 +881,15 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
             getattr(settings, "ralph_reeval_min_comparable_ratio", 0.9),
         )
 
-    apex_epoch_note = (
-        "apex_epoch_incomparable: current="
-        f"{current.get('apex_simulation_cost_version') or 'unknown'}; "
-        "original=unversioned; apex delta suppressed pending #1899"
+    if insufficient and insufficient_reason not in degradation.reasons:
+        degradation_reasons = [*degradation.reasons, insufficient_reason]
+    else:
+        degradation_reasons = degradation.reasons
+    apex_epoch_note = epoch_reason if not epochs_match else (
+        "economic_epoch_comparable: "
+        f"{current.get('economics_epoch')}"
     )
-    persisted_reasons = [*degradation.reasons, apex_epoch_note]
+    persisted_reasons = [*degradation_reasons, apex_epoch_note]
 
     # Store in winner_performance table
     today = date.today()
@@ -762,9 +953,12 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
                 "p2": current["p2_pass_rate"],
                 "p3": current["p3_pass_rate"],
                 "apex": current["apex_score"],
-                "pd": current["net_profit"] - original["net_profit"],
-                "sd": current["sharpe_ratio"] - original["sharpe_ratio"],
-                "ad": None,
+                "pd": current["net_profit"] - original["net_profit"]
+                if epochs_match and not insufficient else None,
+                "sd": current["sharpe_ratio"] - original["sharpe_ratio"]
+                if epochs_match and not insufficient else None,
+                "ad": (current["apex_score"] - original["apex_score"])
+                if epochs_match and not insufficient else None,
                 "flag": degradation.is_degraded,
                 "reason": "; ".join(persisted_reasons),
             },
@@ -786,7 +980,8 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         "insufficient_comparable_data": insufficient,
         "current_days": current_days,
         "original_days": original_days,
-        "apex_epoch_comparable": False,
+        "economic_epoch_comparable": epochs_match,
+        "apex_epoch_comparable": epochs_match,
         "apex_epoch_note": apex_epoch_note,
         "degradation": {
             "is_degraded": degradation.is_degraded,

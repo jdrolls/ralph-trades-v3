@@ -14,6 +14,7 @@ from src.core.firm_configs import (
     CURRENT_SCORE_VERSION,
     FIRM_SIMULATION_CONTRACT_VERSION,
     canonical_pa_lifecycle_contract_for_firm,
+    UNSUPPORTED_CANONICAL_LIFECYCLE_IDENTITIES,
     firm_simulation_contract,
     pa_lifecycle_contract_for_firm,
     run_pa_sim_firm,
@@ -208,6 +209,15 @@ def test_apex_cash_contract_rejects_tampering_sizing_and_unknown_size():
     assert wrong_sizing_payload["cash_lifecycle"]["supported"] is False
     assert unknown_contract is None
     assert "no confirmed Apex EOD daily-loss limit" in unknown_error
+
+
+def test_bulenox_canonical_lifecycle_is_explicitly_unsupported():
+    contract, reason = canonical_pa_lifecycle_contract_for_firm(
+        ALL_FIRM_CONFIGS["bulenox"][50000], 1.0
+    )
+    assert contract is None
+    assert reason == UNSUPPORTED_CANONICAL_LIFECYCLE_IDENTITIES["bulenox"]
+    assert "complete current Master" in reason
 
 
 def test_cash_contract_fails_closed_for_wrong_firm_or_account_bundle():

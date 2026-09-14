@@ -149,10 +149,6 @@ CREATE TABLE IF NOT EXISTS public.winner_economic_evaluations (
         AND jsonb_typeof(lifecycle_result) = 'object'
         AND jsonb_typeof(lifecycle_starts) = 'array'
         AND jsonb_typeof(provenance) = 'object'
-    ),
-    CONSTRAINT winner_economic_evaluations_identity UNIQUE (
-        winner_id, epoch_id, firm, product, plan, stage, account_size,
-        horizon_days, currency
     )
 );
 

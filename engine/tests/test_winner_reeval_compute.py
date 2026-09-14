@@ -150,7 +150,7 @@ def test_run_reeval_backtest_produces_real_metrics(monkeypatch):
     out = wr.run_reeval_backtest(
         strategy_type_id="fake_strat",
         instrument_id="MCL.v.0",
-        params={"tp_ticks": 40, "sl_ticks": 20},
+        params={"tp_ticks": 40, "sl_ticks": 20, "_reeval_winner_mode": "eval"},
         base_timeframe="1m",
         contract_size=1.0,
         loader=loader,
@@ -174,6 +174,37 @@ def test_run_reeval_backtest_produces_real_metrics(monkeypatch):
     assert out["apex_evaluation_error"] is None
 
 
+def test_run_reeval_requires_explicit_mode(monkeypatch):
+    _patch_registry(monkeypatch, _FakeStrategy(entry_idx=5))
+    out = wr.run_reeval_backtest(
+        "fake_strat", "MCL.v.0", {}, "1m", 1.0,
+        loader=_FakeLoader(_climbing_1m_frame()),
+    )
+    assert "error" in out
+    assert "winner_mode" in out["error"]
+
+
+def test_pa_reeval_never_falls_back_to_legacy_score(monkeypatch):
+    _patch_registry(monkeypatch, _FakeStrategy(entry_idx=5))
+    import src.core.apex as apex
+
+    monkeypatch.setattr(
+        apex,
+        "evaluate_strategy_v5",
+        lambda *args, **kwargs: {
+            "eval": {}, "pa": {"pa_economic_score_90d": None}, "market_edge": {},
+        },
+    )
+    out = wr.run_reeval_backtest(
+        "fake_strat", "MCL.v.0",
+        {"_reeval_winner_mode": "pa"}, "1m", 1.0,
+        loader=_FakeLoader(_climbing_1m_frame()),
+    )
+    assert out["apex_score"] == 0.0
+    assert out["comparison_eligible"] is False
+    assert "corrected PA cash lifecycle" in out["apex_evaluation_error"]
+
+
 def test_run_reeval_declares_fresh_backtest_as_one_contract(monkeypatch):
     """A winner target size must not masquerade as the artifact's source size."""
     _patch_registry(monkeypatch, _FakeStrategy(entry_idx=5))
@@ -182,19 +213,18 @@ def test_run_reeval_declares_fresh_backtest_as_one_contract(monkeypatch):
 
     import src.core.apex as apex
 
-    def _capture(_trades, _instrument, base_contracts):
+    def _capture(_trades, _instrument, base_contracts, **_kwargs):
         captured["base_contracts"] = base_contracts
         return {
-            "potential_score": 0.0,
-            "phase1": {},
-            "phase2": {},
-            "phase3": {},
-            "simulation_cost_treatment_version": apex.PHASE_SIMULATION_COST_VERSION,
+            "eval": {"pass_rate_90d": 0.0, "avg_days_to_pass": 30.0},
+            "pa": {},
+            "market_edge": {},
         }
 
-    monkeypatch.setattr(apex, "evaluate_strategy_for_apex", _capture)
+    monkeypatch.setattr(apex, "evaluate_strategy_v5", _capture)
     out = wr.run_reeval_backtest(
-        "fake_strat", "MCL.v.0", {"tp_ticks": 40, "sl_ticks": 20},
+        "fake_strat", "MCL.v.0",
+        {"tp_ticks": 40, "sl_ticks": 20, "_reeval_winner_mode": "eval"},
         "1m", 0.1, loader=loader,
     )
 
@@ -206,14 +236,17 @@ def test_unknown_instrument_is_a_real_error_not_es_default(monkeypatch):
     _patch_registry(monkeypatch, _FakeStrategy())
     loader = _FakeLoader(_climbing_1m_frame())
     out = wr.run_reeval_backtest(
-        "fake_strat", "ZZZ.v.0", {}, "1m", 1.0, loader=loader
+        "fake_strat", "ZZZ.v.0", {"_reeval_winner_mode": "eval"}, "1m", 1.0, loader=loader
     )
     assert "error" in out
     assert "instrument config" in out["error"].lower()
 
 
 def test_unregistered_strategy_is_a_real_error():
-    out = wr.run_reeval_backtest("nope_not_registered", "MCL.v.0", {}, "1m", 1.0)
+    out = wr.run_reeval_backtest(
+        "nope_not_registered", "MCL.v.0",
+        {"_reeval_winner_mode": "eval"}, "1m", 1.0
+    )
     assert "error" in out
     assert "not registered" in out["error"]
 
