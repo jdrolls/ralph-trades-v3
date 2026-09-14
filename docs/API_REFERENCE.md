@@ -28,6 +28,7 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 11. [Reference Data](#reference-data)
 12. [Live Trading](#live-trading) (V4.0)
 13. [Performance Monitoring](#performance-monitoring) (V4.0)
+14. [Opportunity Contract](#opportunity-contract) (Issue #1902)
 
 ---
 
@@ -979,6 +980,37 @@ Get all winners flagged as degraded.
 
 ---
 
+## Opportunity Contract
+
+### GET /api/opportunities
+
+Authenticated, read-only ranking for a new evaluation attempt or a newly
+created PA. It consumes exact-version immutable economic evaluations and orders
+unconditional `net_received_cash` descending with `winner_id` as the stable
+tie-break. It never ranks a continuing account or falls back to legacy firm
+scores.
+
+The request must pin `as_of`, source snapshot ID/hash, ranking and strategy-scope
+versions, firm/product/plan/account size/stage/currency/horizon, economic/cost/
+fill/rule versions, evidence tier, and maximum data age. The first request for a
+known source scope may use any syntactically valid fingerprint as a discovery
+probe: a `409 strategy_scope_fingerprint_mismatch` response returns the
+server-computed `snapshot.strategy_scope_fingerprint`. Retry with that value and
+the identical as-of/source identity. This explicit two-step handshake prevents a
+caller from claiming an unverified candidate scope.
+
+Pagination cursors bind the as-of, source identity, scope fingerprint, and full
+result-set hash. A changed result returns `409 snapshot_changed_during_pagination`
+instead of mixing pages. Other `409` responses are complete diagnostic contract
+envelopes (for example, no compatible evidence or no actionable execution
+certificate), not empty successful rankings.
+
+Legacy candidate, best-firm, scaling, and provisional-bench endpoints remain
+available as analytics, but their response metadata sets
+`recommendation_allowed: false` and points here.
+
+---
+
 ## Error Handling
 
 All endpoints return JSON errors:
@@ -1013,4 +1045,3 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "SELECT status, COUNT(*)
 ```
 
 ---
-

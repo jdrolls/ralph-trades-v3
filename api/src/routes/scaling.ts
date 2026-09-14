@@ -214,7 +214,16 @@ router.get('/api/scaling/scenarios', async (c) => {
     };
   });
 
-  return c.json({ scenarios, promo });
+  return c.json({
+    scenarios,
+    promo,
+    ranking_contract: {
+      status: 'legacy_scenario_analytics_only',
+      recommendation_allowed: false,
+      canonical_url: '/api/opportunities',
+      reason: 'Static cost scenarios do not implement strategy-level net-received-cash ranking.',
+    },
+  });
 });
 
 // GET /api/scaling/optimize?budget=N — given budget cap, recommend firm/size combo
@@ -307,6 +316,12 @@ router.get('/api/scaling/optimize', async (c) => {
     pick_count: picks.length,
     expected_avg_days_to_pass: Number(avgDaysWeighted.toFixed(1)),
     picks,
+    ranking_contract: {
+      status: 'legacy_scenario_analytics_only',
+      recommendation_allowed: false,
+      canonical_url: '/api/opportunities',
+      reason: 'Greedy time-to-funded picks are not purchase recommendations.',
+    },
     note: 'Greedy: sorted by avg_eval_days ASC then cost ASC, capped at 5 picks per firm. Apex avg_days defaults to 14 (not in winner_firm_scores).',
   });
 });
