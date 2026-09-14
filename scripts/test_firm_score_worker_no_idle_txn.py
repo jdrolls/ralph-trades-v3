@@ -66,7 +66,7 @@ def install_import_shims() -> None:
     firm_configs.FIRM_SCORE_EPOCH = "test-epoch-v1"
     firm_configs.FIRM_SIMULATION_CONTRACT_VERSION = "test-simulation-v1"
     firm_configs.canonical_pa_lifecycle_contract_for_firm = (
-        lambda config, contracts: (None, "unsupported in test")
+        lambda config, contracts: ({"version": "test-lifecycle-v1"}, None)
     )
     firm_configs.get_firm_config = lambda firm, size: {}
     firm_configs.score_winner_all_firms_batched = lambda winner_id, pairs, winner_row: {}
@@ -155,6 +155,71 @@ def test_winners_lookup_casts_ids_bind_to_uuid_array():
         "use CAST(:ids AS uuid[]) instead (#907)"
 
 
+def test_unsupported_economic_pairs_skip_the_backtest(monkeypatch):
+    module = import_firm_score_worker_module()
+    pairs = [("bulenox", 50_000), ("tradeify", 100_000)]
+    monkeypatch.setattr(
+        module,
+        "lifecycle_contracts_for_pairs",
+        lambda selected, winner: ({}, {pair: "missing product contract" for pair in selected}),
+    )
+    monkeypatch.setattr(
+        module,
+        "score_winner_all_firms_batched",
+        lambda *args, **kwargs: pytest.fail("unsupported pairs must not start a backtest"),
+    )
+
+    batch, errors = module.score_supported_economic_pairs("winner-1", pairs, None)
+
+    assert errors == {pair: "missing product contract" for pair in pairs}
+    assert set(batch) == set(pairs)
+    assert all(
+        result["error"]
+        == "economic_evaluation_unavailable: missing product contract"
+        for result in batch.values()
+    )
+
+
+def test_mixed_economic_batch_scores_only_supported_pairs(monkeypatch):
+    module = import_firm_score_worker_module()
+    supported = ("apex", 50_000)
+    unsupported = ("bulenox", 50_000)
+    observed = {}
+
+    monkeypatch.setattr(
+        module,
+        "lifecycle_contracts_for_pairs",
+        lambda selected, winner: (
+            {supported: {"version": "apex-test-v1"}},
+            {unsupported: "missing product contract"},
+        ),
+    )
+
+    def scorer(winner_id, selected, winner_row, *, lifecycle_contracts):
+        observed.update(
+            winner_id=winner_id,
+            pairs=selected,
+            contracts=lifecycle_contracts,
+        )
+        return {supported: {"error": None}, "__meta__": {"trade_count": 1}}
+
+    monkeypatch.setattr(module, "score_winner_all_firms_batched", scorer)
+
+    batch, _ = module.score_supported_economic_pairs(
+        "winner-2", [supported, unsupported], None
+    )
+
+    assert observed == {
+        "winner_id": "winner-2",
+        "pairs": [supported],
+        "contracts": {supported: {"version": "apex-test-v1"}},
+    }
+    assert batch[supported]["error"] is None
+    assert batch[unsupported]["error"] == (
+        "economic_evaluation_unavailable: missing product contract"
+    )
+
+
 def test_isolated_persist_helper_runs_no_compute_and_savepoints_each_winner():
     src = (Path(__file__).resolve().parent / "firm_score_worker.py").read_text()
     tree = ast.parse(src)
@@ -186,7 +251,12 @@ def test_batch_compute_is_hoisted_out_of_get_db_session():
         if isinstance(n, ast.FunctionDef) and n.name == "main"
     )
 
-    assert "score_winner_all_firms_batched" in _call_names(main_fn)
+    assert "score_supported_economic_pairs" in _call_names(main_fn)
+    helper_fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "score_supported_economic_pairs"
+    )
+    assert "score_winner_all_firms_batched" in _call_names(helper_fn)
     get_db_blocks_calling_compute = [
         n for n in ast.walk(main_fn)
         if isinstance(n, ast.With)
