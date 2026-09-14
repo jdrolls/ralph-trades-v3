@@ -62,12 +62,13 @@ beforeAll(async () => {
 // #987 — delete every marked row in FK-safe order. The global candidate pool (fetchTopCandidates
 // ignores firm) means leftover winners would pollute later tests, so clean after EACH test.
 async function cleanup(): Promise<void> {
+  await sql`DELETE FROM archetype_verdicts WHERE archetype_key LIKE ${MARKER + '|%'}`;
   await sql`DELETE FROM live_positions WHERE live_strategy_id IN (
       SELECT id FROM live_strategies WHERE winner_id IN (SELECT id FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE}))`;
   await sql`DELETE FROM forward_test_bench WHERE firm LIKE ${MARKER + '%'}`;
   await sql`DELETE FROM live_strategies WHERE winner_id IN (SELECT id FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE})`;
   await sql`DELETE FROM winners WHERE strategy_type_id = ${STRATEGY_TYPE}`;
-  await sql`DELETE FROM runs WHERE parameter_hash LIKE ${MARKER + '%'}`;
+  await sql`DELETE FROM runs WHERE optimization_mode='pa' AND parameter_hash LIKE ${MARKER + '%'}`;
   await sql`DELETE FROM forward_test_config WHERE firm LIKE ${MARKER + '%'}`;
   await sql`DELETE FROM sim_accounts WHERE name LIKE ${MARKER + '%'}`;
 }
@@ -97,15 +98,15 @@ function uniqueFirm(tag: string): string {
 
 async function seedWinner(score: number): Promise<string> {
   const run = await sql<{ id: string }[]>`
-    INSERT INTO runs (id, parameters, parameter_hash, backtest_start, backtest_end)
-    VALUES (gen_random_uuid(), '{}'::jsonb, ${MARKER + '_'} || gen_random_uuid()::text,
+    INSERT INTO runs (id, optimization_mode, parameters, parameter_hash, backtest_start, backtest_end)
+    VALUES (gen_random_uuid(), 'pa', '{}'::jsonb, ${MARKER + '_'} || gen_random_uuid()::text,
             NOW() - INTERVAL '120 days', NOW() - INTERVAL '60 days')
     RETURNING id
   `;
   const winner = await sql<{ id: string }[]>`
-    INSERT INTO winners (id, run_id, strategy_type_id, instrument_id, parameters, net_profit,
+    INSERT INTO winners (id, run_id, winner_mode, strategy_type_id, instrument_id, parameters, net_profit,
                          trials_at_discovery, status, apex_potential_score)
-    VALUES (gen_random_uuid(), ${run[0].id}, ${STRATEGY_TYPE}, 'NQ.v.0',
+    VALUES (gen_random_uuid(), ${run[0].id}, 'pa', ${STRATEGY_TYPE}, 'NQ.v.0',
             '{"sl_ticks":20}'::jsonb, 1000, 100, 'validated', ${score})
     RETURNING id
   `;
@@ -175,6 +176,52 @@ async function rotate(firm: string): Promise<{ retirements: Array<{ bench_row_id
 }
 
 describe('#987 rotation immunity', () => {
+  test('protects a viable final contributor, never failed/rejected/degraded or incomplete pools', async () => {
+    const { benchSeatAccruing } = await import('../refresh_bench.ts');
+    const firm = uniqueFirm('near');
+    await seedFirm(firm);
+    // Six matches in 35 days fails the original 21-day forecast but can reach
+    // ten within 90 days; the pool already has two independent verified seats.
+    const candidate = await seedSeat(firm, { executionStatus: 'verifying', matchedTrades: 6, t0Count: 0, ageDays: 35, score: 0.01 });
+    const key = `${MARKER}|standard|limit_scalp|wide`;
+    await sql`UPDATE winners SET edge_status='edge_validated', assignment_eligible=true WHERE id=${candidate.winnerId}`;
+    await sql`UPDATE live_strategies SET archetype_key=${key} WHERE winner_id=${candidate.winnerId}`;
+    await sql`INSERT INTO archetype_verdicts (archetype_key, status, pooled_matched, pooled_t0,
+      pooled_regimes, distinct_seats, verified_seats, every_contributor_t0_zero, source_run_at, execution_fingerprint)
+      VALUES (${key}, 'archetype_unverified', 37, 0, 2, 3, 2, true, now(), 'issue987-test')`;
+    const protectedNow = async () => {
+      const result = await sql`SELECT ${benchSeatAccruing(sql as never)} AS protected
+        FROM forward_test_bench WHERE id=${candidate.benchId}`;
+      return result[0].protected;
+    };
+    expect(await protectedNow()).toBe(true);
+    await sql`UPDATE winners SET assignment_eligible=false WHERE id=${candidate.winnerId}`;
+    expect(await protectedNow()).toBe(false);
+    await sql`UPDATE winners SET assignment_eligible=true, edge_status='edge_rejected' WHERE id=${candidate.winnerId}`;
+    expect(await protectedNow()).toBe(false);
+    await sql`UPDATE winners SET edge_status='edge_validated' WHERE id=${candidate.winnerId}`;
+    for (const state of [
+      { verified_seats: 1, pooled_regimes: 2, pooled_matched: 37, every_contributor_t0_zero: true },
+      { verified_seats: 2, pooled_regimes: 1, pooled_matched: 37, every_contributor_t0_zero: true },
+      { verified_seats: 2, pooled_regimes: 2, pooled_matched: 19, every_contributor_t0_zero: true },
+      { verified_seats: 2, pooled_regimes: 2, pooled_matched: 37, every_contributor_t0_zero: false },
+    ]) {
+      await sql`UPDATE archetype_verdicts SET ${sql(state)} WHERE archetype_key=${key}`;
+      expect(await protectedNow()).toBe(false);
+    }
+    await sql`UPDATE archetype_verdicts SET verified_seats=2, pooled_regimes=2,
+      pooled_matched=37, every_contributor_t0_zero=true WHERE archetype_key=${key}`;
+    await sql`UPDATE live_strategies SET execution_status='exec_failed', fail_reason='test'
+      WHERE winner_id=${candidate.winnerId}`;
+    expect(await protectedNow()).toBe(false);
+    await sql`UPDATE live_strategies SET execution_status='verifying', fail_reason=NULL, t0_count=1
+      WHERE winner_id=${candidate.winnerId}`;
+    expect(await protectedNow()).toBe(false);
+    await sql`UPDATE live_strategies SET t0_count=0 WHERE winner_id=${candidate.winnerId}`;
+    await sql`UPDATE forward_test_bench SET enrolled_at=now()-interval '60 days' WHERE id=${candidate.benchId}`;
+    expect(await protectedNow()).toBe(false);
+  });
+
   test('protects an on-pace accruing worst seat and rotates a non-immune seat instead', async () => {
     const firm = uniqueFirm('a');
     await seedFirm(firm);

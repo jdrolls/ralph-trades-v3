@@ -2257,7 +2257,7 @@ def _has_gate_version_column(db) -> bool:
 
 def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt, unmatched_live,
              regimes, pnl_gap, fail_reason, dry_run, evidence_entry_model=None,
-             regime_labels=None):
+             regime_labels=None, source_identity=None):
     if dry_run or db is None:
         return
     if current_status == "grandfathered":
@@ -2265,9 +2265,27 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
 
     from sqlalchemy import text
 
+    # Verified bench anchors now keep accruing evidence. Recheck the entire scored
+    # identity at write time: a promotion, rotation, or session edit during a long
+    # rescore must never receive the old anchor's verdict (including a passing one).
+    anchor_where = ""
+    anchor_params = {}
+    if current_status == "execution_verified":
+        if not source_identity or any(k not in source_identity for k in ANCHOR_IDENTITY_FIELDS):
+            raise RuntimeError("verified anchor refresh requires its scored identity")
+        anchor_where = (
+            " AND role='bench' AND is_enabled=true AND execution_status='execution_verified'"
+            " AND COALESCE(inherited_status,'') <> 'inherited_from_archetype'"
+        )
+        for field in ANCHOR_IDENTITY_FIELDS:
+            anchor_where += f" AND {field} IS NOT DISTINCT FROM :anchor_{field}"
+            anchor_params[f"anchor_{field}"] = source_identity[field]
+
     def _guard(res):
         rc = getattr(res, "rowcount", None)
         if rc is None:
+            if current_status == "execution_verified":
+                raise RuntimeError("verified anchor refresh returned unknown rowcount")
             print(f"⚠ execution_verify: UPDATE on live_strategy {sid} returned unknown rowcount — cannot verify single-row write")
         elif rc != 1:
             raise RuntimeError(f"execution_verify: scoped UPDATE on live_strategy {sid} touched {rc} rows (expected exactly 1)")
@@ -2316,7 +2334,7 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             "execution_verified_at=:va, "
             "evidence_entry_model=CASE WHEN :eem IS NULL THEN evidence_entry_model ELSE :eem END "
             + _gate_set +
-            " WHERE id=:sid"
+            " WHERE id=:sid" + anchor_where
         ),
         {
             "sid": sid,
@@ -2335,6 +2353,7 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, unmatched_bt
             # Only a counterfactual that actually ran may name its evidence model.
             "eem": evidence_entry_model,
             "gv": EXECUTION_GATE_VERSION,
+            **anchor_params,
         },
     )
     _guard(res)
@@ -2588,7 +2607,8 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
         # #1142: unmatched counts stay NULL here — this defer never computed a
         # backtest signal set, and a 0 would read downstream as a VERIFIED
         # zero-opportunity window rather than as absent evidence.
-        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, None, None, 0, 0.0, reason, args.dry_run)
+        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, None, None, 0, 0.0,
+                 reason, args.dry_run, source_identity=_anchor_identity(seat))
     except Exception as exc:
         reason = f"{reason}; persist error: {exc}"
     return {
@@ -2617,6 +2637,7 @@ def _defer_result_dict(seat, reason, is_error_defer=False):
     return {
         "id": sid,
         "current_status": current_status,
+        "source_identity": _anchor_identity(seat),
         "status": "verifying",
         "reason": reason,
         "t0": 0,
@@ -2633,6 +2654,16 @@ def _defer_result_dict(seat, reason, is_error_defer=False):
         "pnl_gap": 0.0,
         "is_error_defer": is_error_defer,
     }
+
+
+ANCHOR_IDENTITY_FIELDS = (
+    "winner_id", "sim_account_id", "contract_size", "session_start", "session_end", "trading_days",
+    "execution_evidence_reset_at", "session_entry_model", "entry_timing_mode",
+)
+
+
+def _anchor_identity(seat):
+    return {field: _row_get(seat, field) for field in ANCHOR_IDENTITY_FIELDS}
 
 
 def persist_seat_result(db, result, args) -> None:
@@ -2655,7 +2686,7 @@ def persist_seat_result(db, result, args) -> None:
                  result.get("pnl_gap", 0.0),
                  result["reason"], args.dry_run,
                  result.get("evidence_entry_model"),
-                 result.get("regime_labels"))
+                 result.get("regime_labels"), result.get("source_identity"))
         return
 
     _persist(
@@ -2665,6 +2696,7 @@ def persist_seat_result(db, result, args) -> None:
         result["reason"], args.dry_run,
         result.get("evidence_entry_model"),
         result.get("regime_labels"),
+        result.get("source_identity"),
     )
 
 
@@ -3287,6 +3319,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         return {
             "id": sid,
             "current_status": current_status,
+            "source_identity": _anchor_identity(seat),
             "status": status,
             "reason": reason,
             # Provenance is stamped only after this exact model ran successfully.
@@ -3440,6 +3473,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         "id": _row_get(seat, "id"),
         "execution_status": _row_get(seat, "execution_status"),
         "winner_id": _row_get(seat, "winner_id"),
+        "sim_account_id": _row_get(seat, "sim_account_id"),
         "contract_size": _row_get(seat, "contract_size"),
         "role": _row_get(seat, "role"),
         "is_enabled": _row_get(seat, "is_enabled"),
@@ -3455,6 +3489,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         "has_forward_bench_row": _row_get(seat, "has_forward_bench_row"),
         "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
         "session_entry_model": _row_get(seat, "session_entry_model", "calendar_day"),
+        "entry_timing_mode": _row_get(seat, "entry_timing_mode"),
         "evidence_entry_model": _row_get(seat, "evidence_entry_model"),
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
@@ -3478,7 +3513,7 @@ def _load_seats(db, args):
     if args.strategy_id is not None:
         return db.execute(
             text(
-                "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+                "SELECT ls.id, ls.execution_status, ls.winner_id, ls.sim_account_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
                 "ls.session_entry_model, ls.evidence_entry_model, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
@@ -3503,7 +3538,7 @@ def _load_seats(db, args):
     if getattr(args, "live_monitor", False):
         return db.execute(
             text(
-                "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+                "SELECT ls.id, ls.execution_status, ls.winner_id, ls.sim_account_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
                 "ls.session_entry_model, ls.evidence_entry_model, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
@@ -3519,6 +3554,15 @@ def _load_seats(db, args):
         ).fetchall()
 
     status_filter = "('pending','verifying','exec_failed')" if getattr(args, "include_failed", False) else "('pending','verifying')"
+    # Seat verification is not the end of archetype evidence collection. In
+    # particular, a verified one-regime seat must keep reporting measured labels
+    # so the pool can reach its two-regime gate. Inherited descendants remain
+    # outside this independent-anchor cohort to prevent circular certification.
+    cohort_filter = (
+        f"(ls.execution_status IN {status_filter} OR "
+        "(ls.execution_status='execution_verified' AND "
+        "COALESCE(ls.inherited_status,'') <> 'inherited_from_archetype'))"
+    )
 
     # Cohort = promotion candidates only: live_strategies.role = 'bench'. This mirrors
     # the promotion gate (refresh_bench.ts promoteVerifiedBenchRows promotes ONLY
@@ -3539,7 +3583,7 @@ def _load_seats(db, args):
     # enabled cohort the funnel (ft_funnel.py) reports. See issue #513.
     return db.execute(
         text(
-            "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+            "SELECT ls.id, ls.execution_status, ls.winner_id, ls.sim_account_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
                 "ls.session_entry_model, ls.evidence_entry_model, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
@@ -3547,7 +3591,7 @@ def _load_seats(db, args):
             "w.best_session "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
-            f"WHERE ls.execution_status IN {status_filter} "
+            f"WHERE {cohort_filter} "
             "AND ls.execution_status != 'grandfathered' "
             "AND ls.role = 'bench' "
             "AND ls.is_enabled = true "
@@ -3577,7 +3621,7 @@ def _load_historical_seats(db, args):
 
     return db.execute(
         text(
-            "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+            "SELECT ls.id, ls.execution_status, ls.winner_id, ls.sim_account_id, ls.contract_size, "
             "ls.execution_evidence_reset_at, ls.entry_timing_mode, "
             "ls.session_entry_model, ls.evidence_entry_model, "
             "ls.session_start, ls.session_end, ls.trading_days, "
@@ -3896,6 +3940,7 @@ def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
         "id": sid,
         "execution_status": _row_get(seat, "execution_status"),
         "winner_id": _row_get(seat, "winner_id"),
+        "sim_account_id": _row_get(seat, "sim_account_id"),
         "contract_size": _row_get(seat, "contract_size"),
         "role": _row_get(seat, "role"),
         "is_enabled": _row_get(seat, "is_enabled"),
@@ -3911,6 +3956,7 @@ def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
         "has_forward_bench_row": _row_get(seat, "has_forward_bench_row"),
         "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
         "session_entry_model": _row_get(seat, "session_entry_model", "calendar_day"),
+        "entry_timing_mode": _row_get(seat, "entry_timing_mode"),
         "evidence_entry_model": _row_get(seat, "evidence_entry_model"),
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),

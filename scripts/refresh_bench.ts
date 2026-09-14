@@ -360,6 +360,8 @@ export interface ArchetypeTarget {
   regimeVerdict: RegimeVerdict;
   // Number of archetype_verify.py certification gates still failing.
   gatesRemaining: number;
+  // Tie-break equal gate counts by independent contributors still needed.
+  verifiedSeatsRemaining?: number;
 }
 
 export interface CoverageCandidate extends Candidate {
@@ -628,6 +630,7 @@ export function coverageTargetFromVerdict(input: {
     // Archetype observation promotes but never demotes instrument prediction: ES
     // stop_breakout/tight already pooled three regimes despite ES's 4.23% minority tail.
     regimeVerdict: pooledRegimes >= ARCHETYPE_MIN_REGIMES ? 'reachable' : instrumentRegimeVerdict,
+    verifiedSeatsRemaining: Math.max(0, ARCHETYPE_MIN_DISTINCT_SEATS - verifiedSeats),
     gatesRemaining:
       Number(pooledMatched < ARCHETYPE_MIN_MATCHED) +
       Number(pooledRegimes < ARCHETYPE_MIN_REGIMES) +
@@ -766,6 +769,9 @@ export function planCoverageEnrollment(input: {
   // nearest all five immutable verifier gates so the next seat can certify one.
   const targets = [...input.targets].sort((a, b) => {
     if (a.gatesRemaining !== b.gatesRemaining) return a.gatesRemaining - b.gatesRemaining;
+    const contributorGap = (a.verifiedSeatsRemaining ?? input.quorum)
+      - (b.verifiedSeatsRemaining ?? input.quorum);
+    if (contributorGap !== 0) return contributorGap;
     if (b.discoveryVolume !== a.discoveryVolume) return b.discoveryVolume - a.discoveryVolume;
     return a.akey.localeCompare(b.akey);
   });
@@ -781,6 +787,12 @@ export function planCoverageEnrollment(input: {
   }
   for (const group of candidatesByArchetype.values()) {
     group.sort((a, b) => {
+      // This is a scheduling preference, never a verification pass or a ban on
+      // slow research. Ten expected trades in 90 days is only an upper bound on
+      // matched evidence; realized matching remains the verifier's authority.
+      const aCanAccrue = coverageCandidateCanAccrue(a.expected_weekly_trades);
+      const bCanAccrue = coverageCandidateCanAccrue(b.expected_weekly_trades);
+      if (aCanAccrue !== bCanAccrue) return Number(bCanAccrue) - Number(aCanAccrue);
       if (b.score !== a.score) return b.score - a.score;
       return a.winner_id.localeCompare(b.winner_id);
     });
@@ -844,6 +856,11 @@ export function planCoverageEnrollment(input: {
   }
 
   return { picks, demand, capacityUnmeasured };
+}
+
+export function coverageCandidateCanAccrue(expectedWeeklyTrades: number | null): boolean {
+  return expectedWeeklyTrades !== null && Number.isFinite(expectedWeeklyTrades)
+    && expectedWeeklyTrades * VERIFICATION_EVIDENCE_DAYS / 7 >= ROTATE_ACCRUE_TARGET_MATCHED;
 }
 
 export interface DigestPayload {
@@ -2715,10 +2732,28 @@ export function benchSeatAccruing(sql: Sql) {
            AND ls.execution_status IN ('pending','verifying')
            AND COALESCE(ls.t0_count, 0) = 0
            AND COALESCE(ls.matched_trades, 0) >= ${ROTATE_ACCRUE_MIN_MATCHED}
-           AND COALESCE(ls.matched_trades, 0)::numeric
+           AND (COALESCE(ls.matched_trades, 0)::numeric
                  * (1 + ${ROTATE_ACCRUE_HORIZON_DAYS}::numeric
                         / GREATEST(1, (CURRENT_DATE - forward_test_bench.enrolled_at::date)))
                >= ${ROTATE_ACCRUE_TARGET_MATCHED}
+             OR (
+               -- Preserve a slower, viable final contributor without a manual pin.
+               -- Never extend protection to failed fidelity or rejected/degraded edge.
+               COALESCE(ls.matched_trades, 0)::numeric * ${VERIFICATION_EVIDENCE_DAYS}::numeric
+                 / GREATEST(1, (CURRENT_DATE - forward_test_bench.enrolled_at::date))
+                   >= ${ROTATE_ACCRUE_TARGET_MATCHED}
+               AND EXISTS (
+                 SELECT 1 FROM winners w
+                 JOIN archetype_verdicts av ON av.archetype_key = ls.archetype_key
+                  WHERE w.id = ls.winner_id AND w.edge_status = 'edge_validated'
+                    AND w.assignment_eligible = true
+                    AND av.status <> 'archetype_verified'
+                    AND av.verified_seats >= ${ARCHETYPE_MIN_DISTINCT_SEATS - 1}
+                    AND av.pooled_matched >= ${ARCHETYPE_MIN_MATCHED}
+                    AND av.pooled_regimes >= ${ARCHETYPE_MIN_REGIMES}
+                    AND av.every_contributor_t0_zero = true
+               )
+             ))
       )`;
 }
 
@@ -5479,6 +5514,7 @@ const ROTATE_THRESHOLD = 0.15;
 const ROTATE_ACCRUE_MIN_MATCHED = 5; // #987 halfway-to-verdict accruing floor.
 const ROTATE_ACCRUE_TARGET_MATCHED = 10; // mirrors execution_verify.py DEFAULT_MIN_MATCHED verdict floor.
 const ROTATE_ACCRUE_HORIZON_DAYS = 21; // #987 on-pace projection horizon.
+const VERIFICATION_EVIDENCE_DAYS = 90; // execution_verify.py DEFAULT_MATCH_STALENESS_DAYS.
 const ROTATE_IMMUNE_SHARE_CAP = 0.60; // #987 freeze guard: at most 60% of a firm's testing bench is immune.
 
 export function filterRotateCandidates(
