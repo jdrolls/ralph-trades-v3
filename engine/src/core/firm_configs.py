@@ -778,12 +778,16 @@ def canonical_pa_lifecycle_contract_for_firm(
         # epoch is explicitly EOD; create that product-specific view rather
         # than mutating the shared live-risk source or treating it as
         # unsupported.
+        try:
+            daily_loss_limit = apex_daily_loss_limit(
+                int(firm_config.account_size), "eod"
+            )
+        except (TypeError, ValueError) as error:
+            return None, str(error)
         eod_config = replace(
             firm_config,
             drawdown_type="eod",
-            daily_loss_limit=apex_daily_loss_limit(
-                int(firm_config.account_size), "eod"
-            ),
+            daily_loss_limit=daily_loss_limit,
         )
         return canonical_apex_pa_lifecycle_contract(eod_config, strategy_contracts)
     identity = CANONICAL_FIRM_LIFECYCLE_IDENTITIES.get(firm_config.firm_name)
@@ -811,13 +815,22 @@ def _lifecycle_contract_compatibility_error(
         lifecycle_contract.validate()
     except (TypeError, ValueError) as error:
         return f"invalid lifecycle contract: {error}"
-    resolved, error = pa_lifecycle_contract_for_firm(
-        firm_config,
-        strategy_contracts,
-        product=lifecycle_contract.product,
-        plan=lifecycle_contract.plan,
-        rules_effective_date=lifecycle_contract.effective_date,
-    )
+    if firm_config.firm_name == "apex":
+        # Apex's current purchase product is intentionally resolved by the
+        # canonical EOD adapter above; the generic alternate-firm resolver has
+        # no Apex branch.  Re-resolve that exact canonical bundle here so its
+        # own compatibility check does not reject every valid Apex lifecycle.
+        resolved, error = canonical_pa_lifecycle_contract_for_firm(
+            firm_config, strategy_contracts
+        )
+    else:
+        resolved, error = pa_lifecycle_contract_for_firm(
+            firm_config,
+            strategy_contracts,
+            product=lifecycle_contract.product,
+            plan=lifecycle_contract.plan,
+            rules_effective_date=lifecycle_contract.effective_date,
+        )
     if error is not None or resolved is None:
         return error or "lifecycle contract is unsupported for this firm account"
     if resolved != lifecycle_contract:

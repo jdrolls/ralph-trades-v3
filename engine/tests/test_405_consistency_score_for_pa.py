@@ -173,9 +173,41 @@ def test_canonical_apex_worker_contract_selects_current_eod_product():
     )
     assert error is None
     assert contract is not None
+    persisted = firm_simulation_contract(
+        APEX_ACCOUNTS[100000],
+        strategy_contracts=3.0,
+        lifecycle_contract=contract,
+    )
+    assert persisted["cash_lifecycle"]["supported"] is True
     assert contract.plan == "100k-eod-trailing"
     assert contract.drawdown_mode == "eod"
     assert contract.scaling_tiers[0].daily_loss_limit == pytest.approx(1750.0)
+
+
+def test_apex_cash_contract_rejects_tampering_sizing_and_unknown_size():
+    apex_config = APEX_ACCOUNTS[100000]
+    contract, error = canonical_pa_lifecycle_contract_for_firm(apex_config, 3.0)
+    assert error is None
+    assert contract is not None
+
+    tampered = replace(
+        contract,
+        payout=replace(contract.payout, consistency_threshold=0.40),
+    )
+    tampered_payload = firm_simulation_contract(
+        apex_config, strategy_contracts=3.0, lifecycle_contract=tampered
+    )
+    wrong_sizing_payload = firm_simulation_contract(
+        apex_config, strategy_contracts=6.0, lifecycle_contract=contract
+    )
+    unknown_contract, unknown_error = canonical_pa_lifecycle_contract_for_firm(
+        replace(apex_config, account_size=75000), 3.0
+    )
+
+    assert tampered_payload["cash_lifecycle"]["supported"] is False
+    assert wrong_sizing_payload["cash_lifecycle"]["supported"] is False
+    assert unknown_contract is None
+    assert "no confirmed Apex EOD daily-loss limit" in unknown_error
 
 
 def test_cash_contract_fails_closed_for_wrong_firm_or_account_bundle():
