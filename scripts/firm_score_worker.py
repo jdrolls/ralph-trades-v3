@@ -28,10 +28,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
+import json
+import math
 import os
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
@@ -42,8 +47,13 @@ from sqlalchemy import text
 
 from src.database.connection import get_db
 from src.core.firm_configs import (
+    APEX_ACCOUNTS,
     ALL_FIRM_CONFIGS,
     CURRENT_SCORE_VERSION,
+    FIRM_ECONOMIC_EVALUATION_VERSION,
+    FIRM_SCORE_EPOCH,
+    FIRM_SIMULATION_CONTRACT_VERSION,
+    canonical_pa_lifecycle_contract_for_firm,
     get_firm_config,
     score_winner_all_firms_batched,
 )
@@ -62,7 +72,93 @@ from src.core.honest_floor import (
 DEFAULT_ACCOUNT_SIZES = [50000, 100000]
 STALE_DATA_THRESHOLD_DAYS = 1  # Re-score if data_end older than latest - N days
 DEFAULT_MAX_HOURS = 4.0
-UNSCORED_SCORE_VERSION = 0
+# Error rows carry the current producer version so invalidating a stale valid row
+# is not rejected by the DB's anti-regression fence.  error_message keeps them in
+# the retry queue; a failed refresh therefore cannot leave a healthy-looking old
+# score in place.
+UNSCORED_SCORE_VERSION = CURRENT_SCORE_VERSION
+
+
+def lifecycle_contracts_for_pairs(
+    pairs: list[tuple[str, int]], winner_row,
+) -> tuple[dict[tuple[str, int], object], dict[tuple[str, int], str]]:
+    """Resolve only the canonical product identities supported by firm_configs.
+
+    The error map is retained for publication provenance.  An absent contract
+    is intentional and means unsupported product economics, never a zero score.
+    """
+    params = winner_row[2] if winner_row and isinstance(winner_row[2], dict) else {}
+    strategy_contracts = float(params.get("contract_size", 1.0))
+    contracts = {}
+    errors = {}
+    for firm, size in pairs:
+        config = get_firm_config(firm, size)
+        contract, error = canonical_pa_lifecycle_contract_for_firm(
+            config, strategy_contracts
+        )
+        if contract is not None:
+            contracts[(firm, size)] = contract
+        if error is not None:
+            errors[(firm, size)] = error
+    return contracts, errors
+
+
+def _json_default(value):
+    """Stable JSON fallback for timestamps/NumPy scalar values in provenance."""
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if hasattr(value, "item"):
+        return value.item()
+    return str(value)
+
+
+def current_source_revision() -> str:
+    """Return the immutable code revision stamped on published evidence."""
+    configured = os.environ.get("RALPH_CODE_REVISION", "").strip()
+    if configured:
+        return configured
+    repo_root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_root,
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    revision = result.stdout.strip()
+    if result.returncode != 0 or not revision:
+        raise RuntimeError("cannot resolve immutable source revision for economic evidence")
+    return revision
+
+
+def economic_evaluation_key(
+    winner_id: str,
+    firm: str,
+    account_size: int,
+    result: dict,
+    data_end_ts,
+    execution_contract: dict | None,
+    dataset_hash: str,
+    source_revision: str | None = None,
+) -> str:
+    """Derive an immutable idempotency key from all economic input identity."""
+    lifecycle = (result.get("simulation_contract") or {}).get("cash_lifecycle") or {}
+    identity = {
+        "winner_id": str(winner_id),
+        "firm": firm,
+        "account_size": int(account_size),
+        "score_epoch": FIRM_SCORE_EPOCH,
+        "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
+        "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
+        "data_end_timestamp": data_end_ts,
+        "dataset_hash": dataset_hash,
+        "source_revision": source_revision,
+        "strategy_contracts": result.get("strategy_contracts"),
+        "lifecycle_identity": {
+            key: lifecycle.get(key)
+            for key in ("firm", "product", "plan", "phase", "rule_version", "effective_date")
+        },
+        "execution_assumptions_hash": (execution_contract or {}).get("identity_hash"),
+    }
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=_json_default)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def latest_data_date() -> datetime | None:
@@ -87,10 +183,13 @@ def latest_data_date() -> datetime | None:
 
 
 def valid_firm_size_pairs(firms: list[str], account_sizes: list[int]) -> list[tuple[str, int]]:
-    """Keep only (firm, size) pairs that actually exist in ALL_FIRM_CONFIGS."""
+    """Keep only (firm, size) pairs that have an explicit score configuration."""
     pairs = []
     for f in firms:
-        accounts = ALL_FIRM_CONFIGS.get(f, {})
+        accounts = (
+            (APEX_ACCOUNTS or ALL_FIRM_CONFIGS.get(f, {}))
+            if f == "apex" else ALL_FIRM_CONFIGS.get(f, {})
+        )
         for s in account_sizes:
             if s in accounts:
                 pairs.append((f, s))
@@ -100,6 +199,9 @@ def valid_firm_size_pairs(firms: list[str], account_sizes: list[int]) -> list[tu
 def queue_scope_key(
     firms: list[str], account_sizes: list[int],
     only_priority: set[int] | None, shard: tuple[int, int] | None,
+    winner_id: str | None = None,
+    include_archived: bool = False,
+    include_honest_floor_failures: bool = False,
 ) -> str:
     """Canonical identity of the queue universe this run swept.
 
@@ -115,6 +217,9 @@ def queue_scope_key(
         f";sizes:{','.join(str(s) for s in sorted(account_sizes))}"
         f";priority:{','.join(str(p) for p in sorted(only_priority)) if only_priority else 'all'}"
         f";shard:{f'{shard[0]}/{shard[1]}' if shard else 'none'}"
+        f";winner:{winner_id or 'all'}"
+        f";archived:{str(include_archived).lower()}"
+        f";floor_failures:{str(include_honest_floor_failures).lower()}"
     )
 
 
@@ -136,6 +241,9 @@ def build_priority_queue(
     latest_bar_date: datetime | None,
     shard: tuple[int, int] | None = None,
     only_priority: set[int] | None = None,
+    winner_id: str | None = None,
+    include_archived: bool = False,
+    include_honest_floor_failures: bool = False,
 ) -> list[tuple[str, str, int, int]]:
     """Return list of (winner_id, firm, account_size, priority) needing work.
 
@@ -170,9 +278,21 @@ def build_priority_queue(
     if shard is not None:
         n, m = shard
         shard_filter = f"AND (abs(hashtext(w.id::text)) % {m}) = {n}"
+    winner_filter = "AND w.id = CAST(:winner_id AS uuid)" if winner_id else ""
+    archive_filter = "" if include_archived else "AND w.status != 'archived'"
 
+    # A current-version unsupported product is a resolved inventory state, not
+    # a transient compute failure.  Retry it after a future score-version bump,
+    # but do not turn every nightly sweep into an infinite unsupported loop.
+    retryable_error_sql = """(
+        wfs.error_message IS NOT NULL
+        AND NOT (
+            wfs.score_version = :current_version
+            AND wfs.error_message LIKE 'economic_evaluation_unavailable:%'
+        )
+    )"""
     priority_predicates = {
-        0: "wfs.id IS NULL",
+        0: f"(wfs.id IS NULL OR {retryable_error_sql})",
         1: "wfs.score_version < :current_version",
         2: (f"({stale_sql} IS NOT NULL "
             "AND wfs.data_end_timestamp IS NOT NULL "
@@ -188,8 +308,10 @@ def build_priority_queue(
             SELECT w.id::text AS winner_id, w.apex_potential_score,
                    w.fresh_score, w.fresh_profit_factor, w.edge_status
             FROM winners w
-            WHERE w.status != 'archived'
+            WHERE TRUE
+              {archive_filter}
               AND w.winner_mode IS NOT NULL
+              {winner_filter}
               {shard_filter}
         ),
         firm_sizes AS (
@@ -205,7 +327,7 @@ def build_priority_queue(
         )
         SELECT n.winner_id, n.firm, n.account_size,
                CASE
-                 WHEN wfs.id IS NULL THEN 0
+                 WHEN wfs.id IS NULL OR {retryable_error_sql} THEN 0
                  WHEN wfs.score_version < :current_version THEN 1
                  WHEN {stale_sql} IS NOT NULL
                       AND wfs.data_end_timestamp IS NOT NULL
@@ -229,9 +351,10 @@ def build_priority_queue(
           n.account_size ASC
     """
 
-    rows = db.execute(text(sql), {
-        "current_version": CURRENT_SCORE_VERSION,
-    }).fetchall()
+    query_params = {"current_version": CURRENT_SCORE_VERSION}
+    if winner_id:
+        query_params["winner_id"] = winner_id
+    rows = db.execute(text(sql), query_params).fetchall()
 
     # The CASE priority labels have precedence (unscored, then version, then stale),
     # so SQL predicate selection alone can still return a row labeled with a different
@@ -246,7 +369,7 @@ def build_priority_queue(
     # loser. Fail-open on missing fresh (default) — a never-re-scored winner is still
     # scored — matching the batch job's default; the coverage-gap is logged.
     # r[4]=apex_potential_score, r[5]=fresh_score, r[6]=fresh_profit_factor.
-    kept = [
+    kept = priority_filtered if include_honest_floor_failures else [
         r for r in priority_filtered
         if not fails_honest_floor(
             r[5], r[6], DEFAULT_MIN_FRESH_SCORE, DEFAULT_MIN_FRESH_PF, require_fresh=False
@@ -299,6 +422,7 @@ def upsert_score(
                 payout_qualifying_days = NULL,
                 payout_min_day_profit = NULL,
                 scored_at = NOW()
+            WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
         """), {
             "wid": winner_id, "firm": firm, "acct": account_size,
             "err": str(result["error"])[:500],
@@ -359,6 +483,7 @@ def upsert_score(
             news_pct_pnl = EXCLUDED.news_pct_pnl,
             news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
             scored_at = NOW()
+        WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
     """), {
         "wid": winner_id, "firm": firm, "acct": account_size,
         "epr": result["eval_pass_rate"], "ead": result["eval_avg_days"],
@@ -387,6 +512,274 @@ def upsert_score(
         "news_safe": result.get("news_safe"),
         "news_pct_pnl": result.get("news_pct_pnl"),
         "news_n": result.get("news_n_trades_in_lockout"),
+    })
+
+
+def insert_economic_evaluation(
+    db, winner_id: str, firm: str, account_size: int,
+    result: dict, data_end_ts, execution_contract: dict | None,
+    dataset_provenance: dict | None,
+) -> None:
+    """Append one corrected lifecycle result to the immutable economics ledger.
+
+    This is deliberately an INSERT-only publication surface.  The unique
+    evaluation key makes retries idempotent, while the epoch is part of that
+    key so a later corrected model retains history instead of rewriting it.
+    ``winner_firm_scores`` remains a derived compatibility cache; this table is
+    the source for corrected economic consumers.
+    """
+    simulation_contract = result.get("simulation_contract") or {}
+    lifecycle = simulation_contract.get("cash_lifecycle") or {}
+    lifecycle_result = result.get("pa_cash_lifecycle") or {}
+    # The migration intentionally has no representation for guessed product
+    # economics: unsupported rows stay in winner_firm_scores with a visible
+    # NULL economic score and are not published as valid evidence.
+    if lifecycle_result.get("supported") is not True:
+        raise RuntimeError("cannot publish unsupported corrected economic evidence")
+    starts = result.get("pa_cash_lifecycle_starts") or ()
+    execution = execution_contract or {}
+    dataset = dataset_provenance or {}
+    cost_model = execution.get("cost") or {}
+    fill_model = execution.get("fill") or {}
+    rule_version = str(lifecycle_result.get("rule_version") or "").strip()
+    data_as_of = data_end_ts
+    required_identity = {
+        "rule_version": rule_version,
+        "cost_model_version": cost_model.get("version"),
+        "fill_model_version": fill_model.get("version"),
+        "execution_assumptions_hash": execution.get("identity_hash"),
+        "dataset_hash": dataset.get("dataset_hash"),
+        "data_start_at": dataset.get("start"),
+    }
+    missing_identity = [
+        key for key, value in required_identity.items()
+        if not isinstance(value, str) or not value.strip()
+    ]
+    if data_as_of is None or missing_identity:
+        raise RuntimeError(
+            "cannot publish economic evidence with missing provenance: "
+            + ", ".join((["data_as_of"] if data_as_of is None else []) + missing_identity)
+        )
+    source_revision = current_source_revision()
+    source_snapshot_id = f"{FIRM_SCORE_EPOCH}:{dataset['dataset_hash']}"
+    source_snapshot_hash = hashlib.sha256(json.dumps({
+        "source_snapshot_id": source_snapshot_id,
+        "source_revision": source_revision,
+        # Hash stable semantic identities only.  Full provenance remains in
+        # the ledger below, but it can contain host-specific absolute paths.
+        "dataset_hash": dataset["dataset_hash"],
+        "execution_assumptions_hash": execution["identity_hash"],
+        "simulation_contract_version": simulation_contract.get(
+            "simulation_contract_version", FIRM_SIMULATION_CONTRACT_VERSION
+        ),
+    }, sort_keys=True, default=_json_default).encode("utf-8")).hexdigest()
+    cost_model_version = str(cost_model["version"])
+    fill_model_version = str(fill_model["version"])
+    model_version = FIRM_ECONOMIC_EVALUATION_VERSION
+    epoch_key = ":".join((
+        FIRM_SCORE_EPOCH, model_version, cost_model_version,
+        fill_model_version, rule_version, source_snapshot_hash,
+    ))
+    epoch_metadata = {
+        "execution_assumptions_hash": execution.get("identity_hash"),
+        "simulation_contract_version": simulation_contract.get(
+            "simulation_contract_version", FIRM_SIMULATION_CONTRACT_VERSION
+        ),
+    }
+    epoch_result = db.execute(text("""
+        INSERT INTO economic_model_epochs
+            (epoch_key, model_version, cost_model_version, fill_model_version,
+             rule_version, source_revision, source_snapshot_id,
+             source_snapshot_hash, data_as_of, effective_at, metadata)
+        VALUES
+            (:epoch_key, :model_version, :cost_model_version, :fill_model_version,
+             :rule_version, :source_revision, :source_snapshot_id,
+             :source_snapshot_hash, :data_as_of, NOW(), CAST(:metadata AS jsonb))
+        ON CONFLICT (epoch_key) DO NOTHING
+        RETURNING id
+    """), {
+        "epoch_key": epoch_key,
+        "model_version": model_version,
+        "cost_model_version": cost_model_version,
+        "fill_model_version": fill_model_version,
+        "rule_version": rule_version,
+        "source_revision": source_revision,
+        "source_snapshot_id": source_snapshot_id,
+        "source_snapshot_hash": source_snapshot_hash,
+        "data_as_of": data_as_of,
+        "metadata": json.dumps(epoch_metadata, sort_keys=True, default=_json_default),
+    })
+    epoch_id = epoch_result.scalar()
+    if epoch_id is None:
+        epoch_id = db.execute(text("""
+            SELECT id FROM economic_model_epochs WHERE epoch_key = :epoch_key
+        """), {"epoch_key": epoch_key}).scalar()
+    if epoch_id is None:
+        raise RuntimeError(f"economic epoch {epoch_key!r} was not published")
+
+    net_distribution = lifecycle_result.get("net_cash_distribution") or ()
+    numeric_distribution = sorted(float(value) for value in net_distribution)
+    if not numeric_distribution or any(not math.isfinite(value) for value in numeric_distribution):
+        raise RuntimeError(
+            "cannot publish economic evidence without a finite complete-start distribution"
+        )
+    sample_count = int(lifecycle_result.get("complete_count") or len(numeric_distribution))
+    if sample_count != len(numeric_distribution):
+        raise RuntimeError(
+            "economic complete_count does not match net_cash_distribution length"
+        )
+    censored_count = int(lifecycle_result.get("censored_or_unsupported_count") or 0)
+    integrity_status = "partial" if censored_count else "valid"
+    integrity_reasons = (["censored_or_unsupported_starts"] if censored_count else [])
+
+    def percentile(percent: float):
+        if not numeric_distribution:
+            return None
+        position = (len(numeric_distribution) - 1) * percent
+        lower = int(position)
+        upper = min(lower + 1, len(numeric_distribution) - 1)
+        fraction = position - lower
+        return numeric_distribution[lower] + (
+            numeric_distribution[upper] - numeric_distribution[lower]
+        ) * fraction
+
+    net_stddev = None
+    if len(numeric_distribution) > 1:
+        mean = sum(numeric_distribution) / len(numeric_distribution)
+        net_stddev = (
+            sum((value - mean) ** 2 for value in numeric_distribution)
+            / (len(numeric_distribution) - 1)
+        ) ** 0.5
+    fee_components = {
+        "evaluation": 0.0,
+        "activation": 0.0,
+        "renewal": 0.0,
+    }
+    for start in starts:
+        if not isinstance(start, dict) or start.get("data_censored"):
+            continue
+        for event in start.get("ledger") or ():
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("kind") or "")
+            component = kind.removeprefix("cost_")
+            if component in fee_components:
+                fee_components[component] += float(event.get("prop_cost_delta") or 0.0)
+    component_denominator = max(sample_count, 1)
+    fee_components = {
+        key: value / component_denominator for key, value in fee_components.items()
+    }
+    mean_transfer_costs = float(lifecycle_result.get("mean_transfer_costs") or 0.0)
+    mean_incremental_prop_costs = float(
+        lifecycle_result.get("mean_incremental_prop_costs") or 0.0
+    )
+    provenance = {
+        "score_epoch": FIRM_SCORE_EPOCH,
+        "epoch_key": epoch_key,
+        "epoch_id": epoch_id,
+        "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
+        "simulation_contract": simulation_contract,
+        "execution_contract": execution_contract,
+        "dataset_provenance": dataset,
+        "data_end_timestamp": data_end_ts,
+        "trade_count": result.get("trade_count"),
+        "strategy_contracts": result.get("strategy_contracts"),
+        "lifecycle_resolution_error": result.get("lifecycle_resolution_error"),
+        "winner_mode": result.get("winner_mode"),
+        "fee_component_method": "mean-complete-start-ledgers-v1",
+        "transaction_fee_note": (
+            "transaction costs are already included in trade Profit and are "
+            "not subtracted again by the cash lifecycle"
+        ),
+    }
+    evaluation_key = economic_evaluation_key(
+        winner_id, firm, account_size, result, data_end_ts, execution_contract,
+        str(dataset["dataset_hash"]), source_revision,
+    )
+    db.execute(text("""
+        INSERT INTO winner_economic_evaluations
+            (evaluation_key, winner_id, epoch_id, firm, product, plan, stage,
+             account_size, horizon_days, currency,
+             model_version, cost_model_version, fill_model_version, rule_version,
+             source_snapshot_id, source_snapshot_hash, source_revision,
+             data_start_at, data_end_at, data_as_of, evaluated_at,
+             gross_cash_received, trader_cash_received, account_withdrawal_debits,
+             evaluation_fees,
+             activation_fees, renewal_fees, payout_fees, transaction_fees,
+             total_fees, net_received_cash, expected_purchase_outlay,
+             uncertainty_method, effective_sample_size, sample_count, censored_count,
+             net_cash_stddev, net_cash_p05, net_cash_p50, net_cash_p95,
+             integrity_status, integrity_reasons, source_completeness,
+             lifecycle_result, lifecycle_starts, provenance)
+        VALUES
+            (:evaluation_key, :winner_id, :epoch_id, :firm, :product, :plan, :stage,
+             :account_size, :horizon_days, :currency,
+             :model_version, :cost_model_version, :fill_model_version, :rule_version,
+             :source_snapshot_id, :source_snapshot_hash, :source_revision,
+             :data_start_at, :data_end_at, :data_as_of, NOW(),
+             :gross_cash_received, :trader_cash_received, :account_withdrawal_debits,
+             :evaluation_fees,
+             :activation_fees, :renewal_fees, :payout_fees, NULL,
+             :total_fees, :net_received_cash, :expected_purchase_outlay,
+             :uncertainty_method, :effective_sample_size, :sample_count, :censored_count,
+             :net_cash_stddev, :net_cash_p05, :net_cash_p50, :net_cash_p95,
+             :integrity_status, CAST(:integrity_reasons AS jsonb), :source_completeness,
+             CAST(:lifecycle_result AS jsonb), CAST(:lifecycle_starts AS jsonb),
+             CAST(:provenance AS jsonb))
+        ON CONFLICT (evaluation_key) DO NOTHING
+    """), {
+        "evaluation_key": evaluation_key,
+        "winner_id": winner_id,
+        "epoch_id": epoch_id,
+        "firm": firm,
+        "product": str(lifecycle_result["product"]),
+        "plan": str(lifecycle_result["plan"]),
+        "stage": "fresh_pa_conditional",
+        "account_size": int(lifecycle_result["account_size"]),
+        "horizon_days": int(lifecycle_result["observation_horizon_days"]),
+        "currency": "USD",
+        "model_version": model_version,
+        "cost_model_version": cost_model_version,
+        "fill_model_version": fill_model_version,
+        "rule_version": rule_version,
+        "source_snapshot_id": source_snapshot_id,
+        "source_snapshot_hash": source_snapshot_hash,
+        "source_revision": source_revision,
+        "data_start_at": dataset["start"],
+        "data_end_at": data_end_ts,
+        "data_as_of": data_as_of,
+        "gross_cash_received": lifecycle_result.get("mean_gross_withdrawals"),
+        "trader_cash_received": lifecycle_result.get("mean_received_cash"),
+        "account_withdrawal_debits": lifecycle_result.get("mean_gross_withdrawals"),
+        "evaluation_fees": fee_components["evaluation"],
+        "activation_fees": fee_components["activation"],
+        "renewal_fees": fee_components["renewal"],
+        "payout_fees": mean_transfer_costs,
+        "total_fees": mean_incremental_prop_costs + mean_transfer_costs,
+        "net_received_cash": lifecycle_result.get("mean_net_cash"),
+        "expected_purchase_outlay": (
+            fee_components["evaluation"] + fee_components["activation"]
+        ),
+        # Starts have overlapping calendar paths and are not independent.  The
+        # square-root cap is intentionally conservative and versioned; copied
+        # paths therefore cannot turn N nearby starts into N independent samples.
+        "uncertainty_method": "overlapping-calendar-starts-sqrt-cap-v1",
+        "effective_sample_size": float(sample_count ** 0.5),
+        "sample_count": sample_count,
+        "censored_count": censored_count,
+        "net_cash_stddev": net_stddev,
+        "net_cash_p05": percentile(0.05),
+        "net_cash_p50": percentile(0.50),
+        "net_cash_p95": percentile(0.95),
+        "integrity_status": integrity_status,
+        "integrity_reasons": json.dumps(integrity_reasons),
+        "source_completeness": (
+            sample_count / (sample_count + censored_count)
+            if sample_count + censored_count else None
+        ),
+        "lifecycle_result": json.dumps(lifecycle_result, sort_keys=True, default=_json_default),
+        "lifecycle_starts": json.dumps(starts, sort_keys=True, default=_json_default),
+        "provenance": json.dumps(provenance, sort_keys=True, default=_json_default),
     })
 
 
@@ -419,6 +812,13 @@ def persist_winner_outcome(outcome: dict) -> None:
                             db, winner_id, firm, size,
                             result, outcome["data_end_ts"], outcome["per_pair_ms"],
                         )
+                        if result.get("error") is None:
+                            insert_economic_evaluation(
+                                db, winner_id, firm, size, result,
+                                outcome["data_end_ts"],
+                                outcome.get("backtest_execution_contract"),
+                                outcome.get("dataset_provenance"),
+                            )
             db.commit()
         except Exception:
             # A failed SAVEPOINT has already rolled back this winner's writes.
@@ -516,8 +916,18 @@ def main():
                    choices=["nightly", "backfill", "manual"])
     p.add_argument("--dry-run", action="store_true",
                    help="Score but don't persist")
+    p.add_argument(
+        "--target-epoch", type=str, default=None,
+        help=f"Exact corrected producer epoch (must be {FIRM_SCORE_EPOCH!r})",
+    )
     p.add_argument("--limit", type=int, default=0,
                    help="Cap total winners processed (0 = no cap)")
+    p.add_argument("--winner-id", type=str,
+                   help="Score one exact manifest winner UUID")
+    p.add_argument("--include-archived", action="store_true",
+                   help="Include archived winners in an explicit backfill")
+    p.add_argument("--include-honest-floor-failures", action="store_true",
+                   help="Audit candidates excluded by the live honest floor")
     p.add_argument("--shard", type=str, default=None,
                    help="Run only shard N/M (e.g. '0/8' through '7/8'). "
                         "Partitions by hash(winner_id). Lets N workers run in parallel.")
@@ -526,6 +936,23 @@ def main():
         help="Only process comma-separated queue priorities from 0,1,2",
     )
     args = p.parse_args()
+
+    if (args.include_archived or args.include_honest_floor_failures) and args.run_mode != "backfill":
+        print("ERROR: archived/honest-floor audit flags require --run-mode backfill")
+        sys.exit(1)
+    if args.winner_id:
+        try:
+            args.winner_id = str(uuid.UUID(args.winner_id))
+        except ValueError:
+            print("ERROR: --winner-id must be a UUID")
+            sys.exit(1)
+
+    if args.target_epoch is not None and args.target_epoch != FIRM_SCORE_EPOCH:
+        print(
+            f"ERROR: target epoch {args.target_epoch!r} does not match the "
+            f"producer epoch {FIRM_SCORE_EPOCH!r}"
+        )
+        sys.exit(1)
 
     try:
         only_priority = parse_only_priorities(args.only_priority)
@@ -546,8 +973,11 @@ def main():
 
     sizes = [int(s) for s in args.account_sizes.split(",") if s.strip()]
     if args.firm:
-        if args.firm.lower() not in ALL_FIRM_CONFIGS:
-            print(f"ERROR: unknown firm {args.firm!r}. Known: {list(ALL_FIRM_CONFIGS)}")
+        if args.firm.lower() not in {*ALL_FIRM_CONFIGS, "apex"}:
+            print(
+                f"ERROR: unknown firm {args.firm!r}. "
+                f"Known: {list(ALL_FIRM_CONFIGS) + ['apex']}"
+            )
             sys.exit(1)
         firms = [args.firm.lower()]
     else:
@@ -570,8 +1000,12 @@ def main():
     print(f"Latest data date (from daily_bars): {data_end_date}")
     print(f"Max hours: {args.max_hours}")
     print(f"Score version: {CURRENT_SCORE_VERSION}")
+    print(f"Target epoch: {FIRM_SCORE_EPOCH}")
     print(f"Priority filter: {sorted(only_priority) if only_priority is not None else 'all'}")
-    scope_key = queue_scope_key(firms, sizes, only_priority, shard)
+    scope_key = queue_scope_key(
+        firms, sizes, only_priority, shard, args.winner_id,
+        args.include_archived, args.include_honest_floor_failures,
+    )
     print(f"Queue scope: {scope_key}")
     print()
 
@@ -590,7 +1024,12 @@ def main():
             run_id = result.scalar()
             db.commit()
 
-        queue_kwargs = {"shard": shard}
+        queue_kwargs = {
+            "shard": shard,
+            "winner_id": args.winner_id,
+            "include_archived": args.include_archived,
+            "include_honest_floor_failures": args.include_honest_floor_failures,
+        }
         if only_priority is not None:
             queue_kwargs["only_priority"] = only_priority
         queue = build_priority_queue(db, firms, sizes, data_end_date, **queue_kwargs)
@@ -689,9 +1128,29 @@ def main():
             "n_errors": 0,
         }
         try:
-            batch = score_winner_all_firms_batched(
-                winner_id, pairs, winner_rows.get(winner_id)
+            lifecycle_contracts, lifecycle_errors = lifecycle_contracts_for_pairs(
+                pairs, winner_rows.get(winner_id)
             )
+            scorer_parameters = inspect.signature(
+                score_winner_all_firms_batched
+            ).parameters.values()
+            accepts_lifecycle_contracts = any(
+                parameter.name == "lifecycle_contracts"
+                or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in scorer_parameters
+            )
+            if accepts_lifecycle_contracts:
+                batch = score_winner_all_firms_batched(
+                    winner_id, pairs, winner_rows.get(winner_id),
+                    lifecycle_contracts=lifecycle_contracts,
+                )
+            else:
+                # Compatibility for lightweight source-test doubles with the
+                # former three-argument signature. Production always takes the
+                # explicit lifecycle path above.
+                batch = score_winner_all_firms_batched(
+                    winner_id, pairs, winner_rows.get(winner_id)
+                )
         except Exception as e:
             print(f"  BATCH ERROR: {e}")
             errors += len(pairs)
@@ -707,10 +1166,29 @@ def main():
                 "data_end_ts": data_end_ts,
                 "per_pair_ms": per_pair_ms,
                 "elapsed_ms": elapsed_ms,
+                "backtest_execution_contract": meta.get("backtest_execution_contract"),
+                "dataset_provenance": meta.get("dataset_provenance"),
             })
 
             for (firm, size) in pairs:
                 result = batch.get((firm, size), {"error": "missing from batch"})
+                if result.get("error") is None:
+                    winner_row = winner_rows.get(winner_id)
+                    params = winner_row[2] if winner_row and isinstance(winner_row[2], dict) else {}
+                    result["strategy_contracts"] = float(params.get("contract_size", 1.0))
+                    result["trade_count"] = meta.get("trade_count")
+                    result["lifecycle_resolution_error"] = lifecycle_errors.get((firm, size))
+                    lifecycle_result = result.get("pa_cash_lifecycle") or {}
+                    if (
+                        "pa_cash_lifecycle" in result
+                        and lifecycle_result.get("supported") is not True
+                    ):
+                        reason = (
+                            lifecycle_result.get("unsupported_reason")
+                            or lifecycle_errors.get((firm, size))
+                            or "corrected economic lifecycle is unavailable"
+                        )
+                        result["error"] = f"economic_evaluation_unavailable: {reason}"
                 if result.get("error") is not None:
                     errors += 1
                     print(f"  {firm}/{size}: ERROR - {result['error']}")

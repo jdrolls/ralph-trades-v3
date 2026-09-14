@@ -421,7 +421,7 @@ def test_run_loop_persists_retained_calendar_for_a_robust_empty_result(monkeypat
 
 
 def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital(monkeypatch):
-    eng = _engine(_make_1m(10), ralph_apex_account_size=75_000)
+    eng = _engine(_make_1m(10), ralph_apex_account_size=50_000)
     base_trades = pd.DataFrame([
         {"CloseTime": "2026-01-05T20:00:00Z", "Profit": 100.0},
         {"CloseTime": "2026-01-06T20:00:00Z", "Profit": -50.0},
@@ -432,7 +432,7 @@ def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital
     base_metadata = calculate_session_metrics(
         base_trades,
         evaluated_session_labels=labels,
-        capital_denominator=75_000.0,
+        capital_denominator=50_000.0,
     )
     base_result = {
         "sharpe_ratio": 1.0,
@@ -457,7 +457,7 @@ def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital
 
     def fake_evaluate(trades_df, instrument, **kwargs):
         v5_calls.append((trades_df, instrument, kwargs))
-        return {"v5_score": 1.0}
+        return {"v5_score": 1.0, "pa": {"pa_economic_score_90d": 1.0}}
 
     eng.run_backtest = fake_run_backtest
     monkeypatch.setattr(main_mod, "evaluate_strategy_v5", fake_evaluate)
@@ -474,15 +474,17 @@ def test_robust_backtest_preserves_base_metadata_and_forwards_configured_capital
     assert len(calls) == 3
     assert len(v5_calls) == 3
     assert v5_calls[0][0] is base_trades
-    assert v5_calls[0][2]["account_size"] == 75_000
+    assert v5_calls[0][2]["account_size"] == 50_000
     assert v5_calls[0][2]["evaluated_session_labels"] == labels
 
 
 def test_robust_backtest_keeps_contract_fixed_and_retains_calendar(monkeypatch):
-    eng = _engine(_make_1m(10), ralph_apex_account_size=75_000)
+    eng = _engine(_make_1m(10), ralph_apex_account_size=50_000)
     base_trades = pd.DataFrame([
-        {"CloseTime": "2026-01-05T20:00:00Z", "Profit": 100.0},
-        {"CloseTime": "2026-01-06T20:00:00Z", "Profit": -50.0},
+        {"CloseTime": "2026-01-05T20:00:00Z", "Profit": 100.0,
+         "TransactionCost": 5.0},
+        {"CloseTime": "2026-01-06T20:00:00Z", "Profit": -50.0,
+         "TransactionCost": 5.0},
     ])
     labels = ["2026-01-05", "2026-01-06"]
     base_result = {
@@ -506,7 +508,7 @@ def test_robust_backtest_keeps_contract_fixed_and_retains_calendar(monkeypatch):
 
     def fake_evaluate(trades_df, instrument, **kwargs):
         v5_calls.append((trades_df, instrument, kwargs))
-        return {"v5_score": 1.0}
+        return {"v5_score": 1.0, "pa": {"pa_economic_score_90d": 1.0}}
 
     eng.run_backtest = fake_run_backtest
     monkeypatch.setattr(main_mod, "evaluate_strategy_v5", fake_evaluate)
@@ -579,3 +581,28 @@ def test_leaky_overfit_rejected_by_oos(monkeypatch):
         or info.get("oos_profit", 0) <= 0
         or info.get("oos_profit_factor", 0) < eng.settings.ralph_wfv_oos_min_pf
     )
+def test_missing_corrected_pa_cash_is_not_fabricated_as_zero():
+    with pytest.raises(ValueError, match="pa_economic_score_90d unavailable"):
+        main_mod.require_pa_economic_score({
+            "pa": {
+                "pa_economic_score_90d": None,
+                "cash_lifecycle_90d": {"unsupported_reason": "missing exact product"},
+            }
+        })
+
+
+def test_pa_winner_gate_does_not_reapply_legacy_survival_or_cycle_penalties():
+    v5 = {
+        "pa": {
+            "pa_economic_score_90d": 750.0,
+            "survival_rate_90d": 0.0,
+            "avg_payout_cycles": 0.0,
+        }
+    }
+    assert main_mod.pa_winner_qualifies(v5, 500.0) is True
+    assert main_mod.pa_winner_qualifies(v5, 800.0) is False
+
+
+def test_unknown_apex_size_never_substitutes_other_product_rules():
+    with pytest.raises(ValueError, match="unsupported Apex account_size"):
+        main_mod.require_apex_account_config(999999)

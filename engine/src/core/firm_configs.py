@@ -20,7 +20,7 @@ Architecture:
   - score_winner_for_firm() is the top-level entry point for batch scoring
 """
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from typing import Mapping, Optional
 
@@ -47,8 +47,16 @@ from src.core.apex import (
     score_for_pa,
     ApexPhaseSimulator,
     LEGACY_PA_PROXY_VERSION,
+    apex_daily_loss_limit,
+    canonical_apex_pa_lifecycle_contract,
 )
-from src.core.pa_lifecycle import PALifecycleContract, PayoutRule, SplitTier, economic_score
+from src.core.pa_lifecycle import (
+    PALifecycleContract,
+    PayoutRule,
+    ScalingTier,
+    SplitTier,
+    economic_score,
+)
 from src.core.news_exposure import compute_news_exposure
 from src.backtest.signal_align import align_signals_to_1m
 from src.backtest.execution_profile import build_instrument_backtest_config
@@ -66,10 +74,26 @@ from src.utils.trading_calendar import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 8
-# The persisted score contract remains v1 until #1899 migrates its producers.
-# The independently versioned nested cash lifecycle is shadow-only here.
-FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v1"
+CURRENT_SCORE_VERSION = 9
+# #1899 is the first producer epoch that publishes corrected execution/cash
+# economics.  Keep the identity explicit: consumers must not compare a legacy
+# proxy score with a corrected lifecycle result merely because both are numeric.
+FIRM_SCORE_EPOCH = "firm-score-corrected-economics-v1"
+FIRM_ECONOMIC_EVALUATION_VERSION = "firm-economic-evaluation-v1"
+FIRM_SIMULATION_CONTRACT_VERSION = "firm-simulation-v2-corrected-economics"
+
+# A firm name and account size do not identify payout rules.  These are the
+# only product/program identities for which this repository currently has a
+# complete, operator-approved lifecycle contract.  New products must be added
+# deliberately with evidence and a new epoch; never infer them from a nearby
+# account configuration.
+CANONICAL_FIRM_LIFECYCLE_IDENTITIES = {
+    "tradeify": {
+        "product": "select",
+        "plan": "flex-5-day-post-2026-09-01",
+        "rules_effective_date": "2026-09-01",
+    },
+}
 
 
 def firm_simulation_contract(
@@ -94,6 +118,8 @@ def firm_simulation_contract(
                 lifecycle_contract.payout.denied_ordinals
             )
     return {
+        "score_epoch": FIRM_SCORE_EPOCH,
+        "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
         "simulation_contract_version": FIRM_SIMULATION_CONTRACT_VERSION,
         "session_calendar": trading_session_contract(firm_config.session_calendar_id),
         "entry_window": apex_entry_window_contract(),
@@ -692,13 +718,21 @@ def pa_lifecycle_contract_for_firm(
         # intentionally a different identity from Select Daily or older Select.
         minimum_day = {50000: 150.0, 100000: 200.0}[size]
         payout_cap = {50000: 2500.0, 100000: 3500.0}[size]
+        tier_rows = {
+            50000: ((50000.0, 2.0), (51500.0, 3.0), (52000.0, 4.0)),
+            100000: ((100000.0, 4.0), (102000.0, 6.0), (103000.0, 8.0)),
+        }[size]
+        scaling_tiers = tuple(
+            ScalingTier(balance, min(maximum_ratio, contracts / effective_contracts), 0.0)
+            for balance, contracts in tier_rows
+        )
         return PALifecycleContract(
             firm="tradeify", product="select", plan="flex-5-day-post-2026-09-01",
             account_size=float(size), phase="funded", drawdown_mode="eod",
             trailing_distance=float(firm_config.trailing_drawdown),
             daily_loss_limit=0.0, maximum_contract_ratio=maximum_ratio,
             starting_contract_ratio=starting_ratio,
-            scaling_trigger_balance=lock_trigger, lock_trigger_balance=lock_trigger,
+            scaling_trigger_balance=None, lock_trigger_balance=lock_trigger,
             locked_floor_balance=locked_floor, post_payout_floor_balance=locked_floor,
             payout=PayoutRule(
                 qualifying_days=5, minimum_qualifying_profit=minimum_day,
@@ -712,47 +746,11 @@ def pa_lifecycle_contract_for_firm(
             rule_version="tradeify-select-flex-2026-09-01-v1",
             effective_date="2026-09-01",
             session_calendar_id=firm_config.session_calendar_id,
+            scaling_tiers=scaling_tiers,
+            scaling_tiers_sticky=True,
             evidence=(
                 "https://help.tradeify.co/en/articles/12853966-select-flex-and-select-daily-payout-policies",
                 "settlement-delay=2 is a labeled 24-48h immediate-approval scenario",
-            ),
-        ), None
-
-    if (firm_config.firm_name == "bulenox" and size in {50000, 100000}
-            and product == "master" and plan == "legacy-eod"
-            and rules_effective_date == "2026-09-14"):
-        # The public Master page establishes a distinct post-review activation;
-        # payout values below are the repository's operator-confirmed legacy
-        # Master agreement.  They are not applied to Momentum or future plans.
-        return PALifecycleContract(
-            firm="bulenox", product="master", plan="legacy-eod",
-            account_size=float(size), phase="funded", drawdown_mode="eod",
-            trailing_distance=float(firm_config.trailing_drawdown),
-            daily_loss_limit=float(firm_config.daily_loss_limit),
-            maximum_contract_ratio=maximum_ratio,
-            starting_contract_ratio=starting_ratio,
-            scaling_trigger_balance=lock_trigger, lock_trigger_balance=lock_trigger,
-            locked_floor_balance=locked_floor, post_payout_floor_balance=locked_floor,
-            payout=PayoutRule(
-                qualifying_days=int(firm_config.payout_qualifying_days),
-                minimum_qualifying_profit=float(firm_config.payout_min_day_profit),
-                consistency_threshold=float(firm_config.pa_consistency_threshold),
-                consistency_equality="allowed", minimum_gross=1000.0,
-                reserve_balance=lock_trigger,
-                ordinal_caps=(float(firm_config.payout_first_cap),) * 3,
-                cap_after_schedule=None,
-                split_tiers=(SplitTier(10000.0, 1.0), SplitTier(None, 0.90)),
-                request_fraction=1.0, request_basis="available_above_reserve",
-                request_cadence_days=7, settlement_delay_days=0,
-                debit_timing="request", request_weekdays=(2,),
-            ),
-            rule_version="bulenox-legacy-master-operator-2026-09-14-v1",
-            effective_date="2026-09-14",
-            session_calendar_id=firm_config.session_calendar_id,
-            evidence=(
-                "operator-confirmed legacy Master agreement; private identifiers excluded",
-                "https://bulenox.com/help-center/master",
-                "settlement-delay=0 is a labeled immediate/full-payment scenario",
             ),
         ), None
 
@@ -760,6 +758,46 @@ def pa_lifecycle_contract_for_firm(
         f"unsupported lifecycle rules for firm={firm_config.firm_name!r}, "
         f"size={size}, product={product!r}, plan={plan!r}, "
         f"effective_date={rules_effective_date!r}"
+    )
+
+
+def canonical_pa_lifecycle_contract_for_firm(
+    firm_config: FirmConfig,
+    strategy_contracts: float = 1.0,
+) -> tuple[Optional[PALifecycleContract], Optional[str]]:
+    """Resolve the one current, explicitly supported product for a firm.
+
+    This helper is intentionally stricter than the lower-level resolver: the
+    producer cannot accept a caller-provided product label and accidentally
+    turn an unverified historical plan into current economic evidence.  Firms
+    without a canonical identity remain unsupported and are recorded as such.
+    """
+    if firm_config.firm_name == "apex":
+        # APEX_ACCOUNTS deliberately mirrors the native intraday discovery
+        # configs.  The current purchase product selected for this economic
+        # epoch is explicitly EOD; create that product-specific view rather
+        # than mutating the shared live-risk source or treating it as
+        # unsupported.
+        eod_config = replace(
+            firm_config,
+            drawdown_type="eod",
+            daily_loss_limit=apex_daily_loss_limit(
+                int(firm_config.account_size), "eod"
+            ),
+        )
+        return canonical_apex_pa_lifecycle_contract(eod_config, strategy_contracts)
+    identity = CANONICAL_FIRM_LIFECYCLE_IDENTITIES.get(firm_config.firm_name)
+    if identity is None:
+        return None, (
+            f"no canonical lifecycle product is supported for firm="
+            f"{firm_config.firm_name!r}"
+        )
+    return pa_lifecycle_contract_for_firm(
+        firm_config,
+        strategy_contracts,
+        product=identity["product"],
+        plan=identity["plan"],
+        rules_effective_date=identity["rules_effective_date"],
     )
 
 
@@ -1418,6 +1456,10 @@ def score_winner_for_firm(
     lifecycle_strategy_identity = (
         f"winner:{winner_id};strategy:{strategy_type_id};contracts:{contract_size:g}"
     )
+    if lifecycle_contract is None:
+        lifecycle_contract, _lifecycle_error = canonical_pa_lifecycle_contract_for_firm(
+            firm_config, contract_size
+        )
     compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
 
     if not compatible:
@@ -1457,7 +1499,12 @@ def score_winner_for_firm(
         base_symbol,
         apex_cfg,
         slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
-        historical_replay=True,  # #1899 owns the score-producer cutover.
+        # #1899 producer cutover: use the corrected round-trip cost model and
+        # explicit baseline fill contract.  ``historical_replay`` is reserved
+        # for reproducing old score artifacts and must never label new cash
+        # economics.
+        historical_replay=False,
+        fill_profile="baseline",
     )
 
     # Load strategy and data
@@ -1491,6 +1538,12 @@ def score_winner_for_firm(
     # scoring run so the writer can keep winner_firm_scores.data_end_timestamp
     # fresh on every rescore (FindStrategy's freshness gate reads this column).
     data_end_timestamp = df_1m.index.max()
+    requested_timeframes = tfs if (is_mtf or base_tf != "1m") else ["1m"]
+    dataset_provenance = loader.get_dataset_provenance(
+        base_symbol, frame=df_1m, timeframes=requested_timeframes
+    )
+    if not str(dataset_provenance.get("dataset_hash") or "").strip():
+        raise RuntimeError("dataset provenance is missing its immutable dataset_hash")
 
     # Generate signals
     try:
@@ -1609,6 +1662,10 @@ def score_winner_for_firm(
         {"pass_rate_90d": eval_result["pass_rate"], "avg_days_to_pass": eval_result["avg_days_to_pass"]},
         market_edge,
     )
+    # Preserve the historical bounded PA score for existing analytics.  The
+    # corrected cash objective is published separately as pa_economic_score and
+    # winner_economic_evaluations; changing this column to dollar units would
+    # silently corrupt every legacy consumer that still assumes a 0-100 score.
     pa_score_val = score_for_pa(
         {
             "survival_rate_90d": pa_result["survival_rate"],
@@ -1655,7 +1712,11 @@ def score_winner_for_firm(
         "simulation_contract": firm_simulation_contract(
             firm_config, contract_size, lifecycle_contract
         ),
-        "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
+        "backtest_execution_contract": bt.execution_assumptions,
+        "dataset_provenance": dataset_provenance,
+        "strategy_contracts": contract_size,
+        "score_epoch": FIRM_SCORE_EPOCH,
+        "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
     }
 
 
@@ -1677,7 +1738,8 @@ def score_winner_all_firms_batched(
     once; per-pair work is just the eval/PA Numba sims.
 
     Returns: {(firm, account_size): result_dict}, plus a special key
-    "__meta__": {"data_end_timestamp": Timestamp, "trade_count": int}.
+    "__meta__": {"data_end_timestamp": Timestamp, "trade_count": int,
+    "backtest_execution_contract": dict, "dataset_provenance": dict}.
     """
     from src.data.loader import DataLoader
     from src.strategies import get_strategy
@@ -1725,7 +1787,10 @@ def score_winner_all_firms_batched(
         base_symbol,
         apex_cfg,
         slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
-        historical_replay=True,  # #1899 owns the score-producer cutover.
+        # Corrected producer epoch; historical replay is only for old artifact
+        # reproduction and cannot support new lifecycle economics.
+        historical_replay=False,
+        fill_profile="baseline",
     )
 
     # Load strategy
@@ -1762,6 +1827,12 @@ def score_winner_all_firms_batched(
         return results
 
     data_end_timestamp = df_1m.index.max()
+    requested_timeframes = tfs if (is_mtf or base_tf != "1m") else ["1m"]
+    dataset_provenance = loader.get_dataset_provenance(
+        base_symbol, frame=df_1m, timeframes=requested_timeframes
+    )
+    if not str(dataset_provenance.get("dataset_hash") or "").strip():
+        raise RuntimeError("dataset provenance is missing its immutable dataset_hash")
     calendar_contracts = {
         f"{firm}:{size}": trading_session_contract(
             configs[(firm, size)].session_calendar_id
@@ -1944,6 +2015,9 @@ def score_winner_all_firms_batched(
                  "avg_days_to_pass": eval_result["avg_days_to_pass"]},
                 market_edge,
             )
+            # Keep pa_score as the legacy bounded analytic.  Corrected
+            # unconditional cash is independently versioned and persisted by
+            # the producer; purchase consumers must read that contract.
             pa_score_val = score_for_pa(
                 {
                     "survival_rate_90d": pa_result["survival_rate"],
@@ -1978,6 +2052,9 @@ def score_winner_all_firms_batched(
                 "news_n_trades_in_lockout": news_n_trades_in_lockout,
                 "session_calendar_contract": session_calendar_contract,
                 "simulation_contract": simulation_contract,
+                "backtest_execution_contract": bt.execution_assumptions,
+                "score_epoch": FIRM_SCORE_EPOCH,
+                "economic_evaluation_version": FIRM_ECONOMIC_EVALUATION_VERSION,
             }
         except Exception as e:
             results[(firm, size)] = {"error": f"Sim: {e}"}
@@ -1993,6 +2070,7 @@ def score_winner_all_firms_batched(
             else None
         ),
         "session_calendar_contracts": calendar_contracts,
-        "backtest_execution_contract": getattr(bt, "execution_assumptions", None),
+        "backtest_execution_contract": bt.execution_assumptions,
+        "dataset_provenance": dataset_provenance,
     }
     return results

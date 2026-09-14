@@ -25,6 +25,18 @@ research_code_identity = _MODULE.research_code_identity
 trial_identity = _MODULE.trial_identity
 
 
+def test_corrected_cash_epoch_isolates_both_mode_specific_optimizer_states():
+    assert _MODULE.OBJECTIVE_VERSION == "dual-mode-corrected-cash-objective-v2"
+    eval_objective = objective_identity(mode="eval", metric_version="metric-v1")
+    pa_objective = objective_identity(mode="pa", metric_version="metric-v1")
+    assert eval_objective != pa_objective
+    assert optimizer_compatibility_identity(
+        dataset_hash_value="d" * 64, objective_identity_value=eval_objective,
+    ) != optimizer_compatibility_identity(
+        dataset_hash_value="d" * 64, objective_identity_value=pa_objective,
+    )
+
+
 def _manifest(tmp_path: Path, content: bytes = b"bars-v1") -> dict:
     source = tmp_path / "ES_2026_1min.txt"
     source.write_bytes(content)

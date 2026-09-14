@@ -14,6 +14,7 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 | [BACKTEST_EXECUTION_CONTRACT.md](BACKTEST_EXECUTION_CONTRACT.md) | Versioned transaction-cost units, fill profiles, provenance, and offline comparison |
 | [VPS_VERIFICATION.md](VPS_VERIFICATION.md) | Render-proof pattern for verifying dashboard changes against real VPS data |
 | [PA_CASH_LIFECYCLE.md](PA_CASH_LIFECYCLE.md) | Versioned funded-account cash, payout debit, receipts, costs, and rollout boundary |
+| [INVENTORY_CUTOVER.md](INVENTORY_CUTOVER.md) | Resumable corrected-economics inventory manifest, coverage, and activation gate |
 
 ---
 

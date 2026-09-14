@@ -143,7 +143,7 @@ def test_v5_result_contract_versions_session_and_rule_boundaries():
     result = apex.evaluate_strategy_v5(pd.DataFrame(), "NQ.v.0", account_size=50000)
     contract = result["simulation_contract"]
 
-    assert contract["simulation_contract_version"] == "apex-simulation-v1"
+    assert contract["simulation_contract_version"] == "apex-simulation-v2-corrected-economics"
     assert contract["session_calendar"]["version"] == TRADING_SESSION_CALENDAR_VERSION
     assert contract["entry_window"]["version"] == "apex-entry-window-v1"
     assert contract["evaluation_expiry"] == {
@@ -157,7 +157,7 @@ def test_v5_result_contract_versions_session_and_rule_boundaries():
 def test_firm_score_contract_keeps_rule_dimensions_versioned_and_distinct():
     contract = firm_simulation_contract(TRADEIFY_SELECT_ACCOUNTS[50000])
 
-    assert contract["simulation_contract_version"] == "firm-simulation-v1"
+    assert contract["simulation_contract_version"] == "firm-simulation-v2-corrected-economics"
     assert contract["session_calendar"]["version"] == TRADING_SESSION_CALENDAR_VERSION
     assert contract["entry_window"]["version"] == APEX_ENTRY_WINDOW_VERSION
     assert contract["entry_window"]["early_closes_version"] == APEX_EARLY_CLOSES_VERSION

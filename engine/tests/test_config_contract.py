@@ -37,6 +37,8 @@ The contract enforced here
 
 from __future__ import annotations
 
+import pytest
+
 from src.core.apex import APEX_V4_ACCOUNTS
 from src.core.firm_configs import ALL_FIRM_CONFIGS, APEX_ACCOUNTS
 
@@ -123,9 +125,12 @@ def test_intraday_trailing_accounts_have_zero_dll_across_all_firms():
 from src.core.apex import APEX_EOD_DAILY_LOSS_LIMIT, apex_daily_loss_limit
 
 
-def test_apex_eod_50k_daily_loss_limit_is_1000():
-    """50K EOD-Trail carries the operator-confirmed $1,000 daily stop (#455)."""
-    assert apex_daily_loss_limit(50000, "eod") == 1000.0
+def test_apex_eod_daily_loss_limits_match_current_size_table():
+    """Every current EOD evaluation size carries Apex's published daily stop."""
+    assert {
+        size: apex_daily_loss_limit(size, "eod")
+        for size in (25000, 50000, 100000, 150000)
+    } == {25000: 500.0, 50000: 1000.0, 100000: 1500.0, 150000: 2000.0}
 
 
 def test_apex_intraday_trail_has_no_daily_loss_limit():
@@ -136,11 +141,10 @@ def test_apex_intraday_trail_has_no_daily_loss_limit():
         assert apex_daily_loss_limit(size, "intraday") == 0.0
 
 
-def test_apex_eod_unmapped_size_falls_back_to_zero_without_raising():
-    """An EOD size with no operator-confirmed figure degrades to 0 (no modeled
-    stop) rather than raising or inventing a number — keeps the discovery engine
-    running and refuses to score against an unverified money value (#455)."""
-    assert apex_daily_loss_limit(999999, "eod") == 0.0
+def test_apex_eod_unmapped_size_fails_closed():
+    """An unverified size must never be modeled as though it had no daily stop."""
+    with pytest.raises(ValueError, match="no confirmed Apex EOD daily-loss limit"):
+        apex_daily_loss_limit(999999, "eod")
 
 
 def test_apex_eod_source_holds_only_positive_confirmed_values():

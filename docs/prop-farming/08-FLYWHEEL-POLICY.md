@@ -31,14 +31,17 @@ Three problems the flywheel solves:
 
 | Field | Value |
 |-------|-------|
-| **Trigger** | 5 qualifying days ($300+/day EOD) AND balance ≥ $54,100 |
+| **Trigger** | 5 qualifying days ($250+/day EOD), strict 50% consistency, and enough balance for at least the $500 minimum payout (50K: $52,600) |
 | **Action** | Request payout for cap amount every eligible cycle |
 | **Ladder (EOD)** | $1,500 → $1,500 → $2,000 → $2,500 → $2,500 → $3,000 |
-| **Safety-net floor (permanent)** | $52,600 |
+| **Safety-net balance / locked liquidation floor** | $52,100 / $50,100 (the separate $52,600 minimum request balance includes the $500 minimum payout) |
 | **Lifetime cap** | **6 payouts = $13,000 = account permanent closure** |
 | **Processing** | 5–11 business days (Deel → bank) |
 
-**Critical Apex-only rule:** After payout #6 the account closes. **Buy a replacement PA immediately** ($34.90–$35 eval + $140 activation = $175). Treat the replacement cost as a business expense amortized against the next $13K of payouts.
+**Critical Apex-only rule:** After payout #6 the account closes. Any replacement
+purchase remains a manual owner decision; model its then-current evaluation and
+activation fees as a separate attempt outlay rather than silently charging or
+purchasing one.
 
 **Apex automation gray-zone mitigation:**
 - Do NOT scale up contract size just because balance permits.
@@ -118,8 +121,8 @@ Three problems the flywheel solves:
 ┌──────────┬──────────────────────────────┬───────────────┬──────────────┐
 │ Firm     │ Trigger                      │ Processing    │ Lifetime cap │
 ├──────────┼──────────────────────────────┼───────────────┼──────────────┤
-│ Apex     │ 5 qual days + bal ≥ $54,100  │ 5-11 bus days │ 6 payouts    │
-│ Tradeify │ 5 qual days + bal ≥ $53,000  │ ~1 hour       │ NONE         │
+│ Apex     │ 5 × $250 days + request ≥$500│ 5-11 bus days │ 6 payouts    │
+│ Tradeify │ 5 × $150 days + 50% total P&L│ 24–48 hours   │ NONE         │
 │ MFFU     │ 5 qual days + $500 since pay │ Hours-days    │ NONE         │
 │ Lucid    │ 5 qual days                  │ ~15 minutes   │ 6→LucidLive  │
 └──────────┴──────────────────────────────┴───────────────┴──────────────┘

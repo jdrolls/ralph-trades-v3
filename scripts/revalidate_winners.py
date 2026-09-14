@@ -128,7 +128,8 @@ def get_instrument_config(symbol: str) -> dict:
         base,
         apex_cfg,
         slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
-        historical_replay=True,
+        historical_replay=False,
+        fill_profile="baseline",
     )
 
 

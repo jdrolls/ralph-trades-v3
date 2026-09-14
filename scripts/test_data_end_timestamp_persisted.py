@@ -32,9 +32,10 @@ def test_score_winner_for_firm_returns_data_end_timestamp_in_both_dicts():
     # computed only after the .empty guard so .index.max() is a real Timestamp.
     assert "df_1m.index.max()" in body, \
         "data_end_timestamp must derive from the loaded frame's max bar"
-    # Present in BOTH return dicts: the no-trades branch AND the normal return.
-    assert body.count('"data_end_timestamp": data_end_timestamp') == 2, \
-        "both return dicts of score_winner_for_firm must carry data_end_timestamp"
+    # Present in every return dict: no-trades, contract-incompatible, and the
+    # normal supported result.
+    assert body.count('"data_end_timestamp": data_end_timestamp') == 3, \
+        "every score_winner_for_firm result must carry data_end_timestamp"
 
 
 def test_writer_persists_data_end_timestamp_on_insert_and_conflict():

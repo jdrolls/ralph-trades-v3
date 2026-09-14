@@ -834,7 +834,8 @@ def _get_instrument_config(
         base,
         apex_cfg,
         slippage_eta=slippage_eta,
-        historical_replay=True,  # #1899 owns the producer cutover.
+        historical_replay=False,
+        fill_profile="baseline",
     )
     config.update(
         conservative_tp_fill=conservative_tp_fill,
