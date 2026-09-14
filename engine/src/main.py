@@ -94,6 +94,7 @@ from src.core.apex import (
 from src.core.firm_configs import CURRENT_SCORE_VERSION
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
+from src.backtest.execution_profile import build_instrument_backtest_config
 from src.backtest.signal_align import align_signals_to_1m
 from src.strategies import get_strategy, STRATEGY_REGISTRY
 from src.utils.namer import generate_name
@@ -1034,54 +1035,46 @@ class RalphEngine:
         # Get config from ApexPhaseSimulator's INSTRUMENT_CONFIG
         apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
 
-        if apex_cfg:
-            # V3.15: Resolve per-strategy slippage eta from tier
-            from src.config import SLIPPAGE_TIERS
+        # V3.15: Resolve per-strategy slippage eta from tier.
+        from src.config import SLIPPAGE_TIERS
 
-            _tier = (
-                getattr(strategy, "slippage_tier", "standard")
-                if strategy
-                else "standard"
-            )
-            _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
-
-            config = {
-                "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-                "point_value": apex_cfg["point_value"],
-                "fee": apex_cfg["fee"],
-                "slippage_eta": _eta,  # V3.15: Per-strategy slippage tier
+        _tier = (
+            getattr(strategy, "slippage_tier", "standard")
+            if strategy
+            else "standard"
+        )
+        _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
+        if not apex_cfg:
+            # #1900: an unknown symbol is not economically verified evidence.
+            log.error("unknown_instrument_cost_contract", symbol=base_symbol)
+            return {
+                "provenance": provenance,
+                "dataset_manifest": dataset_manifest,
+                "dataset_hash": provenance.get("dataset_hash"),
+                "random_seed": provenance.get("seed"),
+                "error": "unknown_instrument_cost_contract",
             }
-            log.debug(
-                "instrument_config_loaded",
-                symbol=base_symbol,
-                tick_size=config["tick_size"],
-                point_value=config["point_value"],
-                slippage_eta=_eta,
-                slippage_tier=_tier,
-            )
-        else:
-            from src.config import SLIPPAGE_TIERS
-
-            _tier = (
-                getattr(strategy, "slippage_tier", "standard")
-                if strategy
-                else "standard"
-            )
-            _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
-
-            log.warning(
-                "unknown_instrument_using_defaults",
-                symbol=base_symbol,
-                message="Using ES defaults - results may be inaccurate",
-            )
-            config = {
-                "tick_size": 0.25,
-                "point_value": 50.0,
-                "fee": 1.55,
-                "slippage_eta": _eta,
-            }
+        # #1899 owns the fenced producer cutover.  Discovery explicitly replays
+        # the historical profile until that migration, while all callers share
+        # this same resolver and carry truthful versioned provenance.
+        config = build_instrument_backtest_config(
+            base_symbol,
+            apex_cfg,
+            slippage_eta=_eta,
+            historical_replay=True,
+        )
+        log.debug(
+            "instrument_config_loaded",
+            symbol=base_symbol,
+            tick_size=config["tick_size"],
+            point_value=config["point_value"],
+            slippage_eta=_eta,
+            slippage_tier=_tier,
+            cost_model_version=config["cost_model_version"],
+        )
 
         bt = VectorizedBacktester(config)
+        provenance["execution_contract"] = bt.execution_assumptions
 
         # 3. Generate Signals
         try:
@@ -1712,22 +1705,19 @@ class RalphEngine:
         _tier = getattr(strategy, "slippage_tier", "standard")
         _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
 
-        if apex_cfg:
-            config = {
-                "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-                "point_value": apex_cfg["point_value"],
-                "fee": apex_cfg["fee"],
-                "slippage_eta": _eta,
-            }
-        else:
-            config = {
-                "tick_size": 0.25,
-                "point_value": 50.0,
-                "fee": 1.55,
-                "slippage_eta": _eta,
-            }
+        if not apex_cfg:
+            return False, {"reason": "unknown_instrument_cost_contract"}, True
+        config = build_instrument_backtest_config(
+            base_symbol,
+            apex_cfg,
+            slippage_eta=_eta,
+            historical_replay=True,
+        )
 
         bt = VectorizedBacktester(config)
+        execution_contract = {
+            "backtest_execution_contract": bt.execution_assumptions
+        }
         tp = int(params.get("tp_ticks", params.get("tp", 40)))
         sl = int(params.get("sl_ticks", params.get("sl", 20)))
 
@@ -1739,7 +1729,7 @@ class RalphEngine:
         except Exception as e:
             log.warning("wfv_backtest_error", error=str(e))
             # Cannot compute OOS result → FAIL-CLOSED (#828).
-            return False, {"reason": "backtest_error"}, True
+            return False, {"reason": "backtest_error", **execution_contract}, True
 
         if trades_df is None or trades_df.empty or len(trades_df) < 5:
             # Too few OOS trades to judge — reject (benign, not an error).
@@ -1747,7 +1737,8 @@ class RalphEngine:
                 False,
                 {"reason": "too_few_oos_trades",
                  "oos_trades": 0 if trades_df is None or trades_df.empty else len(trades_df),
-                 "oos_bars": len(oos_df)},
+                 "oos_bars": len(oos_df),
+                 **execution_contract},
                 False,
             )
 
@@ -1768,6 +1759,7 @@ class RalphEngine:
             "holdout_excluded": bool(
                 self.settings.ralph_wfv_exclude_holdout_from_selection
             ),
+            **execution_contract,
         }
 
         passed = bool(oos_pf >= min_pf and oos_profit > 0)

@@ -48,14 +48,11 @@ thresholds must be re-derived. Requires migrate_2026-08-06_1473_edge_appeal.sql 
 MIGRATION BEFORE DEPLOYING THIS FILE (without it, appeals degrade off with a loud warning).
 
 CONSERVATIVE-TP FILL (PRD §10 risk S8 — issue #494, FIXED behind a flag): the shared
-`VectorizedBacktester` historically applied adverse slippage to entries / stop exits /
-session exits but filled take-profit exits at the exact target (no slippage), making the
-"conservative fill" worst-case on the losing side but mildly optimistic on TP exits → a
-slight OVER-estimate of the true conservative edge. edge_validate now opts into a symmetric
-worst-case fill via the `conservative_tp_fill` instrument-config flag (long TP fills at
-target*(1 - eta*vol), short at target*(1 + eta*vol)). The flag defaults OFF in the shared
-engine, so every OTHER backtest consumer (weekly refresh, execution_verify, discovery) is
-unchanged — no global re-pricing (PRD §5.3 / §9.4). Pass `--tp-optimistic-fill` (with
+`VectorizedBacktester` historically filled take-profit exits on touch. edge_validate opts
+into a trade-through requirement via the `conservative_tp_fill` compatibility flag: a
+resting limit remains live after a bare touch and, when executable, fills at its limit rather
+than an impossible worse price. Other callers explicitly select their versioned profiles,
+so there is no implicit global re-pricing. Pass `--tp-optimistic-fill` (with
 `--dry-run`) to reproduce the legacy TP-optimistic verdicts for delta measurement. Using
 the pessimistic tier (η=0.10) remains strictly more conservative than the weekly refresh's
 standard tier (η=0.05).
@@ -789,16 +786,29 @@ def _conservative_slippage_eta() -> float:
     return float(SLIPPAGE_TIERS["pessimistic"])
 
 
-def edge_fill_model_tag(conservative_tp_fill: bool) -> str:
+def edge_fill_model_tag(
+    conservative_tp_fill: bool,
+    *,
+    tod_slippage: bool = False,
+    stop_gap_through: bool = False,
+) -> str:
     """Provenance tag for the fill model a verdict was scored under (#1470).
 
-    Shape is ``<slippage_tier>+<tp_leg>``. The slippage tier is always the worst-case
-    'pessimistic' tier (`_conservative_slippage_eta` reads SLIPPAGE_TIERS["pessimistic"], and
-    the ImportError fallback is that same tier's eta) — only the take-profit leg is switchable,
-    via `--tp-optimistic-fill` (#494 S8). Kept a pure function of the flag, with no config or
-    engine import, so the tag is derivable in a unit test without the engine venv.
+    The tag includes cost/fill versions and every active kernel lever instead
+    of the old opaque ``pessimistic+conservative_tp`` label. The slippage tier
+    is always the worst-case 'pessimistic' tier; only the take-profit leg is
+    switchable through ``--tp-optimistic-fill``. The optional arguments keep
+    direct/programmatic callers honest when they enable the other kernel levers.
+    Kept a pure function so it remains testable without importing the engine.
     """
-    return "pessimistic+conservative_tp" if conservative_tp_fill else "pessimistic+optimistic_tp"
+    tp = "trade_through" if conservative_tp_fill else "touch"
+    stop = "observed_open" if stop_gap_through else "at_stop"
+    tod = "on" if tod_slippage else "off"
+    return (
+        "legacy-single-charge/v1+legacy-fill/v1+"
+        f"stop-{stop}+tp-{tp}+tod-{tod}:"
+        f"eta=pessimistic;stop_gap={stop};tp={tp};tod={tod};intrabar=stop_first"
+    )
 
 
 def _get_instrument_config(
@@ -814,20 +824,23 @@ def _get_instrument_config(
     defaults OFF for byte-identical existing callers (#598).
     """
     from src.core.apex import ApexPhaseSimulator  # type: ignore
+    from src.backtest.execution_profile import build_instrument_backtest_config  # type: ignore
 
     base = symbol.split(".")[0]
     apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
     if not apex_cfg:
         return None
-    return {
-        "symbol": base,
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": slippage_eta,
-        "conservative_tp_fill": conservative_tp_fill,
-        "tod_slippage": tod_slippage,
-    }
+    config = build_instrument_backtest_config(
+        base,
+        apex_cfg,
+        slippage_eta=slippage_eta,
+        historical_replay=True,  # #1899 owns the producer cutover.
+    )
+    config.update(
+        conservative_tp_fill=conservative_tp_fill,
+        tod_slippage=tod_slippage,
+    )
+    return config
 
 
 def mask_signals_to_entry_session(signals, index, entry_session, boundary_grace_secs=0,

@@ -118,10 +118,10 @@ def test_eta_mult_ones_is_byte_identical_for_direct_kernel_call():
     entry = 100.0 * (1.0 + ETA * 1.0 * VOL)
     target = entry + TP_DIST
     assert first[3][0] == pytest.approx(entry, rel=0, abs=1e-9)
-    assert first[4][0] == pytest.approx(target * (1.0 - ETA * 1.0 * VOL), rel=0, abs=1e-9)
+    assert first[4][0] == pytest.approx(target, rel=0, abs=1e-9)
 
 
-def test_eta_mult_doubles_conservative_long_tp_exit_slippage():
+def test_eta_mult_preserves_limit_price_after_trade_through():
     ones = _run_long_tp(np.ones(4, dtype=np.float64))
     doubled_exit = _run_long_tp(np.array([1.0, 2.0, 1.0, 1.0], dtype=np.float64))
 
@@ -131,10 +131,8 @@ def test_eta_mult_doubles_conservative_long_tp_exit_slippage():
 
     entry = 100.0 * (1.0 + ETA * 1.0 * VOL)
     target = entry + TP_DIST
-    assert ones[4][0] == pytest.approx(target * (1.0 - ETA * 1.0 * VOL), rel=0, abs=1e-9)
-    assert doubled_exit[4][0] == pytest.approx(
-        target * (1.0 - ETA * 2.0 * VOL), rel=0, abs=1e-9
-    )
+    assert ones[4][0] == pytest.approx(target, rel=0, abs=1e-9)
+    assert doubled_exit[4][0] == pytest.approx(target, rel=0, abs=1e-9)
 
 
 def test_vectorized_band_assignment_matches_scalar_helper():

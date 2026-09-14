@@ -11,6 +11,7 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
 | [GIT_WORKFLOW.md](GIT_WORKFLOW.md) | Parallel-agent git rules + pre-flight worktree detection |
+| [BACKTEST_EXECUTION_CONTRACT.md](BACKTEST_EXECUTION_CONTRACT.md) | Versioned transaction-cost units, fill profiles, provenance, and offline comparison |
 | [VPS_VERIFICATION.md](VPS_VERIFICATION.md) | Render-proof pattern for verifying dashboard changes against real VPS data |
 
 ---

@@ -299,6 +299,7 @@ def _instrument_config_for(symbol: str):
     backtests with ES economics. Mirrors refresh_winner_scores.get_instrument_config.
     """
     from src.core.apex import ApexPhaseSimulator
+    from src.backtest.execution_profile import build_instrument_backtest_config
 
     base = symbol.split(".")[0]
     cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
@@ -310,12 +311,9 @@ def _instrument_config_for(symbol: str):
         eta = SLIPPAGE_TIERS.get("standard", 0.1)
     except Exception:
         eta = 0.1
-    return {
-        "tick_size": cfg["tick_value"] / cfg["point_value"],
-        "point_value": cfg["point_value"],
-        "fee": cfg["fee"],
-        "slippage_eta": eta,
-    }
+    return build_instrument_backtest_config(
+        base, cfg, slippage_eta=eta, historical_replay=True
+    )
 
 
 def _window_days_from_index(df) -> int:
@@ -416,7 +414,10 @@ def run_reeval_backtest(
     from src.data.loader import DataLoader
     from src.backtest.vectorized import VectorizedBacktester
     from src.backtest.signal_align import align_signals_to_1m
-    from src.core.apex import evaluate_strategy_for_apex
+    from src.core.apex import (
+        PHASE_SIMULATION_COST_VERSION,
+        evaluate_strategy_for_apex,
+    )
 
     strategy = STRATEGY_REGISTRY.get(strategy_type_id)
     if not strategy:
@@ -494,7 +495,10 @@ def run_reeval_backtest(
             "p1_pass_rate": 0.0,
             "p2_pass_rate": 0.0,
             "p3_pass_rate": 0.0,
+            "apex_simulation_cost_version": PHASE_SIMULATION_COST_VERSION,
+            "apex_evaluation_error": None,
             "data_days": data_days,
+            "backtest_execution_contract": bt.execution_assumptions,
         }
 
     # Raw metrics — same formulas as src/main.py:791-825 (the discovery engine).
@@ -511,13 +515,21 @@ def run_reeval_backtest(
     total_trades = int(len(trades_df))
 
     # Apex phase pass rates. evaluate_strategy_for_apex needs CloseTime/Profit/MAE
-    # columns — all emitted by VectorizedBacktester.run. A failure here degrades to
-    # zeroed apex metrics (observe-only), never an error for the whole re-eval.
+    # columns — all emitted by VectorizedBacktester.run. A failure here remains
+    # observe-only, but is returned explicitly rather than silently presenting the
+    # zeroed metrics as a successful Apex evaluation.
+    apex_evaluation_error = None
     try:
         apex = evaluate_strategy_for_apex(
-            trades_df, str(instrument_id), float(contract_size or 1.0)
+            # VectorizedBacktester always emits a one-mini-equivalent source
+            # artifact. The winner's requested size is a downstream target, not
+            # the base size of this freshly generated trade frame.
+            trades_df,
+            str(instrument_id),
+            1.0,
         )
     except Exception as e:  # noqa: BLE001
+        apex_evaluation_error = str(e)
         log.warning(
             "reeval_apex_eval_failed: instrument=%s err=%s", instrument_id, e
         )
@@ -534,7 +546,12 @@ def run_reeval_backtest(
         "p1_pass_rate": float((apex.get("phase1") or {}).get("pr90", 0.0) or 0.0),
         "p2_pass_rate": float((apex.get("phase2") or {}).get("pr90", 0.0) or 0.0),
         "p3_pass_rate": float((apex.get("phase3") or {}).get("pr365", 0.0) or 0.0),
+        "apex_simulation_cost_version": apex.get(
+            "simulation_cost_treatment_version"
+        ),
+        "apex_evaluation_error": apex_evaluation_error,
         "data_days": data_days,
+        "backtest_execution_contract": bt.execution_assumptions,
     }
 
 
@@ -620,10 +637,16 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         "apex_score": float(winner.optimization_score or 0),
     }
 
-    # Check degradation (observe-only flag) + hard degradation (kill trigger).
-    degradation = check_degradation(original, current)
+    # #1899 owns the stored-score epoch migration. The newly versioned Apex
+    # result cannot be compared to an unversioned historical optimization_score
+    # without risking a false degradation alert/feedback write. Keep storing the
+    # current score for observation, but neutralize only the cross-epoch Apex
+    # component until both sides carry a comparable typed version.
+    comparison_original = dict(original)
+    comparison_original["apex_score"] = 0.0
+    degradation = check_degradation(comparison_original, current)
     hard = check_hard_degradation(
-        original,
+        comparison_original,
         current,
         HardDegradationThresholds(
             profit_ratio=getattr(settings, "ralph_hard_degradation_profit_ratio", 0.25),
@@ -668,6 +691,13 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
             winner_id, current_days, original_days,
             getattr(settings, "ralph_reeval_min_comparable_ratio", 0.9),
         )
+
+    apex_epoch_note = (
+        "apex_epoch_incomparable: current="
+        f"{current.get('apex_simulation_cost_version') or 'unknown'}; "
+        "original=unversioned; apex delta suppressed pending #1899"
+    )
+    persisted_reasons = [*degradation.reasons, apex_epoch_note]
 
     # Store in winner_performance table
     today = date.today()
@@ -733,9 +763,9 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
                 "apex": current["apex_score"],
                 "pd": current["net_profit"] - original["net_profit"],
                 "sd": current["sharpe_ratio"] - original["sharpe_ratio"],
-                "ad": current["apex_score"] - original["apex_score"],
+                "ad": None,
                 "flag": degradation.is_degraded,
-                "reason": "; ".join(degradation.reasons) if degradation.reasons else None,
+                "reason": "; ".join(persisted_reasons),
             },
         )
 
@@ -755,6 +785,8 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         "insufficient_comparable_data": insufficient,
         "current_days": current_days,
         "original_days": original_days,
+        "apex_epoch_comparable": False,
+        "apex_epoch_note": apex_epoch_note,
         "degradation": {
             "is_degraded": degradation.is_degraded,
             "reasons": degradation.reasons,

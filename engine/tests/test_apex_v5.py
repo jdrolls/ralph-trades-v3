@@ -65,6 +65,18 @@ def make_arrays(profits, days_between=1):
     return profit_arr, date_arr, mae_arr, start_indices
 
 
+def test_v310_early_exit_carries_cost_treatment_version():
+    result = apex.evaluate_strategy_for_apex_v310(
+        make_trades([-100.0] * 10), "ES", early_exit_threshold=0.10
+    )
+
+    assert result["early_exit"] is True
+    assert (
+        result["simulation_cost_treatment_version"]
+        == apex.PHASE_SIMULATION_COST_VERSION
+    )
+
+
 class TestApexAccountConfig:
     def test_all_four_sizes_defined(self):
         assert 25000 in APEX_V4_ACCOUNTS
@@ -846,3 +858,95 @@ class TestContractScalingExactCosts:
         assert mini["TransactionCost"].iloc[0] == pytest.approx(6.2)
         for scaled in (micro, mini):
             assert scaled["EquityPath"].iloc[0][-1] == pytest.approx(scaled["Profit"].iloc[0])
+
+    def test_mini_micro_scaling_replaces_target_cost_identity(self):
+        source_backtester = VectorizedBacktester(
+            {
+                "symbol": "NQ",
+                "tick_size": 0.25,
+                "point_value": 20.0,
+                **apex.ApexPhaseSimulator.INSTRUMENT_CONFIG["NQ"],
+            }
+        )
+        source_hash = source_backtester.cost_model.identity_hash
+        trades = make_trades([96.9])
+        trades["TransactionCost"] = [3.1]
+        trades["CostModelVersion"] = ["round-trip-cost/v2"]
+        trades["CostModelHash"] = [source_hash]
+        trades["CostModelInstrument"] = ["NQ"]
+        trades["FillModelHash"] = ["fill-hash"]
+        trades["ExecutionAssumptionsHash"] = ["source-execution-hash"]
+
+        scaled = apex.scale_trades_for_contract_size(trades, 0.1, "NQ.v.0")
+
+        assert scaled["SourceCostModelHash"].iloc[0] == source_hash
+        assert scaled["CostModelHash"].iloc[0] != source_hash
+        assert scaled["CostModelInstrument"].iloc[0] == "MNQ"
+        assert scaled["CostModelContractQuantity"].iloc[0] == pytest.approx(1.0)
+        assert scaled["ExecutionAssumptionsHash"].iloc[0] != "source-execution-hash"
+
+    def test_legacy_apex_evaluator_does_not_subtract_net_trade_cost_twice(self):
+        trades = make_trades([96.9])
+        trades["TransactionCost"] = [3.1]
+        trades["EquityPath"] = [np.array([-3.1, 96.9], dtype=np.float64)]
+        simulator = apex.ApexPhaseSimulator(trades, base_contracts=1.0, instrument="NQ")
+
+        simulator.set_contracts(1.0)
+        assert simulator.df["Profit"].iloc[0] == pytest.approx(96.9)
+        assert simulator.df["TransactionCost"].iloc[0] == pytest.approx(3.1)
+
+        simulator.set_contracts(0.1)
+        assert simulator.df["Profit"].iloc[0] == pytest.approx(8.96)
+        assert simulator.df["TransactionCost"].iloc[0] == pytest.approx(1.04)
+        assert simulator.df["EquityPath"].iloc[0][-1] == pytest.approx(8.96)
+
+    def test_historical_replay_scaling_keeps_legacy_cost_identity(self):
+        historical = VectorizedBacktester(
+            {
+                "symbol": "NQ",
+                "tick_size": 0.25,
+                "point_value": 20.0,
+                "normalized_round_trip_fee": 1.55,
+                "cost_model_version": "legacy-single-charge/v1",
+                "fee_evidence_source": (
+                    "legacy single-charge replay; not corrected economics"
+                ),
+                "fee_economically_verified": False,
+                "fill_profile": "historical",
+            }
+        )
+        trades = make_trades([98.45])
+        trades["TransactionCost"] = [1.55]
+        trades["CostModelVersion"] = [historical.cost_model.version]
+        trades["CostModelHash"] = [historical.cost_model.identity_hash]
+        trades["CostModelInstrument"] = ["NQ"]
+        trades["FillModelHash"] = [historical.fill_model.identity_hash]
+        trades["ExecutionAssumptionsHash"] = [
+            historical.execution_assumptions["identity_hash"]
+        ]
+        trades["EquityPath"] = [np.array([-1.55, 98.45], dtype=np.float64)]
+
+        scaled = apex.scale_trades_for_contract_size(trades, 0.1, "NQ.v.0")
+
+        assert scaled["TransactionCost"].iloc[0] == pytest.approx(0.52)
+        assert scaled["CostModelVersion"].iloc[0] == "legacy-single-charge/v1"
+        assert scaled["CostModelInstrument"].iloc[0] == "MNQ"
+
+    def test_scaling_rejects_missing_or_inconsistent_cost_evidence(self):
+        missing = make_trades([100.0]).drop(columns=["TransactionCost"])
+        with pytest.raises(ValueError, match="must contain TransactionCost"):
+            apex.scale_trades_for_contract_size(missing, 2.0, "NQ.v.0")
+
+        corrected = VectorizedBacktester(
+            {
+                "symbol": "NQ",
+                "tick_size": 0.25,
+                "point_value": 20.0,
+                **apex.ApexPhaseSimulator.INSTRUMENT_CONFIG["NQ"],
+            }
+        )
+        inconsistent = make_trades([100.0])
+        inconsistent["CostModelVersion"] = [corrected.cost_model.version]
+        inconsistent["CostModelHash"] = [corrected.cost_model.identity_hash]
+        with pytest.raises(ValueError, match="does not match its declared cost model"):
+            apex.scale_trades_for_contract_size(inconsistent, 2.0, "NQ.v.0")

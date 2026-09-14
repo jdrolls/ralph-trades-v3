@@ -123,12 +123,13 @@ def get_instrument_config(symbol: str) -> dict:
     if not apex_cfg:
         return None
     from src.config import SLIPPAGE_TIERS
-    return {
-        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-        "point_value": apex_cfg["point_value"],
-        "fee": apex_cfg["fee"],
-        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
-    }
+    from src.backtest.execution_profile import build_instrument_backtest_config
+    return build_instrument_backtest_config(
+        base,
+        apex_cfg,
+        slippage_eta=SLIPPAGE_TIERS.get("standard", 0.1),
+        historical_replay=True,
+    )
 
 
 def run_full_backtest(

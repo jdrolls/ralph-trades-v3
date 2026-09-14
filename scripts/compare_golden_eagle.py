@@ -11,6 +11,8 @@ import pandas as pd
 import numpy as np
 from src.strategies.trend_mtf import TrendMTFStrategy
 from src.backtest.vectorized import VectorizedBacktester
+from src.backtest.execution_profile import build_instrument_backtest_config
+from src.core.apex import ApexPhaseSimulator
 
 # Golden Eagle winner parameters
 PARAMS = {
@@ -22,20 +24,14 @@ PARAMS = {
     "base_timeframe": "15m",
 }
 
-# ES/MES instrument config
-ES_CONFIG = {
-    "tick_size": 0.25,
-    "point_value": 50.0,  # ES full contract
-    "fee": 1.55,
-    "slippage_eta": 0.1,
-}
-
-MES_CONFIG = {
-    "tick_size": 0.25,
-    "point_value": 5.0,  # MES micro
-    "fee": 0.62,
-    "slippage_eta": 0.1,
-}
+# This historical diagnostic keeps its original economics explicitly while
+# sharing the versioned resolver. The corrected producer cutover is #1899.
+ES_CONFIG = build_instrument_backtest_config(
+    "ES",
+    ApexPhaseSimulator.INSTRUMENT_CONFIG["ES"],
+    slippage_eta=0.1,
+    historical_replay=True,
+)
 
 
 def load_data():

@@ -77,6 +77,8 @@ def test_backtest_performance():
         "tick_size": 0.25,
         "point_value": 20.0,
         "fee": 4.0,
+        "fee_basis": "round_trip",
+        "fee_rate_kind": "all_in",
         "slippage_eta": 0.1,
     }
 
@@ -176,6 +178,8 @@ def test_apex_performance():
         "tick_size": 0.25,
         "point_value": 20.0,
         "fee": 4.0,
+        "fee_basis": "round_trip",
+        "fee_rate_kind": "all_in",
         "slippage_eta": 0.1,
     }
 
@@ -224,6 +228,8 @@ def test_full_run_simulation():
         "tick_size": 0.25,
         "point_value": 20.0,
         "fee": 4.0,
+        "fee_basis": "round_trip",
+        "fee_rate_kind": "all_in",
         "slippage_eta": 0.1,
     }
 

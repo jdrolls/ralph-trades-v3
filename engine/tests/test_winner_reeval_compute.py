@@ -161,6 +161,7 @@ def test_run_reeval_backtest_produces_real_metrics(monkeypatch):
     for k in (
         "net_profit", "sharpe_ratio", "max_drawdown", "win_rate", "profit_factor",
         "total_trades", "apex_score", "p1_pass_rate", "p2_pass_rate", "p3_pass_rate",
+        "apex_simulation_cost_version", "apex_evaluation_error",
     ):
         assert k in out, f"missing metric {k}"
     # The climb should have produced at least one closed trade with a real P&L.
@@ -169,6 +170,36 @@ def test_run_reeval_backtest_produces_real_metrics(monkeypatch):
     # apex pass rates are real floats in [0, 1]
     for k in ("p1_pass_rate", "p2_pass_rate", "p3_pass_rate"):
         assert 0.0 <= out[k] <= 1.0
+    assert out["apex_simulation_cost_version"] == "net-profit-no-second-charge/v2"
+    assert out["apex_evaluation_error"] is None
+
+
+def test_run_reeval_declares_fresh_backtest_as_one_contract(monkeypatch):
+    """A winner target size must not masquerade as the artifact's source size."""
+    _patch_registry(monkeypatch, _FakeStrategy(entry_idx=5))
+    loader = _FakeLoader(_climbing_1m_frame())
+    captured = {}
+
+    import src.core.apex as apex
+
+    def _capture(_trades, _instrument, base_contracts):
+        captured["base_contracts"] = base_contracts
+        return {
+            "potential_score": 0.0,
+            "phase1": {},
+            "phase2": {},
+            "phase3": {},
+            "simulation_cost_treatment_version": apex.PHASE_SIMULATION_COST_VERSION,
+        }
+
+    monkeypatch.setattr(apex, "evaluate_strategy_for_apex", _capture)
+    out = wr.run_reeval_backtest(
+        "fake_strat", "MCL.v.0", {"tp_ticks": 40, "sl_ticks": 20},
+        "1m", 0.1, loader=loader,
+    )
+
+    assert "error" not in out
+    assert captured["base_contracts"] == 1.0
 
 
 def test_unknown_instrument_is_a_real_error_not_es_default(monkeypatch):

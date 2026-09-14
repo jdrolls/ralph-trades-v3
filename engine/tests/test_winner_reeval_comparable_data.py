@@ -365,6 +365,9 @@ def test_reeval_thin_window_suppresses_would_be_degradation(monkeypatch):
     assert db.insert_params is not None
     assert db.insert_params["flag"] is False
     assert db.insert_params["reason"].startswith(wr.INSUFFICIENT_COMPARABLE_PREFIX)
+    assert "apex_epoch_incomparable" in db.insert_params["reason"]
+    assert db.insert_params["ad"] is None
+    assert result["apex_epoch_comparable"] is False
 
 
 def test_reeval_comparable_window_flags_real_degradation(monkeypatch):
@@ -377,6 +380,8 @@ def test_reeval_comparable_window_flags_real_degradation(monkeypatch):
     assert result["hard_degradation"]["is_hard"] is True
     assert db.insert_params["flag"] is True
     assert not db.insert_params["reason"].startswith(wr.INSUFFICIENT_COMPARABLE_PREFIX)
+    assert "apex_epoch_incomparable" in db.insert_params["reason"]
+    assert db.insert_params["ad"] is None
 
 
 def test_reeval_end_to_end_real_backtest_span_drives_guard(monkeypatch):

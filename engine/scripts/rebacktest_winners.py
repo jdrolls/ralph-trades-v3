@@ -31,6 +31,7 @@ from sqlalchemy import text
 from database.connection import get_db, sync_engine as engine
 from database.models import Run, Winner
 from backtest.vectorized import VectorizedBacktester
+from backtest.execution_profile import build_instrument_backtest_config
 from core.apex import ApexPhaseSimulator
 from data.loader import DataLoader
 from strategies import get_strategy
@@ -146,15 +147,12 @@ def run_backtest_for_winner(
 
     # Get instrument config
     apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(symbol, {})
-    if apex_cfg:
-        config = {
-            "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
-            "point_value": apex_cfg["point_value"],
-            "fee": apex_cfg["fee"],
-        }
-    else:
-        log.warning("unknown_instrument_using_defaults", symbol=symbol)
-        config = {"tick_size": 0.25, "point_value": 50.0, "fee": 1.55}
+    if not apex_cfg:
+        log.error("unknown_instrument_cost_contract", symbol=symbol)
+        return None
+    config = build_instrument_backtest_config(
+        symbol, apex_cfg, slippage_eta=0.1, historical_replay=True
+    )
 
     # Get strategy module
     strategy = get_strategy_module(strategy_type_id)
