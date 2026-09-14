@@ -2141,7 +2141,10 @@ def run_pa_sim_batch(
                     if max_day_pnl <= cycle_profit * consistency_threshold:
                         # Payout cycle complete
                         payout_cycles[s] += 1.0
-                        total_extracted[s] += cycle_profit * 0.5  # Conservative estimate
+                        # Historical proxy retained byte-for-byte for score replay.
+                        # It does not conserve account equity; new economic evidence
+                        # must use the versioned cash-lifecycle implementation.
+                        total_extracted[s] += cycle_profit * 0.5
                         # Reset cycle
                         cycle_profit = 0.0
                         cycle_qualifying_days = 0
@@ -2307,7 +2310,12 @@ def score_for_eval(eval_result: dict, market_edge: dict) -> float:
 
 def score_for_pa(pa_result: dict) -> float:
     """
-    V5.2 PA mode scoring — withdrawal-eligible dollar extraction EV (issue #405).
+    Score a PA result using its explicitly identified metric contract.
+
+    Versioned lifecycle results use unconditional mean net received cash.  The
+    legacy four-key proxy remains available only so #1899 can migrate persisted
+    producers without mixing epochs; callers cannot accidentally combine the
+    two because the lifecycle key takes precedence and is validated strictly.
 
     Score = survival_rate × avg_total_extracted
             × consistency_factor × cycle_factor
@@ -2330,6 +2338,11 @@ def score_for_pa(pa_result: dict) -> float:
     Keys are accessed strictly: a caller passing a stripped dict (the pre-#405
     bug) must fail loudly with KeyError, not silently score with the old formula.
     """
+    if "mean_net_cash" in pa_result:
+        from src.core.pa_lifecycle import economic_score
+
+        return economic_score(pa_result)
+
     survival_rate = pa_result["survival_rate_90d"]
     avg_extracted = pa_result["avg_total_extracted"]
     avg_cycles = pa_result["avg_payout_cycles"]
@@ -2342,8 +2355,23 @@ def score_for_pa(pa_result: dict) -> float:
 
 
 EQUITY_PATH_METRICS_VERSION = "equity-path-v1"
+LEGACY_PA_PROXY_VERSION = "pa-legacy-proxy-v1"
 EQUITY_PATH_FLOAT_TOLERANCE = 1e-9
 FLOAT64_MAXIMUM = np.finfo(np.float64).max
+
+
+def _unsupported_pa_cash_metrics(reason: str) -> dict:
+    """Typed fail-closed cash result for callers without a product contract."""
+    return {
+        "result_version": "pa-cash-result-v1",
+        "lifecycle_version": "pa-cash-lifecycle-v1",
+        "rule_version": "unknown",
+        "withdrawal_policy_version": "earliest-valid-maximum-v1",
+        "supported": False,
+        "complete_count": 0,
+        "censored_or_unsupported_count": 0,
+        "unsupported_reason": reason,
+    }
 
 
 def _finite_float64_array(values: np.ndarray) -> Optional[np.ndarray]:
@@ -2672,6 +2700,9 @@ def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance
                             max_day_profit = day_profits[day_index]
                     if max_day_profit <= cycle_profit * consistency_threshold:
                         cycles[simulation_index] += 1.0
+                        # Historical proxy retained byte-for-byte for score replay.
+                        # It does not conserve account equity; new economic evidence
+                        # must use the versioned cash-lifecycle implementation.
                         extracted[simulation_index] += cycle_profit * 0.5
                         cycle_profit = 0.0
                         qualifying_days = 0
@@ -2722,7 +2753,12 @@ def _run_equity_path_pa_kernel(profits, dates, mae, start_indices, start_balance
 
 
 def run_equity_path_pa_batch(profits, dates, mae, start_indices, start_balance, trailing_dist, safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets, follow_up_days=90):
-    """Validate and normalize PA inputs before invoking the typed path kernel."""
+    """Run the quarantined historical PA proxy after boundary validation.
+
+    New economic evidence must use :func:`run_pa_cash_lifecycle_batch`.  This
+    tuple API is retained for replaying stored legacy scores until #1899 moves
+    persisted producers to the versioned result contract.
+    """
     if not isinstance(follow_up_days, (int, np.integer)) or isinstance(follow_up_days, (bool, np.bool_)) or follow_up_days <= 0 or not _validated_path_arrays(profits, dates, mae, start_indices, start_balance, 1.0, trailing_dist, drawdown_type, daily_loss_limit, transaction_costs, path_values, path_offsets) or not _validated_pa_parameters(safety_net_floor, max_contracts_ratio, scaling_start_ratio, consistency_threshold, payout_qualifying_days, payout_min_day_profit):
         count = len(start_indices) if isinstance(start_indices, np.ndarray) and start_indices.ndim == 1 else 0
         return np.zeros(count), np.zeros(count), np.zeros(count), np.zeros(count)
@@ -2735,6 +2771,94 @@ def run_equity_path_pa_batch(profits, dates, mae, start_indices, start_balance, 
         float(daily_loss_limit), transaction_costs.astype(np.float64, copy=False),
         path_values.astype(np.float64, copy=False), path_offsets.astype(np.int64, copy=False), int(follow_up_days),
     )
+
+
+def run_pa_cash_lifecycle_batch(
+    profits,
+    dates,
+    mae,
+    start_indices,
+    transaction_costs,
+    path_values,
+    path_offsets,
+    lifecycle_contract,
+    *,
+    follow_up_days=90,
+    complete_horizons_verified=False,
+    strategy_identity="caller-fixed-trade-path",
+):
+    """Run complete starts through the readable, versioned cash lifecycle.
+
+    This adapter intentionally returns both the aggregate and per-start ledgers.
+    It performs no persistence and accepts an explicit product contract rather
+    than guessing rules from a firm name and account size.
+    """
+    from src.core.pa_lifecycle import (
+        TradePath,
+        aggregate_lifecycle_results,
+        simulate_pa_lifecycle_optimized,
+        unsupported_result,
+    )
+
+    if not isinstance(follow_up_days, (int, np.integer)) or isinstance(follow_up_days, (bool, np.bool_)) or follow_up_days <= 0:
+        result = unsupported_result("follow_up_days must be a positive integer")
+        return aggregate_lifecycle_results([result]), (result,)
+    # Reuse the hardened equity-path validator.  Account-rule boundaries are
+    # validated independently by PALifecycleContract.validate().
+    try:
+        start_balance = float(lifecycle_contract.account_size)
+        trailing_distance = float(lifecycle_contract.trailing_distance)
+        drawdown_type = 0 if lifecycle_contract.drawdown_mode == "intraday" else 1
+        daily_loss_limit = float(lifecycle_contract.daily_loss_limit)
+    except (AttributeError, TypeError, ValueError):
+        result = unsupported_result("missing or malformed lifecycle contract")
+        return aggregate_lifecycle_results([result]), (result,)
+    if not _validated_path_arrays(
+        profits, dates, mae, start_indices, start_balance, 1.0,
+        trailing_distance, drawdown_type, daily_loss_limit, transaction_costs,
+        path_values, path_offsets,
+    ):
+        result = unsupported_result("unverified or malformed equity paths")
+        return aggregate_lifecycle_results([result]), (result,)
+    try:
+        lifecycle_contract.validate()
+    except (TypeError, ValueError) as error:
+        result = unsupported_result(f"invalid lifecycle contract: {error}")
+        return aggregate_lifecycle_results([result]), (result,)
+
+    normalized_profits = profits.astype(np.float64, copy=False)
+    normalized_dates = dates.astype(np.int64, copy=False)
+    normalized_costs = transaction_costs.astype(np.float64, copy=False)
+    normalized_values = path_values.astype(np.float64, copy=False)
+    normalized_offsets = path_offsets.astype(np.int64, copy=False)
+    results = []
+    for raw_start_index in start_indices.astype(np.int64, copy=False):
+        start_index = int(raw_start_index)
+        start_day = int(normalized_dates[start_index])
+        horizon_end = start_day + int(follow_up_days) - 1
+        paths = []
+        for trade_index in range(start_index, len(normalized_profits)):
+            session_day = int(normalized_dates[trade_index])
+            if session_day > horizon_end:
+                break
+            path_start = int(normalized_offsets[trade_index])
+            path_end = int(normalized_offsets[trade_index + 1])
+            paths.append(TradePath(
+                session_day=session_day,
+                terminal_profit=float(normalized_profits[trade_index]),
+                path_points=tuple(float(value) for value in normalized_values[path_start:path_end]),
+                transaction_cost=float(normalized_costs[trade_index]),
+            ))
+        results.append(simulate_pa_lifecycle_optimized(
+            paths,
+            lifecycle_contract,
+            horizon_end_day=horizon_end,
+            # Only callers that applied the shared complete-calendar-horizon
+            # gate may treat a final no-trade span as observed.
+            require_data_through_horizon=not complete_horizons_verified,
+            strategy_identity=strategy_identity,
+        ))
+    return aggregate_lifecycle_results(results), tuple(results)
 
 
 def _transaction_costs_for_eval(trades_df: pd.DataFrame) -> Optional[np.ndarray]:
@@ -2909,6 +3033,8 @@ def _run_pa_simulation(
     account_config: ApexAccountConfig,
     strategy_contracts: float = 1.0,
     lookback_days: int = 90,
+    lifecycle_contract=None,
+    lifecycle_strategy_identity=None,
 ) -> dict:
     """
     Run Apex 4.0 PA sustainability simulation.
@@ -2921,6 +3047,8 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            "cash_lifecycle": _unsupported_pa_cash_metrics("insufficient trade history"),
+            "cash_lifecycle_starts": (),
             **_horizon_result(0, lookback_days),
         }
 
@@ -2943,6 +3071,8 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            "cash_lifecycle": _unsupported_pa_cash_metrics("empty simulation window"),
+            "cash_lifecycle_starts": (),
             **_horizon_result(0, lookback_days),
         }
 
@@ -2952,6 +3082,8 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            "cash_lifecycle": _unsupported_pa_cash_metrics("no eligible start sessions"),
+            "cash_lifecycle_starts": (),
             **_horizon_result(0, lookback_days),
         }
 
@@ -2971,6 +3103,8 @@ def _run_pa_simulation(
             "survival_rate": 0.0, "avg_payout_cycles": 0.0,
             "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
             "pa_score": 0.0, "equity_path_verified": False,
+            "cash_lifecycle": _unsupported_pa_cash_metrics("unverified equity-path data"),
+            "cash_lifecycle_starts": (),
             **_horizon_result(censored_count, lookback_days),
         }
 
@@ -3018,6 +3152,24 @@ def _run_pa_simulation(
     consistency_score = max(0, 20 * (1.0 - violation_rate))
     pa_score = survival_score + cycle_score + consistency_score
 
+    if lifecycle_contract is None or not lifecycle_strategy_identity:
+        cash_lifecycle = _unsupported_pa_cash_metrics(
+            "firm/product/plan/effective rules and fixed strategy identity were not supplied"
+        )
+        cash_lifecycle_starts = ()
+    else:
+        complete_starts = start_indices[complete_mask]
+        cash_lifecycle, cash_lifecycle_starts = run_pa_cash_lifecycle_batch(
+            profits_arr, dates_arr, mae_arr, complete_starts, transaction_costs,
+            path_values, path_offsets, lifecycle_contract,
+            follow_up_days=lookback_days,
+            complete_horizons_verified=True,
+            strategy_identity=lifecycle_strategy_identity,
+        )
+        cash_lifecycle_starts = tuple(
+            result.to_dict() for result in cash_lifecycle_starts
+        )
+
     return {
         "survival_rate": survival_rate,
         "avg_payout_cycles": avg_cycles,
@@ -3025,6 +3177,9 @@ def _run_pa_simulation(
         "consistency_violation_rate": violation_rate,
         "pa_score": pa_score,
         "equity_path_verified": True,
+        "cash_lifecycle": cash_lifecycle,
+        "cash_lifecycle_starts": cash_lifecycle_starts,
+        "legacy_proxy_version": LEGACY_PA_PROXY_VERSION,
         "observation_days": lookback_days,
         "complete_count": count,
         "censored_count": censored_count,
@@ -3043,6 +3198,8 @@ def evaluate_strategy_v5(
     *,
     evaluated_session_labels: Optional[list[str]] = None,
     session_calendar_id: Optional[str] = None,
+    lifecycle_contract=None,
+    lifecycle_strategy_identity=None,
 ) -> dict:
     """
     Ralph 5.0 strategy evaluation.
@@ -3092,6 +3249,10 @@ def evaluate_strategy_v5(
             },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0,
+                   "cash_lifecycle_90d": _unsupported_pa_cash_metrics("strategy failed viability gate"),
+                   "cash_lifecycle_365d": _unsupported_pa_cash_metrics("strategy failed viability gate"),
+                   "cash_lifecycle_starts_90d": (), "cash_lifecycle_starts_365d": (),
+                   "pa_economic_score_90d": None, "pa_economic_score_365d": None,
                    "complete_count_90d": 0, "censored_count_90d": 0,
                    "complete_count_365d": 0, "censored_count_365d": 0,
                    "observation_days_90d": 90, "observation_days_365d": 365},
@@ -3161,6 +3322,10 @@ def evaluate_strategy_v5(
             },
             "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
                    "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0,
+                   "cash_lifecycle_90d": _unsupported_pa_cash_metrics("strategy failed viability gate"),
+                   "cash_lifecycle_365d": _unsupported_pa_cash_metrics("strategy failed viability gate"),
+                   "cash_lifecycle_starts_90d": (), "cash_lifecycle_starts_365d": (),
+                   "pa_economic_score_90d": None, "pa_economic_score_365d": None,
                    "complete_count_90d": 0, "censored_count_90d": 0,
                    "complete_count_365d": 0, "censored_count_365d": 0,
                    "observation_days_90d": 90, "observation_days_365d": 365},
@@ -3196,8 +3361,26 @@ def evaluate_strategy_v5(
 
     # 4. PA simulation (only if eval passes — early exit saves compute)
     if eval_result["passes_eval"]:
-        pa_90 = _run_pa_simulation(trades_df, instrument, config, base_contracts, lookback_days=90)
-        pa_365 = _run_pa_simulation(trades_df, instrument, config, base_contracts, lookback_days=365)
+        lifecycle_kwargs = {}
+        if lifecycle_contract is not None:
+            lifecycle_kwargs = {
+                "lifecycle_contract": lifecycle_contract,
+                "lifecycle_strategy_identity": lifecycle_strategy_identity,
+            }
+        pa_90 = _run_pa_simulation(
+            trades_df, instrument, config, base_contracts, lookback_days=90,
+            **lifecycle_kwargs,
+        )
+        pa_365 = _run_pa_simulation(
+            trades_df, instrument, config, base_contracts, lookback_days=365,
+            **lifecycle_kwargs,
+        )
+        pa_cash_90 = pa_90.get(
+            "cash_lifecycle", _unsupported_pa_cash_metrics("legacy PA adapter result")
+        )
+        pa_cash_365 = pa_365.get(
+            "cash_lifecycle", _unsupported_pa_cash_metrics("legacy PA adapter result")
+        )
         pa_result = {
             "survival_rate_90d": pa_90["survival_rate"],
             "survival_rate_365d": pa_365["survival_rate"],
@@ -3205,6 +3388,18 @@ def evaluate_strategy_v5(
             "avg_total_extracted": pa_90["avg_total_extracted"],
             "consistency_violation_rate": pa_90["consistency_violation_rate"],
             "pa_score": pa_90["pa_score"],
+            "cash_lifecycle_90d": pa_cash_90,
+            "cash_lifecycle_365d": pa_cash_365,
+            "cash_lifecycle_starts_90d": pa_90.get("cash_lifecycle_starts", ()),
+            "cash_lifecycle_starts_365d": pa_365.get("cash_lifecycle_starts", ()),
+            "pa_economic_score_90d": (
+                score_for_pa(pa_cash_90)
+                if pa_cash_90.get("supported") is True else None
+            ),
+            "pa_economic_score_365d": (
+                score_for_pa(pa_cash_365)
+                if pa_cash_365.get("supported") is True else None
+            ),
             "equity_path_verified": bool(
                 pa_90.get("equity_path_verified", False)
                 and pa_365.get("equity_path_verified", False)
@@ -3223,6 +3418,14 @@ def evaluate_strategy_v5(
             "survival_rate_90d": 0, "survival_rate_365d": 0,
             "avg_payout_cycles": 0, "avg_total_extracted": 0,
             "consistency_violation_rate": 0, "pa_score": 0,
+            "cash_lifecycle_90d": _unsupported_pa_cash_metrics(
+                "PA simulation skipped because evaluation did not pass"
+            ),
+            "cash_lifecycle_365d": _unsupported_pa_cash_metrics(
+                "PA simulation skipped because evaluation did not pass"
+            ),
+            "cash_lifecycle_starts_90d": (), "cash_lifecycle_starts_365d": (),
+            "pa_economic_score_90d": None, "pa_economic_score_365d": None,
             "equity_path_verified": False, "simulated": False,
             "complete_count_90d": 0, "censored_count_90d": 0,
             "complete_count_365d": 0, "censored_count_365d": 0,
