@@ -24,6 +24,12 @@ OBJECTIVE_VERSION = "dual-mode-corrected-cash-objective-v3"
 # this compatibility label identifies the corrected producer epoch.
 FILL_MODEL_VERSION = "explicit-baseline-fill/v3"
 CALENDAR_VERSION = "cme-calendar-v1"
+# These identities are part of the executable objective fence.  A change to
+# transaction costs or funded-account cash rules must never reuse optimizer
+# observations from the prior economic epoch.
+COST_MODEL_VERSION = "round-trip-cost/v2"
+LIFECYCLE_MODEL_VERSION = "pa-cash-lifecycle-v1"
+ECONOMICS_EPOCH = "corrected-cash-economics-v1"
 
 # Files whose executable semantics determine discovery results.  Hashing the
 # normalized AST makes strategy/backtest changes invalidate research state
@@ -247,6 +253,9 @@ def objective_identity(
     mode: str,
     metric_version: str,
     fill_model_version: str = FILL_MODEL_VERSION,
+    cost_model_version: str = COST_MODEL_VERSION,
+    lifecycle_model_version: str = LIFECYCLE_MODEL_VERSION,
+    economics_epoch: str = ECONOMICS_EPOCH,
     calendar_version: str = CALENDAR_VERSION,
     rule_version: str = "apex-v4",
     objective_version: str = OBJECTIVE_VERSION,
@@ -265,6 +274,9 @@ def objective_identity(
                 "mode": mode,
                 "metric_version": metric_version,
                 "fill_model_version": fill_model_version,
+                "cost_model_version": cost_model_version,
+                "lifecycle_model_version": lifecycle_model_version,
+                "economics_epoch": economics_epoch,
                 "calendar_version": calendar_version,
                 "rule_version": rule_version,
                 "wfv_enabled": bool(wfv_enabled),
@@ -374,6 +386,9 @@ def build_provenance(
     metric_version: str,
     rule_version: str,
     fill_model_version: str,
+    cost_model_version: str = COST_MODEL_VERSION,
+    lifecycle_model_version: str = LIFECYCLE_MODEL_VERSION,
+    economics_epoch: str = ECONOMICS_EPOCH,
     calendar_version: str,
     seed: int,
     code_revision_value: str,
@@ -398,6 +413,9 @@ def build_provenance(
             "code_revision": code_revision_value,
             "metric_version": metric_version,
             "fill_model_version": fill_model_version,
+            "cost_model_version": cost_model_version,
+            "lifecycle_model_version": lifecycle_model_version,
+            "economics_epoch": economics_epoch,
             "calendar_version": calendar_version,
             "rule_version": rule_version,
         },

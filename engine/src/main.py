@@ -43,7 +43,10 @@ from src.utils.logging import configure_logging, RunContext
 from src.utils.hashing import hash_params
 from src.utils.research_provenance import (
     CALENDAR_VERSION,
+    COST_MODEL_VERSION,
+    ECONOMICS_EPOCH,
     FILL_MODEL_VERSION,
+    LIFECYCLE_MODEL_VERSION,
     SOURCE_CONTRACT_POLICY,
     DatasetRevisionChanged,
     build_provenance,
@@ -291,6 +294,9 @@ class RalphEngine:
             mode=getattr(self, "mode", "eval"),
             metric_version=self._research_metric_version,
             fill_model_version=FILL_MODEL_VERSION,
+            cost_model_version=COST_MODEL_VERSION,
+            lifecycle_model_version=LIFECYCLE_MODEL_VERSION,
+            economics_epoch=ECONOMICS_EPOCH,
             calendar_version=CALENDAR_VERSION,
             rule_version=RESEARCH_RULE_VERSION,
             wfv_enabled=self.settings.ralph_wfv_enabled,
@@ -858,7 +864,8 @@ class RalphEngine:
 
     def _trial_identity(
         self, strategy_type_id: str, instrument_id: str, params: dict,
-        regime_id: int, dataset_hash_value: str,
+        regime_id: int, dataset_hash_value: str, *, mode: str | None = None,
+        objective_identity_value: str | None = None,
     ) -> str:
         identity_params = dict(params)
         valid_timeframes = {"1m", "2m", "5m", "10m", "15m", "30m", "60m"}
@@ -876,11 +883,45 @@ class RalphEngine:
             instrument_id=instrument_id,
             regime_id=regime_id,
             parameters=identity_params,
-            mode=getattr(self, "mode", "eval"),
+            mode=mode or getattr(self, "mode", "eval"),
             dataset_hash_value=dataset_hash_value,
-            objective_identity_value=getattr(self, "_research_objective_identity", "legacy-objective"),
+            objective_identity_value=(
+                objective_identity_value
+                or getattr(self, "_research_objective_identity", "legacy-objective")
+            ),
             code_revision_value=getattr(self, "code_revision", "unknown"),
         )
+
+    def _objective_identity_for_mode(self, mode: str) -> str:
+        """Build the exact objective identity for a claimed refinement mode."""
+        if mode not in {"eval", "pa"}:
+            raise ValueError(f"unsupported refinement mode: {mode!r}")
+        return objective_identity(
+            mode=mode,
+            metric_version=self._research_metric_version,
+            fill_model_version=FILL_MODEL_VERSION,
+            cost_model_version=COST_MODEL_VERSION,
+            lifecycle_model_version=LIFECYCLE_MODEL_VERSION,
+            economics_epoch=ECONOMICS_EPOCH,
+            calendar_version=CALENDAR_VERSION,
+            rule_version=RESEARCH_RULE_VERSION,
+            wfv_enabled=self.settings.ralph_wfv_enabled,
+            wfv_exclude_holdout=self.settings.ralph_wfv_exclude_holdout_from_selection,
+            wfv_train_pct=self.settings.ralph_wfv_train_pct,
+            wfv_min_pf=self.settings.ralph_wfv_oos_min_pf,
+            research_code_identity_value=self.research_code_identity,
+            objective_settings=self._research_objective_settings,
+        )
+
+    def _bind_refinement_mode(self, mode: str) -> None:
+        """Bind a shared refinement worker to its newly claimed objective.
+
+        Refinement workers service both queues.  Binding before any backtest is
+        essential: scoring, WFV, run provenance, and persistence all consult
+        ``self.mode`` while the grid is evaluated.
+        """
+        self._research_objective_identity = self._objective_identity_for_mode(mode)
+        self.mode = mode
 
     def _build_run_provenance(
         self, strategy_type_id: str, instrument_id: str, params: dict,
@@ -924,6 +965,9 @@ class RalphEngine:
             metric_version=metric_version,
             rule_version=RESEARCH_RULE_VERSION,
             fill_model_version=FILL_MODEL_VERSION,
+            cost_model_version=COST_MODEL_VERSION,
+            lifecycle_model_version=LIFECYCLE_MODEL_VERSION,
+            economics_epoch=ECONOMICS_EPOCH,
             calendar_version=CALENDAR_VERSION,
             seed=seed,
             code_revision_value=code_rev,
@@ -2003,7 +2047,10 @@ class RalphEngine:
                 # V3.14: Contract size tracking
                 contract_size=float(clean_params.get("contract_size", 1.0)),
                 # V5.1: Dual-mode tracking
-                optimization_mode=self.mode,
+                # Refinement workers claim both modes while the worker process
+                # itself remains an Eval engine.  Persist the mode bound to the
+                # result provenance, never the process default.
+                optimization_mode=run_provenance.get("mode", self.mode),
                 engine_version=engine_version(),
                 # #1686: typed provenance columns plus the immutable document.
                 evaluated_start=evaluated_start,
@@ -3607,12 +3654,13 @@ class RalphEngine:
                 claim_query = text("""
                     WITH mode_counts AS (
                         SELECT
-                            COALESCE(winner_mode, 'eval') as mode,
+                            winner_mode as mode,
                             COUNT(*) FILTER (WHERE refinement_status = 'completed') as completed,
                             COUNT(*) FILTER (WHERE refinement_status = 'pending') as pending
                         FROM winners
                         WHERE created_at >= '2026-03-15 13:46:00'
-                        GROUP BY COALESCE(winner_mode, 'eval')
+                        AND winner_mode IN ('eval', 'pa')
+                        GROUP BY winner_mode
                     ),
                     next_mode AS (
                         SELECT mode FROM mode_counts
@@ -3629,7 +3677,9 @@ class RalphEngine:
                           AND i.active = true
                           AND w.created_at >= '2026-03-15 13:46:00'
                           AND COALESCE(r.optimization_score, 0) >= 30
-                          AND COALESCE(w.winner_mode, 'eval') = (SELECT mode FROM next_mode)
+                          AND w.winner_mode IN ('eval', 'pa')
+                          AND r.optimization_mode = w.winner_mode
+                          AND w.winner_mode = (SELECT mode FROM next_mode)
                         ORDER BY r.optimization_score DESC NULLS LAST
                         LIMIT 1
                         FOR UPDATE OF w SKIP LOCKED
@@ -3640,7 +3690,8 @@ class RalphEngine:
                     FROM candidate c
                     WHERE w.id = c.id
                     RETURNING w.id, w.run_id, w.name, w.strategy_type_id, w.instrument_id,
-                              w.parameters, w.sharpe_ratio, w.apex_pass_rate
+                              w.parameters, w.sharpe_ratio, w.apex_pass_rate,
+                              w.winner_mode
                 """)
 
                 result = db.execute(claim_query)
@@ -3665,6 +3716,7 @@ class RalphEngine:
                         "parameters": row.parameters,
                         "sharpe_ratio": row.sharpe_ratio,
                         "apex_pass_rate": row.apex_pass_rate,
+                        "winner_mode": row.winner_mode,
                         "parameter_schema": schema,
                     }
 
@@ -3677,6 +3729,12 @@ class RalphEngine:
                 if single:
                     break
                 continue
+
+            # The coordinator starts a shared refinement process in Eval mode,
+            # but each claim carries its exact objective.  Switch before grid
+            # generation/backtesting so a PA winner can never be scored or
+            # persisted with Eval semantics (or vice versa).
+            self._bind_refinement_mode(winner["winner_mode"])
 
             log.info(
                 "claimed_winner_for_refinement",
