@@ -1512,16 +1512,24 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
       `;
 
       const winner = winnerRows[0];
-      const scoreColumn = winner.winner_mode === 'pa' ? q`wfs.pa_net_received_cash` : q`wfs.eval_score`;
-      const firmRows = await q<FirmCandidateRow[]>`
+      const winnerMode = winner.winner_mode;
+      // Fail closed for historical/untyped winners. Keeping the score choice in
+      // one SQL CASE also avoids interpolating a transaction-bound query object.
+      const firmRows: FirmCandidateRow[] = winnerMode !== 'eval' && winnerMode !== 'pa' ? [] : await q<FirmCandidateRow[]>`
         SELECT wfs.firm, wfs.account_size, wfs.contract_compatible,
-               ${scoreColumn} AS decision_score
+               CASE WHEN ${winnerMode} = 'pa'
+                    THEN wfs.pa_net_received_cash
+                    ELSE wfs.eval_score
+                END AS decision_score
         FROM winner_firm_scores_current wfs
         WHERE wfs.winner_id = ${id}
-          AND wfs.economic_optimization_mode = ${winner.winner_mode}
+          AND wfs.economic_optimization_mode = ${winnerMode}
         ORDER BY wfs.contract_compatible DESC NULLS LAST,
                  (wfs.account_size = 50000) DESC,
-                 ${scoreColumn} DESC NULLS LAST,
+                 CASE WHEN ${winnerMode} = 'pa'
+                      THEN wfs.pa_net_received_cash
+                      ELSE wfs.eval_score
+                  END DESC NULLS LAST,
                  wfs.firm
       `;
 

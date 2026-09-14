@@ -35,10 +35,13 @@ of `winner_firm_scores_current` or starting the corrected worker:
 1. `migrate_2026-09-14_1899_economic_epochs.sql`
 2. `migrate_2026-09-14_1899_publication_fence.sql`
 3. `migrate_2026-09-14_1899_publication_staging.sql`
+4. `migrate_2026-09-14_1899_candidate_publication.sql`
 
 The staging migration depends on columns and functions created by the publication
-fence, and it deliberately installs the final no-fallback current view. Abort the
-deployment if any migration fails or if that view is absent afterward.
+fence, and it deliberately installs the final no-fallback current score view.
+The fourth migration rewires the deployable candidate leaderboard to that view,
+including Apex rows, so it has no legacy cache or `runs`-score fallback. Abort
+the deployment if any migration fails or either view is absent afterward.
 
 ## Priority and coverage
 

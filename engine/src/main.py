@@ -3830,6 +3830,16 @@ class RalphEngine:
                                 continue
                             score = result.get("sharpe_ratio", 0)
                     else:
+                        # A PA refinement is only comparable when the lifecycle
+                        # evaluator actually observed trades.  Falling back to
+                        # Sharpe here would silently change the claimed PA
+                        # objective and could persist/promote a non-economic run.
+                        if self.mode == "pa":
+                            log.info(
+                                "refinement_pa_grid_point_deferred_no_trades",
+                                winner_id=winner["id"],
+                            )
+                            continue
                         score = result.get("sharpe_ratio", 0)
 
                     results.append(
@@ -3880,6 +3890,24 @@ class RalphEngine:
                         )
                         db.commit()
                     break
+
+                # Do not mark a PA refinement complete unless at least one grid
+                # point produced a corrected lifecycle-cash score.  `skipped`
+                # is terminal for this claim and remains visibly distinct from
+                # a completed refinement; a future operator can explicitly
+                # requeue it after data/parameters change.
+                if self.mode == "pa" and (not results or best_params is None):
+                    log.warning(
+                        "refinement_pa_skipped_no_economic_result",
+                        winner_id=winner["id"],
+                        grid_total=len(grid),
+                    )
+                    with get_db() as db:
+                        db.query(Winner).filter(Winner.id == winner["id"]).update(
+                            {"refinement_status": "skipped"}
+                        )
+                        db.commit()
+                    continue
 
                 # 5. Analyze results
                 original_score = winner.get("sharpe_ratio", 0) or 0
