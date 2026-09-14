@@ -19,11 +19,10 @@ from typing import Any, Iterable, Mapping
 
 PROVENANCE_SCHEMA_VERSION = "research-provenance/v1"
 SOURCE_CONTRACT_POLICY = "nt-history-roll-v1"
-OBJECTIVE_VERSION = "dual-mode-objective-v1"
-# #1899 owns the producer objective-version cutover. The complete explicit
-# historical execution contract is carried separately in run provenance by
-# #1900 without relabeling the current score epoch as corrected economics.
-FILL_MODEL_VERSION = "atr-slippage-tier-v1"
+OBJECTIVE_VERSION = "dual-mode-corrected-cash-objective-v2"
+# The complete explicit execution contract is carried separately in each run;
+# this compatibility label identifies the corrected producer epoch.
+FILL_MODEL_VERSION = "explicit-baseline-fill/v2"
 CALENDAR_VERSION = "cme-calendar-v1"
 
 # Files whose executable semantics determine discovery results.  Hashing the

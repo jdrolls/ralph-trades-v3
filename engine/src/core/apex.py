@@ -46,6 +46,7 @@ from src.core.session_metrics import (
     calculate_session_metrics,
     metric_contract,
 )
+from src.core.pa_lifecycle import PALifecycleContract, PayoutRule, ScalingTier, SplitTier
 
 log = structlog.get_logger()
 
@@ -1833,19 +1834,132 @@ APEX_V4_ACCOUNTS = {
 # exclusively), so carrying a non-zero EOD DLL here cannot re-introduce the
 # #397/#398 false-blow.
 #
-# Only the 50K value is operator-confirmed (all live Apex accounts are 50K). Other
-# sizes are intentionally left unmapped: the resolver falls back to 0 (no modeled
-# stop — conservative for scoring) and logs a warning, rather than inventing an
-# unverified money value. Add a size here ONLY with a confirmed Apex EOD-Trail figure.
+# Current values are published by Apex for every supported EOD evaluation size.
+# PA daily-loss limits then move with the explicit scaling tiers in
+# ``canonical_apex_pa_lifecycle_contract``. Keep unknown sizes fail-visible in
+# ``apex_daily_loss_limit`` rather than borrowing a nearby account's value.
 APEX_EOD_DAILY_LOSS_LIMIT = {
+    25000: 500.0,
     50000: 1000.0,
+    100000: 1500.0,
+    150000: 2000.0,
 }
 
 # The current Apex evaluation product grants 30 calendar days, including the
 # session on which the simulated account starts.  Keep this separate from the
 # lookback used to choose representative starts.
 APEX_EVAL_ACCESS_DAYS = 30
-APEX_SIMULATION_CONTRACT_VERSION = "apex-simulation-v1"
+APEX_SIMULATION_CONTRACT_VERSION = "apex-simulation-v2-corrected-economics"
+APEX_EOD_PA_RULE_VERSION = "apex-eod-pa-25k-150k-verified-2026-09-14-v1"
+
+
+def canonical_apex_pa_lifecycle_contract(
+    account_config: ApexAccountConfig,
+    strategy_contracts: float = 1.0,
+) -> tuple[Optional[PALifecycleContract], Optional[str]]:
+    """Return the verified current Apex EOD PA cash contract used by discovery.
+
+    Intraday and legacy products remain unsupported rather than inheriting rules
+    from a nearby EOD product.  The source identity is deliberately literal so a
+    rules change forces an explicit version/epoch change.
+    """
+    size = int(account_config.account_size)
+    if size not in {25000, 50000, 100000, 150000} or account_config.drawdown_type != "eod":
+        return None, (
+            "corrected Apex cash lifecycle supports only current 25K/50K/100K/150K "
+            "EOD-trailing PA products"
+        )
+    product_rules = {
+        25000: {
+            "qualifying_profit": 100.0,
+            "caps": (1000.0,) * 6,
+            "tiers": ((25000.0, 1.0, 500.0), (26000.0, 2.0, 500.0),
+                      (27000.0, 2.0, 1250.0)),
+        },
+        50000: {
+            "qualifying_profit": 250.0,
+            "caps": (1500.0, 1500.0, 2000.0, 2500.0, 2500.0, 3000.0),
+            "tiers": ((50000.0, 2.0, 1000.0), (51500.0, 3.0, 1000.0),
+                      (53000.0, 4.0, 2000.0), (56000.0, 4.0, 3000.0)),
+        },
+        100000: {
+            "qualifying_profit": 300.0,
+            "caps": (2000.0, 2500.0, 2500.0, 3000.0, 4000.0, 4000.0),
+            "tiers": ((100000.0, 3.0, 1750.0), (102000.0, 4.0, 1750.0),
+                      (103000.0, 5.0, 1750.0), (105000.0, 6.0, 2500.0),
+                      (110000.0, 6.0, 3500.0)),
+        },
+        150000: {
+            "qualifying_profit": 350.0,
+            "caps": (2500.0, 3000.0, 3000.0, 3000.0, 4000.0, 5000.0),
+            "tiers": ((150000.0, 4.0, 2500.0), (152000.0, 5.0, 2500.0),
+                      (153000.0, 7.0, 2500.0), (155000.0, 10.0, 3000.0),
+                      (160000.0, 10.0, 4000.0)),
+        },
+    }[size]
+    effective_contracts = max(float(strategy_contracts), 0.1)
+    maximum_ratio = min(1.0, account_config.pa_max_contracts / effective_contracts)
+    starting_ratio = min(
+        maximum_ratio,
+        account_config.pa_scaling_start_contracts / effective_contracts,
+    )
+    # Current EOD PA rules distinguish the safety-net balance from the minimum
+    # request balance: the latter is safety net + the $500 minimum payout.
+    safety_net = float(size + account_config.trailing_drawdown + 100.0)
+    locked_floor = float(size + 100.0)
+    scaling_tiers = tuple(
+        ScalingTier(balance, min(maximum_ratio, contracts / effective_contracts), dll)
+        for balance, contracts, dll in product_rules["tiers"]
+    )
+    contract = PALifecycleContract(
+        firm="apex",
+        product="performance-account",
+        plan=f"{size // 1000}k-eod-trailing",
+        account_size=float(size),
+        phase="funded",
+        drawdown_mode="eod",
+        trailing_distance=float(account_config.trailing_drawdown),
+        daily_loss_limit=float(account_config.daily_loss_limit),
+        maximum_contract_ratio=maximum_ratio,
+        starting_contract_ratio=starting_ratio,
+        scaling_trigger_balance=None,
+        lock_trigger_balance=safety_net,
+        locked_floor_balance=locked_floor,
+        post_payout_floor_balance=locked_floor,
+        payout=PayoutRule(
+            qualifying_days=5,
+            minimum_qualifying_profit=product_rules["qualifying_profit"],
+            consistency_threshold=0.50,
+            consistency_equality="blocked",
+            minimum_gross=500.0,
+            reserve_balance=safety_net,
+            ordinal_caps=product_rules["caps"],
+            cap_after_schedule=None,
+            split_tiers=(SplitTier(None, 1.0),),
+            request_fraction=1.0,
+            request_basis="available_above_reserve",
+            request_cadence_days=7,
+            settlement_delay_days=11,
+            debit_timing="request",
+            maximum_payouts=6,
+        ),
+        rule_version=APEX_EOD_PA_RULE_VERSION,
+        effective_date="2026-03-01",
+        session_calendar_id=account_config.session_calendar_id,
+        scaling_tiers=scaling_tiers,
+        inactivity_window_days=30,
+        inactivity_required_profit_days=2,
+        inactivity_min_day_profit=50.0,
+        evidence=(
+            "https://apextraderfunding.com/help-center/eod-trailing-drawdown-accounts/eod-payouts/",
+            "https://apextraderfunding.com/help-center/eod-trailing-drawdown-accounts/eod-drawdown-explained/",
+            "https://apextraderfunding.com/help-center/additional-helpful-items/scaling-levels-pa-explained/",
+            "https://apextraderfunding.com/help-center/billing/inactivity-policy-on-performance-accounts-pa/",
+            "11-day settlement is the conservative end of the documented 5-11 day range",
+        ),
+    )
+    contract.validate()
+    return contract, None
 
 
 def apex_simulation_contract(account_config: ApexAccountConfig) -> dict:
@@ -1880,27 +1994,17 @@ def apex_daily_loss_limit(account_size: int, drawdown_type: str) -> float:
     no DLL (returns 0.0); the EOD-Trail product has a real, size-keyed DLL that
     the EOD scoring path enforces as a per-session stop.
 
-    Returns 0.0 for any size not present in APEX_EOD_DAILY_LOSS_LIMIT (with a
-    warning) so an unconfirmed size degrades to the prior no-DLL behaviour rather
-    than scoring against an invented number.
+    Raises for a size not present in APEX_EOD_DAILY_LOSS_LIMIT. Missing a real
+    daily stop is incomplete money-path evidence and must never degrade to a
+    no-DLL simulation.
     """
     if drawdown_type != "eod":
         return 0.0
     dll = APEX_EOD_DAILY_LOSS_LIMIT.get(account_size)
     if dll is None:
-        # error-level (alertable), NOT warning: an unmapped EOD size scores with
-        # NO modeled daily stop, so a strategy could be identified/deployed that
-        # would not survive the real EOD-Trail DLL — a money-path footgun. Raising
-        # is useless here: the production caller (main.py:903) wraps this in
-        # `except Exception: return 0.0`, which would swallow it silently. A loud
-        # log is the surfacing mechanism. (Today this never fires: production
-        # passes ralph_apex_account_size=50000, which IS mapped.)
-        log.error(
-            "apex_eod_dll_unmapped",
-            account_size=account_size,
-            detail="no confirmed EOD-Trail daily-loss limit; scoring with no "
-                   "modeled daily stop. Add the confirmed Apex figure to "
-                   "APEX_EOD_DAILY_LOSS_LIMIT before scoring this size in EOD mode.",
+        raise ValueError(
+            "no confirmed Apex EOD daily-loss limit for "
+            f"account_size={account_size}; refusing to score"
         )
         return 0.0
     return float(dll)
@@ -3220,7 +3324,11 @@ def evaluate_strategy_v5(
             'v5_score': float (0-100 composite),
         }
     """
-    source_config = APEX_V4_ACCOUNTS.get(account_size, APEX_V4_ACCOUNTS[100000])
+    source_config = APEX_V4_ACCOUNTS.get(account_size)
+    if source_config is None:
+        raise ValueError(
+            f"unsupported Apex account_size={account_size}; refusing to substitute another size"
+        )
     selected_calendar_id = (
         source_config.session_calendar_id
         if session_calendar_id is None
@@ -3300,6 +3408,14 @@ def evaluate_strategy_v5(
         payout_min_day_profit=config.payout_min_day_profit,
         session_calendar_id=config.session_calendar_id,
     )
+    if lifecycle_contract is None:
+        lifecycle_contract, _lifecycle_error = canonical_apex_pa_lifecycle_contract(
+            config, base_contracts
+        )
+    if lifecycle_contract is not None and lifecycle_strategy_identity is None:
+        lifecycle_strategy_identity = (
+            f"apex:{instrument};contracts:{float(base_contracts):g};fixed"
+        )
 
     market_edge_kwargs = {}
     if config.session_calendar_id != DEFAULT_TRADING_SESSION_CALENDAR_ID:

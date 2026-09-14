@@ -312,7 +312,8 @@ def _instrument_config_for(symbol: str):
     except Exception:
         eta = 0.1
     return build_instrument_backtest_config(
-        base, cfg, slippage_eta=eta, historical_replay=True
+        base, cfg, slippage_eta=eta, historical_replay=False,
+        fill_profile="baseline",
     )
 
 

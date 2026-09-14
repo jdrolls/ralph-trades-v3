@@ -101,6 +101,7 @@ class PALifecycleContract:
     evidence: tuple[str, ...]
     session_calendar_id: str
     scaling_tiers: tuple[ScalingTier, ...] = ()
+    scaling_tiers_sticky: bool = False
     account_expiry_days: int | None = None
     inactivity_window_days: int | None = None
     inactivity_required_profit_days: int | None = None
@@ -768,7 +769,8 @@ def simulate_pa_lifecycle(
     terminal_reason = "horizon_end"
     account_terminal = False
     terminal_day: int | None = None
-    ratio, active_daily_loss_limit = _scaling_limits(balance, contract)
+    scaling_balance = peak if contract.scaling_tiers_sticky else balance
+    ratio, active_daily_loss_limit = _scaling_limits(scaling_balance, contract)
     current_session: int | None = None
     session_pnl = 0.0
     session_paused = False
@@ -882,7 +884,8 @@ def simulate_pa_lifecycle(
             qualifying_days += 1
         if contract.drawdown_mode == "eod":
             floor = _updated_floor(peak, floor, contract)
-        ratio, active_daily_loss_limit = _scaling_limits(balance, contract)
+        scaling_balance = peak if contract.scaling_tiers_sticky else balance
+        ratio, active_daily_loss_limit = _scaling_limits(scaling_balance, contract)
         if (qualifying_days >= contract.payout.qualifying_days
                 and not _consistent(day_profits, cycle_profit, contract.payout)):
             nonlocal violations

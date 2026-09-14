@@ -60,7 +60,14 @@ def install_import_shims() -> None:
 
     firm_configs = types.ModuleType("src.core.firm_configs")
     firm_configs.ALL_FIRM_CONFIGS = {}
+    firm_configs.APEX_ACCOUNTS = {}
     firm_configs.CURRENT_SCORE_VERSION = "test"
+    firm_configs.FIRM_ECONOMIC_EVALUATION_VERSION = "test-economic-v1"
+    firm_configs.FIRM_SCORE_EPOCH = "test-epoch-v1"
+    firm_configs.FIRM_SIMULATION_CONTRACT_VERSION = "test-simulation-v1"
+    firm_configs.canonical_pa_lifecycle_contract_for_firm = (
+        lambda config, contracts: (None, "unsupported in test")
+    )
     firm_configs.get_firm_config = lambda firm, size: {}
     firm_configs.score_winner_all_firms_batched = lambda winner_id, pairs, winner_row: {}
     sys.modules["src.core.firm_configs"] = firm_configs
@@ -217,7 +224,7 @@ def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
     monkeypatch.setattr(fsw, "latest_data_date", lambda: None)
     monkeypatch.setattr(
         fsw, "build_priority_queue",
-        lambda db, firms, sizes, data_end_date, shard=None: [("w1", "apex", 50000, 0)],
+        lambda db, firms, sizes, data_end_date, shard=None, **kwargs: [("w1", "apex", 50000, 0)],
     )
     monkeypatch.setattr(
         fsw, "score_winner_all_firms_batched",
@@ -311,7 +318,7 @@ def _install_main_fakes(monkeypatch, fsw, queue, events, telemetry):
     monkeypatch.setattr(fsw, "latest_data_date", lambda: None)
     monkeypatch.setattr(
         fsw, "build_priority_queue",
-        lambda db, firms, sizes, data_end_date, shard=None: queue,
+        lambda db, firms, sizes, data_end_date, shard=None, **kwargs: queue,
     )
 
     class _Result:

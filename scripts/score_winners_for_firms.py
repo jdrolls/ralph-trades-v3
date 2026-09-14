@@ -49,8 +49,9 @@ from src.core.honest_floor import (
     DEFAULT_MIN_FRESH_PF,
     DEFAULT_MIN_FRESH_SCORE,
 )
+from firm_score_worker import insert_economic_evaluation
 
-UNSCORED_SCORE_VERSION = 0
+UNSCORED_SCORE_VERSION = CURRENT_SCORE_VERSION
 
 
 def _invalidate_firm_score(
@@ -89,6 +90,7 @@ def _invalidate_firm_score(
             payout_qualifying_days = NULL,
             payout_min_day_profit = NULL,
             scored_at = NOW()
+        WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
     """), {
         "wid": winner_id,
         "firm": firm,
@@ -211,8 +213,11 @@ def main():
     # Determine which firms to score
     if args.firm:
         firm_name = args.firm.lower()
-        if firm_name not in ALL_FIRM_CONFIGS:
-            print(f"ERROR: Unknown firm '{args.firm}'. Available: {list(ALL_FIRM_CONFIGS.keys())}")
+        if firm_name not in {*ALL_FIRM_CONFIGS, "apex"}:
+            print(
+                f"ERROR: Unknown firm '{args.firm}'. "
+                f"Available: {list(ALL_FIRM_CONFIGS.keys()) + ['apex']}"
+            )
             sys.exit(1)
         firms_to_score = [firm_name]
     else:
@@ -332,10 +337,7 @@ def main():
             # when this run scores nothing new.
             _demote_stale_losers(db, firms_to_score, args)
             if not args.dry_run:
-                try:
-                    db.commit()
-                except Exception as e:
-                    print(f"\nWARNING: demotion-sweep commit failed: {e}")
+                db.commit()
             return
 
         print(f"Scoring {total} winners against {len(firms_to_score)} firm(s)...\n")
@@ -385,6 +387,21 @@ def main():
                             )
                         except Exception as invalidate_error:
                             print(f"    DB failure invalidation failed: {invalidate_error}")
+                    continue
+
+                lifecycle_result = result.get("pa_cash_lifecycle") or {}
+                if lifecycle_result.get("supported") is not True:
+                    reason = lifecycle_result.get("unsupported_reason") or (
+                        "corrected economic lifecycle is unavailable"
+                    )
+                    summary[firm]["errors"] += 1
+                    print(f"  {firm}: ERROR - economic_evaluation_unavailable: {reason}")
+                    if not args.dry_run:
+                        _invalidate_firm_score(
+                            db, wid, firm, args.account_size,
+                            f"economic_evaluation_unavailable: {reason}",
+                            int(elapsed * 1000),
+                        )
                     continue
 
                 summary[firm]["scored"] += 1
@@ -473,6 +490,7 @@ def main():
                                     news_pct_pnl = EXCLUDED.news_pct_pnl,
                                     news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
                                     scored_at = NOW()
+                                WHERE EXCLUDED.score_version >= winner_firm_scores.score_version
                             """),
                             {
                                 "wid": wid,
@@ -510,9 +528,17 @@ def main():
                                 "news_n": result.get("news_n_trades_in_lockout"),
                             },
                         )
+                        insert_economic_evaluation(
+                            db, wid, firm, args.account_size, result,
+                            result.get("data_end_timestamp"),
+                            result.get("backtest_execution_contract"),
+                            result.get("dataset_provenance"),
+                        )
                     except Exception as e:
-                        print(f"    DB upsert failed: {e}")
-                        # Don't abort — continue scoring
+                        raise RuntimeError(
+                            f"firm score/economic evidence publication failed for "
+                            f"{wid}/{firm}/{args.account_size}: {e}"
+                        ) from e
 
         # Issue #862: enforce the honest floor on the EXISTING candidate set too —
         # remove winner_firm_scores rows for winners that have since turned losing.
@@ -520,10 +546,7 @@ def main():
 
         # Commit all upserts + the demotion sweep in one transaction.
         if not args.dry_run:
-            try:
-                db.commit()
-            except Exception as e:
-                print(f"\nWARNING: Final commit failed: {e}")
+            db.commit()
 
         # Print summary
         print(f"\n{'=' * 80}")

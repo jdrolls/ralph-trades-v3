@@ -47,7 +47,14 @@ def install_firm_worker_shims() -> None:
     _install_package("src.core")
     firm_configs = types.ModuleType("src.core.firm_configs")
     firm_configs.ALL_FIRM_CONFIGS = {"apex": {50000: {}}}
+    firm_configs.APEX_ACCOUNTS = {}
     firm_configs.CURRENT_SCORE_VERSION = 6
+    firm_configs.FIRM_ECONOMIC_EVALUATION_VERSION = "test-economic-v1"
+    firm_configs.FIRM_SCORE_EPOCH = "test-epoch-v1"
+    firm_configs.FIRM_SIMULATION_CONTRACT_VERSION = "test-simulation-v1"
+    firm_configs.canonical_pa_lifecycle_contract_for_firm = (
+        lambda config, contracts: (None, "unsupported in test")
+    )
     firm_configs.get_firm_config = lambda firm, size: {}
     firm_configs.score_winner_all_firms_batched = lambda *args: {}
     sys.modules["src.core.firm_configs"] = firm_configs
@@ -173,7 +180,9 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         self.assertIn("score_version", insert_columns)
         self.assertIn("score_version = EXCLUDED.score_version", conflict_clause)
         self.assertEqual(parameters["ver"], worker.UNSCORED_SCORE_VERSION)
-        self.assertNotEqual(parameters["ver"], worker.CURRENT_SCORE_VERSION)
+        # #1899: an error invalidates an older healthy-looking cache row at the
+        # current version; error_message keeps it in priority zero for retry.
+        self.assertEqual(parameters["ver"], worker.CURRENT_SCORE_VERSION)
         self.assertNotIn("epr", parameters)
 
     def test_error_upsert_rejects_path_ineligible_metadata_without_score_fields(self):
@@ -258,6 +267,13 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         self.assertIn("score_for_eval", source)
         self.assertIn("score_for_pa", source)
         self.assertIn("from src.core.apex import (", source)
+        self.assertIn('historical_replay=False', source)
+
+    def test_scheduled_bulk_refresh_uses_corrected_execution_contract(self):
+        source = (SCRIPTS_DIR / "bulk_refresh_winners.py").read_text()
+        self.assertNotIn("historical_replay=True", source)
+        self.assertIn("historical_replay=False", source)
+        self.assertIn('fill_profile="baseline"', source)
 
     def test_priority_one_sql_selects_version_mismatches_not_unscored_rows(self):
         worker = import_firm_worker()
@@ -438,6 +454,16 @@ class ScoreVersionRolloutTests(unittest.TestCase):
             full, worker.queue_scope_key(["apex", "bulenox"], [50000, 100000], {1}, None))
         self.assertNotEqual(
             full, worker.queue_scope_key(["apex", "bulenox"], [50000, 100000], None, (0, 8)))
+        self.assertNotEqual(
+            full, worker.queue_scope_key(
+                ["apex", "bulenox"], [50000, 100000], None, None,
+                "00000000-0000-0000-0000-000000000001",
+            ))
+        self.assertNotEqual(
+            full, worker.queue_scope_key(
+                ["apex", "bulenox"], [50000, 100000], None, None,
+                include_archived=True,
+            ))
         # Distinct shards of one backfill are distinct scopes, not siblings.
         self.assertNotEqual(
             worker.queue_scope_key(["apex"], [50000], {1}, (0, 8)),

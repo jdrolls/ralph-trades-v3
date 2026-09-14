@@ -561,8 +561,9 @@ def test_get_instrument_config_resolves_agriculture_symbols():
         assert cfg is not None, f"{symbol}: no instrument config resolved — #1362 regression"
         assert cfg["point_value"] == 50.0
         assert cfg["tick_size"] == pytest.approx(0.25)
-        assert cfg["normalized_round_trip_fee"] == 2.5
-        assert cfg["cost_model_version"] == "legacy-single-charge/v1"
+        assert cfg["fee"] == 2.5
+        assert cfg["fee_basis"] == "per_side"
+        assert cfg["fill_model"] == "baseline"
 
 
 def test_persist_raises_on_multi_row_update():

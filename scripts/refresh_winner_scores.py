@@ -211,7 +211,8 @@ def get_instrument_config(symbol: str) -> Optional[dict]:
     except Exception:
         eta = 0.1
     return build_instrument_backtest_config(
-        base, apex_cfg, slippage_eta=eta, historical_replay=True
+        base, apex_cfg, slippage_eta=eta, historical_replay=False,
+        fill_profile="baseline",
     )
 
 

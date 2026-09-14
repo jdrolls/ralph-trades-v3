@@ -380,6 +380,9 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
         def get_data(self, base_symbol):
             return evaluated_bars
 
+        def get_dataset_provenance(self, base_symbol, frame=None, timeframes=None):
+            return {"dataset_hash": "d" * 64, "rows": len(frame)}
+
     class DeterministicStrategy:
         required_timeframes = ["1m"]
 
@@ -389,6 +392,11 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
     class DeterministicBacktester:
         def __init__(self, instrument_config):
             self.instrument_config = instrument_config
+            self.execution_assumptions = {
+                "identity_hash": "e" * 64,
+                "cost": {"version": "test-cost-v1"},
+                "fill": {"version": "test-fill-v1"},
+            }
 
         def run(self, data, signals, tp_ticks, sl_ticks, entry_offset_bars):
             return verified_trades.copy()
@@ -423,7 +431,9 @@ def test_firm_scoring_uses_actual_calendar_and_account_denominator(monkeypatch):
     def fake_eval_simulation(trades, instrument_id, firm_config, lookback_days):
         return {"pass_rate": 0.75, "avg_days_to_pass": 3.0, "equity_path_verified": True}
 
-    def fake_pa_simulation(trades, instrument_id, firm_config, strategy_contracts, lookback_days):
+    def fake_pa_simulation(
+        trades, instrument_id, firm_config, strategy_contracts, lookback_days, **kwargs
+    ):
         return {
             "survival_rate": 0.8,
             "avg_payout_cycles": 1.0,

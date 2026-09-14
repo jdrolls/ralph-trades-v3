@@ -314,7 +314,8 @@ def _worker_process_instruments(args):
             base,
             apex_cfg,
             slippage_eta=SLIPPAGE_ETA_STD,
-            historical_replay=True,
+            historical_replay=False,
+            fill_profile="baseline",
         )
 
     def _compute_score(net_profit, max_drawdown, total_trades):

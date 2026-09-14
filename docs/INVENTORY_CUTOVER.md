@@ -1,0 +1,129 @@
+# Corrected-economics inventory cutover
+
+`scripts/inventory_cutover.py` prepares the bounded inventory described by issue
+1899. It is an inventory and evidence handoff tool, not an account-management
+tool. It never writes `live_strategies` or `prop_farm_accounts`, and it does not
+pause or restart a service.
+
+## Safety and artifact model
+
+The command is a dry run unless `--publish` is supplied. A published run creates:
+
+* an immutable JSON manifest containing the exact `target_epoch`, source/config/data
+  hashes, winner/strategy identities, current assignment identities, evidence
+  identities, and a deterministic command plan for the existing
+  `scripts/firm_score_worker.py`;
+* a separate mutable checkpoint containing coverage progress.
+
+Secrets are excluded recursively from identities. Account names, credentials,
+tokens, DSNs, and connection strings must not be supplied in the snapshot. The
+manifest hash covers the complete immutable inventory, so changing a winner,
+assignment, source hash, or worker identity makes activation fail. A checkpoint
+is accepted only for the same manifest hash and exact epoch.
+
+The existing firm-score worker is intentionally not started by this tool. Its
+commands are emitted as a deterministic work plan, with the manifest epoch as the
+publication fence. An operator can run/review the existing worker under its normal
+quiescence and model checks, then record each result in the checkpoint. This avoids
+silently launching a broad production writer from an inventory command.
+
+## Priority and coverage
+
+Candidate rows are deduplicated by `(winner_id, firm, account_size)`. Active
+assignments additionally include a hashed assignment identity so two paid seats
+using the same winner are never collapsed into one review row. Rows are ordered as:
+
+1. active prop assignments;
+2. the edge-validated shortlist;
+3. remaining non-archived candidates;
+4. archived candidates with reconstructible inputs.
+
+Every row has one of `complete`, `pending`, `deferred`, or `error`, with a reason
+for deferred/error work. Missing artifacts are deferred rather than scored as zero.
+The denominator and all four counts are included in the manifest/checkpoint summary.
+
+Activation is a separate, fail-closed check:
+
+```bash
+python scripts/inventory_cutover.py plan \
+  --input inventory-snapshot.json \
+  --target-epoch firm-score-corrected-economics-v1 \
+  --output inventory-manifest.json
+
+# Review the deterministic output. Add --publish only after the dry-run receipt
+# and source hashes are approved.
+python scripts/inventory_cutover.py plan \
+  --input inventory-snapshot.json \
+  --target-epoch firm-score-corrected-economics-v1 \
+  --output inventory-manifest.json \
+  --publish
+
+python scripts/inventory_cutover.py activate \
+  --manifest inventory-manifest.json \
+  --checkpoint inventory-manifest.json.checkpoint.json \
+  --receipt inventory-activation.json
+```
+
+`activate` refuses to produce a successful receipt while any active assignment or
+edge-validated shortlist row is pending, errored, or deferred without a specific
+reason. An explicitly unsupported product may remain deferred and resolved rather
+than receive fabricated zero-dollar evidence; the receipt distinguishes
+`priority_resolved` from the stricter `priority_complete`. Non-priority tail work
+may remain pending, but its denominator remains visible. Re-running a plan
+with a different target epoch or altered source identity creates a different
+manifest; it cannot overwrite an existing immutable manifest.
+
+Use `--batch-size N` to put the stable work plan into bounded batches (the default
+is 100 rows). The batch number is derived from the priority-sorted candidate key,
+so a rerun produces the same boundaries and a checkpoint can resume one finite
+batch at a time.
+
+## Snapshot shape
+
+The input is a read-only JSON snapshot. At minimum each row supplies
+`winner_id`, `firm`, and positive integer `account_size`. Optional fields include
+`active_assignment`, `assignment_status`, `shortlist`, `edge_status`, `archived`,
+`strategy_identity`, `assignment_identity`, `artifact_available`,
+`execution_identity` (certificate key/fingerprint/scope/status), `score_epoch`,
+`score_version`, immutable economic/source keys, `coverage_status`, and explicit
+deferred/error reasons. Top-level
+`source_hashes`, `config_hashes`, and `data_hashes` should identify the source
+commit/configuration/data snapshot used to assemble the inventory.
+
+The tool is resumable because the immutable manifest does not change while
+checkpoints do. Checkpoint updates must use only manifest keys and one of the four
+coverage states. A checkpoint from another epoch or manifest is rejected.
+
+## Rollback
+
+The schema migration captures `winner_firm_scores_pre_1899` exactly once, before
+any version-9 producer runs, and protects that rollback snapshot from update,
+delete, and truncate. A code-only revert is intentionally insufficient: the
+score-version fence will reject a version-8 writer after version-9 publication.
+
+For rollback, first quiesce only discovery and score writers and verify that no
+old or new score worker remains. Keep live execution, market data, reconciliation,
+and payout monitoring running. Then, in one transaction, drop
+`trg_winner_firm_scores_score_version_regression`, lock
+`winner_firm_scores`, replace that derived cache from the immutable
+`winner_firm_scores_pre_1899` snapshot, and deploy the prior producer/consumer
+revision before restoring the captured service state. The two new economic
+ledger tables remain append-only and are not deleted. Treat the restored cache
+as explicitly legacy evidence; no corrected-economics consumer may remain live.
+
+Before commit, compare source/destination column lists and abort if a later
+migration changed the cache schema. After commit, verify row count and a stable
+row hash against the pre-cutover receipt. To roll forward again, reapply this
+migration (which reinstalls the regression trigger), deploy the corrected
+revision, and resume from the retained manifest/checkpoint. This ordering avoids
+both mixed objectives and a legacy writer blocked by the v9 fence.
+
+## Tests
+
+The database-free focused tests cover ordering and deduplication, secret omission,
+epoch matching, resumable checkpoints, activation gating, tamper detection, and
+the default dry-run boundary:
+
+```bash
+python scripts/test_inventory_cutover.py
+```

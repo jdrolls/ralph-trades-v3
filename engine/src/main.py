@@ -88,7 +88,6 @@ from src.core.apex import (
     scale_trades_for_contract_size,
     # V5.1: Dual-mode scoring
     score_for_eval,
-    score_for_pa,
     APEX_V4_ACCOUNTS,
 )
 from src.core.firm_configs import CURRENT_SCORE_VERSION
@@ -123,6 +122,43 @@ RESEARCH_RULE_VERSION = f"apex-v4-score-{CURRENT_SCORE_VERSION}"
 
 # Global shutdown flag
 shutdown_requested = False
+
+
+def require_pa_economic_score(v5_result: dict, horizon_days: int = 90) -> float:
+    """Return corrected PA cash or fail closed with a visible reason.
+
+    A missing lifecycle result is not a zero-dollar observation and must never
+    let refinement fall back to Sharpe or another legacy scalar.
+    """
+    key = f"pa_economic_score_{horizon_days}d"
+    value = (v5_result.get("pa") or {}).get(key)
+    if value is None:
+        lifecycle = (v5_result.get("pa") or {}).get(
+            f"cash_lifecycle_{horizon_days}d"
+        ) or {}
+        reason = lifecycle.get("unsupported_reason") or "corrected PA cash is unavailable"
+        raise ValueError(f"{key} unavailable: {reason}")
+    return float(value)
+
+
+def pa_winner_qualifies(v5_result: dict, minimum_net_cash: float) -> bool:
+    """Gate PA winners in the corrected objective's dollar unit only.
+
+    Survival, payout cadence, fees, and consistency enforcement are already
+    represented in unconditional net cash. Reapplying them here would restore
+    the retired multiplicative proxy under a new label.
+    """
+    return require_pa_economic_score(v5_result) >= float(minimum_net_cash)
+
+
+def require_apex_account_config(account_size: int):
+    """Resolve an exact Apex product size without substituting nearby rules."""
+    try:
+        return APEX_V4_ACCOUNTS[int(account_size)]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"unsupported Apex account_size={account_size}; refusing to score"
+        ) from exc
 
 
 def handle_shutdown(signum, frame):
@@ -1054,14 +1090,15 @@ class RalphEngine:
                 "random_seed": provenance.get("seed"),
                 "error": "unknown_instrument_cost_contract",
             }
-        # #1899 owns the fenced producer cutover.  Discovery explicitly replays
-        # the historical profile until that migration, while all callers share
-        # this same resolver and carry truthful versioned provenance.
+        # #1899 fenced producer cutover: all new discovery uses the corrected
+        # round-trip cost and explicit baseline fill contracts.  Historical
+        # reproduction remains available only to explicit replay tools.
         config = build_instrument_backtest_config(
             base_symbol,
             apex_cfg,
             slippage_eta=_eta,
-            historical_replay=True,
+            historical_replay=False,
+            fill_profile="baseline",
         )
         log.debug(
             "instrument_config_loaded",
@@ -1070,7 +1107,7 @@ class RalphEngine:
             point_value=config["point_value"],
             slippage_eta=_eta,
             slippage_tier=_tier,
-            cost_model_version=config["cost_model_version"],
+            cost_model_version=config.get("cost_model_version", "unavailable"),
         )
 
         bt = VectorizedBacktester(config)
@@ -1114,9 +1151,8 @@ class RalphEngine:
 
             total_profit = trades_df["Profit"].sum()
             win_rate = (trades_df["Profit"] > 0).mean()
-            session_calendar_id = APEX_V4_ACCOUNTS.get(
-                self.settings.ralph_apex_account_size,
-                APEX_V4_ACCOUNTS[100000],
+            session_calendar_id = require_apex_account_config(
+                self.settings.ralph_apex_account_size
             ).session_calendar_id
             session_metrics = calculate_session_metrics(
                 trades_df,
@@ -1313,9 +1349,8 @@ class RalphEngine:
                             scaled_trades, contract_size, inst_id,
                             base_contract_size=1.0,
                         )
-                    session_calendar_id = APEX_V4_ACCOUNTS.get(
-                        self.settings.ralph_apex_account_size,
-                        APEX_V4_ACCOUNTS[100000],
+                    session_calendar_id = require_apex_account_config(
+                        self.settings.ralph_apex_account_size
                     ).session_calendar_id
                     v5_res = evaluate_strategy_v5(
                         scaled_trades,
@@ -1326,17 +1361,24 @@ class RalphEngine:
                         evaluated_session_labels=res.get("evaluated_session_labels"),
                         session_calendar_id=session_calendar_id,
                     )
-                    return v5_res.get("v5_score", 0.0)
-                except Exception:
-                    return 0.0
-            return 0.0
+                    if self.mode == "eval":
+                        return score_for_eval(v5_res["eval"], v5_res["market_edge"])
+                    return require_pa_economic_score(v5_res)
+                except Exception as exc:
+                    log.warning("robust_economic_score_unavailable", error=str(exc))
+                    return None if self.mode == "pa" else 0.0
+            return None if self.mode == "pa" else 0.0
 
         score_base = get_v5_score(base_result, instrument["id"], params)
         scores = [score_base]
         for _, variant, variant_params in variant_results:
             scores.append(get_v5_score(variant, instrument["id"], variant_params))
 
-        robust_v5_score = sum(scores) / len(scores) if variant_results else None
+        robust_v5_score = (
+            sum(scores) / len(scores)
+            if variant_results and all(score is not None for score in scores)
+            else None
+        )
 
         # Update base result
         base_result["robustness_penalty_sharpe"] = s_base - robust_sharpe
@@ -1711,17 +1753,19 @@ class RalphEngine:
             base_symbol,
             apex_cfg,
             slippage_eta=_eta,
-            historical_replay=True,
+            historical_replay=False,
+            fill_profile="baseline",
         )
 
         bt = VectorizedBacktester(config)
-        execution_contract = {
-            "backtest_execution_contract": bt.execution_assumptions
-        }
+        execution_contract = {}
         tp = int(params.get("tp_ticks", params.get("tp", 40)))
         sl = int(params.get("sl_ticks", params.get("sl", 20)))
 
         try:
+            execution_contract = {
+                "backtest_execution_contract": bt.execution_assumptions
+            }
             trades_df = bt.run(
                 oos_df, oos_signals, tp_ticks=tp, sl_ticks=sl,
                 entry_offset_bars=entry_offset_bars,
@@ -3050,9 +3094,8 @@ class RalphEngine:
                             )
 
                         evaluated_session_labels = result.get("evaluated_session_labels")
-                        session_calendar_id = APEX_V4_ACCOUNTS.get(
-                            self.settings.ralph_apex_account_size,
-                            APEX_V4_ACCOUNTS[100000],
+                        session_calendar_id = require_apex_account_config(
+                            self.settings.ralph_apex_account_size
                         ).session_calendar_id
                         session_metrics = calculate_session_metrics(
                             trades_df,
@@ -3091,7 +3134,13 @@ class RalphEngine:
                                 v5_results["eval"], v5_results["market_edge"]
                             )
                         else:  # pa mode
-                            result["optimization_score"] = score_for_pa(v5_results["pa"])
+                            # #1899: PA discovery optimizes the corrected,
+                            # unconditional cash lifecycle.  The old survival ×
+                            # extraction proxy remains in pa_score only as a
+                            # labeled legacy analytic.
+                            result["optimization_score"] = require_pa_economic_score(
+                                v5_results
+                            )
 
                         result["apex_potential_score"] = v5_results["pa"]["pa_score"]
                         # phase1_score = eval pass rate × 100
@@ -3189,6 +3238,7 @@ class RalphEngine:
                         )
                     except Exception as e:
                         log.warning("v5_evaluation_failed", error=str(e))
+                        result["economic_evaluation_error"] = str(e)
                         result["apex"] = None
                         result["v5"] = None
                         result["market_edge"] = None
@@ -3251,21 +3301,29 @@ class RalphEngine:
                     elif self.mode == "eval" and not v5["eval"]["passes_eval"]:
                         passed = False
                         failure_reason = f"Eval fail: PR={v5['eval']['pass_rate_90d']:.2%}"
-                    elif self.mode == "pa" and v5["pa"]["survival_rate_90d"] < 0.20:
-                        passed = False
-                        failure_reason = f"PA fail: survival={v5['pa']['survival_rate_90d']:.2%}"
                     else:
                         passed = True
                         failure_reason = None
                 else:
-                    # Fallback to traditional filters (no V5 data)
-                    passed = (
-                        sharpe >= self.settings.engine_min_sharpe
-                        and profit_factor >= self.settings.engine_min_profit_factor
-                        and total_trades >= self.settings.engine_min_trades
-                    )
-                    failure_reason = None
-                    if not passed:
+                    # PA discovery cannot fall back to a Sharpe/PF winner when
+                    # corrected cash economics are unavailable.  That would
+                    # silently mix the retired objective into the new epoch.
+                    if self.mode == "pa" and result.get("economic_evaluation_error"):
+                        passed = False
+                        failure_reason = (
+                            "Corrected PA economics unavailable: "
+                            f"{result['economic_evaluation_error']}"
+                        )
+                    else:
+                        # Legacy non-PA compatibility for paths that do not run
+                        # the V5 evaluator.
+                        passed = (
+                            sharpe >= self.settings.engine_min_sharpe
+                            and profit_factor >= self.settings.engine_min_profit_factor
+                            and total_trades >= self.settings.engine_min_trades
+                        )
+                        failure_reason = None
+                    if not passed and failure_reason is None:
                         if sharpe < self.settings.engine_min_sharpe:
                             failure_reason = f"Low Sharpe: {sharpe:.2f}"
                         elif profit_factor < self.settings.engine_min_profit_factor:
@@ -3291,8 +3349,17 @@ class RalphEngine:
                 # V3.4: Use the new optimization_score (DSR-adjusted weighted phase scores)
                 # Falls back to apex_potential_score for compatibility
                 optimization_score = result.get("optimization_score", apex_score)
+                economic_observation_available = not (
+                    self.mode == "pa" and result.get("economic_evaluation_error")
+                )
 
-                optimizer.record(params, optimization_score)
+                if economic_observation_available:
+                    optimizer.record(params, optimization_score)
+                else:
+                    log.warning(
+                        "pa_learning_observation_skipped",
+                        reason=result["economic_evaluation_error"],
+                    )
 
                 # V5.1: Mode-specific bandit success criteria
                 v5 = result.get("v5")
@@ -3304,11 +3371,7 @@ class RalphEngine:
                             and v5["pa"]["survival_rate_90d"] >= 0.30
                         )
                     else:  # pa mode
-                        bandit_success = (
-                            v5["market_edge"]["sharpe"] >= 1.0
-                            and v5["pa"]["survival_rate_90d"] >= 0.30
-                            and v5["pa"]["avg_payout_cycles"] >= 1.0
-                        )
+                        bandit_success = require_pa_economic_score(v5) > 0.0
                     log.debug(
                         "v5_bandit_check",
                         mode=self.mode,
@@ -3320,12 +3383,13 @@ class RalphEngine:
                 else:
                     bandit_success = passed
 
-                self.bandit.update(
-                    strategy_type_id, instrument["id"], regime_id, bandit_success
-                )
-                self.update_bandit_in_db(
-                    strategy_type_id, instrument["id"], regime_id, bandit_success
-                )
+                if economic_observation_available:
+                    self.bandit.update(
+                        strategy_type_id, instrument["id"], regime_id, bandit_success
+                    )
+                    self.update_bandit_in_db(
+                        strategy_type_id, instrument["id"], regime_id, bandit_success
+                    )
 
                 self.runs_this_session += 1
                 self.runs_since_checkpoint += 1
@@ -3349,7 +3413,8 @@ class RalphEngine:
                         log.warning("bandit_refresh_error", error=str(e), worker_id=self.worker_id)
 
                 # 11b. Increment global trials for DSR
-                self.increment_global_trials()
+                if economic_observation_available:
+                    self.increment_global_trials()
 
                 # 12. V5.1: Mode-specific winner criteria
                 v5 = result.get("v5")
@@ -3362,12 +3427,9 @@ class RalphEngine:
                             and v5["market_edge"]["sharpe"] >= self.settings.ralph_eval_min_sharpe
                         )
                     else:
-                        # PA winner: survives PA and extracts dollars
-                        extraction_ev = score_for_pa(v5["pa"])
-                        is_winner = (
-                            v5["pa"]["survival_rate_90d"] >= self.settings.ralph_min_pa_survival
-                            and v5["pa"]["avg_payout_cycles"] >= self.settings.ralph_min_pa_payouts
-                            and extraction_ev >= self.settings.ralph_min_pa_extraction_ev
+                        # PA winner: corrected unconditional net cash only.
+                        is_winner = pa_winner_qualifies(
+                            v5, self.settings.ralph_min_pa_extraction_ev
                         )
 
                     if is_winner:
@@ -3722,15 +3784,24 @@ class RalphEngine:
                                 account_size=self.settings.ralph_apex_account_size,
                                 drawdown_type=self.settings.ralph_apex_drawdown_type,
                                 evaluated_session_labels=result.get("evaluated_session_labels"),
-                                session_calendar_id=APEX_V4_ACCOUNTS.get(
-                                    self.settings.ralph_apex_account_size,
-                                    APEX_V4_ACCOUNTS[100000],
+                                session_calendar_id=require_apex_account_config(
+                                    self.settings.ralph_apex_account_size
                                 ).session_calendar_id,
                             )
-                            score = v5_ref["v5_score"]
+                            score = (
+                                score_for_eval(v5_ref["eval"], v5_ref["market_edge"])
+                                if self.mode == "eval"
+                                else require_pa_economic_score(v5_ref)
+                            )
                             result["optimization_score"] = score
                             result["apex_potential_score"] = v5_ref["pa"]["pa_score"]
-                        except Exception:
+                        except Exception as exc:
+                            if self.mode == "pa":
+                                log.warning(
+                                    "refinement_economic_score_unavailable",
+                                    winner_id=winner["id"], error=str(exc),
+                                )
+                                continue
                             score = result.get("sharpe_ratio", 0)
                     else:
                         score = result.get("sharpe_ratio", 0)

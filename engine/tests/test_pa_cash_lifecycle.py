@@ -6,7 +6,12 @@ import json
 
 import numpy as np
 import pytest
-from src.core.apex import run_pa_cash_lifecycle_batch, score_for_pa
+from src.core.apex import (
+    APEX_V4_ACCOUNTS,
+    canonical_apex_pa_lifecycle_contract,
+    run_pa_cash_lifecycle_batch,
+    score_for_pa,
+)
 from src.core.pa_lifecycle import (
     AccountStartState,
     EvaluationHandoff,
@@ -63,6 +68,55 @@ def contract(**payout_overrides) -> PALifecycleContract:
         session_calendar_id="fixture-session-calendar-v1",
         evidence=("issue-1898-hand-calculated-fixture",),
     )
+
+
+def test_canonical_apex_cash_contract_is_exact_and_fail_closed():
+    eod_50k = replace(
+        APEX_V4_ACCOUNTS[50000], drawdown_type="eod", daily_loss_limit=1000.0
+    )
+    resolved, error = canonical_apex_pa_lifecycle_contract(eod_50k, 2.0)
+    assert error is None
+    assert resolved is not None
+    assert resolved.product == "performance-account"
+    assert resolved.plan == "50k-eod-trailing"
+    assert resolved.payout.ordinal_caps == (
+        1500.0, 1500.0, 2000.0, 2500.0, 2500.0, 3000.0,
+    )
+    assert resolved.payout.maximum_payouts == 6
+    assert resolved.payout.reserve_balance == 52100.0
+    assert resolved.lock_trigger_balance == 52100.0
+    assert resolved.locked_floor_balance == 50100.0
+    assert resolved.payout.minimum_gross == 500.0
+    assert resolved.payout.minimum_qualifying_profit == 250.0
+    assert resolved.payout.consistency_equality == "blocked"
+    assert resolved.inactivity_window_days == 30
+    assert resolved.inactivity_required_profit_days == 2
+    assert resolved.inactivity_min_day_profit == 50.0
+    assert [tier.minimum_balance for tier in resolved.scaling_tiers] == [
+        50000.0, 51500.0, 53000.0, 56000.0,
+    ]
+    # The $500 minimum plus the $52,100 reserve yields the documented $52,600
+    # minimum balance for a request without confusing it with the drawdown lock.
+    assert resolved.payout.reserve_balance + resolved.payout.minimum_gross == 52600.0
+    assert resolved.payout.settlement_delay_days == 11
+
+    default_contract, default_error = canonical_apex_pa_lifecycle_contract(
+        replace(APEX_V4_ACCOUNTS[100000], drawdown_type="eod", daily_loss_limit=1750.0),
+        3.0,
+    )
+    assert default_error is None
+    assert default_contract is not None
+    assert default_contract.plan == "100k-eod-trailing"
+    assert default_contract.payout.minimum_qualifying_profit == 300.0
+    assert default_contract.payout.ordinal_caps == (
+        2000.0, 2500.0, 2500.0, 3000.0, 4000.0, 4000.0,
+    )
+
+    unsupported, reason = canonical_apex_pa_lifecycle_contract(
+        replace(APEX_V4_ACCOUNTS[100000], drawdown_type="intraday"), 1.0
+    )
+    assert unsupported is None
+    assert "EOD-trailing" in reason
 
 
 def trade(day: int, profit: float, *path: float, cost: float = 0.0) -> TradePath:
