@@ -54,6 +54,7 @@ if _ENGINE not in sys.path:
 from datetime import date  # noqa: E402
 
 from src.jobs import winner_reeval as wr  # noqa: E402
+from src.utils.research_provenance import FILL_MODEL_VERSION  # noqa: E402
 
 
 # ==========================================================================
@@ -270,12 +271,12 @@ class _WinnerRow:
             "versions": {
                 "economics_epoch": "corrected-cash-economics-v1",
                 "cost_model_version": "round-trip-cost/v2",
-                "fill_model_version": "explicit-baseline-fill/v2",
+                "fill_model_version": FILL_MODEL_VERSION,
                 "lifecycle_model_version": "pa-cash-lifecycle-v1",
             }
         }
         self.objective_identity = "test-objective"
-        self.fill_model_version = "explicit-baseline-fill/v2"
+        self.fill_model_version = FILL_MODEL_VERSION
         self.backtest_start = date(2026, 1, 1)
         self.backtest_end = date(2026, 1, 1) + \
             __import__("datetime").timedelta(days=original_window_days - 1)
@@ -349,7 +350,7 @@ def _thin_current():
         "winner_mode": "eval",
         "economics_epoch": "corrected-cash-economics-v1",
         "cost_model_version": "round-trip-cost/v2",
-        "fill_model_version": "explicit-baseline-fill/v2",
+        "fill_model_version": FILL_MODEL_VERSION,
         "lifecycle_model_version": "pa-cash-lifecycle-v1",
         "comparison_eligible": True,
     }
