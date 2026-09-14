@@ -106,6 +106,57 @@ def lifecycle_contracts_for_pairs(
     return contracts, errors
 
 
+def score_supported_economic_pairs(
+    winner_id: str,
+    pairs: list[tuple[str, int]],
+    winner_row,
+) -> tuple[dict, dict[tuple[str, int], str]]:
+    """Backtest only pairs with a complete canonical lifecycle contract.
+
+    Unsupported product economics are knowable before loading market data. Keep
+    their explicit deferred reason, but do not spend a full winner backtest only
+    to discover the same missing contract afterward. Mixed batches still score
+    their supported pairs with the exact resolved contracts.
+    """
+    lifecycle_contracts, lifecycle_errors = lifecycle_contracts_for_pairs(
+        pairs, winner_row
+    )
+    supported_pairs = [pair for pair in pairs if pair in lifecycle_contracts]
+    batch: dict = {}
+    if supported_pairs:
+        scorer_parameters = inspect.signature(
+            score_winner_all_firms_batched
+        ).parameters.values()
+        accepts_lifecycle_contracts = any(
+            parameter.name == "lifecycle_contracts"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scorer_parameters
+        )
+        supported_contracts = {
+            pair: lifecycle_contracts[pair] for pair in supported_pairs
+        }
+        if accepts_lifecycle_contracts:
+            batch = score_winner_all_firms_batched(
+                winner_id,
+                supported_pairs,
+                winner_row,
+                lifecycle_contracts=supported_contracts,
+            )
+        else:
+            # Compatibility for lightweight source-test doubles with the former
+            # three-argument signature. Production always takes the explicit
+            # lifecycle path above.
+            batch = score_winner_all_firms_batched(
+                winner_id, supported_pairs, winner_row
+            )
+    for pair in pairs:
+        if pair in lifecycle_contracts:
+            continue
+        reason = lifecycle_errors.get(pair) or "canonical product economics unavailable"
+        batch[pair] = {"error": f"economic_evaluation_unavailable: {reason}"}
+    return batch, lifecycle_errors
+
+
 def _json_default(value):
     """Stable JSON fallback for timestamps/NumPy scalar values in provenance."""
     if hasattr(value, "isoformat"):
@@ -1372,29 +1423,9 @@ def main():
             ),
         }
         try:
-            lifecycle_contracts, lifecycle_errors = lifecycle_contracts_for_pairs(
-                pairs, winner_rows.get(winner_id)
+            batch, lifecycle_errors = score_supported_economic_pairs(
+                winner_id, pairs, winner_rows.get(winner_id)
             )
-            scorer_parameters = inspect.signature(
-                score_winner_all_firms_batched
-            ).parameters.values()
-            accepts_lifecycle_contracts = any(
-                parameter.name == "lifecycle_contracts"
-                or parameter.kind is inspect.Parameter.VAR_KEYWORD
-                for parameter in scorer_parameters
-            )
-            if accepts_lifecycle_contracts:
-                batch = score_winner_all_firms_batched(
-                    winner_id, pairs, winner_rows.get(winner_id),
-                    lifecycle_contracts=lifecycle_contracts,
-                )
-            else:
-                # Compatibility for lightweight source-test doubles with the
-                # former three-argument signature. Production always takes the
-                # explicit lifecycle path above.
-                batch = score_winner_all_firms_batched(
-                    winner_id, pairs, winner_rows.get(winner_id)
-                )
         except Exception as e:
             print(f"  BATCH ERROR: {e}")
             errors += len(pairs)
