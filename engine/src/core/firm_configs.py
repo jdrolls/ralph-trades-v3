@@ -95,6 +95,17 @@ CANONICAL_FIRM_LIFECYCLE_IDENTITIES = {
     },
 }
 
+# Bulenox account/risk settings are retained for non-lifecycle operational
+# checks, but the complete current Master payout lifecycle is not verified in
+# this repository.  Keep this explicit so a caller cannot mistake the
+# account-size dictionary (or old marketing notes) for economic evidence.
+UNSUPPORTED_CANONICAL_LIFECYCLE_IDENTITIES = {
+    "bulenox": (
+        "Bulenox lifecycle economics unsupported: complete current Master "
+        "product, payout, scaling, split, and effective-rule evidence is pending"
+    ),
+}
+
 
 def firm_simulation_contract(
     firm_config: "FirmConfig",
@@ -792,6 +803,8 @@ def canonical_pa_lifecycle_contract_for_firm(
         return canonical_apex_pa_lifecycle_contract(eod_config, strategy_contracts)
     identity = CANONICAL_FIRM_LIFECYCLE_IDENTITIES.get(firm_config.firm_name)
     if identity is None:
+        if firm_config.firm_name in UNSUPPORTED_CANONICAL_LIFECYCLE_IDENTITIES:
+            return None, UNSUPPORTED_CANONICAL_LIFECYCLE_IDENTITIES[firm_config.firm_name]
         return None, (
             f"no canonical lifecycle product is supported for firm="
             f"{firm_config.firm_name!r}"
