@@ -28,3 +28,22 @@ def test_naive_cutoff_and_unreceipted_prefix_reject(tmp_path):
         build(tmp_path, 'NQ', datetime(2026, 1, 1), tmp_path / 'out')
     with pytest.raises(ValueError, match='receipt'):
         build(tmp_path, 'NQ', datetime.now(timezone.utc), tmp_path / 'out', archive_prefix=tmp_path / 'p')
+
+
+def test_conflicting_sources_require_explicit_known_time_precedence(tmp_path):
+    import os
+    cutoff = datetime.now(timezone.utc) + timedelta(days=1)
+    stamp = pd.Timestamp(cutoff) - pd.Timedelta(days=1)
+    older = tmp_path / 'a_NQ.parquet'
+    newer = tmp_path / 'b_NQ.parquet'
+    pd.DataFrame({'Close': [1.]}, index=[stamp]).to_parquet(older)
+    pd.DataFrame({'Close': [2.]}, index=[stamp]).to_parquet(newer)
+    os.utime(older, (cutoff.timestamp() - 200, cutoff.timestamp() - 200))
+    os.utime(newer, (cutoff.timestamp() - 100, cutoff.timestamp() - 100))
+    with pytest.raises(ValueError, match='conflicting'):
+        build(tmp_path, 'NQ', cutoff, tmp_path / 'rejected.json')
+    result = build(tmp_path, 'NQ', cutoff, tmp_path / 'manifest.json',
+                   tmp_path / 'frame.parquet', conflict_policy='latest_mtime')
+    assert result['conflicting_timestamps'] == 1
+    assert result['duplicate_rows_removed'] == 1
+    assert pd.read_parquet(tmp_path / 'frame.parquet').Close.tolist() == [2.]

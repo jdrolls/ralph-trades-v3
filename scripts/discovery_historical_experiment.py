@@ -56,7 +56,11 @@ def load_frame(path):
     frame.index = pd.to_datetime(frame.index, utc=True)
     if frame.empty or frame.index.has_duplicates or not frame.index.is_monotonic_increasing:
         raise ValueError(f'invalid chronological source: {path}')
-    return frame
+    # This is derived execution metadata, not market data. Daily files can
+    # omit it; concatenating them with old caches produces nullable flags that
+    # would silently suppress flattening. Let the canonical backtester derive
+    # one coherent session-close mask from timestamps for every input frame.
+    return frame.drop(columns=['is_session_close'], errors='ignore')
 
 
 def candidate_universe(manifest, limit):
@@ -284,7 +288,8 @@ def run(args):
         'rule_version': EVALUATION_RULE_VERSION,
         'rule_availability': {'status': 'requires_independent_numeric_contract_review',
             'historical_source_revision': HISTORICAL_REVISION,
-            'current_replay_model': 'corrected_intraday_paths_and_causal_HTF_resampling'},
+            'current_replay_model': 'corrected_intraday_paths_and_causal_HTF_resampling',
+            'derived_session_flags': 'recomputed_from_timestamp_by_canonical_session_close_mask'},
         'candidate_count': len(candidates), 'population_exclusions': exclusions,
         'replay_exclusions': failures, 'rows': rows,
         'validation_status': 'requires_independent_evidence_and_policy_review',

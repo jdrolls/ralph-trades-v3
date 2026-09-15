@@ -56,3 +56,16 @@ def test_parallel_candidate_jobs_match_sequential_results(monkeypatch):
                              initializer=experiment._init_worker, initargs=(frames,)) as executor:
         actual = list(executor.map(experiment._candidate_job, payloads))
     assert actual == expected
+
+
+def test_derived_nullable_session_flags_are_not_reused(tmp_path):
+    import discovery_historical_experiment as experiment
+    from src.backtest.vectorized import session_close_mask
+    path = tmp_path / 'source.parquet'
+    frame = pd.DataFrame({'Open': [1., 1.], 'High': [1., 1.], 'Low': [1., 1.],
+                          'Close': [1., 1.], 'is_session_close': [False, None]},
+        index=pd.to_datetime(['2026-01-05T21:58Z', '2026-01-05T21:59Z']))
+    frame.to_parquet(path)
+    loaded = experiment.load_frame(path)
+    assert 'is_session_close' not in loaded
+    assert session_close_mask(loaded).tolist() == [False, True]
