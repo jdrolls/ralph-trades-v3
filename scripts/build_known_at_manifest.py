@@ -14,7 +14,7 @@ import pandas as pd
 def sha256(p):
  h=hashlib.sha256()
  with p.open('rb') as f:
-  for b in iter(lambda:f.read(1<<20),b): h.update(b)
+  for b in iter(lambda:f.read(1<<20), b''): h.update(b)
  return h.hexdigest()
 def iso(ts): return datetime.fromtimestamp(ts,timezone.utc).isoformat()
 def build(root,symbol,cutoff,output,frame_output=None):
