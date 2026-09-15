@@ -1,0 +1,100 @@
+"""Pure evaluation-to-cash adapter tests for #1926."""
+
+from dataclasses import replace
+
+import numpy as np
+
+from src.core.apex import (
+    APEX_V4_ACCOUNTS,
+    canonical_apex_pa_lifecycle_contract,
+    run_equity_path_eval_batch,
+)
+from src.core.evaluation_lifecycle import evaluate_fresh_attempt_batch
+from src.core.evaluation_lifecycle import _classify_eval_start
+from src.core.pa_lifecycle import TradePath
+
+
+def test_batch_separates_pass_fail_and_calendar_censoring():
+    evaluation_config = APEX_V4_ACCOUNTS[50000]
+    funded_contract, error = canonical_apex_pa_lifecycle_contract(
+        replace(evaluation_config, drawdown_type="eod", daily_loss_limit=1000.0)
+    )
+    assert error is None and funded_contract is not None
+
+    # Start 0 reaches target. Start 1 breaches the intraday floor. Start 2 is
+    # deliberately censored by the caller's complete-horizon mask.
+    rows = (
+        TradePath(1, 3000.0, (-10.0, 3000.0), 10.0),
+        TradePath(2, -2000.0, (-2010.0, -2000.0), 10.0),
+        TradePath(3, 100.0, (-10.0, 100.0), 10.0),
+    )
+    result = evaluate_fresh_attempt_batch(
+        rows, (0, 1, 2), (True, True, False), evaluation_config,
+        (), funded_contract, evaluation_fee=35.0, activation_fee=160.0,
+        evaluation_rule_version="apex-eval-intraday-v1",
+        evidence=("fixture-rule-source",), horizon_days=3,
+    )
+
+    assert result.sample_count == 2
+    assert result.censored_count == 1
+    assert result.pass_count == 1
+    assert result.fail_count == 1
+    assert result.expired_count == 0
+    assert result.pass_rate == 0.5
+    assert result.avg_days_to_pass == 1
+    assert result.attempts[0] is not None
+    assert result.attempts[0].activation_day == 2
+    # The failed fresh attempt pays the evaluation fee; the passing attempt
+    # has no funded trades and therefore has no cash receipt.
+    assert result.mean_net_cash == -115.0
+    assert result.to_dict()["stage"] == "new_eval_attempt"
+
+
+def test_batch_marks_nonpassing_complete_start_as_expired():
+    config = APEX_V4_ACCOUNTS[50000]
+    funded_contract, error = canonical_apex_pa_lifecycle_contract(
+        replace(config, drawdown_type="eod", daily_loss_limit=1000.0)
+    )
+    assert error is None and funded_contract is not None
+    rows = (TradePath(10, 10.0, (-1.0, 10.0), 1.0),)
+    result = evaluate_fresh_attempt_batch(
+        rows, (0,), (True,), config, (), funded_contract,
+        evaluation_fee=35.0, activation_fee=160.0,
+        evaluation_rule_version="apex-eval-intraday-v1",
+        evidence=("fixture-rule-source",), horizon_days=30,
+    )
+    assert result.expired_count == 1
+    assert result.fail_count == 0
+    assert result.attempts[0] is not None
+    assert result.attempts[0].terminal_reason == "evaluation_expired"
+
+
+def test_reference_classification_differential_matches_eval_kernel():
+    config = APEX_V4_ACCOUNTS[50000]
+    rows = (
+        TradePath(1, 3000.0, (-1.0, 3000.0), 1.0),
+        TradePath(2, -2000.0, (-2001.0, -2000.0), 1.0),
+        TradePath(3, 10.0, (-1.0, 10.0), 1.0),
+        TradePath(4, 10.0, (-1.0, 10.0), 1.0),
+        TradePath(5, 10.0, (-1.0, 10.0), 1.0),
+    )
+    profits = np.array([row.terminal_profit for row in rows], dtype=np.float64)
+    dates = np.array([row.session_day for row in rows], dtype=np.int64)
+    mae = np.array([abs(min(row.terminal_profit, 0.0)) for row in rows], dtype=np.float64)
+    costs = np.array([row.transaction_cost for row in rows], dtype=np.float64)
+    paths = np.array([point for row in rows for point in row.path_points], dtype=np.float64)
+    offsets = np.array([0, 2, 4, 6, 8, 10], dtype=np.int64)
+    successes, durations, _ = run_equity_path_eval_batch(
+        profits, dates, mae, np.array([0, 1, 2], dtype=np.int64),
+        config.account_size, config.profit_target, config.trailing_drawdown,
+        0, config.daily_loss_limit, costs, paths, offsets, 3,
+    )
+    expected = [
+        _classify_eval_start(rows, config, index, horizon_days=3)
+        for index in range(3)
+    ]
+    assert [bool(value) for value in successes] == [item[0] for item in expected]
+    assert [int(value) for value in durations] == [item[1] for item in expected]
+    assert [item[2] for item in expected] == [
+        "evaluation_passed", "evaluation_failed", "evaluation_expired"
+    ]
