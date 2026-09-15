@@ -77,3 +77,30 @@ def test_block_count_exposes_overlapping_start_dependence():
     assert result.nonoverlapping_block_count == 2
     assert result.complete_count == 5
     assert result.expired_count == 5
+
+
+def test_timed_path_does_not_move_future_drawdown_before_source_cutoff():
+    from src.core.evaluation_quality import TimedTradePath
+    from src.core.apex_evaluation_product import purchased_apex_50k_contracts
+    config = purchased_apex_50k_contracts(1, platform='tradovate')[0]
+    start = date(2026, 7, 1).toordinal()
+    path = TimedTradePath(start + 2, -2100., (0., 100., -2100.),
+        entry_session_day=start, point_session_days=(start, start, start + 2))
+    prefix = evaluate_quality([path], [start], config, data_end_day=start)
+    assert prefix.starts[0].status == 'censored'
+    complete = evaluate_quality([path], [start], config, data_end_day=start + 2)
+    assert complete.starts[0].status == 'failed'
+
+
+def test_fresh_account_waits_for_new_entry_and_forced_data_end_is_not_a_pass():
+    from src.core.evaluation_quality import TimedTradePath
+    from src.core.apex_evaluation_product import purchased_apex_50k_contracts
+    config = purchased_apex_50k_contracts(1, platform='tradovate')[0]
+    start = date(2026, 7, 1).toordinal()
+    inherited = TimedTradePath(start, 3100., (0., 3100.),
+        entry_session_day=start - 1, point_session_days=(start - 1, start))
+    still_open = TimedTradePath(start + 1, 3100., (0., 3100.),
+        entry_session_day=start, point_session_days=(start, start + 1), closed=False)
+    quality = evaluate_quality([inherited, still_open], [start], config, data_end_day=start + 1)
+    assert quality.starts[0].status == 'censored'
+    assert quality.pass_count == 0

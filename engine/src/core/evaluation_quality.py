@@ -11,6 +11,14 @@ from src.core.evaluation_lifecycle import _validate_trade_paths
 from src.utils.trading_calendar import count_trading_days
 
 
+@dataclass(frozen=True, kw_only=True)
+class TimedTradePath(TradePath):
+    """A verified path with a session for every chronological equity point."""
+    entry_session_day: int
+    point_session_days: tuple[int, ...]
+    closed: bool = True
+
+
 @dataclass(frozen=True)
 class EvaluationStart:
     decision_day: int
@@ -69,6 +77,35 @@ def _replay_start(rows: Sequence[TradePath], start: int, config, decision_day: i
     day_pnl = 0.0
     paused = False
     for row in rows[start:]:
+        if isinstance(row, TimedTradePath):
+            # A fresh account waits for the next new strategy trade. It never
+            # inherits the simulated P&L of an already-open historical position.
+            if row.entry_session_day < decision_day:
+                continue
+            if row.entry_session_day - decision_day + 1 > horizon_days:
+                break
+            if config.drawdown_type != 'intraday' or getattr(config, 'daily_loss_limit', 0) > 0:
+                raise ValueError('timed paths currently support intraday evaluation without daily loss limit only')
+            completed = True
+            for point, point_day in zip(row.path_points, row.point_session_days):
+                if point_day - decision_day + 1 > horizon_days:
+                    completed = False
+                    break
+                equity = balance + float(point)
+                max_dd = max(max_dd, peak - equity)
+                if equity <= floor:
+                    return EvaluationStart(decision_day, 'failed', 'drawdown', None, None, max_dd)
+                if equity > peak:
+                    peak = equity
+                    floor = max(floor, peak - float(config.trailing_drawdown))
+            if not completed or not row.closed:
+                break
+            balance += float(row.terminal_profit)
+            if balance - float(config.account_size) >= float(config.profit_target):
+                return EvaluationStart(decision_day, 'passed', 'target_reached',
+                    row.session_day - decision_day + 1,
+                    count_trading_days(date.fromordinal(decision_day), date.fromordinal(row.session_day)), max_dd)
+            continue
         if row.session_day < decision_day:
             continue
         elapsed = row.session_day - decision_day + 1
@@ -136,6 +173,14 @@ def evaluate_quality(
         raise ValueError("horizon_days and data_end_day must be positive")
     rows = tuple(trade_paths)
     _validate_trade_paths(rows)
+    for row in rows:
+        if isinstance(row, TimedTradePath):
+            days = row.point_session_days
+            if len(days) != len(row.path_points) or not days or any(type(day) is not int for day in days) \
+                    or type(row.entry_session_day) is not int or row.entry_session_day < 1 \
+                    or days[0] < row.entry_session_day or days[-1] != row.session_day \
+                    or any(a > b for a, b in zip(days, days[1:])):
+                raise ValueError('invalid timed equity path session alignment')
     if any(isinstance(day, bool) or not isinstance(day, int) for day in decision_session_ordinals):
         raise ValueError("decision session ordinals must be integers")
     starts = tuple(int(day) for day in decision_session_ordinals)
