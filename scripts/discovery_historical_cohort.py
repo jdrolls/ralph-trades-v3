@@ -17,6 +17,7 @@ import uuid
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 def _sha256(path: Path) -> str:
@@ -38,11 +39,13 @@ def _artifact_ids(files: list[Path]) -> tuple[set[str], int]:
     return ids, invalid
 
 
-def _evidence_lines(path: Path, cutoff: datetime) -> list[str]:
+def _evidence_lines(path: Path, cutoff: datetime, source_log_timezone: str | None = None) -> list[str]:
     if not path.exists():
         raise FileNotFoundError(path)
     output = []
-    pattern = re.compile(r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)")
+    # Keep the complete timestamp token: truncating offsets or fractional
+    # seconds can move a receipt across the known-at boundary.
+    pattern = re.compile(r"^\[?(\S+)")
     for line in path.read_text(errors="replace").splitlines():
         if "parquet_cache_hit" not in line and "Saved " not in line:
             continue
@@ -50,9 +53,16 @@ def _evidence_lines(path: Path, cutoff: datetime) -> list[str]:
         match = pattern.match(clean)
         if match is None:
             raise ValueError(f"source evidence line has no timestamp: {clean[:120]}")
-        stamp = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
+        try:
+            stamp = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"source evidence line has no timestamp: {clean[:120]}") from exc
         if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=timezone.utc)
+            if source_log_timezone is None:
+                raise ValueError(
+                    "naive source evidence timestamp requires --source-log-timezone"
+                )
+            stamp = stamp.replace(tzinfo=ZoneInfo(source_log_timezone))
         if stamp <= cutoff.astimezone(timezone.utc):
             output.append(clean.strip())
     return output
@@ -60,7 +70,7 @@ def _evidence_lines(path: Path, cutoff: datetime) -> list[str]:
 
 def _run_rows(host: str, cutoff: str, remote_psql: str) -> list[dict]:
     sql = (
-        "SET TRANSACTION READ ONLY;\n"
+        "BEGIN TRANSACTION READ ONLY;\n"
         "SELECT json_build_object("
         "'id',r.id,'run_timestamp',r.run_timestamp,'optimization_mode',r.optimization_mode,"
         "'strategy_type_id',r.strategy_type_id,'instrument_id',r.instrument_id,"
@@ -72,10 +82,11 @@ def _run_rows(host: str, cutoff: str, remote_psql: str) -> list[dict]:
         # an unscoped runs query.
         "WHERE r.optimization_mode IS NULL "
         "AND r.run_timestamp <= " + repr(cutoff) + "::timestamp "
-        "ORDER BY r.run_timestamp,r.id"
+        "ORDER BY r.run_timestamp,r.id;\n"
+        "COMMIT;\n"
     )
     command = [*shlex.split(remote_psql), "psql", "-h", "127.0.0.1", "-U", "ralph",
-               "-d", "ralph", "-X", "-q", "-At", "-f", "-"]
+               "-d", "ralph", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-f", "-"]
     remote = " ".join(shlex.quote(token) for token in command)
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote],
@@ -94,6 +105,8 @@ def main() -> int:
     parser.add_argument("--remote-psql", default=os.environ.get("RALPH_REMOTE_PSQL", ""),
                         help="Optional remote command prefix for authentication, supplied by environment")
     parser.add_argument("--source-log", type=Path, action="append", default=[])
+    parser.add_argument("--source-log-timezone",
+                        help="IANA timezone required for source logs with naive timestamps")
     args = parser.parse_args()
     cutoff = datetime.fromisoformat(args.known_at.replace("Z", "+00:00"))
     if cutoff.tzinfo is None:
@@ -120,7 +133,7 @@ def main() -> int:
     for log in args.source_log:
         if not log.exists():
             raise SystemExit(f"source evidence log is missing: {log}")
-        lines = _evidence_lines(log, cutoff)
+        lines = _evidence_lines(log, cutoff, args.source_log_timezone)
         source.append({"path": str(log), "sha256": _sha256(log), "evidence_lines": lines[:200]})
     manifest = {
         "schema": "historical-discovery-cohort/v1",
