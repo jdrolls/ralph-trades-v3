@@ -6,6 +6,31 @@ import { buildDiscoveryResponse, DISCOVERY_CONTRACT_VERSION, validateDiscoveryPu
 const router = new Hono();
 router.use('/api/discovery/shortlist', requireBearerAuth);
 
+export type DiscoveryReplayContext = { mode: 'pinned_snapshot' | 'current_discovery'; refreshed: false };
+
+/** Latest discovery is fail-closed once the publication or any qualified row is stale. */
+export function discoveryFreshnessError(
+  publication: DiscoveryPublication,
+  now: Date = new Date(),
+  pinned = false,
+): string | null {
+  if (pinned) return null;
+  const asOf = Date.parse(publication.as_of ?? '');
+  const threshold = Number((publication.policy?.thresholds as Record<string, unknown> | undefined)?.max_source_age_days);
+  if (!Number.isFinite(asOf) || !Number.isFinite(threshold) || threshold < 0) return 'invalid_freshness_contract';
+  const publicationAge = (now.getTime() - asOf) / 86_400_000;
+  if (publicationAge < 0 || publicationAge > threshold) return 'publication_age_exceeded';
+  const candidates = publication.items ?? publication.candidates ?? [];
+  const qualified = candidates.filter((candidate) => candidate.research?.recommendation_eligible === true && candidate.research?.status === 'qualified');
+  // source_age_days was measured at publication time; preserve the whole pinned
+  // ordering by expiring the publication at the earliest qualified candidate.
+  if (qualified.some((candidate) => {
+    const stored = candidate.research?.source_age_days;
+    return typeof stored !== 'number' || !Number.isFinite(stored) || stored < 0 || publicationAge + stored > threshold;
+  })) return 'qualified_candidate_age_exceeded';
+  return null;
+}
+
 function bounded(value: string | undefined, fallback: number, max: number): number | null {
   if (value === undefined) return fallback;
   if (!/^\d+$/.test(value)) return null;
@@ -44,6 +69,8 @@ router.get('/api/discovery/shortlist', async (c) => {
     const row = rows[0] as { publication_id: string; payload: DiscoveryPublication };
     const validationError = validateDiscoveryPublication(row.payload, row.publication_id);
     if (validationError) return c.json({ error: 'invalid_discovery_publication', reason: validationError, contract_version: DISCOVERY_CONTRACT_VERSION }, 503);
+    const freshnessError = discoveryFreshnessError(row.payload, new Date(), !requestedId);
+    if (freshnessError) return c.json({ error: 'discovery_publication_stale', reason: freshnessError, as_of: row.payload.as_of, contract_version: DISCOVERY_CONTRACT_VERSION }, 503);
     let publication = row.payload;
     const goal = c.req.query('goal');
     const product = c.req.query('product');
@@ -80,7 +107,7 @@ router.get('/api/discovery/shortlist', async (c) => {
       ? 'unknown' as const
       : candidateSizes.every((size) => size === requestedSize) ? 'compatible' as const : 'incompatible' as const;
     const supplied = accountSize !== undefined || evaluationFee !== undefined || activationFee !== undefined;
-    return c.json({ ...response, economic_overlay: {
+    return c.json({ ...response, replay_context: { mode: requestedId ? 'pinned_snapshot' : 'current_discovery', refreshed: false }, economic_overlay: {
       status: supplied ? 'supplied' : 'unknown',
       account_size: requestedSize,
       compatibility,
