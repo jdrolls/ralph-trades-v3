@@ -86,3 +86,21 @@ timestamp. It changes repeated source preparation only. The pre-cache partial
 run is retained, and every overlapping result will be compared with the final
 run before interpreting it. Run limits, worker count, HTF configuration, and
 runner hash are recorded with the final report.
+
+## API population fields
+
+Publication population counts describe the immutable source inventory, before
+request selectors. Filtering never rewrites that provenance.
+
+| Field | Meaning |
+| --- | --- |
+| `population.inventory_count` | All captured inventory rows before evidence exclusions |
+| `population.candidate_count` | Published candidates before request filters |
+| `population.excluded_count` | Source inventory excluded before publication |
+| `population.filtered_candidate_count` | Published candidates matching supplied selectors; present when filters apply |
+| `pagination.total` | Qualified shortlist population after filters, before page slicing |
+| `research_pagination.total` | Matching research-only population, before research page slicing |
+
+A client must not label the immutable `candidate_count` as the count matching
+a filtered request. Product and plan selectors use exact published catalog
+values; unmatched selectors produce no matching candidates, not fuzzy matching.

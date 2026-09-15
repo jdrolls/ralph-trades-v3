@@ -225,3 +225,19 @@ copy existed. They do not by themselves establish candidate availability,
 complete intraday bars, policy calibration, or a no-lookahead holdout. Any
 August experiment must freeze the calibrated policy before inspecting its
 outcomes and retain the source manifest, receipt, and session-gap accounting.
+
+### August frame reconstruction correction
+
+Root verification subsequently found that the 949,140-row prepared frame
+retained 12,812 duplicate timestamps from overlapping daily exports. That
+frame and its manifest are superseded and must not be replayed. The 84 source
+file records and their independently rechecked remote ctime/mtime/hashes
+remain valid. Reconstructing the frame with prefix ownership and explicit
+latest-mtime overlap resolution produces 936,328 unique ordered rows.
+
+The corrected frame is `august-nq-sources/NQ-known-aug1-corrected.parquet`,
+SHA-256 `91abf1d4ad14482186d5a3b0aab8f8a9343ddf5bf24b40f36566c35badeb482b`.
+Its manifest is `august-nq-sources/manifest-corrected.json`, SHA-256
+`20b7548d26a999f6cc04a546ad57d39c55000f54bbd759dd8da2ca4afbe7ec7e`.
+The original artifacts are retained as superseded evidence. No strategy
+outcomes were inspected to make this correction.

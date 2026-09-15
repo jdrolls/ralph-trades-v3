@@ -13,12 +13,14 @@ on Jarvis.
 Verification completed during implementation:
 
 - Full API suite at the current implementation: 547 passed.
-- Dora consumer suite after bare/concise entry-point corrections: 71 tests /
-  308 assertions passed. Those later corrections require a separate GLM delta review.
+- Dora consumer suite after bare/concise entry-point corrections: 73 tests /
+  315 assertions passed. Those later corrections require a separate GLM delta review.
 - Dashboard production build passed.
 - Source-coverage and runner regression suite: 12 passed.
-- Higher-timeframe replay integration: 2 passed.
-- All eight required Ralph checks passed at `d881d6a6`; recheck the final head.
+- Runner/cache, native and higher-timeframe execution/slippage checks: 44 passed.
+  Five legacy HTF fixture failures reproduced on unchanged main and were
+  corrected to assert the existing timezone-aware UTC timestamp contract.
+- All eight required Ralph checks passed at `e081ca00`; recheck the final head.
 - Two older synthetic refresh-fixture failures reproduce on unchanged main;
   they are not reported as passing.
 
