@@ -1,0 +1,173 @@
+"""Fee-independent evaluation suitability evidence."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+import math
+from typing import Sequence
+
+from src.core.pa_lifecycle import TradePath
+from src.core.pa_lifecycle import _validate_trade_paths
+from src.utils.trading_calendar import count_trading_days
+
+
+@dataclass(frozen=True)
+class EvaluationStart:
+    decision_day: int
+    status: str
+    reason: str
+    pass_duration_calendar_days: int | None
+    pass_duration_trading_sessions: int | None
+    max_drawdown: float
+
+
+@dataclass(frozen=True)
+class DeadlineProbability:
+    deadline_trading_sessions: int
+    observed_count: int
+    passed_count: int
+    censored_count: int
+    lower_bound: float
+    upper_bound: float
+
+
+@dataclass(frozen=True)
+class EvaluationQuality:
+    starts: tuple[EvaluationStart, ...]
+    complete_count: int
+    censored_count: int
+    pass_count: int
+    failure_count: int
+    expired_count: int
+    deadlines: tuple[DeadlineProbability, ...]
+    nonoverlapping_block_count: int
+    block_horizon_days: int
+
+
+def _validate_config(config) -> None:
+    for name in ("account_size", "trailing_drawdown", "profit_target"):
+        if not hasattr(config, name):
+            raise ValueError(f"evaluation config missing {name}")
+    if config.drawdown_type not in {"intraday", "eod"}:
+        raise ValueError("drawdown_type must be intraday or eod")
+    for name in ("account_size", "trailing_drawdown", "profit_target"):
+        value = getattr(config, name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"evaluation config {name} must be finite numeric")
+
+
+def _replay_start(rows: Sequence[TradePath], start: int, config, decision_day: int,
+                  horizon_days: int) -> EvaluationStart:
+    balance = float(config.account_size)
+    peak = balance
+    floor = balance - float(config.trailing_drawdown)
+    max_dd = 0.0
+    current_session = decision_day
+    day_pnl = 0.0
+    paused = False
+    for row in rows[start:]:
+        if row.session_day < decision_day:
+            continue
+        elapsed = row.session_day - decision_day + 1
+        if elapsed > horizon_days:
+            break
+        if row.session_day != current_session:
+            if config.drawdown_type == "eod" and balance > peak:
+                peak = balance
+                floor = max(floor, peak - float(config.trailing_drawdown))
+            current_session, day_pnl, paused = row.session_day, 0.0, False
+        if paused:
+            continue
+        for point in row.path_points:
+            equity = balance + float(point)
+            max_dd = max(max_dd, peak - equity)
+            if equity <= floor:
+                return EvaluationStart(decision_day, "failed", "drawdown", None, None, max_dd)
+            if config.drawdown_type == "intraday" and equity > peak:
+                peak = equity
+                floor = max(floor, peak - float(config.trailing_drawdown))
+            if config.drawdown_type == "eod" and getattr(config, "daily_loss_limit", 0) > 0 \
+                    and day_pnl + point <= -float(config.daily_loss_limit):
+                balance += float(point)
+                day_pnl += float(point)
+                paused = True
+                break
+        else:
+            balance += float(row.terminal_profit)
+            day_pnl += float(row.terminal_profit)
+            if balance <= floor:
+                return EvaluationStart(decision_day, "failed", "drawdown", None, None, max_dd)
+            if balance - float(config.account_size) >= float(config.profit_target):
+                calendar_days = elapsed
+                trading_sessions = count_trading_days(date.fromordinal(decision_day), date.fromordinal(row.session_day))
+                return EvaluationStart(decision_day, "passed", "target_reached", calendar_days,
+                                       trading_sessions, max_dd)
+    return EvaluationStart(decision_day, "expired", "evaluation_expired", None, None, max_dd)
+
+
+def _block_count(decision_days: Sequence[int], horizon_days: int) -> int:
+    count, last = 0, None
+    for day in sorted(set(int(value) for value in decision_days)):
+        if last is None or day - last >= horizon_days:
+            count, last = count + 1, day
+    return count
+
+
+def evaluate_quality(
+    trade_paths: Sequence[TradePath],
+    decision_session_ordinals: Sequence[int],
+    config,
+    *,
+    data_end_day: int,
+    horizon_days: int = 30,
+    deadlines: Sequence[int] = (3, 5, 10),
+) -> EvaluationQuality:
+    """Replay explicit decision days and retain right-censored starts.
+
+    Censored starts remain in deadline denominators.  Each deadline therefore
+    reports conservative lower/upper bounds rather than pretending censoring is
+    failure or success.  Decision days are never inferred from first trades.
+    """
+    _validate_config(config)
+    if horizon_days <= 0 or data_end_day < 1:
+        raise ValueError("horizon_days and data_end_day must be positive")
+    rows = tuple(trade_paths)
+    _validate_trade_paths(rows)
+    if any(isinstance(day, bool) or not isinstance(day, int) for day in decision_session_ordinals):
+        raise ValueError("decision session ordinals must be integers")
+    starts = tuple(int(day) for day in decision_session_ordinals)
+    if any(day < 1 or day > data_end_day for day in starts):
+        raise ValueError("decision session ordinals must be positive")
+    if len(set(starts)) != len(starts):
+        raise ValueError("decision session ordinals must be unique")
+    results = []
+    for decision_day in starts:
+        first = next((i for i, row in enumerate(rows) if row.session_day >= decision_day), None)
+        available_days = min(horizon_days, data_end_day - decision_day + 1)
+        item = (_replay_start(rows, first, config, decision_day, available_days)
+                if first is not None else EvaluationStart(decision_day, "expired", "no_trades_observed", None, None, 0.0))
+        # A prefix that reaches a terminal outcome is observed even when the
+        # later part of the requested horizon is unavailable.
+        if available_days < horizon_days and item.status == "expired":
+            item = EvaluationStart(decision_day, "censored", "source_cutoff", None, None, item.max_drawdown)
+        results.append(item)
+    complete = [item for item in results if item.status != "censored"]
+    deadline_results = []
+    total = len(results)
+    for deadline in deadlines:
+        if deadline <= 0:
+            raise ValueError("deadlines must be positive")
+        passed = sum(item.status == "passed" and item.pass_duration_trading_sessions is not None
+                     and item.pass_duration_trading_sessions <= deadline for item in results)
+        unknown = sum(item.status == "censored" and
+                      count_trading_days(date.fromordinal(item.decision_day),
+                                         date.fromordinal(min(data_end_day, item.decision_day + horizon_days - 1))) < deadline
+                      for item in results)
+        observed = total - unknown
+        deadline_results.append(DeadlineProbability(int(deadline), observed, passed, unknown,
+            passed / total if total else 0.0, (passed + unknown) / total if total else 0.0))
+    complete_starts = [item.decision_day for item in complete]
+    return EvaluationQuality(tuple(results), len(complete), total - len(complete),
+        sum(item.status == "passed" for item in complete), sum(item.status == "failed" for item in complete),
+        sum(item.status == "expired" for item in complete), tuple(deadline_results),
+        _block_count(complete_starts, horizon_days), horizon_days)
