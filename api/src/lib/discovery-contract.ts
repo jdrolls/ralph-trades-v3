@@ -46,7 +46,9 @@ function policyNumber(publication: DiscoveryPublication, key: string): number | 
 }
 
 function recommendationEligible(publication: DiscoveryPublication, candidate: DiscoveryCandidate): boolean {
-  if (publication.policy?.validation_status !== 'validated') return false;
+  if (publication.policy?.validation_status !== 'validated'
+    || typeof publication.policy.validation_report_hash !== 'string'
+    || !/^[a-f0-9]{64}$/.test(publication.policy.validation_report_hash)) return false;
   const research = candidate.research;
   const recent = (research.recent ?? {}) as Record<string, unknown>;
   const forward = (research.forward ?? {}) as Record<string, unknown>;
@@ -142,6 +144,9 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
   if (!publication.as_of || Number.isNaN(Date.parse(publication.as_of)) || !publication.source?.snapshot_id || typeof publication.source?.snapshot_hash !== 'string' || !/^[a-f0-9]{64}$/.test(publication.source.snapshot_hash) || !publication.source?.revision) return 'incomplete_source_identity';
   if (!['validated', 'requires_historical_validation'].includes(String(publication.policy?.validation_status))) return 'invalid_policy_validation_status';
   if (publication.policy?.version !== DISCOVERY_POLICY_VERSION) return 'policy_version_mismatch';
+  if (publication.policy.validation_status === 'validated'
+    && (typeof publication.policy.validation_report_hash !== 'string'
+      || !/^[a-f0-9]{64}$/.test(publication.policy.validation_report_hash))) return 'validation_report_hash_missing_or_invalid';
   const thresholds = publication.policy.thresholds;
   if (!thresholds || typeof thresholds !== 'object' || Array.isArray(thresholds)) return 'policy_thresholds_missing';
   for (const key of ['min_recent_trades', 'max_source_age_days', 'max_failure_probability', 'max_drawdown', 'min_blocks']) {

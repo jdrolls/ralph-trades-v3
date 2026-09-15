@@ -104,7 +104,7 @@ describe('pinned discovery evidence projection', () => {
   test('keeps publisher metrics distinct, labeled, and conditional', () => {
     const evidence = buildDiscoveryDecisionEvidence({ publication_id: 'pub-1', payload: {
       contract_version: 'discovery-evidence/v1', publication_id: 'pub-1', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 'snap-1', snapshot_hash: 'a'.repeat(64), revision: 'r1' },
-      policy: { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } },
+      policy: { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', validation_report_hash: 'b'.repeat(64), thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } },
       items: [{ winner_id: winner.id, product: {}, execution: {}, economic: {}, research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', window_start: '2026-08-01', window_end: '2026-09-01', strength: 13.355556, net_profit: -5.083333, max_drawdown: 10, trades: 20 }, forward: { pass_probability_5_sessions: 0.42, failure_probability: 0.3, blocks: 1 } } }],
     } }, winner.id);
     expect(evidence?.metrics.recent_strength).toMatchObject({ value: 13.355556, source_path: 'research.recent.strength', window: '2026-08-01 to 2026-09-01' });
@@ -114,7 +114,7 @@ describe('pinned discovery evidence projection', () => {
     expect(evidence?.policy.validation_status).toBe('validated');
   });
   test('fails closed when publication policy is invalid', () => {
-    const evidence = buildDiscoveryDecisionEvidence({ publication_id: 'pub-1', contract_version: 'discovery-evidence/v1', policy: { version: 'wrong', validation_status: 'validated', thresholds: {} }, items: [{ winner_id: winner.id, research: {}, product: {}, execution: {}, economic: {} }] }, winner.id);
+    const evidence = buildDiscoveryDecisionEvidence({ publication_id: 'pub-1', contract_version: 'discovery-evidence/v1', policy: { version: 'wrong', validation_status: 'validated', validation_report_hash: 'b'.repeat(64), thresholds: {} }, items: [{ winner_id: winner.id, research: {}, product: {}, execution: {}, economic: {} }] }, winner.id);
     expect(evidence?.conditionality.recommendation_eligible).toBe(false);
   });
 });

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { buildDiscoveryResponse, rankDiscoveryCandidates, validateDiscoveryPublication } from './discovery-contract';
 
-const policy = { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
+const policy = { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', validation_report_hash: 'b'.repeat(64), thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
 
 const candidate = (id: string, strength: number | null, pass: number | null, diversity_key = id) => ({
   candidate_id: id, diversity_key, strategy: { instrument: "NQ", session: "GLOBEX" }, product: { goal: "evaluation", product: "evaluation" },
@@ -105,4 +105,19 @@ test('zero observed total passes cannot receive an evaluation endorsement', () =
   const noPass = candidate('no-pass', 90, 0);
   noPass.research.forward.total_pass_probability = 0;
   expect(rankDiscoveryCandidates({ policy, items: [noPass] })).toEqual([]);
+});
+
+
+test('validated policies require a report hash at both validation and ranking boundaries', () => {
+  const publication = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy, population: { candidate_count: 1 }, items: [candidate('a', 80, 0.8)] };
+  for (const validation_report_hash of [undefined, null, '', 'not-a-hash', 'b'.repeat(63), 42]) {
+    const invalid = { ...publication, policy: { ...policy, validation_report_hash } };
+    expect(validateDiscoveryPublication(invalid, 'pub')).toBe('validation_report_hash_missing_or_invalid');
+    expect(rankDiscoveryCandidates(invalid)).toEqual([]);
+  }
+  expect(validateDiscoveryPublication(publication, 'pub')).toBeNull();
+  expect(rankDiscoveryCandidates(publication)).toHaveLength(1);
+  const researchOnly = { ...publication, policy: { ...policy, validation_status: 'requires_historical_validation', validation_report_hash: null } };
+  expect(validateDiscoveryPublication(researchOnly, 'pub')).toBeNull();
+  expect(rankDiscoveryCandidates(researchOnly)).toEqual([]);
 });
