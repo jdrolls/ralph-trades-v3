@@ -42,7 +42,7 @@ def item(*, starts=None, dist=None, mean=None, winner_id="w1"):
     starts = starts or [attempt()]
     dist = dist or [100.0]
     return {
-        "winner_id": winner_id, "winner_mode": "eval", "horizon_days": 30,
+        "source_commit": "rev", "winner_id": winner_id, "winner_mode": "eval", "horizon_days": 30,
         "fee_context": asdict(Context()), "data_start_timestamp": "2026-01-01T00:00:00Z",
         "data_end_timestamp": "2026-01-30T00:00:00Z", "source_snapshot_hash": "source",
         "parameters": {"sl_ticks": 4}, "parameter_hash": "param", "strategy_contracts": 1.0,
@@ -104,6 +104,20 @@ def test_prepare_pins_full_inventory_and_manifest_digest():
     prepared = store.prepare_publication(report, context, "rev")
     assert len(prepared["manifest"]) == 2
     assert prepared["snapshot_hash"] == store.digest(report)
+    assert "lifecycle_starts" not in __import__("json").loads(prepared["rows"][0]["lifecycle_result"])
+    assert __import__("json").loads(prepared["rows"][0]["lifecycle_starts"]) == replay["lifecycle_starts"]
     assert {entry["status"] for entry in prepared["manifest"]} == {"evaluated", "excluded"}
     with pytest.raises(ValueError, match="exactly once"):
         store.prepare_publication({**report, "inventory_count": 1}, context, "rev")
+
+
+def test_rejects_mixed_source_revisions_and_negative_costs():
+    context = Context()
+    replay = item()
+    report = {"source_revision": "rev", "purchase_context": asdict(context), "replays": [replay],
+              "excluded": [], "inventory_count": 1}
+    replay["source_commit"] = "different"
+    with pytest.raises(ValueError, match="individual replay"):
+        store.prepare_publication(report, context, "rev")
+    with pytest.raises(ValueError, match="nonnegative"):
+        store.cash_columns(item(starts=[attempt(net=110, trader=100, fee=-10)], dist=[110]))

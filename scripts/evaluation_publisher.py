@@ -196,6 +196,24 @@ def _utc_timestamp(value):
     return pd.to_datetime(value, utc=True).isoformat()
 
 
+def _cash_attempt(attempt):
+    """Retain cash audit events without repeating every historical trade event.
+
+    The source hash, parameters and execution contract reconstruct the trade
+    replay. Cash publication needs costs, withdrawals and receipts, not a second
+    copy of every trade's path in every overlapping start.
+    """
+    value = _jsonable(asdict(attempt))
+    value['ledger'] = [event for event in value['ledger']
+                       if event['kind'].startswith('cost_') or any(event[key] != 0
+                           for key in ('gross_withdrawal', 'trader_cash_delta',
+                                       'transfer_cost_delta', 'prop_cost_delta'))]
+    if value['lifecycle'] is not None:
+        value['lifecycle'] = {key: entry for key, entry in value['lifecycle'].items()
+                              if key not in {'ledger', 'starting_state', 'ending_state'}}
+    return value
+
+
 def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[str, Any]:
     pairs = [(FIRM, 50000)]
     row = (winner["strategy_type_id"], winner["instrument_id"], winner["parameters"],
@@ -241,7 +259,7 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
         failure_probability=sum(not a.evaluation_passed or bool(a.lifecycle and a.lifecycle.terminal_outcome == "failure") for a in complete) / len(complete),
         time_to_first_receipt_days=receipt_times, observation_unit="calendar_days",
     )
-    result["lifecycle_starts"] = [None if item is None else _jsonable(asdict(item)) for item in batch.attempts]
+    result["lifecycle_starts"] = [_cash_attempt(item) for item in complete]
     result["recent_censored_count"] = censored_count
     result["fee_context"] = _jsonable(asdict(context))
     result.update({"winner_id": winner["winner_id"], "run_id": winner["run_id"],

@@ -133,6 +133,8 @@ def prepare_publication(report: Mapping[str, Any], context, revision: str) -> di
     manifest = []
     rows = []
     for item in replays:
+        if item.get("source_commit") != revision:
+            raise ValueError("individual replay source commit does not match publisher code")
         cutoff = timestamp(item["data_end_timestamp"])
         start = timestamp(item["data_start_timestamp"])
         if start > cutoff or cutoff > datetime.now(timezone.utc):
@@ -157,7 +159,7 @@ def prepare_publication(report: Mapping[str, Any], context, revision: str) -> di
                    data_as_of=cutoff, integrity_status="valid", source_completeness=1,
                    objective_identity=EVALUATION_OBJECTIVE, optimization_mode=item["winner_mode"],
                    **cash_columns(item))
-        row.update(lifecycle_result=canonical_json(item),
+        row.update(lifecycle_result=canonical_json({key: value for key, value in item.items() if key != "lifecycle_starts"}),
                    lifecycle_starts=canonical_json(item["lifecycle_starts"]),
                    provenance=canonical_json(dict(economic_context=context.economic_context,
                        platform=context.platform, fee_context=asdict(context),
