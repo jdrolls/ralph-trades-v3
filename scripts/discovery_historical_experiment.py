@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import multiprocessing
+from collections import OrderedDict
 from pathlib import Path
 import subprocess
 import sys
@@ -46,6 +47,40 @@ STABLE_STRATEGIES = {'bb_fade', 'bb_squeeze', 'donchian', 'grid_scalp', 'keltner
     'micro_scalp', 'mr', 'orb', 'rsi_bounce', 'stoch_pop', 'trend', 'va', 'vwap_bands'}
 
 _WORKER_FRAMES = None
+_SESSION_SET_CACHE = OrderedDict()
+_SESSION_SET_CACHE_MAX = 128
+
+
+def _cached_session_set(index, calendar_id):
+    """Return session ordinals without retaining the source index/array.
+
+    Historical replay calls this for the same immutable frame repeatedly.  The
+    key hashes the complete normalized UTC index, so equal endpoints with a
+    different interior (or DST representation) cannot collide.  Only the
+    small immutable ordinal set is retained, with a bounded LRU.
+    """
+    normalized = pd.DatetimeIndex(index)
+    if normalized.tz is None:
+        normalized = normalized.tz_localize('UTC')
+    else:
+        normalized = normalized.tz_convert('UTC')
+    normalized = normalized.as_unit('ns')
+    key = (calendar_id, len(normalized), hashlib.sha256(normalized.asi8.tobytes()).digest())
+    cached = _SESSION_SET_CACHE.get(key)
+    if cached is not None:
+        _SESSION_SET_CACHE.move_to_end(key)
+        return cached
+    result = frozenset(int(value) for value in trading_session_ordinals(normalized, calendar_id))
+    _SESSION_SET_CACHE[key] = result
+    _SESSION_SET_CACHE.move_to_end(key)
+    while len(_SESSION_SET_CACHE) > _SESSION_SET_CACHE_MAX:
+        _SESSION_SET_CACHE.popitem(last=False)
+    return result
+
+
+def _clear_session_set_cache():
+    """Test hook; replay workers otherwise retain their bounded local cache."""
+    _SESSION_SET_CACHE.clear()
 
 
 def file_hash(path):
@@ -225,7 +260,7 @@ def prior_features(row, frame, decision):
     if not decisions:
         raise ValueError('no_prior_market_sessions')
     last = decisions[-1]
-    observed = set(trading_session_ordinals(frame.index, config.session_calendar_id))
+    observed = _cached_session_set(frame.index, config.session_calendar_id)
     missing = [date.fromordinal(day).isoformat() for day in decisions if day not in observed]
     if missing: raise ValueError('missing_prior_market_sessions:' + ','.join(missing))
     paths, config = replay(row, frame, trade_start=trading_start)
@@ -246,13 +281,13 @@ def outcome(row, known_frame, future_frame, decision):
     start = pd.Timestamp(decision, tz='UTC')
     final_day = decision + timedelta(days=29)
     # Do not allow later source files to replace any historical feature bars.
+    calendar = purchased_apex_50k_contracts(float(row['parameters'].get('contract_size', 1)), platform='tradovate')[0].session_calendar_id
     past = known_frame.loc[known_frame.index < start]
     future = future_frame.loc[future_frame.index >= start]
+    future_ordinals = trading_session_ordinals(future.index, calendar)
+    future = future.loc[future_ordinals <= final_day.toordinal()]
     frame = pd.concat([past, future]).sort_index()
-    calendar = purchased_apex_50k_contracts(float(row['parameters'].get('contract_size', 1)), platform='tradovate')[0].session_calendar_id
-    ordinals = trading_session_ordinals(frame.index, calendar)
-    frame = frame.loc[ordinals <= final_day.toordinal()]
-    observed_dates = set(trading_session_ordinals(future.index, calendar))
+    observed_dates = _cached_session_set(future.index, calendar)
     expected = get_trading_days(decision, final_day)
     missing = [d for d in expected if d.toordinal() not in observed_dates]
     if missing: raise ValueError('missing_outcome_market_sessions:' + ','.join(map(str, missing)))
@@ -303,6 +338,11 @@ def _candidate_job(payload):
 
 
 def run(args):
+    from src.config import get_settings
+    run_config = {'candidate_limit': args.limit, 'workers': args.workers,
+        'calibration_day': CALIBRATION_DAY.isoformat(), 'holdout_day': HOLDOUT_DAY.isoformat(),
+        'htf_entry_index_fix': get_settings().htf_entry_index_fix,
+        'runner_sha256': file_hash(Path(__file__))}
     manifest = json.loads(args.manifest.read_text())
     winner_cohort = None
     if args.winner_cohort:
@@ -351,6 +391,7 @@ def run(args):
     report.update({'contract_version': 'discovery-historical-experiment/v3',
         'manifest_hash': file_hash(args.manifest), 'historical_strategy_revision': HISTORICAL_REVISION,
         'source_manifest_hash': source_manifest_hash, 'symbols': list(symbols),
+        'run_config': run_config,
         'candidate_cohort_hash': file_hash(args.winner_cohort) if args.winner_cohort else None,
         'candidate_scope': 'original_discovery_filters_passed' if winner_cohort else 'all_archived_runs_diagnostic_only',
         'input_hashes': {symbol: {block: source_receipts[f'{symbol}:{block}']['sha256']

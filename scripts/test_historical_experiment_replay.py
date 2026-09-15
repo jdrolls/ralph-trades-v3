@@ -11,7 +11,7 @@ class FakeStrategy:
 
     def generate_signals(self, data, params):
         self.seen = data
-        index = data["5m"].index if "5m" in data else data["1m"].index
+        index = data.index if isinstance(data, pd.DataFrame) else data["5m"].index if "5m" in data else data["1m"].index
         return pd.DataFrame({"signal": [True] * len(index)}, index=index)
 
 
@@ -46,10 +46,14 @@ def test_replay_non_mtf_5m_aligns_to_1m_and_forwards_offset(monkeypatch):
     strategy = FakeStrategy(["1m"])
     _setup(monkeypatch, strategy)
     index = pd.date_range("2026-01-01", periods=15, freq="min", tz="UTC")
-    runner.replay(_row("5m"), _bars(index))
+    bars = _bars(index)
+    bars.loc[index[5], ["High", "Close"]] = 999.
+    runner.replay(_row("5m"), bars)
     frame, signals, kwargs = FakeBacktester.last_run
     assert isinstance(strategy.seen, dict)
     assert set(strategy.seen) == {"1m", "5m"}
+    assert strategy.seen["5m"].loc[index[5], "High"] == 1.
+    assert strategy.seen["5m"].loc[index[10], "High"] == 999.
     assert frame.index.equals(index)
     assert signals.index.equals(index)
     assert not signals.iloc[:5, 0].any()
@@ -66,4 +70,18 @@ def test_replay_trend_mtf_uses_declared_1m_15m_and_causal_alignment(monkeypatch)
     assert set(strategy.seen) == {"1m", "15m"}
     assert signals.index.equals(index)
     assert frame.index.equals(index)
+    assert kwargs["entry_offset_bars"] == 1
+
+
+def test_native_1m_replay_preserves_frame_signals_and_next_bar_offset(monkeypatch):
+    strategy = FakeStrategy(["1m"])
+    _setup(monkeypatch, strategy)
+    index = pd.date_range("2026-01-05T15:00Z", periods=20, freq="min")
+    bars = _bars(index)
+    runner.replay(_row("1m"), bars)
+    frame, signals, kwargs = FakeBacktester.last_run
+    pd.testing.assert_frame_equal(strategy.seen, bars)
+    pd.testing.assert_frame_equal(frame, bars)
+    assert signals.index.equals(index)
+    assert signals.iloc[:, 0].all()
     assert kwargs["entry_offset_bars"] == 1

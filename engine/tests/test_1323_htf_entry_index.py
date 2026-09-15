@@ -78,7 +78,7 @@ class TestEntryInstant:
         """offset=0 → fill at 13:35:00, the instant the HTF bucket closed."""
         trades = self._run(0)
         assert len(trades) == 1
-        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00")
+        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00", tz="UTC")
         # index 5 of the ramp
         assert trades.iloc[0]["EntryPrice"] == pytest.approx(105.0)
 
@@ -86,7 +86,7 @@ class TestEntryInstant:
         """offset=1 reproduces today's (defective, for HTF) behavior exactly."""
         trades = self._run(1)
         assert len(trades) == 1
-        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:36:00")
+        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:36:00", tz="UTC")
         assert trades.iloc[0]["EntryPrice"] == pytest.approx(106.0)
 
     def test_the_gap_between_the_two_is_exactly_one_minute(self):
@@ -119,7 +119,7 @@ class TestEntryBarExitIsEvaluated:
 
         assert len(trades) == 1
         t = trades.iloc[0]
-        assert t["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00")
+        assert t["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00", tz="UTC")
         assert t["ExitReason"] == "SL", (
             "entry-bar stop was not evaluated — the scan skipped the entry bar, "
             "which makes the backtest optimistic (#1323)"
@@ -146,7 +146,7 @@ class TestNativeOneMinuteUnchanged:
         sig = _signals(df.index, short_at=5)
         bt = VectorizedBacktester(CONFIG)
         trades = bt.run(df, sig, tp_ticks=400, sl_ticks=400, entry_offset_bars=0)
-        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00")
+        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00", tz="UTC")
 
 
 class TestBounds:
@@ -180,7 +180,7 @@ class TestLegacyBacktesterParity:
             df, sig, tp_ticks=400, sl_ticks=400, entry_offset_bars=0
         )
         assert len(trades) == 1
-        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00")
+        assert trades.iloc[0]["EntryTime"] == pd.Timestamp("2026-07-28 13:35:00", tz="UTC")
 
 
 class TestAlignSignalsToOneMinute:

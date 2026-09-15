@@ -76,3 +76,13 @@ This is a development extension after observed negative results, not a newly
 untouched confirmatory study. No July or August outcome may be used to choose
 thresholds. A zero qualifying calibration sample cannot validate a release.
 Raw outputs, source hashes, exclusions, and prior reports must be preserved.
+
+The supported-timeframe replay uses the existing canonical HTF entry alignment.
+Native 1m behavior retains the next-bar entry offset. The initial retained
+reports contain only native-1m parameter sets; added 5m/15m rows are newly
+computed evidence, not numerically comparable archived historical metrics.
+A bounded process-local session-coverage cache hashes every normalized UTC
+timestamp. It changes repeated source preparation only. The pre-cache partial
+run is retained, and every overlapping result will be compared with the final
+run before interpreting it. Run limits, worker count, HTF configuration, and
+runner hash are recorded with the final report.
