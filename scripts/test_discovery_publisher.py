@@ -1,11 +1,16 @@
 import pytest
+import hashlib
+import json
 from discovery_publisher import build_publication
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def capture():
-    return {"contract_version": "discovery-capture/v1", "source_revision": "abc123",
+    result = {"contract_version": "discovery-capture/v1", "source_revision": "abc123",
         "captured_at": "2026-09-15T00:00:00+00:00", "inventory_count": 1,
-        "inventory_hash": "a" * 64, "artifact_hash": "b" * 64, "excluded": [],
+        "inventory_hash": "a" * 64, "excluded": [],
         "candidates": [{"winner_id": "w1", "strategy_type": "orb", "instrument": "NQ",
             "session": "GLOBEX", "parameters": {}, "parameter_hash": "p", "sizing": 1,
             "rule_version": "r1", "source": {"dataset_hash": "d"}, "execution_contract": {},
@@ -13,6 +18,8 @@ def capture():
             "recent": {"status": "insufficient", "start_day": 10, "end_day": 20, "net_profit": 0, "max_drawdown": 0, "trades": 2},
             "quality": {"complete_count": 1, "failure_count": 1, "nonoverlapping_block_count": 1,
                 "deadlines": [{"deadline_trading_sessions": 5, "lower_bound": 0.0}]}}]}
+    result["artifact_hash"] = digest(result)
+    return result
 
 
 THRESHOLDS = {"min_recent_trades": 10, "max_source_age_days": 7,
@@ -38,5 +45,6 @@ def test_rejects_unreconciled_capture():
 def test_rejects_missing_deadline_evidence():
     raw = capture()
     raw["candidates"][0]["quality"]["deadlines"] = []
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
     with pytest.raises(ValueError, match="five-session"):
         build_publication(raw, THRESHOLDS)

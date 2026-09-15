@@ -105,6 +105,9 @@ def build_publication(capture: dict, thresholds: dict) -> dict:
         raise ValueError("capture inventory_hash must be sha256")
     if not isinstance(artifact_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact_hash):
         raise ValueError("capture artifact_hash must be sha256")
+    unsigned_capture = {key: value for key, value in capture.items() if key != "artifact_hash"}
+    if digest(unsigned_capture) != artifact_hash:
+        raise ValueError("capture artifact_hash does not match content")
     items = [map_candidate(required_mapping(item, "candidate")) for item in candidates]
     publication_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ralph:discovery:" + artifact_hash))
     return {"contract_version": CONTRACT, "publication_id": publication_id, "as_of": captured_at,
