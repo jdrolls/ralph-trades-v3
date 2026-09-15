@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 import pandas as pd
+import pytest
 import discovery_historical_experiment as experiment
 from src.core.apex_evaluation_product import purchased_apex_50k_contracts
 from src.core.pa_lifecycle import TradePath
@@ -69,3 +70,26 @@ def test_derived_nullable_session_flags_are_not_reused(tmp_path):
     loaded = experiment.load_frame(path)
     assert 'is_session_close' not in loaded
     assert session_close_mask(loaded).tolist() == [False, True]
+
+
+def test_source_manifest_attests_each_requested_symbol_and_hash(tmp_path):
+    import hashlib
+    import json
+    paths = {}
+    for symbol in ('ES', 'NQ'):
+        path = tmp_path / f'{symbol}.parquet'
+        frame = pd.DataFrame({'Open': [1.], 'High': [1.], 'Low': [1.], 'Close': [1.]},
+                             index=pd.to_datetime(['2026-01-01T00:00Z']))
+        frame.to_parquet(path)
+        paths[symbol] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'available': True}
+    payload = {'schema': 'historical-source-manifest/v1', 'symbols': {
+        symbol: {'available': True, 'calibration': spec, 'holdout': spec, 'outcomes': spec}
+        for symbol, spec in paths.items()}}
+    manifest = tmp_path / 'sources.json'
+    manifest.write_text(json.dumps(payload))
+    frames, digest = experiment.load_source_manifest(manifest, ('ES', 'NQ'))
+    assert set(frames) == {'ES', 'NQ'} and len(digest) == 64
+    payload['symbols']['ES']['available'] = False
+    manifest.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match='ES'):
+        experiment.load_source_manifest(manifest, ('ES', 'NQ'))

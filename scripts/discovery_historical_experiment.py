@@ -14,6 +14,7 @@ from dataclasses import asdict
 from datetime import date, timedelta
 import hashlib
 import json
+import re
 import multiprocessing
 from pathlib import Path
 import subprocess
@@ -63,16 +64,17 @@ def load_frame(path):
     return frame.drop(columns=['is_session_close'], errors='ignore')
 
 
-def candidate_universe(manifest, limit):
+def candidate_universe(manifest, limit, symbols=None):
     """Choose before observing any outcome; retain reasons for every omission."""
     groups = {}
     excluded = {}
     seen = set()
+    allowed_symbols = set(symbols or ('NQ', 'MNQ'))
     for row in sorted(manifest['runs'], key=lambda item: item['id']):
         strategy, symbol = row['strategy_type_id'], row['instrument_id'].split('.')[0]
         params = row.get('parameters')
         reason = None
-        if symbol not in {'NQ', 'MNQ'}: reason = 'outside_bounded_instrument_cohort'
+        if symbol not in allowed_symbols: reason = 'outside_bounded_instrument_cohort'
         elif strategy not in STABLE_STRATEGIES: reason = 'strategy_source_not_identical_at_decision'
         elif not isinstance(params, dict): reason = 'missing_parameters'
         elif params.get('base_timeframe', '1m') != '1m': reason = 'unsupported_timeframe'
@@ -98,6 +100,34 @@ def candidate_universe(manifest, limit):
         if ast.dump(ast.parse(previous)) != ast.dump(ast.parse((ROOT / path).read_bytes())):
             raise ValueError(f'strategy changed since historical decision: {strategy}')
     return selected, excluded
+
+
+def load_source_manifest(path: Path, symbols):
+    """Load only source files explicitly attested by a versioned manifest."""
+    payload = json.loads(path.read_text())
+    if payload.get('schema') != 'historical-source-manifest/v1':
+        raise ValueError('source manifest schema is unsupported')
+    entries = payload.get('symbols')
+    if not isinstance(entries, dict):
+        raise ValueError('source manifest symbols are required')
+    frames = {}
+    for symbol in symbols:
+        entry = entries.get(symbol)
+        if not isinstance(entry, dict) or entry.get('available') is not True:
+            raise ValueError(f'source manifest does not attest availability for {symbol}')
+        frames[symbol] = {}
+        for block in ('calibration', 'holdout', 'outcomes'):
+            spec = entry.get(block)
+            if not isinstance(spec, dict) or spec.get('available') is not True or not isinstance(spec.get('path'), str):
+                raise ValueError(f'source manifest {symbol}/{block} is incomplete')
+            source = Path(spec['path'])
+            if not source.is_file():
+                raise ValueError(f'attested source is absent: {symbol}/{block}')
+            expected_hash = spec.get('sha256')
+            if not isinstance(expected_hash, str) or not re.fullmatch(r'[a-f0-9]{64}', expected_hash) or file_hash(source) != expected_hash:
+                raise ValueError(f'attested source hash mismatch: {symbol}/{block}')
+            frames[symbol][block] = load_frame(source)
+    return frames, file_hash(path)
 
 
 def replay(row, frame, *, trade_start=None, timed=True):
@@ -239,15 +269,11 @@ def run(args):
         winner_cohort = json.loads(args.winner_cohort.read_text())
         available = {str(row['run_id']): row for row in winner_cohort['winners']}
         manifest = dict(manifest, runs=[row for row in manifest['runs'] if row['id'] in available])
-    candidates, exclusions = candidate_universe(manifest, args.limit)
-    archive = Path(manifest['archive_root']) / 'data/nt_exports/cache'
-    frames = {}
-    for symbol in ('NQ', 'MNQ'):
-        frames[symbol] = {
-            'calibration': load_frame(archive / f'{symbol}_stitched.parquet'),
-            'holdout': load_frame(args.sources / f'1930-{symbol}-known-july.parquet'),
-            'outcomes': load_frame(args.sources / f'1930-{symbol}-experiment.parquet'),
-        }
+    symbols = tuple(dict.fromkeys(s.strip().upper() for s in args.symbols.split(',') if s.strip()))
+    if not symbols:
+        raise ValueError('at least one symbol is required')
+    candidates, exclusions = candidate_universe(manifest, args.limit, symbols)
+    frames, source_manifest_hash = load_source_manifest(args.source_manifest, symbols)
     rows, failures = [], []
     payloads = list(enumerate(candidates))
     if args.workers == 1:
@@ -280,6 +306,7 @@ def run(args):
     report = compare(calibration, holdout) if calibration and holdout else {'status': 'insufficient_observations'}
     report.update({'contract_version': 'discovery-historical-experiment/v2',
         'manifest_hash': file_hash(args.manifest), 'historical_strategy_revision': HISTORICAL_REVISION,
+        'source_manifest_hash': source_manifest_hash, 'symbols': list(symbols),
         'candidate_cohort_hash': file_hash(args.winner_cohort) if args.winner_cohort else None,
         'candidate_scope': 'original_discovery_filters_passed' if winner_cohort else 'all_archived_runs_diagnostic_only',
         'input_hashes': {symbol: {'calibration': file_hash(archive / f'{symbol}_stitched.parquet'),
@@ -303,6 +330,8 @@ if __name__ == '__main__':
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--winner-cohort', type=Path)
     parser.add_argument('--sources', type=Path, default=Path('/tmp'))
+    parser.add_argument('--source-manifest', type=Path, required=True)
+    parser.add_argument('--symbols', default='NQ,MNQ')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--limit', type=int, default=50)
     parser.add_argument('--workers', type=int, default=1)
