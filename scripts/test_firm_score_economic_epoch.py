@@ -108,9 +108,11 @@ def test_supported_result_publishes_exact_append_only_epoch_and_evaluation(monke
     assert "FROM economic_model_epochs e" in combined_sql
     assert "INSERT INTO winner_economic_evaluations" in combined_sql
     assert "INSERT INTO economic_evaluation_attempts" in combined_sql
+    assert "data_as_of, evaluated_at, available_at," in combined_sql
     assert "UPDATE live_strategies" not in combined_sql
     assert "UPDATE prop_farm_accounts" not in combined_sql
     evaluation = db.calls[1][1]
+    assert evaluation["available_at"] == evaluation["evaluated_at"]
     assert evaluation["stage"] == "fresh_pa_conditional"
     assert evaluation["source_revision"] == "abc123"
     assert evaluation["data_start_at"] == "2026-01-01T00:00:00+00:00"
