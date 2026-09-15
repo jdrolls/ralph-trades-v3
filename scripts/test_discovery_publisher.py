@@ -44,6 +44,20 @@ def test_rejects_unreconciled_capture():
         build_publication(raw, THRESHOLDS)
 
 
+@pytest.mark.parametrize("mutate, message", [
+    (lambda raw: raw["candidates"].append(dict(raw["candidates"][0])), "duplicate candidate winner_id"),
+    (lambda raw: raw["excluded"].extend([{"winner_id": "excluded-1", "reasons": ["missing_data"]}] * 2), "duplicate excluded winner_id"),
+    (lambda raw: raw["excluded"].append({"winner_id": "w1", "reasons": ["missing_data"]}), "candidate/excluded winner_id overlap"),
+])
+def test_rejects_nonpartitioned_winner_population(mutate, message):
+    raw = capture()
+    mutate(raw)
+    raw["inventory_count"] = len(raw["candidates"]) + len(raw["excluded"])
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
+    with pytest.raises(ValueError, match=message):
+        build_publication(raw, THRESHOLDS)
+
+
 def test_rejects_missing_deadline_evidence():
     raw = capture()
     raw["candidates"][0]["quality"]["deadlines"] = []

@@ -45,6 +45,32 @@ def required_mapping(value, name: str) -> dict:
     return value
 
 
+def validate_population_identities(candidates: list, excluded: list) -> None:
+    """Fail closed when the capture's winner universe is not a partition.
+
+    ``discovery_capture`` classifies the same inventory domain on both sides of
+    the partition and records ``winner_id`` in each entry.  A duplicate or an
+    overlap would make the published denominator and exclusion reasons
+    ambiguous, even when the aggregate counts happen to add up.
+    """
+    def ids(rows: list, label: str) -> set[str]:
+        result: set[str] = set()
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or not isinstance(row.get("winner_id"), str) or not row["winner_id"]:
+                raise ValueError(f"{label}[{index}] winner_id is required")
+            winner_id = row["winner_id"]
+            if winner_id in result:
+                raise ValueError(f"duplicate {label} winner_id: {winner_id}")
+            result.add(winner_id)
+        return result
+
+    candidate_ids = ids(candidates, "candidate")
+    excluded_ids = ids(excluded, "excluded")
+    overlap = candidate_ids & excluded_ids
+    if overlap:
+        raise ValueError(f"candidate/excluded winner_id overlap: {sorted(overlap)[0]}")
+
+
 def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: bool = False) -> dict:
     winner_id = raw.get("winner_id")
     if not isinstance(winner_id, str) or not winner_id:
@@ -166,6 +192,7 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
     inventory_count = capture.get("inventory_count")
     if not isinstance(inventory_count, int) or inventory_count < 0 or len(candidates) + len(excluded) != inventory_count:
         raise ValueError("capture inventory reconciliation failed")
+    validate_population_identities(candidates, excluded)
     source_revision = capture.get("source_revision")
     captured_at = capture.get("captured_at")
     inventory_hash = capture.get("inventory_hash")
