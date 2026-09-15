@@ -301,6 +301,12 @@ export default function PropFarmPage() {
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <h1 className="text-2xl font-bold text-ralph-text">Prop Farm Portfolio</h1>
         <div className="flex items-center gap-2">
+          <a
+            href="/leaderboard?view=opportunities"
+            className="px-3 py-1.5 text-sm bg-ralph-bg border border-ralph-accent/50 text-ralph-accent rounded hover:bg-ralph-accent/10"
+          >
+            Next-account opportunities
+          </a>
           <button
             onClick={() => setShowPayoutModal(true)}
             className="px-3 py-1.5 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80"

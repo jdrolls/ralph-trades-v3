@@ -342,9 +342,19 @@ export default function ScalingPage() {
         </div>
       </div>
 
-      {/* Allocation optimizer */}
+      {/* Descriptive legacy scenario planner. Purchase advice lives in the canonical contract. */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-        <h2 className="text-lg font-semibold text-ralph-text">Allocation Optimizer</h2>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-ralph-text">Descriptive Cost/Speed Scenarios</h2>
+            <p className="text-ralph-muted text-xs mt-1">
+              Legacy what-if metric only: sorts by average evaluation days, then cost. It is not purchase advice and does not estimate net received cash.
+            </p>
+          </div>
+          <a href="/leaderboard?view=opportunities" className="rounded bg-ralph-accent px-3 py-2 text-sm font-medium text-white hover:bg-ralph-accent/80">
+            Open canonical Opportunities
+          </a>
+        </div>
         <p className="text-ralph-muted text-xs mt-1">
           Greedy: sort by avg_eval_days ASC then cost ASC, fit within budget,
           cap each firm at 5 picks.
@@ -367,7 +377,7 @@ export default function ScalingPage() {
             disabled={optimizing}
             className="px-4 py-2 bg-ralph-accent text-white rounded hover:bg-ralph-accent/80 disabled:opacity-50"
           >
-            {optimizing ? 'Optimizing…' : 'Recommend allocation'}
+            {optimizing ? 'Calculating…' : 'Compare cost/speed mix'}
           </button>
         </div>
 

@@ -1009,6 +1009,64 @@ Legacy candidate, best-firm, scaling, and provisional-bench endpoints remain
 available as analytics, but their response metadata sets
 `recommendation_allowed: false` and points here.
 
+### GET /api/opportunities/catalog
+
+Authenticated, read-only discovery of the exact immutable request identities
+currently available to `GET /api/opportunities`. Each `options` entry is
+grouped by firm, product, plan, account size, stage, horizon, currency, source
+snapshot ID/hash, and all economic/cost/fill/rule versions. It includes the
+server-computed `strategy_scope_fingerprint`, a safe `as_of` cutoff, source
+revision(s), and the latest publication/data timestamps. Pass those values
+unchanged to the canonical endpoint (and choose an evidence tier and
+`max_data_age_days`) so a client does not guess an identity or claim a scope
+that was not published.
+
+The catalog is ordered deterministically by latest publication time (newest
+first), then latest data cutoff and identity fields, and is restricted to the
+active economic model epoch. It only advertises product identities accepted by
+the canonical endpoint; malformed or contradictory source rows fail the whole
+catalog closed with `503`. A `409` response with
+`availability.status = "no_available_identities"` is an explicit unavailable
+state, not a healthy empty ranking. A source failure returns `503`.
+
+**Response (abbreviated):**
+```json
+{
+  "contract_version": "opportunity-contract/v1",
+  "ranking_policy_version": "net-received-cash/v1",
+  "strategy_scope_version": "published-strategy-session-sizing/v1",
+  "generated_at": "2026-09-14T20:00:00.000Z",
+  "availability": {
+    "healthy": true,
+    "status": "available",
+    "source_available": true,
+    "identity_count": 1
+  },
+  "options": [{
+    "firm": "apex",
+    "product": "performance-account",
+    "plan": "50k-eod-trailing",
+    "account_size": 50000,
+    "stage": "fresh_pa_conditional",
+    "horizon_days": 90,
+    "currency": "USD",
+    "snapshot_id": "firm-score-corrected-economics-v1:dataset-golden",
+    "snapshot_hash": "<sha256>",
+    "model_version": "firm-economic-evaluation-v1",
+    "cost_model_version": "transaction-costs-v2",
+    "fill_model_version": "bar-range-fill-v2",
+    "rule_version": "apex-eod-pa-25k-150k-verified-2026-09-14-v1",
+    "as_of": "2026-09-14T20:00:00.000Z",
+    "strategy_scope_fingerprint": "<sha256>",
+    "candidate_count": 3,
+    "source_revisions": ["revision-golden"],
+    "latest_available_at": "2026-09-14T01:01:00.000Z",
+    "latest_data_as_of": "2026-09-14T00:00:00.000Z",
+    "latest_evaluated_at": "2026-09-14T01:00:00.000Z"
+  }]
+}
+```
+
 ---
 
 ## Error Handling

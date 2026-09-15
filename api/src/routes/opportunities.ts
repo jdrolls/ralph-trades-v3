@@ -3,10 +3,12 @@ import { sql } from '../db';
 import { requireBearerAuth } from '../middleware/auth';
 import {
   EVIDENCE_TIERS,
+  OPPORTUNITY_CONTRACT_VERSION,
   OPPORTUNITY_POLICY_VERSION,
   OPPORTUNITY_STAGES,
   STRATEGY_SCOPE_VERSION,
   buildOpportunityResponse,
+  computeStrategyScopeFingerprint,
   decodeOpportunityCursor,
   type EvidenceTier,
   type OpportunityEvidenceRow,
@@ -16,6 +18,7 @@ import {
 
 const router = new Hono();
 router.use('/api/opportunities', requireBearerAuth);
+router.use('/api/opportunities/*', requireBearerAuth);
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 const SNAPSHOT_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}|\d+:\d+:(?:\d+(?:,\d+)*)?)$/;
@@ -32,6 +35,115 @@ const PRODUCT_IDENTITIES = new Set([
 ]);
 
 type ParseResult = { ok: true; value: OpportunityRequest } | { ok: false; error: string };
+
+type OpportunityCatalogRow = {
+  firm: string;
+  product: string;
+  plan: string;
+  account_size: number | string;
+  stage: OpportunityStage;
+  horizon_days: number | string;
+  currency: string;
+  source_snapshot_id: string;
+  source_snapshot_hash: string;
+  source_revisions: unknown;
+  model_version: string;
+  cost_model_version: string;
+  fill_model_version: string;
+  rule_version: string;
+  catalog_as_of: string | Date;
+  latest_available_at: string | Date;
+  latest_data_as_of: string | Date;
+  latest_evaluated_at: string | Date;
+  candidate_count: number | string;
+  scope_rows: unknown;
+};
+
+function catalogArray(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function catalogIso(value: unknown): string | null {
+  const date = new Date(value as string | Date);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
+  return sql.begin('read only isolation level repeatable read', async (tx) => {
+    const q = tx as unknown as typeof sql;
+    return await q`
+      WITH cutoff AS (
+        SELECT DATE_TRUNC('milliseconds', CURRENT_TIMESTAMP) AS as_of
+      ), catalog_evidence AS (
+        SELECT wee.firm, wee.product, wee.plan, wee.account_size,
+               wee.stage, wee.horizon_days, wee.currency,
+               wee.source_snapshot_id, wee.source_snapshot_hash,
+               wee.source_revision, wee.model_version,
+               wee.cost_model_version, wee.fill_model_version,
+               wee.rule_version, wee.evaluation_key, wee.winner_id,
+               wee.available_at, wee.data_as_of, wee.evaluated_at,
+               ROW_NUMBER() OVER (
+                 PARTITION BY wee.firm, wee.product, wee.plan,
+                   wee.account_size, wee.stage, wee.horizon_days,
+                   wee.currency, wee.source_snapshot_id,
+                   wee.source_snapshot_hash, wee.model_version,
+                   wee.cost_model_version, wee.fill_model_version,
+                   wee.rule_version, wee.winner_id
+                 ORDER BY wee.available_at DESC, wee.evaluated_at DESC, wee.id DESC
+               ) AS evidence_ordinal,
+               cutoff.as_of AS catalog_as_of
+        FROM winner_economic_evaluations wee
+        CROSS JOIN cutoff
+        JOIN economic_active_model_epoch eme ON eme.id = wee.epoch_id
+        JOIN winners w ON w.id = wee.winner_id
+        JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+        WHERE wee.available_at <= cutoff.as_of
+          AND wee.data_as_of <= cutoff.as_of
+          AND eme.effective_at <= cutoff.as_of
+          AND eme.data_as_of <= cutoff.as_of
+          AND eme.model_version = wee.model_version
+          AND eme.cost_model_version = wee.cost_model_version
+          AND eme.fill_model_version = wee.fill_model_version
+          AND eme.rule_version = wee.rule_version
+          AND eme.source_revision = wee.source_revision
+          AND eme.source_snapshot_id = wee.source_snapshot_id
+          AND eme.source_snapshot_hash = wee.source_snapshot_hash
+          AND w.created_at <= cutoff.as_of
+      )
+      SELECT firm, product, plan, account_size, stage, horizon_days, currency,
+             source_snapshot_id, source_snapshot_hash,
+             ARRAY_AGG(DISTINCT source_revision ORDER BY source_revision) AS source_revisions,
+             model_version, cost_model_version, fill_model_version, rule_version,
+             MAX(catalog_as_of) AS catalog_as_of,
+             MAX(available_at) AS latest_available_at,
+             MAX(data_as_of) AS latest_data_as_of,
+             MAX(evaluated_at) AS latest_evaluated_at,
+             COUNT(*) AS candidate_count,
+             JSONB_AGG(
+               JSONB_BUILD_OBJECT('evaluation_key', evaluation_key, 'winner_id', winner_id::text)
+               ORDER BY evaluation_key, winner_id
+             ) AS scope_rows
+      FROM catalog_evidence
+      WHERE evidence_ordinal = 1
+      GROUP BY firm, product, plan, account_size, stage, horizon_days, currency,
+               source_snapshot_id, source_snapshot_hash,
+               model_version, cost_model_version, fill_model_version, rule_version
+      ORDER BY latest_available_at DESC, latest_data_as_of DESC,
+               firm ASC, product ASC, plan ASC, account_size ASC,
+               stage ASC, horizon_days ASC, currency ASC,
+               source_snapshot_id ASC, source_snapshot_hash ASC,
+               model_version ASC, cost_model_version ASC,
+               fill_model_version ASC, rule_version ASC
+    ` as unknown as OpportunityCatalogRow[];
+  });
+}
 
 function required(query: Record<string, string>, key: string): string | null {
   const value = query[key];
@@ -315,6 +427,129 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
     ` as unknown as OpportunityEvidenceRow[];
   });
 }
+
+// GET /api/opportunities/catalog
+//
+// This is a discovery read model, not a second ranking policy. It advertises
+// only immutable identities that the canonical endpoint can actually accept,
+// including the exact strategy-scope fingerprint needed for the request.
+router.get('/api/opportunities/catalog', async (c) => {
+  try {
+    const rows = await readOpportunityCatalog();
+    const options = rows
+      .filter((row) => PRODUCT_IDENTITIES.has(
+        `${row.firm}|${row.product}|${row.plan}|${Number(row.account_size)}`,
+      ))
+      .map((row) => {
+        const scopeRows = catalogArray(row.scope_rows)
+          .filter((entry): entry is { evaluation_key: string; winner_id: string } => (
+            Boolean(entry)
+            && typeof entry === 'object'
+            && typeof (entry as Record<string, unknown>).evaluation_key === 'string'
+            && typeof (entry as Record<string, unknown>).winner_id === 'string'
+          ));
+        const candidateCount = Number(row.candidate_count);
+        if (!Number.isSafeInteger(candidateCount) || candidateCount < 1
+          || scopeRows.length !== candidateCount) {
+          throw new Error('Opportunity catalog scope rows are malformed or incomplete.');
+        }
+        const scopeFingerprint = computeStrategyScopeFingerprint(scopeRows as OpportunityEvidenceRow[]);
+        const asOf = catalogIso(row.catalog_as_of);
+        if (!asOf) throw new Error('Opportunity catalog cutoff is invalid.');
+        const option = {
+          firm: row.firm,
+          product: row.product,
+          plan: row.plan,
+          account_size: Number(row.account_size),
+          stage: row.stage,
+          horizon_days: Number(row.horizon_days),
+          currency: row.currency,
+          snapshot_id: row.source_snapshot_id,
+          snapshot_hash: row.source_snapshot_hash,
+          source_revisions: catalogArray(row.source_revisions).filter(
+            (revision): revision is string => typeof revision === 'string',
+          ),
+          model_version: row.model_version,
+          cost_model_version: row.cost_model_version,
+          fill_model_version: row.fill_model_version,
+          rule_version: row.rule_version,
+          as_of: asOf,
+          strategy_scope_fingerprint: scopeFingerprint,
+          candidate_count: candidateCount,
+          latest_available_at: catalogIso(row.latest_available_at),
+          latest_data_as_of: catalogIso(row.latest_data_as_of),
+          latest_evaluated_at: catalogIso(row.latest_evaluated_at),
+        };
+        const validated = parseOpportunityRequest({
+          as_of: option.as_of,
+          snapshot_id: option.snapshot_id,
+          snapshot_hash: option.snapshot_hash,
+          ranking_policy_version: OPPORTUNITY_POLICY_VERSION,
+          strategy_scope_version: STRATEGY_SCOPE_VERSION,
+          strategy_scope_fingerprint: option.strategy_scope_fingerprint,
+          firm: option.firm,
+          product: option.product,
+          plan: option.plan,
+          account_size: String(option.account_size),
+          stage: option.stage,
+          currency: option.currency,
+          horizon_days: String(option.horizon_days),
+          model_version: option.model_version,
+          cost_model_version: option.cost_model_version,
+          fill_model_version: option.fill_model_version,
+          rule_version: option.rule_version,
+          evidence_tier: 'all',
+          max_data_age_days: '7',
+          limit: '1',
+        }, new Date(asOf));
+        if (!validated.ok) throw new Error(`Opportunity catalog identity is invalid: ${validated.error}`);
+        return option;
+      })
+      // Keep the response deterministic even if a driver does not preserve
+      // the SQL ORDER BY when returning mocked or cached rows.
+      .sort((left, right) => {
+        const dateCompare = (a: string | null, b: string | null) =>
+          (b ? Date.parse(b) : Number.NEGATIVE_INFINITY)
+          - (a ? Date.parse(a) : Number.NEGATIVE_INFINITY);
+        return dateCompare(left.latest_available_at, right.latest_available_at)
+          || dateCompare(left.latest_data_as_of, right.latest_data_as_of)
+          || left.firm.localeCompare(right.firm)
+          || left.product.localeCompare(right.product)
+          || left.plan.localeCompare(right.plan)
+          || left.account_size - right.account_size
+          || left.stage.localeCompare(right.stage)
+          || left.horizon_days - right.horizon_days
+          || left.currency.localeCompare(right.currency)
+          || left.snapshot_id.localeCompare(right.snapshot_id)
+          || left.snapshot_hash.localeCompare(right.snapshot_hash)
+          || left.model_version.localeCompare(right.model_version)
+          || left.cost_model_version.localeCompare(right.cost_model_version)
+          || left.fill_model_version.localeCompare(right.fill_model_version)
+          || left.rule_version.localeCompare(right.rule_version);
+      });
+    const status = options.length ? 'available' : 'no_available_identities';
+    return c.json({
+      contract_version: OPPORTUNITY_CONTRACT_VERSION,
+      ranking_policy_version: OPPORTUNITY_POLICY_VERSION,
+      strategy_scope_version: STRATEGY_SCOPE_VERSION,
+      generated_at: options[0]?.as_of ?? new Date().toISOString(),
+      availability: {
+        healthy: options.length > 0,
+        status,
+        source_available: rows.length > 0,
+        identity_count: options.length,
+      },
+      options,
+    }, options.length ? 200 : 409);
+  } catch (error) {
+    console.error('Opportunity catalog query failed:', error);
+    return c.json({
+      error: 'opportunity_catalog_unavailable',
+      reason: 'The immutable opportunity identity source could not be read.',
+      contract_version: OPPORTUNITY_CONTRACT_VERSION,
+    }, 503);
+  }
+});
 
 router.get('/api/opportunities', async (c) => {
   const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
