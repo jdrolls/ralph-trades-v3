@@ -341,7 +341,12 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
                        _jsonable(replay["parameters"]), sort_keys=True,
                        separators=(",", ":")
                    ).encode()).hexdigest(),
-                   "best_session": winner.get("best_session"),
+                   # The corrected replay is full-session (Globex) and does not
+                   # apply the research-only session-grid annotation. Keep the
+                   # annotation for auditability, but publish the session that
+                   # was actually evaluated as the consumer-facing identity.
+                   "evaluated_session": "GLOBEX",
+                   "research_session_diagnostic": winner.get("best_session"),
                    "strategy_contracts": replay["strategy_contracts"],
                    "backtest_execution_contract": replay["backtest_execution_contract"],
                    "historical_run_provenance_available": bool(winner.get("dataset_hash") and winner.get("provenance")),

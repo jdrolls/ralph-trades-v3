@@ -146,6 +146,8 @@ def prepare_publication(report: Mapping[str, Any], context, revision: str) -> di
         params = item["parameters"]
         if not params or not item["parameter_hash"] or not item["strategy_contracts"]:
             raise ValueError("immutable strategy identity is incomplete")
+        if item.get("evaluated_session") != "GLOBEX":
+            raise ValueError("evaluation publication requires evaluated_session=GLOBEX")
         key = digest({"epoch": epoch_key, "winner_id": item["winner_id"]})
         row = dict(evaluation_key=key, winner_id=item["winner_id"], firm="apex",
                    product=EVALUATION_PRODUCT, plan=EVALUATION_PLAN,
@@ -164,7 +166,9 @@ def prepare_publication(report: Mapping[str, Any], context, revision: str) -> di
                    provenance=canonical_json(dict(economic_context=context.economic_context,
                        platform=context.platform, fee_context=asdict(context),
                        parameters=params, parameter_hash=item["parameter_hash"],
-                       best_session=item.get("best_session"), strategy_contracts=item["strategy_contracts"],
+                       evaluated_session=item["evaluated_session"],
+                       research_session_diagnostic=item.get("research_session_diagnostic"),
+                       strategy_contracts=item["strategy_contracts"],
                        execution_contract=item["backtest_execution_contract"],
                        dataset_provenance=item["dataset_provenance"],
                        replay_hash=item["source_snapshot_hash"],

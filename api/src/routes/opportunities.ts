@@ -597,7 +597,7 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
                   ELSE w.parameters END AS parameters,
              CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'parameter_hash'
                   ELSE r.parameter_hash END AS parameter_hash,
-             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'best_session'
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'evaluated_session'
                   ELSE w.best_session END AS best_session, w.winner_mode,
              w.created_at AT TIME ZONE 'UTC' AS winner_created_at,
              w.edge_status, w.edge_gate_version,
