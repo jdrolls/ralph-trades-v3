@@ -1,6 +1,8 @@
 import pytest
 import hashlib
 import json
+import subprocess
+import sys
 from discovery_publisher import build_publication
 
 def digest(value):
@@ -16,7 +18,7 @@ def capture():
             "rule_version": "r1", "source": {"dataset_hash": "d"}, "execution_contract": {},
             "historical_run_provenance_available": False,
             "recent": {"status": "insufficient", "start_day": 10, "end_day": 20, "net_profit": 0, "max_drawdown": 0, "trades": 2},
-            "quality": {"complete_count": 1, "failure_count": 1, "nonoverlapping_block_count": 1,
+            "quality": {"complete_count": 1, "censored_count": 0, "failure_count": 1, "pass_count": 0, "nonoverlapping_block_count": 1,
                 "deadlines": [{"deadline_trading_sessions": 5, "lower_bound": 0.0}]}}]}
     result["artifact_hash"] = digest(result)
     return result
@@ -48,3 +50,14 @@ def test_rejects_missing_deadline_evidence():
     raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
     with pytest.raises(ValueError, match="five-session"):
         build_publication(raw, THRESHOLDS)
+
+
+def test_cli_writes_reviewable_sql_without_database_access(tmp_path):
+    input_path = tmp_path / "capture.json"
+    output_path = tmp_path / "publication.json"
+    sql_path = tmp_path / "publication.sql"
+    input_path.write_text(json.dumps(capture()))
+    subprocess.run([sys.executable, "scripts/discovery_publisher.py", "--input", str(input_path), "--output", str(output_path), "--sql-output", str(sql_path), *sum(([f"--{key}", str(value)] for key, value in THRESHOLDS.items()), [])], check=True)
+    sql = sql_path.read_text()
+    assert "INSERT INTO public.discovery_evidence_publications" in sql
+    assert "requires_historical_validation" in sql
