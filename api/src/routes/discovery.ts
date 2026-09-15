@@ -69,7 +69,7 @@ router.get('/api/discovery/shortlist', async (c) => {
     const row = rows[0] as { publication_id: string; payload: DiscoveryPublication };
     const validationError = validateDiscoveryPublication(row.payload, row.publication_id);
     if (validationError) return c.json({ error: 'invalid_discovery_publication', reason: validationError, contract_version: DISCOVERY_CONTRACT_VERSION }, 503);
-    const freshnessError = discoveryFreshnessError(row.payload, new Date(), !requestedId);
+    const freshnessError = discoveryFreshnessError(row.payload, new Date(), Boolean(requestedId));
     if (freshnessError) return c.json({ error: 'discovery_publication_stale', reason: freshnessError, as_of: row.payload.as_of, contract_version: DISCOVERY_CONTRACT_VERSION }, 503);
     let publication = row.payload;
     const goal = c.req.query('goal');
