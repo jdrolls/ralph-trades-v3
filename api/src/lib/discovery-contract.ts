@@ -27,7 +27,7 @@ export type DiscoveryPublication = {
 };
 
 function numberOrNull(value: unknown): number | null {
-  if (value === null || value === undefined || value === '') return null;
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
@@ -41,6 +41,34 @@ function metric(candidate: DiscoveryCandidate, key: string): number | null {
   const recent = (research.recent ?? {}) as Record<string, unknown>;
   const forward = (research.forward ?? {}) as Record<string, unknown>;
   return numberOrNull(research[key] ?? recent[key] ?? forward[key]);
+}
+
+function policyNumber(publication: DiscoveryPublication, key: string): number | null {
+  return numberOrNull((publication.policy?.thresholds as Record<string, unknown> | undefined)?.[key]);
+}
+
+function recommendationEligible(publication: DiscoveryPublication, candidate: DiscoveryCandidate): boolean {
+  if (publication.policy?.validation_status !== 'validated') return false;
+  const research = candidate.research;
+  const recent = (research.recent ?? {}) as Record<string, unknown>;
+  const forward = (research.forward ?? {}) as Record<string, unknown>;
+  const minTrades = policyNumber(publication, 'min_recent_trades');
+  const maxAge = policyNumber(publication, 'max_source_age_days');
+  const maxFailure = policyNumber(publication, 'max_failure_probability');
+  const maxDrawdown = policyNumber(publication, 'max_drawdown');
+  const minBlocks = policyNumber(publication, 'min_blocks');
+  return research.recommendation_eligible === true
+    && research.status === 'qualified'
+    && recent.status === 'observed_positive'
+    && (numberOrNull(recent.net_profit) ?? -Infinity) > 0
+    && (minTrades === null || (numberOrNull(recent.trades) ?? -1) >= minTrades)
+    && (maxAge === null || (numberOrNull(research.source_age_days) ?? Infinity) <= maxAge)
+    && (maxFailure === null || (numberOrNull(forward.failure_probability) ?? Infinity) <= maxFailure)
+    && (maxDrawdown === null || (numberOrNull(recent.max_drawdown) ?? Infinity) <= maxDrawdown)
+    && (minBlocks === null || (numberOrNull(forward.blocks) ?? -1) >= minBlocks)
+    && numberOrNull(recent.max_drawdown) !== null
+    && numberOrNull(recent.trades) !== null
+    && numberOrNull(forward.pass_probability_5_sessions) !== null;
 }
 
 function id(candidate: DiscoveryCandidate): string {
@@ -65,17 +93,7 @@ function reasonList(candidate: DiscoveryCandidate): string[] {
 export function rankDiscoveryCandidates(publication: DiscoveryPublication): DiscoveryCandidate[] {
   const source = publication.items ?? publication.candidates ?? [];
   const eligible = source.filter((candidate) => {
-    const research = candidate.research;
-    const recent = (research?.recent ?? {}) as Record<string, unknown>;
-    const forward = (research?.forward ?? {}) as Record<string, unknown>;
-    return research?.recommendation_eligible === true
-      && research?.status === 'qualified'
-      && recent.status === 'observed_positive'
-      && numberOrNull(recent.net_profit) !== null
-      && Number(recent.net_profit) > 0
-      && numberOrNull(recent.max_drawdown) !== null
-      && numberOrNull(recent.trades) !== null
-      && numberOrNull(forward.pass_probability_5_sessions) !== null;
+    return recommendationEligible(publication, candidate);
   });
   const ordered = [...eligible].sort((a, b) => {
     const pass = (metric(b, 'pass_probability_5_sessions') ?? -Infinity) - (metric(a, 'pass_probability_5_sessions') ?? -Infinity);
@@ -109,11 +127,32 @@ export function researchOnlyCandidates(publication: DiscoveryPublication): Disco
 export function validateDiscoveryPublication(publication: DiscoveryPublication, publicationId: string): string | null {
   if (publication.contract_version !== DISCOVERY_CONTRACT_VERSION) return 'contract_version_mismatch';
   if (publication.publication_id !== publicationId) return 'publication_id_mismatch';
-  if (!publication.as_of || !publication.source?.snapshot_id || !publication.source?.snapshot_hash) return 'incomplete_source_identity';
+  if (!publication.as_of || Number.isNaN(Date.parse(publication.as_of)) || !publication.source?.snapshot_id || !publication.source?.snapshot_hash || !publication.source?.revision) return 'incomplete_source_identity';
+  if (publication.policy?.validation_status !== 'validated') return 'policy_not_validated';
+  if (publication.policy?.version !== DISCOVERY_POLICY_VERSION) return 'policy_version_mismatch';
+  const thresholds = publication.policy.thresholds;
+  if (!thresholds || typeof thresholds !== 'object' || Array.isArray(thresholds)) return 'policy_thresholds_missing';
+  for (const key of ['min_recent_trades', 'max_source_age_days', 'max_failure_probability', 'max_drawdown', 'min_blocks']) {
+    const value = numberOrNull((thresholds as Record<string, unknown>)[key]);
+    if (value === null || value < 0 || !Number.isInteger(value) && ['min_recent_trades', 'min_blocks'].includes(key)) return `invalid_threshold_${key}`;
+    if (['max_failure_probability'].includes(key) && value > 1) return `invalid_threshold_${key}`;
+  }
   const candidates = publication.items ?? publication.candidates;
   if (!Array.isArray(candidates)) return 'missing_candidates';
+  const ids = new Set<string>();
   for (const candidate of candidates) {
-    if (!id(candidate) || !candidate.research || !candidate.product || !candidate.execution || !candidate.economic) return 'candidate_axes_missing';
+    if (!id(candidate) || ids.has(id(candidate)) || !candidate.research || !candidate.product || !candidate.execution || !candidate.economic) return 'candidate_axes_missing_or_duplicate';
+    ids.add(id(candidate));
+    const recent = candidate.research.recent;
+    const forward = candidate.research.forward;
+    if (!recent || typeof recent !== 'object' || !forward || typeof forward !== 'object') return 'research_evidence_missing';
+    for (const value of [recent.net_profit, recent.max_drawdown, recent.trades, forward.pass_probability_5_sessions, forward.failure_probability]) {
+      if (value !== null && value !== undefined && numberOrNull(value) === null) return 'invalid_research_metric';
+    }
+    for (const key of ['pass_probability_5_sessions', 'failure_probability']) {
+      const value = numberOrNull((forward as Record<string, unknown>)[key]);
+      if (value !== null && (value < 0 || value > 1)) return 'invalid_probability';
+    }
   }
   return null;
 }
