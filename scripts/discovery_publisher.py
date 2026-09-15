@@ -65,7 +65,10 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
         raise ValueError("candidate source cutoff must be known by capture time")
     source_age = (captured - cutoff).total_seconds() / 86400
     recent = required_mapping(raw.get("recent"), f"candidate {winner_id} recent")
-    quality = required_mapping(raw.get("quality"), f"candidate {winner_id} quality")
+    historical_quality = required_mapping(raw.get("quality"), f"candidate {winner_id} quality")
+    post_discovery = raw.get("post_discovery") or {}
+    has_forward = post_discovery.get("status") == "measured"
+    quality = required_mapping(post_discovery.get("quality"), "post-discovery quality") if has_forward else historical_quality
     deadlines = quality.get("deadlines")
     if not isinstance(deadlines, list):
         raise ValueError(f"candidate {winner_id} deadlines are required")
@@ -92,13 +95,13 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
                 "net_profit": finite(recent.get("net_profit"), "recent net_profit"),
                 "max_drawdown": finite(recent.get("max_drawdown"), "recent max_drawdown"),
                 "trades": recent.get("trades"), "strength": proxy_score(recent["net_profit"], recent["max_drawdown"], recent["trades"])},
-            "forward": {"status": "unavailable", "evidence_scope": "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability,
+            "forward": {"status": "measured" if has_forward else "unavailable", "evidence_scope": post_discovery.get("scope") if has_forward else "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability,
                 "failure_probability": failure_probability, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
                 "sample_count": quality.get("complete_count"), "effective_sample_size": quality.get("nonoverlapping_block_count"),
                 "blocks": quality.get("nonoverlapping_block_count"), "deadlines": deadlines,
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},
             "provenance": {"dataset": raw.get("source"), "execution_contract": raw.get("execution_contract"),
-                "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability")}},
+                "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"), "post_discovery": post_discovery, "historical_quality": historical_quality}},
         "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "rule_version": raw.get("rule_version")},
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
         "economic": {"status": "unknown", "costs": None}, "reasons": ["policy_requires_historical_validation",

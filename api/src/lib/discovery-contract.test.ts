@@ -5,7 +5,7 @@ const policy = { version: 'fast-pass-recent-strength-risk/v1', validation_status
 
 const candidate = (id: string, strength: number | null, pass: number | null, diversity_key = id) => ({
   candidate_id: id, diversity_key, strategy: { instrument: "NQ", session: "GLOBEX" }, product: { goal: "evaluation", product: "evaluation" },
-  research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', strength, net_profit: strength === null ? null : strength, max_drawdown: 10, trades: 20 }, forward: { pass_probability_5_sessions: pass, failure_probability: 0.1, blocks: 1 } },
+  research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', strength, net_profit: strength === null ? null : strength, max_drawdown: 10, trades: 20 }, forward: { status: 'measured', pass_probability_5_sessions: pass, failure_probability: 0.1, blocks: 1 } },
   execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null },
 });
 

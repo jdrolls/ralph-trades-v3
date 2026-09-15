@@ -58,6 +58,7 @@ function recommendationEligible(publication: DiscoveryPublication, candidate: Di
   return research.recommendation_eligible === true
     && research.status === 'qualified'
     && recent.status === 'observed_positive'
+    && forward.status === 'measured'
     && (numberOrNull(recent.net_profit) ?? -Infinity) > 0
     && (minTrades === null || (numberOrNull(recent.trades) ?? -1) >= minTrades)
     && (maxAge === null || (numberOrNull(research.source_age_days) ?? Infinity) <= maxAge)
