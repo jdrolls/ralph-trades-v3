@@ -14,8 +14,8 @@ def capture():
         "captured_at": "2026-09-15T00:00:00+00:00", "inventory_count": 1,
         "inventory_hash": "a" * 64, "excluded": [],
         "candidates": [{"winner_id": "w1", "strategy_type": "orb", "instrument": "NQ",
-            "session": "GLOBEX", "parameters": {}, "parameter_hash": "p", "sizing": 1,
-            "rule_version": "r1", "source": {"dataset_hash": "d"}, "execution_contract": {},
+            "session": "GLOBEX", "parameters": {}, "parameter_hash": digest({}), "sizing": 1,
+            "rule_version": "r1", "source": {"dataset_hash": "d" * 64}, "data_end": "2026-09-14T00:00:00+00:00", "execution_contract": {},
             "historical_run_provenance_available": False,
             "recent": {"status": "insufficient", "start_day": 10, "end_day": 20, "net_profit": 0, "max_drawdown": 0, "trades": 2},
             "quality": {"complete_count": 1, "censored_count": 0, "failure_count": 1, "pass_count": 0, "nonoverlapping_block_count": 1,
@@ -61,3 +61,10 @@ def test_cli_writes_reviewable_sql_without_database_access(tmp_path):
     sql = sql_path.read_text()
     assert "INSERT INTO public.discovery_evidence_publications" in sql
     assert "requires_historical_validation" in sql
+
+
+def test_scenario_and_recency_are_explicit():
+    result = build_publication(capture(), THRESHOLDS)["items"][0]
+    assert result["product"]["plan"] == "50k-trailing-intraday"
+    assert result["research"]["source_age_days"] == 1
+    assert result["research"]["recent"]["strength"] is None

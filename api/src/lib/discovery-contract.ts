@@ -112,6 +112,18 @@ export function rankDiscoveryCandidates(publication: DiscoveryPublication): Disc
     seen.add(key);
     selected.push({ ...candidate, reasons: reasonList(candidate) });
   }
+  if (publication.policy?.shortlist_style === 'speed_with_tradeoff_alternatives' && selected.length) {
+    const alternatives: DiscoveryCandidate[] = [{ ...selected[0], perspective: 'fast_pass', selection_reason: 'Highest five-session pass estimate among candidates meeting the recent-strength and risk gates.' }];
+    const add = (key: string, ascending: boolean, perspective: string, reason: string) => {
+      const remaining = selected.filter(candidate => !alternatives.some(chosen => id(chosen) === id(candidate)) && metric(candidate, key) !== null);
+      remaining.sort((a, b) => (ascending ? 1 : -1) * (metric(a, key)! - metric(b, key)!) || id(a).localeCompare(id(b)));
+      if (remaining.length) alternatives.push({ ...remaining[0], perspective, selection_reason: reason });
+    };
+    add('total_pass_probability', false, 'reliability', 'Highest total-pass estimate among the remaining diverse qualified candidates; compare its slower short-deadline performance.');
+    add('max_drawdown', true, 'lower_drawdown', 'Lowest recent drawdown among the remaining diverse qualified candidates; compare its pass speed and sample limitations.');
+    for (const candidate of selected) if (!alternatives.some(chosen => id(chosen) === id(candidate))) alternatives.push({ ...candidate, perspective: 'additional_fast_pass' });
+    return alternatives.map((candidate, index) => ({ ...candidate, rank: index + 1 }));
+  }
   return selected.map((candidate, index) => ({ ...candidate, rank: index + 1 }));
 }
 
@@ -185,6 +197,6 @@ export function buildDiscoveryResponse(
     items: ranked.slice(offset, offset + limit),
     research_only: researchOnly.slice(offset, offset + limit),
     research_pagination: { limit, offset, total: researchOnly.length },
-    pagination: { limit, offset, total: ranked.length, result_set_hash: resultSetHash, order: 'eval_pass_probability_5_sessions,recent_strength,max_drawdown,candidate_id' },
+    pagination: { limit, offset, total: ranked.length, result_set_hash: resultSetHash, order: publication.policy?.shortlist_style === 'speed_with_tradeoff_alternatives' ? 'fast_pass,reliability_alternative,lower_drawdown_alternative,remaining_fast_pass' : 'eval_pass_probability_5_sessions,recent_strength,max_drawdown,total_pass_probability,candidate_id' },
   };
 }

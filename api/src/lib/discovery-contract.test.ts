@@ -61,3 +61,17 @@ test('rejects invalid source hashes and unreconciled publication populations', (
   expect(validateDiscoveryPublication(p, 'pub')).toBe('incomplete_source_identity');
   expect(validateDiscoveryPublication({ ...p, source: { ...p.source, snapshot_hash: 'a'.repeat(64) }, population: { candidate_count: 2 } }, 'pub')).toBe('population_count_mismatch');
 });
+
+
+test('offers deterministic diverse reliability and lower-drawdown alternatives', () => {
+  const fast = candidate('fast', 80, 0.9);
+  const reliability = candidate('reliable', 60, 0.6);
+  const risk = candidate('risk', 30, 0.4);
+  const other = candidate('other', 70, 0.8);
+  Object.assign(reliability.research.forward, { total_pass_probability: 0.99 });
+  Object.assign(fast.research.forward, { total_pass_probability: 0.91 });
+  risk.research.recent.max_drawdown = 2;
+  const ranked = rankDiscoveryCandidates({ policy: { ...policy, shortlist_style: 'speed_with_tradeoff_alternatives' }, items: [other, risk, fast, reliability] });
+  expect(ranked.map(row => row.candidate_id)).toEqual(['fast', 'reliable', 'risk', 'other']);
+  expect(ranked.map(row => row.perspective)).toEqual(['fast_pass', 'reliability', 'lower_drawdown', 'additional_fast_pass']);
+});

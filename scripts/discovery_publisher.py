@@ -16,6 +16,9 @@ import json
 from pathlib import Path
 import re
 import uuid
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+from src.core.performance_evidence import proxy_score
 from datetime import date
 
 CONTRACT = "discovery-evidence/v1"
@@ -51,6 +54,16 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
                 "parameters": raw.get("parameters"), "parameter_hash": raw.get("parameter_hash")}
     if not all(isinstance(strategy[key], str) and strategy[key] for key in ("type", "instrument", "session")):
         raise ValueError(f"candidate {winner_id} has incomplete strategy identity")
+    source = required_mapping(raw.get("source"), "candidate source")
+    if not re.fullmatch(r"[a-f0-9]{64}", str(source.get("dataset_hash", ""))):
+        raise ValueError("candidate source requires a dataset SHA256")
+    if raw.get("parameter_hash") != digest(raw.get("parameters")):
+        raise ValueError("candidate parameter hash mismatch")
+    cutoff = datetime.fromisoformat(str(raw.get("data_end")).replace("Z", "+00:00"))
+    captured = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
+    if cutoff.tzinfo is None or captured.tzinfo is None or cutoff > captured:
+        raise ValueError("candidate source cutoff must be known by capture time")
+    source_age = (captured - cutoff).total_seconds() / 86400
     recent = required_mapping(raw.get("recent"), f"candidate {winner_id} recent")
     quality = required_mapping(raw.get("quality"), f"candidate {winner_id} quality")
     deadlines = quality.get("deadlines")
@@ -73,20 +86,20 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
     return {"candidate_id": winner_id, "winner_id": winner_id, "winner_name": raw.get("winner_name"),
         "strategy": strategy, "diversity_key": f"{strategy['type']}:{strategy['instrument']}:{strategy['session']}",
         "research": {"recommendation_eligible": False, "status": "requires_historical_validation",
-            "quality_tier": "unvalidated", "source_age_days": None, "computed_at": captured_at,
+            "quality_tier": "unvalidated", "source_age_days": source_age, "computed_at": captured_at,
             "recent": {"status": recent.get("status"), "window_start": ordinal_iso(recent.get("start_day")),
                 "window_end": ordinal_iso(recent.get("end_day")), "window_calendar_days": recent.get("window_calendar_days"),
                 "net_profit": finite(recent.get("net_profit"), "recent net_profit"),
                 "max_drawdown": finite(recent.get("max_drawdown"), "recent max_drawdown"),
-                "trades": recent.get("trades"), "strength": (finite(recent.get("net_profit"), "recent net_profit") / max(finite(recent.get("max_drawdown"), "recent max_drawdown") or 1.0, 1.0)) if finite(recent.get("net_profit"), "recent net_profit") is not None and finite(recent.get("net_profit"), "recent net_profit") > 0 else None},
+                "trades": recent.get("trades"), "strength": proxy_score(recent["net_profit"], recent["max_drawdown"], recent["trades"])},
             "forward": {"status": "unavailable", "evidence_scope": "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability,
                 "failure_probability": failure_probability, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
                 "sample_count": quality.get("complete_count"), "effective_sample_size": quality.get("nonoverlapping_block_count"),
                 "blocks": quality.get("nonoverlapping_block_count"), "deadlines": deadlines,
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},
             "provenance": {"dataset": raw.get("source"), "execution_contract": raw.get("execution_contract"),
-                "historical_run_provenance_available": raw.get("historical_run_provenance_available")}},
-        "product": {"status": "general_research", "goal": "evaluation", "firm": None, "product": None, "plan": None, "rule_version": raw.get("rule_version")},
+                "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability")}},
+        "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "rule_version": raw.get("rule_version")},
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
         "economic": {"status": "unknown", "costs": None}, "reasons": ["policy_requires_historical_validation",
             "speed_perspective_available_after_validation", "reliability_perspective_available_after_validation",
@@ -125,7 +138,7 @@ def build_publication(capture: dict, thresholds: dict) -> dict:
             "data_end": [item.get("data_end") for item in candidates if item.get("data_end")], "available_at": captured_at},
         "policy": {"version": POLICY, "objective": "fast_passing_subject_to_recent_strength_and_acceptable_risk",
             "validation_status": "requires_historical_validation", "calibration_status": "separate_holdout_required",
-            "thresholds": thresholds, "alternative_objectives": ["pass_reliability_first"],
+            "shortlist_style": "speed_with_tradeoff_alternatives", "thresholds": thresholds, "alternative_objectives": ["pass_reliability_first"],
             "perspectives": [{"id": "fast_pass", "status": "declared_unvalidated", "authority": "server"},
                 {"id": "reliability_first", "status": "declared_unvalidated", "authority": "server"},
                 {"id": "lower_drawdown", "status": "declared_unvalidated", "authority": "server"}]},
@@ -153,15 +166,17 @@ def main() -> None:
     if args.sql_output:
         sql_path = Path(args.sql_output)
         payload_text = json.dumps(publication, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        tag = "$discovery_" + publication["publication_id"].replace("-", "") + "$"
+        def literal(value):
+            return "'" + str(value).replace("'", "''") + "'"
+        values = [literal(publication['publication_id']) + '::uuid', literal(CONTRACT), literal(POLICY),
+            'CURRENT_TIMESTAMP', literal(publication['as_of']) + '::timestamptz',
+            literal(publication['source']['revision']), literal(publication['source']['snapshot_id']),
+            literal(publication['source']['snapshot_hash']), str(len(publication['items'])), literal(payload_text) + '::jsonb']
         sql = ("-- Attended review artifact only. Execute only after independent review.\n"
-            "BEGIN;\nINSERT INTO public.discovery_evidence_publications "
+            "\\set ON_ERROR_STOP on\nBEGIN;\nSET LOCAL standard_conforming_strings = on;\n"
+            "INSERT INTO public.discovery_evidence_publications "
             "(publication_id, contract_version, policy_version, published_at, as_of, source_revision, source_snapshot_id, source_snapshot_hash, candidate_count, payload) VALUES ("
-            f"'{publication['publication_id']}'::uuid, 'discovery-evidence/v1', 'fast-pass-recent-strength-risk/v1', "
-            f"'{publication['as_of']}'::timestamptz, '{publication['as_of']}'::timestamptz, "
-            f"{json.dumps(publication['source']['revision'])}, {json.dumps(publication['source']['snapshot_id'])}, "
-            f"{json.dumps(publication['source']['snapshot_hash'])}, {len(publication['items'])}, {tag}{payload_text}{tag}::jsonb);\n"
-            "COMMIT;\n")
+            + ', '.join(values) + ");\nCOMMIT;\n")
         sql_path.write_text(sql)
     print(json.dumps({"output": str(output), "publication_id": publication["publication_id"], "published": False}))
 
