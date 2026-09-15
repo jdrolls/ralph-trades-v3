@@ -45,7 +45,7 @@ def required_mapping(value, name: str) -> dict:
     return value
 
 
-def map_candidate(raw: dict, captured_at: str) -> dict:
+def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: bool = False) -> dict:
     winner_id = raw.get("winner_id")
     if not isinstance(winner_id, str) or not winner_id:
         raise ValueError("candidate winner_id is required")
@@ -86,30 +86,75 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
         raise ValueError(f"candidate {winner_id} lacks failure denominator")
     def ordinal_iso(value):
         return date.fromordinal(int(value)).isoformat() if isinstance(value, int) and value > 0 else None
+    qualifies = bool(validated and has_forward
+        and recent.get("status") == "observed_positive"
+        and (finite(quality.get("pass_count"), "pass count") or 0) / (complete + censored) > 0
+        and finite(recent.get("net_profit"), "recent net_profit") is not None
+        and float(recent.get("net_profit")) > 0
+        and int(recent.get("trades", -1)) >= int(thresholds["min_recent_trades"])
+        and source_age <= float(thresholds["max_source_age_days"])
+        and failure_probability <= float(thresholds["max_failure_probability"])
+        and float(recent.get("max_drawdown", float("inf"))) <= float(thresholds["max_drawdown"])
+        and int(quality.get("nonoverlapping_block_count", -1)) >= int(thresholds["min_blocks"])
+        and quality.get("status", "measured") not in {"unavailable", "insufficient"})
+    rejection_reasons = [] if qualifies else [
+        reason for reason, failed in (
+            ("policy_not_validated", not validated),
+            ("forward_evidence_unavailable", not has_forward),
+            ("recent_evidence_not_positive", recent.get("status") != "observed_positive" or not (float(recent.get("net_profit") or 0) > 0)),
+            ("recent_sample_below_threshold", int(recent.get("trades", -1)) < int(thresholds["min_recent_trades"])),
+            ("source_too_old", source_age > float(thresholds["max_source_age_days"])),
+            ("failure_risk_above_threshold", failure_probability > float(thresholds["max_failure_probability"])),
+            ("drawdown_above_threshold", float(recent.get("max_drawdown", float("inf"))) > float(thresholds["max_drawdown"])),
+            ("insufficient_nonoverlapping_blocks", int(quality.get("nonoverlapping_block_count", -1)) < int(thresholds["min_blocks"])),
+        ) if failed]
     return {"candidate_id": winner_id, "winner_id": winner_id, "winner_name": raw.get("winner_name"),
         "strategy": strategy, "diversity_key": f"{strategy['type']}:{strategy['instrument']}:{strategy['session']}",
-        "research": {"recommendation_eligible": False, "status": "requires_historical_validation",
-            "quality_tier": "unvalidated", "source_age_days": source_age, "computed_at": captured_at,
+        "research": {"recommendation_eligible": qualifies, "status": "qualified" if qualifies else "research_only",
+            "quality_tier": "qualified" if qualifies else "unvalidated", "source_age_days": source_age, "computed_at": captured_at,
             "recent": {"status": recent.get("status"), "window_start": ordinal_iso(recent.get("start_day")),
                 "window_end": ordinal_iso(recent.get("end_day")), "window_calendar_days": recent.get("window_calendar_days"),
                 "net_profit": finite(recent.get("net_profit"), "recent net_profit"),
                 "max_drawdown": finite(recent.get("max_drawdown"), "recent max_drawdown"),
                 "trades": recent.get("trades"), "strength": proxy_score(recent["net_profit"], recent["max_drawdown"], recent["trades"])},
-            "forward": {"status": "measured" if has_forward else "unavailable", "evidence_scope": post_discovery.get("scope") if has_forward else "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability,
-                "failure_probability": failure_probability, "failure_probability_lower": failure / (complete + censored), "pass_probability_5_sessions_upper": five.get("upper_bound"), "total_starts": complete + censored, "censored_starts": censored, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
-                "sample_count": quality.get("complete_count"), "effective_sample_size": quality.get("nonoverlapping_block_count"),
-                "blocks": quality.get("nonoverlapping_block_count"), "deadlines": deadlines,
+            "forward": {"status": "measured" if has_forward else "unavailable", "evidence_scope": post_discovery.get("scope") if has_forward else "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability if has_forward else None,
+                "failure_probability": failure_probability if has_forward else None, "failure_probability_lower": failure / (complete + censored) if has_forward else None, "pass_probability_5_sessions_upper": five.get("upper_bound") if has_forward else None, "total_starts": complete + censored if has_forward else None, "censored_starts": censored if has_forward else None, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if has_forward and finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
+                "sample_count": quality.get("complete_count") if has_forward else None, "effective_sample_size": quality.get("nonoverlapping_block_count") if has_forward else None,
+                "blocks": quality.get("nonoverlapping_block_count") if has_forward else None, "deadlines": deadlines if has_forward else [],
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},
             "provenance": {"dataset": raw.get("source"), "execution_contract": raw.get("execution_contract"),
                 "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"), "post_discovery": post_discovery, "historical_quality": historical_quality}},
         "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "drawdown_type": "intraday", "rule_version": raw.get("rule_version")},
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
-        "economic": {"status": "unknown", "costs": None}, "reasons": ["policy_requires_historical_validation",
-            "speed_perspective_available_after_validation", "reliability_perspective_available_after_validation",
-            "risk_perspective_available_after_validation"]}
+        "economic": {"status": "unknown", "costs": None}, "reasons": rejection_reasons or ["meets_validated_quality_gates"],
+        "rejection_reasons": rejection_reasons, "weakness": "; ".join(rejection_reasons) if rejection_reasons else None}
 
 
-def build_publication(capture: dict, thresholds: dict) -> dict:
+def _validated_thresholds(thresholds: dict, report: dict | None) -> tuple[dict, str | None]:
+    if report is None:
+        return thresholds, None
+    if report.get("schema") != "discovery-policy-comparison/v1" or report.get("policy_version") != POLICY:
+        raise ValueError("validation report contract or policy version mismatch")
+    if report.get("validation_status") != "reviewed_for_release" or report.get("calibration_status") != "selected_on_calibration":
+        raise ValueError("validation report is not reviewed for release")
+    if not report.get("source_freshness_limit_days") or not isinstance(report.get("independent_review"), str) or not report["independent_review"].strip():
+        raise ValueError("validation report requires source freshness and independent review")
+    instruments = report.get("validated_instruments")
+    if not isinstance(instruments, list) or not instruments or any(not isinstance(x, str) or not x for x in instruments):
+        raise ValueError("validation report requires validated instruments")
+    calibration = report.get("calibration") or {}
+    holdout = report.get("holdout") or {}
+    if not isinstance(calibration.get("metrics"), dict) or calibration["metrics"].get("n", 0) <= 0 or not isinstance(holdout.get("metrics"), dict) or holdout["metrics"].get("n", 0) <= 0:
+        raise ValueError("validation report requires nonempty calibration and holdout observations")
+    selected = calibration.get("thresholds") or {}
+    mapped = {"min_recent_trades": selected.get("min_trades"), "max_source_age_days": report["source_freshness_limit_days"],
+              "max_failure_probability": selected.get("max_failure_upper_bound"), "max_drawdown": selected.get("max_drawdown"), "min_blocks": selected.get("min_blocks")}
+    if any(value is None for value in mapped.values()) or mapped != thresholds:
+        raise ValueError("supplied thresholds do not exactly match calibrated validation thresholds")
+    return mapped, digest(report)
+
+
+def build_publication(capture: dict, thresholds: dict, validation_report: dict | None = None) -> dict:
     if capture.get("contract_version") != CAPTURE:
         raise ValueError("input is not discovery-capture/v1")
     candidates = capture.get("candidates")
@@ -132,15 +177,24 @@ def build_publication(capture: dict, thresholds: dict) -> dict:
     unsigned_capture = {key: value for key, value in capture.items() if key != "artifact_hash"}
     if digest(unsigned_capture) != artifact_hash:
         raise ValueError("capture artifact_hash does not match content")
-    items = [map_candidate(required_mapping(item, "candidate"), captured_at) for item in candidates]
+    effective_thresholds, report_hash = _validated_thresholds(thresholds, validation_report)
+    validated = validation_report is not None
+    valid_instruments = set(validation_report.get("validated_instruments", [])) if validation_report else set()
+    items = []
+    for item in candidates:
+        mapped = map_candidate(required_mapping(item, "candidate"), captured_at, thresholds=effective_thresholds, validated=validated and str(item.get("instrument", "")).split(".")[0] in valid_instruments)
+        if validated and str(item.get("instrument", "")).split(".")[0] not in valid_instruments:
+            mapped["reasons"] = [*mapped["reasons"], "calibration_scope_unvalidated"]
+            mapped["rejection_reasons"] = [*mapped["rejection_reasons"], "calibration_scope_unvalidated"]
+        items.append(mapped)
     publication = {"contract_version": CONTRACT, "as_of": captured_at,
         "source": {"snapshot_id": "discovery-capture:" + artifact_hash,
             "snapshot_hash": artifact_hash, "inventory_hash": inventory_hash, "revision": source_revision,
             "data_start": [item.get("data_start") for item in candidates if item.get("data_start")],
             "data_end": [item.get("data_end") for item in candidates if item.get("data_end")], "available_at": captured_at},
         "policy": {"version": POLICY, "objective": "fast_passing_subject_to_recent_strength_and_acceptable_risk",
-            "validation_status": "requires_historical_validation", "calibration_status": "separate_holdout_required",
-            "shortlist_style": "speed_with_tradeoff_alternatives", "thresholds": thresholds, "alternative_objectives": ["pass_reliability_first"],
+            "validation_status": "validated" if validated else "requires_historical_validation", "calibration_status": "selected_on_calibration" if validated else "separate_holdout_required",
+            "thresholds": effective_thresholds, "validation_report_hash": report_hash, "shortlist_style": "speed_with_tradeoff_alternatives", "alternative_objectives": ["pass_reliability_first"],
             "perspectives": [{"id": "fast_pass", "status": "declared_unvalidated", "authority": "server"},
                 {"id": "reliability_first", "status": "declared_unvalidated", "authority": "server"},
                 {"id": "lower_drawdown", "status": "declared_unvalidated", "authority": "server"}]},
@@ -155,6 +209,7 @@ def main() -> None:
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--sql-output", help="Optional reviewable INSERT script; never executed by this command")
+    parser.add_argument("--validation-report", help="Reviewed historical comparison JSON; required to promote policy")
     for name in ("min_recent_trades", "max_source_age_days", "max_failure_probability", "max_drawdown", "min_blocks"):
         parser.add_argument("--" + name, required=True, type=float)
     args = parser.parse_args()
@@ -162,7 +217,8 @@ def main() -> None:
     if thresholds["max_failure_probability"] > 1 or any(value < 0 for value in thresholds.values()) or any(float(thresholds[key]).is_integer() is False for key in ("min_recent_trades", "min_blocks")):
         raise SystemExit("invalid gate thresholds")
     capture = json.loads(Path(args.input).read_text())
-    publication = build_publication(capture, thresholds)
+    report = json.loads(Path(args.validation_report).read_text()) if args.validation_report else None
+    publication = build_publication(capture, thresholds, report)
     output = Path(args.output)
     temporary = output.with_suffix(output.suffix + ".tmp")
     temporary.write_text(json.dumps(publication, indent=2, sort_keys=True, allow_nan=False) + "\n")

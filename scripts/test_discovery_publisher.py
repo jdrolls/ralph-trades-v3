@@ -68,3 +68,55 @@ def test_scenario_and_recency_are_explicit():
     assert result["product"]["plan"] == "50k-trailing-intraday"
     assert result["research"]["source_age_days"] == 1
     assert result["research"]["recent"]["strength"] is None
+
+
+def validation_report():
+    return {"schema": "discovery-policy-comparison/v1", "policy_version": "fast-pass-recent-strength-risk/v1",
+            "validation_status": "reviewed_for_release", "calibration_status": "selected_on_calibration",
+            "source_freshness_limit_days": 7, "validated_instruments": ["NQ"],
+            "independent_review": "GLM-5.3-flash review receipt: PASS",
+            "calibration": {"thresholds": {"min_trades": 10, "max_failure_upper_bound": 0.5, "max_drawdown": 1000, "min_blocks": 1}, "metrics": {"n": 1}},
+            "holdout": {"metrics": {"n": 1}, "selected_ids": ["w1"]}}
+
+
+def validated_capture():
+    raw = capture()
+    candidate = raw["candidates"][0]
+    candidate["recent"].update({"status": "observed_positive", "net_profit": 100, "max_drawdown": 100, "trades": 10})
+    candidate["post_discovery"] = {"status": "measured", "scope": "holdout", "quality": {
+        "complete_count": 1, "censored_count": 0, "failure_count": 0, "pass_count": 1,
+        "nonoverlapping_block_count": 1,
+        "deadlines": [{"deadline_trading_sessions": 5, "lower_bound": 0.8, "upper_bound": 0.9}]}}
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
+    return raw
+
+
+def test_promotion_requires_reviewed_calibration_and_exact_thresholds():
+    result = build_publication(validated_capture(), THRESHOLDS, validation_report())
+    assert result["policy"]["validation_status"] == "validated"
+    assert result["policy"]["validation_report_hash"] == digest(validation_report())
+    assert result["items"][0]["research"]["recommendation_eligible"] is True
+
+
+def test_promotion_rejects_no_qualifying_calibration():
+    report = validation_report()
+    report["calibration"]["metrics"]["n"] = 0
+    with pytest.raises(ValueError, match="observations"):
+        build_publication(validated_capture(), THRESHOLDS, report)
+
+
+def test_promotion_rejects_mismatched_thresholds_and_bare_flag():
+    report = validation_report()
+    report["calibration"]["thresholds"]["min_trades"] = 20
+    with pytest.raises(ValueError, match="exactly match"):
+        build_publication(validated_capture(), THRESHOLDS, report)
+    bare = build_publication(validated_capture(), THRESHOLDS)
+    assert bare["policy"]["validation_status"] == "requires_historical_validation"
+
+
+def test_promotion_report_hash_changes_immutable_publication_id():
+    first = build_publication(validated_capture(), THRESHOLDS, validation_report())
+    second_report = validation_report()
+    second_report["independent_review"] = "GLM-5.3-flash review receipt: PASS; rerun"
+    second = build_publication(validated_capture(), THRESHOLDS, second_report)
+    assert first["publication_id"] != second["publication_id"]
