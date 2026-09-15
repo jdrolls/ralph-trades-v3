@@ -104,6 +104,16 @@ describe('GET /api/opportunities canonical decision contract', () => {
     expect(queryText).not.toContain('prop_farm_accounts');
   });
 
+  test('accepts a PostgreSQL repeatable-read snapshot identity', async () => {
+    const snapshotId = '24985582:24985585:24985582,24985583';
+    rows.forEach((row) => { row.source_snapshot_id = snapshotId; });
+
+    const response = await router.request(url({ snapshot_id: snapshotId }), { headers: auth });
+
+    expect(response.status).toBe(200);
+    expect(queryValues).toContain(snapshotId);
+  });
+
   test('fails closed when a requested stage has no compatible evidence', async () => {
     rows = [];
     const response = await router.request(url({ stage: 'new_eval_attempt' }), { headers: auth });
