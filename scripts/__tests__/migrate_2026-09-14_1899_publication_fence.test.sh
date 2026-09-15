@@ -7,18 +7,21 @@ BASE="$ROOT/scripts/migrate_2026-09-14_1899_economic_epochs.sql"
 MIGRATION="$ROOT/scripts/migrate_2026-09-14_1899_publication_fence.sql"
 STAGING="$ROOT/scripts/migrate_2026-09-14_1899_publication_staging.sql"
 CANDIDATE="$ROOT/scripts/migrate_2026-09-14_1899_z_candidate_publication.sql"
+ABANDON="$ROOT/scripts/migrate_2026-09-14_1899_zz_prepared_epoch_abandonment.sql"
 CONTAINER="ralph-1899-fence-test-$$"
 cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-[[ -f "$BASE" && -f "$MIGRATION" && -f "$STAGING" && -f "$CANDIDATE" ]] || { echo 'FAIL: migration missing' >&2; exit 1; }
-EXPECTED_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE")"
-ACTUAL_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE" | sort)"
+[[ -f "$BASE" && -f "$MIGRATION" && -f "$STAGING" && -f "$CANDIDATE" && -f "$ABANDON" ]] || { echo 'FAIL: migration missing' >&2; exit 1; }
+EXPECTED_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE" "$ABANDON")"
+ACTUAL_ORDER="$(printf '%s\n' "$BASE" "$MIGRATION" "$STAGING" "$CANDIDATE" "$ABANDON" | sort)"
 [[ "$ACTUAL_ORDER" == "$EXPECTED_ORDER" ]] || { echo 'FAIL: #1899 migrations are not lexically ordered' >&2; exit 1; }
 ! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$MIGRATION" \
   || { echo 'FAIL: migration writes a money-path account table' >&2; exit 1; }
 ! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$STAGING" \
   || { echo 'FAIL: staging migration writes a money-path account table' >&2; exit 1; }
+! grep -Eiq '(^|[^a-z_])(UPDATE|DELETE)[[:space:]]+(public\.)?(live_strategies|prop_farm_accounts)' "$ABANDON" \
+  || { echo 'FAIL: abandonment migration writes a money-path account table' >&2; exit 1; }
 
 docker run -d --name "$CONTAINER" -e POSTGRES_PASSWORD=test postgres:16 >/dev/null
 for _ in $(seq 1 60); do
@@ -117,13 +120,26 @@ p < "$STAGING" >/dev/null
 p < "$MIGRATION" >/dev/null
 p < "$CANDIDATE" >/dev/null
 p < "$CANDIDATE" >/dev/null
+p < "$ABANDON" >/dev/null
+p < "$ABANDON" >/dev/null
 
 expect "$(q "SELECT has_table_privilege('ralph','economic_model_epochs','SELECT') AND has_table_privilege('ralph','economic_model_epoch_events','SELECT') AND has_table_privilege('ralph','winner_economic_evaluations','SELECT,INSERT') AND has_table_privilege('ralph','economic_evaluation_attempts','SELECT,INSERT')")" 't'
 expect "$(q "SELECT has_sequence_privilege('ralph','winner_economic_evaluations_id_seq','USAGE') AND has_sequence_privilege('ralph','economic_evaluation_attempts_attempt_id_seq','USAGE')")" 't'
 expect "$(q "SELECT NOT has_table_privilege('ralph','winner_economic_evaluations','UPDATE,DELETE,TRUNCATE') AND NOT has_function_privilege('ralph','public.ralph_activate_economic_model_epoch(bigint,text,text)','EXECUTE')")" 't'
+expect "$(q "SELECT NOT has_function_privilege('ralph','public.ralph_abandon_prepared_economic_model_epoch(text,text,text)','EXECUTE')")" 't'
 expect "$(q "SELECT has_table_privilege('ralph','winner_firm_score_epoch_results','SELECT,INSERT,UPDATE') AND has_sequence_privilege('ralph','winner_firm_score_epoch_results_id_seq','USAGE') AND NOT has_table_privilege('ralph','winner_firm_score_epoch_results','DELETE,TRUNCATE')")" 't'
 expect "$(q "SELECT has_table_privilege('dora_ro','winner_firm_scores_current','SELECT') AND has_table_privilege('dora_ro','candidate_leaderboard','SELECT') AND NOT has_table_privilege('dora_ro','winner_economic_evaluations','INSERT')")" 't'
 expect "$(q "SELECT prosecdef FROM pg_proc WHERE oid='public.retain_1899_winner_firm_score_snapshot()'::regprocedure")" 't'
+
+ABANDONED="$(q "SELECT ralph_prepare_economic_model_epoch('abandoned-before-activation','firm-score:eval-pass-plus-pa-net-cash:v1','firm-economic-evaluation-v2','round-trip-cost/v2','explicit-baseline-fill/v3','firm-simulation-v3-declared-equity-path','obsolete-commit','obsolete-snapshot','obsolete-hash','2026-09-13 00:00+00')")"
+if p -c "SELECT ralph_abandon_prepared_economic_model_epoch('abandoned-before-activation','test',NULL)" >/dev/null 2>&1; then
+    echo 'FAIL: abandoned a prepared epoch without a reason' >&2; exit 1
+fi
+expect "$(q "SELECT ralph_abandon_prepared_economic_model_epoch('abandoned-before-activation','test','source revision superseded before activation')")" "$ABANDONED"
+expect "$(q "SELECT state FROM economic_model_epoch_current_state WHERE id=$ABANDONED")" 'abandoned'
+if p -c "SELECT ralph_activate_economic_model_epoch($ABANDONED,'test','must stay terminal')" >/dev/null 2>&1; then
+    echo 'FAIL: activated an abandoned epoch' >&2; exit 1
+fi
 
 EPOCH="$(q "SELECT ralph_prepare_economic_model_epoch('firm-score-v1','firm-score:eval-pass-plus-pa-net-cash:v1','firm-economic-evaluation-v2','round-trip-cost/v2','explicit-baseline-fill/v3','firm-simulation-v3-declared-equity-path','commit-a','snapshot-a','hash-a','2026-09-14 00:00+00')")"
 WINNER="$(q "SELECT id FROM winners WHERE winner_mode='pa' LIMIT 1")"
