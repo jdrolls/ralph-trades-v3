@@ -86,6 +86,7 @@ def _rows(rows: Iterable[dict[str, Any]], label: str) -> list[dict[str, Any]]:
 def _qualifies(row: dict[str, Any], thresholds: dict[str, float]) -> bool:
     f = row["features"]
     return (f['strength_score'] is not None
+            and float(f['total_pass_rate']) > 0
             and float(f["trades"]) >= thresholds["min_trades"]
             and float(f["failure_upper_bound"]) <= thresholds["max_failure_upper_bound"]
             and float(f["max_drawdown"]) <= thresholds["max_drawdown"]
