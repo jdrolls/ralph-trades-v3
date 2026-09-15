@@ -61,6 +61,11 @@ function catalogUrl() {
   return '/api/opportunities/catalog';
 }
 
+function resolveUrl(overrides: Record<string, string> = {}) {
+  const params = new URLSearchParams({ firm: 'apex', account_size: '50000', purchased: 'true', untouched: 'true', fee_plan: 'standard', activation_fee: '80', ...overrides });
+  return `/api/opportunities/resolve?${params}`;
+}
+
 function catalogRow(overrides: Record<string, unknown> = {}) {
   const sourceRows = fixture.rows.map((row: OpportunityEvidenceRow) => ({
     evaluation_key: row.evaluation_key,
@@ -240,6 +245,41 @@ describe('GET /api/opportunities canonical decision contract', () => {
 });
 
 describe('GET /api/opportunities/catalog request identity discovery', () => {
+  test('resolves a published evaluation without requiring internal identity fields', async () => {
+    catalogRows = [catalogRow({ product: 'evaluation', plan: '50k-trailing-eod', stage: 'new_eval_attempt', economic_context: 'purchased_untouched', fee_plan: 'standard', activation_fee: '80', evaluation_fee: '80', inventory_complete: true, source_completeness: 1 })];
+    const response = await router.request(resolveUrl({ drawdown_type: 'eod' }), { headers: auth });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.resolved).toBe(true);
+    expect(body.request).toMatchObject({ product: 'evaluation', plan: '50k-trailing-eod', stage: 'new_eval_attempt' });
+    expect(body.canonical_url).toContain('strategy_scope_fingerprint=');
+    expect(body.context.evaluation_fee_treatment).toBe('sunk_cost_disclosed');
+  });
+
+  test('clarifies intraday versus EOD before resolving trailing drawdown', async () => {
+    catalogRows = [];
+    const response = await router.request(resolveUrl(), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'ambiguous_product_variant', supported_variants: ['eod', 'intraday'] });
+  });
+
+  test('requires platform metadata for intraday and binds it to publication identity', async () => {
+    let response = await router.request(resolveUrl({ drawdown_type: 'intraday' }), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'ambiguous_product_variant' });
+    catalogRows = [catalogRow({ product: 'evaluation', plan: '50k-trailing-intraday', stage: 'new_eval_attempt', economic_context: 'purchased_untouched', platform: 'tradovate', inventory_complete: true, source_completeness: 1 })];
+    response = await router.request(resolveUrl({ drawdown_type: 'intraday', platform: 'rithmic' }), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'no_evaluation_publication' });
+  });
+
+  test('reports missing evaluation publication without falling back to PA', async () => {
+    catalogRows = [catalogRow()];
+    const response = await router.request(resolveUrl({ drawdown_type: 'eod' }), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'no_evaluation_publication' });
+  });
+
   test('requires bearer auth and performs no query when unauthenticated', async () => {
     const response = await router.request(catalogUrl());
     expect(response.status).toBe(401);
@@ -294,7 +334,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     const response = await router.request(catalogUrl(), { headers: auth });
     expect(response.status).toBe(200);
     expect(queryText).toContain('FROM winner_economic_evaluations wee');
-    expect(queryText).toContain('JOIN economic_active_model_epoch eme ON eme.id = wee.epoch_id');
+    expect(queryText).toContain('JOIN opportunity_readable_epochs eme ON eme.id = wee.epoch_id');
     expect(queryText).toContain('JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode');
     expect(queryText).toContain("DATE_TRUNC('milliseconds', CURRENT_TIMESTAMP)");
     expect(queryText).toContain('wee.available_at <= cutoff.as_of');
