@@ -14,7 +14,7 @@ function bounded(value: string | undefined, fallback: number, max: number): numb
 }
 
 router.get('/api/discovery/shortlist', async (c) => {
-  const allowed = new Set(['publication_id', 'limit', 'offset', 'goal', 'product', 'instrument', 'session', 'account_size', 'evaluation_fee', 'activation_fee']);
+  const allowed = new Set(['publication_id', 'limit', 'offset', 'goal', 'product', 'plan', 'account_type', 'firm', 'instrument', 'session', 'account_size', 'evaluation_fee', 'activation_fee']);
   const unknown = [...new URL(c.req.url).searchParams.keys()].find((key) => !allowed.has(key));
   if (unknown) return c.json({ error: 'unsupported_discovery_parameter', parameter: unknown }, 400);
   const limit = bounded(c.req.query('limit'), 5, 5);
@@ -26,6 +26,11 @@ router.get('/api/discovery/shortlist', async (c) => {
   if (accountSize !== undefined && (!/^\d+$/.test(accountSize) || Number(accountSize) < 1)) return c.json({ error: 'invalid_account_size' }, 400);
   for (const [name, value] of [['evaluation_fee', evaluationFee], ['activation_fee', activationFee]] as const) {
     if (value !== undefined && (!/^\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)))) return c.json({ error: `invalid_${name}` }, 400);
+  }
+  const selectors = ['goal', 'product', 'plan', 'account_type', 'firm', 'instrument', 'session'] as const;
+  for (const selector of selectors) {
+    const value = c.req.query(selector);
+    if (value !== undefined && !value.trim()) return c.json({ error: `invalid_${selector}` }, 400);
   }
   const requestedId = c.req.query('publication_id')?.trim() || null;
   if (requestedId && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(requestedId)) {
@@ -44,22 +49,39 @@ router.get('/api/discovery/shortlist', async (c) => {
     const product = c.req.query('product');
     const instrument = c.req.query('instrument');
     const session = c.req.query('session');
-    if (goal || product || instrument || session) {
+    const plan = c.req.query('plan');
+    const accountType = c.req.query('account_type');
+    const firm = c.req.query('firm');
+    if (goal || product || plan || accountType || firm || instrument || session) {
       const items = (publication.items ?? publication.candidates ?? []).filter((candidate) => {
         const strategy = (candidate.strategy ?? {}) as Record<string, unknown>;
         const candidateProduct = (candidate.product ?? {}) as Record<string, unknown>;
         return (!goal || candidateProduct.goal === goal || strategy.goal === goal)
           && (!product || candidateProduct.product === product)
+          && (!plan || candidateProduct.plan === plan)
+          && (!accountType || candidateProduct.account_type === accountType)
+          && (!firm || candidateProduct.firm === firm)
           && (!instrument || strategy.instrument === instrument)
           && (!session || strategy.session === session);
       });
       publication = { ...publication, items, population: { ...publication.population, filtered_candidate_count: items.length } };
     }
     const response = buildDiscoveryResponse(publication, row.publication_id, limit, offset);
+    const selectedCandidates = publication.items ?? publication.candidates ?? [];
+    const candidateSizes = selectedCandidates
+      .map((candidate) => (candidate.product as Record<string, unknown> | undefined)?.account_size)
+      .filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
+    const requestedSize = accountSize ? Number(accountSize) : null;
+    const compatibility = requestedSize === null || candidateSizes.length === 0
+      ? 'unknown' as const
+      : candidateSizes.every((size) => size === requestedSize) ? 'compatible' as const : 'incompatible' as const;
+    const supplied = accountSize !== undefined || evaluationFee !== undefined || activationFee !== undefined;
     return c.json({ ...response, economic_overlay: {
-      status: accountSize || evaluationFee || activationFee ? 'supplied' : 'unknown',
-      account_size: accountSize ? Number(accountSize) : null,
-      costs: { evaluation_fee: evaluationFee ? Number(evaluationFee) : null, activation_fee: activationFee ? Number(activationFee) : null },
+      status: supplied ? 'supplied' : 'unknown',
+      account_size: requestedSize,
+      compatibility,
+      costs: { evaluation_fee: evaluationFee === undefined ? null : Number(evaluationFee), activation_fee: activationFee === undefined ? null : Number(activationFee) },
+      cost_status: evaluationFee === undefined && activationFee === undefined ? 'unknown' : 'user_supplied',
       affects_ranking: false,
     } });
   } catch (error) {

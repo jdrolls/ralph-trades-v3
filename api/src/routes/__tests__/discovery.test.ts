@@ -4,7 +4,7 @@ import type { Hono } from 'hono';
 process.env.RALPH_API_INTERNAL_SECRET = 'discovery-test-secret-32-characters';
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
 const policy = { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
-const item = (id: string) => ({ candidate_id: id, diversity_key: id, strategy: { instrument: 'NQ', session: 'RTH' }, research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', net_profit: 100, max_drawdown: 10, trades: 20, strength: 80 }, forward: { pass_probability_5_sessions: 0.8, failure_probability: 0.1, blocks: 2 } }, product: { goal: 'evaluation', product: 'apex' }, execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null } });
+const item = (id: string) => ({ candidate_id: id, diversity_key: id, strategy: { instrument: 'NQ', session: 'RTH' }, research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', net_profit: 100, max_drawdown: 10, trades: 20, strength: 80 }, forward: { status: 'measured', pass_probability_5_sessions: 0.8, failure_probability: 0.1, blocks: 2 } }, product: { goal: 'evaluation', product: 'apex', firm: 'apex', plan: '50k', account_type: 'evaluation' }, execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null } });
 const payload = () => ({ contract_version: 'discovery-evidence/v1', publication_id: '11111111-1111-4111-8111-111111111111', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 'snapshot-1', snapshot_hash: 'a'.repeat(64), revision: 'r1' }, policy: { ...policy, thresholds: { ...policy.thresholds } }, population: { candidate_count: 2 }, items: [item('a'), item('b')] });
 let rows: unknown[] = [];
 const sql = ((strings: TemplateStringsArray, ...values: unknown[]) => Promise.resolve(rows)) as unknown as { (...args: unknown[]): Promise<unknown[]> };
@@ -29,5 +29,25 @@ describe('GET /api/discovery/shortlist', () => {
     const response = await router.request('/api/discovery/shortlist?account_size=50000&evaluation_fee=20&activation_fee=80', { headers: auth });
     const body = await response.json();
     expect(body.economic_overlay).toMatchObject({ status: 'supplied', affects_ranking: false, account_size: 50000, costs: { evaluation_fee: 20, activation_fee: 80 } });
+  });
+  test.serial('keeps normal no-fee discovery explicit and filters supported product identity', async () => {
+    const response = await router.request('/api/discovery/shortlist?firm=apex&plan=50k&account_type=evaluation', { headers: auth });
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.items).toHaveLength(2);
+    expect(body.economic_overlay).toMatchObject({ status: 'unknown', compatibility: 'unknown', costs: { evaluation_fee: null, activation_fee: null }, cost_status: 'unknown', affects_ranking: false });
+  });
+  test.serial('returns research without recommendation when an unknown product filter matches nothing', async () => {
+    const response = await router.request('/api/discovery/shortlist?product=unknown-product', { headers: auth });
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.items).toEqual([]);
+    expect(body.research_only).toEqual([]);
+    expect(body.economic_overlay.status).toBe('unknown');
+  });
+  test.serial('reports supplied account size compatibility without changing rank', async () => {
+    const response = await router.request('/api/discovery/shortlist?account_size=50000&activation_fee=0', { headers: auth });
+    const body = await response.json();
+    expect(body.economic_overlay).toMatchObject({ status: 'supplied', compatibility: 'unknown', costs: { activation_fee: 0, evaluation_fee: null }, affects_ranking: false });
   });
 });
