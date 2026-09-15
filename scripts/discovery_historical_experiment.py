@@ -185,6 +185,22 @@ def replay(row, frame, *, trade_start=None, timed=True):
     return paths, config
 
 
+def recent_features(paths, day, window):
+    recent = [p for p in paths if day - window <= p.session_day < day
+              and getattr(p, 'entry_session_day', p.session_day) >= day - window
+              and getattr(p, 'closed', True)]
+    net = sum(p.terminal_profit for p in recent)
+    balance = peak = drawdown = 0.0
+    for path in recent:
+        for point in path.path_points:
+            peak = max(peak, balance + point)
+            drawdown = max(drawdown, peak - balance - point)
+        balance += path.terminal_profit
+    return {'strength_score': proxy_score(net, drawdown, len(recent)),
+            'net_drawdown': net / max(drawdown, 1.0), 'recent_net': net,
+            'trades': len(recent), 'max_drawdown': drawdown}
+
+
 def prior_features(row, frame, decision):
     cutoff = pd.Timestamp(decision, tz='UTC')
     frame = frame.loc[frame.index < cutoff]
@@ -203,22 +219,14 @@ def prior_features(row, frame, decision):
     paths, config = replay(row, frame, trade_start=trading_start)
     quality = evaluate_quality(paths, decisions, config, data_end_day=last)
     total = quality.complete_count + quality.censored_count
-    recent = [p for p in paths if day - 30 <= p.session_day < day
-              and getattr(p, 'entry_session_day', p.session_day) >= day - 30 and getattr(p, 'closed', True)]
-    net = sum(p.terminal_profit for p in recent)
-    balance = peak = drawdown = 0.0
-    for path in recent:
-        for point in path.path_points:
-            peak = max(peak, balance + point)
-            drawdown = max(drawdown, peak - balance - point)
-        balance += path.terminal_profit
     five = next(p for p in quality.deadlines if p.deadline_trading_sessions == 5)
     return {'prior_pass5_probability': five.lower_bound,
         'total_pass_rate': quality.pass_count / total,
         'failure_upper_bound': (quality.failure_count + quality.censored_count) / total,
-        'strength_score': proxy_score(net, drawdown, len(recent)),
-        'net_drawdown': net / max(drawdown, 1.0), 'recent_net': net,
-        'trades': len(recent), 'max_drawdown': drawdown,
+        **recent_features(paths, day, 30),
+        # Diagnostics only: never choose the ranking window on holdout outcomes.
+        'recent_window_sensitivity': {str(window): recent_features(paths, day, window)
+                                      for window in (21, 45)},
         'nonoverlap_blocks': quality.nonoverlapping_block_count}, asdict(quality)
 
 
