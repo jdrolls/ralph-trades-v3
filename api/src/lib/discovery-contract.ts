@@ -128,7 +128,7 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
   if (publication.contract_version !== DISCOVERY_CONTRACT_VERSION) return 'contract_version_mismatch';
   if (publication.publication_id !== publicationId) return 'publication_id_mismatch';
   if (!publication.as_of || Number.isNaN(Date.parse(publication.as_of)) || !publication.source?.snapshot_id || !publication.source?.snapshot_hash || !publication.source?.revision) return 'incomplete_source_identity';
-  if (publication.policy?.validation_status !== 'validated') return 'policy_not_validated';
+  if (!['validated', 'requires_historical_validation'].includes(String(publication.policy?.validation_status))) return 'invalid_policy_validation_status';
   if (publication.policy?.version !== DISCOVERY_POLICY_VERSION) return 'policy_version_mismatch';
   const thresholds = publication.policy.thresholds;
   if (!thresholds || typeof thresholds !== 'object' || Array.isArray(thresholds)) return 'policy_thresholds_missing';
