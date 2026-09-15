@@ -108,6 +108,16 @@ def test_validated_policy_explains_zero_observed_pass_abstention():
     assert "no_observed_forward_pass" in candidate["rejection_reasons"]
 
 
+def test_quality_status_failure_never_claims_all_gates_passed():
+    raw = validated_capture()
+    raw["candidates"][0]["post_discovery"]["quality"]["status"] = "insufficient"
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
+    candidate = build_publication(raw, THRESHOLDS, validation_report())["items"][0]
+    assert candidate["research"]["recommendation_eligible"] is False
+    assert candidate["reasons"] == ["forward_quality_not_measured"]
+    assert candidate["weakness"] == "forward_quality_not_measured"
+
+
 def test_promotion_rejects_no_qualifying_calibration():
     report = validation_report()
     report["calibration"]["metrics"]["n"] = 0

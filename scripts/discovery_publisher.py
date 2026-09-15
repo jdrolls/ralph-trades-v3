@@ -101,6 +101,7 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
         reason for reason, failed in (
             ("policy_not_validated", not validated),
             ("forward_evidence_unavailable", not has_forward),
+            ("forward_quality_not_measured", has_forward and quality.get("status", "measured") in {"unavailable", "insufficient"}),
             ("no_observed_forward_pass", has_forward and not (finite(quality.get("pass_count"), "pass count") or 0) > 0),
             ("recent_evidence_not_positive", recent.get("status") != "observed_positive" or not (float(recent.get("net_profit") or 0) > 0)),
             ("recent_sample_below_threshold", int(recent.get("trades", -1)) < int(thresholds["min_recent_trades"])),

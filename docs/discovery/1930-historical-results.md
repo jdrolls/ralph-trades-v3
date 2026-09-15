@@ -1,5 +1,10 @@
 # Historical discovery comparison
 
+Report format `discovery-historical-experiment/v2` describes the retained bounded
+experiment. The manifest-driven runner now emits `v3`, which additionally binds
+the selected symbols and source-manifest hash. Old reports retain their original
+version and are not relabeled as newly produced evidence.
+
 ## Bounded NQ/MNQ experiment, 2026-09-15
 
 This experiment did **not** validate recommendation thresholds. No candidate

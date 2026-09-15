@@ -336,7 +336,7 @@ def run(args):
     calibration = [r for r in rows if r['block'] == 'calibration']
     holdout = [r for r in rows if r['block'] == 'holdout']
     report = compare(calibration, holdout) if calibration and holdout else {'status': 'insufficient_observations'}
-    report.update({'contract_version': 'discovery-historical-experiment/v2',
+    report.update({'contract_version': 'discovery-historical-experiment/v3',
         'manifest_hash': file_hash(args.manifest), 'historical_strategy_revision': HISTORICAL_REVISION,
         'source_manifest_hash': source_manifest_hash, 'symbols': list(symbols),
         'candidate_cohort_hash': file_hash(args.winner_cohort) if args.winner_cohort else None,

@@ -141,7 +141,7 @@ def test_run_constructs_hash_bound_report_from_manifest_sources(monkeypatch, tmp
     monkeypatch.setattr(experiment, 'compare', lambda calibration, holdout: {'schema': 'comparison/v1'})
     experiment.run(args)
     payload = json.loads(args.output.read_text())
-    assert payload['contract_version'] == 'discovery-historical-experiment/v2'
+    assert payload['contract_version'] == 'discovery-historical-experiment/v3'
     assert payload['source_manifest_hash'] == 'source-digest'
     assert payload['input_hashes'] == {'NQ': {'calibration': 'c', 'holdout': 'h', 'outcomes': 'o'}}
     assert payload['rows'] == [{'id': 'run-1', 'block': 'calibration'}, {'id': 'run-1', 'block': 'holdout'}]
