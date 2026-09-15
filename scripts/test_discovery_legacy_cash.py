@@ -18,3 +18,10 @@ def test_reports_missing_complete_prior_horizon_without_future_input():
     result = prior_legacy_cash_baseline((TradePath(100, 1, (-1, 1), 1),), config, 150, "NQ", 1)
     assert result["status"] == "unavailable"
     assert result["fee_scenario"]["quote_status"] == "modeled_counterfactual"
+
+
+def test_uses_one_start_per_trade_bearing_session_not_each_trade():
+    config, _ = purchased_apex_50k_contracts(1, platform="tradovate")
+    paths = (TradePath(100, 1, (-1, 1), 1), TradePath(100, 2, (-1, 2), 1), TradePath(120, 3, (-1, 3), 1))
+    result = prior_legacy_cash_baseline(paths, config, 250, "NQ", 1)
+    assert result["sample_count"] == 2

@@ -12,28 +12,31 @@ from dataclasses import replace
 
 def prior_legacy_cash_baseline(prior_paths, evaluation_config, decision_session_day: int,
                                instrument: str, strategy_contracts: float) -> dict:
-    from src.core.apex_evaluation_product import RULE_SOURCES, purchased_apex_50k_contracts
+    import numpy as np
+    from src.core.apex import _bounded_start_indices
+    from src.core.apex_evaluation_product import EVALUATION_RULE_VERSION, RULE_SOURCES, purchased_apex_50k_contracts
     from src.core.evaluation_lifecycle import evaluate_fresh_attempt_batch
+    from src.core.evaluation_lifecycle import _validate_trade_paths
     from src.core.pa_lifecycle import TradePath
     if isinstance(decision_session_day, bool) or not isinstance(decision_session_day, int):
         raise ValueError("decision_session_day must be an integer")
-    if any(not isinstance(path, TradePath) or path.session_day >= decision_session_day for path in prior_paths):
+    paths = tuple(prior_paths)
+    _validate_trade_paths(paths)
+    if any(not isinstance(path, TradePath) or path.session_day >= decision_session_day for path in paths):
         raise ValueError("legacy baseline paths must be TradePath rows strictly before decision")
     if evaluation_config.drawdown_type != "intraday":
         raise ValueError("legacy baseline requires the current Apex intraday evaluation contract")
     evaluation, funded_contract = purchased_apex_50k_contracts(float(strategy_contracts), platform="tradovate")
     if evaluation != evaluation_config:
-        # The caller's config remains authoritative, but product lifecycle must
-        # match the same account/rule family and cannot be silently substituted.
-        if (evaluation_config.account_size != evaluation.account_size
-                or evaluation_config.profit_target != evaluation.profit_target
-                or evaluation_config.trailing_drawdown != evaluation.trailing_drawdown):
-            raise ValueError("evaluation config does not match Apex 50K intraday product")
+        raise ValueError("evaluation config must exactly match Apex 50K intraday product")
     funded_config = replace(evaluation_config, daily_loss_limit=funded_contract.daily_loss_limit,
                             eval_max_contracts=evaluation_config.pa_max_contracts)
-    paths = tuple(prior_paths)
-    eligible = [index for index, path in enumerate(paths)
-                if path.session_day + 89 <= decision_session_day - 1]
+    dates = np.asarray([path.session_day for path in paths], dtype=np.int64)
+    candidate_dates = np.unique(dates)
+    candidate_dates = candidate_dates[candidate_dates >= decision_session_day - 364]
+    starts, _censored, complete_mask = _bounded_start_indices(
+        dates, candidate_dates, decision_session_day - 1, 90)
+    eligible = [int(start) for start, complete in zip(starts, complete_mask) if complete]
     if not eligible:
         return {"status": "unavailable", "reason": "no_complete_prior_90_day_starts", "sample_count": 0,
                 "fee_scenario": {"evaluation_fee": 59.0, "activation_fee": 0.0, "quote_status": "modeled_counterfactual"}}
@@ -41,7 +44,7 @@ def prior_legacy_cash_baseline(prior_paths, evaluation_config, decision_session_
     batch = evaluate_fresh_attempt_batch(
         paths, tuple(eligible), mask, evaluation, paths, funded_contract,
         evaluation_fee=59.0, activation_fee=0.0,
-        evaluation_rule_version="apex-50k-intraday-tradovate-counterfactual-v1",
+        evaluation_rule_version=EVALUATION_RULE_VERSION,
         evidence=tuple(RULE_SOURCES) + ("modeled fee scenario: evaluation $59, activation $0; not a historical quote",),
         horizon_days=30, cash_horizon_days=90, economic_context="new_purchase",
         strategy_identity=f"historical-baseline:{instrument};contracts:{float(strategy_contracts):g}",
