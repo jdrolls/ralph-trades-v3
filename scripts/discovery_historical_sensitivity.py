@@ -10,6 +10,7 @@ fresh causal replay.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -118,7 +119,7 @@ def _near_parameter_summary(rows: list[dict[str, Any]], cohort: dict[str, Any] |
             "neighbor_fraction": neighbors / len(analyzed)}
 
 
-def analyze(report: dict[str, Any], cohort: dict[str, Any] | None = None) -> dict[str, Any]:
+def analyze(report: dict[str, Any], cohort: dict[str, Any] | None = None, source_report_hash: str | None = None) -> dict[str, Any]:
     rows = [row for row in report.get("rows", []) if isinstance(row, dict)]
     holdout = [row for row in rows if row.get("block") == "holdout"]
     cash = {}
@@ -128,7 +129,7 @@ def analyze(report: dict[str, Any], cohort: dict[str, Any] | None = None) -> dic
     return {
         "schema": "discovery-historical-sensitivity/v1",
         "source_report_contract": report.get("contract_version"),
-        "source_report_hash": report.get("artifact_hash", report.get("manifest_hash")),
+        "source_report_hash": source_report_hash or report.get("artifact_hash", report.get("manifest_hash")),
         "selection_policy": "fixed prior-cash rank; no threshold tuning or outcome-based selection",
         "cash_outlier_sensitivity": cash,
         "near_parameter_sensitivity": _near_parameter_summary(holdout, cohort),
@@ -144,10 +145,12 @@ def main() -> int:
     parser.add_argument("--cohort", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    report = json.loads(args.report.read_text())
+    report_bytes = args.report.read_bytes()
+    report = json.loads(report_bytes)
     cohort = json.loads(args.cohort.read_text()) if args.cohort else None
+    report_hash = hashlib.sha256(report_bytes).hexdigest()
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(analyze(report, cohort), indent=2, sort_keys=True) + "\n")
+    args.output.write_text(json.dumps(analyze(report, cohort, report_hash), indent=2, sort_keys=True) + "\n")
     return 0
 
 
