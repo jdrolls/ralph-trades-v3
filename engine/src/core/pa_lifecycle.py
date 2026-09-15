@@ -13,16 +13,41 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import date
+from functools import lru_cache
 import math
 from typing import Iterable, Literal, Mapping, Sequence
 
 import numpy as np
+from pandas.tseries.holiday import USFederalHolidayCalendar
 from numba import njit
 
 
 PA_LIFECYCLE_VERSION = "pa-cash-lifecycle-v1"
 PA_RESULT_VERSION = "pa-cash-result-v1"
 WITHDRAWAL_POLICY_VERSION = "earliest-valid-maximum-v1"
+
+
+@lru_cache(maxsize=128)
+def _bank_holidays(year: int) -> frozenset[int]:
+    return frozenset(
+        day.date().toordinal() for day in USFederalHolidayCalendar().holidays(
+            start=f"{year}-01-01", end=f"{year}-12-31",
+        )
+    )
+
+
+def payout_settlement_day(request_day: int, rule: PayoutRule) -> int:
+    """Advance actual receipt time using the contract's declared day unit."""
+    if rule.settlement_calendar == "calendar_days":
+        return request_day + rule.settlement_delay_days
+    remaining = rule.settlement_delay_days
+    day = request_day
+    while remaining:
+        day += 1
+        civil = date.fromordinal(day)
+        if civil.weekday() < 5 and day not in _bank_holidays(civil.year):
+            remaining -= 1
+    return day
 
 
 class LifecycleContractError(ValueError):
@@ -67,6 +92,7 @@ class PayoutRule:
     )
     request_cadence_days: int = 0
     settlement_delay_days: int = 0
+    settlement_calendar: Literal["calendar_days", "us_banking_days"] = "calendar_days"
     debit_timing: Literal["request", "settlement"] = "request"
     transfer_cost: float = 0.0
     maximum_payouts: int | None = None
@@ -204,6 +230,10 @@ class PALifecycleContract:
             raise LifecycleContractError("request fraction must be in (0, 1]")
         if payout.request_cadence_days < 0 or payout.settlement_delay_days < 0:
             raise LifecycleContractError("payout timing cannot be negative")
+        if payout.settlement_calendar not in {"calendar_days", "us_banking_days"}:
+            raise LifecycleContractError("unsupported payout settlement calendar")
+        if not isinstance(payout.settlement_delay_days, int) or isinstance(payout.settlement_delay_days, bool):
+            raise LifecycleContractError("payout settlement delay must be an integer")
         if payout.transfer_cost < 0:
             raise LifecycleContractError("transfer cost cannot be negative")
         if payout.maximum_payouts is not None and payout.maximum_payouts <= 0:
@@ -865,7 +895,7 @@ def simulate_pa_lifecycle(
         if contract.post_payout_floor_balance is not None:
             floor = max(floor, contract.post_payout_floor_balance)
         pending = PendingPayout(
-            ordinal, day, day + rule.settlement_delay_days, gross,
+            ordinal, day, payout_settlement_day(day, rule), gross,
             gross_trader_share, applied_transfer_cost, trader_cash,
         )
         payout_ordinal = ordinal
