@@ -12,9 +12,9 @@ on Jarvis.
 
 Verification completed during implementation:
 
-- Full API suite: 546 passed before the additional freshness-route regression;
-  the focused route suite including that regression passed 12 tests.
-- Dora consumer suite: 70 tests / 307 assertions passed.
+- Full API suite at the current implementation: 547 passed.
+- Dora consumer suite after bare/concise entry-point corrections: 71 tests /
+  308 assertions passed. Those later corrections require a separate GLM delta review.
 - Dashboard production build passed.
 - Source-coverage and runner regression suite: 12 passed.
 - Higher-timeframe replay integration: 2 passed.
