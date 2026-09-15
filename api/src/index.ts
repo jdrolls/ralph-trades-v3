@@ -29,6 +29,7 @@ import homeRouter from './routes/home';
 import forwardTestRouter from './routes/forward-test';
 import evidenceVelocityCampaignRouter from './routes/evidence-velocity-campaign';
 import opportunitiesRouter from './routes/opportunities';
+import discoveryRouter from './routes/discovery';
 
 const app = new Hono();
 
@@ -51,6 +52,7 @@ app.route('/', homeRouter);
 app.route('/', forwardTestRouter);
 app.route('/', evidenceVelocityCampaignRouter);
 app.route('/', opportunitiesRouter);
+app.route('/', discoveryRouter);
 
 const port = parseInt(process.env.PORT || '4000');
 
