@@ -53,7 +53,7 @@ router.get('/api/discovery/shortlist', async (c) => {
           && (!instrument || strategy.instrument === instrument)
           && (!session || strategy.session === session);
       });
-      publication = { ...publication, items };
+      publication = { ...publication, items, population: { ...publication.population, filtered_candidate_count: items.length } };
     }
     const response = buildDiscoveryResponse(publication, row.publication_id, limit, offset);
     return c.json({ ...response, economic_overlay: {

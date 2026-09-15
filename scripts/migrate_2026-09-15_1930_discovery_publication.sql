@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS public.discovery_evidence_publications (
     candidate_count INTEGER NOT NULL CHECK (candidate_count >= 0),
     payload JSONB NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (as_of <= published_at),
     CHECK (payload->>'contract_version' = contract_version),
     CHECK (payload->>'publication_id' = publication_id::text)
 );
@@ -30,6 +31,11 @@ DROP TRIGGER IF EXISTS discovery_evidence_publications_immutable ON public.disco
 CREATE TRIGGER discovery_evidence_publications_immutable
     BEFORE UPDATE OR DELETE ON public.discovery_evidence_publications
     FOR EACH ROW EXECUTE FUNCTION public.reject_discovery_publication_mutation();
+
+DROP TRIGGER IF EXISTS discovery_evidence_publications_no_truncate ON public.discovery_evidence_publications;
+CREATE TRIGGER discovery_evidence_publications_no_truncate
+    BEFORE TRUNCATE ON public.discovery_evidence_publications
+    FOR EACH STATEMENT EXECUTE FUNCTION public.reject_discovery_publication_mutation();
 
 DO $$ DECLARE role_name TEXT;
 BEGIN

@@ -3,15 +3,155 @@
   "$id": "https://ralph.rhds.dev/contracts/discovery-evidence-v1.json",
   "title": "Ralph fee-independent discovery evidence publication",
   "type": "object",
-  "required": ["contract_version", "publication_id", "as_of", "source", "policy", "population", "items"],
+  "required": [
+    "contract_version",
+    "publication_id",
+    "as_of",
+    "source",
+    "policy",
+    "population",
+    "items"
+  ],
   "properties": {
-    "contract_version": {"const": "discovery-evidence/v1"},
-    "publication_id": {"type": "string", "format": "uuid"},
-    "as_of": {"type": "string", "format": "date-time"},
-    "source": {"type": "object", "required": ["snapshot_id", "snapshot_hash", "revision"], "properties": {"snapshot_id": {"type": "string", "minLength": 1}, "snapshot_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "revision": {"type": "string", "minLength": 1}, "available_at": {"type": ["string", "null"], "format": "date-time"}}, "additionalProperties": true},
-    "policy": {"type": "object", "required": ["version", "validation_status", "thresholds"], "properties": {"version": {"const": "fast-pass-recent-strength-risk/v1"}, "validation_status": {"enum": ["validated", "requires_historical_validation"]}, "thresholds": {"type": "object", "required": ["min_recent_trades", "max_source_age_days", "max_failure_probability", "max_drawdown", "min_blocks"], "additionalProperties": {"type": "number", "minimum": 0}}}, "additionalProperties": true},
-    "population": {"type": "object", "additionalProperties": true},
-    "items": {"type": "array", "items": {"$ref": "#/$defs/candidate"}}
+    "contract_version": {
+      "const": "discovery-evidence/v1"
+    },
+    "publication_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "as_of": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "snapshot_id",
+        "snapshot_hash",
+        "revision"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "snapshot_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "available_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": true
+    },
+    "policy": {
+      "type": "object",
+      "required": [
+        "version",
+        "validation_status",
+        "thresholds"
+      ],
+      "properties": {
+        "version": {
+          "const": "fast-pass-recent-strength-risk/v1"
+        },
+        "validation_status": {
+          "enum": [
+            "validated",
+            "requires_historical_validation"
+          ]
+        },
+        "thresholds": {
+          "type": "object",
+          "required": [
+            "min_recent_trades",
+            "max_source_age_days",
+            "max_failure_probability",
+            "max_drawdown",
+            "min_blocks"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "population": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/candidate"
+      }
+    }
   },
-  "$defs": {"candidate": {"type": "object", "required": ["candidate_id", "research", "product", "execution", "economic"], "properties": {"candidate_id": {"type": "string", "minLength": 1}, "research": {"type": "object", "required": ["recommendation_eligible", "status", "recent", "forward"]}, "product": {"type": "object"}, "execution": {"type": "object"}, "economic": {"type": "object"}}, "additionalProperties": true}}
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "required": [
+        "candidate_id",
+        "research",
+        "product",
+        "execution",
+        "economic",
+        "strategy"
+      ],
+      "properties": {
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "research": {
+          "type": "object",
+          "required": [
+            "recommendation_eligible",
+            "status",
+            "recent",
+            "forward"
+          ]
+        },
+        "product": {
+          "type": "object"
+        },
+        "execution": {
+          "type": "object"
+        },
+        "economic": {
+          "type": "object"
+        },
+        "strategy": {
+          "type": "object",
+          "required": [
+            "instrument",
+            "session"
+          ],
+          "properties": {
+            "instrument": {
+              "type": "string",
+              "minLength": 1
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
 }

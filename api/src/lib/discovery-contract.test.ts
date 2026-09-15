@@ -1,16 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import { buildDiscoveryResponse, rankDiscoveryCandidates } from './discovery-contract';
+import { buildDiscoveryResponse, rankDiscoveryCandidates, validateDiscoveryPublication } from './discovery-contract';
 
 const policy = { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
 
 const candidate = (id: string, strength: number | null, pass: number | null, diversity_key = id) => ({
-  candidate_id: id, diversity_key,
+  candidate_id: id, diversity_key, strategy: { instrument: "NQ", session: "GLOBEX" }, product: { goal: "evaluation", product: "evaluation" },
   research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', strength, net_profit: strength === null ? null : strength, max_drawdown: 10, trades: 20 }, forward: { pass_probability_5_sessions: pass, failure_probability: 0.1, blocks: 1 } },
   execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null },
 });
 
 describe('fee-independent discovery contract', () => {
-  test('ranks recent strength then deadline probability and keeps execution separate', () => {
+  test('ranks deadline probability after recent strength gates and keeps execution separate', () => {
     const ranked = rankDiscoveryCandidates({ policy, items: [candidate('slow', 80, 0.9), candidate('fast', 90, 0.5)] });
     expect(ranked.map((row) => row.candidate_id)).toEqual(['slow', 'fast']);
     expect(ranked[0].reasons).toEqual(['costs_unknown_until_supplied', 'eval_pass_probability_included', 'execution_readiness_separate', 'recent_strength_included']);
@@ -34,4 +34,30 @@ describe('fee-independent discovery contract', () => {
     const ranked = rankDiscoveryCandidates({ policy: { ...policy, validation_status: 'requires_historical_validation' }, items: [candidate('a', 5, 0.9)] });
     expect(ranked).toEqual([]);
   });
+});
+
+
+test('rejects numeric strings and missing filter identity', () => {
+  const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy: { ...policy, thresholds: { ...policy.thresholds, min_recent_trades: '10' } }, population: { candidate_count: 1 }, items: [candidate('a', 80, 0.8)] };
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('invalid_threshold_min_recent_trades');
+  const valid = { ...p, policy };
+  const noStrategy = { ...valid, items: [{ ...valid.items[0], strategy: undefined }] };
+  expect(validateDiscoveryPublication(noStrategy, 'pub')).toBe('strategy_identity_missing');
+});
+
+test('research results remain bounded and pageable without recommendations', () => {
+  const p = { policy: { ...policy, validation_status: 'requires_historical_validation' }, items: [candidate('a', 80, 0.8), candidate('b', 70, 0.7)] };
+  const first = buildDiscoveryResponse(p, 'pub', 1, 0);
+  const second = buildDiscoveryResponse(p, 'pub', 1, 1);
+  expect(first.items).toEqual([]);
+  expect(first.research_only.map(x => x.candidate_id)).toEqual(['a']);
+  expect(second.research_only.map(x => x.candidate_id)).toEqual(['b']);
+  expect(first.research_pagination.total).toBe(2);
+});
+
+
+test('rejects invalid source hashes and unreconciled publication populations', () => {
+  const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'bad', revision: 'r' }, policy, population: { candidate_count: 1 }, items: [candidate('a', 80, 0.8)] };
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('incomplete_source_identity');
+  expect(validateDiscoveryPublication({ ...p, source: { ...p.source, snapshot_hash: 'a'.repeat(64) }, population: { candidate_count: 2 } }, 'pub')).toBe('population_count_mismatch');
 });

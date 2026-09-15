@@ -35,3 +35,10 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
         for start in result['quality']['starts'])
     assert 'fee_context' not in result
     assert result['historical_run_provenance_available'] is False
+
+
+def test_recent_insufficiency_does_not_disable_legacy_critical_live_score():
+    from refresh_winner_scores import compute_proxy_score
+    from src.core.performance_evidence import proxy_score
+    assert compute_proxy_score(-100, 200, 5) == 0.0
+    assert proxy_score(-100, 200, 5) is None

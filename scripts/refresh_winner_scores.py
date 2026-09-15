@@ -216,8 +216,17 @@ def get_instrument_config(symbol: str) -> Optional[dict]:
     )
 
 
-# Public alias retained for callers; bulk and weekly refresh share semantics.
-from src.core.performance_evidence import proxy_score as compute_proxy_score
+from src.core.performance_evidence import proxy_score
+
+
+def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: int) -> float:
+    """Preserve the legacy fresh/forward score used by critical-live alerts.
+
+    Recent evidence uses proxy_score directly so insufficient recent samples
+    remain NULL. Do not change the legacy full-window alarm's zero semantics.
+    """
+    score = proxy_score(net_profit, max_drawdown, total_trades)
+    return 0.0 if score is None else score
 
 
 def _entry_to_et(ts):
@@ -569,7 +578,7 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
         )
         recent_score = None
         if "error" not in recent:
-            recent_score = compute_proxy_score(
+            recent_score = proxy_score(
                 recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
             )
 

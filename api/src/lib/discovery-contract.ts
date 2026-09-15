@@ -27,9 +27,7 @@ export type DiscoveryPublication = {
 };
 
 function numberOrNull(value: unknown): number | null {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function hash(value: unknown): string {
@@ -127,7 +125,7 @@ export function researchOnlyCandidates(publication: DiscoveryPublication): Disco
 export function validateDiscoveryPublication(publication: DiscoveryPublication, publicationId: string): string | null {
   if (publication.contract_version !== DISCOVERY_CONTRACT_VERSION) return 'contract_version_mismatch';
   if (publication.publication_id !== publicationId) return 'publication_id_mismatch';
-  if (!publication.as_of || Number.isNaN(Date.parse(publication.as_of)) || !publication.source?.snapshot_id || !publication.source?.snapshot_hash || !publication.source?.revision) return 'incomplete_source_identity';
+  if (!publication.as_of || Number.isNaN(Date.parse(publication.as_of)) || !publication.source?.snapshot_id || typeof publication.source?.snapshot_hash !== 'string' || !/^[a-f0-9]{64}$/.test(publication.source.snapshot_hash) || !publication.source?.revision) return 'incomplete_source_identity';
   if (!['validated', 'requires_historical_validation'].includes(String(publication.policy?.validation_status))) return 'invalid_policy_validation_status';
   if (publication.policy?.version !== DISCOVERY_POLICY_VERSION) return 'policy_version_mismatch';
   const thresholds = publication.policy.thresholds;
@@ -139,10 +137,15 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
   }
   const candidates = publication.items ?? publication.candidates;
   if (!Array.isArray(candidates)) return 'missing_candidates';
+  if (publication.population?.candidate_count !== candidates.length) return 'population_count_mismatch';
   const ids = new Set<string>();
   for (const candidate of candidates) {
     if (!id(candidate) || ids.has(id(candidate)) || !candidate.research || !candidate.product || !candidate.execution || !candidate.economic) return 'candidate_axes_missing_or_duplicate';
     ids.add(id(candidate));
+    if (candidate.diversity_key !== undefined && (typeof candidate.diversity_key !== 'string' || !candidate.diversity_key.trim())) return 'invalid_diversity_key';
+    const strategy = candidate.strategy as Record<string, unknown> | undefined;
+    if (!strategy || typeof strategy.instrument !== 'string' || !strategy.instrument
+      || typeof strategy.session !== 'string' || !strategy.session) return 'strategy_identity_missing';
     const recent = candidate.research.recent;
     const forward = candidate.research.forward;
     if (!recent || typeof recent !== 'object' || !forward || typeof forward !== 'object') return 'research_evidence_missing';
@@ -180,7 +183,8 @@ export function buildDiscoveryResponse(
     },
     population: publication.population ?? { candidate_count: (publication.items ?? publication.candidates ?? []).length },
     items: ranked.slice(offset, offset + limit),
-    research_only: researchOnly,
+    research_only: researchOnly.slice(offset, offset + limit),
+    research_pagination: { limit, offset, total: researchOnly.length },
     pagination: { limit, offset, total: ranked.length, result_set_hash: resultSetHash, order: 'eval_pass_probability_5_sessions,recent_strength,max_drawdown,candidate_id' },
   };
 }
