@@ -757,6 +757,33 @@ def test_fresh_pass_charges_activation_once_and_rejects_pre_handoff_trades():
         )
 
 
+@pytest.mark.parametrize("passed", [False, True])
+def test_purchased_evaluation_preserves_sunk_fee_and_charges_future_activation(passed):
+    handoff = EvaluationHandoff(
+        purchase_day=1, decision_day=5, passed=passed,
+        evaluation_fee=35.0, activation_fee=140.0,
+        activation_delay_days=2, rule_version="synthetic-eval-v1",
+        evidence=("fixture",), economic_context="purchased_untouched",
+    )
+    rows = [trade(7, 100.0)] if passed else []
+    funded = replace(contract(qualifying_days=99), phase="funded")
+    purchased = simulate_fresh_attempt(handoff, rows, funded, horizon_end_day=7)
+    new_purchase = simulate_fresh_attempt(
+        replace(handoff, economic_context="new_purchase"), rows, funded,
+        horizon_end_day=7,
+    )
+    assert purchased.sunk_prop_costs == pytest.approx(35.0)
+    assert purchased.incremental_prop_costs == pytest.approx(140.0 if passed else 0.0)
+    assert purchased.net_cash == pytest.approx(new_purchase.net_cash + 35.0)
+    assert purchased.trader_cash_received == 0.0
+    assert [event.detail for event in purchased.ledger if event.kind == "cost_evaluation"] == ["sunk"]
+    with pytest.raises(ValueError, match="economic context"):
+        simulate_fresh_attempt(
+            replace(handoff, economic_context="unknown"), rows, funded,
+            horizon_end_day=7,
+        )
+
+
 def test_reference_and_compiled_hot_path_have_identical_randomized_ledgers():
     rng = np.random.default_rng(1898)
     reference_results = []

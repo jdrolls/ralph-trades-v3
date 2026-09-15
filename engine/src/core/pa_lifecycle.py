@@ -291,8 +291,11 @@ class EvaluationHandoff:
     failed_reason: Literal["evaluation_failed", "evaluation_expired"] = (
         "evaluation_failed"
     )
+    economic_context: Literal["new_purchase", "purchased_untouched"] = "new_purchase"
 
     def validate(self) -> None:
+        if self.economic_context not in {"new_purchase", "purchased_untouched"}:
+            raise ValueError("unsupported evaluation economic context")
         if self.decision_day < self.purchase_day:
             raise ValueError("evaluation decision cannot precede purchase")
         if self.activation_delay_days < 0:
@@ -1246,7 +1249,8 @@ def simulate_fresh_attempt(
     if any(not math.isfinite(cost.amount) or cost.amount < 0 for cost in extra):
         raise ValueError("additional attempt costs must be finite and non-negative")
     evaluation_cost = PropCost(
-        evaluation.purchase_day, "evaluation", evaluation.evaluation_fee
+        evaluation.purchase_day, "evaluation", evaluation.evaluation_fee,
+        incremental=evaluation.economic_context == "new_purchase",
     )
     if not evaluation.passed:
         incurred = tuple(
