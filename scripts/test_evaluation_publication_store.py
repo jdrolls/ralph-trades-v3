@@ -103,6 +103,10 @@ def test_prepare_pins_full_inventory_and_manifest_digest():
     report = {"source_revision": "rev", "purchase_context": asdict(context), "replays": [replay],
               "excluded": [{"winner_id": "w2", "reasons": ["unsupported"]}], "inventory_count": 2}
     prepared = store.prepare_publication(report, context, "rev")
+    provenance = __import__("json").loads(prepared["rows"][0]["provenance"])
+    assert provenance["evaluated_session"] == "GLOBEX"
+    assert provenance["research_session_diagnostic"] == "RTH"
+    assert "best_session" not in provenance
     assert len(prepared["manifest"]) == 2
     assert prepared["snapshot_hash"] == store.digest(report)
     assert "lifecycle_starts" not in __import__("json").loads(prepared["rows"][0]["lifecycle_result"])
@@ -122,3 +126,13 @@ def test_rejects_mixed_source_revisions_and_negative_costs():
         store.prepare_publication(report, context, "rev")
     with pytest.raises(ValueError, match="nonnegative"):
         store.cash_columns(item(starts=[attempt(net=110, trader=100, fee=-10)], dist=[110]))
+
+
+def test_rejects_research_session_substituted_for_evaluated_session():
+    context = Context()
+    replay = item()
+    replay["evaluated_session"] = "RTH"
+    report = {"source_revision": "rev", "purchase_context": asdict(context), "replays": [replay],
+              "excluded": [], "inventory_count": 1}
+    with pytest.raises(ValueError, match="evaluated_session=GLOBEX"):
+        store.prepare_publication(report, context, "rev")

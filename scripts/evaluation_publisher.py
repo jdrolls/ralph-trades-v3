@@ -196,6 +196,7 @@ def source_snapshot_hash(*, winner: Mapping[str, Any], replay: Mapping[str, Any]
         "execution_contract": replay["backtest_execution_contract"],
         "parameters": replay["parameters"], "product": PRODUCT, "plan": PLAN,
         "context": _jsonable(context.__dict__), "source_revision": source_revision(),
+        "evaluated_session": "GLOBEX",
     }
     return hashlib.sha256(json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

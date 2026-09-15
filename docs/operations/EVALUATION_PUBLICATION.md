@@ -42,6 +42,9 @@ resolution requires that same purchase date and remaining window.
 An unexpected replay failure aborts publication. Transaction costs already
 reduce trade paths; no additional aggregate transaction fee is invented.
 Overlapping starts are empirical observations, not independent trials.
+The replay uses the full GLOBEX session. A winner's research-only `best_session`
+is retained as diagnostic metadata; the published execution identity and
+consumer display use the session actually evaluated.
 
 Publish the exact reviewed artifact from the same source commit:
 
