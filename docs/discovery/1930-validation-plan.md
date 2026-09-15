@@ -59,3 +59,20 @@ The weekly recent proxy returns zero below ten trades; bulk refresh returns
 null. A shared definition will preserve null for insufficient observations and
 zero for observed nonpositive performance. Ten trades remains a display
 convention, not a calibrated recommendation threshold.
+
+## Full supported-timeframe extension (declared before replay)
+
+The initial 50-candidate NQ/MNQ study and 150-candidate broader study are
+retained, including their negative results. Review found an implementation
+restriction that excluded supported 5m/15m parameter sets. The next replay
+removes that restriction using the canonical signal alignment and 1m execution
+clock. It also removes the bounded sample cap for all 22 instruments attested
+by the existing broader source manifest. Candidate admission remains based on
+availability, identical strategy source, parameters, and source coverage only.
+
+April 20 calibration, July 1 holdout, the original threshold grid, 30-day
+outcome horizon, and 21/45-day diagnostic sensitivities remain unchanged.
+This is a development extension after observed negative results, not a newly
+untouched confirmatory study. No July or August outcome may be used to choose
+thresholds. A zero qualifying calibration sample cannot validate a release.
+Raw outputs, source hashes, exclusions, and prior reports must be preserved.

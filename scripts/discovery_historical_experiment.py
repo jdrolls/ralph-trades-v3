@@ -33,6 +33,7 @@ from src.core.pa_lifecycle import TradePath
 from src.core.performance_evidence import proxy_score
 from src.strategies import get_strategy
 from src.data.loader import resample_to_timeframe
+from src.backtest.signal_align import align_signals_to_1m
 from src.utils.trading_calendar import get_trading_days, trading_session_ordinals
 from discovery_policy_comparison import compare
 from discovery_legacy_cash import prior_legacy_cash_baseline
@@ -77,7 +78,7 @@ def candidate_universe(manifest, limit, symbols=None):
         if symbol not in allowed_symbols: reason = 'outside_bounded_instrument_cohort'
         elif strategy not in STABLE_STRATEGIES: reason = 'strategy_source_not_identical_at_decision'
         elif not isinstance(params, dict): reason = 'missing_parameters'
-        elif params.get('base_timeframe', '1m') != '1m': reason = 'unsupported_timeframe'
+        elif params.get('base_timeframe', '1m') not in {'1m','2m','5m','10m','15m','30m','60m'}: reason = 'unsupported_timeframe'
         elif pd.Timestamp(row['run_timestamp'], tz='UTC') >= pd.Timestamp(CALIBRATION_DAY, tz='UTC'):
             reason = 'candidate_not_available'
         key = (strategy, symbol, json.dumps(params, sort_keys=True))
@@ -155,11 +156,17 @@ def replay(row, frame, *, trade_start=None, timed=True):
     size = float(params.pop('contract_size', 1))
     config, _ = purchased_apex_50k_contracts(size, platform='tradovate')
     strategy = get_strategy(row['strategy_type_id'])
-    if params.get('base_timeframe', '1m') != '1m':
+    base_tf = params.get('base_timeframe', '1m')
+    required = list(strategy.required_timeframes)
+    timeframes = list(dict.fromkeys((required if len(required) > 1 else [base_tf]) + ['1m']))
+    if any(tf not in {'1m','2m','5m','10m','15m','30m','60m'} for tf in timeframes):
         raise ValueError('unsupported_timeframe')
     inputs = {timeframe: frame if timeframe == '1m' else resample_to_timeframe(frame, timeframe)
-              for timeframe in strategy.required_timeframes}
-    signals = strategy.generate_signals(inputs if len(inputs) > 1 else frame, params)
+              for timeframe in timeframes}
+    signals = strategy.generate_signals(inputs if len(required) > 1 or base_tf != '1m' else frame, params)
+    signals, entry_offset_bars = align_signals_to_1m(
+        signals, frame.index, base_timeframe=base_tf
+    )
     if trade_start is not None:
         # Indicators may use past warmup, but outcome accounts start flat at
         # the declared decision instant, never with a pre-decision position.
@@ -169,7 +176,8 @@ def replay(row, frame, *, trade_start=None, timed=True):
         symbol, ApexPhaseSimulator.INSTRUMENT_CONFIG[symbol], slippage_eta=0.1,
         historical_replay=False, fill_profile='baseline'))
     trades = backtester.run(frame, signals, tp_ticks=int(params.get('tp_ticks', 40)),
-                           sl_ticks=int(params.get('sl_ticks', 20)))
+                           sl_ticks=int(params.get('sl_ticks', 20)),
+                           entry_offset_bars=entry_offset_bars)
     if trades is None or trades.empty: return (), config
     if size != 1: trades = scale_trades_for_contract_size(trades, size, symbol)
     trades = trades.sort_values('CloseTime', kind='stable')
@@ -371,6 +379,6 @@ if __name__ == '__main__':
     parser.add_argument('--limit', type=int, default=50)
     parser.add_argument('--workers', type=int, default=1)
     parsed = parser.parse_args()
-    if isinstance(parsed.workers, bool) or parsed.workers < 1 or parsed.workers > 4:
-        parser.error('--workers must be an integer from 1 through 4')
+    if isinstance(parsed.workers, bool) or parsed.workers < 1 or parsed.workers > 8:
+        parser.error('--workers must be an integer from 1 through 8')
     run(parsed)
