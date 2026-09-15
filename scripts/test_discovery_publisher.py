@@ -1,0 +1,42 @@
+import pytest
+from discovery_publisher import build_publication
+
+
+def capture():
+    return {"contract_version": "discovery-capture/v1", "source_revision": "abc123",
+        "captured_at": "2026-09-15T00:00:00+00:00", "inventory_count": 1,
+        "inventory_hash": "a" * 64, "artifact_hash": "b" * 64, "excluded": [],
+        "candidates": [{"winner_id": "w1", "strategy_type": "orb", "instrument": "NQ",
+            "session": "GLOBEX", "parameters": {}, "parameter_hash": "p", "sizing": 1,
+            "rule_version": "r1", "source": {"dataset_hash": "d"}, "execution_contract": {},
+            "historical_run_provenance_available": False,
+            "recent": {"status": "insufficient", "start_day": 10, "end_day": 20, "net_profit": 0, "max_drawdown": 0, "trades": 2},
+            "quality": {"complete_count": 1, "failure_count": 1, "nonoverlapping_block_count": 1,
+                "deadlines": [{"deadline_trading_sessions": 5, "lower_bound": 0.0}]}}]}
+
+
+THRESHOLDS = {"min_recent_trades": 10, "max_source_age_days": 7,
+              "max_failure_probability": 0.5, "max_drawdown": 1000, "min_blocks": 1}
+
+
+def test_maps_full_universe_and_keeps_policy_unvalidated():
+    result = build_publication(capture(), THRESHOLDS)
+    assert result["policy"]["validation_status"] == "requires_historical_validation"
+    assert result["population"]["inventory_count"] == 1
+    assert result["population"]["excluded_count"] == 0
+    assert result["items"][0]["economic"] == {"status": "unknown", "costs": None}
+    assert result["items"][0]["research"]["recommendation_eligible"] is False
+
+
+def test_rejects_unreconciled_capture():
+    raw = capture()
+    raw["inventory_count"] = 2
+    with pytest.raises(ValueError, match="reconciliation"):
+        build_publication(raw, THRESHOLDS)
+
+
+def test_rejects_missing_deadline_evidence():
+    raw = capture()
+    raw["candidates"][0]["quality"]["deadlines"] = []
+    with pytest.raises(ValueError, match="five-session"):
+        build_publication(raw, THRESHOLDS)
