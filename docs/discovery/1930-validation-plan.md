@@ -74,7 +74,10 @@ April 20 calibration, July 1 holdout, the original threshold grid, 30-day
 outcome horizon, and 21/45-day diagnostic sensitivities remain unchanged.
 This is a development extension after observed negative results, not a newly
 untouched confirmatory study. No July or August outcome may be used to choose
-thresholds. A zero qualifying calibration sample cannot validate a release.
+thresholds. A zero qualifying calibration sample cannot validate recommendation promotion.
+It does not prevent an explicitly unvalidated research-only release with no
+endorsed picks; that release must report the negative result and demonstrate
+abstention rather than claim ranking efficacy.
 Raw outputs, source hashes, exclusions, and prior reports must be preserved.
 
 The supported-timeframe replay uses the existing canonical HTF entry alignment.

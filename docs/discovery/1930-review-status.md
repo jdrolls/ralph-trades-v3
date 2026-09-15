@@ -4,7 +4,7 @@
 
 Independent complete-diff and follow-up reviews used OpenCode
 `zai-coding-plan/glm-5.3-flash` on 2026-09-15. The review chain covers Ralph
-implementation through `e081ca00` (later changes are evidence documentation)
+implementation through `e15a3419`
 and Dora through `a0edbbad`. Code-correctness and dedicated-security reviews
 passed with no unresolved P0/P1/P2 findings. The final historical report must
 still confirm its recorded HTF entry setting and receive evidence review.
@@ -13,7 +13,8 @@ Review artifacts and their SHA-256 index are retained under
 
 Verification completed during implementation:
 
-- Full API suite at the current implementation: 547 passed.
+- Full API suite after report-identity hardening: 548 passed (2,420 assertions).
+- Publisher identity-partition and promotion regressions: 14 passed.
 - Dora consumer suite after bare/concise entry-point corrections: 75 tests /
   326 assertions passed; the final input-hardening delta passed independent review.
 - Dora core consumer TypeScript compilation passed.
@@ -42,7 +43,7 @@ Actual Dora CLI checks covered bare discovery, evaluation discovery, and an
 optional fee overlay. Stable pinned ranking and pagination were checked.
 These local checks do not count as live deployment acceptance.
 
-## Release gate remains unresolved
+## Recommendation promotion remains unresolved
 
 The initial 50-candidate NQ/MNQ experiment produced no qualifying calibration
 or holdout shortlist. The 150-candidate broader replay also produced no
@@ -53,7 +54,31 @@ authorizes claiming calibrated recommendation quality.
 
 No production migration, discovery publication, default promotion, merge, or
 deployment has occurred. Ralph PR #1931 and Dora PR #1672 remain drafts.
-Release requires a defensible policy-validation result, final independent
+Recommendation promotion requires a defensible policy-validation result.
+An infrastructure release may expose explicitly unvalidated research while
+returning no endorsed picks; this is the original issue's supported abstention
+case, not a ranking-efficacy claim. Such a release still requires final independent
 reviews and CI, git-only deployment, installation of the reviewed Dora skill,
 and live ordinary-language acceptance. Preserve the existing immutable cash
 publications throughout.
+
+## Research-only release boundary
+
+The original issue explicitly requires honest negative results and fewer or no
+qualifying options when evidence is insufficient. It does not require a positive
+shortlist or superiority over the legacy policy. Completing the historical
+comparison and verifying abstention is distinct from validating useful ranking
+efficacy. The latter remains unestablished and must never be described as passed.
+
+The prepared release publication is `bfea84da-3c75-5cde-ac4f-9204a228ecb8`,
+with 167 research candidates and zero recommendation-eligible candidates. Its
+policy remains `requires_historical_validation`, its report hash is null, and
+its thresholds are unvalidated research diagnostics. No promotion receipt is
+created. The API and consumer must keep this distinction visible, and the
+strict publisher promotion guard remains unchanged.
+
+The final release-interpretation review found two additional trust-boundary
+issues. The publisher now rejects duplicate or overlapping winner identities;
+the API and schema require a SHA-256 report identity before accepting a policy
+claiming validation. Those changes passed independent GLM code/security delta review with no
+unresolved P0/P1/P2 findings.
