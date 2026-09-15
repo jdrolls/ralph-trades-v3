@@ -101,6 +101,7 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
         reason for reason, failed in (
             ("policy_not_validated", not validated),
             ("forward_evidence_unavailable", not has_forward),
+            ("no_observed_forward_pass", has_forward and not (finite(quality.get("pass_count"), "pass count") or 0) > 0),
             ("recent_evidence_not_positive", recent.get("status") != "observed_positive" or not (float(recent.get("net_profit") or 0) > 0)),
             ("recent_sample_below_threshold", int(recent.get("trades", -1)) < int(thresholds["min_recent_trades"])),
             ("source_too_old", source_age > float(thresholds["max_source_age_days"])),
@@ -111,7 +112,7 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
     return {"candidate_id": winner_id, "winner_id": winner_id, "winner_name": raw.get("winner_name"),
         "strategy": strategy, "diversity_key": f"{strategy['type']}:{strategy['instrument']}:{strategy['session']}",
         "research": {"recommendation_eligible": qualifies, "status": "qualified" if qualifies else "research_only",
-            "quality_tier": "qualified" if qualifies else "unvalidated", "source_age_days": source_age, "computed_at": captured_at,
+            "quality_tier": "qualified" if qualifies else "below_quality_standard" if validated else "unvalidated", "source_age_days": source_age, "computed_at": captured_at,
             "recent": {"status": recent.get("status"), "window_start": ordinal_iso(recent.get("start_day")),
                 "window_end": ordinal_iso(recent.get("end_day")), "window_calendar_days": recent.get("window_calendar_days"),
                 "net_profit": finite(recent.get("net_profit"), "recent net_profit"),
