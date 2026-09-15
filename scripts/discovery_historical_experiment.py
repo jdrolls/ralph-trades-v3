@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import date, timedelta
 import hashlib
 import json
+import multiprocessing
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +42,8 @@ CALIBRATION_DAY = date(2026, 4, 20)
 HOLDOUT_DAY = date(2026, 7, 1)
 STABLE_STRATEGIES = {'bb_fade', 'bb_squeeze', 'donchian', 'grid_scalp', 'keltner', 'trend_mtf',
     'micro_scalp', 'mr', 'orb', 'rsi_bounce', 'stoch_pop', 'trend', 'va', 'vwap_bands'}
+
+_WORKER_FRAMES = None
 
 
 def file_hash(path):
@@ -188,6 +192,42 @@ def outcome(row, known_frame, future_frame, decision):
         'status': result.status, 'deadline_probabilities': [asdict(item) for item in quality.deadlines]}
 
 
+def _init_worker(frames):
+    global _WORKER_FRAMES
+    _WORKER_FRAMES = frames
+
+
+def _candidate_job(payload):
+    """Run one candidate; all policy/backtest logic remains in existing helpers."""
+    index, row = payload
+    frames = _WORKER_FRAMES
+    candidate_rows, candidate_failures = [], []
+    symbol = row['instrument_id'].split('.')[0]
+    for block, decision in [('calibration', CALIBRATION_DAY), ('holdout', HOLDOUT_DAY)]:
+        try:
+            features, evidence = prior_features(row, frames[symbol][block], decision)
+            prior = frames[symbol][block].loc[
+                frames[symbol][block].index < pd.Timestamp(decision, tz='UTC')]
+            try:
+                cash_paths, cash_config = replay(
+                    row, prior, trade_start=pd.Timestamp(decision - timedelta(days=365), tz='UTC'),
+                    timed=False)
+                legacy = prior_legacy_cash_baseline(
+                    cash_paths, cash_config, decision.toordinal(), symbol,
+                    float(row['parameters'].get('contract_size', 1)))
+            except ValueError as exc:
+                legacy = {'status': 'unavailable', 'reason': str(exc)}
+            result = outcome(row, frames[symbol][block], frames[symbol]['outcomes'], decision)
+            candidate_rows.append({
+                'id': row['id'], 'decision_at': pd.Timestamp(decision, tz='UTC').isoformat(),
+                'diversity_key': f"{row['strategy_type_id']}:{symbol}:{row['parameters'].get('session', 'GLOBEX')}",
+                'features_known_at_decision': features, 'outcome': result, 'block': block,
+                'prior_evidence': evidence, 'legacy_cash': legacy})
+        except ValueError as exc:
+            candidate_failures.append({'id': row['id'], 'block': block, 'reason': str(exc)})
+    return index, candidate_rows, candidate_failures
+
+
 def run(args):
     manifest = json.loads(args.manifest.read_text())
     winner_cohort = None
@@ -205,31 +245,32 @@ def run(args):
             'outcomes': load_frame(args.sources / f'1930-{symbol}-experiment.parquet'),
         }
     rows, failures = [], []
-    for index, row in enumerate(candidates):
-        symbol = row['instrument_id'].split('.')[0]
-        for block, decision in [('calibration', CALIBRATION_DAY), ('holdout', HOLDOUT_DAY)]:
-            try:
-                features, evidence = prior_features(row, frames[symbol][block], decision)
-                # The old policy uses historical backtest cash, not strictly
-                # post-discovery cash. Still clip every bar before decision.
-                prior = frames[symbol][block].loc[frames[symbol][block].index < pd.Timestamp(decision, tz='UTC')]
-                try:
-                    cash_paths, cash_config = replay(row, prior,
-                        trade_start=pd.Timestamp(decision - timedelta(days=365), tz='UTC'), timed=False)
-                    legacy = prior_legacy_cash_baseline(cash_paths, cash_config,
-                        decision.toordinal(), symbol, float(row['parameters'].get('contract_size', 1)))
-                except ValueError as exc:
-                    legacy = {'status': 'unavailable', 'reason': str(exc)}
-                result = outcome(row, frames[symbol][block], frames[symbol]['outcomes'], decision)
-                rows.append({'id': row['id'], 'decision_at': pd.Timestamp(decision, tz='UTC').isoformat(),
-                    'diversity_key': f"{row['strategy_type_id']}:{symbol}:{row['parameters'].get('session', 'GLOBEX')}",
-                    'features_known_at_decision': features, 'outcome': result, 'block': block,
-                    'prior_evidence': evidence, 'legacy_cash': legacy})
-            except ValueError as exc:
-                failures.append({'id': row['id'], 'block': block, 'reason': str(exc)})
-        checkpoint = {'rows': rows, 'exclusions': failures}
-        args.output.with_suffix('.checkpoint.json').write_text(json.dumps(checkpoint, allow_nan=False))
-        print(json.dumps({'completed_candidates': index + 1, 'candidates': len(candidates), 'rows': len(rows), 'excluded': len(failures)}), flush=True)
+    payloads = list(enumerate(candidates))
+    if args.workers == 1:
+        _init_worker(frames)
+        results = map(_candidate_job, payloads)
+        executor = None
+    else:
+        executor = ProcessPoolExecutor(max_workers=args.workers, mp_context=multiprocessing.get_context('fork'), initializer=_init_worker, initargs=(frames,))
+        results = (future.result() for future in as_completed(
+            [executor.submit(_candidate_job, payload) for payload in payloads]))
+    try:
+        completed = 0
+        for index, candidate_rows, candidate_failures in results:
+            rows.extend(candidate_rows)
+            failures.extend(candidate_failures)
+            completed += 1
+            # Sort after every completion so a checkpoint is deterministic even
+            # when worker completion order varies.
+            rows.sort(key=lambda item: (item['id'], item['block']))
+            failures.sort(key=lambda item: (item['id'], item['block'], item['reason']))
+            checkpoint = {'rows': rows, 'exclusions': failures}
+            args.output.with_suffix('.checkpoint.json').write_text(json.dumps(checkpoint, allow_nan=False))
+            print(json.dumps({'completed_candidates': completed, 'candidates': len(candidates),
+                              'rows': len(rows), 'excluded': len(failures)}), flush=True)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
     calibration = [r for r in rows if r['block'] == 'calibration']
     holdout = [r for r in rows if r['block'] == 'holdout']
     report = compare(calibration, holdout) if calibration and holdout else {'status': 'insufficient_observations'}
@@ -259,4 +300,8 @@ if __name__ == '__main__':
     parser.add_argument('--sources', type=Path, default=Path('/tmp'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--limit', type=int, default=50)
-    run(parser.parse_args())
+    parser.add_argument('--workers', type=int, default=1)
+    parsed = parser.parse_args()
+    if isinstance(parsed.workers, bool) or parsed.workers < 1 or parsed.workers > 4:
+        parser.error('--workers must be an integer from 1 through 4')
+    run(parsed)

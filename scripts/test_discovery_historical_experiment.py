@@ -37,3 +37,22 @@ def test_eventual_pass_does_not_become_five_session_pass(monkeypatch):
     assert result['pass5'] is False
     assert result['failure'] is False
     assert result['outcome_end'].startswith('2026-07-31')
+
+
+def test_parallel_candidate_jobs_match_sequential_results(monkeypatch):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    import discovery_historical_experiment as experiment
+    frame = pd.DataFrame({'Close': [1.]}, index=pd.to_datetime(['2026-01-01'], utc=True))
+    frames = {'NQ': {'calibration': frame, 'holdout': frame, 'outcomes': frame}}
+    monkeypatch.setattr(experiment, 'prior_features', lambda row, frame, day: ({'id': row['id']}, {}))
+    monkeypatch.setattr(experiment, 'replay', lambda *args, **kwargs: ((), None))
+    monkeypatch.setattr(experiment, 'prior_legacy_cash_baseline', lambda *args: {'status': 'unavailable'})
+    monkeypatch.setattr(experiment, 'outcome', lambda row, *args: {'id': row['id'], 'status': 'expired'})
+    payloads = [(i, {'id': str(i), 'instrument_id': 'NQ', 'strategy_type_id': 'trend', 'parameters': {}}) for i in range(3)]
+    experiment._init_worker(frames)
+    expected = list(map(experiment._candidate_job, payloads))
+    with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context('fork'),
+                             initializer=experiment._init_worker, initargs=(frames,)) as executor:
+        actual = list(executor.map(experiment._candidate_job, payloads))
+    assert actual == expected
