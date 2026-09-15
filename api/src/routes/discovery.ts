@@ -14,7 +14,7 @@ function bounded(value: string | undefined, fallback: number, max: number): numb
 }
 
 router.get('/api/discovery/shortlist', async (c) => {
-  const allowed = new Set(['publication_id', 'limit', 'offset', 'goal', 'product', 'plan', 'account_type', 'firm', 'instrument', 'session', 'account_size', 'evaluation_fee', 'activation_fee']);
+  const allowed = new Set(['publication_id', 'limit', 'offset', 'goal', 'product', 'plan', 'account_type', 'firm', 'drawdown_type', 'platform', 'instrument', 'session', 'account_size', 'evaluation_fee', 'activation_fee']);
   const unknown = [...new URL(c.req.url).searchParams.keys()].find((key) => !allowed.has(key));
   if (unknown) return c.json({ error: 'unsupported_discovery_parameter', parameter: unknown }, 400);
   const limit = bounded(c.req.query('limit'), 5, 5);
@@ -23,11 +23,11 @@ router.get('/api/discovery/shortlist', async (c) => {
   const accountSize = c.req.query('account_size');
   const evaluationFee = c.req.query('evaluation_fee');
   const activationFee = c.req.query('activation_fee');
-  if (accountSize !== undefined && (!/^\d+$/.test(accountSize) || Number(accountSize) < 1)) return c.json({ error: 'invalid_account_size' }, 400);
+  if (accountSize !== undefined && (!/^\d+$/.test(accountSize) || (!Number.isSafeInteger(Number(accountSize)) || Number(accountSize) < 1))) return c.json({ error: 'invalid_account_size' }, 400);
   for (const [name, value] of [['evaluation_fee', evaluationFee], ['activation_fee', activationFee]] as const) {
     if (value !== undefined && (!/^\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)))) return c.json({ error: `invalid_${name}` }, 400);
   }
-  const selectors = ['goal', 'product', 'plan', 'account_type', 'firm', 'instrument', 'session'] as const;
+  const selectors = ['goal', 'product', 'plan', 'account_type', 'firm', 'drawdown_type', 'platform', 'instrument', 'session'] as const;
   for (const selector of selectors) {
     const value = c.req.query(selector);
     if (value !== undefined && !value.trim()) return c.json({ error: `invalid_${selector}` }, 400);
@@ -52,7 +52,9 @@ router.get('/api/discovery/shortlist', async (c) => {
     const plan = c.req.query('plan');
     const accountType = c.req.query('account_type');
     const firm = c.req.query('firm');
-    if (goal || product || plan || accountType || firm || instrument || session) {
+    const drawdown = c.req.query('drawdown_type');
+    const platform = c.req.query('platform');
+    if (goal || product || plan || accountType || firm || drawdown || platform || instrument || session) {
       const items = (publication.items ?? publication.candidates ?? []).filter((candidate) => {
         const strategy = (candidate.strategy ?? {}) as Record<string, unknown>;
         const candidateProduct = (candidate.product ?? {}) as Record<string, unknown>;
@@ -61,6 +63,8 @@ router.get('/api/discovery/shortlist', async (c) => {
           && (!plan || candidateProduct.plan === plan)
           && (!accountType || candidateProduct.account_type === accountType)
           && (!firm || candidateProduct.firm === firm)
+          && (!drawdown || candidateProduct.drawdown_type === drawdown)
+          && (!platform || candidateProduct.platform === platform)
           && (!instrument || strategy.instrument === instrument)
           && (!session || strategy.session === session);
       });
@@ -72,7 +76,7 @@ router.get('/api/discovery/shortlist', async (c) => {
       .map((candidate) => (candidate.product as Record<string, unknown> | undefined)?.account_size)
       .filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
     const requestedSize = accountSize ? Number(accountSize) : null;
-    const compatibility = requestedSize === null || candidateSizes.length === 0
+    const compatibility = requestedSize === null || candidateSizes.length === 0 || candidateSizes.length !== selectedCandidates.length
       ? 'unknown' as const
       : candidateSizes.every((size) => size === requestedSize) ? 'compatible' as const : 'incompatible' as const;
     const supplied = accountSize !== undefined || evaluationFee !== undefined || activationFee !== undefined;
@@ -80,6 +84,8 @@ router.get('/api/discovery/shortlist', async (c) => {
       status: supplied ? 'supplied' : 'unknown',
       account_size: requestedSize,
       compatibility,
+      compatibility_scope: 'account_size_only',
+      account_fit_status: 'not_assessed',
       costs: { evaluation_fee: evaluationFee === undefined ? null : Number(evaluationFee), activation_fee: activationFee === undefined ? null : Number(activationFee) },
       cost_status: evaluationFee === undefined && activationFee === undefined ? 'unknown' : 'user_supplied',
       affects_ranking: false,

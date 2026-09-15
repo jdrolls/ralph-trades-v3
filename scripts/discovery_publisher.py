@@ -49,7 +49,7 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
     winner_id = raw.get("winner_id")
     if not isinstance(winner_id, str) or not winner_id:
         raise ValueError("candidate winner_id is required")
-    strategy = {"type": raw.get("strategy_type"), "instrument": raw.get("instrument"),
+    strategy = {"type": raw.get("strategy_type"), "instrument": str(raw.get("instrument") or "").split(".")[0], "source_instrument": raw.get("instrument"),
                 "session": raw.get("session"), "sizing": raw.get("sizing"),
                 "parameters": raw.get("parameters"), "parameter_hash": raw.get("parameter_hash")}
     if not all(isinstance(strategy[key], str) and strategy[key] for key in ("type", "instrument", "session")):
@@ -102,7 +102,7 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},
             "provenance": {"dataset": raw.get("source"), "execution_contract": raw.get("execution_contract"),
                 "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"), "post_discovery": post_discovery, "historical_quality": historical_quality}},
-        "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "rule_version": raw.get("rule_version")},
+        "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "drawdown_type": "intraday", "rule_version": raw.get("rule_version")},
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
         "economic": {"status": "unknown", "costs": None}, "reasons": ["policy_requires_historical_validation",
             "speed_perspective_available_after_validation", "reliability_perspective_available_after_validation",
@@ -133,8 +133,7 @@ def build_publication(capture: dict, thresholds: dict) -> dict:
     if digest(unsigned_capture) != artifact_hash:
         raise ValueError("capture artifact_hash does not match content")
     items = [map_candidate(required_mapping(item, "candidate"), captured_at) for item in candidates]
-    publication_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ralph:discovery:" + artifact_hash + ":" + digest(thresholds)))
-    return {"contract_version": CONTRACT, "publication_id": publication_id, "as_of": captured_at,
+    publication = {"contract_version": CONTRACT, "as_of": captured_at,
         "source": {"snapshot_id": "discovery-capture:" + artifact_hash,
             "snapshot_hash": artifact_hash, "inventory_hash": inventory_hash, "revision": source_revision,
             "data_start": [item.get("data_start") for item in candidates if item.get("data_start")],
@@ -147,6 +146,8 @@ def build_publication(capture: dict, thresholds: dict) -> dict:
                 {"id": "lower_drawdown", "status": "declared_unvalidated", "authority": "server"}]},
         "population": {"candidate_count": len(items), "inventory_count": inventory_count,
             "excluded_count": len(excluded), "exclusions": excluded}, "items": items}
+    publication["publication_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, "ralph:discovery:" + digest(publication)))
+    return publication
 
 
 def main() -> None:

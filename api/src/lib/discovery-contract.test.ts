@@ -75,3 +75,19 @@ test('offers deterministic diverse reliability and lower-drawdown alternatives',
   expect(ranked.map(row => row.candidate_id)).toEqual(['fast', 'reliable', 'risk', 'other']);
   expect(ranked.map(row => row.perspective)).toEqual(['fast_pass', 'reliability', 'lower_drawdown', 'additional_fast_pass']);
 });
+
+test('high cash and execution proof cannot rescue recent losses or stale positive evidence', () => {
+  const losing = candidate('losing', 0, 0.9);
+  losing.research.recent.net_profit = -1272.881;
+  losing.research.recent.max_drawdown = 2141.2437;
+  losing.research.recent.trades = 19;
+  losing.research.recent.status = 'observed_nonpositive';
+  losing.execution.status = 'ready';
+  Object.assign(losing.economic, { net_cash_mean: 1541.684211 });
+  const stale = candidate('stale', 99, 0.99);
+  stale.research.source_age_days = 30;
+  const thin = candidate('thin', 90, 0.95);
+  thin.research.recent.trades = 2;
+  const positive = candidate('positive', 50, 0.5);
+  expect(rankDiscoveryCandidates({ policy, items: [losing, stale, thin, positive] }).map(row => row.candidate_id)).toEqual(['positive']);
+});
