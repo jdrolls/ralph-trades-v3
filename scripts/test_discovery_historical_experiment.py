@@ -19,7 +19,7 @@ def test_future_bars_never_enter_prior_replay(monkeypatch):
         assert data.index.max() < pd.Timestamp(decision, tz='UTC')
         return (), purchased_apex_50k_contracts(1, platform='tradovate')[0]
     monkeypatch.setattr(experiment, 'replay', replay)
-    row = {'run_timestamp': '2026-05-31T00:00:00'}
+    row = {'run_timestamp': '2026-05-31T00:00:00', 'parameters': {}}
     first, _ = experiment.prior_features(row, frame, decision)
     frame.loc[frame.index >= pd.Timestamp(decision, tz='UTC'), 'Close'] = 1000000
     second, _ = experiment.prior_features(row, frame, decision)

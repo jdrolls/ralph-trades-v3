@@ -191,7 +191,7 @@ def prior_features(row, frame, decision):
     day = decision.toordinal()
     available = pd.Timestamp(row['run_timestamp']).date().toordinal()
     trading_start = pd.Timestamp(date.fromordinal(max(day - 365, available + 1)), tz='UTC')
-    paths, config = replay(row, frame, trade_start=trading_start)
+    config, _ = purchased_apex_50k_contracts(float(row['parameters'].get('contract_size', 1)), platform='tradovate')
     # All inputs, including completed evaluation outcomes used as features,
     # stop before the historical decision. Censored starts retain bounds.
     last = min(day - 1, int(trading_session_ordinals(frame.index[-1:], config.session_calendar_id)[0]))
@@ -200,6 +200,7 @@ def prior_features(row, frame, decision):
     observed = set(trading_session_ordinals(frame.index, config.session_calendar_id))
     missing = [date.fromordinal(day).isoformat() for day in decisions if day not in observed]
     if missing: raise ValueError('missing_prior_market_sessions:' + ','.join(missing))
+    paths, config = replay(row, frame, trade_start=trading_start)
     quality = evaluate_quality(paths, decisions, config, data_end_day=last)
     total = quality.complete_count + quality.censored_count
     recent = [p for p in paths if day - 30 <= p.session_day < day
