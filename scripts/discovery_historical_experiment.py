@@ -110,7 +110,7 @@ def load_source_manifest(path: Path, symbols):
     entries = payload.get('symbols')
     if not isinstance(entries, dict):
         raise ValueError('source manifest symbols are required')
-    frames = {}
+    frames, receipts = {}, {}
     for symbol in symbols:
         entry = entries.get(symbol)
         if not isinstance(entry, dict) or entry.get('available') is not True:
@@ -126,8 +126,27 @@ def load_source_manifest(path: Path, symbols):
             expected_hash = spec.get('sha256')
             if not isinstance(expected_hash, str) or not re.fullmatch(r'[a-f0-9]{64}', expected_hash) or file_hash(source) != expected_hash:
                 raise ValueError(f'attested source hash mismatch: {symbol}/{block}')
+            receipt = spec.get('receipt')
+            if not isinstance(receipt, dict) or not isinstance(receipt.get('path'), str) or not isinstance(receipt.get('sha256'), str):
+                raise ValueError(f'attested source receipt is incomplete: {symbol}/{block}')
+            receipt_path = Path(receipt['path'])
+            if not receipt_path.is_file() or not re.fullmatch(r'[a-f0-9]{64}', receipt['sha256']) or file_hash(receipt_path) != receipt['sha256']:
+                raise ValueError(f'attested source receipt hash mismatch: {symbol}/{block}')
+            if not isinstance(spec.get('known_at'), str) or pd.isna(pd.to_datetime(spec['known_at'], utc=True, errors='coerce')):
+                raise ValueError(f'attested source known_at is invalid: {symbol}/{block}')
+            if block == 'outcomes' and spec.get('role') != 'outcome_only':
+                raise ValueError(f'attested outcomes must be outcome_only: {symbol}')
             frames[symbol][block] = load_frame(source)
-    return frames, file_hash(path)
+            receipts[f'{symbol}:{block}'] = spec
+    return frames, file_hash(path), receipts
+
+
+def validate_source_timing(receipts, symbols):
+    for symbol in symbols:
+        for block, decision in (('calibration', CALIBRATION_DAY), ('holdout', HOLDOUT_DAY)):
+            known_at = pd.to_datetime(receipts[f'{symbol}:{block}']['known_at'], utc=True)
+            if known_at > pd.Timestamp(decision, tz='UTC'):
+                raise ValueError(f'{symbol}/{block} source known_at is after decision date')
 
 
 def replay(row, frame, *, trade_start=None, timed=True):
@@ -273,7 +292,8 @@ def run(args):
     if not symbols:
         raise ValueError('at least one symbol is required')
     candidates, exclusions = candidate_universe(manifest, args.limit, symbols)
-    frames, source_manifest_hash = load_source_manifest(args.source_manifest, symbols)
+    frames, source_manifest_hash, source_receipts = load_source_manifest(args.source_manifest, symbols)
+    validate_source_timing(source_receipts, symbols)
     rows, failures = [], []
     payloads = list(enumerate(candidates))
     if args.workers == 1:
@@ -309,9 +329,8 @@ def run(args):
         'source_manifest_hash': source_manifest_hash, 'symbols': list(symbols),
         'candidate_cohort_hash': file_hash(args.winner_cohort) if args.winner_cohort else None,
         'candidate_scope': 'original_discovery_filters_passed' if winner_cohort else 'all_archived_runs_diagnostic_only',
-        'input_hashes': {symbol: {'calibration': file_hash(archive / f'{symbol}_stitched.parquet'),
-            'holdout': file_hash(args.sources / f'1930-{symbol}-known-july.parquet'),
-            'outcomes': file_hash(args.sources / f'1930-{symbol}-experiment.parquet')} for symbol in frames},
+        'input_hashes': {symbol: {block: source_receipts[f'{symbol}:{block}']['sha256']
+            for block in ('calibration', 'holdout', 'outcomes')} for symbol in frames},
         'rule_version': EVALUATION_RULE_VERSION,
         'rule_availability': {'status': 'requires_independent_numeric_contract_review',
             'historical_source_revision': HISTORICAL_REVISION,

@@ -81,15 +81,35 @@ def test_source_manifest_attests_each_requested_symbol_and_hash(tmp_path):
         frame = pd.DataFrame({'Open': [1.], 'High': [1.], 'Low': [1.], 'Close': [1.]},
                              index=pd.to_datetime(['2026-01-01T00:00Z']))
         frame.to_parquet(path)
-        paths[symbol] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'available': True}
+        receipt = tmp_path / f'{symbol}.receipt.json'
+        receipt.write_text('{"attested":true}')
+        paths[symbol] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'available': True,
+                             'known_at': '2026-01-01T00:00:00Z', 'role': 'outcome_only',
+                         'receipt': {'path': str(receipt), 'sha256': hashlib.sha256(receipt.read_bytes()).hexdigest()}}
     payload = {'schema': 'historical-source-manifest/v1', 'symbols': {
         symbol: {'available': True, 'calibration': spec, 'holdout': spec, 'outcomes': spec}
         for symbol, spec in paths.items()}}
     manifest = tmp_path / 'sources.json'
     manifest.write_text(json.dumps(payload))
-    frames, digest = experiment.load_source_manifest(manifest, ('ES', 'NQ'))
+    frames, digest, _ = experiment.load_source_manifest(manifest, ('ES', 'NQ'))
     assert set(frames) == {'ES', 'NQ'} and len(digest) == 64
     payload['symbols']['ES']['available'] = False
     manifest.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match='ES'):
         experiment.load_source_manifest(manifest, ('ES', 'NQ'))
+
+
+def test_source_manifest_rejects_known_at_after_decision(tmp_path):
+    import hashlib
+    import json
+    source = tmp_path / 'bars.parquet'
+    pd.DataFrame({'Open': [1.], 'High': [1.], 'Low': [1.], 'Close': [1.]}, index=pd.to_datetime(['2026-01-01T00:00Z'])).to_parquet(source)
+    receipt = tmp_path / 'receipt.json'; receipt.write_text('receipt')
+    spec = {'path': str(source), 'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'available': True,
+            'known_at': '2026-07-02T00:00:00Z', 'role': 'outcome_only',
+            'receipt': {'path': str(receipt), 'sha256': hashlib.sha256(receipt.read_bytes()).hexdigest()}}
+    manifest = tmp_path / 'sources.json'
+    manifest.write_text(json.dumps({'schema': 'historical-source-manifest/v1', 'symbols': {'NQ': {'available': True, 'calibration': spec, 'holdout': spec, 'outcomes': spec}}}))
+    _, _, receipts = experiment.load_source_manifest(manifest, ('NQ',))
+    with pytest.raises(ValueError, match='known_at'):
+        experiment.validate_source_timing(receipts, ('NQ',))
