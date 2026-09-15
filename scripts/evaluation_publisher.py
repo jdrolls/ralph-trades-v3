@@ -102,6 +102,18 @@ class PurchaseContext:
                    purchase_day.isoformat(), remaining)
 
 
+class CandidateExclusion(Exception):
+    """A known, candidate-local reason a replay cannot be published."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(self.__str__())
+
+    def __str__(self) -> str:
+        return f"{self.reason}: {self.detail}" if self.detail else self.reason
+
+
 def source_revision() -> str:
     result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                             text=True, check=False, timeout=10)
@@ -212,7 +224,10 @@ def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: s
         dates, candidate_dates, end_day, horizon_days
     )
     if not np.any(mask):
-        raise ValueError("replay has no complete 90-day starts in the declared 365-day window")
+        raise CandidateExclusion(
+            "no_complete_cash_horizon_starts",
+            "declared 365-day window contains no complete cash horizon",
+        )
     return paths, starts[mask], np.ones(int(np.sum(mask)), dtype=bool), dates, end_day, int(censored)
 
 
@@ -242,14 +257,38 @@ def _cash_attempt(attempt):
 
 def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[str, Any]:
     pairs = [(FIRM, 50000)]
+    # Validate the persisted sizing against the actual product contract before
+    # loading data or generating signals.  A bad size is a candidate exclusion;
+    # data/feed/backtest failures remain hard errors below.
+    try:
+        strategy_contracts = float(winner["parameters"].get("contract_size", 1.0))
+        evaluation_config, funded_contract = purchased_apex_50k_contracts(
+            strategy_contracts, platform=context.platform
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CandidateExclusion("incompatible_contract_size", str(exc)) from exc
     row = (winner["strategy_type_id"], winner["instrument_id"], winner["parameters"],
            winner.get("apex_potential_score", 0), winner["winner_mode"])
     result = score_winner_all_firms_batched(winner["winner_id"], pairs, row, backtest_only=True)
     replay = result.get("__backtest__")
-    if not replay: raise RuntimeError("corrected backtest did not return __backtest__")
-    evaluation_config, funded_contract = purchased_apex_50k_contracts(
-        float(replay["strategy_contracts"]), platform=context.platform
-    )
+    if not replay:
+        meta = result.get("__meta__") or {}
+        if meta.get("trade_count") == 0:
+            raise CandidateExclusion("no_backtest_trades", "corrected backtest produced zero trades")
+        pair_error = result.get((FIRM, 50000), {}).get("error")
+        if isinstance(pair_error, str) and (
+            pair_error.startswith("No instrument config")
+            or pair_error.startswith("Unknown strategy")
+            or pair_error.startswith("Strategy not found")
+        ):
+            reason = "missing_instrument_config" if pair_error.startswith("No instrument config") else "unsupported_strategy"
+            raise CandidateExclusion(reason, pair_error)
+        raise RuntimeError(
+            f"corrected backtest failed for winner {winner['winner_id']}: {pair_error or 'missing __backtest__'}"
+        )
+    # The producer's immutable result must agree with the preflight sizing.
+    if float(replay.get("strategy_contracts")) != strategy_contracts:
+        raise RuntimeError("corrected backtest contract size disagrees with winner parameters")
     funded_config = replace(
         evaluation_config,
         daily_loss_limit=funded_contract.daily_loss_limit,
@@ -350,9 +389,17 @@ def main() -> int:
                               "inventory_manifest_hash": inventory_manifest_hash,
                               "inventory_count": len(rows), "eligible_count": len(eligible),
                               "excluded_count": len(excluded), "excluded": excluded, "replays": []}
+    replayed = []
     for index, winner in enumerate(eligible):
         print(json.dumps({"progress": index + 1, "eligible": len(eligible), "winner_id": winner["winner_id"]}), flush=True)
-        report["replays"].append(replay_winner(winner, context))
+        try:
+            replayed.append(replay_winner(winner, context))
+        except CandidateExclusion as exc:
+            excluded.append({"winner_id": winner["winner_id"], "reasons": [exc.reason], "detail": str(exc)})
+    report["replays"] = replayed
+    report["excluded"] = excluded
+    report["eligible_count"] = len(replayed)
+    report["excluded_count"] = len(excluded)
     Path(args.output).write_text(json.dumps(_jsonable(report), indent=2, sort_keys=True) + "\n")
     if args.publish:
         with get_db() as db:

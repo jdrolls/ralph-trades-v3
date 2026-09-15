@@ -173,3 +173,50 @@ def test_source_revision_rejects_untracked_importable_code(monkeypatch, tmp_path
     (tmp_path / "engine" / "injected.py").write_text("raise RuntimeError('unreviewed')")
     with pytest.raises(RuntimeError, match="untracked importable"):
         MODULE.source_revision()
+
+
+def _context():
+    return MODULE.PurchaseContext(
+        "tradovate", "purchased_untouched", "standard", 20.0, 59.0
+    )
+
+
+def _winner(**params):
+    return {
+        "winner_id": "w-exclusion", "run_id": "r-exclusion",
+        "strategy_type_id": "orb", "instrument_id": "NQ",
+        "parameters": params, "winner_mode": "eval",
+    }
+
+
+def test_incompatible_contract_size_is_candidate_exclusion_before_backtest(monkeypatch):
+    monkeypatch.setattr(
+        MODULE, "score_winner_all_firms_batched",
+        lambda *args, **kwargs: pytest.fail("invalid sizing must fail before data load"),
+    )
+    with pytest.raises(MODULE.CandidateExclusion, match="incompatible_contract_size"):
+        MODULE.replay_winner(_winner(contract_size=999), _context())
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        ({"__meta__": {"trade_count": 0}}, "no_backtest_trades"),
+        ({("apex", 50000): {"error": "No instrument config for ZZ"}}, "missing_instrument_config"),
+        ({("apex", 50000): {"error": "Unknown strategy: nope"}}, "unsupported_strategy"),
+    ],
+)
+def test_known_candidate_replay_failures_are_typed_exclusions(monkeypatch, result, reason):
+    monkeypatch.setattr(MODULE, "score_winner_all_firms_batched", lambda *args, **kwargs: result)
+    with pytest.raises(MODULE.CandidateExclusion) as exc:
+        MODULE.replay_winner(_winner(contract_size=1), _context())
+    assert exc.value.reason == reason
+
+
+def test_unexpected_backtest_failure_remains_fatal(monkeypatch):
+    result = {(
+        "apex", 50000
+    ): {"error": "Backtest: feed has an incomplete gap"}}
+    monkeypatch.setattr(MODULE, "score_winner_all_firms_batched", lambda *args, **kwargs: result)
+    with pytest.raises(RuntimeError, match="Backtest: feed has an incomplete gap"):
+        MODULE.replay_winner(_winner(contract_size=1), _context())
