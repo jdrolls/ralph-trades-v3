@@ -292,6 +292,9 @@ def run(args):
     if not symbols:
         raise ValueError('at least one symbol is required')
     candidates, exclusions = candidate_universe(manifest, args.limit, symbols)
+    # Checkpoints are written before replay completes; create the destination
+    # once so a valid nested output path cannot fail mid-run.
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     frames, source_manifest_hash, source_receipts = load_source_manifest(args.source_manifest, symbols)
     validate_source_timing(source_receipts, symbols)
     rows, failures = [], []

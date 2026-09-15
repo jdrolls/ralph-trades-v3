@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+import json
 import pandas as pd
 import pytest
 import discovery_historical_experiment as experiment
@@ -113,3 +114,52 @@ def test_source_manifest_rejects_known_at_after_decision(tmp_path):
     _, _, receipts = experiment.load_source_manifest(manifest, ('NQ',))
     with pytest.raises(ValueError, match='known_at'):
         experiment.validate_source_timing(receipts, ('NQ',))
+
+class _Args:
+    def __init__(self, tmp_path):
+        self.manifest = tmp_path / 'manifest.json'
+        self.source_manifest = tmp_path / 'source.json'
+        self.winner_cohort = None
+        self.symbols = 'NQ'
+        self.limit = 1
+        self.workers = 1
+        self.output = tmp_path / 'nested' / 'report.json'
+
+
+def test_run_constructs_hash_bound_report_from_manifest_sources(monkeypatch, tmp_path):
+    args = _Args(tmp_path)
+    args.manifest.write_text('{"runs": []}')
+    args.source_manifest.write_text('{}')
+    candidate = {'id': 'run-1', 'instrument_id': 'NQ.1',
+                 'strategy_type_id': 'trend', 'parameters': {'base_timeframe': '1m'},
+                 'run_timestamp': '2026-01-01T00:00:00Z'}
+    frame = pd.DataFrame({'Close': [1.]}, index=pd.to_datetime(['2026-01-01T00:00Z']))
+    monkeypatch.setattr(experiment, 'candidate_universe', lambda *a, **k: ([candidate], {}))
+    monkeypatch.setattr(experiment, 'load_source_manifest', lambda *a: ({'NQ': {'calibration': frame, 'holdout': frame, 'outcomes': frame}}, 'source-digest', {'NQ:calibration': {'sha256': 'c'}, 'NQ:holdout': {'sha256': 'h'}, 'NQ:outcomes': {'sha256': 'o'}}))
+    monkeypatch.setattr(experiment, 'validate_source_timing', lambda *a: None)
+    monkeypatch.setattr(experiment, '_candidate_job', lambda payload: (payload[0], [{'id': 'run-1', 'block': 'calibration'}, {'id': 'run-1', 'block': 'holdout'}], []))
+    monkeypatch.setattr(experiment, 'compare', lambda calibration, holdout: {'schema': 'comparison/v1'})
+    experiment.run(args)
+    payload = json.loads(args.output.read_text())
+    assert payload['contract_version'] == 'discovery-historical-experiment/v2'
+    assert payload['source_manifest_hash'] == 'source-digest'
+    assert payload['input_hashes'] == {'NQ': {'calibration': 'c', 'holdout': 'h', 'outcomes': 'o'}}
+    assert payload['rows'] == [{'id': 'run-1', 'block': 'calibration'}, {'id': 'run-1', 'block': 'holdout'}]
+
+
+def test_run_does_not_publish_report_when_comparison_fails(monkeypatch, tmp_path):
+    args = _Args(tmp_path)
+    args.manifest.write_text('{"runs": []}')
+    args.source_manifest.write_text('{}')
+    candidate = {'id': 'run-1', 'instrument_id': 'NQ.1',
+                 'strategy_type_id': 'trend', 'parameters': {'base_timeframe': '1m'},
+                 'run_timestamp': '2026-01-01T00:00:00Z'}
+    frame = pd.DataFrame({'Close': [1.]}, index=pd.to_datetime(['2026-01-01T00:00Z']))
+    monkeypatch.setattr(experiment, 'candidate_universe', lambda *a, **k: ([candidate], {}))
+    monkeypatch.setattr(experiment, 'load_source_manifest', lambda *a: ({'NQ': {'calibration': frame, 'holdout': frame, 'outcomes': frame}}, 'digest', {'NQ:calibration': {'sha256': 'c'}, 'NQ:holdout': {'sha256': 'h'}, 'NQ:outcomes': {'sha256': 'o'}}))
+    monkeypatch.setattr(experiment, 'validate_source_timing', lambda *a: None)
+    monkeypatch.setattr(experiment, '_candidate_job', lambda payload: (payload[0], [{'id': 'run-1', 'block': 'calibration'}, {'id': 'run-1', 'block': 'holdout'}], []))
+    monkeypatch.setattr(experiment, 'compare', lambda *a: (_ for _ in ()).throw(ValueError('malformed evidence')))
+    with pytest.raises(ValueError, match='malformed evidence'):
+        experiment.run(args)
+    assert not args.output.exists()
