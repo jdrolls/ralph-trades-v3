@@ -34,6 +34,16 @@ def digest(value):
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def discovery_inventory_query():
+    # Retain the canonical mode-filtered inventory and add discovery-time identity.
+    return inventory_query().replace(
+        'w.strategy_type_id, w.instrument_id, w.parameters,',
+        'w.name AS winner_name, w.created_at AS discovered_at, '
+        'r.run_timestamp, r.backtest_end, '
+        'w.strategy_type_id, w.instrument_id, w.parameters,',
+    )
+
+
 def replay_candidate(winner):
     import pandas as pd
     try:
@@ -86,6 +96,12 @@ def replay_candidate(winner):
         balance += path.terminal_profit
     return _jsonable({
         'winner_id': winner['winner_id'], 'run_id': winner['run_id'],
+        'winner_name': winner.get('winner_name'),
+        'candidate_availability': {'discovered_at': winner.get('discovered_at'),
+            'run_timestamp': winner.get('run_timestamp'),
+            'training_end': winner.get('backtest_end'),
+            'current_edge_validated_at': winner.get('edge_validated_at')},
+        'evaluation_sample': 'retrospective_sliding_starts_not_forward_validation',
         'strategy_type': winner['strategy_type_id'], 'instrument': winner['instrument_id'],
         'parameters': replay['parameters'], 'parameter_hash': digest(replay['parameters']),
         'sizing': sizing, 'session': 'GLOBEX', 'rule_version': EVALUATION_RULE_VERSION,
@@ -109,7 +125,7 @@ def main():
     revision = source_revision()
     with get_db() as db:
         db.execute(text('SET TRANSACTION READ ONLY'))
-        inventory = [dict(row._mapping) for row in db.execute(text(inventory_query()))]
+        inventory = [dict(row._mapping) for row in db.execute(text(discovery_inventory_query()))]
     eligible, excluded = classify_inventory(inventory)
     report = {'contract_version': 'discovery-capture/v1', 'source_revision': revision,
         'captured_at': datetime.now(timezone.utc).isoformat(),
