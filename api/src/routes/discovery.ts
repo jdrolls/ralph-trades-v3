@@ -14,9 +14,19 @@ function bounded(value: string | undefined, fallback: number, max: number): numb
 }
 
 router.get('/api/discovery/shortlist', async (c) => {
+  const allowed = new Set(['publication_id', 'limit', 'offset', 'goal', 'product', 'instrument', 'session', 'account_size', 'evaluation_fee', 'activation_fee']);
+  const unknown = [...new URL(c.req.url).searchParams.keys()].find((key) => !allowed.has(key));
+  if (unknown) return c.json({ error: 'unsupported_discovery_parameter', parameter: unknown }, 400);
   const limit = bounded(c.req.query('limit'), 5, 5);
   const offset = bounded(c.req.query('offset'), 0, 100000);
   if (limit === null || offset === null || limit < 1) return c.json({ error: 'invalid_pagination' }, 400);
+  const accountSize = c.req.query('account_size');
+  const evaluationFee = c.req.query('evaluation_fee');
+  const activationFee = c.req.query('activation_fee');
+  if (accountSize !== undefined && (!/^\d+$/.test(accountSize) || Number(accountSize) < 1)) return c.json({ error: 'invalid_account_size' }, 400);
+  for (const [name, value] of [['evaluation_fee', evaluationFee], ['activation_fee', activationFee]] as const) {
+    if (value !== undefined && (!/^\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)))) return c.json({ error: `invalid_${name}` }, 400);
+  }
   const requestedId = c.req.query('publication_id')?.trim() || null;
   if (requestedId && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(requestedId)) {
     return c.json({ error: 'invalid_publication_id' }, 400);
@@ -45,7 +55,13 @@ router.get('/api/discovery/shortlist', async (c) => {
       });
       publication = { ...publication, items };
     }
-    return c.json(buildDiscoveryResponse(publication, row.publication_id, limit, offset));
+    const response = buildDiscoveryResponse(publication, row.publication_id, limit, offset);
+    return c.json({ ...response, economic_overlay: {
+      status: accountSize || evaluationFee || activationFee ? 'supplied' : 'unknown',
+      account_size: accountSize ? Number(accountSize) : null,
+      costs: { evaluation_fee: evaluationFee ? Number(evaluationFee) : null, activation_fee: activationFee ? Number(activationFee) : null },
+      affects_ranking: false,
+    } });
   } catch (error) {
     console.error('Discovery shortlist query failed:', error);
     return c.json({ error: 'discovery_publication_unavailable', contract_version: DISCOVERY_CONTRACT_VERSION }, 503);
