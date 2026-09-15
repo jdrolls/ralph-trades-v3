@@ -269,7 +269,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
   test('binds the fee plan and refuses malformed or contradictory amounts', async () => {
     catalogRows = [evalCatalog()];
     const common = { drawdown_type: 'intraday', platform: 'tradovate' };
-    for (const invalid of [{ evaluation_fee: 'oops' }, { evaluation_fee: 'Infinity' }, { fee_plan: 'no_activation_fee', activation_fee: '80' }]) {
+    for (const invalid of [{ activation_fee: 'oops' }, { activation_fee: 'Infinity' }, { evaluation_fee: 'oops' }, { evaluation_fee: 'Infinity' }, { fee_plan: 'no_activation_fee', activation_fee: '80' }]) {
       expect((await router.request(resolveUrl({ ...common, ...invalid }), { headers: auth })).status).toBe(400);
     }
     for (const wrong of [{ activation_fee: '99' }, { evaluation_fee: '40' }, { fee_plan: 'no_activation_fee', activation_fee: '0' }]) {

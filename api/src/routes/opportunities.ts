@@ -256,7 +256,10 @@ router.get('/api/opportunities/resolve', async (c) => {
   if (!feePlan || !['standard', 'no_activation_fee'].includes(feePlan)) {
     return c.json({ error: 'ambiguous_fee_context', reason: 'Provide the evaluation fee plan.', supported_fee_plans: ['standard', 'no_activation_fee'], purchased, untouched, economic_context: economicContext }, 409);
   }
-  if (activationFeeRaw === null || activationFee === null || !Number.isFinite(activationFee) || activationFee < 0) {
+  if (activationFeeRaw !== null && (activationFee === null || !Number.isFinite(activationFee))) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'activation_fee must be a finite nonnegative amount' }, 400);
+  }
+  if (activationFeeRaw === null || activationFee === null) {
     return c.json({ error: 'fee_context_required', reason: 'Provide the authoritative activation fee for the purchased evaluation.', purchased, untouched, economic_context: economicContext }, 409);
   }
   if (evaluationFeeRaw !== null && (evaluationFee === null || !Number.isFinite(evaluationFee))) {
@@ -285,7 +288,7 @@ router.get('/api/opportunities/resolve', async (c) => {
     const matching = supported.filter((row) => {
       if (!PRODUCT_IDENTITIES.has(`${row.firm}|${row.product}|${row.plan}|${Number(row.account_size)}`)) return false;
       if (row.stage !== 'new_eval_attempt' || row.product !== 'evaluation') return false;
-      if (row.plan !== `50k-trailing-${drawdown}`) return false;
+      if (row.plan !== `${accountSize / 1000}k-trailing-${drawdown}`) return false;
       if (horizon !== null && Number(row.horizon_days) !== horizon) return false;
       if (row.economic_context !== economicContext) return false;
       if (drawdown === 'intraday' && row.platform !== platform) return false;

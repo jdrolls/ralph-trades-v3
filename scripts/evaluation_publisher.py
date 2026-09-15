@@ -228,6 +228,8 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
     )
     result = batch.to_dict()
     complete = [attempt for attempt in batch.attempts if attempt is not None]
+    if len(complete) != len(starts):
+        raise ValueError("complete replay attempts must align with every declared start")
     receipt_times = []
     for attempt, index in zip(complete, starts):
         if attempt.lifecycle and attempt.lifecycle.first_receipt_day is not None:

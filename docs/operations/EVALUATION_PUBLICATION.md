@@ -49,6 +49,12 @@ engine/.venv/bin/python scripts/evaluation_publisher.py \
 This creates an immutable evaluation epoch, economic rows, and a closed inventory
 in one transaction. Identical retries return the existing publication. Closure
 rejects partial/mismatching inventories; closed epochs reject additional rows.
+The existing `ralph` economic-writer role receives EXECUTE on the two
+SECURITY DEFINER epoch/closure functions, using the same database role as the
+existing attended publication tools. These functions validate identities and
+inventory under a transaction lock; callers cannot insert publication rows
+directly. This grants a publication capability to that trusted role, including
+any process holding its credentials, and does not create a scheduled caller.
 PA's active epoch remains independent. There is no scheduled publication or new
 deploy trigger.
 
