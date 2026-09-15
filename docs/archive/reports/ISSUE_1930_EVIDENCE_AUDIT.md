@@ -18,6 +18,7 @@ valid mode, parameters, instrument, strategy, and current edge validation.
 | Eligible with `backtest_start` | 423 |
 | Eligible with `backtest_end` | 423 |
 | Eligible with `runs.dataset_hash` | 0 |
+| Eligible with `runs.dataset_manifest` | 0 |
 | Eligible with `runs.provenance` | 0 |
 | Eligible with `provenance.dataset.end` | 0 |
 | Eligible with `provenance.dataset.start` | 0 |
@@ -71,7 +72,8 @@ connection wrapper is intentionally omitted):
 ```sql
 WITH e AS (
   SELECT w.created_at, w.edge_validated_at, w.winner_mode,
-         r.backtest_start, r.backtest_end, r.dataset_hash, r.provenance
+       r.backtest_start, r.backtest_end, r.dataset_hash,
+       r.dataset_manifest, r.provenance
     FROM winners w
     JOIN runs r ON r.id = w.run_id
               AND r.optimization_mode = w.winner_mode
@@ -84,6 +86,7 @@ WITH e AS (
 )
 SELECT COUNT(*),
        COUNT(*) FILTER (WHERE dataset_hash IS NOT NULL),
+       COUNT(*) FILTER (WHERE dataset_manifest IS NOT NULL),
        COUNT(*) FILTER (WHERE provenance IS NOT NULL),
        COUNT(*) FILTER (WHERE created_at IS NOT NULL),
        COUNT(*) FILTER (WHERE edge_validated_at IS NOT NULL),
@@ -91,6 +94,16 @@ SELECT COUNT(*),
        COUNT(*) FILTER (WHERE backtest_end IS NOT NULL)
   FROM e;
 ```
+
+The `run_trade_artifacts` table has columns `run_id`, `schema_version`, `codec`,
+`checksum_sha256`, `byte_size`, `trade_count`, `payload`, `source`, and
+`published_at`; none of the 423 eligible run IDs has a matching artifact row.
+The 423 eligible `runs.raw_results` values are populated, but none contains the
+strings `provenance`, `dataset_manifest`, `dataset_hash`, or `receipt`. The
+corresponding `runs.dataset_manifest` count is also zero. The implementation
+does define these fields in `engine/src/main.py` and migration
+`scripts/migrate_2026-09-08_research_provenance.sql`, confirming that this is
+legacy population loss rather than an alternate persisted field name.
 
 The read-only archive search checked discovery `/root` for evaluation/review,
 manifest, and provenance artifacts; live `/home/ubuntu` for the same patterns;
