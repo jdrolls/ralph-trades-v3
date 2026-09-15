@@ -18,6 +18,7 @@ const router = new Hono();
 router.use('/api/opportunities', requireBearerAuth);
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
+const SNAPSHOT_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}|\d+:\d+:(?:\d+(?:,\d+)*)?)$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
@@ -69,7 +70,9 @@ export function parseOpportunityRequest(
 
   const snapshotId = required(query, 'snapshot_id')!;
   const snapshotHash = required(query, 'snapshot_hash')!;
-  if (!TOKEN.test(snapshotId)) return { ok: false, error: 'snapshot_id has invalid characters or length' };
+  if (snapshotId.length > 256 || !SNAPSHOT_ID.test(snapshotId)) {
+    return { ok: false, error: 'snapshot_id has invalid characters or length' };
+  }
   if (!SHA256.test(snapshotHash)) return { ok: false, error: 'snapshot_hash must be a SHA-256 digest' };
   if (query.ranking_policy_version !== OPPORTUNITY_POLICY_VERSION) {
     return { ok: false, error: `ranking_policy_version must be ${OPPORTUNITY_POLICY_VERSION}` };
