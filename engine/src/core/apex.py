@@ -2516,7 +2516,10 @@ def _path_matches_declared_trade(path: np.ndarray, profit: float, mae: float, co
         return False
     if mae > FLOAT64_MAXIMUM - cost:
         return False
-    return bool(np.min(path) <= -(mae + cost))
+    # The declared minimum can differ from the scaled trade arithmetic by a
+    # few float64 ulps.  Apply the same absolute tolerance used for the path
+    # endpoints; do not widen this boundary relative to the trade size.
+    return bool(np.min(path) <= -(mae + cost) + EQUITY_PATH_FLOAT_TOLERANCE)
 
 
 def _session_date_ordinals(

@@ -192,6 +192,24 @@ def test_conservative_path_with_more_adverse_risk_than_declared_mae_is_accepted(
     assert total_profits[0] == -2500.0
 
 
+def test_scaled_fractional_trade_minimum_allows_float64_roundoff_only():
+    required_minimum = -37.040198041900297
+    rounded_minimum = -37.04019804190029
+
+    assert apex._path_matches_declared_trade(
+        np.asarray([-1.55, rounded_minimum, 125.0], dtype=np.float64),
+        profit=125.0,
+        mae=35.490198041900297,
+        cost=1.55,
+    )
+    assert not apex._path_matches_declared_trade(
+        np.asarray([-1.55, required_minimum + 1e-6, 125.0], dtype=np.float64),
+        profit=125.0,
+        mae=35.490198041900297,
+        cost=1.55,
+    )
+
+
 def test_nonfinite_and_float64_overflowing_path_inputs_fail_closed():
     nonfinite_result = run_path_simulation(
         [3000.0], [0.0, np.inf], [0, 2], declared_mae=[0.0]
