@@ -389,7 +389,12 @@ router.get('/api/opportunities/resolve', async (c) => {
     };
     const params = new URLSearchParams(Object.entries(identity).map(([key, value]) => [key, String(value)]));
     return c.json({ contract_version: OPPORTUNITY_CONTRACT_VERSION, resolved: true, purchased, untouched, economic_context: economicContext,
-      context: { objective: OPPORTUNITY_POLICY_VERSION, economic_context: row.economic_context,
+      context: { objective: OPPORTUNITY_POLICY_VERSION,
+        // Echo the immutable variant selected from the publication. These are
+        // evidence fields, rather than a re-serialization of user input.
+        drawdown_type: row.plan.endsWith('-intraday') ? 'intraday' : 'eod',
+        platform: row.platform ?? null,
+        economic_context: row.economic_context,
         fee_context: { fee_plan: row.fee_plan, activation_fee: Number(row.activation_fee), evaluation_fee: Number(row.evaluation_fee),
           ...(economicContext === 'purchased_untouched' ? { purchase_date: row.purchase_date, evaluation_days_remaining: Number(row.evaluation_days_remaining) } : {}) },
         evaluation_fee_treatment: economicContext === 'purchased_untouched' ? 'sunk_cost_disclosed' : 'included_in_publication' },

@@ -297,6 +297,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.request.snapshot_id).toBe(newer.source_snapshot_id);
+    expect(body.context).toMatchObject({ drawdown_type: 'intraday', platform: 'tradovate' });
     expect(body.context.fee_context).toMatchObject({ fee_plan: 'standard', evaluation_fee: 20, activation_fee: 80, purchase_date: yesterdayNewYork(), evaluation_days_remaining: 29 });
     expect(body.publication).toMatchObject({ complete_inventory: true, excluded_candidate_count: 2 });
     // Replay parsing accepts the resolved user request without another template.
