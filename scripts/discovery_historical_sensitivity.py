@@ -16,7 +16,10 @@ import math
 import statistics
 from pathlib import Path
 from typing import Any
+import sys
 
+sys.path.insert(0, str(Path(__file__).parent))
+from discovery_policy_comparison import _rows as _canonical_rows, _select as _canonical_select
 
 
 def _numbers(row: dict[str, Any]) -> list[float]:
@@ -45,25 +48,19 @@ def _cash_value(row: dict[str, Any], method: str) -> float | None:
 
 
 def _select(rows: list[dict[str, Any]], method: str) -> list[dict[str, Any]]:
+    """Select the single legacy cash leader per decision date."""
     ranked = []
     for row in rows:
         if row.get("legacy_cash", {}).get("status") != "observed":
             continue
         value = _cash_value(row, method)
         if value is not None:
-            ranked.append((value, str(row["id"]), row))
-    # Match the existing cash baseline's fixed ordering and diversity rule.
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    result, seen = [], set()
-    for _, _, row in ranked:
-        key = row.get("diversity_key", row["id"])
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(row)
-        if len(result) == 5:
-            break
-    return result
+            ranked.append((value, str(row.get("decision_at", "")), str(row["id"]), row))
+    ranked.sort(key=lambda item: (-item[0], item[1], item[2]))
+    leaders = {}
+    for _, decision, _, row in ranked:
+        leaders.setdefault(decision, row)
+    return [leaders[decision] for decision in sorted(leaders)]
 
 
 def _outcome_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -115,36 +112,19 @@ def _near_parameter_summary(rows: list[dict[str, Any]], cohort: dict[str, Any] |
                 found = True
                 break
         neighbors += found
-    return {"status": "observed", "analyzed_candidates": len(analyzed),
-            "candidates_with_one_parameter_neighbor": neighbors,
-            "neighbor_fraction": neighbors / len(analyzed)}
+    return ({"status": "unidentifiable", "reason": "no one-parameter neighbors in analyzed cohort",
+             "analyzed_candidates": len(analyzed)} if neighbors == 0 else
+            {"status": "observed", "analyzed_candidates": len(analyzed),
+             "candidates_with_one_parameter_neighbor": neighbors,
+             "neighbor_fraction": neighbors / len(analyzed)})
 
 
 
 def _fixed_fast_select(rows: list[dict[str, Any]], thresholds: dict[str, Any]) -> list[dict[str, Any]]:
-    eligible = []
-    for row in rows:
-        f = row["features"]
-        if (f.get("strength_score") is not None and float(f.get("total_pass_rate", 0)) > 0
-                and float(f.get("trades", 0)) >= float(thresholds["min_trades"])
-                and float(f.get("failure_upper_bound", 1)) <= float(thresholds["max_failure_upper_bound"])
-                and float(f.get("max_drawdown", float("inf"))) <= float(thresholds["max_drawdown"])
-                and float(f.get("nonoverlap_blocks", 0)) >= float(thresholds["min_blocks"])
-                and float(f.get("recent_net", 0)) > 0):
-            eligible.append(row)
-    eligible.sort(key=lambda row: (-float(row["features"].get("prior_pass5_probability", 0)),
-                                   -float(row["features"].get("strength_score", 0)),
-                                   float(row["features"].get("max_drawdown", float("inf"))), str(row["id"])))
-    result, seen = [], set()
-    for row in eligible:
-        key = row.get("diversity_key", row["id"])
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(row)
-        if len(result) == 5:
-            break
-    return result
+    # Reuse the policy comparator's validation and ordering exactly. This
+    # sensitivity only swaps already-computed recent-window features.
+    normalized = _canonical_rows(rows, "sensitivity")
+    return _canonical_select(normalized, thresholds, "fast")
 
 
 def _window_policy_sensitivity(report: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -161,7 +141,7 @@ def _window_policy_sensitivity(report: dict[str, Any], rows: list[dict[str, Any]
                 missing += 1
                 continue
             candidate = dict(row)
-            candidate["features"] = {**features, **snapshot}
+            candidate["features_known_at_decision"] = {**features, **snapshot}
             transformed.append(candidate)
         if not transformed:
             result[window] = {"status": "not_computed", "reason": "feature snapshot absent", "missing_rows": missing}

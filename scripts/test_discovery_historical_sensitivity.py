@@ -4,7 +4,8 @@ import discovery_historical_sensitivity as sensitivity
 def row(ident, values, outcome=True, strategy='trend', instrument='NQ'):
     return {'id': ident, 'block': 'holdout', 'diversity_key': ident,
             'legacy_cash': {'status': 'observed', 'net_cash_distribution': values},
-            'outcome': {'pass5': outcome, 'failure': False, 'expired': False},
+            'outcome': {'pass5': outcome, 'failure': False, 'expired': False, 'max_drawdown': 1., 'outcome_end': '2026-07-31T00:00:00Z'},
+            'decision_at': '2026-07-01T00:00:00Z',
             'strategy': strategy, 'instrument': instrument}
 
 
@@ -13,7 +14,7 @@ def test_cash_variants_rank_without_using_outcomes():
     assert sensitivity._cash_value(rows[0], 'mean') > sensitivity._cash_value(rows[1], 'mean')
     assert sensitivity._cash_value(rows[0], 'median') < sensitivity._cash_value(rows[1], 'median')
     result = sensitivity.analyze({'contract_version': 'v2', 'manifest_hash': 'abc', 'rows': rows})
-    assert result['cash_outlier_sensitivity']['mean']['ids'] == ['mean-winner', 'median-winner']
+    assert result['cash_outlier_sensitivity']['mean']['ids'] == ['mean-winner']
     assert result['cash_outlier_sensitivity']['leave_largest_out']['ids'][0] == 'median-winner'
 
 
