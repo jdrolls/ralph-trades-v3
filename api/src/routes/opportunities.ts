@@ -24,6 +24,7 @@ const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 const SNAPSHOT_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}|\d+:\d+:(?:\d+(?:,\d+)*)?)$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const DATE_ONLY_ISO = /^\d{4}-\d{2}-\d{2}$/;
 
 const PRODUCT_IDENTITIES = new Set([
   // Evaluation identities are accepted by the contract even when no
@@ -65,6 +66,8 @@ type OpportunityCatalogRow = {
   fee_plan?: string | null;
   activation_fee?: string | number | null;
   evaluation_fee?: string | number | null;
+  purchase_date?: string | null;
+  evaluation_days_remaining?: number | string | null;
   catalog_as_of: string | Date;
   latest_available_at: string | Date;
   publication_available_at?: string | Date | null;
@@ -99,6 +102,27 @@ function catalogIso(value: unknown): string | null {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
+function newYorkDate(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(now);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function validDateOnly(value: string): boolean {
+  if (!DATE_ONLY_ISO.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function calendarAgeDays(purchaseDate: string, today: string): number {
+  const start = Date.parse(`${purchaseDate}T00:00:00Z`);
+  const end = Date.parse(`${today}T00:00:00Z`);
+  return Math.round((end - start) / 86_400_000);
+}
+
 async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
   return sql.begin('read only isolation level repeatable read', async (tx) => {
     const q = tx as unknown as typeof sql;
@@ -120,6 +144,8 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
                wee.provenance -> 'fee_context' ->> 'fee_plan' AS fee_plan,
                wee.provenance -> 'fee_context' ->> 'activation_fee' AS activation_fee,
                wee.provenance -> 'fee_context' ->> 'evaluation_fee' AS evaluation_fee,
+               CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'purchase_date' ELSE NULL END AS purchase_date,
+               CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'evaluation_days_remaining' ELSE NULL END AS evaluation_days_remaining,
                wee.source_completeness, wee.evaluation_key, wee.winner_id,
                wee.available_at, eme.published_at AS publication_available_at, wee.data_as_of, wee.evaluated_at,
                ROW_NUMBER() OVER (
@@ -133,6 +159,8 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
                    wee.provenance -> 'fee_context' ->> 'fee_plan',
                    wee.provenance -> 'fee_context' ->> 'activation_fee',
                    wee.provenance -> 'fee_context' ->> 'evaluation_fee',
+                   CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'purchase_date' ELSE NULL END,
+                   CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'evaluation_days_remaining' ELSE NULL END,
                    wee.winner_id
                  ORDER BY wee.available_at DESC, wee.evaluated_at DESC, wee.id DESC
                ) AS evidence_ordinal,
@@ -161,6 +189,7 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
              model_version, cost_model_version, fill_model_version, rule_version,
              objective_identity, economic_context, platform, inventory_complete,
              fee_plan, activation_fee, evaluation_fee,
+             purchase_date, evaluation_days_remaining,
              MAX(declared_candidate_count) AS declared_candidate_count,
              MAX(evaluated_candidate_count) AS evaluated_candidate_count,
              MIN(source_completeness) AS source_completeness,
@@ -181,6 +210,7 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
                model_version, cost_model_version, fill_model_version, rule_version,
                objective_identity, economic_context, platform, inventory_complete,
                fee_plan, activation_fee, evaluation_fee
+               , purchase_date, evaluation_days_remaining
       ORDER BY latest_available_at DESC, latest_data_as_of DESC,
                firm ASC, product ASC, plan ASC, account_size ASC,
                stage ASC, horizon_days ASC, currency ASC,
@@ -214,6 +244,7 @@ router.get('/api/opportunities/resolve', async (c) => {
   const purchased = resolverBool(purchasedRaw, 'purchased');
   const untouched = resolverBool(untouchedRaw, 'untouched');
   const requestedEconomicContext = required(query, 'economic_context');
+  const purchaseDate = required(query, 'purchase_date');
   if (!firm || !RESOLVER_TOKEN.test(firm)) {
     return c.json({ error: 'invalid_resolution_request', reason: 'firm is required' }, 400);
   }
@@ -243,6 +274,24 @@ router.get('/api/opportunities/resolve', async (c) => {
   }
   if (economicContext !== 'new_purchase' && economicContext !== 'purchased_untouched') {
     return c.json({ error: 'invalid_resolution_request', reason: 'economic_context must be new_purchase or purchased_untouched' }, 400);
+  }
+  let evaluationDaysRemaining: number | null = null;
+  if (economicContext === 'purchased_untouched') {
+    if (!purchaseDate) {
+      return c.json({ error: 'purchase_date_required', reason: 'Provide the purchase date for the untouched evaluation.', purchased, untouched, economic_context: economicContext }, 409);
+    }
+    if (!validDateOnly(purchaseDate)) {
+      return c.json({ error: 'invalid_resolution_request', reason: 'purchase_date must be a valid ISO calendar date (YYYY-MM-DD)' }, 400);
+    }
+    const today = newYorkDate();
+    const age = calendarAgeDays(purchaseDate, today);
+    if (age < 0) {
+      return c.json({ error: 'invalid_resolution_request', reason: 'purchase_date cannot be in the future' }, 400);
+    }
+    if (age >= 30) {
+      return c.json({ error: 'evaluation_expired', reason: 'The 30-day evaluation window has expired.', purchase_date: purchaseDate, evaluation_days_remaining: 0, purchased, untouched, economic_context: economicContext }, 409);
+    }
+    evaluationDaysRemaining = 30 - age;
   }
   if (stage !== 'new_eval_attempt') {
     return c.json({ error: 'unsupported_resolution_stage', reason: 'resolver currently supports new evaluation attempts only' }, 409);
@@ -294,6 +343,8 @@ router.get('/api/opportunities/resolve', async (c) => {
       if (drawdown === 'intraday' && row.platform !== platform) return false;
       if (row.fee_plan !== feePlan || Number(row.activation_fee) !== activationFee) return false;
       if (evaluationFee !== null && Number(row.evaluation_fee) !== evaluationFee) return false;
+      if (economicContext === 'purchased_untouched'
+        && (row.purchase_date !== purchaseDate || Number(row.evaluation_days_remaining) !== evaluationDaysRemaining)) return false;
       return row.inventory_complete === true && Number(row.source_completeness) >= 1;
     });
     if (!matching.length) {
@@ -305,6 +356,7 @@ router.get('/api/opportunities/resolve', async (c) => {
         supported_variants: variants,
         publication: { source_available: rows.length > 0, status: 'unavailable' },
         purchased, untouched, economic_context: economicContext,
+        ...(purchaseDate ? { purchase_date: purchaseDate, evaluation_days_remaining: evaluationDaysRemaining } : {}),
       }, 409);
     }
     const horizons = [...new Set(matching.map((row) => Number(row.horizon_days)))].sort((a, b) => a - b);
@@ -338,7 +390,8 @@ router.get('/api/opportunities/resolve', async (c) => {
     const params = new URLSearchParams(Object.entries(identity).map(([key, value]) => [key, String(value)]));
     return c.json({ contract_version: OPPORTUNITY_CONTRACT_VERSION, resolved: true, purchased, untouched, economic_context: economicContext,
       context: { objective: OPPORTUNITY_POLICY_VERSION, economic_context: row.economic_context,
-        fee_context: { fee_plan: row.fee_plan, activation_fee: Number(row.activation_fee), evaluation_fee: Number(row.evaluation_fee) },
+        fee_context: { fee_plan: row.fee_plan, activation_fee: Number(row.activation_fee), evaluation_fee: Number(row.evaluation_fee),
+          ...(economicContext === 'purchased_untouched' ? { purchase_date: row.purchase_date, evaluation_days_remaining: Number(row.evaluation_days_remaining) } : {}) },
         evaluation_fee_treatment: economicContext === 'purchased_untouched' ? 'sunk_cost_disclosed' : 'included_in_publication' },
       publication: { status: 'available', source_snapshot_id: identity.snapshot_id, source_snapshot_hash: identity.snapshot_hash,
         as_of: identity.as_of, candidate_count: scopeRows.length, complete_within_scope: true, complete_inventory: true,

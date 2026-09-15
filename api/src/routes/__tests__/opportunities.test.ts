@@ -62,8 +62,15 @@ function catalogUrl() {
 }
 
 function resolveUrl(overrides: Record<string, string> = {}) {
-  const params = new URLSearchParams({ firm: 'apex', account_size: '50000', purchased: 'true', untouched: 'true', fee_plan: 'standard', activation_fee: '80', ...overrides });
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+  const purchaseDate = new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)) - 86_400_000).toISOString().slice(0, 10);
+  const params = new URLSearchParams({ firm: 'apex', account_size: '50000', purchased: 'true', untouched: 'true', fee_plan: 'standard', activation_fee: '80', purchase_date: purchaseDate, ...overrides });
   return `/api/opportunities/resolve?${params}`;
+}
+
+function yesterdayNewYork(): string {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+  return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)) - 86_400_000).toISOString().slice(0, 10);
 }
 
 function catalogRow(overrides: Record<string, unknown> = {}) {
@@ -92,6 +99,11 @@ function catalogRow(overrides: Record<string, unknown> = {}) {
     latest_evaluated_at: fixture.rows[0].evaluated_at,
     candidate_count: sourceRows.length,
     scope_rows: sourceRows,
+    purchase_date: (() => {
+      const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+      return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)) - 86_400_000).toISOString().slice(0, 10);
+    })(),
+    evaluation_days_remaining: 29,
     ...overrides,
   };
 }
@@ -285,7 +297,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.request.snapshot_id).toBe(newer.source_snapshot_id);
-    expect(body.context.fee_context).toEqual({ fee_plan: 'standard', evaluation_fee: 20, activation_fee: 80 });
+    expect(body.context.fee_context).toMatchObject({ fee_plan: 'standard', evaluation_fee: 20, activation_fee: 80, purchase_date: yesterdayNewYork(), evaluation_days_remaining: 29 });
     expect(body.publication).toMatchObject({ complete_inventory: true, excluded_candidate_count: 2 });
     // Replay parsing accepts the resolved user request without another template.
     rows = [];
@@ -309,6 +321,32 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     expect(body.request).toMatchObject({ product: 'evaluation', plan: '50k-trailing-eod', stage: 'new_eval_attempt' });
     expect(body.canonical_url).toContain('strategy_scope_fingerprint=');
     expect(body.context.evaluation_fee_treatment).toBe('sunk_cost_disclosed');
+    expect(body.context.fee_context).toMatchObject({ purchase_date: expect.any(String), evaluation_days_remaining: 29 });
+  });
+
+  test('requires a valid, current purchased evaluation date and binds its remaining window', async () => {
+    catalogRows = [evalCatalog()];
+    let response = await router.request(resolveUrl({ purchase_date: '' }), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'purchase_date_required' });
+    response = await router.request(resolveUrl({ purchase_date: '2026-02-30' }), { headers: auth });
+    expect(response.status).toBe(400);
+    response = await router.request(resolveUrl({ purchase_date: '2999-01-01' }), { headers: auth });
+    expect(response.status).toBe(400);
+    response = await router.request(resolveUrl({ purchase_date: '2020-01-01' }), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'evaluation_expired', evaluation_days_remaining: 0 });
+    response = await router.request(resolveUrl({ drawdown_type: 'intraday', platform: 'tradovate', purchase_date: yesterdayNewYork() }), { headers: auth });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.context.fee_context).toMatchObject({ purchase_date: yesterdayNewYork(), evaluation_days_remaining: 29 });
+  });
+
+  test('does not accept a publication with a mismatched purchase age', async () => {
+    catalogRows = [evalCatalog({ purchase_date: '2026-09-13', evaluation_days_remaining: 28 })];
+    const response = await router.request(resolveUrl({ drawdown_type: 'intraday', platform: 'tradovate', purchase_date: yesterdayNewYork() }), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'no_evaluation_publication' });
   });
 
   test('resolved intraday pin replays successfully with the same canonical winner and order', async () => {
