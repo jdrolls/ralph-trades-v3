@@ -168,22 +168,42 @@ curl -s https://ralph.rhds.dev/api/firms | jq '.'
 ### C.2 Kick backfill manually (don't wait for nightly)
 
 ```bash
-ssh ralph-discovery 'tmux new-session -d -s firm-backfill \
+ssh ralph-discovery 'set -a; . ~/live/ralph-trades-v3/engine/.env; set +a
+  ROW=$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" \
+    -U "$POSTGRES_USER" -d "$POSTGRES_DB" -AtF "|" -c \
+    "SELECT epoch_key, source_revision FROM economic_model_epoch_current_state WHERE state = '\''activated'\''")
+  IFS="|" read -r ACTIVE_EPOCH ACTIVE_REVISION <<< "$ROW"
+  test -n "$ACTIVE_EPOCH" && test -n "$ACTIVE_REVISION"
+  ~/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh \
+    "$ACTIVE_REVISION" ~/live/ralph-trades-v3
+  tmux new-session -d -s firm-backfill \
   "cd ~/live/ralph-trades-v3/engine && \
-   python ../scripts/firm_score_worker.py --run-mode manual \
-     --target-epoch firm-score-corrected-economics-v2 \
+   RALPH_CODE_REVISION=${ACTIVE_REVISION} .venv/bin/python ../scripts/firm_score_worker.py --run-mode manual \
+     --target-epoch ${ACTIVE_EPOCH} \
      --firm topstep \
      --account-sizes 50000 \
      2>&1 | tee ~/logs/topstep-backfill-50k.log"'
 ```
 
+Never reuse an example/base epoch name here: manual and scheduled producers
+must name the exact active immutable epoch or fail closed.
+
 Repeat for every account size the firm offers.
 
 For a full-universe backfill (all firms, all sizes, all winners):
 ```bash
-ssh ralph-discovery 'tmux new-session -d -s firm-backfill-all \
+ssh ralph-discovery 'set -a; . ~/live/ralph-trades-v3/engine/.env; set +a
+  ROW=$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" \
+    -U "$POSTGRES_USER" -d "$POSTGRES_DB" -AtF "|" -c \
+    "SELECT epoch_key, source_revision FROM economic_model_epoch_current_state WHERE state = '\''activated'\''")
+  IFS="|" read -r ACTIVE_EPOCH ACTIVE_REVISION <<< "$ROW"
+  test -n "$ACTIVE_EPOCH" && test -n "$ACTIVE_REVISION"
+  ~/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh \
+    "$ACTIVE_REVISION" ~/live/ralph-trades-v3
+  tmux new-session -d -s firm-backfill-all \
   "cd ~/live/ralph-trades-v3/engine && \
-   python ../scripts/backfill_firm_scores.py 2>&1 | \
+   RALPH_CODE_REVISION=${ACTIVE_REVISION} .venv/bin/python ../scripts/backfill_firm_scores.py \
+     --target-epoch ${ACTIVE_EPOCH} 2>&1 | \
    tee ~/logs/firm-backfill-full.log"'
 ```
 

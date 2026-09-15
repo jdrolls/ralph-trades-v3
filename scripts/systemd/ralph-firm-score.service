@@ -21,8 +21,13 @@ Environment=POSTGRES_PASSWORD=ralph
 Environment=POSTGRES_DB=ralph
 Environment=PYTHONPATH=%h/live/ralph-trades-v3/engine
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+# Bind the unattended producer to the activated #1899 epoch. ExecStartPre
+# verifies this revision against the deployed producer tree before the worker
+# can trust the label or open a write transaction. The /usr/bin/env assignment
+# deliberately overrides any inherited or EnvironmentFile value.
+ExecStartPre=%h/live/ralph-trades-v3/scripts/verify-firm-score-epoch-source.sh 339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/live/ralph-trades-v3
 # Wrapper applies nice + ionice for CPU politeness
-ExecStart=%h/live/ralph-trades-v3/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly
+ExecStart=/usr/bin/env RALPH_CODE_REVISION=339a257b9f75e45d3705052baccf84e3d1fcd5bd %h/live/ralph-trades-v3/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly --target-epoch firm-score-corrected-economics-v2-339a257b-clean
 # Hard ceiling: never run longer than 5 hours even if --max-hours slips
 TimeoutStartSec=18000
 StandardOutput=journal
