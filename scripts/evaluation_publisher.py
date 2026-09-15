@@ -11,11 +11,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import asdict, replace
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -54,10 +56,12 @@ class PurchaseContext:
     evaluation_fee: float
     activation_fee: float
     horizon_days: int = DEFAULT_HORIZON
+    purchase_date: str | None = None
+    evaluation_days_remaining: int = 30
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "PurchaseContext":
-        required = ("platform", "economic_context", "fee_plan", "evaluation_fee", "activation_fee")
+        required = ("platform", "economic_context", "fee_plan", "evaluation_fee", "activation_fee", "purchase_date")
         missing = [key for key in required if key not in raw]
         if missing:
             raise ValueError("purchase context missing: " + ", ".join(missing))
@@ -83,7 +87,19 @@ class PurchaseContext:
             raise ValueError("fees must be non-negative and horizon_days positive")
         if fee_plan == "no_activation_fee" and activation != 0:
             raise ValueError("no_activation_fee requires activation_fee=0")
-        return cls(platform, context, fee_plan, fee, activation, horizon)
+        try:
+            if not isinstance(raw["purchase_date"], str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw["purchase_date"]):
+                raise ValueError("invalid date format")
+            purchase_day = date.fromisoformat(raw["purchase_date"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("purchase_date must be an ISO calendar date") from exc
+        decision_day = datetime.now(ZoneInfo("America/New_York")).date()
+        elapsed = (decision_day - purchase_day).days
+        if elapsed < 0 or elapsed >= 30:
+            raise ValueError("purchase_date is future-dated or the evaluation has expired")
+        remaining = 30 - elapsed
+        return cls(platform, context, fee_plan, fee, activation, horizon,
+                   purchase_day.isoformat(), remaining)
 
 
 def source_revision() -> str:
@@ -93,6 +109,16 @@ def source_revision() -> str:
                            capture_output=True, text=True, check=False, timeout=10)
     if dirty.returncode or dirty.stdout.strip():
         raise RuntimeError("replay/publication requires a clean tracked source checkout")
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "engine", "scripts"],
+        cwd=ROOT, capture_output=True, text=True, check=False, timeout=10,
+    )
+    importable_suffixes = {".py", ".pyc", ".pyo", ".so", ".pyd", ".pth"}
+    if untracked.returncode or any(
+        Path(name).suffix.lower() in importable_suffixes
+        for name in untracked.stdout.split("\0") if name
+    ):
+        raise RuntimeError("replay/publication requires no untracked importable source in engine/scripts")
     if result.returncode or not result.stdout.strip():
         raise RuntimeError("cannot establish immutable source revision")
     return result.stdout.strip()
@@ -226,7 +252,7 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
     )
     funded_config = replace(
         evaluation_config,
-        daily_loss_limit=1000.0,
+        daily_loss_limit=funded_contract.daily_loss_limit,
         eval_max_contracts=evaluation_config.pa_max_contracts,
     )
     # The standalone publisher uses one verified trade path for both stages;
@@ -239,12 +265,13 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
         paths, starts, mask, evaluation_config, paths, funded_contract,
         evaluation_fee=context.evaluation_fee, activation_fee=context.activation_fee,
         evaluation_rule_version=PRODUCT_RULE_VERSION,
-        evidence=tuple(RULE_SOURCES), horizon_days=30,
+        evidence=tuple(RULE_SOURCES), horizon_days=context.evaluation_days_remaining,
         cash_horizon_days=context.horizon_days, economic_context=context.economic_context,
         strategy_identity=f"winner:{winner['winner_id']};contracts:{replay['strategy_contracts']}",
         funded_config=funded_config, data_end_day=data_end_day,
     )
     result = batch.to_dict()
+    result["evaluation_days_remaining"] = context.evaluation_days_remaining
     complete = [attempt for attempt in batch.attempts if attempt is not None]
     if len(complete) != len(starts):
         raise ValueError("complete replay attempts must align with every declared start")

@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -25,10 +27,12 @@ def test_context_requires_activation_fee_and_verified_identity():
     with pytest.raises(ValueError, match="activation_fee"):
         MODULE.PurchaseContext.from_mapping({
             "platform": "tradovate", "economic_context": "purchased_untouched",
+            "purchase_date": datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
             "fee_plan": "no_activation_fee", "evaluation_fee": 20,
         })
     context = MODULE.PurchaseContext.from_mapping({
         "platform": "tradovate", "economic_context": "purchased_untouched",
+            "purchase_date": datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
         "fee_plan": "no_activation_fee", "evaluation_fee": 20, "activation_fee": 0,
     })
     assert context.evaluation_fee == 20
@@ -38,6 +42,7 @@ def test_context_rejects_unverified_platform_or_fee_inference():
     with pytest.raises(ValueError, match="Tradovate"):
         MODULE.PurchaseContext.from_mapping({
             "platform": "rithmic", "economic_context": "purchased_untouched",
+            "purchase_date": datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
             "fee_plan": "no_activation_fee", "evaluation_fee": 20, "activation_fee": 0,
         })
 
@@ -141,3 +146,30 @@ def test_actual_corrected_backtest_drives_purchased_evaluation_cash(monkeypatch)
     assert columns['activation_fees'] == pytest.approx(99 * result['pass_rate'])
     assert columns['evaluation_fees'] == 0
     assert columns['net_received_cash'] == pytest.approx(result['mean_net_cash'])
+
+
+def test_purchase_date_reduces_remaining_evaluation_window_and_rejects_expiry():
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    context = {"platform": "tradovate", "economic_context": "purchased_untouched",
+               "fee_plan": "standard", "evaluation_fee": 20, "activation_fee": 59,
+               "purchase_date": (today - timedelta(days=1)).isoformat()}
+    assert MODULE.PurchaseContext.from_mapping(context).evaluation_days_remaining == 29
+    for age in (-1, 30, 31):
+        with pytest.raises(ValueError, match="future-dated|expired"):
+            MODULE.PurchaseContext.from_mapping({**context, "purchase_date": (today - timedelta(days=age)).isoformat()})
+    with pytest.raises(ValueError, match="purchase_date"):
+        MODULE.PurchaseContext.from_mapping({**context, "purchase_date": "yesterday"})
+
+
+def test_source_revision_rejects_untracked_importable_code(monkeypatch, tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+    monkeypatch.setattr(MODULE, "ROOT", tmp_path)
+    expected = MODULE.source_revision()
+    (tmp_path / "engine").mkdir()
+    (tmp_path / "engine" / "runtime.json").write_text("{}")
+    assert MODULE.source_revision() == expected
+    (tmp_path / "engine" / "injected.py").write_text("raise RuntimeError('unreviewed')")
+    with pytest.raises(RuntimeError, match="untracked importable"):
+        MODULE.source_revision()

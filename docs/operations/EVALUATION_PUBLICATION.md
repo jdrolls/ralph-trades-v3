@@ -9,7 +9,7 @@ Other platforms and products need their own verified contract.
 Supply a JSON file with `platform: "tradovate"`,
 `economic_context: "purchased_untouched"`, `fee_plan: "standard"` or
 `"no_activation_fee"`, numeric `evaluation_fee`, numeric `activation_fee`, and
-`horizon_days: 90`. Obtain fees from the purchased plan; do not infer the
+`horizon_days: 90`, plus the receipt's ISO `purchase_date`. Obtain fees from the purchased plan; do not infer the
 activation fee from a promotional purchase price.
 
 The paid evaluation fee is sunk and disclosed separately. Cash ranking and
@@ -35,6 +35,10 @@ replay or an explicit exclusion. Old run metrics/provenance are not substituted
 for the independently verified current source and corrected backtest. The
 sampling policy uses trade-session starts in the prior 365 calendar days with
 complete subsequent 90-day observation; omitted recent starts are disclosed.
+The remaining evaluation window is 30 calendar days minus account age on the
+New York decision date; future-dated and expired accounts are rejected. A
+yesterday purchase has 29 days remaining, even when untouched. Publication
+resolution requires that same purchase date and remaining window.
 An unexpected replay failure aborts publication. Transaction costs already
 reduce trade paths; no additional aggregate transaction fee is invented.
 Overlapping starts are empirical observations, not independent trials.
@@ -66,3 +70,8 @@ client retrieves canonical results. No user-supplied hashes are needed.
 Compare resolved product, fee context, source cutoff, inventory count, source
 revision and canonical order. Missing scoped execution proof remains research
 only and must not be represented as an actionable recommendation.
+
+The publisher requires a clean tracked checkout and rejects untracked importable
+Python/native modules under `engine/` or `scripts/`, so runtime source cannot
+silently differ from the recorded Git revision. Ordinary data artifacts remain
+allowed. Funded daily loss limits come from the verified product contract.
