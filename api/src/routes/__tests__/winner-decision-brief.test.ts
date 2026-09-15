@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildDecisionBrief,
+  buildDiscoveryDecisionEvidence,
   classifyScore,
   evidenceAgeDays,
   regimeState,
@@ -96,6 +97,21 @@ describe('decision score classification', () => {
     for (const invalid of [-0.01, 100.01, 44815, null, undefined, NaN]) {
       expect(classifyScore(invalid)).toBe('unavailable');
     }
+  });
+});
+
+describe('pinned discovery evidence projection', () => {
+  test('keeps publisher metrics distinct, labeled, and conditional', () => {
+    const evidence = buildDiscoveryDecisionEvidence({ publication_id: 'pub-1', payload: {
+      as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 'snap-1', snapshot_hash: 'a'.repeat(64), revision: 'r1' },
+      policy: { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'requires_historical_validation' },
+      items: [{ winner_id: winner.id, research: { recommendation_eligible: false, status: 'qualified', recent: { strength: 13.355556, net_profit: 5.083333 }, forward: { pass_probability_5_sessions: 0.42, failure_probability: 0.3 } } }],
+    } }, winner.id);
+    expect(evidence?.metrics.recent_strength).toMatchObject({ value: 13.355556, source_path: 'research.recent.strength', window: 'Publisher-defined recent evidence window' });
+    expect(evidence?.metrics.recent_net_profit).toMatchObject({ value: 5.083333, unit: 'USD' });
+    expect(evidence?.metrics.eval_pass_probability_5_sessions).toMatchObject({ value: 0.42, window: '5 evaluation sessions' });
+    expect(evidence?.conditionality.recommendation_eligible).toBe(false);
+    expect(evidence?.policy.validation_status).toBe('requires_historical_validation');
   });
 });
 

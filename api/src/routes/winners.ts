@@ -14,6 +14,7 @@ import { authMiddleware } from '../middleware/auth';
 import { buildWinnerBacktestHistory } from './live-backtest-history';
 import {
   buildDecisionBrief,
+  buildDiscoveryDecisionEvidence,
   type DecisionSeatRow,
   type FirmCandidateRow,
   type FirmDecision,
@@ -1472,7 +1473,13 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
                COALESCE(sl_floor_status, 'unknown') AS sl_floor_status,
                CASE WHEN jsonb_typeof(parameters->'sl_ticks') = 'number'
                     THEN (parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
-               (SELECT min_sl_ticks FROM instrument_sl_floor f WHERE f.instrument_id = winners.instrument_id) AS min_sl_ticks
+               (SELECT min_sl_ticks FROM instrument_sl_floor f WHERE f.instrument_id = winners.instrument_id) AS min_sl_ticks,
+               (SELECT jsonb_build_object('publication_id', p.publication_id::text, 'payload', p.payload)
+                  FROM discovery_evidence_publications p
+                 WHERE (p.payload->'items') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
+                    OR (p.payload->'candidates') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
+                 ORDER BY p.published_at DESC, p.publication_id DESC
+                 LIMIT 1) AS discovery_publication
         FROM winners
         WHERE id = ${id}
       `;
@@ -1607,6 +1614,7 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
         },
         firm,
         invariantEnforced: configRows[0]?.invariant_enforced === true,
+        discovery: buildDiscoveryDecisionEvidence(winner.discovery_publication, id),
       });
     });
     if (!brief) return c.json({ error: 'Winner not found' }, 404);
