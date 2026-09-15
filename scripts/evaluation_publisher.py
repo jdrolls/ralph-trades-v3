@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,7 +29,7 @@ from src.core.apex import (
     _bounded_start_indices, _equity_paths_for_simulation,
     _transaction_costs_for_eval,
 )
-from src.core.apex_evaluation_product import purchased_apex_50k_contracts
+from src.core.apex_evaluation_product import purchased_apex_50k_contracts, RULE_SOURCES
 from src.core.evaluation_lifecycle import evaluate_fresh_attempt_batch
 from src.core.firm_configs import (
     FIRM_ECONOMIC_EVALUATION_VERSION, FIRM_SCORE_EPOCH,
@@ -72,10 +72,16 @@ class PurchaseContext:
             raise ValueError("evaluation publication requires economic_context=purchased_untouched")
         if fee_plan not in {"standard", "no_activation_fee"}:
             raise ValueError("fee_plan must be standard or no_activation_fee")
+        if any(isinstance(raw[key], bool) for key in ("evaluation_fee", "activation_fee")):
+            raise ValueError("fees must be finite numeric values, not booleans")
         fee = float(raw["evaluation_fee"])
         activation = float(raw["activation_fee"])
-        horizon = int(raw.get("horizon_days", DEFAULT_HORIZON))
-        if fee < 0 or activation < 0 or horizon <= 0:
+        raw_horizon = raw.get("horizon_days", DEFAULT_HORIZON)
+        if isinstance(raw_horizon, bool) or not isinstance(raw_horizon, int):
+            raise ValueError("horizon_days must be an integer")
+        horizon = int(raw_horizon)
+        import math
+        if not math.isfinite(fee) or not math.isfinite(activation) or fee < 0 or activation < 0 or horizon < 30:
             raise ValueError("fees must be non-negative and horizon_days positive")
         if fee_plan == "no_activation_fee" and activation != 0:
             raise ValueError("no_activation_fee requires activation_fee=0")
@@ -83,9 +89,6 @@ class PurchaseContext:
 
 
 def source_revision() -> str:
-    configured = os.environ.get("RALPH_CODE_REVISION", "").strip()
-    if configured:
-        return configured
     result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                             text=True, check=False, timeout=10)
     if result.returncode or not result.stdout.strip():
@@ -100,8 +103,9 @@ def inventory_query() -> str:
              w.strategy_type_id, w.instrument_id, w.parameters,
              w.winner_mode, w.status, w.edge_status, w.edge_validated_at,
              w.edge_gate_version, w.edge_fill_model, w.edge_oos_start,
-             w.edge_oos_end, r.optimization_mode, r.dataset_hash,
-             r.dataset_manifest, r.provenance, r.code_revision,
+             w.edge_oos_end, w.best_session, w.apex_potential_score,
+             r.optimization_mode, r.dataset_hash,
+             r.dataset_manifest, r.provenance, r.code_revision, r.parameter_hash,
              r.fill_model_version, r.rule_version, r.parameters AS run_parameters
         FROM winners w
         LEFT JOIN runs r ON r.id = w.run_id
@@ -158,7 +162,7 @@ def source_snapshot_hash(*, winner: Mapping[str, Any], replay: Mapping[str, Any]
     return hashlib.sha256(json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: str) -> tuple[tuple[TradePath, ...], Any, Any, Any]:
+def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: str) -> tuple[tuple[TradePath, ...], Any, Any, Any, int, int]:
     """Convert only independently verified backtest paths to lifecycle rows."""
     import numpy as np
     import pandas as pd
@@ -174,10 +178,15 @@ def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: s
     paths = tuple(TradePath(int(dates[i]), float(profits[i]),
                             tuple(float(v) for v in values[offsets[i]:offsets[i + 1]]),
                             float(costs[i])) for i in range(len(frame)))
-    starts, _censored, mask = _bounded_start_indices(
-        dates, np.unique(dates), int(dates.max()), DEFAULT_HORIZON
+    end_day = int(dates.max())
+    candidate_dates = np.unique(dates)
+    candidate_dates = candidate_dates[candidate_dates >= end_day - 364]
+    starts, censored, mask = _bounded_start_indices(
+        dates, candidate_dates, end_day, DEFAULT_HORIZON
     )
-    return paths, starts, mask, dates
+    if not np.any(mask):
+        raise ValueError("replay has no complete 90-day starts in the declared 365-day window")
+    return paths, starts, mask, dates, end_day, int(censored)
 
 
 def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[str, Any]:
@@ -187,27 +196,31 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
     result = score_winner_all_firms_batched(winner["winner_id"], pairs, row, backtest_only=True)
     replay = result.get("__backtest__")
     if not replay: raise RuntimeError("corrected backtest did not return __backtest__")
-    if replay.get("data_end_day") is None:
-        raise RuntimeError("corrected replay missing required data_end_day")
     evaluation_config, funded_contract = purchased_apex_50k_contracts(
         float(replay["strategy_contracts"]), platform=context.platform
     )
+    funded_config = replace(
+        evaluation_config,
+        daily_loss_limit=1000.0,
+        eval_max_contracts=evaluation_config.pa_max_contracts,
+    )
     # The standalone publisher uses one verified trade path for both stages;
     # evaluation_lifecycle owns the explicit purchase/activation cash ledger.
-    paths, starts, mask, dates = _trade_paths(
+    paths, starts, mask, dates, data_end_day, censored_count = _trade_paths(
         replay["trades"], replay["equity_path_contract"], evaluation_config.session_calendar_id
     )
     batch = evaluate_fresh_attempt_batch(
         paths, starts, mask, evaluation_config, paths, funded_contract,
         evaluation_fee=context.evaluation_fee, activation_fee=context.activation_fee,
         evaluation_rule_version=PRODUCT_RULE_VERSION,
-        evidence=tuple(evaluation_config.evidence), horizon_days=30,
+        evidence=tuple(RULE_SOURCES), horizon_days=30,
         cash_horizon_days=context.horizon_days, economic_context=context.economic_context,
         strategy_identity=f"winner:{winner['winner_id']};contracts:{replay['strategy_contracts']}",
-        funded_config=evaluation_config, data_end_day=int(replay["data_end_day"]),
+        funded_config=funded_config, data_end_day=data_end_day,
     )
     result = batch.to_dict()
-    result["lifecycle_starts"] = [_jsonable(asdict(item)) for item in batch.attempts if item is not None]
+    result["lifecycle_starts"] = [None if item is None else _jsonable(asdict(item)) for item in batch.attempts]
+    result["recent_censored_count"] = censored_count
     result["fee_context"] = _jsonable(asdict(context))
     result.update({"winner_id": winner["winner_id"], "run_id": winner["run_id"],
                    "winner_mode": winner["winner_mode"], "firm": FIRM,
@@ -215,6 +228,17 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
                    "horizon_days": context.horizon_days,
                    "dataset_provenance": replay["dataset_provenance"],
                    "data_end_timestamp": replay["data_end_timestamp"],
+                   "data_start_timestamp": (replay["dataset_provenance"] or {}).get("start"),
+                   "data_end_day": data_end_day,
+                   "parameters": replay["parameters"],
+                   "parameter_hash": hashlib.sha256(json.dumps(
+                       _jsonable(replay["parameters"]), sort_keys=True,
+                       separators=(",", ":")
+                   ).encode()).hexdigest(),
+                   "best_session": winner.get("best_session"),
+                   "strategy_contracts": replay["strategy_contracts"],
+                   "backtest_execution_contract": replay["backtest_execution_contract"],
+                   "source_commit": source_revision(),
                    "source_snapshot_hash": source_snapshot_hash(winner=winner, replay=replay, context=context)})
     return result
 
@@ -351,7 +375,19 @@ def main() -> int:
     with get_db() as db:
         rows = [dict(row._mapping) for row in db.execute(text(inventory_query())).fetchall()]
     eligible, excluded = classify_inventory(rows)
+    inventory_payload = _jsonable(sorted(rows, key=lambda row: str(row.get("winner_id"))))
+    inventory_manifest_hash = hashlib.sha256(json.dumps(
+        inventory_payload, sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
     report: dict[str, Any] = {"phase": "capture", "source_revision": source_revision(),
+                              "purchase_context": _jsonable(asdict(context)),
+                              "sampling_policy": {
+                                  "window": "prior_365_calendar_days",
+                                  "cash_horizon_days": context.horizon_days,
+                                  "complete_starts_only": True,
+                                  "recent_censored_excluded": True,
+                              },
+                              "inventory_manifest_hash": inventory_manifest_hash,
                               "inventory_count": len(rows), "eligible_count": len(eligible),
                               "excluded_count": len(excluded), "excluded": excluded, "replays": []}
     for winner in eligible:

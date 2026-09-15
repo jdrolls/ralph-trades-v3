@@ -9,6 +9,7 @@ import pytest
 
 from src.core.apex_evaluation_product import purchased_apex_50k_contracts
 from src.core.evaluation_lifecycle import evaluate_fresh_attempt_batch
+from src.core.evaluation_lifecycle import _classify_eval_start
 from src.core.pa_lifecycle import TradePath
 
 
@@ -69,10 +70,22 @@ def test_real_product_factory_and_cash_adapter_keep_purchased_context():
         evaluation_fee=20, activation_fee=0,
         evaluation_rule_version="test-rule", evidence=("test",),
         economic_context="purchased_untouched", funded_config=evaluation,
-        cash_horizon_days=1, data_end_day=1,
+        cash_horizon_days=30, data_end_day=30,
     )
     assert batch.to_dict()["stage"] == "new_eval_attempt"
     assert batch.to_dict()["pass_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("terminal", "expected"),
+    [(3000.0, "evaluation_passed"), (-3000.0, "evaluation_failed"), (100.0, "evaluation_expired")],
+)
+def test_real_eval_reference_replay_classifies_pass_fail_and_expiry(terminal, expected):
+    evaluation, _funded = purchased_apex_50k_contracts(1.0, platform="tradovate")
+    reason = _classify_eval_start(
+        (TradePath(1, terminal, (-1.0, terminal), 1.0),), evaluation, 0, horizon_days=30
+    )[2]
+    assert reason == expected
 
 
 def test_publisher_source_has_no_legacy_score_write_path():
