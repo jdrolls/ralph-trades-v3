@@ -11,6 +11,9 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
+import re
+import uuid
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,9 +27,46 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _artifact_ids(files: list[Path]) -> tuple[set[str], int]:
+    ids: set[str] = set()
+    invalid = 0
+    for path in files:
+        try:
+            ids.add(str(uuid.UUID(path.stem)))
+        except ValueError:
+            invalid += 1
+    return ids, invalid
+
+
+def _evidence_lines(path: Path, cutoff: datetime) -> list[str]:
+    if not path.exists():
+        raise FileNotFoundError(path)
+    output = []
+    pattern = re.compile(r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)")
+    for line in path.read_text(errors="replace").splitlines():
+        if "parquet_cache_hit" not in line and "Saved " not in line:
+            continue
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        match = pattern.match(clean)
+        if match is None:
+            raise ValueError(f"source evidence line has no timestamp: {clean[:120]}")
+        stamp = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        if stamp <= cutoff.astimezone(timezone.utc):
+            output.append(clean.strip())
+    return output
+
+
 def _run_rows(host: str, cutoff: str, remote_psql: str) -> list[dict]:
     sql = (
-        "SELECT row_to_json(r)::text FROM runs r "
+        "SET TRANSACTION READ ONLY;\n"
+        "SELECT json_build_object("
+        "'id',r.id,'run_timestamp',r.run_timestamp,'optimization_mode',r.optimization_mode,"
+        "'strategy_type_id',r.strategy_type_id,'instrument_id',r.instrument_id,"
+        "'parameters',r.parameters,'backtest_start',r.backtest_start,'backtest_end',r.backtest_end,"
+        "'rule_version',r.rule_version,'fill_model_version',r.fill_model_version,"
+        "'calendar_version',r.calendar_version)::text FROM runs r "
         # The Jan/Feb historical cohort predates the dual-mode schema and has
         # NULL optimization_mode. This is an explicit legacy-mode filter, not
         # an unscoped runs query.
@@ -34,10 +74,12 @@ def _run_rows(host: str, cutoff: str, remote_psql: str) -> list[dict]:
         "AND r.run_timestamp <= " + repr(cutoff) + "::timestamp "
         "ORDER BY r.run_timestamp,r.id"
     )
-    remote = f"{remote_psql} psql -h 127.0.0.1 -U ralph -d ralph -X -q -At -c {json.dumps(sql)}"
+    command = [*shlex.split(remote_psql), "psql", "-h", "127.0.0.1", "-U", "ralph",
+               "-d", "ralph", "-X", "-q", "-At", "-f", "-"]
+    remote = " ".join(shlex.quote(token) for token in command)
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, input=sql,
     )
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
@@ -59,7 +101,7 @@ def main() -> int:
     root = args.archive_root.resolve()
     result_dir = root / "data" / "results"
     files = sorted(result_dir.rglob("*.parquet"))
-    ids = {path.stem for path in files if len(path.stem) == 36}
+    ids, invalid_uuid = _artifact_ids(files)
     id_hash = hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
     # runs.run_timestamp is a naive database timestamp. Preserve the supplied
     # wall-clock cutoff; converting it to UTC would silently include later
@@ -68,7 +110,7 @@ def main() -> int:
     by_id = {str(row["id"]): row for row in rows}
     matched = [by_id[key] for key in sorted(ids) if key in by_id]
     excluded = {
-        "artifact_filename_not_uuid": sum(path.stem not in ids for path in files),
+        "artifact_filename_not_uuid": invalid_uuid,
         "no_matching_run": len(ids - by_id.keys()),
         "missing_parameters": sum(not row.get("parameters") for row in matched),
         "missing_strategy_or_instrument": sum(not row.get("strategy_type_id") or not row.get("instrument_id") for row in matched),
@@ -77,13 +119,13 @@ def main() -> int:
     source = []
     for log in args.source_log:
         if not log.exists():
-            continue
-        lines = [line.strip() for line in log.read_text(errors="replace").splitlines()
-                 if "parquet_cache_hit" in line or "Saved " in line]
+            raise SystemExit(f"source evidence log is missing: {log}")
+        lines = _evidence_lines(log, cutoff)
         source.append({"path": str(log), "sha256": _sha256(log), "evidence_lines": lines[:200]})
     manifest = {
         "schema": "historical-discovery-cohort/v1",
         "known_at": cutoff.astimezone(timezone.utc).isoformat(),
+        "run_timestamp_storage": "timestamp without time zone; supplied wall-clock cutoff preserved",
         "archive_root": str(root),
         "archive_manifest": ({"path": str(root / "data/nt_exports/manifest.json"),
                               "sha256": _sha256(root / "data/nt_exports/manifest.json")}
