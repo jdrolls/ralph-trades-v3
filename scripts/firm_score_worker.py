@@ -507,7 +507,9 @@ def upsert_score(
         "economic_epoch_id": publication.get("epoch_id"),
         "economic_evaluation_id": publication.get("evaluation_id"),
         "economic_objective_identity": publication.get("objective_identity"),
-        "economic_provenance": json.dumps(publication.get("provenance") or {}),
+        "economic_provenance": json.dumps(
+            publication.get("provenance") or {}, default=_json_default
+        ),
         "economic_evaluated_at": publication.get("evaluated_at"),
         "economic_available_at": publication.get("available_at"),
         "economic_publication_status": publication.get(

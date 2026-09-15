@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import importlib
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 import sys
 import types
@@ -236,6 +237,11 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         worker.upsert_score(
             CapturingDatabase(), "winner-id", "apex", 50000,
             successful_result, "2026-01-06T00:00:00Z", 23,
+            {
+                "provenance": {
+                    "data_end_timestamp": datetime(2026, 1, 6, tzinfo=timezone.utc),
+                },
+            },
         )
 
         self.assertEqual(len(captured_calls), 1)
@@ -249,6 +255,7 @@ class ScoreVersionRolloutTests(unittest.TestCase):
         self.assertTrue(expected_parameters.issubset(parameters))
         self.assertEqual(parameters["ver"], worker.CURRENT_SCORE_VERSION)
         self.assertTrue(parameters["cc"])
+        self.assertIn("2026-01-06T00:00:00+00:00", parameters["economic_provenance"])
         self.assertIn("eval_pass_rate", insert_columns)
         self.assertIn("score_version", insert_columns)
         self.assertIn("score_version = EXCLUDED.score_version", conflict_clause)
