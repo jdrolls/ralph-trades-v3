@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
+
 def _numbers(row: dict[str, Any]) -> list[float]:
     values = row.get("legacy_cash", {}).get("net_cash_distribution")
     if not isinstance(values, list):
@@ -119,6 +120,57 @@ def _near_parameter_summary(rows: list[dict[str, Any]], cohort: dict[str, Any] |
             "neighbor_fraction": neighbors / len(analyzed)}
 
 
+
+def _fixed_fast_select(rows: list[dict[str, Any]], thresholds: dict[str, Any]) -> list[dict[str, Any]]:
+    eligible = []
+    for row in rows:
+        f = row["features"]
+        if (f.get("strength_score") is not None and float(f.get("total_pass_rate", 0)) > 0
+                and float(f.get("trades", 0)) >= float(thresholds["min_trades"])
+                and float(f.get("failure_upper_bound", 1)) <= float(thresholds["max_failure_upper_bound"])
+                and float(f.get("max_drawdown", float("inf"))) <= float(thresholds["max_drawdown"])
+                and float(f.get("nonoverlap_blocks", 0)) >= float(thresholds["min_blocks"])
+                and float(f.get("recent_net", 0)) > 0):
+            eligible.append(row)
+    eligible.sort(key=lambda row: (-float(row["features"].get("prior_pass5_probability", 0)),
+                                   -float(row["features"].get("strength_score", 0)),
+                                   float(row["features"].get("max_drawdown", float("inf"))), str(row["id"])))
+    result, seen = [], set()
+    for row in eligible:
+        key = row.get("diversity_key", row["id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(row)
+        if len(result) == 5:
+            break
+    return result
+
+
+def _window_policy_sensitivity(report: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    thresholds = report.get("calibration", {}).get("thresholds")
+    if not isinstance(thresholds, dict):
+        return {"status": "not_computed", "reason": "calibrated thresholds absent"}
+    result = {}
+    for window in ("21", "45"):
+        transformed, missing = [], 0
+        for row in rows:
+            features = row.get("features_known_at_decision", {})
+            snapshot = features.get("recent_window_sensitivity", {}).get(window)
+            if not isinstance(snapshot, dict):
+                missing += 1
+                continue
+            candidate = dict(row)
+            candidate["features"] = {**features, **snapshot}
+            transformed.append(candidate)
+        if not transformed:
+            result[window] = {"status": "not_computed", "reason": "feature snapshot absent", "missing_rows": missing}
+            continue
+        selected = _fixed_fast_select(transformed, thresholds)
+        result[window] = {"status": "observed", "missing_rows": missing, **_outcome_summary(selected)}
+    return result
+
+
 def analyze(report: dict[str, Any], cohort: dict[str, Any] | None = None, source_report_hash: str | None = None) -> dict[str, Any]:
     rows = [row for row in report.get("rows", []) if isinstance(row, dict)]
     holdout = [row for row in rows if row.get("block") == "holdout"]
@@ -133,6 +185,7 @@ def analyze(report: dict[str, Any], cohort: dict[str, Any] | None = None, source
         "selection_policy": "fixed prior-cash rank; no threshold tuning or outcome-based selection",
         "cash_outlier_sensitivity": cash,
         "near_parameter_sensitivity": _near_parameter_summary(holdout, cohort),
+        "fixed_policy_window_sensitivity": _window_policy_sensitivity(report, holdout),
         "date_window_sensitivity": {"status": "not_computed", "reason": "requires fresh causal replay of each window"},
         "limitations": ["Cash distributions are prior-only modeled counterfactuals.",
                         "Outcome counts are descriptive and do not validate policy calibration."],

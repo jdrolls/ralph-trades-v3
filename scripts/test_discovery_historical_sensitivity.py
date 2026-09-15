@@ -33,3 +33,22 @@ def test_near_parameters_join_original_run_ids():
     summary = sensitivity.analyze({'rows': rows}, cohort)['near_parameter_sensitivity']
     assert summary['analyzed_candidates'] == 3
     assert summary['candidates_with_one_parameter_neighbor'] == 2
+
+
+def test_fixed_policy_window_sensitivity_uses_calibrated_thresholds_without_retuning():
+    base = {'prior_pass5_probability': .5, 'total_pass_rate': 1., 'failure_upper_bound': 0.,
+            'strength_score': 1., 'net_drawdown': 1., 'recent_net': 10., 'trades': 20,
+            'max_drawdown': 1., 'nonoverlap_blocks': 2,
+            'recent_window_sensitivity': {
+                '21': {'strength_score': 2., 'net_drawdown': 2., 'recent_net': 20., 'trades': 20, 'max_drawdown': 1.},
+                '45': {'strength_score': .1, 'net_drawdown': .1, 'recent_net': -1., 'trades': 20, 'max_drawdown': 1.},
+            }}
+    rows = [row('a', [1]), row('b', [1])]
+    for item in rows:
+        item['features_known_at_decision'] = dict(base)
+    report = {'calibration': {'thresholds': {'min_trades': 10, 'max_failure_upper_bound': .5,
+                                               'max_drawdown': 1500., 'min_blocks': 1}}, 'rows': rows}
+    result = sensitivity.analyze(report)['fixed_policy_window_sensitivity']
+    assert result['21']['status'] == 'observed'
+    assert result['45']['status'] == 'observed'
+    assert result['45']['n'] == 0
