@@ -24,11 +24,11 @@ def test_context_requires_activation_fee_and_verified_identity():
     with pytest.raises(ValueError, match="activation_fee"):
         MODULE.PurchaseContext.from_mapping({
             "platform": "tradovate", "economic_context": "purchased_untouched",
-            "evaluation_fee": 20,
+            "fee_plan": "no_activation_fee", "evaluation_fee": 20,
         })
     context = MODULE.PurchaseContext.from_mapping({
         "platform": "tradovate", "economic_context": "purchased_untouched",
-        "evaluation_fee": 20, "activation_fee": 0,
+        "fee_plan": "no_activation_fee", "evaluation_fee": 20, "activation_fee": 0,
     })
     assert context.evaluation_fee == 20
 
@@ -37,7 +37,7 @@ def test_context_rejects_unverified_platform_or_fee_inference():
     with pytest.raises(ValueError, match="Tradovate"):
         MODULE.PurchaseContext.from_mapping({
             "platform": "rithmic", "economic_context": "purchased_untouched",
-            "evaluation_fee": 20, "activation_fee": 0,
+            "fee_plan": "no_activation_fee", "evaluation_fee": 20, "activation_fee": 0,
         })
 
 
