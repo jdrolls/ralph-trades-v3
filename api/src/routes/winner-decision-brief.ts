@@ -1,5 +1,6 @@
 import { assessFreshness } from '../lib/leaderboard-freshness';
 import { toUtcIso, type BacktestSynchronizationStatus } from './live-backtest-history';
+import { rankDiscoveryCandidates, validateDiscoveryPublication, type DiscoveryPublication } from '../lib/discovery-contract';
 
 export type EvidenceHealth =
   | 'strong' | 'passing' | 'degraded' | 'critical'
@@ -81,9 +82,7 @@ export type DiscoveryDecisionEvidence = {
 };
 
 function discoveryMetric(value: unknown): number | null {
-  if (value == null || typeof value === 'boolean' || value === '') return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 /** Project publisher evidence for display; this function does not rank or authorize candidates. */
@@ -95,23 +94,26 @@ export function buildDiscoveryDecisionEvidence(publicationValue: unknown, winner
   const candidates = Array.isArray(payload.items) ? payload.items : Array.isArray(payload.candidates) ? payload.candidates : [];
   const candidate = candidates.find((entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && (entry as Record<string, unknown>).winner_id === winnerId) as Record<string, unknown> | undefined;
   if (!publicationId || !candidate) return null;
+  const publication = payload as DiscoveryPublication;
+  const validationError = validateDiscoveryPublication(publication, publicationId);
+  const rankedIds = validationError ? new Set<string>() : new Set(rankDiscoveryCandidates(publication).map((row) => String(row.winner_id ?? row.candidate_id ?? '')));
+  const eligible = validationError === null && rankedIds.has(winnerId);
   const research = researchRecord(candidate.research);
   const recent = researchRecord(research.recent);
   const forward = researchRecord(research.forward);
   const policy = researchRecord(payload.policy);
   const source = researchRecord(payload.source);
-  const eligible = research.recommendation_eligible === true;
   return {
     publication_id: publicationId,
     as_of: typeof payload.as_of === 'string' ? payload.as_of : null,
     source: { snapshot_id: typeof source.snapshot_id === 'string' ? source.snapshot_id : null, snapshot_hash: typeof source.snapshot_hash === 'string' ? source.snapshot_hash : null, revision: typeof source.revision === 'string' ? source.revision : null },
     policy: { version: typeof policy.version === 'string' ? policy.version : null, validation_status: typeof policy.validation_status === 'string' ? policy.validation_status : null },
-    conditionality: { recommendation_eligible: eligible, status: typeof research.status === 'string' ? research.status : null, explanation: eligible ? 'Eligible under the published discovery policy; this is research evidence, not a deployment authorization.' : 'Research evidence only; the publisher did not mark this candidate recommendation-eligible.' },
+    conditionality: { recommendation_eligible: eligible, status: typeof research.status === 'string' ? research.status : null, explanation: eligible ? 'Eligible under the published discovery policy; this is research evidence, not a deployment authorization.' : `Research evidence only; publisher validation is ${validationError ?? 'not satisfied by this candidate'}.` },
     metrics: {
-      recent_strength: { value: discoveryMetric(recent.strength), label: 'Discovery recent strength', window: 'Publisher-defined recent evidence window', unit: 'publisher score', source_path: 'research.recent.strength' },
-      recent_net_profit: { value: discoveryMetric(recent.net_profit), label: 'Discovery recent net profit', window: 'Publisher-defined recent evidence window', unit: 'USD', source_path: 'research.recent.net_profit' },
+      recent_strength: { value: discoveryMetric(recent.strength), label: 'Discovery recent strength', window: `${String(recent.window_start ?? 'unknown')} to ${String(recent.window_end ?? 'unknown')}`, unit: 'publisher score', source_path: 'research.recent.strength' },
+      recent_net_profit: { value: discoveryMetric(recent.net_profit), label: 'Discovery recent net profit', window: `${String(recent.window_start ?? 'unknown')} to ${String(recent.window_end ?? 'unknown')}`, unit: 'USD', source_path: 'research.recent.net_profit' },
       eval_pass_probability_5_sessions: { value: discoveryMetric(forward.pass_probability_5_sessions), label: 'Discovery evaluation pass probability', window: '5 evaluation sessions', unit: 'probability (0–1)', source_path: 'research.forward.pass_probability_5_sessions' },
-      forward_failure_probability: { value: discoveryMetric(forward.failure_probability), label: 'Discovery forward failure probability', window: 'Publisher-defined forward evidence window', unit: 'probability (0–1)', source_path: 'research.forward.failure_probability' },
+      forward_failure_probability: { value: discoveryMetric(forward.failure_probability), label: 'Discovery replay failure upper bound', window: 'Historical replay evidence', unit: 'probability upper bound (0–1)', source_path: 'research.forward.failure_probability' },
     },
   };
 }

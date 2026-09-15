@@ -1454,6 +1454,8 @@ router.get('/api/winners/:id/backtest-history', async (c) => {
 router.get('/api/winners/:id/decision-brief', async (c) => {
   const id = c.req.param('id');
   if (!WINNER_UUID.test(id)) return c.json({ error: 'winner id must be a uuid' }, 400);
+  const requestedPublicationId = c.req.query('publication_id')?.trim() || null;
+  if (requestedPublicationId && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(requestedPublicationId)) return c.json({ error: 'invalid publication id' }, 400);
 
   try {
     const brief = await sql.begin('read only isolation level repeatable read', async (tx) => {
@@ -1476,8 +1478,10 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
                (SELECT min_sl_ticks FROM instrument_sl_floor f WHERE f.instrument_id = winners.instrument_id) AS min_sl_ticks,
                (SELECT jsonb_build_object('publication_id', p.publication_id::text, 'payload', p.payload)
                   FROM discovery_evidence_publications p
-                 WHERE (p.payload->'items') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
+                 WHERE p.publication_id::text = COALESCE(${requestedPublicationId}, (SELECT latest.publication_id::text FROM discovery_evidence_publications latest ORDER BY latest.published_at DESC, latest.publication_id DESC LIMIT 1))
+                   AND ((p.payload->'items') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
                     OR (p.payload->'candidates') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
+                   )
                  ORDER BY p.published_at DESC, p.publication_id DESC
                  LIMIT 1) AS discovery_publication
         FROM winners

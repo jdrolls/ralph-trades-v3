@@ -1014,7 +1014,7 @@ export const api = {
     refined_improvement_pct: number;
     refinement_runs: Run[];
   }>(`/api/winners/${id}/refinement`),
-  winnerDecisionBrief: (id: string) => fetchAPI<DecisionBrief>(`/api/winners/${id}/decision-brief`),
+  winnerDecisionBrief: (id: string, publicationId?: string) => fetchAPI<DecisionBrief>(`/api/winners/${id}/decision-brief${publicationId ? `?publication_id=${encodeURIComponent(publicationId)}` : ''}`),
   winnerBacktestHistory: (id: string) => fetchAPI<BacktestHistory>(`/api/winners/${id}/backtest-history`),
   refinementQueue: () => fetchAPI<Winner[]>('/api/refinement/queue'),
   refinementStats: () => fetchAPI<{
