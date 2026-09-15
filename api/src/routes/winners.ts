@@ -1622,6 +1622,7 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
       });
     });
     if (!brief) return c.json({ error: 'Winner not found' }, 404);
+    if (requestedPublicationId && !brief.discovery) return c.json({ error: 'Pinned discovery evidence unavailable', publication_id: requestedPublicationId, deployment_eligible: false }, 503);
     return c.json(brief);
   } catch (error) {
     console.error(`decision brief unavailable for winner ${id}:`, error);

@@ -96,7 +96,7 @@ def map_candidate(raw: dict, captured_at: str) -> dict:
                 "max_drawdown": finite(recent.get("max_drawdown"), "recent max_drawdown"),
                 "trades": recent.get("trades"), "strength": proxy_score(recent["net_profit"], recent["max_drawdown"], recent["trades"])},
             "forward": {"status": "measured" if has_forward else "unavailable", "evidence_scope": post_discovery.get("scope") if has_forward else "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability,
-                "failure_probability": failure_probability, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
+                "failure_probability": failure_probability, "failure_probability_lower": failure / (complete + censored), "pass_probability_5_sessions_upper": five.get("upper_bound"), "total_starts": complete + censored, "censored_starts": censored, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
                 "sample_count": quality.get("complete_count"), "effective_sample_size": quality.get("nonoverlapping_block_count"),
                 "blocks": quality.get("nonoverlapping_block_count"), "deadlines": deadlines,
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},

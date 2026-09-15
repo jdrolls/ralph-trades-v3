@@ -76,6 +76,7 @@ def _rows(rows: Iterable[dict[str, Any]], label: str) -> list[dict[str, Any]]:
             if outcome[key] is not None and not isinstance(outcome[key], bool):
                 raise ValueError(f"{ident} outcome {key} must be boolean or null")
         result.append({"id": ident, "decision_at": decision_at, "features": features,
+                       "diversity_key": row.get("diversity_key", ident),
                        "outcome": outcome, "outcome_end": outcome_end})
     return result
 
@@ -103,7 +104,26 @@ def _select(rows: list[dict[str, Any]], thresholds: dict[str, float], policy: st
     grouped: dict[datetime, list[dict[str, Any]]] = {}
     for row in eligible:
         grouped.setdefault(row["decision_at"], []).append(row)
-    return [item for decision in sorted(grouped) for item in sorted(grouped[decision], key=key)[:5]]
+    result = []
+    for decision in sorted(grouped):
+        ordered, seen = [], set()
+        for row in sorted(grouped[decision], key=key):
+            if row['diversity_key'] not in seen:
+                seen.add(row['diversity_key'])
+                ordered.append(row)
+        # Mirror the backend default: fastest, remaining most reliable,
+        # remaining lowest drawdown, then the remaining speed order.
+        if policy == 'fast' and ordered:
+            chosen = [ordered.pop(0)]
+            for feature, ascending in [('total_pass_rate', False), ('max_drawdown', True)]:
+                if ordered:
+                    alternative = min(ordered, key=lambda row: (
+                        (1 if ascending else -1) * row['features'][feature], row['id']))
+                    chosen.append(alternative)
+                    ordered.remove(alternative)
+            ordered = chosen + ordered
+        result.extend(ordered[:5])
+    return result
 
 
 def _metrics(selected: list[dict[str, Any]]) -> dict[str, Any]:
@@ -150,10 +170,15 @@ def compare(calibration: list[dict[str, Any]], holdout: list[dict[str, Any]]) ->
     for threshold in _thresholds():
         selected = _select(calibration, threshold, "fast")
         metric = _metrics(selected)
-        observed = metric["pass5"] + metric["failure"]
-        utility = (metric["pass5"] - metric["failure"]) / observed if observed else None
-        tuned.append((utility if utility is not None else float("-inf"), -metric["n"], threshold, selected))
-    _, _, chosen, calibration_selected = max(tuned, key=lambda item: (item[0], item[1], str(item[2])))
+        # Failed, expired and unresolved attempts stay in the denominator.
+        # Optimize the declared speed objective, then risk; do not reward a
+        # rare success by dropping the other attempts from calibration.
+        objective = (metric["pass5_probability_lower"] if metric["n"] else float("-inf"),
+                     -metric["failure_probability_upper"] if metric["n"] else float("-inf"),
+                     -metric["max_drawdown"] if metric["max_drawdown"] is not None else float("-inf"),
+                     metric["n"])
+        tuned.append((objective, threshold, selected))
+    _, chosen, calibration_selected = max(tuned, key=lambda item: (item[0], str(item[1])))
     selected_holdout = _select(holdout, chosen, "fast")
     default = {"min_trades": 10, "max_failure_upper_bound": 0.5,
                "max_drawdown": 1500.0, "min_blocks": 1}
@@ -165,6 +190,7 @@ def compare(calibration: list[dict[str, Any]], holdout: list[dict[str, Any]]) ->
     }
     return {
         "schema": "discovery-policy-comparison/v1",
+        "calibration_status": "selected_on_calibration" if calibration_selected else "no_qualifying_calibration_cases",
         "calibration": {"thresholds": chosen, "selected_ids": [r["id"] for r in calibration_selected],
                         "metrics": _metrics(calibration_selected)},
         "holdout": {"selected_ids": [r["id"] for r in selected_holdout],

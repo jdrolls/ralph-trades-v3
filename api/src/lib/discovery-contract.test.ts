@@ -91,3 +91,12 @@ test('high cash and execution proof cannot rescue recent losses or stale positiv
   const positive = candidate('positive', 50, 0.5);
   expect(rankDiscoveryCandidates({ policy, items: [losing, stale, thin, positive] }).map(row => row.candidate_id)).toEqual(['positive']);
 });
+
+test('rejects inconsistent exclusion accounting and fractional sample counts', () => {
+  const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy, population: { candidate_count: 1, inventory_count: 2, excluded_count: 1, exclusions: [] }, items: [candidate('a', 80, 0.8)] };
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('population_reconciliation_failed');
+  p.population.exclusions.push({ reason: 'unavailable' } as never);
+  expect(validateDiscoveryPublication(p, 'pub')).toBeNull();
+  p.items[0].research.forward.blocks = 1.5;
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('invalid_sample_count');
+});

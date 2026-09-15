@@ -151,6 +151,14 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
   const candidates = publication.items ?? publication.candidates;
   if (!Array.isArray(candidates)) return 'missing_candidates';
   if (publication.population?.candidate_count !== candidates.length) return 'population_count_mismatch';
+  const population = publication.population;
+  if (population?.inventory_count !== undefined || population?.excluded_count !== undefined) {
+    const inventory = numberOrNull(population.inventory_count);
+    const excluded = numberOrNull(population.excluded_count);
+    if (inventory === null || excluded === null || !Number.isInteger(inventory) || !Number.isInteger(excluded)
+      || excluded < 0 || inventory !== candidates.length + excluded
+      || !Array.isArray(population.exclusions) || population.exclusions.length !== excluded) return 'population_reconciliation_failed';
+  }
   const ids = new Set<string>();
   for (const candidate of candidates) {
     if (!id(candidate) || ids.has(id(candidate)) || !candidate.research || !candidate.product || !candidate.execution || !candidate.economic) return 'candidate_axes_missing_or_duplicate';
@@ -161,14 +169,20 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
       || typeof strategy.session !== 'string' || !strategy.session) return 'strategy_identity_missing';
     const recent = candidate.research.recent;
     const forward = candidate.research.forward;
-    if (!recent || typeof recent !== 'object' || !forward || typeof forward !== 'object') return 'research_evidence_missing';
+    if (!recent || typeof recent !== 'object' || Array.isArray(recent) || !forward || typeof forward !== 'object' || Array.isArray(forward)) return 'research_evidence_missing';
     for (const value of [recent.net_profit, recent.max_drawdown, recent.trades, forward.pass_probability_5_sessions, forward.failure_probability]) {
       if (value !== null && value !== undefined && numberOrNull(value) === null) return 'invalid_research_metric';
     }
-    for (const key of ['pass_probability_5_sessions', 'failure_probability']) {
+    for (const key of ['pass_probability_5_sessions', 'failure_probability', 'total_pass_probability', 'pass_probability_5_sessions_upper', 'failure_probability_lower']) {
+      const raw = (forward as Record<string, unknown>)[key];
+      if (raw !== null && raw !== undefined && numberOrNull(raw) === null) return 'invalid_research_metric';
       const value = numberOrNull((forward as Record<string, unknown>)[key]);
       if (value !== null && (value < 0 || value > 1)) return 'invalid_probability';
     }
+    for (const raw of [recent.trades, forward.blocks, forward.sample_count, forward.effective_sample_size, forward.total_starts, forward.censored_starts]) {
+      if (raw !== null && raw !== undefined && (numberOrNull(raw) === null || !Number.isInteger(raw) || Number(raw) < 0)) return 'invalid_sample_count';
+    }
+    if (numberOrNull(recent.max_drawdown) !== null && Number(recent.max_drawdown) < 0) return 'invalid_drawdown';
   }
   return null;
 }
