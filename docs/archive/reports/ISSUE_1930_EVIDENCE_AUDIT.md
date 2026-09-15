@@ -127,3 +127,11 @@ dataset, or run. It found the 231-row review artifact, the current
 manifests. The money-path manifests describe database backup files and do not
 provide research dataset receipt history. This documents the checked locations
 without claiming an unmounted or off-host backup cannot exist.
+
+The documented Syncthing backup endpoint was also checked read-only with
+`ssh -o BatchMode=yes -o ConnectTimeout=5 jarvis`; it timed out before a host
+could be authenticated or inspected. Local `/home/jdrolls/live/ralph-trades-v3`
+contains no `.stversions` directory and no local historical NT dataset copy.
+Consequently, Jarvis remains an unverified recovery lead rather than evidence
+that the required historical source is available. No retry or write operation
+was performed.
