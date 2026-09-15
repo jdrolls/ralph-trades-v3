@@ -30,9 +30,10 @@ def test_batch_separates_pass_fail_and_calendar_censoring():
     )
     result = evaluate_fresh_attempt_batch(
         rows, (0, 1, 2), (True, True, False), evaluation_config,
-        (), funded_contract, evaluation_fee=35.0, activation_fee=160.0,
+        (), replace(funded_contract, drawdown_mode="intraday"), evaluation_fee=35.0, activation_fee=160.0,
         evaluation_rule_version="apex-eval-intraday-v1",
-        evidence=("fixture-rule-source",), horizon_days=3,
+        evidence=("fixture-rule-source",), horizon_days=3, data_end_day=100,
+        funded_config=replace(evaluation_config, drawdown_type="intraday"),
     )
 
     assert result.sample_count == 2
@@ -58,10 +59,11 @@ def test_batch_marks_nonpassing_complete_start_as_expired():
     assert error is None and funded_contract is not None
     rows = (TradePath(10, 10.0, (-1.0, 10.0), 1.0),)
     result = evaluate_fresh_attempt_batch(
-        rows, (0,), (True,), config, (), funded_contract,
+        rows, (0,), (True,), config, (), replace(funded_contract, drawdown_mode="intraday"),
         evaluation_fee=35.0, activation_fee=160.0,
         evaluation_rule_version="apex-eval-intraday-v1",
-        evidence=("fixture-rule-source",), horizon_days=30,
+        evidence=("fixture-rule-source",), horizon_days=30, data_end_day=100,
+        funded_config=replace(config, drawdown_type="intraday"),
     )
     assert result.expired_count == 1
     assert result.fail_count == 0
@@ -98,3 +100,23 @@ def test_reference_classification_differential_matches_eval_kernel():
     assert [item[2] for item in expected] == [
         "evaluation_passed", "evaluation_failed", "evaluation_expired"
     ]
+
+
+def test_rejects_mismatched_funded_drawdown_contract():
+    config = APEX_V4_ACCOUNTS[50000]
+    funded, error = canonical_apex_pa_lifecycle_contract(
+        replace(config, drawdown_type="eod", daily_loss_limit=1000.0)
+    )
+    assert error is None and funded is not None
+    rows = (TradePath(1, 10.0, (-1.0, 10.0), 1.0),)
+    try:
+        evaluate_fresh_attempt_batch(
+            rows, (0,), (True,), config, (), funded,
+            evaluation_fee=20.0, activation_fee=0.0,
+            evaluation_rule_version="fixture-v1", evidence=("fixture",),
+            data_end_day=100, funded_config=config,
+        )
+    except ValueError as exc:
+        assert "drawdown modes" in str(exc)
+    else:
+        raise AssertionError("mismatched funded/evaluation modes must fail closed")

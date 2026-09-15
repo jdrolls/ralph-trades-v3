@@ -177,3 +177,23 @@ describe('canonical net-received-cash opportunity evaluator', () => {
     expect(result.recommendation).toBeNull();
   });
 });
+
+
+test('evaluation pass evidence and sunk fees remain distinct from received cash', () => {
+  const row = { ...rows[0], stage: 'new_eval_attempt',
+    lifecycle_result: { pass_rate: 0.5, pass_count: 2, avg_days_to_pass: 8,
+      fail_count: 1, expired_count: 1, mean_sunk_prop_costs: 20 },
+    provenance: { economic_context: 'purchased_untouched',
+      fee_context: { fee_plan: 'standard', evaluation_fee: 20, activation_fee: 99 } },
+  } as OpportunityEvidenceRow;
+  const result = buildOpportunityResponse({ ...requestFor([row]), stage: 'new_eval_attempt' }, [row]);
+  expect(result.items[0].economics.evaluation).toMatchObject({
+    pass_probability: 0.5, mean_days_to_pass_conditional: 8,
+    mean_sunk_costs: 20, economic_context: 'purchased_untouched',
+    cash_is_post_activation_receipts: true,
+  });
+  expect(result.items[0].economics.net_received).toBe(rows[0].net_received_cash);
+  row.lifecycle_result = { pass_rate: 0, pass_count: 0, avg_days_to_pass: 0 };
+  expect(buildOpportunityResponse({ ...requestFor([row]), stage: 'new_eval_attempt' }, [row])
+    .items[0].economics.evaluation?.mean_days_to_pass_conditional).toBeNull();
+});

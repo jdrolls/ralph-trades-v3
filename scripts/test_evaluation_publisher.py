@@ -56,7 +56,7 @@ def test_inventory_is_full_and_exclusions_are_explicit():
     assert [row["winner_id"] for row in eligible] == ["good"]
     assert excluded[0]["winner_id"] == "bad"
     assert set(excluded[0]["reasons"]) >= {
-        "archived", "missing_current_edge_validation", "missing_dataset_or_provenance",
+        "archived", "missing_current_edge_validation",
         "run_mode_mismatch_or_missing",
     }
     assert "LIMIT" not in MODULE.inventory_query().upper()
@@ -93,3 +93,51 @@ def test_publisher_source_has_no_legacy_score_write_path():
     assert "INSERT INTO winner_firm_scores" not in source
     assert "UPDATE winners" not in source
     assert "UPDATE runs" not in source
+
+
+def test_actual_corrected_backtest_drives_purchased_evaluation_cash(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from src.backtest.vectorized import VectorizedBacktester
+    from src.backtest.execution_profile import build_instrument_backtest_config
+    from src.core.apex import ApexPhaseSimulator
+
+    days = pd.date_range('2025-01-02', periods=180, freq='B', tz='UTC')
+    times = pd.DatetimeIndex([day + pd.Timedelta(hours=15, minutes=minute)
+                              for day in days for minute in range(4)])
+    data = pd.DataFrame({'Open': 100., 'High': 130., 'Low': 100., 'Close': 100.,
+                         'Volume': 10000.}, index=times)
+    signals = pd.DataFrame({'entry_long': np.arange(len(times)) % 4 == 0,
+                            'entry_short': False}, index=times)
+    config = build_instrument_backtest_config('NQ', ApexPhaseSimulator.INSTRUMENT_CONFIG['NQ'],
+                                              slippage_eta=0, historical_replay=False, fill_profile='baseline')
+    backtester = VectorizedBacktester(config)
+    trades = backtester.run(data, signals, tp_ticks=100, sl_ticks=100)
+    assert len(trades) > 90
+    # Last trade ends 90 days before source: inactivity is observable, not data censoring.
+    cutoff = data.index[-1] + pd.Timedelta(days=90)
+    params = {'tp_ticks': 100, 'sl_ticks': 100, 'contract_size': 1}
+    replay = {'trades': trades, 'data_end_timestamp': cutoff,
+              'dataset_provenance': {'dataset_hash': 'fixture-source', 'start': data.index[0].isoformat()},
+              'backtest_execution_contract': backtester.execution_assumptions,
+              'equity_path_contract': backtester.equity_path_contract,
+              'strategy_contracts': 1., 'parameters': params}
+    monkeypatch.setattr(MODULE, 'score_winner_all_firms_batched', lambda *args, **kwargs: {'__backtest__': replay})
+    monkeypatch.setattr(MODULE, 'source_revision', lambda: 'fixture-commit')
+    context = MODULE.PurchaseContext('tradovate', 'purchased_untouched', 'standard', 20., 99.)
+    result = MODULE.replay_winner({'winner_id': 'fixture-winner', 'run_id': 'fixture-run',
+                                  'strategy_type_id': 'orb', 'instrument_id': 'NQ',
+                                  'parameters': params, 'winner_mode': 'eval'}, context)
+    assert result['censored_count'] == 0
+    assert result['cash_censored_count'] == 0
+    assert len(result['lifecycle_starts']) == result['sample_count']
+    assert result['mean_sunk_prop_costs'] == 20
+    assert result['mean_trader_cash_received'] > 0
+    assert result['first_payout_probability'] > 0
+    assert result['data_end_timestamp'] == cutoff.isoformat()
+    assert result['sample_count'] > 90
+    from evaluation_publication_store import cash_columns
+    columns = cash_columns(result)
+    assert columns['activation_fees'] == pytest.approx(99 * result['pass_rate'])
+    assert columns['evaluation_fees'] == 0
+    assert columns['net_received_cash'] == pytest.approx(result['mean_net_cash'])

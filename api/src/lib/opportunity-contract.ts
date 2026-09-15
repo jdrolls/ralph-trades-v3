@@ -330,6 +330,7 @@ export function buildOpportunityResponse(
       request.evidence_tier === 'actionable' ? exactProof : request.evidence_tier === 'experimental'
     );
     const lifecycle = object(row.lifecycle_result);
+    const provenance = object(row.provenance);
     const firstPayoutProbability = lifecycleNumber(
       row, 'first_payout_probability', 'first_receipt_probability', 'receipt_probability',
     );
@@ -367,6 +368,19 @@ export function buildOpportunityResponse(
       },
       economics: {
         ...cash,
+        ...(row.stage === 'new_eval_attempt' ? {
+          evaluation: {
+            pass_probability: lifecycleNumber(row, 'pass_rate'),
+            mean_days_to_pass_conditional: (lifecycleNumber(row, 'pass_count') ?? 0) > 0
+              ? lifecycleNumber(row, 'avg_days_to_pass') : null,
+            failed_count: lifecycleNumber(row, 'fail_count'),
+            expired_count: lifecycleNumber(row, 'expired_count'),
+            economic_context: provenance.economic_context ?? null,
+            fee_context: provenance.fee_context ?? null,
+            mean_sunk_costs: lifecycleNumber(row, 'mean_sunk_prop_costs'),
+            cash_is_post_activation_receipts: true,
+          },
+        } : {}),
         first_payout_probability: firstPayoutProbability,
         repeat_payout_probability: repeatPayoutProbability,
         survival_probability: lifecycleNumber(row, 'survival_rate', 'survival_rate_90d'),

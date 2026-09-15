@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from dataclasses import asdict, replace
@@ -22,6 +21,7 @@ from typing import Any, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from sqlalchemy import text
 
@@ -32,8 +32,6 @@ from src.core.apex import (
 from src.core.apex_evaluation_product import purchased_apex_50k_contracts, RULE_SOURCES
 from src.core.evaluation_lifecycle import evaluate_fresh_attempt_batch
 from src.core.firm_configs import (
-    FIRM_ECONOMIC_EVALUATION_VERSION, FIRM_SCORE_EPOCH,
-    FIRM_SIMULATION_CONTRACT_VERSION,
     score_winner_all_firms_batched,
 )
 from src.core.pa_lifecycle import TradePath
@@ -91,6 +89,10 @@ class PurchaseContext:
 def source_revision() -> str:
     result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                             text=True, check=False, timeout=10)
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
+                           capture_output=True, text=True, check=False, timeout=10)
+    if dirty.returncode or dirty.stdout.strip():
+        raise RuntimeError("replay/publication requires a clean tracked source checkout")
     if result.returncode or not result.stdout.strip():
         raise RuntimeError("cannot establish immutable source revision")
     return result.stdout.strip()
@@ -132,8 +134,6 @@ def classify_inventory(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], l
             reasons.append("missing_current_edge_validation")
         if not _mapping(row.get("parameters")):
             reasons.append("missing_or_invalid_winner_parameters")
-        if not row.get("dataset_hash") or not _mapping(row.get("provenance")):
-            reasons.append("missing_dataset_or_provenance")
         if not row.get("instrument_id") or not row.get("strategy_type_id"):
             reasons.append("missing_strategy_or_instrument")
         if reasons:
@@ -162,12 +162,13 @@ def source_snapshot_hash(*, winner: Mapping[str, Any], replay: Mapping[str, Any]
     return hashlib.sha256(json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: str) -> tuple[tuple[TradePath, ...], Any, Any, Any, int, int]:
+def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: str, *, data_end_timestamp, horizon_days: int) -> tuple[tuple[TradePath, ...], Any, Any, Any, int, int]:
     """Convert only independently verified backtest paths to lifecycle rows."""
     import numpy as np
     import pandas as pd
-    frame = trades_df.copy().sort_values("CloseTime", kind="stable")
+    frame = trades_df.copy()
     frame["CloseTime"] = pd.to_datetime(frame["CloseTime"], utc=True)
+    frame = frame.sort_values("CloseTime", kind="stable")
     from src.utils.trading_calendar import trading_session_ordinals
     dates = trading_session_ordinals(frame["CloseTime"], calendar_id=calendar_id)
     profits = frame["Profit"].to_numpy(dtype=np.float64)
@@ -178,15 +179,21 @@ def _trade_paths(trades_df, expected_contract: Mapping[str, Any], calendar_id: s
     paths = tuple(TradePath(int(dates[i]), float(profits[i]),
                             tuple(float(v) for v in values[offsets[i]:offsets[i + 1]]),
                             float(costs[i])) for i in range(len(frame)))
-    end_day = int(dates.max())
+    end_day = int(trading_session_ordinals(pd.DatetimeIndex([pd.to_datetime(data_end_timestamp, utc=True)]), calendar_id=calendar_id)[0])
     candidate_dates = np.unique(dates)
     candidate_dates = candidate_dates[candidate_dates >= end_day - 364]
     starts, censored, mask = _bounded_start_indices(
-        dates, candidate_dates, end_day, DEFAULT_HORIZON
+        dates, candidate_dates, end_day, horizon_days
     )
     if not np.any(mask):
         raise ValueError("replay has no complete 90-day starts in the declared 365-day window")
-    return paths, starts, mask, dates, end_day, int(censored)
+    return paths, starts[mask], np.ones(int(np.sum(mask)), dtype=bool), dates, end_day, int(censored)
+
+
+def _utc_timestamp(value):
+    import pandas as pd
+    # The canonical loader stores its bars in UTC, including naive export indices.
+    return pd.to_datetime(value, utc=True).isoformat()
 
 
 def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[str, Any]:
@@ -207,7 +214,8 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
     # The standalone publisher uses one verified trade path for both stages;
     # evaluation_lifecycle owns the explicit purchase/activation cash ledger.
     paths, starts, mask, dates, data_end_day, censored_count = _trade_paths(
-        replay["trades"], replay["equity_path_contract"], evaluation_config.session_calendar_id
+        replay["trades"], replay["equity_path_contract"], evaluation_config.session_calendar_id,
+        data_end_timestamp=replay["data_end_timestamp"], horizon_days=context.horizon_days
     )
     batch = evaluate_fresh_attempt_batch(
         paths, starts, mask, evaluation_config, paths, funded_contract,
@@ -219,6 +227,18 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
         funded_config=funded_config, data_end_day=data_end_day,
     )
     result = batch.to_dict()
+    complete = [attempt for attempt in batch.attempts if attempt is not None]
+    receipt_times = []
+    for attempt, index in zip(complete, starts):
+        if attempt.lifecycle and attempt.lifecycle.first_receipt_day is not None:
+            receipt_times.append(attempt.lifecycle.first_receipt_day - paths[int(index)].session_day + 1)
+    result.update(
+        first_payout_probability=sum(bool(a.lifecycle and a.lifecycle.payout_count >= 1) for a in complete) / len(complete),
+        repeat_payout_probability=sum(bool(a.lifecycle and a.lifecycle.payout_count >= 2) for a in complete) / len(complete),
+        mean_payout_count=sum(a.lifecycle.payout_count if a.lifecycle else 0 for a in complete) / len(complete),
+        failure_probability=sum(not a.evaluation_passed or bool(a.lifecycle and a.lifecycle.terminal_outcome == "failure") for a in complete) / len(complete),
+        time_to_first_receipt_days=receipt_times, observation_unit="calendar_days",
+    )
     result["lifecycle_starts"] = [None if item is None else _jsonable(asdict(item)) for item in batch.attempts]
     result["recent_censored_count"] = censored_count
     result["fee_context"] = _jsonable(asdict(context))
@@ -227,8 +247,8 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
                    "account_size": 50000, "product": PRODUCT, "plan": PLAN,
                    "horizon_days": context.horizon_days,
                    "dataset_provenance": replay["dataset_provenance"],
-                   "data_end_timestamp": replay["data_end_timestamp"],
-                   "data_start_timestamp": (replay["dataset_provenance"] or {}).get("start"),
+                   "data_end_timestamp": _utc_timestamp(replay["data_end_timestamp"]),
+                   "data_start_timestamp": _utc_timestamp(replay["dataset_provenance"]["start"]),
                    "data_end_day": data_end_day,
                    "parameters": replay["parameters"],
                    "parameter_hash": hashlib.sha256(json.dumps(
@@ -238,141 +258,34 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
                    "best_session": winner.get("best_session"),
                    "strategy_contracts": replay["strategy_contracts"],
                    "backtest_execution_contract": replay["backtest_execution_contract"],
+                   "historical_run_provenance_available": bool(winner.get("dataset_hash") and winner.get("provenance")),
                    "source_commit": source_revision(),
                    "source_snapshot_hash": source_snapshot_hash(winner=winner, replay=replay, context=context)})
     return result
 
 
-def _epoch_identity(replays: Sequence[Mapping[str, Any]]) -> tuple[str, str, str]:
-    """Derive one immutable epoch snapshot from every replay cutoff/hash."""
-    if not replays:
-        raise ValueError("cannot publish an empty evaluation inventory")
-    cutoffs = [str(item.get("data_end_timestamp") or "") for item in replays]
-    if any(not value for value in cutoffs):
-        raise ValueError("every replay requires its actual data_end_timestamp")
-    payload = [{"winner_id": item["winner_id"], "source_snapshot_hash": item["source_snapshot_hash"],
-                "data_end_timestamp": item["data_end_timestamp"]} for item in replays]
-    digest = hashlib.sha256(json.dumps(_jsonable(sorted(payload, key=lambda x: x["winner_id"])),
-                                      sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return f"evaluation-selection-1926-{digest[:32]}", f"evaluation-selection:{digest}", digest
-
-
-def _evaluation_key(epoch_key: str, item: Mapping[str, Any]) -> str:
-    payload = {"epoch_key": epoch_key, "winner_id": item["winner_id"], "firm": FIRM,
-               "product": PRODUCT, "plan": PLAN, "stage": "new_eval_attempt",
-               "account_size": 50000, "horizon_days": item["horizon_days"],
-               "source_snapshot_hash": item["source_snapshot_hash"]}
-    return hashlib.sha256(json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
 def publish_report(db, report: Mapping[str, Any], context: PurchaseContext) -> int:
-    """Atomically create the evaluation epoch, rows, and closed manifest."""
-    replays = list(report.get("replays") or [])
-    if not replays:
-        raise RuntimeError("refusing to publish an empty replay inventory")
-    epoch_key, snapshot_id, snapshot_hash = _epoch_identity(replays)
-    cutoffs = [str(item["data_end_timestamp"]) for item in replays]
-    data_as_of = max(cutoffs)
-    metadata = {
-        "publication_kind": "evaluation-selection-v1", "firm": FIRM,
-        "product": PRODUCT, "plan": PLAN, "account_size": 50000,
-        "horizon_days": context.horizon_days, "economic_context": context.economic_context,
-        "platform": context.platform, "fee_context": _jsonable(asdict(context)),
-        "inventory_count": len(replays), "source_cutoff_policy": "max-replay-data-end-v1",
-    }
-    epoch = db.execute(text("""
-      SELECT public.ralph_create_evaluation_epoch(
-        :epoch_key,:objective,:model,:cost,:fill,:rule,:revision,:snapshot_id,
-        :snapshot_hash,CAST(:data_as_of AS timestamptz),CAST(:metadata AS jsonb))
-    """), {"epoch_key": epoch_key, "objective": OBJECTIVE, "model": MODEL_VERSION,
-            "cost": "round-trip-cost/v2", "fill": "explicit-baseline-fill/v3",
-            "rule": PRODUCT_RULE_VERSION, "revision": source_revision(),
-            "snapshot_id": snapshot_id, "snapshot_hash": snapshot_hash,
-            "data_as_of": data_as_of, "metadata": json.dumps(metadata, sort_keys=True)}).scalar()
-    manifest: list[dict[str, Any]] = []
-    for item in replays:
-        key = _evaluation_key(epoch_key, item)
-        lifecycle = item["lifecycle_starts"]
-        count = int(item["sample_count"])
-        censored = int(item["censored_count"])
-        # Every row is complete by construction; incomplete starts are retained
-        # in lifecycle_result as censored metadata and cannot become evidence.
-        completeness = count / (count + censored) if count + censored else 0.0
-        status = "valid" if completeness >= 1 and not item.get("cash_censored_count") else "deferred"
-        if status != "valid":
-            manifest.append({"winner_id": item["winner_id"], "evaluation_key": key,
-                             "status": "excluded", "reason": "incomplete_or_cash_censored_replay"})
-            continue
-        distribution = [float(value) for value in item.get("net_cash_distribution", [])]
-        if not distribution:
-            manifest.append({"winner_id": item["winner_id"], "evaluation_key": key,
-                             "status": "excluded", "reason": "empty_net_cash_distribution"})
-            continue
-        db.execute(text("""
-          INSERT INTO winner_economic_evaluations
-            (evaluation_key,winner_id,epoch_id,firm,product,plan,stage,account_size,
-             horizon_days,currency,model_version,cost_model_version,fill_model_version,
-             rule_version,product_rule_version,source_snapshot_id,source_snapshot_hash,
-             source_revision,data_start_at,data_end_at,data_as_of,evaluated_at,available_at,
-             evaluation_fees,activation_fees,total_fees,net_received_cash,expected_purchase_outlay,
-             sample_count,censored_count,net_cash_p05,net_cash_p50,net_cash_p95,
-             integrity_status,source_completeness,lifecycle_result,lifecycle_starts,provenance,
-             objective_identity,optimization_mode)
-          VALUES (:key,:winner_id,:epoch_id,:firm,:product,:plan,'new_eval_attempt',50000,
-             :horizon,'USD',:model,:cost,:fill,:rule,:product_rule,:snapshot_id,:row_hash,
-             :revision,NULL,:data_end,:data_as_of,clock_timestamp(),clock_timestamp(),
-             :eval_fee,:activation_fee,:total_fee,:net_cash,:outlay,:sample,:censored,
-             :p05,:p50,:p95,'valid',1,CAST(:result AS jsonb),CAST(:starts AS jsonb),
-             CAST(:provenance AS jsonb),:objective,:mode)
-          ON CONFLICT (evaluation_key) DO NOTHING
-        """), {"key": key, "winner_id": item["winner_id"], "epoch_id": epoch,
-                "firm": FIRM, "product": PRODUCT, "plan": PLAN,
-                "horizon": context.horizon_days, "model": MODEL_VERSION,
-                "cost": "round-trip-cost/v2", "fill": "explicit-baseline-fill/v3",
-                "rule": PRODUCT_RULE_VERSION, "product_rule": PRODUCT_RULE_VERSION,
-                "snapshot_id": snapshot_id, "row_hash": snapshot_hash,
-                "revision": source_revision(), "data_end": item["data_end_timestamp"],
-                "data_as_of": data_as_of, "eval_fee": context.evaluation_fee,
-                "activation_fee": context.activation_fee,
-                "total_fee": context.evaluation_fee + context.activation_fee,
-                "net_cash": item["mean_net_cash"], "outlay": context.evaluation_fee + context.activation_fee,
-                "sample": count, "censored": censored,
-                "p05": min(distribution), "p50": sorted(distribution)[len(distribution)//2],
-                "p95": max(distribution), "result": json.dumps(item, sort_keys=True),
-                "starts": json.dumps(lifecycle, sort_keys=True),
-                "provenance": json.dumps({"economic_context": context.economic_context,
-                    "platform": context.platform, "fee_context": _jsonable(asdict(context)),
-                    "dataset_provenance": item["dataset_provenance"],
-                    "source_snapshot_hash": item["source_snapshot_hash"]}, sort_keys=True),
-                "objective": OBJECTIVE, "mode": item["winner_mode"]})
-        manifest.append({"winner_id": item["winner_id"], "evaluation_key": key, "status": "evaluated"})
-    manifest.extend({"winner_id": entry["winner_id"],
-                     "evaluation_key": hashlib.sha256(
-                         f"{epoch_key}:{entry['winner_id']}:excluded".encode()
-                     ).hexdigest(),
-                     "status": "excluded", "reason": ";".join(entry["reasons"])}
-                    for entry in report.get("excluded", []))
-    manifest.sort(key=lambda entry: entry["winner_id"])
-    manifest_hash = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    publication_id = db.execute(text("""
-      SELECT public.ralph_close_evaluation_publication(
-        :epoch_id,CAST(:inventory AS jsonb),:inventory_hash,:count,:context,:platform,
-        CAST(:fees AS jsonb))
-    """), {"epoch_id": epoch, "inventory": json.dumps(manifest, sort_keys=True),
-            "inventory_hash": manifest_hash, "count": len(manifest),
-            "context": context.economic_context, "platform": context.platform,
-            "fees": json.dumps(_jsonable(asdict(context)), sort_keys=True)}).scalar()
-    return int(publication_id)
+    from evaluation_publication_store import publish_report as store_report
+    return store_report(db, _jsonable(report), context, source_revision())
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context-json", required=True, help="Purchased product context JSON file")
     parser.add_argument("--output", default="evaluation-publisher-review.json")
+    parser.add_argument("--publish-report", help="Publish a reviewed replay artifact without recomputing")
     parser.add_argument("--publish", action="store_true", help="Explicitly write append-only evidence")
     args = parser.parse_args()
     context = PurchaseContext.from_mapping(json.loads(Path(args.context_json).read_text()))
+    if args.publish_report:
+        report = json.loads(Path(args.publish_report).read_text())
+        with get_db() as db:
+            publication_id = publish_report(db, report, context)
+            db.commit()
+        print(json.dumps({"publication_id": publication_id, "published": True}))
+        return 0
     with get_db() as db:
+        db.execute(text("SET TRANSACTION READ ONLY"))
         rows = [dict(row._mapping) for row in db.execute(text(inventory_query())).fetchall()]
     eligible, excluded = classify_inventory(rows)
     inventory_payload = _jsonable(sorted(rows, key=lambda row: str(row.get("winner_id"))))
@@ -390,7 +303,8 @@ def main() -> int:
                               "inventory_manifest_hash": inventory_manifest_hash,
                               "inventory_count": len(rows), "eligible_count": len(eligible),
                               "excluded_count": len(excluded), "excluded": excluded, "replays": []}
-    for winner in eligible:
+    for index, winner in enumerate(eligible):
+        print(json.dumps({"progress": index + 1, "eligible": len(eligible), "winner_id": winner["winner_id"]}), flush=True)
         report["replays"].append(replay_winner(winner, context))
     Path(args.output).write_text(json.dumps(_jsonable(report), indent=2, sort_keys=True) + "\n")
     if args.publish:

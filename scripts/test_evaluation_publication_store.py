@@ -1,26 +1,15 @@
 """Independent contract tests for the attended #1926 publication store.
 
-The test loads the store with a narrow product-module stub so it does not
-require the optional pandas stack merely to exercise publication arithmetic.
+Exercises real product constants and the publication arithmetic.
 """
 from dataclasses import dataclass, asdict
 import importlib.util
 import sys
-import types
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-src = types.ModuleType("src"); src.__path__ = []
-core = types.ModuleType("src.core"); core.__path__ = []
-product = types.ModuleType("src.core.apex_evaluation_product")
-product.EVALUATION_MODEL_VERSION = "apex-evaluation-cash-v1"
-product.EVALUATION_OBJECTIVE = "purchased-eval:net_received_cash:v1"
-product.EVALUATION_PLAN = "50k-trailing-intraday"
-product.EVALUATION_PRODUCT = "evaluation"
-product.EVALUATION_RULE_VERSION = "apex-eval-v1"
-sys.modules.update({"src": src, "src.core": core, "src.core.apex_evaluation_product": product})
 spec = importlib.util.spec_from_file_location("evaluation_publication_store", ROOT / "scripts/evaluation_publication_store.py")
 store = importlib.util.module_from_spec(spec)
 assert spec.loader is not None

@@ -122,6 +122,8 @@ def _classify_eval_start(
 def _validate_trade_paths(rows: Sequence[TradePath]) -> None:
     previous_day = None
     for row in rows:
+        if isinstance(row.session_day, bool) or not isinstance(row.session_day, (int, np.integer)) or row.session_day < 1:
+            raise ValueError("trade session day must be a positive integer ordinal")
         if previous_day is not None and row.session_day < previous_day:
             raise ValueError("trade paths must be ordered by session_day")
         if not row.path_points:
@@ -129,7 +131,7 @@ def _validate_trade_paths(rows: Sequence[TradePath]) -> None:
         values = (row.terminal_profit, row.transaction_cost, *row.path_points)
         if any(not np.isfinite(value) for value in values) or row.transaction_cost < 0:
             raise ValueError("trade path values must be finite and transaction cost non-negative")
-        if not np.isclose(row.path_points[-1], row.terminal_profit, atol=1e-9):
+        if not np.isclose(row.path_points[-1], row.terminal_profit, atol=1e-9, rtol=0):
             raise ValueError("trade path terminal point must equal terminal_profit")
         if row.path_points[0] > -row.transaction_cost + 1e-9:
             raise ValueError("equity path must begin at or below the declared round-trip cost")
@@ -154,6 +156,8 @@ def evaluate_fresh_attempt_batch(
     additional_costs: Iterable = (),
     economic_context: str = "new_purchase",
     strategy_identity: str = "fresh-attempt-fixed-funded-path",
+    funded_config: ApexAccountConfig | None = None,
+    data_end_day: int | None = None,
 ) -> EvaluationCashBatch:
     """Evaluate and join each complete start to its subsequent funded path.
 
@@ -162,14 +166,31 @@ def evaluate_fresh_attempt_batch(
     ``evaluation_trades`` and ``funded_trades`` must already contain verified
     path points in chronological order; no resampling or cost inference occurs.
     """
-    if horizon_days <= 0 or cash_horizon_days <= 0:
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (horizon_days, cash_horizon_days)):
+        raise ValueError("evaluation and cash horizons must be integer calendar days")
+    if horizon_days <= 0 or horizon_days > 30 or cash_horizon_days <= 0:
         raise ValueError("evaluation and cash horizons must be positive")
+    if cash_horizon_days < horizon_days:
+        raise ValueError("cash horizon cannot end before evaluation horizon")
     if evaluation_config.drawdown_type not in {"intraday", "eod"}:
         raise ValueError("evaluation drawdown_type must be intraday or eod")
     if not isinstance(activation_delay_days, int) or isinstance(activation_delay_days, bool) or activation_delay_days < 1:
         raise ValueError("activation_delay_days must be a positive integer")
     if economic_context not in {"new_purchase", "purchased_untouched"}:
         raise ValueError("unsupported evaluation economic context")
+    if funded_config is None:
+        raise ValueError("funded_config is required; do not infer funded rules")
+    if funded_config.account_size != evaluation_config.account_size:
+        raise ValueError("funded and evaluation account sizes must match")
+    if funded_contract.account_size != funded_config.account_size:
+        raise ValueError("funded lifecycle and funded config account sizes must match")
+    if funded_contract.drawdown_mode != evaluation_config.drawdown_type:
+        raise ValueError("funded and evaluation drawdown modes must match")
+    if funded_contract.firm != "apex" or funded_contract.product != "performance-account":
+        raise ValueError("Apex evaluation requires the corresponding Apex performance account")
+    if data_end_day is None or isinstance(data_end_day, bool) or not isinstance(data_end_day, (int, np.integer)):
+        raise ValueError("data_end_day is required and must be an integer")
+    data_end_day = int(data_end_day)
     starts = tuple(start_indices)
     if any(isinstance(value, bool) or not isinstance(value, (int, np.integer)) for value in starts):
         raise ValueError("start_indices must contain integers")
@@ -183,6 +204,9 @@ def evaluate_fresh_attempt_batch(
     funded = tuple(funded_trades)
     _validate_trade_paths(rows)
     _validate_trade_paths(funded)
+    if any(row.session_day > data_end_day for row in (*rows, *funded)):
+        raise ValueError("trade paths extend past the declared dataset cutoff")
+    additional_costs = tuple(additional_costs)
     attempts: list[AttemptCashResult | None] = []
     passes = failures = expired = 0
     pass_days: list[int] = []
@@ -205,6 +229,8 @@ def evaluate_fresh_attempt_batch(
         else:
             failures += 1
         purchase_day = rows[start].session_day
+        if purchase_day + cash_horizon_days - 1 > data_end_day:
+            raise ValueError("complete evaluation start exceeds the declared cash data horizon")
         decision_day = purchase_day + duration - 1
         handoff_kwargs = dict(
             purchase_day=purchase_day,
@@ -226,7 +252,9 @@ def evaluate_fresh_attempt_batch(
             funded_contract,
             horizon_end_day=funded_end,
             additional_costs=additional_costs,
-            require_data_through_horizon=True,
+            # The caller has proven the complete source cutoff through this
+            # horizon. A no-trade tail is therefore observed, not censored.
+            require_data_through_horizon=False,
             funded_strategy_identity=strategy_identity,
         )
         attempts.append(result)

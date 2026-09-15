@@ -76,9 +76,9 @@ BEGIN
        OR NULLIF(BTRIM(p_metadata->>'plan'),'') IS NULL
        OR NULLIF(BTRIM(p_metadata->>'economic_context'),'') IS NULL
        OR NULLIF(BTRIM(p_metadata->>'platform'),'') IS NULL
-       OR jsonb_typeof(p_metadata->'fee_context') <> 'object'
-       OR (p_metadata->>'account_size') !~ '^[0-9]+$'
-       OR (p_metadata->>'horizon_days') !~ '^[0-9]+$' THEN
+       OR COALESCE(jsonb_typeof(p_metadata->'fee_context'), '') <> 'object'
+       OR COALESCE(p_metadata->>'account_size', '') !~ '^[1-9][0-9]*$'
+       OR COALESCE(p_metadata->>'horizon_days', '') !~ '^[1-9][0-9]*$' THEN
         RAISE EXCEPTION '#1926 evaluation epoch metadata is incomplete' USING ERRCODE = '22023';
     END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended('ralph-1926-evaluation-publication', 0));
@@ -132,12 +132,12 @@ DECLARE
     duplicate_count INTEGER;
     extra_count INTEGER;
 BEGIN
-    IF jsonb_typeof(p_inventory) <> 'array' OR p_declared_candidate_count <= 0
+    IF COALESCE(jsonb_typeof(p_inventory), '') <> 'array' OR COALESCE(p_declared_candidate_count, 0) <= 0
        OR jsonb_array_length(p_inventory) <> p_declared_candidate_count
-       OR p_inventory_hash !~ '^[a-f0-9]{64}$'
-       OR p_economic_context NOT IN ('new_purchase','purchased_untouched')
+       OR COALESCE(p_inventory_hash, '') !~ '^[a-f0-9]{64}$'
+       OR COALESCE(p_economic_context, '') NOT IN ('new_purchase','purchased_untouched')
        OR NULLIF(BTRIM(p_platform), '') IS NULL
-       OR jsonb_typeof(p_fee_context) <> 'object' THEN
+       OR COALESCE(jsonb_typeof(p_fee_context), '') <> 'object' THEN
         RAISE EXCEPTION '#1926 close requires complete manifest identity' USING ERRCODE = '22023';
     END IF;
     IF encode(digest(convert_to(p_inventory::TEXT, 'UTF8'), 'sha256'), 'hex') IS DISTINCT FROM p_inventory_hash THEN
@@ -174,6 +174,14 @@ BEGIN
     IF duplicate_count <> p_declared_candidate_count THEN
         RAISE EXCEPTION '#1926 publication manifest contains duplicate winner IDs' USING ERRCODE = '22000';
     END IF;
+    IF EXISTS (
+        SELECT 1
+          FROM jsonb_array_elements(p_inventory) x(value)
+          LEFT JOIN public.winners win ON win.id = (value->>'winner_id')::UUID
+         WHERE win.id IS NULL
+    ) THEN
+        RAISE EXCEPTION '#1926 publication manifest references a nonexistent winner' USING ERRCODE = '22000';
+    END IF;
     IF evaluated_count + excluded_count <> p_declared_candidate_count THEN
         RAISE EXCEPTION '#1926 manifest entries must be evaluated or excluded' USING ERRCODE = '22023';
     END IF;
@@ -187,7 +195,8 @@ BEGIN
       JOIN public.winners win ON win.id = w.winner_id
       JOIN public.runs run ON run.id = win.run_id AND run.optimization_mode = win.winner_mode
      WHERE w.epoch_id = p_epoch_id AND w.stage = 'new_eval_attempt'
-       AND w.optimization_mode IN ('eval','pa') AND w.firm = e.metadata ->> 'firm'
+       AND w.optimization_mode IN ('eval','pa') AND w.optimization_mode = win.winner_mode
+       AND w.firm = e.metadata ->> 'firm'
        AND w.product = e.metadata ->> 'product' AND w.plan = e.metadata ->> 'plan'
        AND w.account_size = (e.metadata ->> 'account_size')::INTEGER
        AND w.horizon_days = (e.metadata ->> 'horizon_days')::INTEGER
@@ -206,6 +215,9 @@ BEGIN
     END IF;
     IF row_count <> evaluated_count THEN
         RAISE EXCEPTION '#1926 manifest/evaluation row count mismatch (% vs %)', evaluated_count, row_count USING ERRCODE = '22000';
+    END IF;
+    IF (SELECT COUNT(*) FROM public.winner_economic_evaluations WHERE epoch_id = p_epoch_id) <> evaluated_count THEN
+        RAISE EXCEPTION '#1926 publication contains rows outside the declared product and stage' USING ERRCODE = '22000';
     END IF;
     SELECT COUNT(*) INTO extra_count
       FROM public.winner_economic_evaluations w

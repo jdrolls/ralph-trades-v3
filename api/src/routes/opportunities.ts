@@ -60,11 +60,14 @@ type OpportunityCatalogRow = {
   platform?: string | null;
   source_completeness?: number | string | null;
   inventory_complete?: boolean | null;
+  declared_candidate_count?: number | string | null;
+  evaluated_candidate_count?: number | string | null;
   fee_plan?: string | null;
   activation_fee?: string | number | null;
   evaluation_fee?: string | number | null;
   catalog_as_of: string | Date;
   latest_available_at: string | Date;
+  publication_available_at?: string | Date | null;
   latest_data_as_of: string | Date;
   latest_evaluated_at: string | Date;
   candidate_count: number | string;
@@ -111,12 +114,14 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
                wee.rule_version, CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.objective_identity ELSE NULL END AS objective_identity,
                wee.provenance ->> 'economic_context' AS economic_context,
                wee.provenance ->> 'platform' AS platform,
-               (wee.provenance ->> 'inventory_complete')::boolean AS inventory_complete,
+               (eme.publication_state = 'closed_evaluation') AS inventory_complete,
+               eme.declared_candidate_count,
+               jsonb_array_length(jsonb_path_query_array(eme.inventory, '$[*] ? (@.status == "evaluated")')) AS evaluated_candidate_count,
                wee.provenance -> 'fee_context' ->> 'fee_plan' AS fee_plan,
                wee.provenance -> 'fee_context' ->> 'activation_fee' AS activation_fee,
                wee.provenance -> 'fee_context' ->> 'evaluation_fee' AS evaluation_fee,
                wee.source_completeness, wee.evaluation_key, wee.winner_id,
-               wee.available_at, wee.data_as_of, wee.evaluated_at,
+               wee.available_at, eme.published_at AS publication_available_at, wee.data_as_of, wee.evaluated_at,
                ROW_NUMBER() OVER (
                  PARTITION BY wee.firm, wee.product, wee.plan,
                    wee.account_size, wee.stage, wee.horizon_days,
@@ -125,7 +130,6 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
                    wee.cost_model_version, wee.fill_model_version,
                    wee.rule_version, CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.objective_identity ELSE NULL END,
                    wee.provenance ->> 'economic_context', wee.provenance ->> 'platform',
-                   wee.provenance ->> 'inventory_complete',
                    wee.provenance -> 'fee_context' ->> 'fee_plan',
                    wee.provenance -> 'fee_context' ->> 'activation_fee',
                    wee.provenance -> 'fee_context' ->> 'evaluation_fee',
@@ -157,9 +161,12 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
              model_version, cost_model_version, fill_model_version, rule_version,
              objective_identity, economic_context, platform, inventory_complete,
              fee_plan, activation_fee, evaluation_fee,
+             MAX(declared_candidate_count) AS declared_candidate_count,
+             MAX(evaluated_candidate_count) AS evaluated_candidate_count,
              MIN(source_completeness) AS source_completeness,
              MAX(catalog_as_of) AS catalog_as_of,
              MAX(available_at) AS latest_available_at,
+             MAX(publication_available_at) AS publication_available_at,
              MAX(data_as_of) AS latest_data_as_of,
              MAX(evaluated_at) AS latest_evaluated_at,
              COUNT(*) AS candidate_count,
@@ -196,7 +203,7 @@ router.get('/api/opportunities/resolve', async (c) => {
   const drawdown = required(query, 'drawdown_type')?.toLowerCase() ?? null;
   const platform = required(query, 'platform')?.toLowerCase() ?? null;
   const feePlan = required(query, 'fee_plan')?.toLowerCase() ?? null;
-  const activationFeeRaw = required(query, 'activation_fee');
+  const activationFeeRaw = required(query, 'activation_fee') ?? (feePlan === 'no_activation_fee' ? '0' : null);
   const activationFee = activationFeeRaw !== null && /^\d+(?:\.\d+)?$/.test(activationFeeRaw) ? Number(activationFeeRaw) : null;
   const evaluationFeeRaw = required(query, 'evaluation_fee');
   const evaluationFee = evaluationFeeRaw !== null && /^\d+(?:\.\d+)?$/.test(evaluationFeeRaw) ? Number(evaluationFeeRaw) : null;
@@ -217,7 +224,7 @@ router.get('/api/opportunities/resolve', async (c) => {
     return c.json({ error: 'invalid_resolution_request', reason: 'horizon_days must be a positive integer' }, 400);
   }
   if (typeof purchased === 'string' || typeof untouched === 'string') {
-    return c.json({ error: 'invalid_resolution_request', reason: purchased || untouched }, 400);
+    return c.json({ error: 'invalid_resolution_request', reason: typeof purchased === 'string' ? purchased : untouched }, 400);
   }
   if (!requestedEconomicContext && (purchasedRaw === null || untouchedRaw === null)) {
     return c.json({ error: 'invalid_resolution_request', reason: 'purchased and untouched are required (or provide economic_context)' }, 400);
@@ -227,9 +234,10 @@ router.get('/api/opportunities/resolve', async (c) => {
   }
   const economicContext = requestedEconomicContext
     ?? (purchased && untouched ? 'purchased_untouched' : 'new_purchase');
-  if (requestedEconomicContext && purchasedRaw !== null && untouchedRaw !== null) {
-    const expected = purchased && untouched ? 'purchased_untouched' : (!purchased && !untouched ? 'new_purchase' : null);
-    if (expected !== economicContext) {
+  if (requestedEconomicContext) {
+    const expectedFlag = economicContext === 'purchased_untouched';
+    if ((purchasedRaw !== null && purchased !== expectedFlag)
+      || (untouchedRaw !== null && untouched !== expectedFlag)) {
       return c.json({ error: 'invalid_resolution_request', reason: 'economic_context conflicts with purchased/untouched state' }, 400);
     }
   }
@@ -248,8 +256,14 @@ router.get('/api/opportunities/resolve', async (c) => {
   if (!feePlan || !['standard', 'no_activation_fee'].includes(feePlan)) {
     return c.json({ error: 'ambiguous_fee_context', reason: 'Provide the evaluation fee plan.', supported_fee_plans: ['standard', 'no_activation_fee'], purchased, untouched, economic_context: economicContext }, 409);
   }
-  if (activationFeeRaw === null || activationFee === null || activationFee < 0) {
+  if (activationFeeRaw === null || activationFee === null || !Number.isFinite(activationFee) || activationFee < 0) {
     return c.json({ error: 'fee_context_required', reason: 'Provide the authoritative activation fee for the purchased evaluation.', purchased, untouched, economic_context: economicContext }, 409);
+  }
+  if (evaluationFeeRaw !== null && (evaluationFee === null || !Number.isFinite(evaluationFee))) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'evaluation_fee must be a finite nonnegative amount' }, 400);
+  }
+  if (feePlan === 'no_activation_fee' && activationFee !== 0) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'No Activation Fee requires activation_fee=0' }, 400);
   }
   if (drawdown === 'intraday' && !platform) {
     return c.json({ error: 'ambiguous_product_variant', reason: 'Apex intraday evaluation rules depend on the trading platform; provide platform metadata.', supported_platforms: ['tradovate', 'rithmic', 'wealthcharts'], purchased, untouched, economic_context: economicContext }, 409);
@@ -294,14 +308,16 @@ router.get('/api/opportunities/resolve', async (c) => {
     if (horizon === null && horizons.length > 1) {
       return c.json({ error: 'ambiguous_publication', reason: 'Multiple decision horizons are published; provide horizon_days.', supported_horizons: horizons, purchased, untouched, economic_context: economicContext }, 409);
     }
-    matching.sort((a, b) => Date.parse(String(b.latest_available_at)) - Date.parse(String(a.latest_available_at)));
+    matching.sort((a, b) => Date.parse(String(b.publication_available_at ?? b.latest_available_at)) - Date.parse(String(a.publication_available_at ?? a.latest_available_at))
+      || a.source_snapshot_id.localeCompare(b.source_snapshot_id));
     const row = matching[0];
     const scopeRows = catalogArray(row.scope_rows).filter((entry): entry is { evaluation_key: string; winner_id: string } => (
       Boolean(entry) && typeof entry === 'object'
       && typeof (entry as Record<string, unknown>).evaluation_key === 'string'
       && typeof (entry as Record<string, unknown>).winner_id === 'string'
     ));
-    if (scopeRows.length !== Number(row.candidate_count) || scopeRows.length < 1) {
+    if (scopeRows.length !== Number(row.candidate_count) || scopeRows.length < 1
+      || scopeRows.length !== Number(row.evaluated_candidate_count)) {
       return c.json({ error: 'publication_incomplete', reason: 'The compatible publication scope or inventory coverage is incomplete.', purchased, untouched, economic_context: economicContext }, 409);
     }
     const asOf = catalogIso(row.catalog_as_of);
@@ -318,9 +334,12 @@ router.get('/api/opportunities/resolve', async (c) => {
     };
     const params = new URLSearchParams(Object.entries(identity).map(([key, value]) => [key, String(value)]));
     return c.json({ contract_version: OPPORTUNITY_CONTRACT_VERSION, resolved: true, purchased, untouched, economic_context: economicContext,
-      context: { objective: OPPORTUNITY_POLICY_VERSION, economic_context: economicContext, evaluation_fee_treatment: economicContext === 'purchased_untouched' ? 'sunk_cost_disclosed' : 'included_in_publication' },
+      context: { objective: OPPORTUNITY_POLICY_VERSION, economic_context: row.economic_context,
+        fee_context: { fee_plan: row.fee_plan, activation_fee: Number(row.activation_fee), evaluation_fee: Number(row.evaluation_fee) },
+        evaluation_fee_treatment: economicContext === 'purchased_untouched' ? 'sunk_cost_disclosed' : 'included_in_publication' },
       publication: { status: 'available', source_snapshot_id: identity.snapshot_id, source_snapshot_hash: identity.snapshot_hash,
-        as_of: identity.as_of, candidate_count: scopeRows.length, complete_within_scope: true, complete_inventory: false },
+        as_of: identity.as_of, candidate_count: scopeRows.length, complete_within_scope: true, complete_inventory: true,
+        declared_candidate_count: Number(row.declared_candidate_count), excluded_candidate_count: Number(row.declared_candidate_count) - scopeRows.length },
       request: identity, canonical_url: `/api/opportunities?${params.toString()}` });
   } catch (error) {
     console.error('Opportunity resolver query failed:', error);
@@ -405,6 +424,9 @@ export function parseOpportunityRequest(
   const productIdentity = `${query.firm}|${query.product}|${query.plan}|${accountSize}`;
   if (!PRODUCT_IDENTITIES.has(productIdentity)) {
     return { ok: false, error: 'unsupported or contradictory firm/product/plan/account_size identity' };
+  }
+  if ((query.product === 'evaluation') !== (stage === 'new_eval_attempt')) {
+    return { ok: false, error: 'product and lifecycle stage are contradictory' };
   }
 
   const limitRaw = query.limit ?? '25';
@@ -515,7 +537,12 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
              e.integrity_reasons, e.source_completeness, e.lifecycle_result,
              e.provenance, e.duplicate_evidence_count,
              w.name AS winner_name, w.strategy_type_id, w.instrument_id,
-             w.parameters, r.parameter_hash, w.best_session, w.winner_mode,
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->'parameters'
+                  ELSE w.parameters END AS parameters,
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'parameter_hash'
+                  ELSE r.parameter_hash END AS parameter_hash,
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'best_session'
+                  ELSE w.best_session END AS best_session, w.winner_mode,
              w.created_at AT TIME ZONE 'UTC' AS winner_created_at,
              w.edge_status, w.edge_gate_version,
              w.edge_oos_start, w.edge_oos_end, w.oos_trade_count,

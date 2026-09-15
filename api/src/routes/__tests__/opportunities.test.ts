@@ -160,7 +160,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
 
   test('fails closed when a requested stage has no compatible evidence', async () => {
     rows = [];
-    const response = await router.request(url({ stage: 'new_eval_attempt' }), { headers: auth });
+    const response = await router.request(url({ stage: 'new_eval_attempt', product: 'evaluation', plan: '50k-trailing-intraday' }), { headers: auth });
     expect(response.status).toBe(409);
     const body = await response.json();
     expect(body.availability).toMatchObject({
@@ -245,8 +245,63 @@ describe('GET /api/opportunities canonical decision contract', () => {
 });
 
 describe('GET /api/opportunities/catalog request identity discovery', () => {
+  function evalCatalog(overrides: Record<string, unknown> = {}) {
+    return catalogRow({
+      product: 'evaluation', plan: '50k-trailing-intraday', stage: 'new_eval_attempt',
+      economic_context: 'purchased_untouched', platform: 'tradovate',
+      fee_plan: 'standard', activation_fee: '80', evaluation_fee: '20',
+      inventory_complete: true, source_completeness: 1,
+      declared_candidate_count: fixture.rows.length + 2,
+      evaluated_candidate_count: fixture.rows.length, ...overrides,
+    });
+  }
+
+  test('rejects contradictory stage and partially supplied account state', async () => {
+    expect((await router.request(url({ stage: 'new_eval_attempt' }), { headers: auth })).status).toBe(400);
+    for (const flag of ['purchased', 'untouched']) {
+      const params = new URLSearchParams({ firm: 'apex', account_size: '50000', economic_context: 'purchased_untouched', [flag]: 'false' });
+      const response = await router.request(`/api/opportunities/resolve?${params}`, { headers: auth });
+      expect(response.status).toBe(400);
+    }
+    expect(queryText).toBe('');
+  });
+
+  test('binds the fee plan and refuses malformed or contradictory amounts', async () => {
+    catalogRows = [evalCatalog()];
+    const common = { drawdown_type: 'intraday', platform: 'tradovate' };
+    for (const invalid of [{ evaluation_fee: 'oops' }, { evaluation_fee: 'Infinity' }, { fee_plan: 'no_activation_fee', activation_fee: '80' }]) {
+      expect((await router.request(resolveUrl({ ...common, ...invalid }), { headers: auth })).status).toBe(400);
+    }
+    for (const wrong of [{ activation_fee: '99' }, { evaluation_fee: '40' }, { fee_plan: 'no_activation_fee', activation_fee: '0' }]) {
+      expect((await router.request(resolveUrl({ ...common, ...wrong }), { headers: auth })).status).toBe(409);
+    }
+  });
+
+  test('selects the newest coherent publication and preserves its closed inventory count', async () => {
+    const older = evalCatalog({ latest_available_at: '2026-09-14T00:00:00Z', source_snapshot_id: 'older-snapshot' });
+    const newer = evalCatalog({ latest_available_at: '2026-09-15T00:00:00Z' });
+    catalogRows = [older, newer];
+    const response = await router.request(resolveUrl({ drawdown_type: 'intraday', platform: 'tradovate', evaluation_fee: '20' }), { headers: auth });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.request.snapshot_id).toBe(newer.source_snapshot_id);
+    expect(body.context.fee_context).toEqual({ fee_plan: 'standard', evaluation_fee: 20, activation_fee: 80 });
+    expect(body.publication).toMatchObject({ complete_inventory: true, excluded_candidate_count: 2 });
+    // Replay parsing accepts the resolved user request without another template.
+    rows = [];
+    expect((await router.request(body.canonical_url, { headers: auth })).status).toBe(409);
+  });
+
+  test('refuses scope drift after closure and does not infer a horizon', async () => {
+    const userRequest = resolveUrl({ drawdown_type: 'intraday', platform: 'tradovate' });
+    catalogRows = [evalCatalog({ evaluated_candidate_count: fixture.rows.length + 1 })];
+    expect(await (await router.request(userRequest, { headers: auth })).json()).toMatchObject({ error: 'publication_incomplete' });
+    catalogRows = [evalCatalog(), evalCatalog({ horizon_days: 180 })];
+    expect(await (await router.request(userRequest, { headers: auth })).json()).toMatchObject({ error: 'ambiguous_publication' });
+  });
+
   test('resolves a published evaluation without requiring internal identity fields', async () => {
-    catalogRows = [catalogRow({ product: 'evaluation', plan: '50k-trailing-eod', stage: 'new_eval_attempt', economic_context: 'purchased_untouched', fee_plan: 'standard', activation_fee: '80', evaluation_fee: '80', inventory_complete: true, source_completeness: 1 })];
+    catalogRows = [catalogRow({ product: 'evaluation', plan: '50k-trailing-eod', stage: 'new_eval_attempt', economic_context: 'purchased_untouched', fee_plan: 'standard', activation_fee: '80', evaluation_fee: '80', inventory_complete: true, source_completeness: 1, declared_candidate_count: fixture.rows.length + 1, evaluated_candidate_count: fixture.rows.length })];
     const response = await router.request(resolveUrl({ drawdown_type: 'eod' }), { headers: auth });
     expect(response.status).toBe(200);
     const body = await response.json();
