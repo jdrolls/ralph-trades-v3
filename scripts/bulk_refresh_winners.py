@@ -318,13 +318,7 @@ def _worker_process_instruments(args):
             fill_profile="baseline",
         )
 
-    def _compute_score(net_profit, max_drawdown, total_trades):
-        if total_trades < 10:
-            return None  # Return None instead of 0 so dashboard shows "—"
-        if max_drawdown <= 0:
-            return 100.0 if net_profit > 0 else 0.0
-        ratio = net_profit / max_drawdown
-        return float(max(0.0, min(100.0, ratio * 20)))
+    from src.core.performance_evidence import proxy_score as _compute_score
 
     def _make_ts(dt, idx):
         ts = pd.Timestamp(dt)

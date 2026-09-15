@@ -216,20 +216,8 @@ def get_instrument_config(symbol: str) -> Optional[dict]:
     )
 
 
-def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: int) -> float:
-    """Compute a 0-100 proxy score from raw metrics.
-
-    Formula: min(100, (net_profit / max_drawdown) * 20) with thresholds.
-    This is a consistent, interpretable proxy — NOT directly comparable to
-    apex_potential_score (which uses the full Apex phase simulator), but
-    captures the same core signal: does this strategy make more than it loses?
-    """
-    if total_trades < 10:
-        return 0.0
-    if max_drawdown <= 0:
-        return 100.0 if net_profit > 0 else 0.0
-    ratio = net_profit / max_drawdown
-    return float(max(0.0, min(100.0, ratio * 20)))
+# Public alias retained for callers; bulk and weekly refresh share semantics.
+from src.core.performance_evidence import proxy_score as compute_proxy_score
 
 
 def _entry_to_et(ts):
