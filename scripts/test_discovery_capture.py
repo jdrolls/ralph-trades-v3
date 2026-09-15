@@ -35,6 +35,7 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
         for start in result['quality']['starts'])
     assert 'fee_context' not in result
     assert result['historical_run_provenance_available'] is False
+    assert result['post_discovery']['status'] == 'unavailable'
 
 
 def test_recent_insufficiency_does_not_disable_legacy_critical_live_score():

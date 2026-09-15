@@ -86,6 +86,22 @@ def replay_candidate(winner):
     decisions = [day.toordinal() for day in get_trading_days(
         date.fromordinal(max(first_day, end_day - 364)), date.fromordinal(end_day))]
     quality = asdict(evaluate_quality(paths, decisions, config, data_end_day=end_day))
+    post_discovery = {'status': 'unavailable', 'reason': 'missing_candidate_availability_or_parameter_identity'}
+    if (winner.get('discovered_at') and winner.get('backtest_end')
+            and winner.get('run_parameters') == winner.get('parameters')):
+        known = max(pd.to_datetime(winner['discovered_at'], utc=True),
+                    pd.to_datetime(winner['backtest_end'], utc=True))
+        # Begin on the next session so a partially observed discovery day cannot
+        # contribute trades that happened before this strategy existed.
+        known_day = int(trading_session_ordinals(pd.DatetimeIndex([known]), config.session_calendar_id)[0])
+        forward_decisions = [day for day in decisions if day > known_day]
+        if forward_decisions:
+            post_discovery = {'status': 'measured',
+                'scope': 'post_discovery_corrected_replay_not_live_forward_test',
+                'known_at': known.isoformat(),
+                'quality': asdict(evaluate_quality(paths, forward_decisions, config, data_end_day=end_day))}
+        else:
+            post_discovery = {'status': 'insufficient', 'reason': 'no_fully_observed_session_since_discovery'}
     recent = [path for path in paths if end_day - 29 <= path.session_day <= end_day]
     net = sum(path.terminal_profit for path in recent)
     balance = peak = drawdown = 0.0
@@ -109,7 +125,7 @@ def replay_candidate(winner):
         'fully_observed_through_day': end_day,
         'source': replay['dataset_provenance'],
         'execution_contract': replay['backtest_execution_contract'],
-        'quality': quality,
+        'quality': quality, 'post_discovery': post_discovery,
         'recent': {'window_calendar_days': 30, 'start_day': end_day - 29,
             'end_day': end_day, 'net_profit': net, 'trades': len(recent),
             'max_drawdown': drawdown, 'status': 'insufficient' if len(recent) < 10
