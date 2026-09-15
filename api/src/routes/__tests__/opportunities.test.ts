@@ -311,6 +311,23 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     expect(body.context.evaluation_fee_treatment).toBe('sunk_cost_disclosed');
   });
 
+  test('resolved intraday pin replays successfully with the same canonical winner and order', async () => {
+    rows = rows.map((row) => ({ ...row, product: 'evaluation',
+      plan: '50k-trailing-intraday', stage: 'new_eval_attempt' }));
+    catalogRows = [evalCatalog({
+      scope_rows: [...rows].reverse().map(({ evaluation_key, winner_id }) => ({ evaluation_key, winner_id })),
+    })];
+    const resolved = await router.request(resolveUrl({ drawdown_type: 'intraday', platform: 'tradovate' }), { headers: auth });
+    expect(resolved.status).toBe(200);
+    const pin = await resolved.json();
+    const replay = await router.request(pin.canonical_url, { headers: auth });
+    expect(replay.status).toBe(200);
+    const canonical = await replay.json();
+    expect(canonical.request.strategy_scope_fingerprint).toBe(pin.request.strategy_scope_fingerprint);
+    expect(canonical.items.map((item: { winner_id: string }) => item.winner_id)).toEqual(fixture.expected.ordered_winner_ids);
+    expect(canonical.recommendation.winner_id).toBe(fixture.expected.recommendation_winner_id);
+  });
+
   test('clarifies intraday versus EOD before resolving trailing drawdown', async () => {
     catalogRows = [];
     const response = await router.request(resolveUrl(), { headers: auth });

@@ -32,10 +32,6 @@ BEGIN
     IF TG_OP <> 'INSERT' THEN
         RAISE EXCEPTION '#1926 evaluation publications are append-only' USING ERRCODE = '55006';
     END IF;
-    IF NEW.published_at < clock_timestamp() - INTERVAL '1 second' THEN
-        -- Historical backfills are allowed; the timestamp is still immutable.
-        NULL;
-    END IF;
     RETURN NEW;
 END;
 $$;

@@ -120,3 +120,26 @@ def test_rejects_mismatched_funded_drawdown_contract():
         assert "drawdown modes" in str(exc)
     else:
         raise AssertionError("mismatched funded/evaluation modes must fail closed")
+
+
+def test_intraday_reference_matches_kernel_across_random_chronological_paths():
+    rng = np.random.default_rng(1926)
+    config = replace(APEX_V4_ACCOUNTS[50000], drawdown_type='intraday', daily_loss_limit=0)
+    for _ in range(30):
+        dates = np.repeat(np.arange(100, 160, dtype=np.int64), 2)
+        paths = []
+        for day in dates:
+            points = np.concatenate(([-4.0], -4.0 + np.cumsum(rng.normal(30, 220, 4))))
+            paths.append(TradePath(int(day), float(points[-1]), tuple(points), 4.0))
+        profits = np.array([row.terminal_profit for row in paths])
+        costs = np.full(len(paths), 4.0)
+        starts = np.array([0, 5, 12, 24, 48], dtype=np.int64)
+        successes, durations, _ = run_equity_path_eval_batch(
+            profits, dates, np.array([max(0., -min(row.path_points) - row.transaction_cost) for row in paths]), starts,
+            config.account_size, config.profit_target, config.trailing_drawdown,
+            0, 0., costs, np.array([point for row in paths for point in row.path_points]),
+            np.arange(0, (len(paths) + 1) * 5, 5, dtype=np.int64), 30,
+        )
+        reference = [_classify_eval_start(paths, config, int(start), horizon_days=30) for start in starts]
+        assert list(successes.astype(bool)) == [row[0] for row in reference]
+        assert list(durations.astype(int)) == [row[1] for row in reference]
