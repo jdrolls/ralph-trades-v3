@@ -320,6 +320,7 @@ class AttemptCashResult:
     net_cash: float
     lifecycle: PALifecycleResult | None
     ledger: tuple[LedgerEvent, ...]
+    economic_context: Literal["new_purchase", "purchased_untouched"] = "new_purchase"
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -1267,6 +1268,7 @@ def simulate_fresh_attempt(
         sunk = sum(cost.amount for cost in incurred if not cost.incremental)
         return AttemptCashResult(
             perspective="fresh_evaluation",
+            economic_context=evaluation.economic_context,
             evaluation_rule_version=evaluation.rule_version,
             evaluation_passed=False,
             activation_day=None,
@@ -1306,6 +1308,7 @@ def simulate_fresh_attempt(
     )
     return AttemptCashResult(
         perspective="fresh_evaluation",
+        economic_context=evaluation.economic_context,
         evaluation_rule_version=evaluation.rule_version,
         evaluation_passed=True,
         activation_day=activation_day,

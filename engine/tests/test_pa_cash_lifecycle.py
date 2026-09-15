@@ -773,6 +773,8 @@ def test_purchased_evaluation_preserves_sunk_fee_and_charges_future_activation(p
         horizon_end_day=7,
     )
     assert purchased.sunk_prop_costs == pytest.approx(35.0)
+    assert purchased.to_dict()["economic_context"] == "purchased_untouched"
+    assert new_purchase.to_dict()["economic_context"] == "new_purchase"
     assert purchased.incremental_prop_costs == pytest.approx(140.0 if passed else 0.0)
     assert purchased.net_cash == pytest.approx(new_purchase.net_cash + 35.0)
     assert purchased.trader_cash_received == 0.0
