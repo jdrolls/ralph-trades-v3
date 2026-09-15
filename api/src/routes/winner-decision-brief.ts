@@ -113,7 +113,7 @@ export function buildDiscoveryDecisionEvidence(publicationValue: unknown, winner
       recent_strength: { value: discoveryMetric(recent.strength), label: 'Discovery recent strength', window: `${String(recent.window_start ?? 'unknown')} to ${String(recent.window_end ?? 'unknown')}`, unit: 'publisher score', source_path: 'research.recent.strength' },
       recent_net_profit: { value: discoveryMetric(recent.net_profit), label: 'Discovery recent net profit', window: `${String(recent.window_start ?? 'unknown')} to ${String(recent.window_end ?? 'unknown')}`, unit: 'USD', source_path: 'research.recent.net_profit' },
       eval_pass_probability_5_sessions: { value: discoveryMetric(forward.pass_probability_5_sessions), label: 'Evaluation pass probability lower bound', window: '5 evaluation sessions', unit: 'probability (0–1)', source_path: 'research.forward.pass_probability_5_sessions' },
-      forward_failure_probability: { value: discoveryMetric(forward.failure_probability), label: 'Discovery replay failure upper bound', window: 'Historical replay evidence', unit: 'probability upper bound (0–1)', source_path: 'research.forward.failure_probability' },
+      forward_failure_probability: { value: discoveryMetric(forward.failure_probability), label: 'Discovery replay failure upper bound', window: 'Historical replay evidence', unit: 'probability (0–1), replay upper bound', source_path: 'research.forward.failure_probability' },
     },
   };
 }

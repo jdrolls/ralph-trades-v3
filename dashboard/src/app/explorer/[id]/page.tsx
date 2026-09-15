@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { api, BacktestHistory, DecisionBrief, ScoreEvidence, Winner, WinnerFirmScore, WinnerScoreHistoryEntry } from '@/lib/api';
@@ -14,7 +14,7 @@ function Score({item,primary=false}:{item:ScoreEvidence;primary?:boolean}) { ret
 function Accordion({title,children}:{title:string;children:React.ReactNode}) { return <details className="border-b border-ralph-border/50"><summary className="cursor-pointer px-4 py-3 text-sm font-medium text-ralph-text hover:bg-ralph-bg/40">{title}</summary><div className="px-4 pb-4 text-sm text-ralph-muted">{children}</div></details> }
 function DiscoveryEvidencePanel({evidence}:{evidence:DecisionBrief['discovery']}) { if(!evidence)return null; return <section className="bg-ralph-card border border-ralph-border rounded-lg p-4"><h2 className="font-semibold text-ralph-text">Pinned discovery snapshot</h2><p className="text-xs text-ralph-muted mt-1">Publication {evidence.publication_id} · as of {dateTime(evidence.as_of)} · policy {evidence.policy.version??'unknown'} · {evidence.policy.validation_status??'unknown'}</p><p className="text-xs text-ralph-muted">Source {evidence.source.snapshot_id??'unknown'} · revision {evidence.source.revision??'unknown'}</p><p className="text-sm text-yellow-200 mt-2">{evidence.conditionality.explanation}</p><div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">{Object.values(evidence.metrics).map(metric=><div key={metric.source_path} className="border border-ralph-border/50 rounded p-3"><div className="text-sm text-ralph-text">{metric.label}: <span className="font-mono">{metric.value==null?'—':metric.unit==='probability (0–1)'?metric.value.toFixed(3):metric.value.toLocaleString()}</span></div><div className="text-xs text-ralph-muted mt-1">Window: {metric.window} · Unit: {metric.unit}</div><div className="text-xs text-ralph-muted">Source: {metric.source_path}</div></div>)}</div></section> }
 
-export default function ExplorerDetailPage(){
+function ExplorerDetailContent(){
  const {id}=useParams<{id:string}>(); const searchParams=useSearchParams(); const publicationId=searchParams.get('publication_id') ?? undefined; const [brief,setBrief]=useState<DecisionBrief|null>(null); const [history,setHistory]=useState<BacktestHistory|null>(null); const [detail,setDetail]=useState<Winner|null>(null); const [scoreHistory,setScoreHistory]=useState<WinnerScoreHistoryEntry[]>([]); const [firmScores,setFirmScores]=useState<WinnerFirmScore[]>([]); const [loading,setLoading]=useState(true); const [failed,setFailed]=useState(false);
  useEffect(()=>{setLoading(true);setFailed(false);Promise.all([api.winnerDecisionBrief(id,publicationId),api.winnerBacktestHistory(id),api.winner(id).catch(()=>null),api.liveWinnerScoreHistory(id).catch(()=>[]),api.winnerFirmScores(id).catch(()=>[])]).then(([b,h,d,s,f])=>{setBrief(b);setHistory(h);setDetail(d);setScoreHistory(s);setFirmScores(f)}).catch(()=>setFailed(true)).finally(()=>setLoading(false))},[id,publicationId]);
  if(loading)return <div className="py-16 text-center text-ralph-muted">Loading decision brief…</div>;
@@ -37,3 +37,5 @@ export default function ExplorerDetailPage(){
  <DiscoveryEvidencePanel evidence={brief.discovery}/>
  </div>
 }
+
+export default function ExplorerDetailPage(){ return <Suspense fallback={<div className="py-16 text-center text-ralph-muted">Loading decision brief…</div>}><ExplorerDetailContent/></Suspense>; }
