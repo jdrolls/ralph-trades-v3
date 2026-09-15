@@ -105,6 +105,20 @@ does define these fields in `engine/src/main.py` and migration
 `scripts/migrate_2026-09-08_research_provenance.sql`, confirming that this is
 legacy population loss rather than an alternate persisted field name.
 
+The apparent reconstruction alternatives were also checked. All 423 eligible
+`runs.raw_results` rows contain a `trades` array (991,890 trade objects total),
+but no equity-path field, execution contract, dataset cutoff, or provenance
+field. The objects contain aggregate trade fields such as `EntryTime`,
+`ExitTime`, and `Profit`; they cannot reproduce corrected intrabar drawdown or
+verified transaction-cost/equity-path validation. `winner_fresh_trades` has one
+row for each eligible winner and is only the current trailing-window payload
+(420 payloads mention transaction costs; none contains MAE/equity paths), so it
+cannot reconstruct historical full-window decisions. Historical score rows
+can describe observations at their recorded compute times, but cannot supply
+the missing corrected equity paths and execution contract required for this
+pass/failure comparison. No inference is made from the absence of score rows
+before a winner was created.
+
 The read-only archive search checked discovery `/root` for evaluation/review,
 manifest, and provenance artifacts; live `/home/ubuntu` for the same patterns;
 and the production table catalog for names containing manifest, provenance,
