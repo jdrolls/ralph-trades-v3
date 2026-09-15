@@ -2,19 +2,20 @@
 
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, FirmCategory, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry } from '@/lib/api';
+import { api, LeaderboardEntry, FirmCategory, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry, OpportunityCatalogOption, OpportunityEvidenceTier, OpportunityResponse, RiskInstrumentConcentration, RiskStrategyTypeConcentration } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
 import CandidateLeaderboard from '@/components/CandidateLeaderboard';
 import ScoreAgeBadge from '@/components/ScoreAgeBadge';
 import { RequestEpoch } from '@/lib/request-epoch';
+import OpportunityLeaderboard from '@/components/OpportunityLeaderboard';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
 // #773: 'candidate' surfaces the #772 candidate endpoint (one row per winner×firm,
 // gate-aware) alongside the legacy category-best and individual views.
-type ViewMode = 'category' | 'individual' | 'candidate';
+type ViewMode = 'category' | 'individual' | 'candidate' | 'opportunity';
 
 // #773 per-gate filter state for the candidate view. Maps 1:1 onto the
 // CandidateLeaderboardParams gate filters added in #772.
@@ -59,6 +60,13 @@ interface AdvancedFilters {
   max_profit_factor?: number;
   min_avg_days?: number;
   max_avg_days?: number;
+}
+
+function opportunityKey(option: OpportunityCatalogOption): string {
+  return [option.snapshot_id, option.snapshot_hash, option.firm, option.product, option.plan,
+    option.account_size, option.stage, option.horizon_days, option.currency,
+    option.model_version, option.cost_model_version, option.fill_model_version,
+    option.rule_version, option.source_revisions.join(','), option.strategy_scope_fingerprint].join('|');
 }
 
 function RangeInput({
@@ -111,6 +119,7 @@ function RangeInput({
 
 export default function LeaderboardPage() {
   const router = useRouter();
+  const [urlState, setUrlState] = useState(() => new URLSearchParams());
   
   // View mode state
   const [viewMode, setViewMode] = useState<ViewMode>('category');
@@ -135,6 +144,13 @@ export default function LeaderboardPage() {
   const [candidateFilters, setCandidateFilters] = useState<CandidateGateFilters>({});
   // A failed candidate fetch must be visible, not render stale gate verdicts as current.
   const [candidateError, setCandidateError] = useState(false);
+  const [opportunityOptions, setOpportunityOptions] = useState<OpportunityCatalogOption[]>([]);
+  const [opportunityOptionKey, setOpportunityOptionKey] = useState('');
+  const [opportunityTier, setOpportunityTier] = useState<OpportunityEvidenceTier>('actionable');
+  const [opportunityResponse, setOpportunityResponse] = useState<OpportunityResponse | null>(null);
+  const [opportunityError, setOpportunityError] = useState<string | null>(null);
+  const [opportunityCursors, setOpportunityCursors] = useState<Array<string | null>>([null]);
+  const [opportunityPortfolio, setOpportunityPortfolio] = useState<{ fetchedAt: string; instruments: RiskInstrumentConcentration[]; strategyTypes: RiskStrategyTypeConcentration[] } | null>(null);
   
   // Shared state
   const [loading, setLoading] = useState(true);
@@ -160,7 +176,27 @@ export default function LeaderboardPage() {
     order: 'desc',
   });
   const loadEpoch = useRef(new RequestEpoch());
+  const initialOpportunityReplay = useRef(false);
   const pageSize = 25;
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    setUrlState(params);
+    if (params.get('view') === 'opportunities') {
+      initialOpportunityReplay.current = true;
+      setViewMode('opportunity');
+      const tier = params.get('tier');
+      if (tier === 'actionable' || tier === 'experimental' || tier === 'all') setOpportunityTier(tier);
+      const sharedPage = Number(params.get('page'));
+      const sharedCursor = params.get('cursor');
+      if (Number.isSafeInteger(sharedPage) && sharedPage > 1 && sharedCursor) {
+        setPage(sharedPage);
+        const cursors: Array<string | null> = Array(sharedPage).fill(null);
+        cursors[sharedPage - 1] = sharedCursor;
+        setOpportunityCursors(cursors);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     Promise.all([api.strategies(), api.instruments()]).then(([s, i]) => {
@@ -169,8 +205,142 @@ export default function LeaderboardPage() {
     });
   }, []);
 
+  useEffect(() => {
+    if (viewMode !== 'opportunity') return;
+    Promise.all([api.riskInstrumentConcentration(), api.riskStrategyTypeConcentration()])
+      .then(([instruments, strategyTypes]) => setOpportunityPortfolio({
+        fetchedAt: new Date().toISOString(), instruments, strategyTypes,
+      }))
+      .catch(() => setOpportunityPortfolio(null));
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== 'opportunity') return;
+    const requestEpoch = loadEpoch.current.begin();
+    setLoading(true);
+    setOpportunityError(null);
+    setOpportunityResponse(null);
+    api.opportunityCatalog().then((catalog) => {
+      if (!loadEpoch.current.isCurrent(requestEpoch)) return;
+      setOpportunityOptions(catalog.options);
+      const hasSharedIdentity = [
+        'snapshot', 'firm', 'product', 'plan', 'size', 'stage', 'horizon',
+        'snapshot_hash', 'currency', 'model', 'cost_model', 'fill_model', 'rule', 'revision',
+      ].some((field) => urlState.has(field));
+      const requested = hasSharedIdentity ? catalog.options.find((option) =>
+        (!urlState.get('snapshot') || option.snapshot_id === urlState.get('snapshot'))
+        && (!urlState.get('firm') || option.firm === urlState.get('firm'))
+        && (!urlState.get('product') || option.product === urlState.get('product'))
+        && (!urlState.get('plan') || option.plan === urlState.get('plan'))
+        && (!urlState.get('size') || option.account_size === Number(urlState.get('size')))
+        && (!urlState.get('stage') || option.stage === urlState.get('stage'))
+        && (!urlState.get('horizon') || option.horizon_days === Number(urlState.get('horizon')))
+        && (!urlState.get('snapshot_hash') || option.snapshot_hash === urlState.get('snapshot_hash'))
+        && (!urlState.get('currency') || option.currency === urlState.get('currency'))
+        && (!urlState.get('model') || option.model_version === urlState.get('model'))
+        && (!urlState.get('cost_model') || option.cost_model_version === urlState.get('cost_model'))
+        && (!urlState.get('fill_model') || option.fill_model_version === urlState.get('fill_model'))
+        && (!urlState.get('rule') || option.rule_version === urlState.get('rule'))
+        && (!urlState.get('revision') || option.source_revisions.join(',') === urlState.get('revision'))
+      ) : catalog.options[0];
+      setOpportunityOptionKey(requested ? opportunityKey(requested) : '');
+      if (!requested) {
+        setOpportunityError(hasSharedIdentity
+          ? 'This shared opportunity identity is no longer published. Select a current snapshot to continue.'
+          : null);
+        setLoading(false);
+      }
+    }).catch((error) => {
+      if (!loadEpoch.current.isCurrent(requestEpoch)) return;
+      setOpportunityOptions([]);
+      setOpportunityResponse(null);
+      setOpportunityError(error instanceof Error ? error.message : 'Opportunity catalog unavailable');
+      setLoading(false);
+    });
+    // URL state is intentionally read only when entering this mode. Subsequent
+    // changes are driven by the selectors below and written back after loading.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== 'opportunity' || !opportunityOptionKey) return;
+    const option = opportunityOptions.find((entry) => opportunityKey(entry) === opportunityOptionKey);
+    if (!option) return;
+    const requestEpoch = loadEpoch.current.begin();
+    const controller = new AbortController();
+    setLoading(true);
+    setOpportunityError(null);
+
+    const load = async () => {
+      const sharedAsOf = urlState.get('as_of');
+      const requestedAsOf = urlState.get('snapshot') === option.snapshot_id
+        && sharedAsOf && /^\d{4}-\d{2}-\d{2}T.*Z$/.test(sharedAsOf)
+        ? sharedAsOf : option.as_of;
+      const requestedFingerprint = urlState.get('snapshot') === option.snapshot_id
+        && urlState.get('scope')?.match(/^[a-f0-9]{64}$/)
+        ? urlState.get('scope')!
+        : option.strategy_scope_fingerprint;
+      const request = {
+        ...option,
+        as_of: requestedAsOf,
+        ranking_policy_version: 'net-received-cash/v1' as const,
+        strategy_scope_version: 'published-strategy-session-sizing/v1' as const,
+        strategy_scope_fingerprint: requestedFingerprint,
+        evidence_tier: opportunityTier,
+        max_data_age_days: 7,
+        limit: pageSize,
+        cursor: opportunityCursors[page - 1] ?? null,
+      };
+      let result = await api.opportunities(request, { signal: controller.signal });
+      if (result.availability.status === 'strategy_scope_fingerprint_mismatch') {
+        result = await api.opportunities({
+          ...request,
+          strategy_scope_fingerprint: result.snapshot.strategy_scope_fingerprint,
+        }, { signal: controller.signal });
+      }
+      if (!loadEpoch.current.isCurrent(requestEpoch)) return;
+      setOpportunityResponse(result);
+      setTotal(result.pagination.total);
+      if (result.pagination.next_cursor) {
+        setOpportunityCursors((current) => {
+          const next = [...current];
+          next[page] = result.pagination.next_cursor;
+          return next;
+        });
+      }
+      const url = new URLSearchParams({
+        view: 'opportunities', tier: opportunityTier, firm: option.firm,
+        product: option.product, plan: option.plan, size: String(option.account_size),
+        stage: option.stage, horizon: String(option.horizon_days), snapshot: option.snapshot_id,
+        snapshot_hash: option.snapshot_hash, currency: option.currency,
+        model: option.model_version, cost_model: option.cost_model_version,
+        fill_model: option.fill_model_version, rule: option.rule_version,
+        revision: option.source_revisions.join(','),
+        scope: result.snapshot.strategy_scope_fingerprint, as_of: result.snapshot.as_of,
+      });
+      if (page > 1 && opportunityCursors[page - 1]) {
+        url.set('page', String(page));
+        url.set('cursor', opportunityCursors[page - 1]!);
+      }
+      setUrlState(url);
+      router.replace(`/leaderboard?${url}`, { scroll: false });
+    };
+
+    load().catch((error) => {
+      if (!loadEpoch.current.isCurrent(requestEpoch) || error?.name === 'AbortError') return;
+      setOpportunityResponse(null);
+      setTotal(0);
+      setOpportunityError(error instanceof Error ? error.message : 'Opportunity ranking unavailable');
+    }).finally(() => {
+      if (loadEpoch.current.isCurrent(requestEpoch)) setLoading(false);
+    });
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, opportunityOptionKey, opportunityOptions, opportunityTier, page]);
+
   // Load data based on view mode
   const loadData = useCallback(async () => {
+    if (viewMode === 'opportunity') return;
     const requestEpoch = loadEpoch.current.begin();
     setLoading(true);
     try {
@@ -298,6 +468,14 @@ export default function LeaderboardPage() {
 
   // Reset page when view mode changes
   useEffect(() => {
+    if (initialOpportunityReplay.current) {
+      // The mount URL effect runs before this effect. Skip both the initial
+      // category pass and the ensuing opportunity-mode pass so its page/cursor
+      // replay cannot be overwritten by React's effect ordering.
+      if (viewMode === 'opportunity') initialOpportunityReplay.current = false;
+      setExpandedCategory(null);
+      return;
+    }
     setPage(1);
     setExpandedCategory(null);
   }, [viewMode]);
@@ -318,6 +496,14 @@ export default function LeaderboardPage() {
     setPage(1);
   };
   const hasCandidateFilters = Object.values(candidateFilters).some((v) => v !== undefined);
+
+  const changeViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    if (mode !== 'opportunity') {
+      setUrlState(new URLSearchParams());
+      if (window.location.search) router.replace('/leaderboard', { scroll: false });
+    }
+  };
 
   const handleAdvancedFilterChange = <K extends keyof AdvancedFilters>(
     key: K,
@@ -604,7 +790,9 @@ export default function LeaderboardPage() {
         <div>
           <h1 className="text-2xl font-bold text-ralph-text">Leaderboard</h1>
           <p className="text-ralph-muted mt-1">
-            {viewMode === 'category' 
+            {viewMode === 'opportunity'
+              ? 'Canonical firm/product ranking by expected net received cash'
+              : viewMode === 'category'
               ? 'Strategy categories grouped by type, instrument & timeframe'
               : 'Individual strategy ranking by V5.1 score'
             }
@@ -612,7 +800,7 @@ export default function LeaderboardPage() {
         </div>
         
         <div className="flex items-center gap-4 flex-wrap">
-        {viewMode !== 'candidate' && <div className="flex items-center gap-2" title="Hide rows whose current data cutoff is older than five days or unknown.">
+        {viewMode !== 'candidate' && viewMode !== 'opportunity' && <div className="flex items-center gap-2" title="Hide rows whose current data cutoff is older than five days or unknown.">
           <span className="text-xs text-ralph-muted">Hide Stale</span>
           <button type="button" role="switch" aria-checked={hideStale} aria-label="Hide stale leaderboard rows"
             onClick={() => { setHideStale(!hideStale); setPage(1); }}
@@ -632,7 +820,7 @@ export default function LeaderboardPage() {
           </button>
         </div>}
 
-        {viewMode !== 'candidate' && (
+        {viewMode !== 'candidate' && viewMode !== 'opportunity' && (
         <div className="flex items-center gap-2" title="Filter by L1 edge verdict. Exclude rejected hides edge-rejected representatives; validated only shows just edge-validated winners.">
           <span className="text-xs text-ralph-muted">Verdict</span>
           <select
@@ -660,7 +848,7 @@ export default function LeaderboardPage() {
         {/* View Mode Toggle */}
         <div className="flex bg-ralph-bg rounded-lg p-1 border border-ralph-border">
           <button
-            onClick={() => setViewMode('category')}
+            onClick={() => changeViewMode('category')}
             className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
               viewMode === 'category'
                 ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
@@ -673,7 +861,7 @@ export default function LeaderboardPage() {
             Categories
           </button>
           <button
-            onClick={() => setViewMode('individual')}
+            onClick={() => changeViewMode('individual')}
             className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
               viewMode === 'individual'
                 ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
@@ -687,7 +875,7 @@ export default function LeaderboardPage() {
           </button>
           {/* #773 Candidate view — gate-aware, shows non-leaders the category collapse hid */}
           <button
-            onClick={() => setViewMode('candidate')}
+            onClick={() => changeViewMode('candidate')}
             className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
               viewMode === 'candidate'
                 ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
@@ -699,12 +887,25 @@ export default function LeaderboardPage() {
             </svg>
             Candidates
           </button>
+          <button
+            onClick={() => changeViewMode('opportunity')}
+            className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
+              viewMode === 'opportunity'
+                ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
+                : 'text-ralph-muted hover:text-ralph-text'
+            }`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8c-2.2 0-4 1.1-4 2.5S9.8 13 12 13s4 1.1 4 2.5S14.2 18 12 18m0-10V6m0 12v2m9-8a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            Opportunities
+          </button>
         </div>
         </div>
       </div>
 
       {/* Tabs and Basic Filters */}
-      <div className="flex items-center gap-4 flex-wrap">
+      {viewMode !== 'opportunity' && <div className="flex items-center gap-4 flex-wrap">
         {/* Phase tabs - show for both views with appropriate options */}
         {viewMode === 'category' ? (
           <div className="flex bg-ralph-bg rounded-lg p-1">
@@ -821,7 +1022,57 @@ export default function LeaderboardPage() {
             </select>
           )}
         </div>
-      </div>
+      </div>}
+
+      {viewMode === 'opportunity' && (
+        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex min-w-[280px] flex-1 flex-col gap-1 text-xs uppercase tracking-wide text-ralph-muted">
+              Firm, product and immutable snapshot
+              <select
+                aria-label="Opportunity product and snapshot"
+                value={opportunityOptionKey}
+                onChange={(event) => {
+                  setUrlState(new URLSearchParams());
+                  setOpportunityOptionKey(event.target.value);
+                  setOpportunityCursors([null]);
+                  setOpportunityResponse(null);
+                  setPage(1);
+                }}
+                className="bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-sm normal-case tracking-normal text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+              >
+                {!opportunityOptions.length && <option value="">No published opportunity scopes</option>}
+                {opportunityOptions.map((option) => (
+                  <option key={opportunityKey(option)} value={opportunityKey(option)}>
+                    {option.firm.toUpperCase()} · {option.plan} · ${option.account_size.toLocaleString()} · {option.stage === 'fresh_pa_conditional' ? 'fresh PA (prior costs sunk)' : 'new eval'} · {option.horizon_days}d
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs uppercase tracking-wide text-ralph-muted">
+              Evidence tier
+              <select
+                aria-label="Opportunity evidence tier"
+                value={opportunityTier}
+                onChange={(event) => {
+                  setOpportunityTier(event.target.value as OpportunityEvidenceTier);
+                  setOpportunityCursors([null]);
+                  setOpportunityResponse(null);
+                  setPage(1);
+                }}
+                className="bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-sm normal-case tracking-normal text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+              >
+                <option value="actionable">Actionable recommendation eligibility — exact execution proof</option>
+                <option value="experimental">Experimental recommendation eligibility — valid economics</option>
+                <option value="all">All — informational and exclusions</option>
+              </select>
+            </label>
+          </div>
+          <p className="text-xs text-ralph-muted">
+            Server-ranked expected cash actually received minus complete incremental fees. This view is read-only and never changes an existing account assignment.
+          </p>
+        </div>
+      )}
 
       {/* #773 Per-gate filters — only for candidate view. Generalises the old
           min/max trades-per-day + hide-stale block into gate-aware toggles. */}
@@ -962,7 +1213,31 @@ export default function LeaderboardPage() {
       )}
 
       {/* Table / Category View */}
-      {viewMode === 'candidate' ? (
+      {viewMode === 'opportunity' ? (
+        <>
+          <OpportunityLeaderboard response={opportunityResponse} loading={loading} error={opportunityError} portfolioContext={opportunityPortfolio} />
+          {opportunityResponse && opportunityResponse.pagination.total > pageSize && (
+            <div className="flex items-center justify-between px-4 py-3 bg-ralph-card border border-ralph-border rounded-lg">
+              <div className="text-sm text-ralph-muted">
+                Showing {(page - 1) * pageSize + 1} - {Math.min(page * pageSize, opportunityResponse.pagination.total)} of {opportunityResponse.pagination.total} canonical rows
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setPage((current) => current - 1)}
+                  disabled={page <= 1 || loading}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >Previous</button>
+                <span className="text-sm text-ralph-muted">Page {page}</span>
+                <button
+                  onClick={() => setPage((current) => current + 1)}
+                  disabled={!opportunityResponse.pagination.has_more || !opportunityCursors[page] || loading}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >Next</button>
+              </div>
+            </div>
+          )}
+        </>
+      ) : viewMode === 'candidate' ? (
         /* #773 Candidate view — gate-aware, one row per (winner_id, firm) */
         <>
           {candidateError && !loading && (

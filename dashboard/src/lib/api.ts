@@ -26,10 +26,134 @@ export async function fetchAPI<T>(endpoint: string, options?: RequestInit): Prom
   return res.json();
 }
 
+async function fetchOpportunityContract(endpoint: string, options?: RequestInit): Promise<OpportunityResponse> {
+  const res = await fetch(`${API_URL}${endpoint}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+  });
+  const body = await res.json().catch(() => null) as OpportunityResponse | null;
+  // A 409 is a deliberate diagnostic envelope (scope probe, stale/degraded source,
+  // or no eligible recommendation), and must remain renderable by the dashboard.
+  if ((res.ok || res.status === 409) && body?.contract_version === 'opportunity-contract/v1') return body;
+  throw new Error(parseApiError(res.status, body ? JSON.stringify(body) : ''));
+}
+
+async function fetchOpportunityCatalog(options?: RequestInit): Promise<OpportunityCatalogResponse> {
+  const res = await fetch(`${API_URL}/api/opportunities/catalog`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+  });
+  const body = await res.json().catch(() => null) as OpportunityCatalogResponse | null;
+  if ((res.ok || res.status === 409) && body?.contract_version === 'opportunity-contract/v1') return body;
+  throw new Error(parseApiError(res.status, body ? JSON.stringify(body) : ''));
+}
+
 export interface EngineStatus {
   running: boolean;
   current_task?: string | null;
   last_update?: string | null;
+}
+
+export type OpportunityStage = 'new_eval_attempt' | 'fresh_pa_conditional';
+export type OpportunityEvidenceTier = 'actionable' | 'experimental' | 'all';
+
+export interface OpportunityCatalogOption {
+  as_of: string;
+  snapshot_id: string;
+  snapshot_hash: string;
+  firm: string;
+  product: string;
+  plan: string;
+  account_size: number;
+  stage: OpportunityStage;
+  currency: string;
+  horizon_days: number;
+  model_version: string;
+  cost_model_version: string;
+  fill_model_version: string;
+  rule_version: string;
+  strategy_scope_fingerprint: string;
+  source_revisions: string[];
+  candidate_count: number;
+  latest_available_at: string;
+  latest_data_as_of: string;
+  latest_evaluated_at: string;
+}
+
+export interface OpportunityCatalogResponse {
+  contract_version: 'opportunity-contract/v1';
+  ranking_policy_version: 'net-received-cash/v1';
+  strategy_scope_version: 'published-strategy-session-sizing/v1';
+  generated_at: string;
+  options: OpportunityCatalogOption[];
+}
+
+export interface OpportunityRequestParams extends Omit<OpportunityCatalogOption, 'strategy_scope_fingerprint' | 'source_revisions' | 'candidate_count' | 'latest_available_at' | 'latest_data_as_of' | 'latest_evaluated_at'> {
+  ranking_policy_version: 'net-received-cash/v1';
+  strategy_scope_version: 'published-strategy-session-sizing/v1';
+  strategy_scope_fingerprint: string;
+  evidence_tier: OpportunityEvidenceTier;
+  max_data_age_days: number;
+  portfolio_snapshot_id?: string | null;
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface OpportunityItem {
+  winner_id: string;
+  evaluation_key: string;
+  rank: number | null;
+  recommendation_eligible: boolean;
+  readiness: 'execution_verified' | 'research_only';
+  reasons: string[];
+  identity: {
+    winner_name: string | null;
+    strategy_type: string | null;
+    instrument: string | null;
+    parameter_hash: string | null;
+    parameters: unknown;
+    session: string | null;
+    strategy_session_sizing_fingerprint: string;
+    scope_version: string;
+  };
+  economics: {
+    gross_received: number | null;
+    trader_received: number | null;
+    account_withdrawal_debits: number | null;
+    fees: { evaluation: number | null; activation: number | null; renewal: number | null; payout: number | null; transaction: number | null; total: number | null };
+    net_received: number | null;
+    expected_purchase_outlay: number | null;
+    first_payout_probability: number | null;
+    repeat_payout_probability: number | null;
+    survival_probability: number | null;
+    failure_probability: number | null;
+    mean_payout_count: number | null;
+    time_to_first_cash_days: number | null;
+    time_to_first_cash_distribution: { values_days: number[]; p05: number | null; p50: number | null; p95: number | null; observation_unit: unknown; reason: string | null };
+    horizon_days: number;
+    currency: string;
+  };
+  uncertainty: { method: string | null; sample_count: number | null; effective_sample_size: number | null; censored_count: number | null; standard_deviation: number | null; p05: number | null; p50: number | null; p95: number | null };
+  recent_30d_evidence: { window_days: number | null; observed_at: string | null; outcome_count: number | null; net_result: number | null; reason: string | null };
+  comparable_evidence: { mapping_version: string; independent_outcome_groups: number | null; failure_groups: number | null; dependence_treatment: string; shared_market_exposure: boolean; overlapping_observation_window: boolean; economic_adjustment_applied: boolean; limitation: string };
+  longer_oos_context: { trade_count: number | null; expectancy: number | null; confidence_interval_low: number | null; window_start: string | null; window_end: string | null };
+  integrity: { status: string; hard_valid: boolean; source_completeness: number | null; reasons: string[] };
+  historical_edge: { verdict: string | null; model_version: string | null; window_start: string | null; window_end: string | null };
+  execution_proof: { valid: boolean; type: string | null; key: string | null; fingerprint: string | null; key_schema_version: string | null; fingerprint_schema_version: string | null; status: string | null; lifecycle: string | null; event_type: string | null; known_at: string | null; scope: string | null };
+  exposure: { portfolio_snapshot_id: string | null; annotation: string | null; reason: string };
+  provenance: { source_revision: string; data_start: string | null; data_end: string | null; data_as_of: string | null; evaluated_at: string | null; available_at: string | null; model_version: string; cost_model_version: string; fill_model_version: string; rule_version: string; enrichment_authority: string };
+  links: { explorer: string; economic_evidence: string; execution_evidence: string | null };
+}
+
+export interface OpportunityResponse {
+  contract_version: 'opportunity-contract/v1';
+  ranking_policy_version: 'net-received-cash/v1';
+  request: OpportunityRequestParams;
+  snapshot: { id: string; source_snapshot_hash: string; as_of: string; data_cutoff: string | null; computed_at: string; persisted: boolean; result_set_hash: string; strategy_scope_fingerprint: string; persistence_note: string };
+  availability: { healthy: boolean; status: string; source_available: boolean; source_completeness: number | null; supported_horizons: number[]; counts: { considered: number; integrity_valid: number; actionable: number; recommendation_eligible: number; excluded: number }; reason_counts: Record<string, number>; population: { scope: string; complete_within_scope: boolean; complete_inventory: boolean; inventory_note: string } };
+  recommendation: { winner_id: string; rank: number | null; tier: string; net_received_cash: number | null } | null;
+  pagination: { limit: number; offset: number; total: number; has_more: boolean; next_cursor: string | null };
+  items: OpportunityItem[];
 }
 
 function parseEngineStatus(data: unknown): EngineStatus {
@@ -792,6 +916,37 @@ export const api = {
     return fetchAPI<{ candidates: CandidateEntry[] } & PaginatedResponse<CandidateEntry>>(
       `/api/leaderboard/candidates?${searchParams}`
     );
+  },
+
+  opportunityCatalog: (init?: RequestInit) =>
+    fetchOpportunityCatalog(init),
+
+  opportunities: (params: OpportunityRequestParams, init?: RequestInit) => {
+    const searchParams = new URLSearchParams({
+      as_of: params.as_of,
+      snapshot_id: params.snapshot_id,
+      snapshot_hash: params.snapshot_hash,
+      ranking_policy_version: params.ranking_policy_version,
+      strategy_scope_version: params.strategy_scope_version,
+      strategy_scope_fingerprint: params.strategy_scope_fingerprint,
+      firm: params.firm,
+      product: params.product,
+      plan: params.plan,
+      account_size: String(params.account_size),
+      stage: params.stage,
+      currency: params.currency,
+      horizon_days: String(params.horizon_days),
+      model_version: params.model_version,
+      cost_model_version: params.cost_model_version,
+      fill_model_version: params.fill_model_version,
+      rule_version: params.rule_version,
+      evidence_tier: params.evidence_tier,
+      max_data_age_days: String(params.max_data_age_days),
+      limit: String(params.limit ?? 25),
+    });
+    if (params.portfolio_snapshot_id) searchParams.set('portfolio_snapshot_id', params.portfolio_snapshot_id);
+    if (params.cursor) searchParams.set('cursor', params.cursor);
+    return fetchOpportunityContract(`/api/opportunities?${searchParams}`, init);
   },
 
   // V3.4.2 Learning endpoints (V3.4.5: Enhanced with time filter support)

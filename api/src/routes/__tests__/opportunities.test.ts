@@ -1,7 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { resolve } from 'node:path';
 import type { Hono } from 'hono';
-import type { OpportunityEvidenceRow } from '../../lib/opportunity-contract';
+import {
+  computeStrategyScopeFingerprint,
+  type OpportunityEvidenceRow,
+} from '../../lib/opportunity-contract';
 
 process.env.RALPH_API_INTERNAL_SECRET = 'opportunity-test-secret-32-characters';
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
@@ -10,13 +13,14 @@ const fixture = await Bun.file(
 ).json();
 
 let rows: OpportunityEvidenceRow[] = [];
+let catalogRows: Array<Record<string, unknown>> = [];
 let queryText = '';
 let queryValues: unknown[] = [];
 let beginMode = '';
 const tx = ((strings: TemplateStringsArray, ...values: unknown[]) => {
   queryText = strings.join('?');
   queryValues = values;
-  return Promise.resolve(rows);
+  return Promise.resolve(queryText.includes('catalog_evidence') ? catalogRows : rows);
 });
 const sql = {
   begin: async (mode: string, callback: (transaction: typeof tx) => Promise<unknown>) => {
@@ -37,6 +41,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   rows = structuredClone(fixture.rows);
+  catalogRows = [];
   queryText = '';
   queryValues = [];
   beginMode = '';
@@ -50,6 +55,40 @@ function url(overrides: Record<string, string | number | null> = {}) {
     params.set(key, String(value));
   }
   return `/api/opportunities?${params}`;
+}
+
+function catalogUrl() {
+  return '/api/opportunities/catalog';
+}
+
+function catalogRow(overrides: Record<string, unknown> = {}) {
+  const sourceRows = fixture.rows.map((row: OpportunityEvidenceRow) => ({
+    evaluation_key: row.evaluation_key,
+    winner_id: row.winner_id,
+  }));
+  return {
+    firm: fixture.request.firm,
+    product: fixture.request.product,
+    plan: fixture.request.plan,
+    account_size: fixture.request.account_size,
+    stage: fixture.request.stage,
+    horizon_days: fixture.request.horizon_days,
+    currency: fixture.request.currency,
+    source_snapshot_id: fixture.request.snapshot_id,
+    source_snapshot_hash: fixture.request.snapshot_hash,
+    source_revisions: ['revision-golden'],
+    model_version: fixture.request.model_version,
+    cost_model_version: fixture.request.cost_model_version,
+    fill_model_version: fixture.request.fill_model_version,
+    rule_version: fixture.request.rule_version,
+    catalog_as_of: fixture.request.as_of,
+    latest_available_at: fixture.rows[0].available_at,
+    latest_data_as_of: fixture.rows[0].data_as_of,
+    latest_evaluated_at: fixture.rows[0].evaluated_at,
+    candidate_count: sourceRows.length,
+    scope_rows: sourceRows,
+    ...overrides,
+  };
 }
 
 describe('GET /api/opportunities canonical decision contract', () => {
@@ -197,5 +236,94 @@ describe('GET /api/opportunities canonical decision contract', () => {
     expect(secondBody.items.map((item: { winner_id: string }) => item.winner_id)).toEqual([
       fixture.expected.ordered_winner_ids[1],
     ]);
+  });
+});
+
+describe('GET /api/opportunities/catalog request identity discovery', () => {
+  test('requires bearer auth and performs no query when unauthenticated', async () => {
+    const response = await router.request(catalogUrl());
+    expect(response.status).toBe(401);
+    expect(queryText).toBe('');
+  });
+
+  test('returns exact grouped identities and the canonical scope fingerprint latest-first', async () => {
+    const first = catalogRow();
+    const second = catalogRow({
+      source_snapshot_id: 'firm-score-corrected-economics-v1:older',
+      source_snapshot_hash: 'b'.repeat(64),
+      catalog_as_of: '2026-09-13T20:00:00.000Z',
+      latest_available_at: '2026-09-13T01:01:00Z',
+      latest_data_as_of: '2026-09-12T00:00:00Z',
+      latest_evaluated_at: '2026-09-13T01:00:00Z',
+    });
+    catalogRows = [second, first];
+
+    const response = await router.request(catalogUrl(), { headers: auth });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({
+      contract_version: 'opportunity-contract/v1',
+      ranking_policy_version: 'net-received-cash/v1',
+      strategy_scope_version: 'published-strategy-session-sizing/v1',
+      availability: { healthy: true, status: 'available', identity_count: 2 },
+    });
+    expect(body.options.map((option: { snapshot_id: string }) => option.snapshot_id)).toEqual([
+      fixture.request.snapshot_id,
+      'firm-score-corrected-economics-v1:older',
+    ]);
+    expect(body.options[0]).toMatchObject({
+      firm: fixture.request.firm,
+      product: fixture.request.product,
+      plan: fixture.request.plan,
+      account_size: fixture.request.account_size,
+      stage: fixture.request.stage,
+      horizon_days: fixture.request.horizon_days,
+      currency: fixture.request.currency,
+      snapshot_hash: fixture.request.snapshot_hash,
+      model_version: fixture.request.model_version,
+      candidate_count: fixture.rows.length,
+    });
+    expect(body.options[0].strategy_scope_fingerprint).toBe(
+      computeStrategyScopeFingerprint(fixture.rows),
+    );
+    expect(beginMode).toBe('read only isolation level repeatable read');
+  });
+
+  test('uses a mode-scoped run join and only read SQL', async () => {
+    catalogRows = [catalogRow()];
+    const response = await router.request(catalogUrl(), { headers: auth });
+    expect(response.status).toBe(200);
+    expect(queryText).toContain('FROM winner_economic_evaluations wee');
+    expect(queryText).toContain('JOIN economic_active_model_epoch eme ON eme.id = wee.epoch_id');
+    expect(queryText).toContain('JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode');
+    expect(queryText).toContain("DATE_TRUNC('milliseconds', CURRENT_TIMESTAMP)");
+    expect(queryText).toContain('wee.available_at <= cutoff.as_of');
+    expect(queryText).toContain('GROUP BY firm, product, plan');
+    expect(queryText).toContain('ORDER BY latest_available_at DESC');
+    expect(queryText).not.toMatch(/\b(?:INSERT|UPDATE|DELETE|TRUNCATE)\b/i);
+    expect(queryText).not.toContain('winner_firm_scores');
+    expect(queryText).not.toContain('live_strategies');
+    expect(queryText).not.toContain('prop_farm_accounts');
+  });
+
+  test('returns an explicit unavailable state rather than a healthy empty pool', async () => {
+    catalogRows = [];
+    const response = await router.request(catalogUrl(), { headers: auth });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      availability: { healthy: false, status: 'no_available_identities', identity_count: 0 },
+      options: [],
+    });
+  });
+
+  test('fails closed instead of advertising malformed or incomplete identities', async () => {
+    catalogRows = [catalogRow({ candidate_count: fixture.rows.length + 1 })];
+    let response = await router.request(catalogUrl(), { headers: auth });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: 'opportunity_catalog_unavailable' });
+
+    catalogRows = [catalogRow({ source_snapshot_hash: 'not-a-sha256' })];
+    response = await router.request(catalogUrl(), { headers: auth });
+    expect(response.status).toBe(503);
   });
 });
