@@ -1480,7 +1480,9 @@ router.get('/api/winners/:id/decision-brief', async (c) => {
                   FROM discovery_evidence_publications p
                  WHERE p.publication_id::text = COALESCE(${requestedPublicationId}, (SELECT latest.publication_id::text FROM discovery_evidence_publications latest ORDER BY latest.published_at DESC, latest.publication_id DESC LIMIT 1))
                    AND ((p.payload->'items') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
+                    OR (p.payload->'items') @> jsonb_build_array(jsonb_build_object('candidate_id', winners.id::text))
                     OR (p.payload->'candidates') @> jsonb_build_array(jsonb_build_object('winner_id', winners.id::text))
+                    OR (p.payload->'candidates') @> jsonb_build_array(jsonb_build_object('candidate_id', winners.id::text))
                    )
                  ORDER BY p.published_at DESC, p.publication_id DESC
                  LIMIT 1) AS discovery_publication

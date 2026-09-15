@@ -167,8 +167,8 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
     const strategy = candidate.strategy as Record<string, unknown> | undefined;
     if (!strategy || typeof strategy.instrument !== 'string' || !strategy.instrument
       || typeof strategy.session !== 'string' || !strategy.session) return 'strategy_identity_missing';
-    const recent = candidate.research.recent;
-    const forward = candidate.research.forward;
+    const recent = candidate.research.recent as Record<string, unknown> | undefined;
+    const forward = candidate.research.forward as Record<string, unknown> | undefined;
     if (!recent || typeof recent !== 'object' || Array.isArray(recent) || !forward || typeof forward !== 'object' || Array.isArray(forward)) return 'research_evidence_missing';
     for (const value of [recent.net_profit, recent.max_drawdown, recent.trades, forward.pass_probability_5_sessions, forward.failure_probability]) {
       if (value !== null && value !== undefined && numberOrNull(value) === null) return 'invalid_research_metric';

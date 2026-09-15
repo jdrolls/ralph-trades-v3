@@ -21,10 +21,15 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
     trades = backtester.run(data, signals, tp_ticks=100, sl_ticks=100)
     params = {'tp_ticks': 100, 'sl_ticks': 100, 'contract_size': 1}
     replay = {'trades': trades, 'data_end_timestamp': data.index[-1],
+        'market_session_days': {'cme_futures': []},
         'dataset_provenance': {'dataset_hash': 'fixture', 'start': data.index[0].isoformat()},
         'backtest_execution_contract': backtester.execution_assumptions,
         'equity_path_contract': backtester.equity_path_contract,
         'strategy_contracts': 1., 'parameters': params}
+    from src.core.apex_evaluation_product import purchased_apex_50k_contracts
+    from src.utils.trading_calendar import trading_session_ordinals
+    calendar = purchased_apex_50k_contracts(1, platform='tradovate')[0].session_calendar_id
+    replay['market_session_days'] = {calendar: sorted(set(map(int, trading_session_ordinals(data.index, calendar))))}
     monkeypatch.setattr(capture, 'score_winner_all_firms_batched', lambda *a, **k: {'__backtest__': replay})
     result = capture.replay_candidate({'winner_id': 'fixture', 'run_id': 'fixture-run',
         'strategy_type_id': 'orb', 'instrument_id': 'NQ', 'parameters': params, 'winner_mode': 'eval'})

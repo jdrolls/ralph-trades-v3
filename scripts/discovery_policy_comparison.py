@@ -59,10 +59,11 @@ def _rows(rows: Iterable[dict[str, Any]], label: str) -> list[dict[str, Any]]:
         outcome_end = _time(outcome.get("outcome_end"), f"{ident}.outcome_end")
         if outcome_end < decision_at:
             raise ValueError(f"{ident} outcome ends before decision")
+        numeric_keys = FEATURE_KEYS - ({'strength_score'} if features['strength_score'] is None else set())
         if any(isinstance(features[key], (bool, str)) or not isinstance(features[key], (int, float))
-               for key in FEATURE_KEYS):
+               for key in numeric_keys):
             raise ValueError(f"{ident} has nonnumeric feature")
-        numeric = [float(features[key]) for key in FEATURE_KEYS]
+        numeric = [float(features[key]) for key in numeric_keys]
         if any(value != value or value in (float("inf"), float("-inf")) for value in numeric):
             raise ValueError(f"{ident} has nonfinite feature")
         for key in ("prior_pass5_probability", "total_pass_rate", "failure_upper_bound"):
@@ -83,7 +84,8 @@ def _rows(rows: Iterable[dict[str, Any]], label: str) -> list[dict[str, Any]]:
 
 def _qualifies(row: dict[str, Any], thresholds: dict[str, float]) -> bool:
     f = row["features"]
-    return (float(f["trades"]) >= thresholds["min_trades"]
+    return (f['strength_score'] is not None
+            and float(f["trades"]) >= thresholds["min_trades"]
             and float(f["failure_upper_bound"]) <= thresholds["max_failure_upper_bound"]
             and float(f["max_drawdown"]) <= thresholds["max_drawdown"]
             and float(f["nonoverlap_blocks"]) >= thresholds["min_blocks"]

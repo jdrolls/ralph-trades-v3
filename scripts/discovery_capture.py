@@ -36,7 +36,10 @@ def digest(value):
 
 def discovery_inventory_query():
     # Retain the canonical mode-filtered inventory and add discovery-time identity.
-    return inventory_query().replace(
+    query = inventory_query()
+    if 'w.strategy_type_id, w.instrument_id, w.parameters,' not in query or 'r.parameters AS run_parameters' not in query:
+        raise ValueError('canonical inventory no longer exposes required discovery identity')
+    return query.replace(
         'w.strategy_type_id, w.instrument_id, w.parameters,',
         'w.name AS winner_name, w.created_at AS discovered_at, '
         'r.run_timestamp, r.backtest_end, '
@@ -85,6 +88,12 @@ def replay_candidate(winner):
     # Start the research clock on market sessions, including sessions with no trades.
     decisions = [day.toordinal() for day in get_trading_days(
         date.fromordinal(max(first_day, end_day - 364)), date.fromordinal(end_day))]
+    observed = replay.get('market_session_days', {}).get(config.session_calendar_id)
+    if not isinstance(observed, list):
+        raise ValueError('backtest is missing market-session coverage evidence')
+    missing = sorted(set(decisions) - set(observed))
+    if missing:
+        raise CandidateExclusion('missing_market_sessions')
     quality = asdict(evaluate_quality(paths, decisions, config, data_end_day=end_day))
     post_discovery = {'status': 'unavailable', 'reason': 'missing_candidate_availability_or_parameter_identity'}
     if (winner.get('discovered_at') and winner.get('backtest_end')
@@ -123,6 +132,9 @@ def replay_candidate(winner):
         'sizing': sizing, 'session': 'GLOBEX', 'rule_version': EVALUATION_RULE_VERSION,
         'data_start': replay['dataset_provenance']['start'], 'data_end': cutoff,
         'fully_observed_through_day': end_day,
+        'market_session_coverage': {'status': 'no_missing_session_dates',
+            'expected_session_count': len(decisions), 'missing_session_days': missing,
+            'limitation': 'Session-date coverage does not certify every intraday minute.'},
         'source': replay['dataset_provenance'],
         'execution_contract': replay['backtest_execution_contract'],
         'quality': quality, 'post_discovery': post_discovery,

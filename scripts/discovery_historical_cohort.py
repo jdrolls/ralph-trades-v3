@@ -134,7 +134,8 @@ def main() -> int:
         if not log.exists():
             raise SystemExit(f"source evidence log is missing: {log}")
         lines = _evidence_lines(log, cutoff, args.source_log_timezone)
-        source.append({"path": str(log), "sha256": _sha256(log), "evidence_lines": lines[:200]})
+        source.append({"path": str(log), "sha256": _sha256(log), "evidence_lines": lines,
+                       "evidence_line_count": len(lines), "truncated": False})
     manifest = {
         "schema": "historical-discovery-cohort/v1",
         "known_at": cutoff.astimezone(timezone.utc).isoformat(),

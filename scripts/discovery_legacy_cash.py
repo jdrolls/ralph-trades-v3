@@ -33,7 +33,7 @@ def prior_legacy_cash_baseline(prior_paths, evaluation_config, decision_session_
                             eval_max_contracts=evaluation_config.pa_max_contracts)
     dates = np.asarray([path.session_day for path in paths], dtype=np.int64)
     candidate_dates = np.unique(dates)
-    candidate_dates = candidate_dates[candidate_dates >= decision_session_day - 364]
+    candidate_dates = candidate_dates[candidate_dates >= decision_session_day - 1 - 364]
     starts, _censored, complete_mask = _bounded_start_indices(
         dates, candidate_dates, decision_session_day - 1, 90)
     eligible = [int(start) for start, complete in zip(starts, complete_mask) if complete]

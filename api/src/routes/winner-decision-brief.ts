@@ -92,7 +92,7 @@ export function buildDiscoveryDecisionEvidence(publicationValue: unknown, winner
   const payload = wrapper.payload && typeof wrapper.payload === 'object' && !Array.isArray(wrapper.payload) ? wrapper.payload as Record<string, unknown> : wrapper;
   const publicationId = typeof wrapper.publication_id === 'string' ? wrapper.publication_id : typeof payload.publication_id === 'string' ? payload.publication_id : null;
   const candidates = Array.isArray(payload.items) ? payload.items : Array.isArray(payload.candidates) ? payload.candidates : [];
-  const candidate = candidates.find((entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && (entry as Record<string, unknown>).winner_id === winnerId) as Record<string, unknown> | undefined;
+  const candidate = candidates.find((entry) => entry && typeof entry === 'object' && !Array.isArray(entry) && ((entry as Record<string, unknown>).winner_id ?? (entry as Record<string, unknown>).candidate_id) === winnerId) as Record<string, unknown> | undefined;
   if (!publicationId || !candidate) return null;
   const publication = payload as DiscoveryPublication;
   const validationError = validateDiscoveryPublication(publication, publicationId);

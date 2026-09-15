@@ -8,6 +8,7 @@ market data is admitted only to outcome replay. No database writes occur.
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import asdict
 from datetime import date, timedelta
 import hashlib
@@ -28,13 +29,15 @@ from src.core.firm_configs import scale_trades_for_contract_size
 from src.core.pa_lifecycle import TradePath
 from src.core.performance_evidence import proxy_score
 from src.strategies import get_strategy
+from src.data.loader import resample_to_timeframe
 from src.utils.trading_calendar import get_trading_days, trading_session_ordinals
 from discovery_policy_comparison import compare
+from discovery_legacy_cash import prior_legacy_cash_baseline
 
 HISTORICAL_REVISION = 'b7c2c553188810d4d8431389a450cbb4c5e78594'
 CALIBRATION_DAY = date(2026, 4, 20)
 HOLDOUT_DAY = date(2026, 7, 1)
-STABLE_STRATEGIES = {'bb_fade', 'bb_squeeze', 'donchian', 'grid_scalp', 'keltner',
+STABLE_STRATEGIES = {'bb_fade', 'bb_squeeze', 'donchian', 'grid_scalp', 'keltner', 'trend_mtf',
     'micro_scalp', 'mr', 'orb', 'rsi_bounce', 'stoch_pop', 'trend', 'va', 'vwap_bands'}
 
 
@@ -83,7 +86,7 @@ def candidate_universe(manifest, limit):
     for strategy in {row['strategy_type_id'] for row in selected}:
         path = f'engine/src/strategies/{strategy}.py'
         previous = subprocess.check_output(['git', 'show', f'{HISTORICAL_REVISION}:{path}'], cwd=ROOT)
-        if previous != (ROOT / path).read_bytes():
+        if ast.dump(ast.parse(previous)) != ast.dump(ast.parse((ROOT / path).read_bytes())):
             raise ValueError(f'strategy changed since historical decision: {strategy}')
     return selected, excluded
 
@@ -94,9 +97,11 @@ def replay(row, frame, *, trade_start=None):
     size = float(params.pop('contract_size', 1))
     config, _ = purchased_apex_50k_contracts(size, platform='tradovate')
     strategy = get_strategy(row['strategy_type_id'])
-    if len(strategy.required_timeframes) > 1 or params.get('base_timeframe', '1m') != '1m':
+    if params.get('base_timeframe', '1m') != '1m':
         raise ValueError('unsupported_timeframe')
-    signals = strategy.generate_signals(frame, params)
+    inputs = {timeframe: frame if timeframe == '1m' else resample_to_timeframe(frame, timeframe)
+              for timeframe in strategy.required_timeframes}
+    signals = strategy.generate_signals(inputs if len(inputs) > 1 else frame, params)
     if trade_start is not None:
         # Indicators may use past warmup, but outcome accounts start flat at
         # the declared decision instant, never with a pre-decision position.
@@ -152,7 +157,7 @@ def prior_features(row, frame, decision):
     return {'prior_pass5_probability': five.lower_bound,
         'total_pass_rate': quality.pass_count / total,
         'failure_upper_bound': (quality.failure_count + quality.censored_count) / total,
-        'strength_score': proxy_score(net, drawdown, len(recent)) or 0.0,
+        'strength_score': proxy_score(net, drawdown, len(recent)),
         'net_drawdown': net / max(drawdown, 1.0), 'recent_net': net,
         'trades': len(recent), 'max_drawdown': drawdown,
         'nonoverlap_blocks': quality.nonoverlapping_block_count}, asdict(quality)
@@ -184,6 +189,11 @@ def outcome(row, known_frame, future_frame, decision):
 
 def run(args):
     manifest = json.loads(args.manifest.read_text())
+    winner_cohort = None
+    if args.winner_cohort:
+        winner_cohort = json.loads(args.winner_cohort.read_text())
+        available = {str(row['run_id']): row for row in winner_cohort['winners']}
+        manifest = dict(manifest, runs=[row for row in manifest['runs'] if row['id'] in available])
     candidates, exclusions = candidate_universe(manifest, args.limit)
     archive = Path(manifest['archive_root']) / 'data/nt_exports/cache'
     frames = {}
@@ -199,11 +209,21 @@ def run(args):
         for block, decision in [('calibration', CALIBRATION_DAY), ('holdout', HOLDOUT_DAY)]:
             try:
                 features, evidence = prior_features(row, frames[symbol][block], decision)
+                # The old policy uses historical backtest cash, not strictly
+                # post-discovery cash. Still clip every bar before decision.
+                prior = frames[symbol][block].loc[frames[symbol][block].index < pd.Timestamp(decision, tz='UTC')]
+                try:
+                    cash_paths, cash_config = replay(row, prior,
+                        trade_start=pd.Timestamp(decision - timedelta(days=365), tz='UTC'))
+                    legacy = prior_legacy_cash_baseline(cash_paths, cash_config,
+                        decision.toordinal(), symbol, float(row['parameters'].get('contract_size', 1)))
+                except ValueError as exc:
+                    legacy = {'status': 'unavailable', 'reason': str(exc)}
                 result = outcome(row, frames[symbol][block], frames[symbol]['outcomes'], decision)
                 rows.append({'id': row['id'], 'decision_at': pd.Timestamp(decision, tz='UTC').isoformat(),
                     'diversity_key': f"{row['strategy_type_id']}:{symbol}:{row['parameters'].get('session', 'GLOBEX')}",
                     'features_known_at_decision': features, 'outcome': result, 'block': block,
-                    'prior_evidence': evidence})
+                    'prior_evidence': evidence, 'legacy_cash': legacy})
             except ValueError as exc:
                 failures.append({'id': row['id'], 'block': block, 'reason': str(exc)})
         checkpoint = {'rows': rows, 'exclusions': failures}
@@ -214,7 +234,15 @@ def run(args):
     report = compare(calibration, holdout) if calibration and holdout else {'status': 'insufficient_observations'}
     report.update({'contract_version': 'discovery-historical-experiment/v2',
         'manifest_hash': file_hash(args.manifest), 'historical_strategy_revision': HISTORICAL_REVISION,
-        'rule_version': EVALUATION_RULE_VERSION, 'rule_known_before': '2026-04-20',
+        'candidate_cohort_hash': file_hash(args.winner_cohort) if args.winner_cohort else None,
+        'candidate_scope': 'original_discovery_filters_passed' if winner_cohort else 'all_archived_runs_diagnostic_only',
+        'input_hashes': {symbol: {'calibration': file_hash(archive / f'{symbol}_stitched.parquet'),
+            'holdout': file_hash(args.sources / f'1930-{symbol}-known-july.parquet'),
+            'outcomes': file_hash(args.sources / f'1930-{symbol}-experiment.parquet')} for symbol in frames},
+        'rule_version': EVALUATION_RULE_VERSION,
+        'rule_availability': {'status': 'requires_independent_numeric_contract_review',
+            'historical_source_revision': HISTORICAL_REVISION,
+            'current_replay_model': 'corrected_intraday_paths_and_causal_HTF_resampling'},
         'candidate_count': len(candidates), 'population_exclusions': exclusions,
         'replay_exclusions': failures, 'rows': rows,
         'validation_status': 'requires_independent_evidence_and_policy_review',
@@ -226,6 +254,7 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path, required=True)
+    parser.add_argument('--winner-cohort', type=Path)
     parser.add_argument('--sources', type=Path, default=Path('/tmp'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--limit', type=int, default=50)
