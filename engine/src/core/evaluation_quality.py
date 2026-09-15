@@ -7,7 +7,7 @@ import math
 from typing import Sequence
 
 from src.core.pa_lifecycle import TradePath
-from src.core.pa_lifecycle import _validate_trade_paths
+from src.core.evaluation_lifecycle import _validate_trade_paths
 from src.utils.trading_calendar import count_trading_days
 
 
@@ -52,8 +52,11 @@ def _validate_config(config) -> None:
         raise ValueError("drawdown_type must be intraday or eod")
     for name in ("account_size", "trailing_drawdown", "profit_target"):
         value = getattr(config, name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError(f"evaluation config {name} must be finite numeric")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"evaluation config {name} must be positive finite numeric")
+    daily_loss_limit = getattr(config, "daily_loss_limit", 0)
+    if isinstance(daily_loss_limit, bool) or not isinstance(daily_loss_limit, (int, float)) or not math.isfinite(daily_loss_limit) or daily_loss_limit < 0:
+        raise ValueError("daily loss limit must be finite nonnegative numeric")
 
 
 def _replay_start(rows: Sequence[TradePath], start: int, config, decision_day: int,
@@ -129,7 +132,7 @@ def evaluate_quality(
     failure or success.  Decision days are never inferred from first trades.
     """
     _validate_config(config)
-    if horizon_days <= 0 or data_end_day < 1:
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (horizon_days, data_end_day)) or horizon_days <= 0 or not 1 <= data_end_day <= date.max.toordinal():
         raise ValueError("horizon_days and data_end_day must be positive")
     rows = tuple(trade_paths)
     _validate_trade_paths(rows)
@@ -138,6 +141,8 @@ def evaluate_quality(
     starts = tuple(int(day) for day in decision_session_ordinals)
     if any(day < 1 or day > data_end_day for day in starts):
         raise ValueError("decision session ordinals must be positive")
+    if not starts:
+        raise ValueError("at least one observed decision session is required")
     if len(set(starts)) != len(starts):
         raise ValueError("decision session ordinals must be unique")
     results = []
@@ -155,7 +160,7 @@ def evaluate_quality(
     deadline_results = []
     total = len(results)
     for deadline in deadlines:
-        if deadline <= 0:
+        if isinstance(deadline, bool) or not isinstance(deadline, int) or deadline <= 0:
             raise ValueError("deadlines must be positive")
         passed = sum(item.status == "passed" and item.pass_duration_trading_sessions is not None
                      and item.pass_duration_trading_sessions <= deadline for item in results)

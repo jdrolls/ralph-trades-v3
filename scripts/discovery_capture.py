@@ -35,7 +35,6 @@ def digest(value):
 
 
 def replay_candidate(winner):
-    import numpy as np
     import pandas as pd
     try:
         sizing = float(winner['parameters'].get('contract_size', 1))
@@ -60,11 +59,17 @@ def replay_candidate(winner):
     if costs is None or not verified:
         raise ValueError('missing verified chronological equity paths/costs')
     days = trading_session_ordinals(frame['CloseTime'], config.session_calendar_id)
+    entry_days = trading_session_ordinals(pd.to_datetime(frame['EntryTime'], utc=True), config.session_calendar_id)
+    if any(int(entry) != int(close) for entry, close in zip(entry_days, days)):
+        raise CandidateExclusion('cross_session_trade_requires_entry_aware_replay')
     paths = tuple(TradePath(int(day), float(frame.iloc[i]['Profit']),
         tuple(float(v) for v in values[offsets[i]:offsets[i+1]]), float(costs[i]))
         for i, day in enumerate(days))
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
-    end_day = int(trading_session_ordinals(pd.DatetimeIndex([cutoff]), config.session_calendar_id)[0])
+    # A bar timestamp does not prove that its session has finished. Use only
+    # preceding sessions for fully observed deadline denominators.
+    cutoff_session = int(trading_session_ordinals(pd.DatetimeIndex([cutoff]), config.session_calendar_id)[0])
+    end_day = cutoff_session - 1
     first_day = int(trading_session_ordinals(pd.DatetimeIndex([
         pd.to_datetime(replay['dataset_provenance']['start'], utc=True)]), config.session_calendar_id)[0])
     # Start the research clock on market sessions, including sessions with no trades.
@@ -85,6 +90,7 @@ def replay_candidate(winner):
         'parameters': replay['parameters'], 'parameter_hash': digest(replay['parameters']),
         'sizing': sizing, 'session': 'GLOBEX', 'rule_version': EVALUATION_RULE_VERSION,
         'data_start': replay['dataset_provenance']['start'], 'data_end': cutoff,
+        'fully_observed_through_day': end_day,
         'source': replay['dataset_provenance'],
         'execution_contract': replay['backtest_execution_contract'],
         'quality': quality,

@@ -1114,8 +1114,8 @@ def main():
                   f"pnl=${r.get('net_profit', 0):.0f}")
 
             # Degradation check
-            ratio = fresh / old if old > 0 else 1.0
-            if ratio < DEGRADATION_RATIO_ALERT:
+            ratio = fresh / old if fresh is not None and old > 0 else None
+            if ratio is not None and ratio < DEGRADATION_RATIO_ALERT:
                 degraded.append({**r, "ratio": ratio})
                 print(f"  ⚠ DEGRADED: fresh/original={ratio*100:.0f}%")
 
