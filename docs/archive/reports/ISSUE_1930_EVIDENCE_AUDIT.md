@@ -52,17 +52,18 @@ receipt timestamps or historical versions. No dataset/provenance tables exist
 in the production public schema; relevant table names are `runs`,
 `run_trade_artifacts`, and `evidence_velocity_rollback_manifests`.
 
-## Release gate
+## Release gate — under reassessment
 
-A defensible historical holdout is blocked because the 423 eligible production
-runs have no persisted dataset hash or provenance, while the recovered 231-row
-artifact has content hashes but no historical source-availability timestamps.
-Do not populate missing fields from today's files or treat `created_at` as data
-availability. The gate can be recovered by restoring an independently retained
-run artifact that includes source receipt/availability time, or by beginning a
-new versioned discovery cohort that persists an immutable dataset manifest and
-candidate availability timestamp before selection. Only then can calibration
-and holdout periods be separated without look-ahead.
+The earlier conclusion that historical evidence could not be recovered was
+premature: this audit initially missed the local Jarvis source tree and its
+73 GB engine-data backup. The missing production provenance fields above remain
+confirmed, but they do not establish that a historical experiment is impossible.
+
+Historical source availability, candidate availability, and rule availability
+must still be established for each decision date. Filesystem modification times
+alone are not immutable receipt records. Corrected equity paths can be recomputed
+from suitable archived inputs; absence of stored corrected paths does not itself
+rule out reconstruction. No historical holdout has yet been validated.
 
 ## Reproduction and archive search
 
@@ -128,10 +129,25 @@ manifests. The money-path manifests describe database backup files and do not
 provide research dataset receipt history. This documents the checked locations
 without claiming an unmounted or off-host backup cannot exist.
 
-The documented Syncthing backup endpoint was also checked read-only with
-`ssh -o BatchMode=yes -o ConnectTimeout=5 jarvis`; it timed out before a host
-could be authenticated or inspected. Local `/home/jdrolls/live/ralph-trades-v3`
-contains no `.stversions` directory and no local historical NT dataset copy.
-Consequently, Jarvis remains an unverified recovery lead rather than evidence
-that the required historical source is available. No retry or write operation
-was performed.
+## Correction: Jarvis archives recovered
+
+The execution host is Jarvis. An earlier SSH timeout to `jarvis` did not establish
+that its archives were inaccessible. The previous statement that the local tree
+contained no historical NT dataset copy was incorrect: the data is under
+`/home/jdrolls/live/ralph-trades-v3/engine/data`.
+
+Direct inspection also found the 73 GB backup at
+`/media/backups/server-first/ralph-trades-engine/data`. The adjacent
+`BACKUP_SCOPE.md`, dated 2026-09-05, identifies it as a protection copy of the
+Jarvis engine tree. It includes `daily_bars`, `nt_exports`, and `results`.
+The archive's NT manifest is version 1.1, generated 2026-01-29. Inspected MNQ and
+NQ stitched parquet snapshots cover 2023-12-07 through 2026-04-17 and have
+filesystem modification dates of 2026-04-18. Those timestamps are recovery leads,
+not proof of decision-time receipt.
+
+A production comparison found 135 of 423 currently eligible rows with
+`backtest_end <= 2026-04-17` and `created_at <= 2026-04-18`. This is a possible
+reconstruction cohort, not a validated historical candidate universe: historical
+edge-validation availability and survivorship must also be checked. Source
+identity, backup provenance, and feasible decision/holdout dates remain under
+investigation. The broad archive-absence conclusion is withdrawn.
