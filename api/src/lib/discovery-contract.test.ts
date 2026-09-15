@@ -1,0 +1,123 @@
+import { describe, expect, test } from 'bun:test';
+import { buildDiscoveryResponse, rankDiscoveryCandidates, validateDiscoveryPublication } from './discovery-contract';
+
+const policy = { version: 'fast-pass-recent-strength-risk/v1', validation_status: 'validated', validation_report_hash: 'b'.repeat(64), thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
+
+const candidate = (id: string, strength: number | null, pass: number | null, diversity_key = id) => ({
+  candidate_id: id, diversity_key, strategy: { instrument: "NQ", session: "GLOBEX" }, product: { goal: "evaluation", product: "evaluation" },
+  research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', strength, net_profit: strength === null ? null : strength, max_drawdown: 10, trades: 20 }, forward: { status: 'measured', total_pass_probability: 0.8, pass_probability_5_sessions: pass, failure_probability: 0.1, blocks: 1 } },
+  execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null },
+});
+
+describe('fee-independent discovery contract', () => {
+  test('ranks deadline probability after recent strength gates and keeps execution separate', () => {
+    const ranked = rankDiscoveryCandidates({ policy, items: [candidate('slow', 80, 0.9), candidate('fast', 90, 0.5)] });
+    expect(ranked.map((row) => row.candidate_id)).toEqual(['slow', 'fast']);
+    expect(ranked[0].reasons).toEqual(['costs_unknown_until_supplied', 'eval_pass_probability_included', 'execution_readiness_separate', 'recent_strength_included']);
+  });
+
+  test('does not pad a shortlist and collapses duplicate diversity keys', () => {
+    const ranked = rankDiscoveryCandidates({ policy, items: [candidate('a', 10, 0.5, 'orb:NQ'), candidate('b', 9, 0.9, 'orb:NQ')] });
+    expect(ranked).toHaveLength(1);
+  });
+
+  test('pinned publication gives stable pagination and keeps missing costs unknown', () => {
+    const publication = { publication_id: 'pub-1', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'x', revision: 'r' }, policy, items: [candidate('a', 1, 0.1)] };
+    const first = buildDiscoveryResponse(publication, 'pub-1', 1, 0);
+    const second = buildDiscoveryResponse(publication, 'pub-1', 1, 0);
+    expect(first.pagination.result_set_hash).toBe(second.pagination.result_set_hash);
+    expect(first.items[0].economic).toEqual({ status: 'unknown', costs: null });
+    expect(first.policy.validation_status).toBe('validated');
+  });
+
+  test('unvalidated policy cannot produce a recommendation even when candidate claims eligibility', () => {
+    const ranked = rankDiscoveryCandidates({ policy: { ...policy, validation_status: 'requires_historical_validation' }, items: [candidate('a', 5, 0.9)] });
+    expect(ranked).toEqual([]);
+  });
+});
+
+
+test('rejects numeric strings and missing filter identity', () => {
+  const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy: { ...policy, thresholds: { ...policy.thresholds, min_recent_trades: '10' } }, population: { candidate_count: 1 }, items: [candidate('a', 80, 0.8)] };
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('invalid_threshold_min_recent_trades');
+  const valid = { ...p, policy };
+  const noStrategy = { ...valid, items: [{ ...valid.items[0], strategy: undefined }] };
+  expect(validateDiscoveryPublication(noStrategy, 'pub')).toBe('strategy_identity_missing');
+});
+
+test('research results remain bounded and pageable without recommendations', () => {
+  const p = { policy: { ...policy, validation_status: 'requires_historical_validation' }, items: [candidate('a', 80, 0.8), candidate('b', 70, 0.7)] };
+  const first = buildDiscoveryResponse(p, 'pub', 1, 0);
+  const second = buildDiscoveryResponse(p, 'pub', 1, 1);
+  expect(first.items).toEqual([]);
+  expect(first.research_only.map(x => x.candidate_id)).toEqual(['a']);
+  expect(second.research_only.map(x => x.candidate_id)).toEqual(['b']);
+  expect(first.research_pagination.total).toBe(2);
+});
+
+
+test('rejects invalid source hashes and unreconciled publication populations', () => {
+  const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'bad', revision: 'r' }, policy, population: { candidate_count: 1 }, items: [candidate('a', 80, 0.8)] };
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('incomplete_source_identity');
+  expect(validateDiscoveryPublication({ ...p, source: { ...p.source, snapshot_hash: 'a'.repeat(64) }, population: { candidate_count: 2 } }, 'pub')).toBe('population_count_mismatch');
+});
+
+
+test('offers deterministic diverse reliability and lower-drawdown alternatives', () => {
+  const fast = candidate('fast', 80, 0.9);
+  const reliability = candidate('reliable', 60, 0.6);
+  const risk = candidate('risk', 30, 0.4);
+  const other = candidate('other', 70, 0.8);
+  Object.assign(reliability.research.forward, { total_pass_probability: 0.99 });
+  Object.assign(fast.research.forward, { total_pass_probability: 0.91 });
+  risk.research.recent.max_drawdown = 2;
+  const ranked = rankDiscoveryCandidates({ policy: { ...policy, shortlist_style: 'speed_with_tradeoff_alternatives' }, items: [other, risk, fast, reliability] });
+  expect(ranked.map(row => row.candidate_id)).toEqual(['fast', 'reliable', 'risk', 'other']);
+  expect(ranked.map(row => row.perspective)).toEqual(['fast_pass', 'reliability', 'lower_drawdown', 'additional_fast_pass']);
+});
+
+test('high cash and execution proof cannot rescue recent losses or stale positive evidence', () => {
+  const losing = candidate('losing', 0, 0.9);
+  losing.research.recent.net_profit = -1272.881;
+  losing.research.recent.max_drawdown = 2141.2437;
+  losing.research.recent.trades = 19;
+  losing.research.recent.status = 'observed_nonpositive';
+  losing.execution.status = 'ready';
+  Object.assign(losing.economic, { net_cash_mean: 1541.684211 });
+  const stale = candidate('stale', 99, 0.99);
+  stale.research.source_age_days = 30;
+  const thin = candidate('thin', 90, 0.95);
+  thin.research.recent.trades = 2;
+  const positive = candidate('positive', 50, 0.5);
+  expect(rankDiscoveryCandidates({ policy, items: [losing, stale, thin, positive] }).map(row => row.candidate_id)).toEqual(['positive']);
+});
+
+test('rejects inconsistent exclusion accounting and fractional sample counts', () => {
+  const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy, population: { candidate_count: 1, inventory_count: 2, excluded_count: 1, exclusions: [] }, items: [candidate('a', 80, 0.8)] };
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('population_reconciliation_failed');
+  p.population.exclusions.push({ reason: 'unavailable' } as never);
+  expect(validateDiscoveryPublication(p, 'pub')).toBeNull();
+  p.items[0].research.forward.blocks = 1.5;
+  expect(validateDiscoveryPublication(p, 'pub')).toBe('invalid_sample_count');
+});
+
+test('zero observed total passes cannot receive an evaluation endorsement', () => {
+  const noPass = candidate('no-pass', 90, 0);
+  noPass.research.forward.total_pass_probability = 0;
+  expect(rankDiscoveryCandidates({ policy, items: [noPass] })).toEqual([]);
+});
+
+
+test('validated policies require a report hash at both validation and ranking boundaries', () => {
+  const publication = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy, population: { candidate_count: 1 }, items: [candidate('a', 80, 0.8)] };
+  for (const validation_report_hash of [undefined, null, '', 'not-a-hash', 'b'.repeat(63), 42]) {
+    const invalid = { ...publication, policy: { ...policy, validation_report_hash } };
+    expect(validateDiscoveryPublication(invalid, 'pub')).toBe('validation_report_hash_missing_or_invalid');
+    expect(rankDiscoveryCandidates(invalid)).toEqual([]);
+  }
+  expect(validateDiscoveryPublication(publication, 'pub')).toBeNull();
+  expect(rankDiscoveryCandidates(publication)).toHaveLength(1);
+  const researchOnly = { ...publication, policy: { ...policy, validation_status: 'requires_historical_validation', validation_report_hash: null } };
+  expect(validateDiscoveryPublication(researchOnly, 'pub')).toBeNull();
+  expect(rankDiscoveryCandidates(researchOnly)).toEqual([]);
+});

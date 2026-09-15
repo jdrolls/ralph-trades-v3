@@ -1,0 +1,349 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ralph.rhds.dev/contracts/discovery-evidence-v1.json",
+  "title": "Ralph fee-independent discovery evidence publication",
+  "type": "object",
+  "required": [
+    "contract_version",
+    "publication_id",
+    "as_of",
+    "source",
+    "policy",
+    "population",
+    "items"
+  ],
+  "properties": {
+    "contract_version": {
+      "const": "discovery-evidence/v1"
+    },
+    "publication_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "as_of": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "snapshot_id",
+        "snapshot_hash",
+        "revision"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "snapshot_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "available_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": true
+    },
+    "policy": {
+      "type": "object",
+      "required": [
+        "version",
+        "validation_status",
+        "thresholds"
+      ],
+      "properties": {
+        "version": {
+          "const": "fast-pass-recent-strength-risk/v1"
+        },
+        "validation_status": {
+          "enum": [
+            "validated",
+            "requires_historical_validation"
+          ]
+        },
+        "thresholds": {
+          "type": "object",
+          "required": [
+            "min_recent_trades",
+            "max_source_age_days",
+            "max_failure_probability",
+            "max_drawdown",
+            "min_blocks"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          },
+          "properties": {
+            "min_recent_trades": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_source_age_days": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max_failure_probability": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "max_drawdown": {
+              "type": "number",
+              "minimum": 0
+            },
+            "min_blocks": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "validation_report_hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "validation_status": {
+                "const": "validated"
+              }
+            },
+            "required": [
+              "validation_status"
+            ]
+          },
+          "then": {
+            "required": [
+              "validation_report_hash"
+            ],
+            "properties": {
+              "validation_report_hash": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "population": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "candidate_count"
+      ],
+      "properties": {
+        "candidate_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inventory_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/candidate"
+      }
+    }
+  },
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "required": [
+        "candidate_id",
+        "research",
+        "product",
+        "execution",
+        "economic",
+        "strategy"
+      ],
+      "properties": {
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "research": {
+          "type": "object",
+          "required": [
+            "recommendation_eligible",
+            "status",
+            "recent",
+            "forward"
+          ],
+          "properties": {
+            "recommendation_eligible": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string",
+              "minLength": 1
+            },
+            "recent": {
+              "type": "object",
+              "properties": {
+                "net_profit": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "max_drawdown": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "trades": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "strength": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "forward": {
+              "type": "object",
+              "properties": {
+                "pass_probability_5_sessions": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "failure_probability": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "total_pass_probability": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "pass_probability_5_sessions_upper": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "failure_probability_lower": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "blocks": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "sample_count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "effective_sample_size": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "total_starts": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "censored_starts": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        "product": {
+          "type": "object"
+        },
+        "execution": {
+          "type": "object"
+        },
+        "economic": {
+          "type": "object"
+        },
+        "strategy": {
+          "type": "object",
+          "required": [
+            "instrument",
+            "session"
+          ],
+          "properties": {
+            "instrument": {
+              "type": "string",
+              "minLength": 1
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

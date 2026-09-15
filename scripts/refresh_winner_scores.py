@@ -216,20 +216,17 @@ def get_instrument_config(symbol: str) -> Optional[dict]:
     )
 
 
-def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: int) -> float:
-    """Compute a 0-100 proxy score from raw metrics.
+from src.core.performance_evidence import proxy_score
 
-    Formula: min(100, (net_profit / max_drawdown) * 20) with thresholds.
-    This is a consistent, interpretable proxy — NOT directly comparable to
-    apex_potential_score (which uses the full Apex phase simulator), but
-    captures the same core signal: does this strategy make more than it loses?
+
+def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: int) -> float:
+    """Preserve the legacy fresh/forward score used by critical-live alerts.
+
+    Recent evidence uses proxy_score directly so insufficient recent samples
+    remain NULL. Do not change the legacy full-window alarm's zero semantics.
     """
-    if total_trades < 10:
-        return 0.0
-    if max_drawdown <= 0:
-        return 100.0 if net_profit > 0 else 0.0
-    ratio = net_profit / max_drawdown
-    return float(max(0.0, min(100.0, ratio * 20)))
+    score = proxy_score(net_profit, max_drawdown, total_trades)
+    return 0.0 if score is None else score
 
 
 def _entry_to_et(ts):
@@ -581,7 +578,7 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
         )
         recent_score = None
         if "error" not in recent:
-            recent_score = compute_proxy_score(
+            recent_score = proxy_score(
                 recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
             )
 
@@ -1126,8 +1123,8 @@ def main():
                   f"pnl=${r.get('net_profit', 0):.0f}")
 
             # Degradation check
-            ratio = fresh / old if old > 0 else 1.0
-            if ratio < DEGRADATION_RATIO_ALERT:
+            ratio = fresh / old if fresh is not None and old > 0 else None
+            if ratio is not None and ratio < DEGRADATION_RATIO_ALERT:
                 degraded.append({**r, "ratio": ratio})
                 print(f"  ⚠ DEGRADED: fresh/original={ratio*100:.0f}%")
 

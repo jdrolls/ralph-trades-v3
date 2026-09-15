@@ -1,0 +1,5652 @@
+{
+  "schema": "discovery-policy-comparison/v1",
+  "calibration_status": "no_qualifying_calibration_cases",
+  "calibration": {
+    "thresholds": {
+      "min_trades": 20,
+      "max_failure_upper_bound": 0.5,
+      "max_drawdown": 1500.0,
+      "min_blocks": 2
+    },
+    "selected_ids": [],
+    "metrics": {
+      "n": 0,
+      "pass5": 0,
+      "pass5_unknown": 0,
+      "failure": 0,
+      "failure_unknown": 0,
+      "expired": 0,
+      "expired_unknown": 0,
+      "pass5_probability_lower": null,
+      "pass5_probability_upper": null,
+      "failure_probability_lower": null,
+      "failure_probability_upper": null,
+      "max_drawdown": null,
+      "outcomes": []
+    }
+  },
+  "holdout": {
+    "selected_ids": [],
+    "metrics": {
+      "n": 0,
+      "pass5": 0,
+      "pass5_unknown": 0,
+      "failure": 0,
+      "failure_unknown": 0,
+      "expired": 0,
+      "expired_unknown": 0,
+      "pass5_probability_lower": null,
+      "pass5_probability_upper": null,
+      "failure_probability_lower": null,
+      "failure_probability_upper": null,
+      "max_drawdown": null,
+      "outcomes": []
+    }
+  },
+  "proposed_top_pick_holdout": {
+    "selected_ids": [],
+    "metrics": {
+      "n": 0,
+      "pass5": 0,
+      "pass5_unknown": 0,
+      "failure": 0,
+      "failure_unknown": 0,
+      "expired": 0,
+      "expired_unknown": 0,
+      "pass5_probability_lower": null,
+      "pass5_probability_upper": null,
+      "failure_probability_lower": null,
+      "failure_probability_upper": null,
+      "max_drawdown": null,
+      "outcomes": []
+    }
+  },
+  "legacy_cash_holdout": {
+    "selected_ids": [
+      "7b63f43c-794d-4419-9ce1-4e0eee567099"
+    ],
+    "metrics": {
+      "n": 1,
+      "pass5": 0,
+      "pass5_unknown": 0,
+      "failure": 1,
+      "failure_unknown": 0,
+      "expired": 0,
+      "expired_unknown": 0,
+      "pass5_probability_lower": 0.0,
+      "pass5_probability_upper": 0.0,
+      "failure_probability_lower": 1.0,
+      "failure_probability_upper": 1.0,
+      "max_drawdown": 2107.2092809981114,
+      "outcomes": [
+        {
+          "id": "7b63f43c-794d-4419-9ce1-4e0eee567099",
+          "pass5": false,
+          "failure": true,
+          "expired": false,
+          "max_drawdown": 2107.2092809981114,
+          "outcome_end": "2026-07-31T00:00:00+00:00",
+          "status": "failed",
+          "deadline_probabilities": [
+            {
+              "deadline_trading_sessions": 3,
+              "observed_count": 1,
+              "passed_count": 0,
+              "censored_count": 0,
+              "lower_bound": 0.0,
+              "upper_bound": 0.0
+            },
+            {
+              "deadline_trading_sessions": 5,
+              "observed_count": 1,
+              "passed_count": 0,
+              "censored_count": 0,
+              "lower_bound": 0.0,
+              "upper_bound": 0.0
+            },
+            {
+              "deadline_trading_sessions": 10,
+              "observed_count": 1,
+              "passed_count": 0,
+              "censored_count": 0,
+              "lower_bound": 0.0,
+              "upper_bound": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    "scope": "prior_cash_ordering_before_execution_certificate_gate",
+    "historical_certificate_state": "unavailable_not_assumed",
+    "fee_scenario": "modeled_evaluation_59_activation_0_not_historical_quote"
+  },
+  "default_fast_holdout": {
+    "thresholds": {
+      "min_trades": 10,
+      "max_failure_upper_bound": 0.5,
+      "max_drawdown": 1500.0,
+      "min_blocks": 1
+    },
+    "selected_ids": [],
+    "metrics": {
+      "n": 0,
+      "pass5": 0,
+      "pass5_unknown": 0,
+      "failure": 0,
+      "failure_unknown": 0,
+      "expired": 0,
+      "expired_unknown": 0,
+      "pass5_probability_lower": null,
+      "pass5_probability_upper": null,
+      "failure_probability_lower": null,
+      "failure_probability_upper": null,
+      "max_drawdown": null,
+      "outcomes": []
+    }
+  },
+  "perspectives": {
+    "fast": {
+      "selected_ids": [],
+      "metrics": {
+        "n": 0,
+        "pass5": 0,
+        "pass5_unknown": 0,
+        "failure": 0,
+        "failure_unknown": 0,
+        "expired": 0,
+        "expired_unknown": 0,
+        "pass5_probability_lower": null,
+        "pass5_probability_upper": null,
+        "failure_probability_lower": null,
+        "failure_probability_upper": null,
+        "max_drawdown": null,
+        "outcomes": []
+      }
+    },
+    "reliability": {
+      "selected_ids": [],
+      "metrics": {
+        "n": 0,
+        "pass5": 0,
+        "pass5_unknown": 0,
+        "failure": 0,
+        "failure_unknown": 0,
+        "expired": 0,
+        "expired_unknown": 0,
+        "pass5_probability_lower": null,
+        "pass5_probability_upper": null,
+        "failure_probability_lower": null,
+        "failure_probability_upper": null,
+        "max_drawdown": null,
+        "outcomes": []
+      }
+    },
+    "risk": {
+      "selected_ids": [],
+      "metrics": {
+        "n": 0,
+        "pass5": 0,
+        "pass5_unknown": 0,
+        "failure": 0,
+        "failure_unknown": 0,
+        "expired": 0,
+        "expired_unknown": 0,
+        "pass5_probability_lower": null,
+        "pass5_probability_upper": null,
+        "failure_probability_lower": null,
+        "failure_probability_upper": null,
+        "max_drawdown": null,
+        "outcomes": []
+      }
+    }
+  },
+  "selection_stability": {
+    "tuned_vs_default_ids": [],
+    "tuned_count": 0,
+    "default_count": 0
+  },
+  "no_qualifying_cases": true,
+  "embargo": "calibration outcome_end + 30 days < first holdout decision_at",
+  "contract_version": "discovery-historical-experiment/v2",
+  "manifest_hash": "166dc8eb3395d8901b577677cc8e1420ffa68ba11fafd034f1d8b2e50903b8b2",
+  "historical_strategy_revision": "b7c2c553188810d4d8431389a450cbb4c5e78594",
+  "candidate_cohort_hash": "2af6d67e0596fc408c54c3f8df1da84ee218448d886a8c27e671b2202844898c",
+  "candidate_scope": "original_discovery_filters_passed",
+  "input_hashes": {
+    "NQ": {
+      "calibration": "65ebdf31a547a60d22e0b10cf113ef1a052cea5b4b7d8ff5498b9d7fc1b1d232",
+      "holdout": "7db79f72f1d4543c14004a23c9ba7e9b0c1ce52224acd175b9a1f8200e5d8e03",
+      "outcomes": "c451b0936271ec6a8dd30a23ba48b61c851cc967e7fdc4ce5910e77354d2b28b"
+    },
+    "MNQ": {
+      "calibration": "baab06852d2e57d7448d285443283ca8227f788bbe42f53e1f4b83b9a782bdd2",
+      "holdout": "c9c371845c85a98eaa33802ce6f8f786fbd4e79c2d2f8a3e4ae8ef3f27c1cec1",
+      "outcomes": "505e79e65bf3a357d32e7aa07233d1583d3517474676b242d22a34c633c3f0db"
+    }
+  },
+  "rule_version": "apex-50k-intraday-tradovate-eval-2026-09-15-v1",
+  "rule_availability": {
+    "status": "requires_independent_numeric_contract_review",
+    "historical_source_revision": "b7c2c553188810d4d8431389a450cbb4c5e78594",
+    "current_replay_model": "corrected_intraday_paths_and_causal_HTF_resampling",
+    "derived_session_flags": "recomputed_from_timestamp_by_canonical_session_close_mask"
+  },
+  "candidate_count": 50,
+  "population_exclusions": {
+    "outside_bounded_instrument_cohort": 1618,
+    "unsupported_timeframe": 88,
+    "bounded_sample_remainder": 11
+  },
+  "replay_exclusions": [
+    {
+      "id": "076b1502-806b-4f5d-84d2-c1ce823d73c3",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "0b1fdec4-50ad-4b8b-b126-3ba848473e1f",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "14f077a6-f1ba-4ccd-b6be-9ac8b03e3828",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "1924d60f-a7bf-424c-9519-9a812db2eacc",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "1c7029ca-a1f6-4352-acb5-e286fa82fed8",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "1e2179af-6d37-4abf-a542-71a8405ea7fc",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "2ae9e679-052b-4b3c-be9b-fff5803561d4",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "3461f95c-e251-424a-a7f1-cba83a30922f",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "3dd8d02c-047e-4e1b-af88-d8256e489701",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "3dfb236b-d7ca-4d8a-bde6-ff887035fb33",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "47028ede-8bfd-44b7-b855-0eff383dd7f1",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "4d848e69-2bf1-4651-92c4-37a95a03c166",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "51997db3-666f-4a6a-bbff-2d8e3b23722f",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "5bd3b5bf-3340-415d-88cf-edb946d1855f",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "66022cf6-2352-4ddb-b85c-31addc19db39",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "6604b986-3d40-4117-b597-0c15ace3fb23",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "70be986d-796c-4190-9834-2fd456e18617",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "7be47424-c594-458d-925f-d39b6fb6254b",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "8412031a-4de9-4547-846e-4f49c23ec559",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "8c028398-b6c5-4b3a-8e29-fa8a01f19428",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "996d4070-0b1a-4e63-b3ec-8afe85a5d23d",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "afa18abc-8825-4bb0-b542-8cabb727423f",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "b1d1d38c-690c-4460-958d-90bb53f606a4",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "b454ab69-7438-4f13-96ec-4e8b27a62c8d",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "bb503466-7515-4c08-b55b-b7c4cbfcbb7c",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "be21cd83-c3a5-4f13-880b-db73d53ff9f6",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "c17eac86-579a-4e22-9508-c61b819f0852",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "c2ce32c3-7680-4664-b1df-eb2cd892d8b2",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "c4b18d29-4b47-40dc-be7b-d52f581cfa1e",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "ca95bc38-dd6d-4c91-a014-3bb0cfd2de59",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    },
+    {
+      "id": "cc7328ce-1322-44d3-bb6f-011c338bbdd0",
+      "block": "holdout",
+      "reason": "missing_prior_market_sessions:2026-05-15,2026-05-18,2026-05-19,2026-05-20,2026-05-21,2026-05-22"
+    }
+  ],
+  "validation_status": "requires_independent_evidence_and_policy_review",
+  "limitations": [
+    "One calibration and one holdout decision date; strategy outcomes are correlated.",
+    "Historical evidence is reconstructed; source receipt verification remains a separate review gate."
+  ],
+  "source_report_sha256": "be9ff9311a8ab12fbbea5babb2545bf8ee2d6c821f3c1ff3935fef440dc0e262",
+  "row_summary": [
+    {
+      "id": "076b1502-806b-4f5d-84d2-c1ce823d73c3",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9625466914518885,
+        "recent_net": -377.24347323162476,
+        "trades": 339,
+        "max_drawdown": 391.92225850633525,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 262.58436566169985,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 213,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 213,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "0b1fdec4-50ad-4b8b-b126-3ba848473e1f",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.8085106382978723,
+        "strength_score": 0.0,
+        "net_drawdown": -0.35892014576331266,
+        "recent_net": -532.5036995053242,
+        "trades": 196,
+        "max_drawdown": 1483.6272240245885,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2000.7129158777898,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 214,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 30,
+        "expired_count": 184,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "0d330cf0-bf20-4546-8629-77b79048b6f7",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.4166666666666667,
+        "strength_score": 6.997800324269534,
+        "net_drawdown": 0.3498900162134767,
+        "recent_net": 288.1964031481434,
+        "trades": 120,
+        "max_drawdown": 823.6771265068264,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1752.9295129407474,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 23,
+        "expired_count": 170,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "0d330cf0-bf20-4546-8629-77b79048b6f7",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.37,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9331770888248715,
+        "recent_net": -2587.8451289424856,
+        "trades": 168,
+        "max_drawdown": 2773.1554491991437,
+        "nonoverlap_blocks": 4
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1130.9296897810636,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 193,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "14d102fe-1e49-49cb-bf5c-23e55c506318",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.5454545454545454,
+        "strength_score": 0.0,
+        "net_drawdown": -0.10845729980498513,
+        "recent_net": -146.70176363861066,
+        "trades": 305,
+        "max_drawdown": 1352.622312213121,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1586.9148774323912,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 195,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 75,
+        "expired_count": 120,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "14d102fe-1e49-49cb-bf5c-23e55c506318",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.2916666666666667,
+        "strength_score": 0.0,
+        "net_drawdown": -0.6746775998457938,
+        "recent_net": -1937.5162525792705,
+        "trades": 385,
+        "max_drawdown": 2871.76608949536,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2003.1063686987181,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 57,
+        "expired_count": 139,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "14f077a6-f1ba-4ccd-b6be-9ac8b03e3828",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8721177501661067,
+        "recent_net": -5744.9342134882645,
+        "trades": 714,
+        "max_drawdown": 6587.337790561038,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2051.7242314448376,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 217,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 217,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "1924d60f-a7bf-424c-9519-9a812db2eacc",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 37.35124018454868,
+        "net_drawdown": 1.8675620092274339,
+        "recent_net": 487.95399972569965,
+        "trades": 122,
+        "max_drawdown": 261.2786067154764,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 269.9067965609938,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 208,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 208,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "1c7029ca-a1f6-4352-acb5-e286fa82fed8",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.4484770293902109,
+        "recent_net": -1375.477010500098,
+        "trades": 287,
+        "max_drawdown": 3066.995454305248,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2004.6426023413878,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 223,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 115,
+        "expired_count": 108,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "1e2179af-6d37-4abf-a542-71a8405ea7fc",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 20.366646341397903,
+        "net_drawdown": 1.0183323170698952,
+        "recent_net": 269.3976979738178,
+        "trades": 94,
+        "max_drawdown": 264.54792159495724,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 345.4212927713088,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 208,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 208,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "281de72d-4829-4715-a5c5-3f20d7fb13d0",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.1590909090909091,
+        "total_pass_rate": 0.1590909090909091,
+        "failure_upper_bound": 0.8409090909090909,
+        "strength_score": 0.0,
+        "net_drawdown": -0.2835455948523946,
+        "recent_net": -3051.1767058964506,
+        "trades": 209,
+        "max_drawdown": 10760.797421257073,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2107.6031950726465,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 33,
+        "fail_count": 163,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.1683673469387755,
+        "avg_days_to_pass": 3.4242424242424243,
+        "mean_trader_cash_received": 7.653061224489796,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -51.3469387755102,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "281de72d-4829-4715-a5c5-3f20d7fb13d0",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.15625,
+        "total_pass_rate": 0.15625,
+        "failure_upper_bound": 0.84375,
+        "strength_score": 0.0,
+        "net_drawdown": -0.7146189060953927,
+        "recent_net": -17416.463404520044,
+        "trades": 285,
+        "max_drawdown": 24371.680144430946,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2044.090493827891,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 197,
+        "censored_count": 0,
+        "pass_count": 30,
+        "fail_count": 167,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.15228426395939088,
+        "avg_days_to_pass": 3.3333333333333335,
+        "mean_trader_cash_received": 7.614213197969543,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -51.38578680203046,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "2ae9e679-052b-4b3c-be9b-fff5803561d4",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 17.61479454083106,
+        "net_drawdown": 0.880739727041553,
+        "recent_net": 137.27351345727018,
+        "trades": 138,
+        "max_drawdown": 155.86161182756965,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 300.15091172393295,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 212,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 212,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "3461f95c-e251-424a-a7f1-cba83a30922f",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.4444444444444444,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9950542950294889,
+        "recent_net": -507.3585073109448,
+        "trades": 413,
+        "max_drawdown": 509.8802244714787,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 431.22545629015076,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 212,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 212,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "3dd8d02c-047e-4e1b-af88-d8256e489701",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8081989195765086,
+        "recent_net": -2433.2960307973894,
+        "trades": 377,
+        "max_drawdown": 3010.763775918461,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2001.4014436022771,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 212,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 111,
+        "expired_count": 101,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "3dfb236b-d7ca-4d8a-bde6-ff887035fb33",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 0.0,
+        "net_drawdown": -0.343623727355267,
+        "recent_net": -150.1820655805633,
+        "trades": 62,
+        "max_drawdown": 437.053828431622,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 464.17978387918265,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 214,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 214,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "43b05560-2928-4541-8dc7-a37e5b71a9ec",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.1276595744680851,
+        "total_pass_rate": 0.1276595744680851,
+        "failure_upper_bound": 0.8723404255319149,
+        "strength_score": 4.687740031260067,
+        "net_drawdown": 0.23438700156300338,
+        "recent_net": 1859.329498079112,
+        "trades": 121,
+        "max_drawdown": 7932.732982973559,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": true,
+        "failure": false,
+        "expired": false,
+        "max_drawdown": 1690.349999999984,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "passed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 22,
+        "fail_count": 171,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.11398963730569948,
+        "avg_days_to_pass": 3.6363636363636362,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "43b05560-2928-4541-8dc7-a37e5b71a9ec",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.1111111111111111,
+        "total_pass_rate": 0.1111111111111111,
+        "failure_upper_bound": 0.8888888888888888,
+        "strength_score": 0.0,
+        "net_drawdown": -0.939746804539275,
+        "recent_net": -22930.22489237928,
+        "trades": 161,
+        "max_drawdown": 24400.42869166357,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2049.1860233173866,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 25,
+        "fail_count": 168,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.12953367875647667,
+        "avg_days_to_pass": 3.32,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "47028ede-8bfd-44b7-b855-0eff383dd7f1",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "bb_fade:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 17.45998464381177,
+        "net_drawdown": 0.8729992321905884,
+        "recent_net": 695.5256593115429,
+        "trades": 27,
+        "max_drawdown": 796.7082142401009,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 577.1080818216651,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 202,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 202,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "4d848e69-2bf1-4651-92c4-37a95a03c166",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9228172670345861,
+        "recent_net": -496.1018407511407,
+        "trades": 503,
+        "max_drawdown": 537.5948830534262,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 629.1134308222754,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 214,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 214,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "4e5b3369-adbf-4e4e-9553-29f7d7923756",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.11363636363636363,
+        "total_pass_rate": 0.11363636363636363,
+        "failure_upper_bound": 0.8863636363636364,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8288860940672537,
+        "recent_net": -18707.674773887138,
+        "trades": 459,
+        "max_drawdown": 22569.656926068837,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2108.973030705325,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 28,
+        "fail_count": 168,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.14285714285714285,
+        "avg_days_to_pass": 1.2142857142857142,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "4e5b3369-adbf-4e4e-9553-29f7d7923756",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.08333333333333333,
+        "total_pass_rate": 0.08333333333333333,
+        "failure_upper_bound": 0.9166666666666666,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9704076285222871,
+        "recent_net": -70587.58958210248,
+        "trades": 559,
+        "max_drawdown": 72740.14291251144,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": true,
+        "failure": false,
+        "expired": false,
+        "max_drawdown": 1469.7230521897,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "passed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 197,
+        "censored_count": 0,
+        "pass_count": 23,
+        "fail_count": 174,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.116751269035533,
+        "avg_days_to_pass": 1.1304347826086956,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "51997db3-666f-4a6a-bbff-2d8e3b23722f",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 8.931115955407718,
+        "net_drawdown": 0.4465557977703859,
+        "recent_net": 627.8101155702044,
+        "trades": 86,
+        "max_drawdown": 1405.8939973566696,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1199.430815263404,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 219,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 10,
+        "expired_count": 209,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "5bd3b5bf-3340-415d-88cf-edb946d1855f",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 24.417825685225168,
+        "net_drawdown": 1.2208912842612585,
+        "recent_net": 115.16593991664689,
+        "trades": 156,
+        "max_drawdown": 94.32939803999987,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 203.10397253039264,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 211,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 211,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "66022cf6-2352-4ddb-b85c-31addc19db39",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.06382978723404255,
+        "total_pass_rate": 0.0851063829787234,
+        "failure_upper_bound": 0.9148936170212766,
+        "strength_score": 0.0,
+        "net_drawdown": -0.40847970184168964,
+        "recent_net": -2520.0670590039363,
+        "trades": 115,
+        "max_drawdown": 6169.38136128148,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2004.690545843201,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 217,
+        "censored_count": 0,
+        "pass_count": 70,
+        "fail_count": 142,
+        "expired_count": 5,
+        "cash_censored_count": 0,
+        "pass_rate": 0.3225806451612903,
+        "avg_days_to_pass": 13.257142857142858,
+        "mean_trader_cash_received": 214.82339710734524,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": 155.82339710734524,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "6604b986-3d40-4117-b597-0c15ace3fb23",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 0.0,
+        "net_drawdown": -0.1917363264421862,
+        "recent_net": -221.53266896711375,
+        "trades": 88,
+        "max_drawdown": 1155.4026984756692,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1274.88827141597,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 214,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 214,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "68cc7c8b-3a59-487f-962c-591cd1211c6a",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9370146361304786,
+        "recent_net": -2342.133098856638,
+        "trades": 412,
+        "max_drawdown": 2499.5693861611117,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2078.4196905186545,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 194,
+        "expired_count": 2,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "68cc7c8b-3a59-487f-962c-591cd1211c6a",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9616314463302527,
+        "recent_net": -6150.778522072053,
+        "trades": 479,
+        "max_drawdown": 6396.191124514968,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2062.6079608419677,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 197,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 197,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "70be986d-796c-4190-9834-2fd456e18617",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.4444444444444444,
+        "strength_score": 0.0,
+        "net_drawdown": -0.22437723697712525,
+        "recent_net": -103.19338634396897,
+        "trades": 98,
+        "max_drawdown": 459.9102285696178,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 243.4487482711702,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 207,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 207,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "76c5c0f6-41d3-49a4-9ff0-aab0ec6c7a57",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.18181818181818182,
+        "total_pass_rate": 0.18181818181818182,
+        "failure_upper_bound": 0.8181818181818182,
+        "strength_score": 0.0,
+        "net_drawdown": -0.1333211028860766,
+        "recent_net": -2934.7291094738143,
+        "trades": 235,
+        "max_drawdown": 22012.487490307903,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2020.5557139157172,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 195,
+        "censored_count": 0,
+        "pass_count": 40,
+        "fail_count": 155,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.20512820512820512,
+        "avg_days_to_pass": 1.7,
+        "mean_trader_cash_received": 7.6923076923076925,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -51.30769230769231,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "76c5c0f6-41d3-49a4-9ff0-aab0ec6c7a57",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.20833333333333334,
+        "total_pass_rate": 0.20833333333333334,
+        "failure_upper_bound": 0.7916666666666666,
+        "strength_score": 0.0,
+        "net_drawdown": -0.7845457556429163,
+        "recent_net": -50630.41230634215,
+        "trades": 313,
+        "max_drawdown": 64534.68385008565,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2024.3022027978877,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 37,
+        "fail_count": 159,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.18877551020408162,
+        "avg_days_to_pass": 1.6756756756756757,
+        "mean_trader_cash_received": 7.653061224489796,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -51.3469387755102,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "7b63f43c-794d-4419-9ce1-4e0eee567099",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.24271430272011513,
+        "recent_net": -961.9667507643258,
+        "trades": 102,
+        "max_drawdown": 3963.3706789567045,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2051.3739073802863,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 28,
+        "fail_count": 110,
+        "expired_count": 58,
+        "cash_censored_count": 0,
+        "pass_rate": 0.14285714285714285,
+        "avg_days_to_pass": 17.285714285714285,
+        "mean_trader_cash_received": 73.13216026228638,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": 14.132160262286376,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "7b63f43c-794d-4419-9ce1-4e0eee567099",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.4464791588207799,
+        "recent_net": -2588.9794079205985,
+        "trades": 136,
+        "max_drawdown": 5798.656794548913,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2107.2092809981114,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 197,
+        "censored_count": 0,
+        "pass_count": 26,
+        "fail_count": 123,
+        "expired_count": 48,
+        "cash_censored_count": 0,
+        "pass_rate": 0.1319796954314721,
+        "avg_days_to_pass": 18.384615384615383,
+        "mean_trader_cash_received": 72.7609310223763,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": 13.760931022376292,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "7be47424-c594-458d-925f-d39b6fb6254b",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8549408769097098,
+        "recent_net": -153.84553449700692,
+        "trades": 284,
+        "max_drawdown": 179.94874107915012,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 181.41168971078878,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 211,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 211,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "8412031a-4de9-4547-846e-4f49c23ec559",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8074226708183966,
+        "recent_net": -170.80801917645195,
+        "trades": 155,
+        "max_drawdown": 211.54721727508894,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 243.54972094262484,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 204,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 204,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "8520af67-5f80-4b40-84fa-6da4a7a34f3c",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.14893617021276595,
+        "total_pass_rate": 0.14893617021276595,
+        "failure_upper_bound": 0.851063829787234,
+        "strength_score": 0.0,
+        "net_drawdown": -0.4052860611007361,
+        "recent_net": -23438.08721579222,
+        "trades": 343,
+        "max_drawdown": 57830.97289883491,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2939.5571428571275,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 195,
+        "censored_count": 0,
+        "pass_count": 30,
+        "fail_count": 165,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.15384615384615385,
+        "avg_days_to_pass": 1.0333333333333334,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "8520af67-5f80-4b40-84fa-6da4a7a34f3c",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.1414141414141414,
+        "total_pass_rate": 0.1414141414141414,
+        "failure_upper_bound": 0.8585858585858586,
+        "strength_score": 0.0,
+        "net_drawdown": -0.38891734182797544,
+        "recent_net": -37455.66772015605,
+        "trades": 476,
+        "max_drawdown": 96307.52782611405,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2120.0,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 33,
+        "fail_count": 163,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.1683673469387755,
+        "avg_days_to_pass": 1.0303030303030303,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "86b77d8a-82a7-4273-bce9-610bc8dbab74",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.6357441394939112,
+        "recent_net": -1691.8651225684323,
+        "trades": 273,
+        "max_drawdown": 2661.2358926584116,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2048.689928501619,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 194,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 194,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "86b77d8a-82a7-4273-bce9-610bc8dbab74",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.041666666666666664,
+        "failure_upper_bound": 0.9583333333333334,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9499346560275491,
+        "recent_net": -18263.817585730474,
+        "trades": 340,
+        "max_drawdown": 19226.393594382986,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2050.451845992153,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 195,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 195,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "8c028398-b6c5-4b3a-8e29-fa8a01f19428",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.6041666666666666,
+        "strength_score": 0.0,
+        "net_drawdown": -0.7674904529668589,
+        "recent_net": -1030.9592777574244,
+        "trades": 103,
+        "max_drawdown": 1343.2861265857887,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1632.864616726496,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 199,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 73,
+        "expired_count": 126,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "8e9862ba-700a-4431-82dc-29e8235498a1",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.6808510638297872,
+        "strength_score": 4.477374545927334,
+        "net_drawdown": 0.22386872729636667,
+        "recent_net": 386.87332204273883,
+        "trades": 182,
+        "max_drawdown": 1728.1257936959635,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1624.666211238553,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 4,
+        "fail_count": 51,
+        "expired_count": 137,
+        "cash_censored_count": 0,
+        "pass_rate": 0.020833333333333332,
+        "avg_days_to_pass": 23.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "8e9862ba-700a-4431-82dc-29e8235498a1",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.5353535353535354,
+        "strength_score": 0.0,
+        "net_drawdown": -0.4260861048542518,
+        "recent_net": -1619.0718254656424,
+        "trades": 231,
+        "max_drawdown": 3799.870042745155,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1795.8892362773113,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 4,
+        "fail_count": 52,
+        "expired_count": 137,
+        "cash_censored_count": 0,
+        "pass_rate": 0.02072538860103627,
+        "avg_days_to_pass": 23.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "9481613e-442c-43e8-ad66-84901be11985",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 4.989681273795991,
+        "net_drawdown": 0.24948406368979958,
+        "recent_net": 277.72914992708365,
+        "trades": 145,
+        "max_drawdown": 1113.2139897817406,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1575.5603004656368,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 32,
+        "expired_count": 160,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "9481613e-442c-43e8-ad66-84901be11985",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.46464646464646464,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9745112262442309,
+        "recent_net": -2707.7306858462402,
+        "trades": 201,
+        "max_drawdown": 2778.5525840290647,
+        "nonoverlap_blocks": 4
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1863.1766132518896,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 193,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "996d4070-0b1a-4e63-b3ec-8afe85a5d23d",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.8636363636363636,
+        "strength_score": 0.0,
+        "net_drawdown": -0.6960508938567693,
+        "recent_net": -1299.6315268913525,
+        "trades": 255,
+        "max_drawdown": 1867.1501442806646,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1285.727976347247,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 209,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 73,
+        "expired_count": 136,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "a21103ea-3579-454c-85ed-e6ed2edcf26e",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 8.289046728416357,
+        "net_drawdown": 0.41445233642081786,
+        "recent_net": 640.5442336958549,
+        "trades": 70,
+        "max_drawdown": 1545.5196590940982,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2014.2651523651948,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 43,
+        "expired_count": 149,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "a21103ea-3579-454c-85ed-e6ed2edcf26e",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.5353535353535354,
+        "strength_score": 0.0,
+        "net_drawdown": -0.2787207568187422,
+        "recent_net": -1127.1941962574315,
+        "trades": 110,
+        "max_drawdown": 4044.1702624626155,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1898.2076584178722,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 34,
+        "expired_count": 159,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "a2a161a1-8ba0-40fb-bdc2-843425b97d0b",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9678660114961599,
+        "recent_net": -4415.7438744303545,
+        "trades": 513,
+        "max_drawdown": 4562.3503893936195,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2152.584788416978,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 196,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "a2a161a1-8ba0-40fb-bdc2-843425b97d0b",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9734286410024036,
+        "recent_net": -6502.541812149329,
+        "trades": 598,
+        "max_drawdown": 6680.039540908961,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2000.0483829407603,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 197,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 197,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "afa18abc-8825-4bb0-b542-8cabb727423f",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.425531914893617,
+        "strength_score": 0.0,
+        "net_drawdown": -0.19148745129738556,
+        "recent_net": -269.080284802964,
+        "trades": 66,
+        "max_drawdown": 1405.2110620297228,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2000.5216266307034,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 211,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 71,
+        "expired_count": 140,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "b1d1d38c-690c-4460-958d-90bb53f606a4",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.020833333333333332,
+        "failure_upper_bound": 0.9791666666666666,
+        "strength_score": 8.861882380974079,
+        "net_drawdown": 0.44309411904870394,
+        "recent_net": 952.569755472783,
+        "trades": 150,
+        "max_drawdown": 2149.813582536126,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2058.0363810986164,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 211,
+        "censored_count": 0,
+        "pass_count": 3,
+        "fail_count": 119,
+        "expired_count": 89,
+        "cash_censored_count": 0,
+        "pass_rate": 0.014218009478672985,
+        "avg_days_to_pass": 21.666666666666668,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "b454ab69-7438-4f13-96ec-4e8b27a62c8d",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 5.333695755842404,
+        "net_drawdown": 0.26668478779212024,
+        "recent_net": 92.0051701224867,
+        "trades": 90,
+        "max_drawdown": 344.99594402888994,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 278.6318694527945,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 217,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 217,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.1
+      }
+    },
+    {
+      "id": "bb503466-7515-4c08-b55b-b7c4cbfcbb7c",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.5227272727272727,
+        "strength_score": 13.254662030498626,
+        "net_drawdown": 0.6627331015249313,
+        "recent_net": 1108.1917333762415,
+        "trades": 167,
+        "max_drawdown": 1672.153889441046,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1867.1855964039205,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 212,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 120,
+        "expired_count": 92,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "be21cd83-c3a5-4f13-880b-db73d53ff9f6",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.6595744680851063,
+        "strength_score": 0.0,
+        "net_drawdown": -0.034347922232004884,
+        "recent_net": -61.90954251792722,
+        "trades": 97,
+        "max_drawdown": 1802.424673601969,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1310.8008998129517,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 216,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 73,
+        "expired_count": 143,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "c17eac86-579a-4e22-9508-c61b819f0852",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.4444444444444444,
+        "strength_score": 12.885358564212464,
+        "net_drawdown": 0.6442679282106232,
+        "recent_net": 273.33812190150394,
+        "trades": 119,
+        "max_drawdown": 424.26156872447115,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 303.41411467736907,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 208,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 208,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "c2ce32c3-7680-4664-b1df-eb2cd892d8b2",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 1.0,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8518267063557368,
+        "recent_net": -1446.4028359917945,
+        "trades": 610,
+        "max_drawdown": 1698.0012779591734,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1156.0141479401354,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 215,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 61,
+        "expired_count": 154,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "c4b18d29-4b47-40dc-be7b-d52f581cfa1e",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.8297872340425532,
+        "strength_score": 0.0,
+        "net_drawdown": -0.962758398043323,
+        "recent_net": -1307.7313438455915,
+        "trades": 307,
+        "max_drawdown": 1358.3172543634828,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2024.1525042817157,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 208,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 74,
+        "expired_count": 134,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "c7f2207a-8559-449c-a1d8-9f94df77b06b",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.19148936170212766,
+        "total_pass_rate": 0.19148936170212766,
+        "failure_upper_bound": 0.8085106382978723,
+        "strength_score": 3.2045511640550117,
+        "net_drawdown": 0.1602275582027506,
+        "recent_net": 2155.178517104035,
+        "trades": 244,
+        "max_drawdown": 13450.735574319186,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2270.0,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 20,
+        "fail_count": 172,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.10416666666666667,
+        "avg_days_to_pass": 2.55,
+        "mean_trader_cash_received": 7.8125,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -51.1875,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "c7f2207a-8559-449c-a1d8-9f94df77b06b",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.13131313131313133,
+        "total_pass_rate": 0.13131313131313133,
+        "failure_upper_bound": 0.8686868686868687,
+        "strength_score": 0.0,
+        "net_drawdown": -0.7057170323322274,
+        "recent_net": -34784.73597189397,
+        "trades": 328,
+        "max_drawdown": 49289.91986623685,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2003.9238671412168,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 23,
+        "fail_count": 170,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.11917098445595854,
+        "avg_days_to_pass": 2.391304347826087,
+        "mean_trader_cash_received": 7.772020725388601,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -51.2279792746114,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 1.0
+      }
+    },
+    {
+      "id": "ca95bc38-dd6d-4c91-a014-3bb0cfd2de59",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.45454545454545453,
+        "strength_score": 14.614404366452131,
+        "net_drawdown": 0.7307202183226066,
+        "recent_net": 179.91844750276402,
+        "trades": 94,
+        "max_drawdown": 246.22070525949457,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 351.93647310454253,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 210,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 0,
+        "expired_count": 210,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.2
+      }
+    },
+    {
+      "id": "cc7328ce-1322-44d3-bb6f-011c338bbdd0",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:MNQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.0,
+        "total_pass_rate": 0.0,
+        "failure_upper_bound": 0.8958333333333334,
+        "strength_score": 0.0,
+        "net_drawdown": -0.6816666931958225,
+        "recent_net": -1754.5375665980118,
+        "trades": 100,
+        "max_drawdown": 2573.8936405595887,
+        "nonoverlap_blocks": 2
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": false,
+        "expired": true,
+        "max_drawdown": 1392.8717253518407,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "expired",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 217,
+        "censored_count": 0,
+        "pass_count": 0,
+        "fail_count": 13,
+        "expired_count": 204,
+        "cash_censored_count": 0,
+        "pass_rate": 0.0,
+        "avg_days_to_pass": 0.0,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "MNQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "ddee3754-4c0d-4661-9568-e94bd4ccc67c",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.125,
+        "total_pass_rate": 0.125,
+        "failure_upper_bound": 0.875,
+        "strength_score": 0.0,
+        "net_drawdown": -0.4902328164560112,
+        "recent_net": -23886.698034490488,
+        "trades": 134,
+        "max_drawdown": 48725.21225154222,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2315.7714285715047,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 21,
+        "fail_count": 171,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.109375,
+        "avg_days_to_pass": 1.1428571428571428,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "ddee3754-4c0d-4661-9568-e94bd4ccc67c",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.07,
+        "total_pass_rate": 0.07,
+        "failure_upper_bound": 0.93,
+        "strength_score": 0.0,
+        "net_drawdown": -0.8060359842834656,
+        "recent_net": -62582.364465463885,
+        "trades": 170,
+        "max_drawdown": 77642.1471072376,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": true,
+        "failure": false,
+        "expired": false,
+        "max_drawdown": 1500.0,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "passed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 23,
+        "fail_count": 170,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.11917098445595854,
+        "avg_days_to_pass": 1.173913043478261,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "ddfdbaee-e667-4a2c-8480-c90721fa5a1c",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.19148936170212766,
+        "total_pass_rate": 0.19148936170212766,
+        "failure_upper_bound": 0.8085106382978723,
+        "strength_score": 7.169150553160028,
+        "net_drawdown": 0.35845752765800143,
+        "recent_net": 2820.7630885762337,
+        "trades": 287,
+        "max_drawdown": 7869.169625215623,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2112.7113597751886,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 195,
+        "censored_count": 0,
+        "pass_count": 28,
+        "fail_count": 167,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.14358974358974358,
+        "avg_days_to_pass": 3.4642857142857144,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "ddfdbaee-e667-4a2c-8480-c90721fa5a1c",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.15151515151515152,
+        "total_pass_rate": 0.15151515151515152,
+        "failure_upper_bound": 0.8484848484848485,
+        "strength_score": 0.0,
+        "net_drawdown": -0.5644448584125319,
+        "recent_net": -16194.217366431974,
+        "trades": 418,
+        "max_drawdown": 28690.521536465512,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": true,
+        "failure": false,
+        "expired": false,
+        "max_drawdown": 1474.9462064319086,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "passed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 196,
+        "censored_count": 0,
+        "pass_count": 23,
+        "fail_count": 173,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.11734693877551021,
+        "avg_days_to_pass": 3.739130434782609,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "e26bd48b-d3ad-4fed-9632-014e43235de2",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.10638297872340426,
+        "total_pass_rate": 0.10638297872340426,
+        "failure_upper_bound": 0.8936170212765957,
+        "strength_score": 0.0,
+        "net_drawdown": -0.42185886269280715,
+        "recent_net": -17575.812381800628,
+        "trades": 279,
+        "max_drawdown": 41662.77856440137,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2750.0,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 31,
+        "fail_count": 161,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.16145833333333334,
+        "avg_days_to_pass": 1.032258064516129,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "e26bd48b-d3ad-4fed-9632-014e43235de2",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.050505050505050504,
+        "total_pass_rate": 0.050505050505050504,
+        "failure_upper_bound": 0.9494949494949495,
+        "strength_score": 0.0,
+        "net_drawdown": -0.9173545469349341,
+        "recent_net": -85104.60277589662,
+        "trades": 395,
+        "max_drawdown": 92771.76753551634,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": true,
+        "failure": false,
+        "expired": false,
+        "max_drawdown": 1846.9794767683634,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "passed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 32,
+        "fail_count": 161,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.16580310880829016,
+        "avg_days_to_pass": 1.03125,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 2.0
+      }
+    },
+    {
+      "id": "f5cc5467-9571-4cb7-94cc-ceaa0878171a",
+      "decision_at": "2026-04-20T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.14893617021276595,
+        "total_pass_rate": 0.14893617021276595,
+        "failure_upper_bound": 0.851063829787234,
+        "strength_score": 5.9747851977272814,
+        "net_drawdown": 0.2987392598863641,
+        "recent_net": 1848.0468136950064,
+        "trades": 117,
+        "max_drawdown": 6186.153150402714,
+        "nonoverlap_blocks": 3
+      },
+      "outcome": {
+        "pass5": false,
+        "failure": true,
+        "expired": false,
+        "max_drawdown": 2003.7782910224487,
+        "outcome_end": "2026-05-20T00:00:00+00:00",
+        "status": "failed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 0,
+            "censored_count": 0,
+            "lower_bound": 0.0,
+            "upper_bound": 0.0
+          }
+        ]
+      },
+      "block": "calibration",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 192,
+        "censored_count": 0,
+        "pass_count": 35,
+        "fail_count": 157,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.18229166666666666,
+        "avg_days_to_pass": 6.0,
+        "mean_trader_cash_received": 26.041666666666668,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -32.958333333333336,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739726,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    },
+    {
+      "id": "f5cc5467-9571-4cb7-94cc-ceaa0878171a",
+      "decision_at": "2026-07-01T00:00:00+00:00",
+      "diversity_key": "trend_mtf:NQ:GLOBEX",
+      "features_known_at_decision": {
+        "prior_pass5_probability": 0.12121212121212122,
+        "total_pass_rate": 0.12121212121212122,
+        "failure_upper_bound": 0.8787878787878788,
+        "strength_score": 0.0,
+        "net_drawdown": -0.745647755794414,
+        "recent_net": -13113.013329323543,
+        "trades": 154,
+        "max_drawdown": 17586.0695984432,
+        "nonoverlap_blocks": 5
+      },
+      "outcome": {
+        "pass5": true,
+        "failure": false,
+        "expired": false,
+        "max_drawdown": 1275.805310801472,
+        "outcome_end": "2026-07-31T00:00:00+00:00",
+        "status": "passed",
+        "deadline_probabilities": [
+          {
+            "deadline_trading_sessions": 3,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 5,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          },
+          {
+            "deadline_trading_sessions": 10,
+            "observed_count": 1,
+            "passed_count": 1,
+            "censored_count": 0,
+            "lower_bound": 1.0,
+            "upper_bound": 1.0
+          }
+        ]
+      },
+      "block": "holdout",
+      "legacy_cash": {
+        "stage": "new_eval_attempt",
+        "sample_count": 193,
+        "censored_count": 0,
+        "pass_count": 20,
+        "fail_count": 173,
+        "expired_count": 0,
+        "cash_censored_count": 0,
+        "pass_rate": 0.10362694300518134,
+        "avg_days_to_pass": 6.8,
+        "mean_trader_cash_received": 0.0,
+        "mean_incremental_prop_costs": 59.0,
+        "mean_sunk_prop_costs": 0.0,
+        "mean_net_cash": -59.0,
+        "status": "observed",
+        "baseline": "legacy_cash_prior_only",
+        "fee_scenario": {
+          "evaluation_fee": 59.0,
+          "activation_fee": 0.0,
+          "quote_status": "modeled_counterfactual"
+        },
+        "decision_session_day": 739798,
+        "instrument": "NQ",
+        "strategy_contracts": 0.5
+      }
+    }
+  ],
+  "summary_omissions": [
+    "Per-start prior evaluation records and per-start legacy cash distributions remain in the hash-bound complete report."
+  ]
+}
