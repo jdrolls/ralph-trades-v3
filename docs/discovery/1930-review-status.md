@@ -3,24 +3,27 @@
 ## Implementation verification
 
 Independent complete-diff and follow-up reviews used OpenCode
-`zai-coding-plan/glm-5.3-flash` on 2026-09-15. Reviewed changes through Ralph
-`d881d6a6` and Dora `15b2e828` received code-correctness and dedicated-security
-PASS results. Later higher-timeframe replay corrections
-remain subject to their own delta reviews; earlier PASS results do not cover
-unreviewed changes. Review artifacts are retained under `/home/jdrolls/ralph-artifacts/1930/reviews`
-on Jarvis.
+`zai-coding-plan/glm-5.3-flash` on 2026-09-15. The review chain covers Ralph
+implementation through `e081ca00` (later changes are evidence documentation)
+and Dora through `a0edbbad`. Code-correctness and dedicated-security reviews
+passed with no unresolved P0/P1/P2 findings. The final historical report must
+still confirm its recorded HTF entry setting and receive evidence review.
+Review artifacts and their SHA-256 index are retained under
+`/home/jdrolls/ralph-artifacts/1930/reviews` on Jarvis.
 
 Verification completed during implementation:
 
 - Full API suite at the current implementation: 547 passed.
-- Dora consumer suite after bare/concise entry-point corrections: 73 tests /
-  315 assertions passed. Those later corrections require a separate GLM delta review.
+- Dora consumer suite after bare/concise entry-point corrections: 75 tests /
+  326 assertions passed; the final input-hardening delta passed independent review.
+- Dora core consumer TypeScript compilation passed.
 - Dashboard production build passed.
 - Source-coverage and runner regression suite: 12 passed.
 - Runner/cache, native and higher-timeframe execution/slippage checks: 44 passed.
   Five legacy HTF fixture failures reproduced on unchanged main and were
   corrected to assert the existing timezone-aware UTC timestamp contract.
-- All eight required Ralph checks passed at `e081ca00`; recheck the final head.
+- All eight required Ralph checks passed at `c52dac8b`. Both Dora checks
+  passed at `a0edbbad`; recheck any subsequent head before merge.
 - Two older synthetic refresh-fixture failures reproduce on unchanged main;
   they are not reported as passing.
 
