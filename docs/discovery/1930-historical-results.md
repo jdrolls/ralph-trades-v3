@@ -90,3 +90,20 @@ The full supported-timeframe extension now removes the runner's arbitrary
 1m-only restriction and sample cap. Its 1,411 admitted candidates retain the
 same April/July dates and threshold grid. Earlier negative reports remain
 part of the evidence; the extension does not erase or replace them.
+
+## Historical numeric-rule audit
+
+The March 15 source revision `e7a484027d44c11891c5192dcb9874dcafc11c6a`
+records a $50K evaluation, $3,000 target, $2,000 intraday trailing drawdown,
+six contracts, zero minimum days, no evaluation consistency rule, and
+30-calendar-day expiry in `docs/RALPH_5.0_PRD.md`. Those numeric settings
+match the current explicit replay scenario.
+
+There is a material historical inconsistency: the March generic account
+configuration stores a $1,000 daily-loss limit, while the same dated PRD
+states that intraday evaluations have no daily-loss limit. This replay uses
+the documented no-DLL evaluation scenario for both comparison policies.
+It does not claim to reproduce the contradictory historical implementation.
+The retained `historical-numeric-rule-audit.json` records this distinction.
+Platform-specific historical permission, instrument permissions, certificates,
+and historical fee quotes are not established by this numeric audit.
