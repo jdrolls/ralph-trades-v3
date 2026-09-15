@@ -1,0 +1,130 @@
+{
+  "schema_version": "rolling-purchase-input/v1",
+  "manifest": {
+    "experiment_id": "issue-1897-hand-calculated-fixture-v1",
+    "policy_id": "rolling-canonical-fixture-v1",
+    "ranking_policy_version": "net-received-cash/v1",
+    "lifecycle_version": "pa-cash-lifecycle-v1",
+    "cost_model_version": "round-trip-cost/v2",
+    "fill_model_version": "explicit-baseline-fill/v3",
+    "currency": "USD",
+    "evidence_class": "synthetic_counterfactual",
+    "study_start": "2026-01-01T00:00:00Z",
+    "study_end": "2026-01-06T00:00:00Z",
+    "code_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "data_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "random_seed": 1897,
+    "initial_cash": 100,
+    "max_concurrent_accounts": 1
+  },
+  "availability_matrix": [
+    {
+      "source": "candidate_and_certificate_history",
+      "available": false,
+      "coverage": "missing",
+      "as_of": "2026-01-06T00:00:00Z",
+      "limitation": "Synthetic fixture; no claim of historical deployability."
+    },
+    {
+      "source": "hand_calculated_cash_events",
+      "available": true,
+      "coverage": "complete",
+      "as_of": "2026-01-06T00:00:00Z",
+      "limitation": "Fixture evidence only."
+    }
+  ],
+  "decisions": [
+    {
+      "decision_id": "decision-1",
+      "decision_at": "2026-01-02T00:00:00Z",
+      "account_id": "account-1",
+      "attempt_id": "attempt-1",
+      "seat_id": "seat-1",
+      "lineage_id": "program-1",
+      "candidates": [
+        {
+          "candidate_id": "strategy-a",
+          "available_at": "2026-01-01T00:00:00Z",
+          "discovered_at": "2026-01-01T00:00:00Z",
+          "data_end": "2025-12-31T23:59:00Z",
+          "snapshot_id": "snapshot-1",
+          "snapshot_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "ranking_policy_version": "net-received-cash/v1",
+          "eligible": true,
+          "exclusion_reasons": [],
+          "rank": 1,
+          "net_received_cash": 75,
+          "purchase_fee": 50,
+          "reserved_obligations": 0,
+          "related_key": "trend-index",
+          "strategy_fingerprint": "strategy-a-v1",
+          "parameters": {"period": 7}
+        }
+      ]
+    },
+    {
+      "decision_id": "decision-2",
+      "decision_at": "2026-01-04T00:00:00Z",
+      "account_id": "account-2",
+      "attempt_id": "attempt-2",
+      "seat_id": "seat-1",
+      "lineage_id": "program-1",
+      "candidates": [
+        {
+          "candidate_id": "strategy-a",
+          "available_at": "2026-01-01T00:00:00Z",
+          "discovered_at": "2026-01-01T00:00:00Z",
+          "data_end": "2025-12-31T23:59:00Z",
+          "snapshot_id": "snapshot-2",
+          "snapshot_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "ranking_policy_version": "net-received-cash/v1",
+          "eligible": false,
+          "exclusion_reasons": ["canonical_related_failure_adjustment"],
+          "failure_observation_ids": ["account-failed"],
+          "rank": 1,
+          "net_received_cash": 75,
+          "purchase_fee": 50,
+          "reserved_obligations": 0,
+          "related_key": "trend-index",
+          "strategy_fingerprint": "strategy-a-v1",
+          "parameters": {"period": 7}
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "event_id": "account-activated",
+      "event_at": "2026-01-02T06:00:00Z",
+      "observed_at": "2026-01-02T06:00:00Z",
+      "kind": "activation",
+      "account_id": "account-1",
+      "identity_contract": "continuing_account"
+    },
+    {
+      "event_id": "payout-requested",
+      "event_at": "2026-01-02T12:00:00Z",
+      "observed_at": "2026-01-02T12:00:00Z",
+      "kind": "payout_requested",
+      "account_id": "account-1",
+      "amount": 75
+    },
+    {
+      "event_id": "payout-received",
+      "event_at": "2026-01-03T00:00:00Z",
+      "observed_at": "2026-01-03T12:00:00Z",
+      "kind": "payout_settled",
+      "account_id": "account-1",
+      "amount": 75
+    },
+    {
+      "event_id": "account-failed",
+      "event_at": "2026-01-03T13:00:00Z",
+      "observed_at": "2026-01-03T14:00:00Z",
+      "kind": "failure",
+      "account_id": "account-1",
+      "related_key": "trend-index"
+    }
+  ],
+  "input_hash": "65b7e3819f61cddb579269a4f0726391c1473fe65fac44b1ac90bf5866ec3182"
+}
