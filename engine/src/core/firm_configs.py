@@ -1773,6 +1773,7 @@ def score_winner_all_firms_batched(
     lifecycle_contracts: Optional[
         Mapping[tuple[str, int], PALifecycleContract]
     ] = None,
+    backtest_only: bool = False,
 ) -> dict:
     """Score a winner against many (firm, account_size) pairs with a shared
     backtest. The expensive work (data load, signal generation, backtest) runs
@@ -1781,6 +1782,10 @@ def score_winner_all_firms_batched(
     Returns: {(firm, account_size): result_dict}, plus a special key
     "__meta__": {"data_end_timestamp": Timestamp, "trade_count": int,
     "backtest_execution_contract": dict, "dataset_provenance": dict}.
+
+    ``backtest_only`` returns the corrected, scaled trade paths and exact
+    provenance under ``__backtest__`` before any firm scoring. The attended
+    evaluation publisher uses this pure replay path without updating PA scores.
     """
     from src.data.loader import DataLoader
     from src.strategies import get_strategy
@@ -1966,6 +1971,18 @@ def score_winner_all_firms_batched(
             return results
 
     expected_equity_path_contract = _equity_path_contract_from_backtester(bt)
+
+    if backtest_only:
+        return {"__backtest__": {
+            "trades": trades_df,
+            "data_end_timestamp": data_end_timestamp,
+            "dataset_provenance": dataset_provenance,
+            "backtest_execution_contract": bt.execution_assumptions,
+            "equity_path_contract": expected_equity_path_contract,
+            "strategy_contracts": contract_size,
+            "winner_mode": winner_mode,
+            "parameters": params,
+        }}
 
     # Market-edge metrics are calendar-dependent. Keep the selected session
     # calendar in the cache key so future firm/product calendars cannot reuse

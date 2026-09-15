@@ -24,8 +24,13 @@ const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 const SNAPSHOT_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}|\d+:\d+:(?:\d+(?:,\d+)*)?)$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const DATE_ONLY_ISO = /^\d{4}-\d{2}-\d{2}$/;
 
 const PRODUCT_IDENTITIES = new Set([
+  // Evaluation identities are accepted by the contract even when no
+  // publication exists yet; the resolver must report that fact explicitly.
+  'apex|evaluation|50k-trailing-eod|50000',
+  'apex|evaluation|50k-trailing-intraday|50000',
   'apex|performance-account|25k-eod-trailing|25000',
   'apex|performance-account|50k-eod-trailing|50000',
   'apex|performance-account|100k-eod-trailing|100000',
@@ -51,13 +56,35 @@ type OpportunityCatalogRow = {
   cost_model_version: string;
   fill_model_version: string;
   rule_version: string;
+  objective_identity?: string;
+  economic_context?: string | null;
+  platform?: string | null;
+  source_completeness?: number | string | null;
+  inventory_complete?: boolean | null;
+  declared_candidate_count?: number | string | null;
+  evaluated_candidate_count?: number | string | null;
+  fee_plan?: string | null;
+  activation_fee?: string | number | null;
+  evaluation_fee?: string | number | null;
+  purchase_date?: string | null;
+  evaluation_days_remaining?: number | string | null;
   catalog_as_of: string | Date;
   latest_available_at: string | Date;
+  publication_available_at?: string | Date | null;
   latest_data_as_of: string | Date;
   latest_evaluated_at: string | Date;
   candidate_count: number | string;
   scope_rows: unknown;
 };
+
+const RESOLVER_TOKEN = /^[a-z0-9][a-z0-9._:/-]{0,255}$/;
+
+function resolverBool(value: string | null, name: string): boolean | string {
+  if (value === null) return false;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  return `${name} must be true or false`;
+}
 
 function catalogArray(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;
@@ -75,6 +102,27 @@ function catalogIso(value: unknown): string | null {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
+function newYorkDate(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(now);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function validDateOnly(value: string): boolean {
+  if (!DATE_ONLY_ISO.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function calendarAgeDays(purchaseDate: string, today: string): number {
+  const start = Date.parse(`${purchaseDate}T00:00:00Z`);
+  const end = Date.parse(`${today}T00:00:00Z`);
+  return Math.round((end - start) / 86_400_000);
+}
+
 async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
   return sql.begin('read only isolation level repeatable read', async (tx) => {
     const q = tx as unknown as typeof sql;
@@ -87,21 +135,39 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
                wee.source_snapshot_id, wee.source_snapshot_hash,
                wee.source_revision, wee.model_version,
                wee.cost_model_version, wee.fill_model_version,
-               wee.rule_version, wee.evaluation_key, wee.winner_id,
-               wee.available_at, wee.data_as_of, wee.evaluated_at,
+               wee.rule_version, CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.objective_identity ELSE NULL END AS objective_identity,
+               wee.provenance ->> 'economic_context' AS economic_context,
+               wee.provenance ->> 'platform' AS platform,
+               (eme.publication_state = 'closed_evaluation') AS inventory_complete,
+               eme.declared_candidate_count,
+               jsonb_array_length(jsonb_path_query_array(eme.inventory, '$[*] ? (@.status == "evaluated")')) AS evaluated_candidate_count,
+               wee.provenance -> 'fee_context' ->> 'fee_plan' AS fee_plan,
+               wee.provenance -> 'fee_context' ->> 'activation_fee' AS activation_fee,
+               wee.provenance -> 'fee_context' ->> 'evaluation_fee' AS evaluation_fee,
+               CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'purchase_date' ELSE NULL END AS purchase_date,
+               CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'evaluation_days_remaining' ELSE NULL END AS evaluation_days_remaining,
+               wee.source_completeness, wee.evaluation_key, wee.winner_id,
+               wee.available_at, eme.published_at AS publication_available_at, wee.data_as_of, wee.evaluated_at,
                ROW_NUMBER() OVER (
                  PARTITION BY wee.firm, wee.product, wee.plan,
                    wee.account_size, wee.stage, wee.horizon_days,
                    wee.currency, wee.source_snapshot_id,
                    wee.source_snapshot_hash, wee.model_version,
                    wee.cost_model_version, wee.fill_model_version,
-                   wee.rule_version, wee.winner_id
+                   wee.rule_version, CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.objective_identity ELSE NULL END,
+                   wee.provenance ->> 'economic_context', wee.provenance ->> 'platform',
+                   wee.provenance -> 'fee_context' ->> 'fee_plan',
+                   wee.provenance -> 'fee_context' ->> 'activation_fee',
+                   wee.provenance -> 'fee_context' ->> 'evaluation_fee',
+                   CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'purchase_date' ELSE NULL END,
+                   CASE WHEN wee.stage = 'new_eval_attempt' THEN wee.provenance -> 'fee_context' ->> 'evaluation_days_remaining' ELSE NULL END,
+                   wee.winner_id
                  ORDER BY wee.available_at DESC, wee.evaluated_at DESC, wee.id DESC
                ) AS evidence_ordinal,
                cutoff.as_of AS catalog_as_of
         FROM winner_economic_evaluations wee
         CROSS JOIN cutoff
-        JOIN economic_active_model_epoch eme ON eme.id = wee.epoch_id
+        JOIN opportunity_readable_epochs eme ON eme.id = wee.epoch_id
         JOIN winners w ON w.id = wee.winner_id
         JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
         WHERE wee.available_at <= cutoff.as_of
@@ -121,8 +187,15 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
              source_snapshot_id, source_snapshot_hash,
              ARRAY_AGG(DISTINCT source_revision ORDER BY source_revision) AS source_revisions,
              model_version, cost_model_version, fill_model_version, rule_version,
+             objective_identity, economic_context, platform, inventory_complete,
+             fee_plan, activation_fee, evaluation_fee,
+             purchase_date, evaluation_days_remaining,
+             MAX(declared_candidate_count) AS declared_candidate_count,
+             MAX(evaluated_candidate_count) AS evaluated_candidate_count,
+             MIN(source_completeness) AS source_completeness,
              MAX(catalog_as_of) AS catalog_as_of,
              MAX(available_at) AS latest_available_at,
+             MAX(publication_available_at) AS publication_available_at,
              MAX(data_as_of) AS latest_data_as_of,
              MAX(evaluated_at) AS latest_evaluated_at,
              COUNT(*) AS candidate_count,
@@ -134,7 +207,10 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
       WHERE evidence_ordinal = 1
       GROUP BY firm, product, plan, account_size, stage, horizon_days, currency,
                source_snapshot_id, source_snapshot_hash,
-               model_version, cost_model_version, fill_model_version, rule_version
+               model_version, cost_model_version, fill_model_version, rule_version,
+               objective_identity, economic_context, platform, inventory_complete,
+               fee_plan, activation_fee, evaluation_fee
+               , purchase_date, evaluation_days_remaining
       ORDER BY latest_available_at DESC, latest_data_as_of DESC,
                firm ASC, product ASC, plan ASC, account_size ASC,
                stage ASC, horizon_days ASC, currency ASC,
@@ -144,6 +220,188 @@ async function readOpportunityCatalog(): Promise<OpportunityCatalogRow[]> {
     ` as unknown as OpportunityCatalogRow[];
   });
 }
+
+// Resolve the user-facing account description to one immutable catalog pin.
+// This is deliberately a read-only discovery layer; the strict endpoint below
+// remains the only ranking implementation and the only replay interface.
+router.get('/api/opportunities/resolve', async (c) => {
+  const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
+  const firm = required(query, 'firm')?.toLowerCase() ?? null;
+  const accountSizeRaw = required(query, 'account_size');
+  const accountSize = accountSizeRaw && /^\d+$/.test(accountSizeRaw) ? Number(accountSizeRaw) : NaN;
+  const stage = required(query, 'stage') ?? 'new_eval_attempt';
+  const drawdown = required(query, 'drawdown_type')?.toLowerCase() ?? null;
+  const platform = required(query, 'platform')?.toLowerCase() ?? null;
+  const feePlan = required(query, 'fee_plan')?.toLowerCase() ?? null;
+  const activationFeeRaw = required(query, 'activation_fee') ?? (feePlan === 'no_activation_fee' ? '0' : null);
+  const activationFee = activationFeeRaw !== null && /^\d+(?:\.\d+)?$/.test(activationFeeRaw) ? Number(activationFeeRaw) : null;
+  const evaluationFeeRaw = required(query, 'evaluation_fee');
+  const evaluationFee = evaluationFeeRaw !== null && /^\d+(?:\.\d+)?$/.test(evaluationFeeRaw) ? Number(evaluationFeeRaw) : null;
+  const horizonRaw = required(query, 'horizon_days');
+  const horizon = horizonRaw && /^\d+$/.test(horizonRaw) ? Number(horizonRaw) : null;
+  const purchasedRaw = required(query, 'purchased');
+  const untouchedRaw = required(query, 'untouched');
+  const purchased = resolverBool(purchasedRaw, 'purchased');
+  const untouched = resolverBool(untouchedRaw, 'untouched');
+  const requestedEconomicContext = required(query, 'economic_context');
+  const purchaseDate = required(query, 'purchase_date');
+  if (!firm || !RESOLVER_TOKEN.test(firm)) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'firm is required' }, 400);
+  }
+  if (!Number.isSafeInteger(accountSize) || accountSize < 1) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'account_size must be a positive integer' }, 400);
+  }
+  if (horizonRaw !== null && (!Number.isSafeInteger(horizon) || horizon < 1)) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'horizon_days must be a positive integer' }, 400);
+  }
+  if (typeof purchased === 'string' || typeof untouched === 'string') {
+    return c.json({ error: 'invalid_resolution_request', reason: typeof purchased === 'string' ? purchased : untouched }, 400);
+  }
+  if (!requestedEconomicContext && (purchasedRaw === null || untouchedRaw === null)) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'purchased and untouched are required (or provide economic_context)' }, 400);
+  }
+  if (!requestedEconomicContext && purchased !== untouched) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'purchased and untouched must describe one coherent account state' }, 400);
+  }
+  const economicContext = requestedEconomicContext
+    ?? (purchased && untouched ? 'purchased_untouched' : 'new_purchase');
+  if (requestedEconomicContext) {
+    const expectedFlag = economicContext === 'purchased_untouched';
+    if ((purchasedRaw !== null && purchased !== expectedFlag)
+      || (untouchedRaw !== null && untouched !== expectedFlag)) {
+      return c.json({ error: 'invalid_resolution_request', reason: 'economic_context conflicts with purchased/untouched state' }, 400);
+    }
+  }
+  if (economicContext !== 'new_purchase' && economicContext !== 'purchased_untouched') {
+    return c.json({ error: 'invalid_resolution_request', reason: 'economic_context must be new_purchase or purchased_untouched' }, 400);
+  }
+  let evaluationDaysRemaining: number | null = null;
+  if (economicContext === 'purchased_untouched') {
+    if (!purchaseDate) {
+      return c.json({ error: 'purchase_date_required', reason: 'Provide the purchase date for the untouched evaluation.', purchased, untouched, economic_context: economicContext }, 409);
+    }
+    if (!validDateOnly(purchaseDate)) {
+      return c.json({ error: 'invalid_resolution_request', reason: 'purchase_date must be a valid ISO calendar date (YYYY-MM-DD)' }, 400);
+    }
+    const today = newYorkDate();
+    const age = calendarAgeDays(purchaseDate, today);
+    if (age < 0) {
+      return c.json({ error: 'invalid_resolution_request', reason: 'purchase_date cannot be in the future' }, 400);
+    }
+    if (age >= 30) {
+      return c.json({ error: 'evaluation_expired', reason: 'The 30-day evaluation window has expired.', purchase_date: purchaseDate, evaluation_days_remaining: 0, purchased, untouched, economic_context: economicContext }, 409);
+    }
+    evaluationDaysRemaining = 30 - age;
+  }
+  if (stage !== 'new_eval_attempt') {
+    return c.json({ error: 'unsupported_resolution_stage', reason: 'resolver currently supports new evaluation attempts only' }, 409);
+  }
+  if (drawdown && drawdown !== 'eod' && drawdown !== 'intraday') {
+    return c.json({ error: 'invalid_resolution_request', reason: 'drawdown_type must be eod or intraday' }, 400);
+  }
+  if (drawdown === null) {
+    return c.json({ error: 'ambiguous_product_variant', reason: 'Trailing drawdown may be intraday or EOD; choose one variant.', supported_variants: ['eod', 'intraday'], purchased, untouched, economic_context: economicContext }, 409);
+  }
+  if (!feePlan || !['standard', 'no_activation_fee'].includes(feePlan)) {
+    return c.json({ error: 'ambiguous_fee_context', reason: 'Provide the evaluation fee plan.', supported_fee_plans: ['standard', 'no_activation_fee'], purchased, untouched, economic_context: economicContext }, 409);
+  }
+  if (activationFeeRaw !== null && (activationFee === null || !Number.isFinite(activationFee))) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'activation_fee must be a finite nonnegative amount' }, 400);
+  }
+  if (activationFeeRaw === null || activationFee === null) {
+    return c.json({ error: 'fee_context_required', reason: 'Provide the authoritative activation fee for the purchased evaluation.', purchased, untouched, economic_context: economicContext }, 409);
+  }
+  if (evaluationFeeRaw !== null && (evaluationFee === null || !Number.isFinite(evaluationFee))) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'evaluation_fee must be a finite nonnegative amount' }, 400);
+  }
+  if (feePlan === 'no_activation_fee' && activationFee !== 0) {
+    return c.json({ error: 'invalid_resolution_request', reason: 'No Activation Fee requires activation_fee=0' }, 400);
+  }
+  if (drawdown === 'intraday' && !platform) {
+    return c.json({ error: 'ambiguous_product_variant', reason: 'Apex intraday evaluation rules depend on the trading platform; provide platform metadata.', supported_platforms: ['tradovate', 'rithmic', 'wealthcharts'], purchased, untouched, economic_context: economicContext }, 409);
+  }
+  if (platform && !['tradovate', 'rithmic', 'wealthcharts'].includes(platform)) {
+    return c.json({ error: 'unsupported_product', reason: `Unsupported Apex evaluation platform: ${platform}`, supported_platforms: ['tradovate', 'rithmic', 'wealthcharts'], purchased, untouched, economic_context: economicContext }, 409);
+  }
+  try {
+    const rows = await readOpportunityCatalog();
+    const supported = rows.filter((row) => row.firm === firm && Number(row.account_size) === accountSize && row.stage === stage);
+    const variants = [...new Set(
+      [...PRODUCT_IDENTITIES]
+        .filter((identity) => identity.startsWith(`${firm}|evaluation|`) && identity.endsWith(`|${accountSize}`))
+        .map((identity) => identity.split('|')[2].includes('intraday') ? 'intraday' : 'eod'),
+    )].sort();
+    if (!variants.length) {
+      return c.json({ error: 'unsupported_product', reason: 'No supported evaluation product exists for this firm and account size.', purchased, untouched, economic_context: economicContext }, 409);
+    }
+    const matching = supported.filter((row) => {
+      if (!PRODUCT_IDENTITIES.has(`${row.firm}|${row.product}|${row.plan}|${Number(row.account_size)}`)) return false;
+      if (row.stage !== 'new_eval_attempt' || row.product !== 'evaluation') return false;
+      if (row.plan !== `${accountSize / 1000}k-trailing-${drawdown}`) return false;
+      if (horizon !== null && Number(row.horizon_days) !== horizon) return false;
+      if (row.economic_context !== economicContext) return false;
+      if (drawdown === 'intraday' && row.platform !== platform) return false;
+      if (row.fee_plan !== feePlan || Number(row.activation_fee) !== activationFee) return false;
+      if (evaluationFee !== null && Number(row.evaluation_fee) !== evaluationFee) return false;
+      if (economicContext === 'purchased_untouched'
+        && (row.purchase_date !== purchaseDate || Number(row.evaluation_days_remaining) !== evaluationDaysRemaining)) return false;
+      return row.inventory_complete === true && Number(row.source_completeness) >= 1;
+    });
+    if (!matching.length) {
+      return c.json({
+        error: 'no_evaluation_publication',
+        reason: drawdown
+          ? `No completed ${firm} ${accountSize} evaluation publication exists for the ${drawdown} drawdown variant.`
+          : 'No completed evaluation publication exists for this account identity.',
+        supported_variants: variants,
+        publication: { source_available: rows.length > 0, status: 'unavailable' },
+        purchased, untouched, economic_context: economicContext,
+        ...(purchaseDate ? { purchase_date: purchaseDate, evaluation_days_remaining: evaluationDaysRemaining } : {}),
+      }, 409);
+    }
+    const horizons = [...new Set(matching.map((row) => Number(row.horizon_days)))].sort((a, b) => a - b);
+    if (horizon === null && horizons.length > 1) {
+      return c.json({ error: 'ambiguous_publication', reason: 'Multiple decision horizons are published; provide horizon_days.', supported_horizons: horizons, purchased, untouched, economic_context: economicContext }, 409);
+    }
+    matching.sort((a, b) => Date.parse(String(b.publication_available_at ?? b.latest_available_at)) - Date.parse(String(a.publication_available_at ?? a.latest_available_at))
+      || a.source_snapshot_id.localeCompare(b.source_snapshot_id));
+    const row = matching[0];
+    const scopeRows = catalogArray(row.scope_rows).filter((entry): entry is { evaluation_key: string; winner_id: string } => (
+      Boolean(entry) && typeof entry === 'object'
+      && typeof (entry as Record<string, unknown>).evaluation_key === 'string'
+      && typeof (entry as Record<string, unknown>).winner_id === 'string'
+    ));
+    if (scopeRows.length !== Number(row.candidate_count) || scopeRows.length < 1
+      || scopeRows.length !== Number(row.evaluated_candidate_count)) {
+      return c.json({ error: 'publication_incomplete', reason: 'The compatible publication scope or inventory coverage is incomplete.', purchased, untouched, economic_context: economicContext }, 409);
+    }
+    const asOf = catalogIso(row.catalog_as_of);
+    if (!asOf) throw new Error('invalid publication cutoff');
+    const identity = {
+      as_of: asOf, snapshot_id: row.source_snapshot_id, snapshot_hash: row.source_snapshot_hash,
+      ranking_policy_version: OPPORTUNITY_POLICY_VERSION, strategy_scope_version: STRATEGY_SCOPE_VERSION,
+      strategy_scope_fingerprint: computeStrategyScopeFingerprint(scopeRows as OpportunityEvidenceRow[]),
+      firm: row.firm, product: row.product, plan: row.plan, account_size: Number(row.account_size),
+      stage: row.stage, currency: row.currency, horizon_days: Number(row.horizon_days),
+      model_version: row.model_version, cost_model_version: row.cost_model_version,
+      fill_model_version: row.fill_model_version, rule_version: row.rule_version,
+      evidence_tier: 'actionable', max_data_age_days: 7, limit: 25,
+    };
+    const params = new URLSearchParams(Object.entries(identity).map(([key, value]) => [key, String(value)]));
+    return c.json({ contract_version: OPPORTUNITY_CONTRACT_VERSION, resolved: true, purchased, untouched, economic_context: economicContext,
+      context: { objective: OPPORTUNITY_POLICY_VERSION, economic_context: row.economic_context,
+        fee_context: { fee_plan: row.fee_plan, activation_fee: Number(row.activation_fee), evaluation_fee: Number(row.evaluation_fee),
+          ...(economicContext === 'purchased_untouched' ? { purchase_date: row.purchase_date, evaluation_days_remaining: Number(row.evaluation_days_remaining) } : {}) },
+        evaluation_fee_treatment: economicContext === 'purchased_untouched' ? 'sunk_cost_disclosed' : 'included_in_publication' },
+      publication: { status: 'available', source_snapshot_id: identity.snapshot_id, source_snapshot_hash: identity.snapshot_hash,
+        as_of: identity.as_of, candidate_count: scopeRows.length, complete_within_scope: true, complete_inventory: true,
+        declared_candidate_count: Number(row.declared_candidate_count), excluded_candidate_count: Number(row.declared_candidate_count) - scopeRows.length },
+      request: identity, canonical_url: `/api/opportunities?${params.toString()}` });
+  } catch (error) {
+    console.error('Opportunity resolver query failed:', error);
+    return c.json({ error: 'opportunity_resolver_unavailable', reason: 'The immutable opportunity identity source could not be read.', contract_version: OPPORTUNITY_CONTRACT_VERSION }, 503);
+  }
+});
 
 function required(query: Record<string, string>, key: string): string | null {
   const value = query[key];
@@ -223,6 +481,9 @@ export function parseOpportunityRequest(
   if (!PRODUCT_IDENTITIES.has(productIdentity)) {
     return { ok: false, error: 'unsupported or contradictory firm/product/plan/account_size identity' };
   }
+  if ((query.product === 'evaluation') !== (stage === 'new_eval_attempt')) {
+    return { ok: false, error: 'product and lifecycle stage are contradictory' };
+  }
 
   const limitRaw = query.limit ?? '25';
   const limit = positiveInteger(limitRaw, 'limit', 100);
@@ -290,7 +551,7 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
                  ORDER BY wee.available_at DESC, wee.evaluated_at DESC, wee.id DESC
                ) AS evidence_ordinal
         FROM winner_economic_evaluations wee
-        JOIN economic_model_epochs eme ON eme.id = wee.epoch_id
+        JOIN opportunity_readable_epochs eme ON eme.id = wee.epoch_id
         WHERE wee.firm = ${request.firm}
           AND wee.product = ${request.product}
           AND wee.plan = ${request.plan}
@@ -332,7 +593,12 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
              e.integrity_reasons, e.source_completeness, e.lifecycle_result,
              e.provenance, e.duplicate_evidence_count,
              w.name AS winner_name, w.strategy_type_id, w.instrument_id,
-             w.parameters, r.parameter_hash, w.best_session, w.winner_mode,
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->'parameters'
+                  ELSE w.parameters END AS parameters,
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'parameter_hash'
+                  ELSE r.parameter_hash END AS parameter_hash,
+             CASE WHEN e.stage = 'new_eval_attempt' THEN e.provenance->>'evaluated_session'
+                  ELSE w.best_session END AS best_session, w.winner_mode,
              w.created_at AT TIME ZONE 'UTC' AS winner_created_at,
              w.edge_status, w.edge_gate_version,
              w.edge_oos_start, w.edge_oos_end, w.oos_trade_count,
@@ -479,6 +745,13 @@ router.get('/api/opportunities/catalog', async (c) => {
           latest_available_at: catalogIso(row.latest_available_at),
           latest_data_as_of: catalogIso(row.latest_data_as_of),
           latest_evaluated_at: catalogIso(row.latest_evaluated_at),
+          economic_context: row.economic_context ?? null,
+          platform: row.platform ?? null,
+          fee_plan: row.fee_plan ?? null,
+          activation_fee: row.activation_fee == null ? null : Number(row.activation_fee),
+          evaluation_fee: row.evaluation_fee == null ? null : Number(row.evaluation_fee),
+          source_completeness: row.source_completeness == null ? null : Number(row.source_completeness),
+          inventory_complete: row.inventory_complete === true,
         };
         const validated = parseOpportunityRequest({
           as_of: option.as_of,
