@@ -1,38 +1,54 @@
-# Issue 1930 draft review status
+# Issue 1930 review and release status
 
-Reviewed code revision: `bf57d13fcc7086dfbff0c31a095d6b36883e5787`.
+## Implementation verification
 
-Independent reviewer: OpenCode `zai-coding-plan/glm-5.3-flash`, 2026-09-15.
-The final review received all 17 complete diff sections, confirmed none was
-truncated, and returned **code correctness PASS** and **security PASS**, with
-no remaining blocking findings for this implementation foundation.
+Independent complete-diff and follow-up reviews used OpenCode
+`zai-coding-plan/glm-5.3-flash` on 2026-09-15. Reviewed changes through Ralph
+`d881d6a6` and Dora `15b2e828` received code-correctness and dedicated-security
+PASS results. Later higher-timeframe replay corrections
+remain subject to their own delta reviews; earlier PASS results do not cover
+unreviewed changes. Review artifacts are retained under `/home/jdrolls/ralph-artifacts/1930/reviews`
+on Jarvis.
 
-The first review found that changing the weekly full-window score to NULL
-would suppress the existing critical-live alarm. The corrected implementation
-preserves the legacy fresh/forward score and uses NULL only for insufficient
-recent evidence. The review also led to TRUNCATE protection, numeric-only
-thresholds, source-hash format validation, population reconciliation, validated
-strategy filter identity, and bounded research pagination.
+Verification completed during implementation:
 
-Validation at the reviewed revision:
+- Full API suite: 546 passed before the additional freshness-route regression;
+  the focused route suite including that regression passed 12 tests.
+- Dora consumer suite: 70 tests / 307 assertions passed.
+- Dashboard production build passed.
+- Source-coverage and runner regression suite: 12 passed.
+- Higher-timeframe replay integration: 2 passed.
+- All eight required Ralph checks passed at `d881d6a6`; recheck the final head.
+- Two older synthetic refresh-fixture failures reproduce on unchanged main;
+  they are not reported as passing.
 
-- Full API suite: 534 passed; API build passed.
-- Focused producer, clock/censoring and score regression tests: 15 passed.
-- All eight required Ralph CI checks passed.
-- Broader focused engine tests had two failures in stale synthetic refresh
-  fixtures; both reproduce on unchanged origin/main. These are not claimed as
-  passing, and the local dependency environment used the committed dev lock.
+## Evidence recovered and evaluated
 
-## Release remains blocked
+Historical source evidence was recovered on Jarvis, Ralph Discovery, and Ralph
+Live. The earlier archive audit is superseded where it claimed the evidence
+was unavailable. See `1930-historical-results.md` for the bounded experiment,
+source receipts, coverage limitations, and metric lineage.
 
-This review validates the draft foundation, not recommendation quality. There
-is no source-backed discovery publication, calibrated selection policy,
-completed historical holdout, or live ordinary-language acceptance. No
-production migration/publication/default promotion has occurred. The precise
-historical evidence recovery gate is recorded in
-`../archive/reports/ISSUE_1930_EVIDENCE_AUDIT.md`.
+A read-only production capture reconciled 46,922 inventory rows and 423 initial
+candidates: 167 measured, 253 excluded for missing market sessions, and three
+for no backtest trades. The resulting publication has been exercised only in
+an isolated local PostgreSQL/API instance, explicitly marked unvalidated.
+Actual Dora CLI checks covered bare discovery, evaluation discovery, and an
+optional fee overlay. Stable pinned ranking and pagination were checked.
+These local checks do not count as live deployment acceptance.
 
-Coordinated Dora consumer draft: `jdrolls/dora-cc#1672`. Its separate final
-review and CI receipts must be checked before any future merge. Preserve the
-existing immutable economic publications and installed default until all
-release acceptance requirements are satisfied.
+## Release gate remains unresolved
+
+The initial 50-candidate NQ/MNQ experiment produced no qualifying calibration
+or holdout shortlist. The 150-candidate broader replay also produced no
+qualifying calibration shortlist; its raw output is retained and its trailing
+source coverage audit excluded 16 rows and retained 155. A full supported-timeframe
+extension is declared in `1930-validation-plan.md`. None of these facts
+authorizes claiming calibrated recommendation quality.
+
+No production migration, discovery publication, default promotion, merge, or
+deployment has occurred. Ralph PR #1931 and Dora PR #1672 remain drafts.
+Release requires a defensible policy-validation result, final independent
+reviews and CI, git-only deployment, installation of the reviewed Dora skill,
+and live ordinary-language acceptance. Preserve the existing immutable cash
+publications throughout.

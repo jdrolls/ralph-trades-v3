@@ -67,3 +67,26 @@ The extension admits symbols by source availability and coverage only, retains
 the same frozen decisions and gates, and records every exclusion. The initial
 negative result remains part of the report. Recommendation promotion remains
 blocked until independent review supports the calibration and holdout evidence.
+
+## Completed 150-candidate broader replay
+
+The original broader replay is preserved with SHA-256
+`e350257bada97732a60bff69c93734284427fe390a91b94fa07eb4725dff82db`.
+Independent source-hash and completed-session auditing removed 16 rows whose
+source files ended before the decision cutoff. The audited report is
+`historical-broader-coverage-audited.json`, SHA-256
+`836784ebe5f2a6f5976fc81dee67aca7cd9b229fe77822c3280c2086aab6cd74`,
+retained under `/home/jdrolls/ralph-artifacts/1930` on Jarvis.
+
+The corrected sample contains 149 calibration rows (8 passes, 91 failures,
+50 expirations) and six NQ holdout rows (1 pass, 4 failures, 1 expiration).
+No candidate met the predeclared quality gates. The 21/45-day fixed-policy
+recent-window diagnostics also selected no holdout candidate. The cash-mean
+leader failed; median and leave-largest-out cash selected a different leader
+that expired. Parameter-neighbor stability remains unidentifiable in this
+six-row holdout. These are descriptive results, not calibrated policy approval.
+
+The full supported-timeframe extension now removes the runner's arbitrary
+1m-only restriction and sample cap. Its 1,411 admitted candidates retain the
+same April/July dates and threshold grid. Earlier negative reports remain
+part of the evidence; the extension does not erase or replace them.

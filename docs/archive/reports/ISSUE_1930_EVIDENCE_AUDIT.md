@@ -1,5 +1,9 @@
 # Issue 1930 evidence audit
 
+> Superseded archive-search conclusion: see the recovered-source addendum below and
+> [the current historical results](../../discovery/1930-historical-results.md).
+> Original observations are retained as dated evidence, not the current gate status.
+
 Audit date: 2026-09-15. This report records read-only production checks and
 does not backfill provenance or claim a historical holdout.
 
@@ -151,3 +155,73 @@ reconstruction cohort, not a validated historical candidate universe: historical
 edge-validation availability and survivorship must also be checked. Source
 identity, backup provenance, and feasible decision/holdout dates remain under
 investigation. The broad archive-absence conclusion is withdrawn.
+
+---
+
+## Recovered-source addendum
+
+Audit date: 2026-09-15. This addendum supersedes the earlier archive-search
+inference about source availability. It records source-only checks and does
+not claim calibrated policy validity or a live holdout result.
+
+## Recovered source locations
+
+- Jarvis live engine tree: `/home/jdrolls/live/ralph-trades-v3/engine/data`.
+- Jarvis protection copy: `/media/backups/server-first/ralph-trades-engine/data`.
+  The copy contains `daily_bars`, `nt_exports`, and `results`; its adjacent
+  `BACKUP_SCOPE.md` identifies it as a protection copy of the Jarvis engine
+  tree.
+- Discovery host source tree: `/root/live/ralph-trades-v3/engine/data`.
+  The relevant daily files are under `engine/data/daily_bars`.
+
+The Jarvis protection copy contains stitched NQ/MNQ caches ending April 17
+with April 17–18 filesystem timestamps. Its `ibkr_backfill.log` records the
+NQ and MNQ saves and is bound by
+`/home/jdrolls/ralph-artifacts/1930/broader-sources/verified-prefix-receipts.json`.
+These are useful source receipts for the April prefix; filesystem timestamps
+remain supporting evidence rather than signed decision-time attestations.
+
+## Source-host cutoff audit
+
+On the discovery host, daily files were admitted only when both source-host
+ctime and mtime were at or before the cutoff. Session dates were derived from
+bar timestamps using the canonical `cme-globex` calendar, without strategy
+execution, PnL, or outcome inspection.
+
+For Apr 20–Jul 31 (75 expected sessions):
+
+- NQ covered 75/75 sessions.
+- MNQ covered 69/75; May 15 and May 18–22 are missing.
+- Other broader-cohort symbols were incomplete; only NQ had complete coverage.
+
+The NQ August source package is
+`/home/jdrolls/ralph-artifacts/1930/august-nq-sources`.
+Its corrected manifest is SHA-256
+`8fd9c4ee2499da8a1ca6a5c32bf56f7f130de80c24a61bbae132c1c98800bad1` and binds
+84 source-host files. Every selected file has source-host ctime and mtime
+before `2026-08-01T00:00Z`, and every source-host hash matches its local copy.
+The known frame has 949,140 rows through July 31 and SHA-256
+`35977018035b0318ab0a9dd1f004659e30394773002a2bc21451a3a66ef148d4`; its
+source-only session coverage is 75/75.
+
+The copied producer receipt is `ibkr_backfill.log`, SHA-256
+`8322f3fd5f13fb6c08c69e030acbe106d6b9c78137300a9f26183f79429db8b4`.
+The receipt documents the producer environment, but no signed per-file
+manifest was found on the discovery host. The corrected manifest therefore
+records source-host stat/hash evidence and the receipt linkage without calling
+it release-grade attestation.
+
+## Historical-date limits
+
+The source-host monthly cutoff audit found no NQ or MNQ files satisfying both
+ctime and mtime before May 1 or June 1. NQ is complete for the July 1 cutoff
+(52/52 sessions) and August 1 cutoff (75/75). MNQ is incomplete at both
+cutoffs because of the six missing May sessions. Thus July and August are
+source-backed candidate dates only for NQ; the April calibration and July
+comparison remain separate evidence, and the July negative result is retained.
+
+The recovered archives correct the earlier statement that no historical source
+copy existed. They do not by themselves establish candidate availability,
+complete intraday bars, policy calibration, or a no-lookahead holdout. Any
+August experiment must freeze the calibrated policy before inspecting its
+outcomes and retain the source manifest, receipt, and session-gap accounting.
