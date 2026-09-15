@@ -78,6 +78,7 @@ def _rows(rows: Iterable[dict[str, Any]], label: str) -> list[dict[str, Any]]:
                 raise ValueError(f"{ident} outcome {key} must be boolean or null")
         result.append({"id": ident, "decision_at": decision_at, "features": features,
                        "diversity_key": row.get("diversity_key", ident),
+                       "legacy_cash": row.get("legacy_cash", {}),
                        "outcome": outcome, "outcome_end": outcome_end})
     return result
 
@@ -149,6 +150,23 @@ def _metrics(selected: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _legacy_select(rows):
+    """Compare prior cash ordering, without inventing historical certificates."""
+    selected = {}
+    for row in rows:
+        cash = row['legacy_cash']
+        value = cash.get('mean_net_cash')
+        if cash.get('status') != 'observed' or isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if not float('-inf') < value < float('inf'):
+            continue
+        key = (-value, row['id'])
+        previous = selected.get(row['decision_at'])
+        if previous is None or key < previous[0]:
+            selected[row['decision_at']] = (key, row)
+    return [selected[day][1] for day in sorted(selected)]
+
+
 def _thresholds() -> Iterable[dict[str, float]]:
     for trades in GRID["min_trades"]:
         for failure in GRID["max_failure_upper_bound"]:
@@ -182,6 +200,9 @@ def compare(calibration: list[dict[str, Any]], holdout: list[dict[str, Any]]) ->
         tuned.append((objective, threshold, selected))
     _, chosen, calibration_selected = max(tuned, key=lambda item: (item[0], str(item[1])))
     selected_holdout = _select(holdout, chosen, "fast")
+    legacy = _legacy_select(holdout)
+    top_picks = list({row['decision_at']: next(item for item in selected_holdout
+        if item['decision_at'] == row['decision_at']) for row in selected_holdout}.values())
     default = {"min_trades": 10, "max_failure_upper_bound": 0.5,
                "max_drawdown": 1500.0, "min_blocks": 1}
     default_holdout = _select(holdout, default, "fast")
@@ -197,6 +218,11 @@ def compare(calibration: list[dict[str, Any]], holdout: list[dict[str, Any]]) ->
                         "metrics": _metrics(calibration_selected)},
         "holdout": {"selected_ids": [r["id"] for r in selected_holdout],
                      "metrics": _metrics(selected_holdout)},
+        "proposed_top_pick_holdout": {"selected_ids": [row['id'] for row in top_picks], 'metrics': _metrics(top_picks)},
+        "legacy_cash_holdout": {"selected_ids": [row['id'] for row in legacy], 'metrics': _metrics(legacy),
+            'scope': 'prior_cash_ordering_before_execution_certificate_gate',
+            'historical_certificate_state': 'unavailable_not_assumed',
+            'fee_scenario': 'modeled_evaluation_59_activation_0_not_historical_quote'},
         "default_fast_holdout": {"thresholds": default,
                                   "selected_ids": [r["id"] for r in default_holdout],
                                   "metrics": _metrics(default_holdout)},

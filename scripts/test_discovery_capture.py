@@ -21,6 +21,7 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
     trades = backtester.run(data, signals, tp_ticks=100, sl_ticks=100)
     params = {'tp_ticks': 100, 'sl_ticks': 100, 'contract_size': 1}
     replay = {'trades': trades, 'data_end_timestamp': data.index[-1],
+        'market_bar_index': data.index,
         'market_session_days': {'cme_futures': []},
         'dataset_provenance': {'dataset_hash': 'fixture', 'start': data.index[0].isoformat()},
         'backtest_execution_contract': backtester.execution_assumptions,

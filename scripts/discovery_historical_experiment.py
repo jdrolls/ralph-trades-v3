@@ -33,6 +33,7 @@ from src.data.loader import resample_to_timeframe
 from src.utils.trading_calendar import get_trading_days, trading_session_ordinals
 from discovery_policy_comparison import compare
 from discovery_legacy_cash import prior_legacy_cash_baseline
+from discovery_timed_paths import build_timed_paths
 
 HISTORICAL_REVISION = 'b7c2c553188810d4d8431389a450cbb4c5e78594'
 CALIBRATION_DAY = date(2026, 4, 20)
@@ -91,7 +92,7 @@ def candidate_universe(manifest, limit):
     return selected, excluded
 
 
-def replay(row, frame, *, trade_start=None):
+def replay(row, frame, *, trade_start=None, timed=True):
     symbol = row['instrument_id'].split('.')[0]
     params = dict(row['parameters'])
     size = float(params.pop('contract_size', 1))
@@ -120,11 +121,10 @@ def replay(row, frame, *, trade_start=None):
     if costs is None or not verified: raise ValueError('unverified_equity_paths_or_costs')
     days = trading_session_ordinals(trades['CloseTime'], config.session_calendar_id)
     entries = trading_session_ordinals(trades['EntryTime'], config.session_calendar_id)
-    if any(a != b for a, b in zip(days, entries)):
-        raise ValueError('cross_session_trade_requires_entry_aware_replay')
-    paths = tuple(TradePath(int(day), float(trades.iloc[i]['Profit']),
-        tuple(float(v) for v in values[offsets[i]:offsets[i+1]]), float(costs[i]))
-        for i, day in enumerate(days))
+    paths = (build_timed_paths(trades, frame.index, config.session_calendar_id, values, offsets, costs)
+             if timed else tuple(TradePath(int(day), float(trades.iloc[i]['Profit']),
+                 tuple(float(v) for v in values[offsets[i]:offsets[i+1]]), float(costs[i]))
+                 for i, day in enumerate(days)))
     return paths, config
 
 
@@ -145,7 +145,8 @@ def prior_features(row, frame, decision):
     if missing: raise ValueError('missing_prior_market_sessions:' + ','.join(missing))
     quality = evaluate_quality(paths, decisions, config, data_end_day=last)
     total = quality.complete_count + quality.censored_count
-    recent = [p for p in paths if day - 30 <= p.session_day < day]
+    recent = [p for p in paths if day - 30 <= p.session_day < day
+              and getattr(p, 'entry_session_day', p.session_day) >= day - 30 and getattr(p, 'closed', True)]
     net = sum(p.terminal_profit for p in recent)
     balance = peak = drawdown = 0.0
     for path in recent:
@@ -214,7 +215,7 @@ def run(args):
                 prior = frames[symbol][block].loc[frames[symbol][block].index < pd.Timestamp(decision, tz='UTC')]
                 try:
                     cash_paths, cash_config = replay(row, prior,
-                        trade_start=pd.Timestamp(decision - timedelta(days=365), tz='UTC'))
+                        trade_start=pd.Timestamp(decision - timedelta(days=365), tz='UTC'), timed=False)
                     legacy = prior_legacy_cash_baseline(cash_paths, cash_config,
                         decision.toordinal(), symbol, float(row['parameters'].get('contract_size', 1)))
                 except ValueError as exc:

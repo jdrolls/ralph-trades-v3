@@ -49,6 +49,7 @@ def discovery_inventory_query():
 
 def replay_candidate(winner):
     import pandas as pd
+    from discovery_timed_paths import build_timed_paths
     try:
         sizing = float(winner['parameters'].get('contract_size', 1))
         config, _ = purchased_apex_50k_contracts(sizing, platform='tradovate')
@@ -73,11 +74,10 @@ def replay_candidate(winner):
         raise ValueError('missing verified chronological equity paths/costs')
     days = trading_session_ordinals(frame['CloseTime'], config.session_calendar_id)
     entry_days = trading_session_ordinals(pd.to_datetime(frame['EntryTime'], utc=True), config.session_calendar_id)
-    if any(int(entry) != int(close) for entry, close in zip(entry_days, days)):
-        raise CandidateExclusion('cross_session_trade_requires_entry_aware_replay')
-    paths = tuple(TradePath(int(day), float(frame.iloc[i]['Profit']),
-        tuple(float(v) for v in values[offsets[i]:offsets[i+1]]), float(costs[i]))
-        for i, day in enumerate(days))
+    if replay.get('market_bar_index') is None:
+        raise ValueError('backtest is missing original market-bar clock')
+    paths = build_timed_paths(frame, replay['market_bar_index'], config.session_calendar_id,
+                              values, offsets, costs)
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
     # A bar timestamp does not prove that its session has finished. Use only
     # preceding sessions for fully observed deadline denominators.
@@ -111,7 +111,8 @@ def replay_candidate(winner):
                 'quality': asdict(evaluate_quality(paths, forward_decisions, config, data_end_day=end_day))}
         else:
             post_discovery = {'status': 'insufficient', 'reason': 'no_fully_observed_session_since_discovery'}
-    recent = [path for path in paths if end_day - 29 <= path.session_day <= end_day]
+    recent = [path for path in paths if end_day - 29 <= path.session_day <= end_day
+              and path.entry_session_day >= end_day - 29 and path.closed]
     net = sum(path.terminal_profit for path in recent)
     balance = peak = drawdown = 0.0
     for path in recent:
@@ -127,6 +128,7 @@ def replay_candidate(winner):
             'training_end': winner.get('backtest_end'),
             'current_edge_validated_at': winner.get('edge_validated_at')},
         'evaluation_sample': 'retrospective_sliding_starts_not_forward_validation',
+        'start_policy': 'fresh_account_waits_for_next_new_strategy_trade; never_inherits_open_position',
         'strategy_type': winner['strategy_type_id'], 'instrument': winner['instrument_id'],
         'parameters': replay['parameters'], 'parameter_hash': digest(replay['parameters']),
         'sizing': sizing, 'session': 'GLOBEX', 'rule_version': EVALUATION_RULE_VERSION,
@@ -139,6 +141,7 @@ def replay_candidate(winner):
         'execution_contract': replay['backtest_execution_contract'],
         'quality': quality, 'post_discovery': post_discovery,
         'recent': {'window_calendar_days': 30, 'start_day': end_day - 29,
+            'scope': 'completed_trades_entered_and_exited_inside_window',
             'end_day': end_day, 'net_profit': net, 'trades': len(recent),
             'max_drawdown': drawdown, 'status': 'insufficient' if len(recent) < 10
                 else 'observed_positive' if net > 0 else 'observed_nonpositive'},

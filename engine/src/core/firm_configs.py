@@ -1975,6 +1975,7 @@ def score_winner_all_firms_batched(
     if backtest_only:
         return {"__backtest__": {
             "trades": trades_df,
+            "market_bar_index": df_1m.index,
             "market_session_days": {
                 calendar: sorted(set(int(day) for day in trading_session_ordinals(df_1m.index, calendar)))
                 for calendar in {configs[pair].session_calendar_id for pair in valid_pairs}
