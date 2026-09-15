@@ -210,9 +210,13 @@ def prior_features(row, frame, decision):
     config, _ = purchased_apex_50k_contracts(float(row['parameters'].get('contract_size', 1)), platform='tradovate')
     # All inputs, including completed evaluation outcomes used as features,
     # stop before the historical decision. Censored starts retain bounds.
-    last = min(day - 1, int(trading_session_ordinals(frame.index[-1:], config.session_calendar_id)[0]))
     first = max(day - 365, available + 1, int(trading_session_ordinals(frame.index[:1], config.session_calendar_id)[0]))
-    decisions = [d.toordinal() for d in get_trading_days(date.fromordinal(first), date.fromordinal(last))]
+    # Demand coverage through the last completed market session before the
+    # decision, not merely through the last row present in a stale source.
+    decisions = [d.toordinal() for d in get_trading_days(date.fromordinal(first), decision - timedelta(days=1))]
+    if not decisions:
+        raise ValueError('no_prior_market_sessions')
+    last = decisions[-1]
     observed = set(trading_session_ordinals(frame.index, config.session_calendar_id))
     missing = [date.fromordinal(day).isoformat() for day in decisions if day not in observed]
     if missing: raise ValueError('missing_prior_market_sessions:' + ','.join(missing))

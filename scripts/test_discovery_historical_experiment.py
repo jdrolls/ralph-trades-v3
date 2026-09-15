@@ -73,6 +73,16 @@ def test_derived_nullable_session_flags_are_not_reused(tmp_path):
     assert session_close_mask(loaded).tolist() == [False, True]
 
 
+def test_stale_source_cannot_shorten_required_prior_coverage(monkeypatch):
+    import pytest
+    frame = pd.DataFrame({'Close': [1.]}, index=pd.to_datetime(['2026-06-01T15:00Z']))
+    def must_not_replay(*args, **kwargs):
+        raise AssertionError('coverage must fail before replay')
+    monkeypatch.setattr(experiment, 'replay', must_not_replay)
+    with pytest.raises(ValueError, match='missing_prior_market_sessions:2026-06-02'):
+        experiment.prior_features({'run_timestamp': '2026-05-31T00:00:00', 'parameters': {}}, frame, date(2026, 7, 1))
+
+
 def test_source_manifest_attests_each_requested_symbol_and_hash(tmp_path):
     import hashlib
     import json
