@@ -308,12 +308,14 @@ Add to **both** services on ralph-live:
 `~/.config/systemd/user/ralph-api.service`:
 ```ini
 Environment=RALPH_API_INTERNAL_SECRET=<32+ char hex>
+Environment=RALPH_OPERATOR_SIGNING_SECRET=<different 32+ char random value>
 Environment=NODE_ENV=production
 ```
 
 `~/.config/systemd/user/ralph-dashboard.service`:
 ```ini
 Environment=RALPH_API_INTERNAL_SECRET=<same value as ralph-api>
+Environment=RALPH_OPERATOR_SIGNING_SECRET=<same operator-signing value as ralph-api>
 ```
 
 The same `RALPH_API_INTERNAL_SECRET` must also be exported in the shell that runs `bun run build` for the dashboard.

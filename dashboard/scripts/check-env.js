@@ -7,6 +7,7 @@ const isProd = process.env.NODE_ENV === 'production'
 const cfEnabled = process.env.CF_ACCESS_ENABLED === 'true'
 const password = process.env.RALPH_SITE_PASSWORD ?? ''
 const apiSecret = process.env.RALPH_API_INTERNAL_SECRET ?? ''
+const operatorSecret = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? ''
 
 function fail(msg) {
   console.error(`\n[check-env] ${msg}\n`)
@@ -53,6 +54,11 @@ if (isProd) {
   if (apiSecret.length < 32) {
     fail(
       `RALPH_API_INTERNAL_SECRET is ${apiSecret.length} chars — production requires ≥ 32.`,
+    )
+  }
+  if (cfEnabled && operatorSecret.length < 32) {
+    fail(
+      `RALPH_OPERATOR_SIGNING_SECRET is ${operatorSecret.length} chars — Cloudflare operator attribution requires ≥ 32.`,
     )
   }
 }

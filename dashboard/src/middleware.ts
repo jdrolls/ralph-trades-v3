@@ -11,6 +11,7 @@ const CF_ACCESS_ALLOWED_EMAILS = (process.env.CF_ACCESS_ALLOWED_EMAILS ?? '')
   .filter(Boolean)
 const RALPH_SITE_PASSWORD = process.env.RALPH_SITE_PASSWORD ?? ''
 const RALPH_API_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? ''
+const RALPH_OPERATOR_SIGNING_SECRET = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? ''
 
 const teamIssuer =
   CF_ACCESS_ENABLED && CF_ACCESS_TEAM ? `https://${CF_ACCESS_TEAM}.cloudflareaccess.com` : ''
@@ -60,14 +61,55 @@ function basicAuthOk(authHeader: string | null): boolean {
   return password === RALPH_SITE_PASSWORD
 }
 
+const OPERATOR_SUBJECT_HEADER = 'x-ralph-operator-subject'
+const OPERATOR_EMAIL_HEADER = 'x-ralph-operator-email'
+const OPERATOR_SIGNATURE_HEADER = 'x-ralph-operator-signature'
+
+async function signOperator(subject: string, email: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(RALPH_OPERATOR_SIGNING_SECRET),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const bytes = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(`${subject}\n${email}`),
+  )
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 // Issue #21 — when the request is /api/*, swap whatever auth header the user sent
 // (CF Access JWT or browser Basic) for the internal bearer the API expects.
 // The next.config.js rewrite forwards these headers verbatim to localhost:4000.
-function authorize(request: NextRequest): NextResponse {
+// The operator headers are deleted before this trust boundary and, when CF
+// Access supplied a verified identity, replaced with an HMAC-authenticated
+// identity that the API can attribute to the exact request.
+async function authorize(request: NextRequest, operator?: { subject: string; email: string }): Promise<NextResponse> {
   const url = new URL(request.url)
-  if (url.pathname.startsWith('/api/') && RALPH_API_INTERNAL_SECRET) {
+  if (url.pathname.startsWith('/api/')) {
     const headers = new Headers(request.headers)
-    headers.set('authorization', `Bearer ${RALPH_API_INTERNAL_SECRET}`)
+    headers.delete(OPERATOR_SUBJECT_HEADER)
+    headers.delete(OPERATOR_EMAIL_HEADER)
+    headers.delete(OPERATOR_SIGNATURE_HEADER)
+    headers.delete('x-ralph-operator')
+    headers.delete('x-ralph-actor')
+    headers.delete('x-ralph-approved-by')
+    if (RALPH_API_INTERNAL_SECRET) {
+      if (operator && RALPH_OPERATOR_SIGNING_SECRET.length >= 32) {
+        headers.set(OPERATOR_SUBJECT_HEADER, operator.subject)
+        headers.set(OPERATOR_EMAIL_HEADER, operator.email)
+        headers.set(OPERATOR_SIGNATURE_HEADER, await signOperator(operator.subject, operator.email))
+      }
+      // Internal bearer is always server-derived. A missing secret is handled
+      // by the API's existing 503 auth response rather than passing through a
+      // user supplied bearer token.
+      headers.set('authorization', `Bearer ${RALPH_API_INTERNAL_SECRET}`)
+    } else {
+      headers.delete('authorization')
+    }
     return NextResponse.next({ request: { headers } })
   }
   return NextResponse.next()
@@ -84,7 +126,11 @@ export async function middleware(request: NextRequest) {
     const token = request.headers.get('cf-access-jwt-assertion')
     if (token) {
       const result = await verifyCfAccess(token)
-      if (result.ok) return authorize(request)
+      if (result.ok) {
+        const subject = typeof result.payload.sub === 'string' ? result.payload.sub.trim() : ''
+        const email = typeof result.payload.email === 'string' ? result.payload.email.trim().toLowerCase() : ''
+        return authorize(request, subject ? { subject, email } : undefined)
+      }
     }
     return new NextResponse('Cloudflare Access required', { status: 401 })
   }
