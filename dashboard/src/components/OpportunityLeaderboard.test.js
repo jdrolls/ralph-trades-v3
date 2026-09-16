@@ -22,10 +22,11 @@ describe('OpportunityLeaderboard', () => {
     const html = renderToStaticMarkup(React.createElement(OpportunityLeaderboard, { response }));
     expect(html).toContain('hidden overflow-x-auto lg:block');
     expect(html).toContain('lg:hidden');
-    expect(html).toContain('Expected net received');
+    expect(html).toContain('Net received cash');
     expect(html).toContain('$1,500');
     expect(html).toContain('Actual received payouts are not included');
     expect(html).toContain('Evidence and provenance');
+    expect(html).toContain('Execution diagnostics');
     expect(html).toContain('Recommended next account');
     expect(html).toContain('href="/explorer/winner-1"');
   });
@@ -40,17 +41,28 @@ describe('OpportunityLeaderboard', () => {
     expect(renderToStaticMarkup(React.createElement(OpportunityLeaderboard, { response: degraded }))).toContain('snapshot changed during pagination');
   });
 
-  test('labels experimental recommendations honestly and styles negative cash as a loss', () => {
+  test('keeps negative PA cash visible and does not label rows by approval tier', () => {
     const negative = { ...row, economics: { ...row.economics, net_received: -100 } };
     const experimental = {
       ...response,
-      request: { ...response.request, evidence_tier: 'experimental' },
       items: [negative],
     };
     const html = renderToStaticMarkup(React.createElement(OpportunityLeaderboard, { response: experimental }));
-    expect(html).toContain('Experimental');
-    expect(html).not.toContain('>Actionable<');
+    expect(html).toContain('Executable order data');
+    expect(html).not.toContain('Experimental');
     expect(html).toContain('text-red-300');
     expect(html).toContain('-$100');
+  });
+
+  test('uses evaluation pass probability as the evaluation objective', () => {
+    const evaluation = {
+      ...response,
+      request: { ...response.request, stage: 'new_eval_attempt' },
+      items: [{ ...row, economics: { ...row.economics, pass_probability: 0.72, evaluation: { pass_probability: 0.72 } } }],
+    };
+    const html = renderToStaticMarkup(React.createElement(OpportunityLeaderboard, { response: evaluation }));
+    expect(html).toContain('Eval pass probability');
+    expect(html).toContain('72.0%');
+    expect(html).toContain('canonical objective');
   });
 });

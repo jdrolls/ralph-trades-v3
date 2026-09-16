@@ -3,9 +3,8 @@
 
 This command only maps a reviewed ``discovery_capture/v1`` JSON artifact to a
 publication JSON artifact. It never opens a database connection or writes
-production tables. Publication requires explicit gate thresholds, but remains
-``requires_historical_validation`` until a separate holdout calibration proves
-those thresholds.
+production tables. Historical edge and calibration fields are retained as
+diagnostics while the published ranking uses current replay profitability.
 """
 from __future__ import annotations
 
@@ -22,8 +21,11 @@ from src.core.performance_evidence import proxy_score
 from datetime import date
 
 CONTRACT = "discovery-evidence/v1"
-POLICY = "fast-pass-recent-strength-risk/v1"
+POLICY = "account-fit-profitability/v1"
 CAPTURE = "discovery-capture/v1"
+DIAGNOSTIC_THRESHOLDS = {"min_recent_trades": 10, "max_source_age_days": 7,
+                         "max_failure_probability": 0.5, "max_drawdown": 1000,
+                         "min_blocks": 1}
 
 
 def finite(value, name: str) -> float | None:
@@ -72,6 +74,14 @@ def validate_population_identities(candidates: list, excluded: list) -> None:
 
 
 def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: bool = False) -> dict:
+    """Map one technically replayable row.
+
+    ``validated`` remains in the signature for callers of the old publisher,
+    but historical validation is deliberately diagnostic only. The only
+    publication eligibility signal here is the positive evaluation pass
+    probability objective; recent profitability, sample, freshness, confidence,
+    drawdown and legacy edge state are included so a reviewer can judge it.
+    """
     winner_id = raw.get("winner_id")
     if not isinstance(winner_id, str) or not winner_id:
         raise ValueError("candidate winner_id is required")
@@ -91,62 +101,61 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
         raise ValueError("candidate source cutoff must be known by capture time")
     source_age = (captured - cutoff).total_seconds() / 86400
     recent = required_mapping(raw.get("recent"), f"candidate {winner_id} recent")
-    historical_quality = required_mapping(raw.get("quality"), f"candidate {winner_id} quality")
+    historical_quality = raw.get("quality") if isinstance(raw.get("quality"), dict) else {}
     post_discovery = raw.get("post_discovery") or {}
     has_forward = post_discovery.get("status") == "measured"
-    quality = required_mapping(post_discovery.get("quality"), "post-discovery quality") if has_forward else historical_quality
-    deadlines = quality.get("deadlines")
-    if not isinstance(deadlines, list):
-        raise ValueError(f"candidate {winner_id} deadlines are required")
+    quality = post_discovery.get("quality") if has_forward and isinstance(post_discovery.get("quality"), dict) else historical_quality
+    deadlines = quality.get("deadlines") if isinstance(quality.get("deadlines"), list) else []
     five = next((entry for entry in deadlines if isinstance(entry, dict) and entry.get("deadline_trading_sessions") == 5), None)
-    if five is None:
-        raise ValueError(f"candidate {winner_id} lacks five-session probability")
-    pass_probability = finite(five.get("lower_bound"), f"candidate {winner_id} pass probability")
-    if pass_probability is None or not 0 <= pass_probability <= 1:
+    pass_probability = finite(five.get("lower_bound"), f"candidate {winner_id} pass probability") if five else None
+    if pass_probability is not None and not 0 <= pass_probability <= 1:
         raise ValueError(f"candidate {winner_id} pass probability must be within [0,1]")
     failure = finite(quality.get("failure_count"), f"candidate {winner_id} failure count")
     complete = finite(quality.get("complete_count"), f"candidate {winner_id} complete count")
     censored = finite(quality.get("censored_count"), f"candidate {winner_id} censored count")
     failure_probability = None if failure is None or complete is None or censored is None or complete + censored <= 0 else min(1.0, (failure + censored) / (complete + censored))
-    if failure_probability is None:
-        raise ValueError(f"candidate {winner_id} lacks failure denominator")
+
     def ordinal_iso(value):
         return date.fromordinal(int(value)).isoformat() if isinstance(value, int) and value > 0 else None
-    qualifies = bool(validated and has_forward
-        and recent.get("status") == "observed_positive"
-        and (finite(quality.get("pass_count"), "pass count") or 0) / (complete + censored) > 0
-        and finite(recent.get("net_profit"), "recent net_profit") is not None
-        and float(recent.get("net_profit")) > 0
-        and int(recent.get("trades", -1)) >= int(thresholds["min_recent_trades"])
-        and source_age <= float(thresholds["max_source_age_days"])
-        and failure_probability <= float(thresholds["max_failure_probability"])
-        and float(recent.get("max_drawdown", float("inf"))) <= float(thresholds["max_drawdown"])
-        and int(quality.get("nonoverlapping_block_count", -1)) >= int(thresholds["min_blocks"])
-        and quality.get("status", "measured") not in {"unavailable", "insufficient"})
-    rejection_reasons = [] if qualifies else [
-        reason for reason, failed in (
-            ("policy_not_validated", not validated),
-            ("forward_evidence_unavailable", not has_forward),
-            ("forward_quality_not_measured", has_forward and quality.get("status", "measured") in {"unavailable", "insufficient"}),
-            ("no_observed_forward_pass", has_forward and not (finite(quality.get("pass_count"), "pass count") or 0) > 0),
-            ("recent_evidence_not_positive", recent.get("status") != "observed_positive" or not (float(recent.get("net_profit") or 0) > 0)),
-            ("recent_sample_below_threshold", int(recent.get("trades", -1)) < int(thresholds["min_recent_trades"])),
-            ("source_too_old", source_age > float(thresholds["max_source_age_days"])),
-            ("failure_risk_above_threshold", failure_probability > float(thresholds["max_failure_probability"])),
-            ("drawdown_above_threshold", float(recent.get("max_drawdown", float("inf"))) > float(thresholds["max_drawdown"])),
-            ("insufficient_nonoverlapping_blocks", int(quality.get("nonoverlapping_block_count", -1)) < int(thresholds["min_blocks"])),
-        ) if failed]
+
+    recent_net = finite(recent.get("net_profit"), f"candidate {winner_id} recent net_profit")
+    recent_drawdown = finite(recent.get("max_drawdown"), f"candidate {winner_id} recent max_drawdown")
+    recent_trades = finite(recent.get("trades"), f"candidate {winner_id} recent trades")
+    profitability_status = "positive" if recent_net is not None and recent_net > 0 else "nonpositive" if recent_net is not None else "unknown"
+    diagnostic_reasons = [reason for reason, present in (
+        ("forward_evidence_unavailable", not has_forward),
+        ("forward_quality_not_measured", has_forward and quality.get("status", "measured") in {"unavailable", "insufficient"}),
+        ("no_observed_forward_pass", has_forward and not (finite(quality.get("pass_count"), "pass count") or 0) > 0),
+        ("recent_evidence_not_positive", recent_net is None or recent_net <= 0),
+        ("recent_sample_below_threshold", recent_trades is None or recent_trades < float(thresholds["min_recent_trades"])),
+        ("source_too_old", source_age > float(thresholds["max_source_age_days"])),
+        ("failure_risk_above_threshold", failure_probability is not None and failure_probability > float(thresholds["max_failure_probability"])),
+        ("failure_risk_unavailable", failure_probability is None),
+        ("drawdown_above_threshold", recent_drawdown is not None and recent_drawdown > float(thresholds["max_drawdown"])),
+        ("drawdown_unavailable", recent_drawdown is None),
+        ("insufficient_nonoverlapping_blocks", finite(quality.get("nonoverlapping_block_count"), "block count") is None or finite(quality.get("nonoverlapping_block_count"), "block count") < float(thresholds["min_blocks"])),
+    ) if present]
+    # The evaluation account objective is the ranking gate. Historical
+    # validation, sample floors, confidence, freshness and edge status are
+    # review diagnostics and cannot veto publication.
+    qualifies = pass_probability is not None and pass_probability > 0
+    strength = (proxy_score(recent_net, recent_drawdown, recent_trades)
+                if recent_net is not None and recent_drawdown is not None and recent_trades is not None
+                else None)
     return {"candidate_id": winner_id, "winner_id": winner_id, "winner_name": raw.get("winner_name"),
         "strategy": strategy, "diversity_key": f"{strategy['type']}:{strategy['instrument']}:{strategy['session']}",
-        "research": {"recommendation_eligible": qualifies, "status": "qualified" if qualifies else "research_only",
-            "quality_tier": "qualified" if qualifies else "below_quality_standard" if validated else "unvalidated", "source_age_days": source_age, "computed_at": captured_at,
+        "objective": {"name": "eval_pass_probability", "value": pass_probability, "positive": qualifies, "source": "corrected_account_replay"},
+        "research": {"recommendation_eligible": qualifies, "status": "rankable",
+            "quality_tier": "positive_eval_objective" if qualifies else "nonpositive_or_unavailable_eval_objective", "profitability_status": profitability_status,
+            "selection_status": "rankable", "source_age_days": source_age, "computed_at": captured_at,
             "recent": {"status": recent.get("status"), "window_start": ordinal_iso(recent.get("start_day")),
                 "window_end": ordinal_iso(recent.get("end_day")), "window_calendar_days": recent.get("window_calendar_days"),
-                "net_profit": finite(recent.get("net_profit"), "recent net_profit"),
-                "max_drawdown": finite(recent.get("max_drawdown"), "recent max_drawdown"),
-                "trades": recent.get("trades"), "strength": proxy_score(recent["net_profit"], recent["max_drawdown"], recent["trades"])},
+                "net_profit": recent_net,
+                "max_drawdown": recent_drawdown,
+                "trades": recent.get("trades"), "strength": strength},
+            "objective": {"name": "eval_pass_probability", "value": pass_probability, "positive": qualifies, "source": "corrected_account_replay"},
             "forward": {"status": "measured" if has_forward else "unavailable", "evidence_scope": post_discovery.get("scope") if has_forward else "historical_replay_not_forward_oos", "pass_probability_5_sessions": pass_probability if has_forward else None,
-                "failure_probability": failure_probability if has_forward else None, "failure_probability_lower": failure / (complete + censored) if has_forward else None, "pass_probability_5_sessions_upper": five.get("upper_bound") if has_forward else None, "total_starts": complete + censored if has_forward else None, "censored_starts": censored if has_forward else None, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if has_forward and finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
+                "failure_probability": failure_probability if has_forward else None, "failure_probability_lower": failure / (complete + censored) if has_forward and failure is not None and complete is not None and censored is not None and complete + censored > 0 else None, "pass_probability_5_sessions_upper": five.get("upper_bound") if has_forward and five else None, "total_starts": complete + censored if has_forward and complete is not None and censored is not None else None, "censored_starts": censored if has_forward else None, "total_pass_probability": (finite(quality.get("pass_count"), "pass count") / (complete + censored)) if has_forward and finite(quality.get("pass_count"), "pass count") is not None and complete is not None and censored is not None and complete + censored > 0 else None,
                 "sample_count": quality.get("complete_count") if has_forward else None, "effective_sample_size": quality.get("nonoverlapping_block_count") if has_forward else None,
                 "blocks": quality.get("nonoverlapping_block_count") if has_forward else None, "deadlines": deadlines if has_forward else [],
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},
@@ -154,32 +163,24 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
                 "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"), "post_discovery": post_discovery, "historical_quality": historical_quality}},
         "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "drawdown_type": "intraday", "rule_version": raw.get("rule_version")},
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
-        "economic": {"status": "unknown", "costs": None}, "reasons": rejection_reasons or ["meets_validated_quality_gates"],
-        "rejection_reasons": rejection_reasons, "weakness": "; ".join(rejection_reasons) if rejection_reasons else None}
+        "economic": {"status": "unknown", "costs": None}, "legacy_selection": raw.get("legacy_selection"),
+        "reasons": diagnostic_reasons or ["current_profitability_available"],
+        "diagnostic_reasons": diagnostic_reasons, "rejection_reasons": diagnostic_reasons,
+        "weakness": "; ".join(diagnostic_reasons) if diagnostic_reasons else None}
 
 
-def _validated_thresholds(thresholds: dict, report: dict | None) -> tuple[dict, str | None]:
-    if report is None:
-        return thresholds, None
-    if report.get("schema") != "discovery-policy-comparison/v1" or report.get("policy_version") != POLICY:
-        raise ValueError("validation report contract or policy version mismatch")
-    if report.get("validation_status") != "reviewed_for_release" or report.get("calibration_status") != "selected_on_calibration":
-        raise ValueError("validation report is not reviewed for release")
-    if not report.get("source_freshness_limit_days") or not isinstance(report.get("independent_review"), str) or not report["independent_review"].strip():
-        raise ValueError("validation report requires source freshness and independent review")
-    instruments = report.get("validated_instruments")
-    if not isinstance(instruments, list) or not instruments or any(not isinstance(x, str) or not x for x in instruments):
-        raise ValueError("validation report requires validated instruments")
-    calibration = report.get("calibration") or {}
-    holdout = report.get("holdout") or {}
-    if not isinstance(calibration.get("metrics"), dict) or calibration["metrics"].get("n", 0) <= 0 or not isinstance(holdout.get("metrics"), dict) or holdout["metrics"].get("n", 0) <= 0:
-        raise ValueError("validation report requires nonempty calibration and holdout observations")
-    selected = calibration.get("thresholds") or {}
-    mapped = {"min_recent_trades": selected.get("min_trades"), "max_source_age_days": report["source_freshness_limit_days"],
-              "max_failure_probability": selected.get("max_failure_upper_bound"), "max_drawdown": selected.get("max_drawdown"), "min_blocks": selected.get("min_blocks")}
-    if any(value is None for value in mapped.values()) or mapped != thresholds:
-        raise ValueError("supplied thresholds do not exactly match calibrated validation thresholds")
-    return mapped, digest(report)
+def _diagnostic_thresholds(thresholds: dict, report: dict | None) -> tuple[dict, str | None]:
+    """Return display thresholds and an optional review receipt hash.
+
+    A supplied report is content addressed for provenance only. Its status,
+    calibration sample, instrument list and threshold values never veto a
+    current-model publication.
+    """
+    if not isinstance(thresholds, dict):
+        raise ValueError("diagnostic thresholds must be an object")
+    if report is not None and not isinstance(report, dict):
+        raise ValueError("validation report must be an object")
+    return dict(thresholds), digest(report) if report is not None else None
 
 
 def build_publication(capture: dict, thresholds: dict, validation_report: dict | None = None) -> dict:
@@ -206,27 +207,20 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
     unsigned_capture = {key: value for key, value in capture.items() if key != "artifact_hash"}
     if digest(unsigned_capture) != artifact_hash:
         raise ValueError("capture artifact_hash does not match content")
-    effective_thresholds, report_hash = _validated_thresholds(thresholds, validation_report)
-    validated = validation_report is not None
-    valid_instruments = set(validation_report.get("validated_instruments", [])) if validation_report else set()
+    effective_thresholds, report_hash = _diagnostic_thresholds(thresholds, validation_report)
     items = []
     for item in candidates:
-        mapped = map_candidate(required_mapping(item, "candidate"), captured_at, thresholds=effective_thresholds, validated=validated and str(item.get("instrument", "")).split(".")[0] in valid_instruments)
-        if validated and str(item.get("instrument", "")).split(".")[0] not in valid_instruments:
-            mapped["reasons"] = [*mapped["reasons"], "calibration_scope_unvalidated"]
-            mapped["rejection_reasons"] = [*mapped["rejection_reasons"], "calibration_scope_unvalidated"]
-        items.append(mapped)
+        items.append(map_candidate(required_mapping(item, "candidate"), captured_at, thresholds=effective_thresholds))
     publication = {"contract_version": CONTRACT, "as_of": captured_at,
         "source": {"snapshot_id": "discovery-capture:" + artifact_hash,
             "snapshot_hash": artifact_hash, "inventory_hash": inventory_hash, "revision": source_revision,
             "data_start": [item.get("data_start") for item in candidates if item.get("data_start")],
             "data_end": [item.get("data_end") for item in candidates if item.get("data_end")], "available_at": captured_at},
-        "policy": {"version": POLICY, "objective": "fast_passing_subject_to_recent_strength_and_acceptable_risk",
-            "validation_status": "validated" if validated else "requires_historical_validation", "calibration_status": "selected_on_calibration" if validated else "separate_holdout_required",
-            "thresholds": effective_thresholds, "validation_report_hash": report_hash, "shortlist_style": "speed_with_tradeoff_alternatives", "alternative_objectives": ["pass_reliability_first"],
-            "perspectives": [{"id": "fast_pass", "status": "declared_unvalidated", "authority": "server"},
-                {"id": "reliability_first", "status": "declared_unvalidated", "authority": "server"},
-                {"id": "lower_drawdown", "status": "declared_unvalidated", "authority": "server"}]},
+        "policy": {"version": POLICY, "objective": "eval_pass_probability",
+            "validation_status": "not_required", "calibration_status": "diagnostic_only",
+            "thresholds": effective_thresholds, "validation_report_hash": report_hash, "threshold_semantics": "diagnostic_only",
+            "shortlist_style": "account_objective", "alternative_objectives": [],
+            "perspectives": []},
         "population": {"candidate_count": len(items), "inventory_count": inventory_count,
             "excluded_count": len(excluded), "exclusions": excluded}, "items": items}
     publication["publication_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, "ralph:discovery:" + digest(publication)))
@@ -238,9 +232,9 @@ def main() -> None:
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--sql-output", help="Optional reviewable INSERT script; never executed by this command")
-    parser.add_argument("--validation-report", help="Reviewed historical comparison JSON; required to promote policy")
+    parser.add_argument("--validation-report", help="Optional historical comparison JSON retained as a diagnostic receipt")
     for name in ("min_recent_trades", "max_source_age_days", "max_failure_probability", "max_drawdown", "min_blocks"):
-        parser.add_argument("--" + name, required=True, type=float)
+        parser.add_argument("--" + name, required=False, type=float, default=DIAGNOSTIC_THRESHOLDS[name])
     args = parser.parse_args()
     thresholds = {name: getattr(args, name) for name in ("min_recent_trades", "max_source_age_days", "max_failure_probability", "max_drawdown", "min_blocks")}
     if thresholds["max_failure_probability"] > 1 or any(value < 0 for value in thresholds.values()) or any(float(thresholds[key]).is_integer() is False for key in ("min_recent_trades", "min_blocks")):

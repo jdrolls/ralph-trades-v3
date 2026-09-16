@@ -52,16 +52,20 @@ def test_inventory_is_full_and_exclusions_are_explicit():
         {"winner_id": "good", "winner_mode": "eval", "optimization_mode": "eval",
          "status": "active", "edge_status": "edge_validated", "edge_validated_at": "t",
          "parameters": {"tp_ticks": 1}, "dataset_hash": "h", "provenance": {"x": 1},
-         "instrument_id": "MES", "strategy_type_id": "orb"},
+         "instrument_id": "MES", "strategy_type_id": "orb", "instrument_active": True},
         {"winner_id": "bad", "winner_mode": "eval", "optimization_mode": "pa",
          "status": "archived", "edge_status": None, "edge_validated_at": None,
          "parameters": {}, "dataset_hash": None, "provenance": None,
          "instrument_id": "MES", "strategy_type_id": "orb"},
+        {"winner_id": "legacy", "winner_mode": "eval", "optimization_mode": "eval",
+         "status": "archived", "edge_status": "edge_rejected", "edge_validated_at": None,
+         "parameters": {"tp_ticks": 1}, "dataset_hash": "h", "provenance": {"x": 1},
+         "instrument_id": "MES", "strategy_type_id": "orb", "instrument_active": True},
     ])
-    assert [row["winner_id"] for row in eligible] == ["good"]
+    assert [row["winner_id"] for row in eligible] == ["good", "legacy"]
     assert excluded[0]["winner_id"] == "bad"
-    assert set(excluded[0]["reasons"]) >= {
-        "archived", "missing_current_edge_validation",
+    assert set(excluded[0]["reasons"]) == {
+        "missing_or_invalid_winner_parameters",
         "run_mode_mismatch_or_missing",
     }
     assert "LIMIT" not in MODULE.inventory_query().upper()
@@ -220,3 +224,40 @@ def test_unexpected_backtest_failure_remains_fatal(monkeypatch):
     monkeypatch.setattr(MODULE, "score_winner_all_firms_batched", lambda *args, **kwargs: result)
     with pytest.raises(RuntimeError, match="Backtest: feed has an incomplete gap"):
         MODULE.replay_winner(_winner(contract_size=1), _context())
+
+
+def test_replay_checkpoint_round_trips_and_rejects_identity_mismatch(tmp_path):
+    checkpoint = tmp_path / "replay.checkpoint.json"
+    MODULE.save_replay_checkpoint(
+        checkpoint, source_revision="commit-a", inventory_manifest_hash="hash-a",
+        inventory_count=2, replay_context_hash="context-a",
+        completed={"winner-a": {"status": "excluded", "reasons": ["typed"]}},
+    )
+    loaded = MODULE.load_replay_checkpoint(
+        checkpoint, source_revision="commit-a", inventory_manifest_hash="hash-a", inventory_count=2,
+        replay_context_hash="context-a",
+    )
+    assert loaded["completed"]["winner-a"]["status"] == "excluded"
+    with pytest.raises(MODULE.ReplayCheckpointError, match="identity"):
+        MODULE.load_replay_checkpoint(
+            checkpoint, source_revision="commit-b", inventory_manifest_hash="hash-a", inventory_count=2,
+            replay_context_hash="context-a",
+        )
+    with pytest.raises(MODULE.ReplayCheckpointError, match="identity"):
+        MODULE.load_replay_checkpoint(
+            checkpoint, source_revision="commit-a", inventory_manifest_hash="hash-a", inventory_count=2,
+            replay_context_hash="context-b",
+        )
+    checkpoint.write_text("[]")
+    with pytest.raises(MODULE.ReplayCheckpointError, match="identity"):
+        MODULE.load_replay_checkpoint(
+            checkpoint, source_revision="commit-a", inventory_manifest_hash="hash-a", inventory_count=2,
+            replay_context_hash="context-a",
+        )
+
+
+def test_missing_replay_checkpoint_starts_empty(tmp_path):
+    assert MODULE.load_replay_checkpoint(
+        tmp_path / "missing.json", source_revision="commit", inventory_manifest_hash="hash", inventory_count=0,
+        replay_context_hash="context",
+    ) == {"completed": {}}

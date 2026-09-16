@@ -1094,18 +1094,11 @@ router.get('/api/leaderboard/candidates', async (c) => {
   // candidate_leaderboard relation still exists on pre-cutover databases and
   // would otherwise return legacy/raw scores instead of reaching the 503.
   const correctedPublicationFilter = sql`AND economic_publication_epoch_key IS NOT NULL`;
-
-  // #1325 — a winner that hard degradation barred from NEW account assignment must
-  // not be recommended for one. This endpoint is FindStrategy's pick source, so the
-  // skill inherits the gate without needing its own copy of the rule. The winner may
-  // still be trading on the account it already holds — that is deliberate; this
-  // filter is about NEW assignment only. Applied via NOT EXISTS rather than a view
-  // column so `candidate_leaderboard` does not have to be redefined.
-  const assignmentEligibleFilter = sql`AND NOT EXISTS (
-        SELECT 1 FROM winners w_ae
-         WHERE w_ae.id = candidate_leaderboard.winner_id
-           AND w_ae.assignment_eligible = FALSE
-      )`;
+  // #1942 is an owner-directed retirement of the legacy new-assignment,
+  // edge/appeal, stop-floor, bench, session, certification, and badge gates.
+  // Their persisted values remain in each diagnostic row; none is an account
+  // objective predicate here. Mandatory product and executable-order rules are
+  // evaluated by the canonical /api/opportunities contract.
 
   try {
     const rows = (await sql`
@@ -1124,8 +1117,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${contractFilter}
       ${minTpdFilter}
       ${correctedPublicationFilter}
-      ${assignmentEligibleFilter}
-      ORDER BY ${sql(sortColumn)} ${sortOrder} NULLS LAST, winner_id ASC
+      ORDER BY ${sql(sortColumn)} ${sortOrder} NULLS LAST, winner_id ASC, firm ASC, account_size ASC
       LIMIT ${limit} OFFSET ${offset}
     `) as unknown as CandidateLeaderboardRow[];
 
@@ -1145,7 +1137,6 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${contractFilter}
       ${minTpdFilter}
       ${correctedPublicationFilter}
-      ${assignmentEligibleFilter}
     `;
     const total = parseInt(countResult[0].count);
 
@@ -1154,10 +1145,15 @@ router.get('/api/leaderboard/candidates', async (c) => {
     return c.json({
       candidates,
       ranking_contract: {
-        status: 'legacy_gate_analytics_only',
+        status: 'diagnostic_candidate_view',
         recommendation_allowed: false,
         canonical_url: '/api/opportunities',
-        reason: 'Candidate leaderboard scores are not corrected net-received-cash opportunity rankings.',
+        reason: 'Use /api/opportunities for account identity and objective recommendations; this view exposes technically evaluable candidates and diagnostic research state.',
+      },
+      population: {
+        inclusion: 'corrected economic identity plus core cash and sample evidence',
+        technical_exclusions: 'missing or invalid corrected economics, unavailable publication epoch, future evidence, or mode-mismatched run',
+        historical_gates_are_diagnostics: true,
       },
       pagination: {
         limit,

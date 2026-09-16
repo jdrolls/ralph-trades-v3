@@ -210,14 +210,16 @@ describe('GET /api/opportunities canonical decision contract', () => {
     }
   });
 
-  test('stale core data is diagnostic and cannot return a healthy recommendation', async () => {
+  test('stale core data is diagnostic and does not veto a positive recommendation', async () => {
     rows[0].data_end_at = '2026-01-01T00:00:00Z';
     rows = [rows[0]];
-    const response = await router.request(url(), { headers: auth });
-    expect(response.status).toBe(409);
+    const response = await router.request(url({
+      strategy_scope_fingerprint: computeStrategyScopeFingerprint(rows),
+    }), { headers: auth });
+    expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.items[0].reasons).toContain('stale_market_data');
-    expect(body.items[0].integrity.hard_valid).toBe(false);
+    expect(body.items[0].integrity.hard_valid).toBe(true);
   });
 
   test('future core data and a false strategy-scope claim are hard failures', async () => {
@@ -281,10 +283,10 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
   test('binds the fee plan and refuses malformed or contradictory amounts', async () => {
     catalogRows = [evalCatalog()];
     const common = { drawdown_type: 'intraday', platform: 'tradovate' };
-    for (const invalid of [{ activation_fee: 'oops' }, { activation_fee: 'Infinity' }, { evaluation_fee: 'oops' }, { evaluation_fee: 'Infinity' }, { fee_plan: 'no_activation_fee', activation_fee: '80' }]) {
+    for (const invalid of [{ activation_fee: 'oops' }, { activation_fee: 'Infinity' }, { evaluation_fee: 'oops' }, { evaluation_fee: 'Infinity' }, { fee_plan: 'no_activation_fee', activation_fee: '80' }] as Array<Record<string, string>>) {
       expect((await router.request(resolveUrl({ ...common, ...invalid }), { headers: auth })).status).toBe(400);
     }
-    for (const wrong of [{ activation_fee: '99' }, { evaluation_fee: '40' }, { fee_plan: 'no_activation_fee', activation_fee: '0' }]) {
+    for (const wrong of [{ activation_fee: '99' }, { evaluation_fee: '40' }, { fee_plan: 'no_activation_fee', activation_fee: '0' }] as Array<Record<string, string>>) {
       expect((await router.request(resolveUrl({ ...common, ...wrong }), { headers: auth })).status).toBe(409);
     }
   });
@@ -351,8 +353,10 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
   });
 
   test('resolved intraday pin replays successfully with the same canonical winner and order', async () => {
-    rows = rows.map((row) => ({ ...row, product: 'evaluation',
-      plan: '50k-trailing-intraday', stage: 'new_eval_attempt' }));
+    rows = rows.map((row, index) => ({ ...row, product: 'evaluation',
+      plan: '50k-trailing-intraday', stage: 'new_eval_attempt',
+      lifecycle_result: { ...(row.lifecycle_result as Record<string, unknown>), pass_rate: 0.9 - index * 0.1 },
+    }));
     catalogRows = [evalCatalog({
       scope_rows: [...rows].reverse().map(({ evaluation_key, winner_id }) => ({ evaluation_key, winner_id })),
     })];
