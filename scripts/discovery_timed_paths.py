@@ -14,7 +14,10 @@ import numpy as np
 import pandas as pd
 
 from src.core.pa_lifecycle import TradePath
-from src.utils.trading_calendar import trading_session_ordinals
+from src.utils.trading_calendar import (
+    get_trading_session_calendar,
+    trading_session_ordinals,
+)
 
 from src.core.evaluation_quality import TimedTradePath
 
@@ -39,11 +42,20 @@ class PreparedBarClock:
 
     bar_index: pd.DatetimeIndex
     calendar: str
+    calendar_version: str
+    calendar_timezone: str
+    calendar_reopen_hour: int
     positions: Mapping[pd.Timestamp, int]
     session_ordinals: np.ndarray
 
     def matches(self, bar_index: Sequence[Any], calendar: str) -> bool:
-        if calendar != self.calendar:
+        definition = get_trading_session_calendar(calendar)
+        if (
+            definition.calendar_id != self.calendar
+            or definition.version != self.calendar_version
+            or definition.timezone != self.calendar_timezone
+            or definition.reopen_hour != self.calendar_reopen_hour
+        ):
             return False
         # DataLoader returns the cached frame's index object for every
         # candidate of an instrument.  Avoid an O(number-of-bars) equality
@@ -77,6 +89,7 @@ def prepare_bar_clock(
     bar_index: Sequence[Any], calendar: str,
 ) -> PreparedBarClock:
     """Build one validated timestamp/session clock for a replay batch."""
+    definition = get_trading_session_calendar(calendar)
     idx = _normalize_bar_index(bar_index)
     sessions = np.asarray(
         trading_session_ordinals(idx, calendar_id=calendar), dtype=np.int64,
@@ -86,7 +99,10 @@ def prepare_bar_clock(
     sessions.setflags(write=False)
     return PreparedBarClock(
         bar_index=idx,
-        calendar=calendar,
+        calendar=definition.calendar_id,
+        calendar_version=definition.version,
+        calendar_timezone=definition.timezone,
+        calendar_reopen_hour=definition.reopen_hour,
         positions=MappingProxyType({stamp: pos for pos, stamp in enumerate(idx)}),
         session_ordinals=sessions,
     )

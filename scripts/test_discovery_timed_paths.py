@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -82,3 +84,16 @@ def test_prepared_bar_clock_rejects_a_different_bar_index():
     shifted = index + pd.Timedelta(minutes=1)
     with pytest.raises(ValueError, match="prepared bar clock"):
         build_timed_paths(trades, shifted, "cme-globex", values, offsets, costs, clock=clock)
+
+
+def test_prepared_bar_clock_rejects_a_changed_calendar_definition(monkeypatch):
+    trades, index, values, offsets, costs = _run_actual("TP")
+    clock = discovery_timed_paths.prepare_bar_clock(index, "cme-globex")
+    original = discovery_timed_paths.get_trading_session_calendar("cme-globex")
+    monkeypatch.setitem(
+        discovery_timed_paths.__dict__, "get_trading_session_calendar",
+        lambda _calendar: replace(original, version="changed-calendar-version"),
+    )
+    assert not clock.matches(index, "cme-globex")
+    with pytest.raises(ValueError, match="prepared bar clock"):
+        build_timed_paths(trades, index, "cme-globex", values, offsets, costs, clock=clock)
