@@ -2398,7 +2398,11 @@ def filter_appeal_eligible(winners, appeals_enabled: bool = True, now=None,
     eligible, skipped = [], []
     for w in winners:
         status = w.get("edge_status")
-        if status == EDGE_REJECTED_FINAL:
+        if w.get("instrument_active") is False:
+            # Explicit diagnostics must reach the scorer for the report-only
+            # inactive disposition, even when the old verdict was rejected.
+            eligible.append(w)
+        elif status == EDGE_REJECTED_FINAL:
             skipped.append((w, "terminal 'edge_rejected_final' — appeal already spent, no third look"))
         elif status == "edge_rejected":
             if not appeals_enabled:
@@ -2950,6 +2954,7 @@ def main():
     print(f"  edge_validated : {counts.get('edge_validated', 0)}")
     print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
     print(f"  edge_rejected_final: {counts.get(EDGE_REJECTED_FINAL, 0)}")
+    print(f"  inactive/undeployable: {counts.get('inactive', 0)}  (report-only; no appeal consumed or promotion)")
     print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
     print(f"  errors         : {errors}")
     print(f"  appeals decided: {appeal_counts['decided']}  "
@@ -3012,7 +3017,8 @@ def main():
     #   3. zero verdicts were actually persisted
     # A partial persist (persisted > 0 but < len(winners)) is fine — that's the
     # expected backlog-drain shape on a timeout (rc=124).
-    if winners and not args.dry_run and persisted == 0:
+    attempted_winner = any(r.get("disposition") != INACTIVE_INSTRUMENT_DISPOSITION for r in computed)
+    if attempted_winner and not args.dry_run and persisted == 0:
         print(f"\n🚨 ZERO-PROGRESS: selected {len(winners)} winner(s) but persisted 0 — "
               f"every per-winner persist failed (errors={errors}).  Exiting non-zero so "
               f"the drain loop does not re-select the same batch indefinitely (#1485).")
