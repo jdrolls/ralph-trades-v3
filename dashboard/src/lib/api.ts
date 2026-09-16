@@ -56,6 +56,8 @@ export interface EngineStatus {
 
 export type OpportunityStage = 'new_eval_attempt' | 'fresh_pa_conditional';
 export type OpportunityEvidenceTier = 'actionable' | 'experimental' | 'all';
+export type OpportunityRankingPolicy = 'net-received-cash/v1';
+export type OpportunityObjective = 'eval_pass_probability' | 'pa_net_received_cash';
 
 export interface OpportunityCatalogOption {
   as_of: string;
@@ -82,17 +84,18 @@ export interface OpportunityCatalogOption {
 
 export interface OpportunityCatalogResponse {
   contract_version: 'opportunity-contract/v1';
-  ranking_policy_version: 'net-received-cash/v1';
+  ranking_policy_version: OpportunityRankingPolicy;
   strategy_scope_version: 'published-strategy-session-sizing/v1';
   generated_at: string;
   options: OpportunityCatalogOption[];
 }
 
 export interface OpportunityRequestParams extends Omit<OpportunityCatalogOption, 'strategy_scope_fingerprint' | 'source_revisions' | 'candidate_count' | 'latest_available_at' | 'latest_data_as_of' | 'latest_evaluated_at'> {
-  ranking_policy_version: 'net-received-cash/v1';
+  ranking_policy_version: OpportunityRankingPolicy;
   strategy_scope_version: 'published-strategy-session-sizing/v1';
   strategy_scope_fingerprint: string;
-  evidence_tier: OpportunityEvidenceTier;
+  evidence_tier?: OpportunityEvidenceTier;
+  objective?: OpportunityObjective;
   max_data_age_days: number;
   portfolio_snapshot_id?: string | null;
   limit?: number;
@@ -104,8 +107,9 @@ export interface OpportunityItem {
   evaluation_key: string;
   rank: number | null;
   recommendation_eligible: boolean;
-  readiness: 'execution_verified' | 'research_only';
+  readiness?: 'execution_verified' | 'research_only' | string;
   reasons: string[];
+  objective?: { name: OpportunityObjective; value: number | null; positive: boolean; tie_breakers: string[] };
   identity: {
     winner_name: string | null;
     strategy_type: string | null;
@@ -122,6 +126,9 @@ export interface OpportunityItem {
     account_withdrawal_debits: number | null;
     fees: { evaluation: number | null; activation: number | null; renewal: number | null; payout: number | null; transaction: number | null; total: number | null };
     net_received: number | null;
+    /** Evaluation objective; present for evaluation rows. */
+    pass_probability?: number | null;
+    evaluation?: { pass_probability?: number | null };
     expected_purchase_outlay: number | null;
     first_payout_probability: number | null;
     repeat_payout_probability: number | null;
@@ -147,7 +154,8 @@ export interface OpportunityItem {
 
 export interface OpportunityResponse {
   contract_version: 'opportunity-contract/v1';
-  ranking_policy_version: 'net-received-cash/v1';
+  ranking_policy_version: OpportunityRankingPolicy;
+  objective?: OpportunityObjective;
   request: OpportunityRequestParams;
   snapshot: { id: string; source_snapshot_hash: string; as_of: string; data_cutoff: string | null; computed_at: string; persisted: boolean; result_set_hash: string; strategy_scope_fingerprint: string; persistence_note: string };
   availability: { healthy: boolean; status: string; source_available: boolean; source_completeness: number | null; supported_horizons: number[]; counts: { considered: number; integrity_valid: number; actionable: number; recommendation_eligible: number; excluded: number }; reason_counts: Record<string, number>; population: { scope: string; complete_within_scope: boolean; complete_inventory: boolean; inventory_note: string } };
@@ -942,7 +950,8 @@ export const api = {
       cost_model_version: params.cost_model_version,
       fill_model_version: params.fill_model_version,
       rule_version: params.rule_version,
-      evidence_tier: params.evidence_tier,
+      ...(params.evidence_tier ? { evidence_tier: params.evidence_tier } : {}),
+      ...(params.objective ? { objective: params.objective } : {}),
       max_data_age_days: String(params.max_data_age_days),
       limit: String(params.limit ?? 25),
     });

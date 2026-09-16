@@ -53,6 +53,17 @@ describe('canonical net-received-cash opportunity evaluator', () => {
     });
   });
 
+  test('reports an exact recent window and degradation against the horizon baseline', () => {
+    const result = buildOpportunityResponse(request, rows, new Date(request.as_of));
+    const recent = result.items[0].recent_30d_evidence;
+    expect(recent).toMatchObject({
+      window_end: new Date(rows[0].data_end_at as string).toISOString(),
+      normalized_baseline_net_result: 500,
+    });
+    expect(recent.window_start).toBeTruthy();
+    expect(recent.degradation_vs_baseline).toBe(recent.net_result === null ? null : recent.net_result - 500);
+  });
+
   test('keeps fees and withdrawal debits decomposed without subtracting them again', () => {
     const result = buildOpportunityResponse(request, rows, new Date(request.as_of));
     expect(result.items[0].economics).toMatchObject({
@@ -124,7 +135,7 @@ describe('canonical net-received-cash opportunity evaluator', () => {
     expect(mismatch.items.every((item) => !item.integrity.hard_valid)).toBe(true);
   });
 
-  test('legacy or wrong-scope execution evidence is never actionable', () => {
+  test('legacy or wrong-scope execution evidence remains diagnostic', () => {
     const legacy = structuredClone(rows[0]);
     legacy.fingerprint_schema_version = 'execution-fingerprint/legacy-v0';
     const wrongTarget = structuredClone(rows[1]);
@@ -134,7 +145,7 @@ describe('canonical net-received-cash opportunity evaluator', () => {
       strategy_scope_fingerprint: computeStrategyScopeFingerprint([legacy, wrongTarget]),
     };
     const result = buildOpportunityResponse(scopedRequest, [legacy, wrongTarget], new Date(request.as_of));
-    expect(result.recommendation).toBeNull();
+    expect(result.recommendation?.winner_id).toBe(legacy.winner_id);
     expect(result.items.every((item) => !item.execution_proof.valid)).toBe(true);
   });
 
@@ -156,7 +167,7 @@ describe('canonical net-received-cash opportunity evaluator', () => {
     result = buildOpportunityResponse(requestFor([zero]), [zero], new Date(request.as_of));
     expect(result.items[0].economics.net_received).toBe(0);
     expect(result.items[0].integrity.hard_valid).toBe(true);
-    expect(result.recommendation?.net_received_cash).toBe(0);
+    expect(result.recommendation).toBeNull();
   });
 
   test('later-known winners, economics, recent evidence, and certificates cannot leak backward', () => {
@@ -192,8 +203,25 @@ test('evaluation pass evidence and sunk fees remain distinct from received cash'
     mean_sunk_costs: 20, economic_context: 'purchased_untouched',
     cash_is_post_activation_receipts: true,
   });
-  expect(result.items[0].economics.net_received).toBe(rows[0].net_received_cash);
+  expect(result.items[0].economics.net_received).toBe(Number(rows[0].net_received_cash));
   row.lifecycle_result = { pass_rate: 0, pass_count: 0, avg_days_to_pass: 0 };
   expect(buildOpportunityResponse({ ...requestFor([row]), stage: 'new_eval_attempt' }, [row])
     .items[0].economics.evaluation?.mean_days_to_pass_conditional).toBeNull();
+});
+
+test('ranks eval accounts by positive pass probability with deterministic economic tie breakers', () => {
+  const first = structuredClone(rows[0]);
+  const second = structuredClone(rows[1]);
+  first.stage = 'new_eval_attempt';
+  second.stage = 'new_eval_attempt';
+  first.product = 'evaluation'; first.plan = '50k-trailing-eod';
+  second.product = 'evaluation'; second.plan = '50k-trailing-eod';
+  first.lifecycle_result = { pass_rate: 0.4, max_drawdown: 900 };
+  second.lifecycle_result = { pass_rate: 0.8, max_drawdown: 1_500 };
+  first.net_received_cash = 9_000;
+  second.net_received_cash = 1;
+  const evalRequest: OpportunityRequest = { ...requestFor([first, second]), stage: 'new_eval_attempt', product: 'evaluation', plan: '50k-trailing-eod', objective: 'eval_pass_probability' };
+  const result = buildOpportunityResponse(evalRequest, [first, second], new Date(request.as_of));
+  expect(result.items.map((item) => item.winner_id)).toEqual([second.winner_id, first.winner_id]);
+  expect(result.items.every((item) => item.recommendation_eligible)).toBe(true);
 });

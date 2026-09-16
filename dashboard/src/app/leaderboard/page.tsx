@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, FirmCategory, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry, OpportunityCatalogOption, OpportunityEvidenceTier, OpportunityResponse, RiskInstrumentConcentration, RiskStrategyTypeConcentration } from '@/lib/api';
+import { api, LeaderboardEntry, FirmCategory, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry, OpportunityCatalogOption, OpportunityResponse, RiskInstrumentConcentration, RiskStrategyTypeConcentration, OpportunityObjective } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
@@ -146,7 +146,6 @@ export default function LeaderboardPage() {
   const [candidateError, setCandidateError] = useState(false);
   const [opportunityOptions, setOpportunityOptions] = useState<OpportunityCatalogOption[]>([]);
   const [opportunityOptionKey, setOpportunityOptionKey] = useState('');
-  const [opportunityTier, setOpportunityTier] = useState<OpportunityEvidenceTier>('actionable');
   const [opportunityResponse, setOpportunityResponse] = useState<OpportunityResponse | null>(null);
   const [opportunityError, setOpportunityError] = useState<string | null>(null);
   const [opportunityCursors, setOpportunityCursors] = useState<Array<string | null>>([null]);
@@ -185,8 +184,6 @@ export default function LeaderboardPage() {
     if (params.get('view') === 'opportunities') {
       initialOpportunityReplay.current = true;
       setViewMode('opportunity');
-      const tier = params.get('tier');
-      if (tier === 'actionable' || tier === 'experimental' || tier === 'all') setOpportunityTier(tier);
       const sharedPage = Number(params.get('page'));
       const sharedCursor = params.get('cursor');
       if (Number.isSafeInteger(sharedPage) && sharedPage > 1 && sharedCursor) {
@@ -286,7 +283,8 @@ export default function LeaderboardPage() {
         ranking_policy_version: 'net-received-cash/v1' as const,
         strategy_scope_version: 'published-strategy-session-sizing/v1' as const,
         strategy_scope_fingerprint: requestedFingerprint,
-        evidence_tier: opportunityTier,
+        evidence_tier: 'all' as const,
+        objective: (option.stage === 'new_eval_attempt' ? 'eval_pass_probability' : 'pa_net_received_cash') as OpportunityObjective,
         max_data_age_days: 7,
         limit: pageSize,
         cursor: opportunityCursors[page - 1] ?? null,
@@ -309,7 +307,7 @@ export default function LeaderboardPage() {
         });
       }
       const url = new URLSearchParams({
-        view: 'opportunities', tier: opportunityTier, firm: option.firm,
+        view: 'opportunities', firm: option.firm,
         product: option.product, plan: option.plan, size: String(option.account_size),
         stage: option.stage, horizon: String(option.horizon_days), snapshot: option.snapshot_id,
         snapshot_hash: option.snapshot_hash, currency: option.currency,
@@ -336,7 +334,7 @@ export default function LeaderboardPage() {
     });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, opportunityOptionKey, opportunityOptions, opportunityTier, page]);
+  }, [viewMode, opportunityOptionKey, opportunityOptions, page]);
 
   // Load data based on view mode
   const loadData = useCallback(async () => {
@@ -1049,27 +1047,9 @@ export default function LeaderboardPage() {
                 ))}
               </select>
             </label>
-            <label className="flex flex-col gap-1 text-xs uppercase tracking-wide text-ralph-muted">
-              Evidence tier
-              <select
-                aria-label="Opportunity evidence tier"
-                value={opportunityTier}
-                onChange={(event) => {
-                  setOpportunityTier(event.target.value as OpportunityEvidenceTier);
-                  setOpportunityCursors([null]);
-                  setOpportunityResponse(null);
-                  setPage(1);
-                }}
-                className="bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-sm normal-case tracking-normal text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
-              >
-                <option value="actionable">Actionable recommendation eligibility — exact execution proof</option>
-                <option value="experimental">Experimental recommendation eligibility — valid economics</option>
-                <option value="all">All — informational and exclusions</option>
-              </select>
-            </label>
           </div>
           <p className="text-xs text-ralph-muted">
-            Server-ranked expected cash actually received minus complete incremental fees. This view is read-only and never changes an existing account assignment.
+            Server-ranked account-fit profitability. Evaluation rows use pass probability as the default objective; PA rows use net received cash after complete incremental fees. Confidence, recent performance and certification are diagnostics. This view is read-only and never changes an existing account assignment.
           </p>
         </div>
       )}

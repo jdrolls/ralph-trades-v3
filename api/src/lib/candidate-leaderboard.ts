@@ -1,9 +1,9 @@
 /**
- * Candidate leaderboard (#772, wave 2/5 of #769).
+ * Candidate leaderboard diagnostic mapper (#1942).
  *
  * Pure, DB-free helpers for the `/api/leaderboard/candidates` endpoint:
- *   - the raw `candidate_leaderboard` view row shape (#771),
- *   - the gate-aware sort whitelist,
+ *   - the raw `candidate_leaderboard` view row shape,
+ *   - the diagnostic gate fields and sort whitelist,
  *   - `toCandidateEntry()` — maps one view row to the structured `gates` entry.
  *
  * Kept free of any DB import so the response-shape contract is unit-testable
@@ -14,9 +14,9 @@
 export type GateStatus = 'passed' | 'pending' | 'failed' | 'not_scored';
 
 /**
- * One row of the read-only `candidate_leaderboard` view, fenced to corrected
- * economics by migrate_2026-09-14_1899_z_candidate_publication.sql. Grain: one row per
- * (winner_id, firm). postgres.js returns NUMERIC/int8 as strings and float8/int4
+ * One row of the read-only `candidate_leaderboard` view, fenced to technically
+ * evaluable corrected economics by the #1942 forward migration. Grain: one row per
+ * (winner_id, firm, account_size). postgres.js returns NUMERIC/int8 as strings and float8/int4
  * as numbers; the mapper coerces, so numeric fields are typed loosely here.
  */
 export interface CandidateLeaderboardRow {
@@ -26,15 +26,14 @@ export interface CandidateLeaderboardRow {
   strategy_type_id: string;
   instrument_id: string;
   winner_mode: string | null;
-  /** Persisted stop-loss floor verdict; candidate view only emits 'pass' rows. */
-  sl_floor_status: 'pass';
+  winner_status?: string | null;
+  assignment_eligible?: boolean | null;
+  /** Persisted stop-loss floor verdict; diagnostic only. */
+  sl_floor_status: string | null;
   /**
-   * #1486: persisted L1 edge verdict (`winners.edge_status`). The view
-   * default-EXCLUDES 'edge_rejected'/'edge_rejected_final', so in practice this is
-   * 'discovered' (not yet decided) or 'edge_validated'. Typed as a plain string
-   * rather than that union because the verdict vocabulary is a DB-side closed set
-   * that grows (#1473 added 'edge_rejected_final'), and the view's filter is a
-   * denylist — a future non-rejected literal surfaces here the day it is added.
+   * #1486: persisted L1 edge verdict (`winners.edge_status`). It is retained as a
+   * diagnostic, including historical rejection values. Typed as a plain string
+   * because the verdict vocabulary is a DB-side closed set that grows.
    *
    * Optional because migration and API restart are separately ordered: an API that
    * comes up before the #1486 migration is applied still gets rows from `SELECT *`,
@@ -64,7 +63,9 @@ export interface CandidateLeaderboardRow {
   scored_at: string | Date | null;
   data_end_timestamp: string | Date | null;
   /** Active corrected economic epoch; absent on every pre-#1899 legacy view. */
-  economic_publication_epoch_key: string;
+  economic_publication_epoch_key?: string | null;
+  economic_objective?: number | string | null;
+  economic_objective_name?: string | null;
   ft_graduated_eval_at: string | Date | null;
   ft_graduated_pa_at: string | Date | null;
   ft_forward_score_eval: number | string | null;
@@ -120,9 +121,11 @@ export interface CandidateEntry {
   strategy_type_id: string;
   instrument_id: string;
   winner_mode: string | null;
-  sl_floor_status: 'pass';
+  winner_status: string | null;
+  assignment_eligible: boolean | null;
+  sl_floor_status: string | null;
   /**
-   * #1486: L1 edge verdict; never a rejected value (the view excludes those).
+   * #1486: L1 edge verdict, retained for diagnostics.
    * null only in the pre-migration transition window described on the row type.
    */
   edge_status: string | null;
@@ -131,6 +134,9 @@ export interface CandidateEntry {
   eval_score: number | null;
   pa_score: number | null;
   account_size: number | null;
+  economic_objective: number | null;
+  economic_objective_name: string | null;
+  recommendation_eligible: boolean;
   // #780/#941: display-only scoring/freshness metrics (FindStrategy NY-tier display +
   // staleness badges). NOT used by selection or deploy SQL.
   eval_pass_rate: number | null;
@@ -184,6 +190,8 @@ export function toCandidateEntry(row: CandidateLeaderboardRow): CandidateEntry {
     strategy_type_id: row.strategy_type_id,
     instrument_id: row.instrument_id,
     winner_mode: row.winner_mode,
+    winner_status: row.winner_status ?? null,
+    assignment_eligible: row.assignment_eligible ?? null,
     sl_floor_status: row.sl_floor_status,
     edge_status: row.edge_status ?? null,
     profit_factor: num(row.profit_factor),
@@ -191,6 +199,9 @@ export function toCandidateEntry(row: CandidateLeaderboardRow): CandidateEntry {
     eval_score: num(row.eval_score),
     pa_score: num(row.pa_score),
     account_size: num(row.account_size),
+    economic_objective: num(row.economic_objective),
+    economic_objective_name: row.economic_objective_name ?? null,
+    recommendation_eligible: (num(row.economic_objective) ?? 0) > 0,
     // #780/#941: display-only scoring/freshness metrics.
     eval_pass_rate: num(row.eval_pass_rate),
     pa_survival_rate: num(row.pa_survival_rate),

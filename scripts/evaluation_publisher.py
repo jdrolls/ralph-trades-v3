@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -114,6 +115,56 @@ class CandidateExclusion(Exception):
         return f"{self.reason}: {self.detail}" if self.detail else self.reason
 
 
+CHECKPOINT_VERSION = "replay-checkpoint/v1"
+CHECKPOINT_INTERVAL = 25
+
+
+class ReplayCheckpointError(RuntimeError):
+    """A checkpoint belongs to a different immutable replay inventory."""
+
+
+def load_replay_checkpoint(path: Path, *, source_revision: str,
+                           inventory_manifest_hash: str, inventory_count: int,
+                           replay_context_hash: str) -> dict[str, Any]:
+    """Load a resumable local checkpoint and verify its replay identity."""
+    if not path.exists():
+        return {"completed": {}}
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ReplayCheckpointError(f"cannot read checkpoint {path}") from exc
+    if (not isinstance(payload, dict)
+            or payload.get("checkpoint_version") != CHECKPOINT_VERSION
+            or payload.get("source_revision") != source_revision
+            or payload.get("inventory_manifest_hash") != inventory_manifest_hash
+            or payload.get("inventory_count") != inventory_count
+            or payload.get("replay_context_hash") != replay_context_hash
+            or not isinstance(payload.get("completed"), dict)):
+        raise ReplayCheckpointError(
+            "checkpoint identity does not match the current source revision or inventory"
+        )
+    return payload
+
+
+def save_replay_checkpoint(path: Path, *, source_revision: str,
+                           inventory_manifest_hash: str, inventory_count: int,
+                           replay_context_hash: str,
+                           completed: Mapping[str, Any]) -> None:
+    """Persist completed replay outcomes with an atomic replace."""
+    payload = {
+        "checkpoint_version": CHECKPOINT_VERSION,
+        "source_revision": source_revision,
+        "inventory_manifest_hash": inventory_manifest_hash,
+        "inventory_count": inventory_count,
+        "replay_context_hash": replay_context_hash,
+        "completed": _jsonable(dict(completed)),
+    }
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True,
+                                    allow_nan=False) + "\n")
+    os.replace(temporary, path)
+
+
 def source_revision() -> str:
     result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                             text=True, check=False, timeout=10)
@@ -142,6 +193,8 @@ def inventory_query() -> str:
       SELECT w.id::text AS winner_id, w.run_id::text AS run_id,
              w.strategy_type_id, w.instrument_id, w.parameters,
              w.winner_mode, w.status, w.edge_status, w.edge_validated_at,
+             w.assignment_eligible, w.assignment_ineligible_reason,
+             w.sl_floor_status, i.active AS instrument_active,
              w.edge_gate_version, w.edge_fill_model, w.edge_oos_start,
              w.edge_oos_end, w.best_session, w.apex_potential_score,
              r.optimization_mode, r.dataset_hash,
@@ -150,6 +203,7 @@ def inventory_query() -> str:
         FROM winners w
         LEFT JOIN runs r ON r.id = w.run_id
                          AND r.optimization_mode = w.winner_mode
+        LEFT JOIN instruments i ON i.id = w.instrument_id
        ORDER BY w.id
     """
 
@@ -165,15 +219,16 @@ def classify_inventory(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], l
     for row in rows:
         reasons: list[str] = []
         mode = row.get("winner_mode")
-        if row.get("status") == "archived": reasons.append("archived")
         if mode not in {"eval", "pa"}: reasons.append("missing_or_invalid_winner_mode")
         if row.get("optimization_mode") != mode: reasons.append("run_mode_mismatch_or_missing")
-        if row.get("edge_status") != "edge_validated" or not row.get("edge_validated_at"):
-            reasons.append("missing_current_edge_validation")
         if not _mapping(row.get("parameters")):
             reasons.append("missing_or_invalid_winner_parameters")
         if not row.get("instrument_id") or not row.get("strategy_type_id"):
             reasons.append("missing_strategy_or_instrument")
+        if "instrument_active" in row and row.get("instrument_active") is False:
+            reasons.append("inactive_instrument")
+        if "instrument_active" in row and row.get("instrument_active") is None:
+            reasons.append("unsupported_instrument")
         if reasons:
             excluded.append({"winner_id": row.get("winner_id"), "reasons": reasons})
         else:
@@ -348,6 +403,20 @@ def replay_winner(winner: Mapping[str, Any], context: PurchaseContext) -> dict[s
                    # was actually evaluated as the consumer-facing identity.
                    "evaluated_session": "GLOBEX",
                    "research_session_diagnostic": winner.get("best_session"),
+                   # Historical admission state is retained for audit and is
+                   # intentionally independent of corrected replay economics.
+                   "legacy_selection": {
+                       "status": winner.get("status"),
+                       "edge_status": winner.get("edge_status"),
+                       "edge_validated_at": winner.get("edge_validated_at"),
+                       "edge_gate_version": winner.get("edge_gate_version"),
+                       "edge_fill_model": winner.get("edge_fill_model"),
+                       "edge_oos_start": winner.get("edge_oos_start"),
+                       "edge_oos_end": winner.get("edge_oos_end"),
+                       "assignment_eligible": winner.get("assignment_eligible"),
+                       "assignment_ineligible_reason": winner.get("assignment_ineligible_reason"),
+                       "sl_floor_status": winner.get("sl_floor_status"),
+                   },
                    "strategy_contracts": replay["strategy_contracts"],
                    "backtest_execution_contract": replay["backtest_execution_contract"],
                    "historical_run_provenance_available": bool(winner.get("dataset_hash") and winner.get("provenance")),
@@ -365,6 +434,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context-json", required=True, help="Purchased product context JSON file")
     parser.add_argument("--output", default="evaluation-publisher-review.json")
+    parser.add_argument("--checkpoint", help="Local replay checkpoint (defaults to <output>.checkpoint.json)")
     parser.add_argument("--publish-report", help="Publish a reviewed replay artifact without recomputing")
     parser.add_argument("--publish", action="store_true", help="Explicitly write append-only evidence")
     args = parser.parse_args()
@@ -384,6 +454,9 @@ def main() -> int:
     inventory_manifest_hash = hashlib.sha256(json.dumps(
         inventory_payload, sort_keys=True, separators=(",", ":")
     ).encode()).hexdigest()
+    replay_context_hash = hashlib.sha256(json.dumps(
+        _jsonable(asdict(context)), sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
     report: dict[str, Any] = {"phase": "capture", "source_revision": source_revision(),
                               "purchase_context": _jsonable(asdict(context)),
                               "sampling_policy": {
@@ -395,13 +468,42 @@ def main() -> int:
                               "inventory_manifest_hash": inventory_manifest_hash,
                               "inventory_count": len(rows), "eligible_count": len(eligible),
                               "excluded_count": len(excluded), "excluded": excluded, "replays": []}
+    checkpoint_path = Path(args.checkpoint) if args.checkpoint else Path(f"{args.output}.checkpoint.json")
+    checkpoint = load_replay_checkpoint(
+        checkpoint_path, source_revision=report["source_revision"],
+        inventory_manifest_hash=inventory_manifest_hash, inventory_count=len(rows),
+        replay_context_hash=replay_context_hash,
+    )
+    completed = dict(checkpoint.get("completed", {}))
     replayed = []
     for index, winner in enumerate(eligible):
         print(json.dumps({"progress": index + 1, "eligible": len(eligible), "winner_id": winner["winner_id"]}), flush=True)
+        prior = completed.get(str(winner["winner_id"]))
+        if isinstance(prior, dict) and prior.get("status") == "replayed" and isinstance(prior.get("value"), dict):
+            replayed.append(prior["value"])
+            continue
+        if isinstance(prior, dict) and prior.get("status") == "excluded":
+            excluded.append({"winner_id": winner["winner_id"], "reasons": prior.get("reasons", []), "detail": prior.get("detail", "")})
+            continue
         try:
-            replayed.append(replay_winner(winner, context))
+            value = replay_winner(winner, context)
+            replayed.append(value)
+            completed[str(winner["winner_id"])] = {"status": "replayed", "value": value}
         except CandidateExclusion as exc:
             excluded.append({"winner_id": winner["winner_id"], "reasons": [exc.reason], "detail": str(exc)})
+            completed[str(winner["winner_id"])] = {"status": "excluded", "reasons": [exc.reason], "detail": str(exc)}
+        if (index + 1) % CHECKPOINT_INTERVAL == 0:
+            save_replay_checkpoint(
+                checkpoint_path, source_revision=report["source_revision"],
+                inventory_manifest_hash=inventory_manifest_hash, inventory_count=len(rows),
+                replay_context_hash=replay_context_hash,
+                completed=completed,
+            )
+    save_replay_checkpoint(
+        checkpoint_path, source_revision=report["source_revision"],
+        inventory_manifest_hash=inventory_manifest_hash, inventory_count=len(rows),
+        replay_context_hash=replay_context_hash, completed=completed,
+    )
     report["replays"] = replayed
     report["excluded"] = excluded
     report["eligible_count"] = len(replayed)

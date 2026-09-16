@@ -985,10 +985,10 @@ Get all winners flagged as degraded.
 ### GET /api/opportunities
 
 Authenticated, read-only ranking for a new evaluation attempt or a newly
-created PA. It consumes exact-version immutable economic evaluations and orders
-unconditional `net_received_cash` descending with `winner_id` as the stable
-tie-break. It never ranks a continuing account or falls back to legacy firm
-scores.
+created PA. It consumes exact-version immutable economic evaluations. Evaluation
+requests rank positive target-pass probability; PA requests rank positive
+unconditional `net_received_cash`, with documented account-specific tie-breakers.
+It never ranks a continuing account or falls back to legacy firm scores.
 
 The request must pin `as_of`, source snapshot ID/hash, ranking and strategy-scope
 versions, firm/product/plan/account size/stage/currency/horizon, economic/cost/
@@ -1002,8 +1002,11 @@ caller from claiming an unverified candidate scope.
 Pagination cursors bind the as-of, source identity, scope fingerprint, and full
 result-set hash. A changed result returns `409 snapshot_changed_during_pagination`
 instead of mixing pages. Other `409` responses are complete diagnostic contract
-envelopes (for example, no compatible evidence or no actionable execution
-certificate), not empty successful rankings.
+envelopes, not empty successful rankings. `objective_ranked` means the row fits
+the requested account and has a positive lifecycle objective. Freshness, sample,
+historical validation, and execution-certification fields are diagnostics and
+do not add approval gates; callers must display `stale_market_data` and the exact
+data cutoff rather than implying an aged result is current.
 
 Legacy candidate, best-firm, scaling, and provisional-bench endpoints remain
 available as analytics, but their response metadata sets

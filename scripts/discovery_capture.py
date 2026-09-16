@@ -2,7 +2,8 @@
 """Capture fee-independent, source-backed evaluation research for review.
 
 Attended read-only capture: no publications, winners, accounts or orders are
-written. It deliberately does not mark an unvalidated policy release-ready.
+written. Historical edge state is copied into the artifact for audit, while
+technical inventory and corrected replay determine whether a row is captured.
 """
 from __future__ import annotations
 
@@ -19,7 +20,8 @@ sys.path[:0] = [str(ROOT / 'engine'), str(ROOT / 'scripts')]
 
 from sqlalchemy import text
 from evaluation_publisher import (CandidateExclusion, classify_inventory,
-    inventory_query, source_revision, _jsonable)
+    inventory_query, source_revision, _jsonable, load_replay_checkpoint,
+    save_replay_checkpoint)
 from src.core.apex import _equity_paths_for_simulation, _transaction_costs_for_eval
 from src.core.apex_evaluation_product import purchased_apex_50k_contracts, EVALUATION_RULE_VERSION
 from src.core.evaluation_quality import evaluate_quality
@@ -60,22 +62,29 @@ def replay_candidate(winner):
          winner.get('apex_potential_score', 0), winner['winner_mode']), backtest_only=True)
     replay = result.get('__backtest__')
     if not replay:
-        if (result.get('__meta__') or {}).get('trade_count') == 0:
+        meta = result.get('__meta__') or {}
+        if meta.get('trade_count') == 0:
             raise CandidateExclusion('no_backtest_trades')
-        raise RuntimeError(f"corrected backtest unavailable for {winner['winner_id']}")
+        pair = result.get(('apex', 50000))
+        pair_error = pair.get('error') if isinstance(pair, dict) else None
+        if isinstance(pair_error, str) and pair_error.startswith('No instrument config'):
+            raise CandidateExclusion('unsupported_instrument', pair_error)
+        if isinstance(pair_error, str) and ('Unknown strategy' in pair_error or 'Strategy not found' in pair_error):
+            raise CandidateExclusion('unsupported_strategy', pair_error)
+        raise RuntimeError(f"corrected backtest failed for winner {winner['winner_id']}: {pair_error or 'missing __backtest__'}")
     if float(replay['strategy_contracts']) != sizing:
-        raise ValueError('replay sizing mismatch')
+        raise CandidateExclusion('sizing_mismatch')
     frame = replay['trades'].copy()
     frame['CloseTime'] = pd.to_datetime(frame['CloseTime'], utc=True)
     frame = frame.sort_values('CloseTime', kind='stable')
     costs = _transaction_costs_for_eval(frame)
     values, offsets, verified = _equity_paths_for_simulation(frame, replay['equity_path_contract'])
     if costs is None or not verified:
-        raise ValueError('missing verified chronological equity paths/costs')
+        raise CandidateExclusion('missing_verified_equity_paths')
     days = trading_session_ordinals(frame['CloseTime'], config.session_calendar_id)
     entry_days = trading_session_ordinals(pd.to_datetime(frame['EntryTime'], utc=True), config.session_calendar_id)
     if replay.get('market_bar_index') is None:
-        raise ValueError('backtest is missing original market-bar clock')
+        raise CandidateExclusion('missing_market_bar_clock')
     paths = build_timed_paths(frame, replay['market_bar_index'], config.session_calendar_id,
                               values, offsets, costs)
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
@@ -90,7 +99,7 @@ def replay_candidate(winner):
         date.fromordinal(max(first_day, end_day - 364)), date.fromordinal(end_day))]
     observed = replay.get('market_session_days', {}).get(config.session_calendar_id)
     if not isinstance(observed, list):
-        raise ValueError('backtest is missing market-session coverage evidence')
+        raise CandidateExclusion('missing_market_sessions')
     missing = sorted(set(decisions) - set(observed))
     if missing:
         raise CandidateExclusion('missing_market_sessions')
@@ -123,6 +132,20 @@ def replay_candidate(winner):
     return _jsonable({
         'winner_id': winner['winner_id'], 'run_id': winner['run_id'],
         'winner_name': winner.get('winner_name'),
+        # Preserve old selection state for audit. It never admits or excludes
+        # the candidate from this current-model replay.
+        'legacy_selection': {
+            'status': winner.get('status'),
+            'edge_status': winner.get('edge_status'),
+            'edge_validated_at': winner.get('edge_validated_at'),
+            'edge_gate_version': winner.get('edge_gate_version'),
+            'edge_fill_model': winner.get('edge_fill_model'),
+            'edge_oos_start': winner.get('edge_oos_start'),
+            'edge_oos_end': winner.get('edge_oos_end'),
+            'assignment_eligible': winner.get('assignment_eligible'),
+            'assignment_ineligible_reason': winner.get('assignment_ineligible_reason'),
+            'sl_floor_status': winner.get('sl_floor_status'),
+        },
         'candidate_availability': {'discovered_at': winner.get('discovered_at'),
             'run_timestamp': winner.get('run_timestamp'),
             'training_end': winner.get('backtest_end'),
@@ -152,26 +175,57 @@ def replay_candidate(winner):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True)
+    parser.add_argument('--checkpoint', help='Local replay checkpoint (defaults to <output>.checkpoint.json)')
     args = parser.parse_args()
     revision = source_revision()
     with get_db() as db:
         db.execute(text('SET TRANSACTION READ ONLY'))
         inventory = [dict(row._mapping) for row in db.execute(text(discovery_inventory_query()))]
     eligible, excluded = classify_inventory(inventory)
+    inventory_hash = digest(inventory)
     report = {'contract_version': 'discovery-capture/v1', 'source_revision': revision,
         'captured_at': datetime.now(timezone.utc).isoformat(),
-        'inventory_count': len(inventory), 'inventory_hash': digest(inventory),
+        'inventory_count': len(inventory), 'inventory_hash': inventory_hash,
         'initial_eligible_count': len(eligible), 'excluded': excluded, 'candidates': [],
         'policy_validation_status': 'not_evaluated',
         'sampling': {'horizon_calendar_days': 30, 'window_calendar_days': 365,
             'starts': 'market_session_decisions_including_no_trade_sessions',
             'cash_horizon_required': False, 'execution_certificate_required': False}}
+    checkpoint_path = Path(args.checkpoint) if args.checkpoint else Path(f'{args.output}.checkpoint.json')
+    checkpoint = load_replay_checkpoint(
+        checkpoint_path, source_revision=revision,
+        inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
+        replay_context_hash='discovery-capture-v1',
+    )
+    completed = dict(checkpoint.get('completed', {}))
     for index, winner in enumerate(eligible):
         print(json.dumps({'progress': index+1, 'eligible': len(eligible)}), flush=True)
+        prior = completed.get(str(winner['winner_id']))
+        if isinstance(prior, dict) and prior.get('status') == 'replayed' and isinstance(prior.get('value'), dict):
+            report['candidates'].append(prior['value'])
+            continue
+        if isinstance(prior, dict) and prior.get('status') == 'excluded':
+            report['excluded'].append({'winner_id': winner['winner_id'], 'reasons': prior.get('reasons', []), 'detail': prior.get('detail', '')})
+            continue
         try:
-            report['candidates'].append(replay_candidate(winner))
+            value = replay_candidate(winner)
+            report['candidates'].append(value)
+            completed[str(winner['winner_id'])] = {'status': 'replayed', 'value': value}
         except CandidateExclusion as exc:
             report['excluded'].append({'winner_id': winner['winner_id'], 'reasons': [exc.reason]})
+            completed[str(winner['winner_id'])] = {'status': 'excluded', 'reasons': [exc.reason], 'detail': str(exc)}
+        if (index + 1) % 25 == 0:
+            save_replay_checkpoint(
+                checkpoint_path, source_revision=revision,
+                inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
+                replay_context_hash='discovery-capture-v1',
+                completed=completed,
+            )
+    save_replay_checkpoint(
+        checkpoint_path, source_revision=revision,
+        inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
+        replay_context_hash='discovery-capture-v1', completed=completed,
+    )
     if len(report['candidates']) + len(report['excluded']) != len(inventory):
         raise RuntimeError('inventory reconciliation failed')
     report['artifact_hash'] = digest(report)

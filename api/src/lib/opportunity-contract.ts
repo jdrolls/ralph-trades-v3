@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 
 export const OPPORTUNITY_CONTRACT_VERSION = 'opportunity-contract/v1' as const;
+// Keep v1: this is the immutable economic model/cost identity fence. Objective
+// selection is explicitly carried in the response and its semantics changed
+// without changing the underlying net-cash evidence contract.
 export const OPPORTUNITY_POLICY_VERSION = 'net-received-cash/v1' as const;
 export const STRATEGY_SCOPE_VERSION = 'published-strategy-session-sizing/v1' as const;
 
@@ -8,10 +11,12 @@ export const OPPORTUNITY_STAGES = [
   'new_eval_attempt', 'fresh_pa_conditional',
 ] as const;
 export const EVIDENCE_TIERS = ['actionable', 'experimental', 'all'] as const;
+export const OPPORTUNITY_OBJECTIVES = ['eval_pass_probability', 'pa_net_received_cash'] as const;
 const INTEGRITY_STATUSES = new Set(['valid', 'partial', 'unavailable', 'deferred', 'invalid']);
 
 export type OpportunityStage = (typeof OPPORTUNITY_STAGES)[number];
 export type EvidenceTier = (typeof EVIDENCE_TIERS)[number];
+export type OpportunityObjective = (typeof OPPORTUNITY_OBJECTIVES)[number];
 
 export type OpportunityRequest = {
   as_of: string;
@@ -32,6 +37,7 @@ export type OpportunityRequest = {
   fill_model_version: string;
   rule_version: string;
   evidence_tier: EvidenceTier;
+  objective?: OpportunityObjective;
   max_data_age_days: number;
   portfolio_snapshot_id: string | null;
   limit: number;
@@ -58,6 +64,7 @@ export type OpportunityEvidenceRow = Record<string, unknown> & {
   oos_trade_count?: number | string | null;
   oos_expectancy?: number | string | null;
   oos_ci_low?: number | string | null;
+  max_drawdown?: number | string | null;
   firm: string;
   product: string;
   plan: string;
@@ -216,6 +223,28 @@ function lifecycleNumber(row: OpportunityEvidenceRow, ...keys: string[]): number
   return null;
 }
 
+function objectiveFor(request: OpportunityRequest): OpportunityObjective {
+  return request.objective ?? (request.stage === 'new_eval_attempt'
+    ? 'eval_pass_probability' : 'pa_net_received_cash');
+}
+
+function objectiveValue(row: OpportunityEvidenceRow, objective: OpportunityObjective): number | null {
+  if (objective === 'pa_net_received_cash') return finite(row.net_received_cash);
+  return lifecycleNumber(row, 'pass_probability', 'pass_rate', 'total_pass_probability');
+}
+
+function drawdownValue(row: OpportunityEvidenceRow): number | null {
+  return finite(row.max_drawdown) ?? lifecycleNumber(row, 'max_drawdown', 'drawdown', 'max_loss');
+}
+
+function subtractUtcDays(value: string | null, days: number): string | null {
+  if (!value || !Number.isFinite(days) || days < 1) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  date.setUTCDate(date.getUTCDate() - Math.max(0, Math.trunc(days) - 1));
+  return date.toISOString();
+}
+
 function rowIdentityMatches(request: OpportunityRequest, row: OpportunityEvidenceRow): boolean {
   return row.firm === request.firm
     && row.product === request.product
@@ -241,6 +270,7 @@ export function buildOpportunityResponse(
   const dataAgeLimitMs = request.max_data_age_days * 86_400_000;
   const actualScopeFingerprint = computeStrategyScopeFingerprint(rawRows);
   const scopeMatches = actualScopeFingerprint === request.strategy_scope_fingerprint;
+  const objective = objectiveFor(request);
 
   const mapped = rawRows.map((row) => {
     const reasons = [...strings(row.integrity_reasons)];
@@ -292,7 +322,7 @@ export function buildOpportunityResponse(
     const integrityStatus = row.integrity_status;
     const integrityValid = identityValid
       && (integrityStatus === 'valid' || integrityStatus === 'partial')
-      && !missingCore && !stale && !futureData && !invalidCoreTime && !futureCoreTime
+      && !missingCore && !futureData && !invalidCoreTime && !futureCoreTime
       && scopeMatches;
     if (!['valid', 'partial'].includes(integrityStatus)) {
       reasons.push(INTEGRITY_STATUSES.has(integrityStatus)
@@ -326,9 +356,6 @@ export function buildOpportunityResponse(
       reasons.push('historical_edge_rejected_visible');
     }
 
-    const tierEligible = integrityValid && (
-      request.evidence_tier === 'actionable' ? exactProof : request.evidence_tier === 'experimental'
-    );
     const lifecycle = object(row.lifecycle_result);
     const provenance = object(row.provenance);
     const firstPayoutProbability = lifecycleNumber(
@@ -347,13 +374,33 @@ export function buildOpportunityResponse(
     const recentCount = finite(row.recent_total_trades);
     const horizonDays = Number(row.horizon_days);
     const purchaseOutlay = cash.expected_purchase_outlay;
+    const recentDays = finite(row.recent_data_days);
+    const recentNet = recentKnownAsOf ? finite(row.recent_net_profit) : null;
+    const normalizedBaseline = cash.net_received !== null && horizonDays > 0
+      ? cash.net_received * 30 / horizonDays : null;
+    const objectiveResult = objectiveValue(row, objective);
+    const objectivePositive = objectiveResult !== null && objectiveResult > 0;
+    // #1942 explicitly retires execution certificates, historical assignment
+    // and edge verdicts, sample floors, recent-strength thresholds, and age as
+    // approval gates. They remain visible in reasons/reason_counts so an aged
+    // score cannot be mistaken for current evidence. Technical integrity and
+    // a positive account objective are the recommendation gate.
+    const recommendationEligible = integrityValid && objectivePositive;
     const uniqueReasons = [...new Set(reasons)].sort();
 
     return {
       winner_id: row.winner_id,
       evaluation_key: row.evaluation_key,
       rank: null as number | null,
-      recommendation_eligible: tierEligible,
+      recommendation_eligible: recommendationEligible,
+      objective: {
+        name: objective,
+        value: objectiveResult,
+        positive: objectivePositive,
+        tie_breakers: objective === 'eval_pass_probability'
+          ? ['net_received_cash', 'max_drawdown', 'winner_id']
+          : ['survival_probability', 'failure_probability', 'max_drawdown', 'winner_id'],
+      },
       readiness: exactProof ? 'execution_verified' : 'research_only',
       reasons: uniqueReasons,
       identity: {
@@ -385,6 +432,7 @@ export function buildOpportunityResponse(
         repeat_payout_probability: repeatPayoutProbability,
         survival_probability: lifecycleNumber(row, 'survival_rate', 'survival_rate_90d'),
         failure_probability: lifecycleNumber(row, 'failure_probability'),
+        max_drawdown: drawdownValue(row),
         mean_payout_count: lifecycleNumber(row, 'mean_payout_count'),
         time_to_first_cash_days: percentile(timeToFirstCash, 0.5),
         time_to_first_cash_distribution: {
@@ -420,10 +468,15 @@ export function buildOpportunityResponse(
         p95: finite(row.net_cash_p95),
       },
       recent_30d_evidence: {
-        window_days: finite(row.recent_data_days),
+        window_days: recentDays,
+        window_start: recentKnownAsOf && recentDays !== null ? subtractUtcDays(dataEnd, recentDays) : null,
+        window_end: recentKnownAsOf ? dataEnd : null,
         observed_at: recentKnownAsOf ? recentAt : null,
         outcome_count: recentKnownAsOf ? recentCount : null,
-        net_result: recentKnownAsOf ? finite(row.recent_net_profit) : null,
+        net_result: recentNet,
+        normalized_baseline_net_result: normalizedBaseline,
+        degradation_vs_baseline: recentNet !== null && normalizedBaseline !== null
+          ? recentNet - normalizedBaseline : null,
         reason: recentKnownAsOf && recentCount !== null ? null : 'recent_30d_evidence_unavailable',
       },
       comparable_evidence: {
@@ -499,11 +552,22 @@ export function buildOpportunityResponse(
   });
 
   mapped.sort((a, b) => {
-    const aCash = a.economics.net_received;
-    const bCash = b.economics.net_received;
-    if (aCash === null && bCash !== null) return 1;
-    if (aCash !== null && bCash === null) return -1;
-    if (aCash !== null && bCash !== null && aCash !== bCash) return bCash - aCash;
+    const aObjective = a.objective.value;
+    const bObjective = b.objective.value;
+    if (aObjective === null && bObjective !== null) return 1;
+    if (aObjective !== null && bObjective === null) return -1;
+    if (aObjective !== null && bObjective !== null && aObjective !== bObjective) return bObjective - aObjective;
+    if (objective === 'eval_pass_probability') {
+      const cash = (b.economics.net_received ?? -Infinity) - (a.economics.net_received ?? -Infinity);
+      if (cash) return cash;
+    } else {
+      const survival = (b.economics.survival_probability ?? -Infinity) - (a.economics.survival_probability ?? -Infinity);
+      if (survival) return survival;
+      const failure = (a.economics.failure_probability ?? Infinity) - (b.economics.failure_probability ?? Infinity);
+      if (failure) return failure;
+    }
+    const drawdown = (a.economics.max_drawdown ?? Infinity) - (b.economics.max_drawdown ?? Infinity);
+    if (drawdown) return drawdown;
     return a.winner_id.localeCompare(b.winner_id);
   });
   let rank = 0;
@@ -529,6 +593,7 @@ export function buildOpportunityResponse(
   return {
     contract_version: OPPORTUNITY_CONTRACT_VERSION,
     ranking_policy_version: OPPORTUNITY_POLICY_VERSION,
+    objective,
     request,
     snapshot: {
       id: request.snapshot_id,
@@ -542,17 +607,11 @@ export function buildOpportunityResponse(
       persistence_note: 'Hash-bound logical ranking over append-only economic evidence; mutable enrichment is diagnostic only.',
     },
     availability: {
-      healthy: cursorValid && scopeMatches && sourceAvailable && (
-        request.evidence_tier === 'all'
-          ? mapped.some((row) => row.integrity.hard_valid)
-          : Boolean(recommendation)
-      ),
+      healthy: cursorValid && scopeMatches && sourceAvailable && Boolean(recommendation),
       status: !sourceAvailable ? 'no_compatible_evidence'
         : !cursorValid ? 'snapshot_changed_during_pagination'
         : !scopeMatches ? 'strategy_scope_fingerprint_mismatch'
-        : request.evidence_tier === 'all' ? 'informational'
-          : recommendation ? (request.evidence_tier === 'actionable' ? 'actionable' : 'experimental')
-          : 'no_eligible_recommendation',
+        : recommendation ? 'objective_ranked' : 'no_eligible_recommendation',
       source_available: sourceAvailable,
       source_completeness: completenessValues.length
         ? Math.min(...completenessValues)
@@ -576,7 +635,10 @@ export function buildOpportunityResponse(
     recommendation: cursorValid && scopeMatches && recommendation ? {
       winner_id: recommendation.winner_id,
       rank: recommendation.rank,
-      tier: request.evidence_tier === 'actionable' ? 'actionable' : 'operator_selected_experimental',
+      tier: 'objective_ranked',
+      readiness: recommendation.readiness,
+      objective: recommendation.objective,
+      objective_value: recommendation.objective.value,
       net_received_cash: recommendation.economics.net_received,
     } : null,
     pagination: {

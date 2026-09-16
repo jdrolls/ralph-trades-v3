@@ -1,6 +1,7 @@
 """Exercise the research producer with actual corrected backtest paths."""
 import numpy as np
 import pandas as pd
+import pytest
 import discovery_capture as capture
 from src.backtest.vectorized import VectorizedBacktester
 from src.backtest.execution_profile import build_instrument_backtest_config
@@ -33,7 +34,10 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
     replay['market_session_days'] = {calendar: sorted(set(map(int, trading_session_ordinals(data.index, calendar))))}
     monkeypatch.setattr(capture, 'score_winner_all_firms_batched', lambda *a, **k: {'__backtest__': replay})
     result = capture.replay_candidate({'winner_id': 'fixture', 'run_id': 'fixture-run',
-        'strategy_type_id': 'orb', 'instrument_id': 'NQ', 'parameters': params, 'winner_mode': 'eval'})
+        'strategy_type_id': 'orb', 'instrument_id': 'NQ', 'parameters': params, 'winner_mode': 'eval',
+        'status': 'archived', 'edge_status': 'edge_rejected', 'edge_validated_at': None,
+        'assignment_eligible': False, 'assignment_ineligible_reason': 'legacy_gate',
+        'sl_floor_status': 'nonpass'})
     assert result['quality']['starts']
     assert result['quality']['censored_count'] > 0
     assert result['fully_observed_through_day'] < data.index[-1].date().toordinal()
@@ -42,6 +46,13 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
     assert 'fee_context' not in result
     assert result['historical_run_provenance_available'] is False
     assert result['post_discovery']['status'] == 'unavailable'
+    assert result['legacy_selection'] == {
+        'status': 'archived', 'edge_status': 'edge_rejected', 'edge_validated_at': None,
+        'edge_gate_version': None, 'edge_fill_model': None,
+        'edge_oos_start': None, 'edge_oos_end': None,
+        'assignment_eligible': False, 'assignment_ineligible_reason': 'legacy_gate',
+        'sl_floor_status': 'nonpass',
+    }
 
 
 def test_recent_insufficiency_does_not_disable_legacy_critical_live_score():
@@ -49,3 +60,12 @@ def test_recent_insufficiency_does_not_disable_legacy_critical_live_score():
     from src.core.performance_evidence import proxy_score
     assert compute_proxy_score(-100, 200, 5) == 0.0
     assert proxy_score(-100, 200, 5) is None
+
+
+def test_unknown_backtest_failure_remains_fatal(monkeypatch):
+    monkeypatch.setattr(capture, 'score_winner_all_firms_batched',
+        lambda *a, **k: {('apex', 50000): {'error': 'Backtest: feed has an incomplete gap'}})
+    with pytest.raises(RuntimeError, match='corrected backtest failed'):
+        capture.replay_candidate({'winner_id': 'broken', 'run_id': 'run',
+            'strategy_type_id': 'orb', 'instrument_id': 'NQ',
+            'parameters': {'contract_size': 1}, 'winner_mode': 'eval'})

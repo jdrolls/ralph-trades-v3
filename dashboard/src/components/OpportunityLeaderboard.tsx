@@ -24,6 +24,15 @@ function moneyTone(value: number | null | undefined): string {
   return value == null ? 'text-ralph-muted' : Number(value) < 0 ? 'text-red-300' : Number(value) > 0 ? 'text-emerald-300' : 'text-ralph-text';
 }
 
+function objective(row: OpportunityRow, stage: string | undefined): { label: string; value: string; tone: string } {
+  if (stage === 'new_eval_attempt') {
+    const evaluation = row.economics.evaluation;
+    const probability = evaluation?.pass_probability ?? row.objective?.value ?? row.economics.pass_probability;
+    return { label: 'Eval pass probability', value: probability == null ? '—' : `${number(probability * 100)}%`, tone: 'text-ralph-text' };
+  }
+  return { label: 'Net received cash', value: money(row.economics.net_received, row.economics.currency), tone: moneyTone(row.economics.net_received) };
+}
+
 function State({ title, children, tone = 'muted' }: { title: string; children: React.ReactNode; tone?: 'muted' | 'error' }) {
   return (
     <div role={tone === 'error' ? 'alert' : undefined} className="rounded-lg border border-ralph-border bg-ralph-card px-5 py-10 text-center">
@@ -48,7 +57,7 @@ function Evidence({ row, portfolioContext }: { row: OpportunityRow; portfolioCon
         <div><strong className="text-ralph-text">Comparable outcomes:</strong> {comparable?.independent_outcome_groups ?? '—'} groups; {comparable?.failure_groups ?? '—'} failures. {comparable?.dependence_treatment}</div>
         <div><strong className="text-ralph-text">Uncertainty:</strong> {row.uncertainty?.method ?? '—'}, n={row.uncertainty?.effective_sample_size ?? '—'}, censored={row.uncertainty?.censored_count ?? '—'}, P05/P95 {money(row.uncertainty?.p05, row.economics.currency)} / {money(row.uncertainty?.p95, row.economics.currency)}</div>
         <div><strong className="text-ralph-text">Incremental fees:</strong> eval {money(row.economics.fees.evaluation, row.economics.currency)} · activation {money(row.economics.fees.activation, row.economics.currency)} · renewal {money(row.economics.fees.renewal, row.economics.currency)} · payout {money(row.economics.fees.payout, row.economics.currency)} · transactions {money(row.economics.fees.transaction, row.economics.currency)}</div>
-        <div><strong className="text-ralph-text">Execution proof:</strong> {proof?.type ?? 'none'} · {proof?.status ?? 'unverified'}{proof?.key ? ` · ${proof.key}` : ''} · {proof?.scope ?? 'scope unknown'} · known {proof?.known_at ?? 'unknown'}. Mechanical proof does not establish profitability.</div>
+        <div><strong className="text-ralph-text">Execution diagnostics:</strong> {proof?.type ?? 'none'} · {proof?.status ?? 'unavailable'}{proof?.key ? ` · ${proof.key}` : ''} · {proof?.scope ?? 'scope unknown'} · known {proof?.known_at ?? 'unknown'}. This is operational context, not a profitability gate.</div>
         <div><strong className="text-ralph-text">Portfolio concentration:</strong> {row.exposure.annotation ?? (portfolioContext
           ? `${instrumentExposure?.enabled_count ?? 0} enabled on ${row.identity.instrument ?? 'unknown instrument'}; ${strategyExposure?.enabled_count ?? 0} enabled ${row.identity.strategy_type ?? 'unknown type'} strategies (current context fetched ${portfolioContext.fetchedAt})`
           : row.exposure.reason.replaceAll('_', ' '))}</div>
@@ -62,14 +71,12 @@ function Evidence({ row, portfolioContext }: { row: OpportunityRow; portfolioCon
   );
 }
 
-function Readiness({ row, tier }: { row: OpportunityRow; tier: OpportunityResponse['request']['evidence_tier'] }) {
-  const status = row.recommendation_eligible
-    ? tier === 'actionable' ? 'Actionable' : 'Experimental'
-    : row.readiness === 'execution_verified' ? 'Execution verified' : 'Research only';
+function Readiness({ row }: { row: OpportunityRow }) {
+  const status = row.readiness === 'execution_verified' ? 'Executable order data' : 'Account-fit result';
   return <span className="rounded bg-ralph-bg px-2 py-0.5 text-xs font-medium text-ralph-text">{status}</span>;
 }
 
-function RowSummary({ row, tier, recommended = false, link = true }: { row: OpportunityRow; tier: OpportunityResponse['request']['evidence_tier']; recommended?: boolean; link?: boolean }) {
+function RowSummary({ row, stage, recommended = false, link = true }: { row: OpportunityRow; stage: string | undefined; recommended?: boolean; link?: boolean }) {
   const identity = row.identity;
   const economics = row.economics;
   return (
@@ -80,11 +87,11 @@ function RowSummary({ row, tier, recommended = false, link = true }: { row: Oppo
           {identity.winner_name || identity.strategy_type || row.winner_id}
         </a> : <span className="truncate font-medium text-ralph-text">{identity.winner_name || identity.strategy_type || row.winner_id}</span>}
         {recommended && <span className="rounded bg-ralph-accent/20 px-2 py-0.5 text-xs font-medium text-ralph-accent">Recommended next account</span>}
-        <Readiness row={row} tier={tier} />
+        <Readiness row={row} />
       </div>
       <div className="text-xs text-ralph-muted">{identity.strategy_type ?? '—'} · {identity.instrument ?? '—'} · {identity.session ?? '—'}</div>
       <div className="flex flex-wrap gap-x-5 gap-y-1 font-mono text-sm">
-        <span className={moneyTone(economics.net_received)}><span className="font-sans text-xs text-ralph-muted">Expected net received</span> {money(economics.net_received, economics.currency)}</span>
+        <span className={objective(row, stage).tone}><span className="font-sans text-xs text-ralph-muted">{objective(row, stage).label}</span> {objective(row, stage).value}</span>
         <span><span className="font-sans text-xs text-ralph-muted">Purchase outlay</span> {money(economics.expected_purchase_outlay, economics.currency)}</span>
         <span><span className="font-sans text-xs text-ralph-muted">Total fees</span> {money(economics.fees.total, economics.currency)}</span>
         <span><span className="font-sans text-xs text-ralph-muted">First payout</span> {number(economics.first_payout_probability != null ? economics.first_payout_probability * 100 : null)}%</span>
@@ -95,11 +102,11 @@ function RowSummary({ row, tier, recommended = false, link = true }: { row: Oppo
   );
 }
 
-function OpportunityRowView({ row, tier, recommended, portfolioContext }: { row: OpportunityRow; tier: OpportunityResponse['request']['evidence_tier']; recommended: boolean; portfolioContext?: OpportunityLeaderboardProps['portfolioContext'] }) {
+function OpportunityRowView({ row, stage, recommended, portfolioContext }: { row: OpportunityRow; stage: string | undefined; recommended: boolean; portfolioContext?: OpportunityLeaderboardProps['portfolioContext'] }) {
   return (
     <details className="border-b border-ralph-border/40 last:border-0">
       <summary className="list-none cursor-pointer p-4 hover:bg-ralph-bg/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ralph-accent">
-        <RowSummary row={row} tier={tier} recommended={recommended} link={false} />
+        <RowSummary row={row} stage={stage} recommended={recommended} link={false} />
       </summary>
       <div className="px-4 pb-4"><a className="text-sm text-ralph-accent hover:underline" href={row.links.explorer}>Open in Explorer</a><Evidence row={row} portfolioContext={portfolioContext} /></div>
     </details>
@@ -112,7 +119,7 @@ export default function OpportunityLeaderboard({ response, loading = false, erro
   if (!response) return <State title="Opportunities unavailable">No canonical response was received.</State>;
   if (!response.availability.source_available) return <State title="Opportunity evidence unavailable">The immutable source is unavailable; no legacy ranking was substituted.</State>;
   if (!response.availability.healthy && !response.items.length) return <State title="Opportunity snapshot unavailable">Canonical status: {response.availability.status.replaceAll('_', ' ')}. Refresh or select the snapshot again; no substitute ranking was shown.</State>;
-  if (!response.items.length) return <State title="No opportunities in this snapshot">The selected evidence tier returned no rows. Review the snapshot and filters.</State>;
+  if (!response.items.length) return <State title="No opportunities in this snapshot">No profitable, account-compatible rows were returned for this snapshot.</State>;
 
   const degraded = !response.availability.healthy;
   return (
@@ -120,11 +127,11 @@ export default function OpportunityLeaderboard({ response, loading = false, erro
       <div className="border-b border-ralph-border px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-semibold text-ralph-text">Opportunities</h2>
-          <span className="text-xs text-ralph-muted">Canonical order · {response.request.firm} / {response.request.product} / {response.request.plan} · ${response.request.account_size.toLocaleString()} · {response.request.horizon_days}-day horizon · as of {response.snapshot.as_of}</span>
+          <span className="text-xs text-ralph-muted">Canonical account-fit profitability order · {response.request.firm} / {response.request.product} / {response.request.plan} · ${response.request.account_size.toLocaleString()} · {response.request.horizon_days}-day horizon · as of {response.snapshot.as_of}</span>
         </div>
         {degraded && <p role="status" className="mt-2 text-sm text-amber-300">Snapshot is {response.availability.status.replaceAll('_', ' ')}. Values are shown with their evidence state.</p>}
         <p className="mt-2 text-xs text-ralph-muted">
-          Considered {response.availability.counts.considered} · tier eligible {response.availability.counts.recommendation_eligible} · integrity excluded {response.availability.counts.excluded}
+          Considered {response.availability.counts.considered} · account-compatible {response.availability.counts.recommendation_eligible} · technical exclusions {response.availability.counts.excluded}
         </p>
         {Object.keys(response.availability.reason_counts).length > 0 && (
           <p className="mt-1 text-xs text-ralph-muted">Evidence states: {Object.entries(response.availability.reason_counts).map(([reason, count]) => `${reason.replaceAll('_', ' ')} (${count})`).join(' · ')}</p>
@@ -134,12 +141,12 @@ export default function OpportunityLeaderboard({ response, loading = false, erro
         <table className="w-full text-sm">
           <caption className="sr-only">Ranked opportunities in server-provided canonical order</caption>
           <thead><tr className="border-b border-ralph-border bg-ralph-bg/50 text-left text-xs uppercase tracking-wider text-ralph-muted">
-            <th className="px-4 py-3">Rank</th><th className="px-4 py-3">Strategy / product</th><th className="px-4 py-3 text-right">Net received cash</th><th className="px-4 py-3 text-right">Outlay</th><th className="px-4 py-3 text-right">First payout</th><th className="px-4 py-3">Evidence</th>
+            <th className="px-4 py-3">Rank</th><th className="px-4 py-3">Strategy / product</th><th className="px-4 py-3 text-right">{response.request.stage === 'new_eval_attempt' ? 'Eval pass probability' : 'Net received cash'}</th><th className="px-4 py-3 text-right">Outlay</th><th className="px-4 py-3 text-right">First payout</th><th className="px-4 py-3">Diagnostics</th>
           </tr></thead>
-          <tbody>{response.items.map((row) => <tr key={`${row.evaluation_key}-${row.winner_id}`} className="border-b border-ralph-border/40 align-top last:border-0"><td className="px-4 py-4 font-mono text-ralph-muted">{row.rank ?? '—'}</td><td className="px-4 py-4"><RowSummary row={row} tier={response.request.evidence_tier} recommended={response.recommendation?.winner_id === row.winner_id} /></td><td className={`px-4 py-4 text-right font-mono ${moneyTone(row.economics.net_received)}`}>{money(row.economics.net_received, row.economics.currency)}<div className="text-xs font-sans text-ralph-muted">modeled net</div></td><td className="px-4 py-4 text-right font-mono">{money(row.economics.expected_purchase_outlay, row.economics.currency)}</td><td className="px-4 py-4 text-right font-mono">{number(row.economics.first_payout_probability != null ? row.economics.first_payout_probability * 100 : null)}%</td><td className="min-w-[220px] px-4 py-4"><Evidence row={row} portfolioContext={portfolioContext} /></td></tr>)}</tbody>
+          <tbody>{response.items.map((row) => <tr key={`${row.evaluation_key}-${row.winner_id}`} className="border-b border-ralph-border/40 align-top last:border-0"><td className="px-4 py-4 font-mono text-ralph-muted">{row.rank ?? '—'}</td><td className="px-4 py-4"><RowSummary row={row} stage={response.request.stage} recommended={response.recommendation?.winner_id === row.winner_id} /></td><td className={`px-4 py-4 text-right font-mono ${objective(row, response.request.stage).tone}`}>{objective(row, response.request.stage).value}<div className="text-xs font-sans text-ralph-muted">canonical objective</div></td><td className="px-4 py-4 text-right font-mono">{money(row.economics.expected_purchase_outlay, row.economics.currency)}</td><td className="px-4 py-4 text-right font-mono">{number(row.economics.first_payout_probability != null ? row.economics.first_payout_probability * 100 : null)}%</td><td className="min-w-[220px] px-4 py-4"><Evidence row={row} portfolioContext={portfolioContext} /></td></tr>)}</tbody>
         </table>
       </div>
-      <div className="divide-y divide-ralph-border lg:hidden">{response.items.map((row) => <OpportunityRowView key={`${row.evaluation_key}-${row.winner_id}`} row={row} tier={response.request.evidence_tier} recommended={response.recommendation?.winner_id === row.winner_id} portfolioContext={portfolioContext} />)}</div>
+      <div className="divide-y divide-ralph-border lg:hidden">{response.items.map((row) => <OpportunityRowView key={`${row.evaluation_key}-${row.winner_id}`} row={row} stage={response.request.stage} recommended={response.recommendation?.winner_id === row.winner_id} portfolioContext={portfolioContext} />)}</div>
     </section>
   );
 }

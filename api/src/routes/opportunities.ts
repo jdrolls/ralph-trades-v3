@@ -5,6 +5,7 @@ import {
   EVIDENCE_TIERS,
   OPPORTUNITY_CONTRACT_VERSION,
   OPPORTUNITY_POLICY_VERSION,
+  OPPORTUNITY_OBJECTIVES,
   OPPORTUNITY_STAGES,
   STRATEGY_SCOPE_VERSION,
   buildOpportunityResponse,
@@ -14,6 +15,7 @@ import {
   type OpportunityEvidenceRow,
   type OpportunityRequest,
   type OpportunityStage,
+  type OpportunityObjective,
 } from '../lib/opportunity-contract';
 
 const router = new Hono();
@@ -251,7 +253,7 @@ router.get('/api/opportunities/resolve', async (c) => {
   if (!Number.isSafeInteger(accountSize) || accountSize < 1) {
     return c.json({ error: 'invalid_resolution_request', reason: 'account_size must be a positive integer' }, 400);
   }
-  if (horizonRaw !== null && (!Number.isSafeInteger(horizon) || horizon < 1)) {
+  if (horizonRaw !== null && (horizon === null || !Number.isSafeInteger(horizon) || horizon < 1)) {
     return c.json({ error: 'invalid_resolution_request', reason: 'horizon_days must be a positive integer' }, 400);
   }
   if (typeof purchased === 'string' || typeof untouched === 'string') {
@@ -385,11 +387,13 @@ router.get('/api/opportunities/resolve', async (c) => {
       stage: row.stage, currency: row.currency, horizon_days: Number(row.horizon_days),
       model_version: row.model_version, cost_model_version: row.cost_model_version,
       fill_model_version: row.fill_model_version, rule_version: row.rule_version,
-      evidence_tier: 'actionable', max_data_age_days: 7, limit: 25,
+      evidence_tier: 'actionable', objective: row.stage === 'new_eval_attempt'
+        ? 'eval_pass_probability' as const : 'pa_net_received_cash' as const,
+      max_data_age_days: 7, limit: 25,
     };
     const params = new URLSearchParams(Object.entries(identity).map(([key, value]) => [key, String(value)]));
     return c.json({ contract_version: OPPORTUNITY_CONTRACT_VERSION, resolved: true, purchased, untouched, economic_context: economicContext,
-      context: { objective: OPPORTUNITY_POLICY_VERSION,
+      context: { objective: identity.objective,
         // Echo the immutable variant selected from the publication. These are
         // evidence fields, rather than a re-serialization of user input.
         drawdown_type: row.plan.endsWith('-intraday') ? 'intraday' : 'eod',
@@ -477,6 +481,20 @@ export function parseOpportunityRequest(
   if (!(EVIDENCE_TIERS as readonly string[]).includes(evidenceTier)) {
     return { ok: false, error: `evidence_tier must be ${EVIDENCE_TIERS.join(', ')}` };
   }
+  const objectiveRaw = required(query, 'objective');
+  const objectiveAliases: Record<string, OpportunityObjective> = {
+    eval_pass_probability: 'eval_pass_probability',
+    pass_probability: 'eval_pass_probability',
+    pa_net_received_cash: 'pa_net_received_cash',
+    net_received_cash: 'pa_net_received_cash',
+  };
+  if (objectiveRaw && !objectiveAliases[objectiveRaw]) {
+    return { ok: false, error: `objective must be ${OPPORTUNITY_OBJECTIVES.join(', ')}` };
+  }
+  const objective = objectiveRaw ? objectiveAliases[objectiveRaw] : undefined;
+  if (objective && ((stage === 'new_eval_attempt') !== (objective === 'eval_pass_probability'))) {
+    return { ok: false, error: 'objective and lifecycle stage are contradictory' };
+  }
   if (!/^[A-Z]{3}$/.test(query.currency)) {
     return { ok: false, error: 'currency must be a three-letter uppercase code' };
   }
@@ -533,6 +551,7 @@ export function parseOpportunityRequest(
       fill_model_version: query.fill_model_version,
       rule_version: query.rule_version,
       evidence_tier: evidenceTier,
+      objective,
       max_data_age_days: maxDataAgeDays,
       portfolio_snapshot_id: portfolioSnapshot,
       limit,
@@ -607,7 +626,7 @@ async function readOpportunityEvidence(request: OpportunityRequest): Promise<Opp
              w.created_at AT TIME ZONE 'UTC' AS winner_created_at,
              w.edge_status, w.edge_gate_version,
              w.edge_oos_start, w.edge_oos_end, w.oos_trade_count,
-             w.oos_expectancy, w.oos_ci_low,
+             w.oos_expectancy, w.oos_ci_low, r.max_drawdown,
              recent.computed_at AS recent_computed_at,
              recent.recent_data_days, recent.recent_net_profit,
              recent.recent_total_trades,
@@ -837,7 +856,7 @@ router.get('/api/opportunities', async (c) => {
   try {
     const rows = await readOpportunityEvidence(parsed.value);
     const body = buildOpportunityResponse(parsed.value, rows);
-    const noRecommendation = !body.recommendation && parsed.value.evidence_tier !== 'all';
+    const noRecommendation = !body.recommendation;
     return c.json(body, !body.availability.healthy || rows.length === 0 || noRecommendation ? 409 : 200);
   } catch (error) {
     console.error('Opportunity contract query failed:', error);
