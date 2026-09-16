@@ -176,7 +176,7 @@ def test_receipts_migration_and_persistence_contract(pg):
         appeal_winner = str(uuid.uuid4())
         db.execute(text("INSERT INTO winners(id, edge_status) VALUES (:id, 'edge_rejected')"), {"id": appeal_winner})
         appeal = _row(winner_id=appeal_winner, attempt_kind="appeal", edge_status="edge_validated",
-                      decisive_reason="pass_appeal_overturned", is_appeal=True,
+                      decisive_reason="pass_edge_generalizes", is_appeal=True,
                       prior_verdict="edge_rejected", appeal_consumed=True)
         assert ev.persist_result(db, appeal, dry_run=False) is True
         got = db.execute(text("SELECT edge_status, edge_appeal_count, edge_appeal_outcome, edge_first_verdict FROM winners WHERE id=:id"), {"id": appeal_winner}).one()
@@ -186,7 +186,7 @@ def test_receipts_migration_and_persistence_contract(pg):
         upheld_winner = str(uuid.uuid4())
         db.execute(text("INSERT INTO winners(id, edge_status) VALUES (:id, 'edge_rejected')"), {"id": upheld_winner})
         upheld = _row(winner_id=upheld_winner, attempt_kind="appeal", edge_status="edge_rejected_final",
-                      decisive_reason="reject_appeal", is_appeal=True,
+                      decisive_reason="reject_ci_includes_zero", is_appeal=True,
                       prior_verdict="edge_rejected", appeal_consumed=True)
         assert ev.persist_result(db, upheld, dry_run=False) is True
         assert db.execute(text("SELECT edge_status, edge_appeal_count, edge_appeal_outcome FROM winners WHERE id=:id"), {"id": upheld_winner}).one() == ("edge_rejected_final", 1, "upheld")

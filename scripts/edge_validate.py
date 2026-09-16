@@ -262,13 +262,12 @@ EDGE_GATE_VERSION_APPEAL = f"{EDGE_GATE_VERSION}-appeal"
 # remains intact for operators; these values are the stable join keys.  Legacy
 # winners are deliberately not backfilled: absence of a receipt means unknown.
 EDGE_REASON_ENUM = (
-    "defer_discovery_boundary_missing", "defer_backtest_error", "defer_split_error", "defer_ci_error", "defer_regime_error",
+    "defer_discovery_boundary_missing", "defer_backtest_error", "defer_compute_error", "defer_split_error", "defer_ci_error", "defer_regime_error",
     "defer_bad_trade_mark", "defer_oos_metrics_missing", "defer_oos_metric_nonfinite",
     "defer_insufficient_oos_trades", "defer_insample_expectancy_missing",
     "defer_regime_anomalous", "defer_appeal_not_ripe", "reject_ci_includes_zero",
     "reject_nonpositive_insample_expectancy", "reject_expectancy_below_floor",
-    "reject_appeal", "pass_edge_generalizes", "pass_appeal_overturned",
-    "rescore_deferred", "unknown",
+    "pass_edge_generalizes", "unknown",
 )
 EDGE_FAILED_CONDITION_ENUM = (
     "oos_expectancy_missing", "oos_ci_low_missing", "oos_trade_count_missing",
@@ -2555,7 +2554,7 @@ def _compute_error_defer(winner: dict, error, args, slippage_eta=None) -> dict:
         "edge_oos_end": None,
         **_attempt_context(winner, args, slippage_eta),
     }
-    return _receipt_fields(result, args=args, decisive_reason="defer_backtest_error", failed_conditions=[])
+    return _receipt_fields(result, args=args, decisive_reason="defer_compute_error", failed_conditions=[])
 
 
 def preload_bars(winners: list[dict]) -> None:

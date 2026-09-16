@@ -4,13 +4,12 @@ BEGIN;
 -- historical rows are manufactured; legacy winners simply have no receipt.
 DO $$ BEGIN
     CREATE TYPE edge_verdict_reason AS ENUM (
-        'defer_discovery_boundary_missing', 'defer_backtest_error', 'defer_split_error', 'defer_ci_error', 'defer_regime_error',
+        'defer_discovery_boundary_missing', 'defer_backtest_error', 'defer_compute_error', 'defer_split_error', 'defer_ci_error', 'defer_regime_error',
         'defer_bad_trade_mark', 'defer_oos_metrics_missing', 'defer_oos_metric_nonfinite',
         'defer_insufficient_oos_trades', 'defer_insample_expectancy_missing',
         'defer_regime_anomalous', 'defer_appeal_not_ripe', 'reject_ci_includes_zero',
         'reject_nonpositive_insample_expectancy', 'reject_expectancy_below_floor',
-        'reject_appeal', 'pass_edge_generalizes', 'pass_appeal_overturned',
-        'rescore_deferred', 'unknown'
+        'pass_edge_generalizes', 'unknown'
     );
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
@@ -74,6 +73,7 @@ CREATE TRIGGER edge_verdict_receipts_immutable
 
 -- Production runtime cannot CREATE in public. Apply as the migration owner;
 -- runtime needs only append/read rights, including after restrictive defaults.
+REVOKE ALL ON edge_verdict_receipts FROM ralph;
 GRANT SELECT, INSERT ON edge_verdict_receipts TO ralph;
 GRANT USAGE, SELECT ON SEQUENCE edge_verdict_receipts_id_seq TO ralph;
 REVOKE UPDATE, DELETE, TRUNCATE ON edge_verdict_receipts FROM ralph;

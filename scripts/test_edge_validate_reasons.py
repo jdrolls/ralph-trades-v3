@@ -146,7 +146,7 @@ def test_regime_appeal_and_worker_paths_keep_explicit_metadata(monkeypatch):
     assert result["attempt_kind"] == "appeal"
 
     worker = ev._compute_error_defer(_winner(), RuntimeError("worker"), _compute_args())
-    assert worker["decisive_reason"] == "defer_backtest_error"
+    assert worker["decisive_reason"] == "defer_compute_error"
     assert worker["gate_config"]["min_oos_trades"] == 20
     assert len(worker["scoring_fingerprint"]) == 64
 

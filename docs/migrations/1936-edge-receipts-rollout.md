@@ -42,3 +42,25 @@ verdict. Absence of a historical receipt remains unknown. New attempt history is
 append-only; roll back application code through git if needed, retaining the
 additive table and its evidence. Do not delete receipts or manufacture legacy
 reasons to make a verification count match.
+
+## Operational audit queries
+
+Verify the table owner is the migration owner, not runtime `ralph`; owner rights
+cannot be removed by REVOKE. Runtime INSERTs are trusted producer evidence, not
+protection against a compromised validator host. Check receipt growth alongside
+normal database capacity reviews; permanent defers add one attempt per run.
+The following attended queries are read-only:
+
+```sql
+SELECT tableowner FROM pg_tables WHERE schemaname='public' AND tablename='edge_verdict_receipts';
+SELECT pg_size_pretty(pg_total_relation_size('edge_verdict_receipts'));
+SELECT attempted_at::date, count(*) FROM edge_verdict_receipts
+GROUP BY 1 ORDER BY 1 DESC LIMIT 14;
+```
+
+No automatic pruning is authorized. A retention change needs a reviewed policy
+and migration-owner intervention that preserves audit evidence. Primary-reason
+counts group by `decisive_reason` (one per attempt); secondary-condition counts
+unnest `failed_conditions` and are overlapping. Never add those counts together,
+or count multiple attempts as independent winners. Appeals retain the underlying
+gate reason; `attempt_kind` and `appeal_consumed` describe the appeal outcome.
