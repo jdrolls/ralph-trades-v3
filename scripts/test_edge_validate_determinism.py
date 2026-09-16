@@ -189,6 +189,12 @@ class FakeDb:
         self.calls.append((str(sql), copy.deepcopy(params or {})))
         return self
 
+    def fetchone(self):
+        return (0,)
+
+    def fetchall(self):
+        return []
+
     def commit(self) -> None:
         self.commit_count += 1
         if self.fail_commit_on == self.commit_count:
