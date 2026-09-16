@@ -192,6 +192,9 @@ class FakeDb:
     def fetchone(self):
         return (0,)
 
+    def fetchall(self):
+        return []
+
     def commit(self) -> None:
         self.commit_count += 1
         if self.fail_commit_on == self.commit_count:
@@ -209,7 +212,7 @@ class FakeDb:
 
 
 def args():
-    return SimpleNamespace(dry_run=False)
+    return import_edge_validate_module().build_parser().parse_args([])
 
 
 def synthetic_winners() -> list[dict]:
@@ -236,8 +239,6 @@ def fake_winner_verdict(winner, args, slippage_eta):
             "oos_trade_count": None,
             "error": "synthetic",
             "is_error_defer": True,
-            "is_appeal": False,
-            "appeal_consumed": False,
             # #1470 provenance — compute_winner_verdict stamps these on every exit path,
             # so a synthetic verdict must carry them or _persist_result raises KeyError.
             "edge_gate_version": "edge_validate/2.0",
@@ -257,8 +258,6 @@ def fake_winner_verdict(winner, args, slippage_eta):
         "oos_trade_count": 20 + idx,
         "error": None,
         "is_error_defer": False,
-        "is_appeal": False,
-        "appeal_consumed": False,
         "edge_gate_version": "edge_validate/2.0",   # #1470
         "edge_fill_model": "pessimistic+conservative_tp",
         "edge_oos_start": None,
@@ -390,7 +389,6 @@ class RecordingGetDb:
 
 
 def install_recording_get_db(monkeypatch, db):
-    monkeypatch.setattr(sys.modules["edge_validate"], "_count_inactive_winners", lambda _db: 0)
     fake_conn = types.ModuleType("src.database.connection")
     fake_conn.get_db = lambda: RecordingGetDb(db)
 
@@ -427,8 +425,11 @@ def fake_main_winner_verdict(winner, args, slippage_eta):
         "oos_trade_count": 0,
         "error": None,
         "is_error_defer": False,
-        "is_appeal": False,
-        "appeal_consumed": False,
+        "is_appeal": False, "appeal_consumed": False, "is_rescore": False,
+        "prior_verdict": "discovered",
+        "decisive_reason": "defer_insufficient_oos_trades", "failed_conditions": [],
+        "attempt_kind": "validation", "scoring_fingerprint": "a" * 64,
+        "gate_config": {}, "data_context": {},
         "edge_gate_version": "edge_validate/2.0",   # #1470
         "edge_fill_model": "pessimistic+conservative_tp",
         "edge_oos_start": None,

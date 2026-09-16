@@ -415,8 +415,9 @@ def test_validate_winner_defers_on_backtest_error_and_never_passes(monkeypatch):
     assert r["edge_status"] == "discovered"     # fail-safe: never edge_validated on error
     assert r["is_error_defer"] is True
     assert "defer" in r["reason"]
-    assert len(db.calls) == 1
-    _, params = db.calls[0]
+    assert len(db.calls) == 2
+    assert "INSERT INTO edge_verdict_receipts" in db.calls[0][0]
+    _, params = db.calls[-1]
     assert params["wid"] == "w2"
     assert params["s"] == "discovered"
     assert params["va"] is None                  # edge_validated_at only set on a pass
@@ -437,7 +438,7 @@ def test_validate_winner_defers_on_bad_mark_never_passes(real_pandas, monkeypatc
     assert r["edge_status"] == "discovered"
     assert r["is_error_defer"] is True
     assert "fail-safe" in r["reason"]
-    _, params = db.calls[0]
+    _, params = db.calls[-1]
     assert params["s"] == "discovered" and params["va"] is None
 
 
@@ -1032,7 +1033,7 @@ def test_regime_anomaly_holds_a_would_be_rejection(real_pandas, monkeypatch):
     assert ev.REGIME_ANOMALY_REASON in r["reason"]    # distinct, greppable reason
     assert r["is_error_defer"] is False               # a regime hold is not a systemic break
     assert r["oos_trade_count"] == 30                 # metrics still persisted for telemetry
-    _, params = db.calls[0]
+    _, params = db.calls[-1]
     assert params["s"] == "discovered" and params["va"] is None   # visible in the DB, non-terminal
 
 
@@ -1414,6 +1415,13 @@ def test_appeal_error_defer_stays_rejected_never_discovered(monkeypatch):
 # them with [] so a producer that drops one fails loudly). Appeal-path fixtures therefore
 # have to carry them too — a fixture that invents a smaller result shape than production
 # emits is exactly how a mapper gap hides from a green suite.
+_RECEIPT = {
+    "decisive_reason": "pass_edge_generalizes", "failed_conditions": [],
+    "attempt_kind": "validation", "scoring_fingerprint": "a" * 64,
+    "gate_config": {}, "data_context": {},
+}
+
+
 _PROV = {
     "edge_gate_version": "edge_validate/test",
     "edge_fill_model": "test-fill",
@@ -1422,25 +1430,28 @@ _PROV = {
 }
 
 
-def test_non_consuming_appeal_writes_NOTHING(monkeypatch):
+def test_non_consuming_appeal_records_attempt_without_winner_update(monkeypatch):
     # Load-bearing: the ripeness test reads the first test's n from the very
     # columns a write would overwrite. Rewriting them each night would raise the
     # 2x target by exactly the amount the evidence grew — a receding horizon.
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": "edge_rejected", "oos_expectancy": 1.0,
          "oos_ci_low": 0.1, "oos_trade_count": 30, "is_appeal": True,
-         "appeal_consumed": False, "appeal_ci_confidence": 0.975, **_PROV}
+         "appeal_consumed": False, "appeal_ci_confidence": 0.975, **_PROV, **_RECEIPT}
+    r["attempt_kind"] = "appeal" if r["is_appeal"] else "validation"
     assert ev.persist_result(db, r, dry_run=False) is False
-    assert db.calls == []
+    assert len(db.calls) == 1
+    assert "INSERT INTO edge_verdict_receipts" in db.calls[0][0]
 
 
 def test_consumed_appeal_write_is_one_shot_guarded_and_snapshots_both_verdicts():
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": ev.EDGE_REJECTED_FINAL, "oos_expectancy": -1.0,
          "oos_ci_low": -0.5, "oos_trade_count": 41, "is_appeal": True,
-         "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV}
+         "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV, **_RECEIPT}
+    r["attempt_kind"] = "appeal" if r["is_appeal"] else "validation"
     assert ev.persist_result(db, r, dry_run=False) is True
-    sql, params = db.calls[0]
+    sql, params = db.calls[-1]
     # The UPDATE predicate itself enforces "exactly one appeal".
     assert "edge_status = 'edge_rejected'" in sql
     assert "edge_appeal_count = 0" in sql
@@ -1465,9 +1476,9 @@ def test_normal_write_path_is_unchanged_by_the_appeal_feature():
     db = _FakeDB()
     r = {"winner_id": "w", "edge_status": "edge_validated", "oos_expectancy": 1.0,
          "oos_ci_low": 0.2, "oos_trade_count": 30, "is_appeal": False,
-         "appeal_consumed": False, "appeal_ci_confidence": None, **_PROV}
+         "appeal_consumed": False, "appeal_ci_confidence": None, **_PROV, **_RECEIPT}
     ev.persist_result(db, r, dry_run=False)
-    sql, _ = db.calls[0]
+    sql, _ = db.calls[-1]
     assert "edge_appeal_count" not in sql       # discovered drain writes exactly as before
 
 
@@ -1530,7 +1541,8 @@ def test_worker_crash_on_an_appeal_never_launders_it_to_discovered():
     assert r["is_appeal"] is True
     assert r["appeal_consumed"] is False
     assert ev.persist_result(db, r, dry_run=False) is False
-    assert db.calls == []                            # and nothing was written
+    assert len(db.calls) == 1
+    assert "INSERT INTO edge_verdict_receipts" in db.calls[0][0]                            # no winner UPDATE
 
 
 def test_worker_crash_on_a_discovered_winner_is_unchanged():
@@ -1540,7 +1552,7 @@ def test_worker_crash_on_a_discovered_winner_is_unchanged():
     assert r["edge_status"] == "discovered"
     assert r["is_appeal"] is False
     assert ev.persist_result(db, r, dry_run=False) is True
-    assert len(db.calls) == 1
+    assert len(db.calls) == 2
 
 
 def test_a_producer_that_omits_is_appeal_is_refused_not_silently_written():
@@ -1618,9 +1630,9 @@ def test_appeal_write_records_the_decision_not_just_the_status():
         db = _FakeDB()
         r = {"winner_id": "w", "edge_status": status, "oos_expectancy": 1.0,
              "oos_ci_low": 0.2, "oos_trade_count": 41, "is_appeal": True,
-             "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV}
+             "appeal_consumed": True, "appeal_ci_confidence": 0.975, **_PROV, **_RECEIPT}
         ev.persist_result(db, r, dry_run=False)
-        sql, params = db.calls[0]
+        sql, params = db.calls[-1]
         assert "edge_appeal_outcome       = :aout" in sql
         assert params["aout"] == outcome
 
@@ -1675,7 +1687,8 @@ def test_regime_hold_never_spends_the_one_shot_appeal(monkeypatch):
     # And the non-consuming outcome writes nothing, so the first test's n stays authoritative.
     db = _FakeDB()
     assert ev.persist_result(db, {**r, **_PROV}, dry_run=False) is False
-    assert db.calls == []
+    assert len(db.calls) == 1
+    assert "INSERT INTO edge_verdict_receipts" in db.calls[0][0]
 
 
 def test_tripwire_counts_edge_rejected_final_as_a_rejection():

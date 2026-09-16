@@ -156,6 +156,20 @@ def test_explicit_inactive_diagnostic_is_distinct_and_report_only(monkeypatch):
     assert db.conn.total_changes == before
 
 
+def test_worker_error_for_inactive_is_report_only_and_does_not_write():
+    winner = {"id": "inactive", "strategy_type_id": "trend", "instrument_id": "MBT",
+              "parameters": {}, "edge_status": "edge_rejected", "instrument_active": False}
+    args_obj = SimpleNamespace(tp_optimistic_fill=False, min_oos_trades=20,
+                               ci_confidence=.95, ci_bootstrap=10,
+                               ci_seed=486, expectancy_bound_frac=.5)
+    verdict = edge_validate._compute_error_defer(winner, RuntimeError("worker died"), args_obj)
+    assert verdict["disposition"] == edge_validate.INACTIVE_INSTRUMENT_DISPOSITION
+    assert verdict["edge_status"] == "inactive"
+    db = Db([])
+    assert edge_validate.persist_result(db, verdict, dry_run=False) is False
+    assert db.calls == []
+
+
 def test_inactive_diagnostic_main_is_successful_report_only(monkeypatch, capsys):
     import contextlib
 
