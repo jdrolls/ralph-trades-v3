@@ -785,40 +785,53 @@ router.get('/api/winners', async (c) => {
   return c.json(rows);
 });
 
-// Exact identity lookup for Explorer. This intentionally searches beyond the
-// default 100-row, fail-closed card population so discovery links always have
-// a deterministic inspection path without promoting excluded candidates.
+// Full-population Explorer search. The default card list remains fail-closed
+// and capped at 100, while an explicit query can inspect any winner and returns
+// lifecycle reasons so excluded candidates are never presented as deployable.
 router.get('/api/winners/search', async (c) => {
   const query = c.req.query('q')?.trim();
   if (!query) return c.json({ error: 'q is required' }, 400);
   if (query.length > 200) return c.json({ error: 'q must be 200 characters or fewer' }, 400);
+  const escapedQuery = query.replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_');
 
-  const selectByIdentity = (predicate: ReturnType<typeof sql>) => sql`
-    SELECT w.id,
-           w.name,
-           w.strategy_type_id,
-           w.instrument_id,
-           w.status,
-           w.sl_floor_status,
-           w.edge_status,
-           w.created_at
+  const searchBy = (predicate: ReturnType<typeof sql>) => sql`
+    SELECT w.*,
+           r.apex_potential_score,
+           r.apex_phase1_pr90,
+           r.apex_phase2_pr90,
+           r.apex_phase3_pr365,
+           COALESCE(w.base_timeframe, '1m') AS base_timeframe,
+           COALESCE(w.required_timeframes, ARRAY['1m']) AS required_timeframes
     FROM winners w
     JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
     WHERE ${predicate}
-    ORDER BY w.created_at DESC
-    LIMIT 20
+    ORDER BY CASE
+               WHEN lower(w.name) = lower(${query}) THEN 0
+               WHEN lower(w.name) LIKE (lower(${escapedQuery}) || '%') ESCAPE '!' THEN 1
+               ELSE 2
+             END,
+             w.created_at DESC
+    LIMIT 101
   `;
 
-  const isUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(query);
+  const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  const isUuid = uuidPattern.test(query);
+  const contains = `%${escapedQuery}%`;
   const rows = isUuid
-    ? await selectByIdentity(sql`w.id = ${query}::uuid`)
-    : await selectByIdentity(sql`lower(w.name) = lower(${query})`);
+    ? await searchBy(sql`w.id = ${query}::uuid`)
+    : await searchBy(sql`
+        w.id::text ILIKE ${contains} ESCAPE '!'
+        OR COALESCE(w.name, '') ILIKE ${contains} ESCAPE '!'
+        OR w.strategy_type_id ILIKE ${contains} ESCAPE '!'
+        OR w.instrument_id ILIKE ${contains} ESCAPE '!'
+      `);
 
   return c.json({
-    matches: rows.map((row) => ({
+    matches: rows.slice(0, 100).map((row) => ({
       ...row,
       exclusion_reasons: explorerExclusionReasons(row),
     })),
+    truncated: rows.length > 100,
   });
 });
 
