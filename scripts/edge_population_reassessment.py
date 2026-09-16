@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Read-only population edge reassessment.
+
+Freezes the eligible population before scoring and writes only local JSON artifacts.
+It deliberately uses the edge validator's pure compute function, never its persistence
+or notification paths. Rejected rows are scored as a hypothetical first test; terminal
+rejects are scored at the appeal confidence as observational controls.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import multiprocessing
+import os
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "engine"), str(ROOT / "scripts")]
+import edge_validate as ev  # noqa: E402
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                      default=str).encode()).hexdigest()
+
+
+def jsonable(v):
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    if isinstance(v, dict):
+        return {str(k): jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [jsonable(x) for x in v]
+    return v
+
+
+def load_population():
+    from sqlalchemy import text
+    from src.database.connection import get_db
+    sql = text("""
+      SELECT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
+             w.created_at, w.discovery_data_end, w.edge_status, w.status,
+             w.apex_potential_score, w.oos_trade_count, w.edge_appeal_count,
+             w.edge_first_oos_n, w.winner_mode, w.base_timeframe,
+             i.active AS instrument_active
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+      JOIN instruments i ON i.id = w.instrument_id AND i.active = true
+      WHERE w.status <> 'archived' AND w.winner_mode IN ('eval', 'pa')
+      ORDER BY w.winner_mode, w.id
+    """)
+    with get_db() as db:
+        db.execute(text("SET TRANSACTION READ ONLY"))
+        return [dict(row._mapping) for row in db.execute(sql)]
+
+
+def freeze(path: Path, rows, args):
+    payload = {
+        "contract": "edge-population-reassessment/v1",
+        "frozen_at": datetime.now(timezone.utc).isoformat(),
+        "source_revision": os.popen("git rev-parse HEAD").read().strip(),
+        "selection": "non-archived, active instrument, eval/pa winner_mode, mode-matched run",
+        "scoring": {"min_oos_trades": args.min_oos_trades, "ci_confidence": args.ci_confidence,
+                    "appeal_ci_confidence": args.appeal_ci_confidence,
+                    "ci_bootstrap": args.ci_bootstrap, "ci_seed": args.ci_seed,
+                    "expectancy_bound_frac": args.expectancy_bound_frac,
+                    "conservative_tp_fill": True, "ci_iid_bootstrap": False},
+        "rows": jsonable(rows),
+    }
+    payload["population_hash"] = digest(payload["rows"])
+    payload["manifest_hash"] = digest({k: v for k, v in payload.items() if k != "manifest_hash"})
+    path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+    return payload
+
+
+def load_frozen(path: Path):
+    payload = json.loads(path.read_text())
+    claimed = payload.get("manifest_hash")
+    actual = digest({k: v for k, v in payload.items() if k != "manifest_hash"})
+    if not claimed or claimed != actual:
+        raise SystemExit("frozen manifest hash mismatch")
+    current = os.popen("git rev-parse HEAD").read().strip()
+    if payload.get("source_revision") != current:
+        raise SystemExit("frozen manifest source revision differs from current checkout")
+    return payload
+
+
+def cache_receipt():
+    """Hash the preloaded bar frames so a rerun can prove its input cache identity."""
+    from src.data.loader import DataLoader
+    frames = getattr(DataLoader, "_global_cache", {})
+    entries = []
+    import pandas as pd
+    for key in sorted(frames, key=str):
+        frame = frames[key]
+        values = pd.util.hash_pandas_object(frame, index=True).values.tobytes()
+        entries.append({"key": str(key), "rows": len(frame),
+                        "sha256": hashlib.sha256(values).hexdigest()})
+    return {"frames": entries, "cache_hash": digest(entries)}
+
+
+def score_one(winner, args_dict, eta):
+    # Never pass a rejected winner into the appeal state machine for this population
+    # observation. It is explicitly labelled a hypothetical first-test result.
+    original = winner["edge_status"]
+    control = original == "edge_rejected_final"
+    w = dict(winner)
+    if original in ("edge_rejected", "edge_rejected_final"):
+        w["edge_status"] = "discovered"
+    args = argparse.Namespace(**args_dict)
+    if control:
+        # Terminal controls model the stricter second-look bar without entering the
+        # appeal state machine or consuming an appeal.
+        args.ci_confidence = args.appeal_ci_confidence
+    result = ev.compute_winner_verdict(w, args, eta)
+    result = jsonable(result)
+    result.update({"prior_status": original,
+                   "observation_kind": "terminal_stricter_control" if control else
+                                       ("rejected_hypothetical_first_test" if original == "edge_rejected"
+                                        else "current_or_deferred"),
+                   "terminal_control": control})
+    return result
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--results", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--chunk-size", type=int, default=50)
+    p.add_argument("--min-oos-trades", type=int, default=ev.DEFAULT_MIN_OOS_TRADES)
+    p.add_argument("--ci-confidence", type=float, default=ev.DEFAULT_CI_CONFIDENCE)
+    p.add_argument("--appeal-ci-confidence", type=float, default=ev.DEFAULT_APPEAL_CI_CONFIDENCE)
+    p.add_argument("--ci-bootstrap", type=int, default=ev.DEFAULT_CI_BOOTSTRAP)
+    p.add_argument("--ci-seed", type=int, default=ev.DEFAULT_CI_SEED)
+    p.add_argument("--expectancy-bound-frac", type=float, default=ev.DEFAULT_EXPECTANCY_BOUND_FRAC)
+    args = p.parse_args(argv)
+    if args.workers < 1 or args.chunk_size < 1:
+        p.error("workers and chunk-size must be positive")
+    if args.manifest.exists():
+        frozen = load_frozen(args.manifest)
+        rows = frozen["rows"]
+    else:
+        rows = load_population()
+        frozen = freeze(args.manifest, rows, args)
+    # Load every instrument's bars before any result is observed; fork workers inherit
+    # the immutable cache copy. This is also the scorer's established efficient path.
+    ev._prepare_for_fork(rows)
+    receipt = cache_receipt()
+    if "data_cache_receipt" not in frozen:
+        frozen["data_cache_receipt"] = receipt
+        frozen["manifest_hash"] = digest({k: v for k, v in frozen.items() if k != "manifest_hash"})
+        args.manifest.write_text(json.dumps(frozen, sort_keys=True, indent=2) + "\n")
+    elif frozen["data_cache_receipt"]["cache_hash"] != receipt["cache_hash"]:
+        raise SystemExit("preloaded bar cache hash differs from frozen manifest")
+    expected = frozen["manifest_hash"]
+    prior = {}
+    if args.results.exists():
+        for line in args.results.read_text().splitlines():
+            if line:
+                r = json.loads(line)
+                if r.get("manifest_hash") != expected:
+                    raise SystemExit("results manifest hash does not match frozen manifest")
+                prior[r["winner_id"]] = r
+    pending = [r for r in rows if str(r["id"]) not in prior]
+    args_dict = vars(ev.build_parser().parse_args([])).copy()
+    args_dict.update({"min_oos_trades": args.min_oos_trades,
+                      "ci_confidence": args.ci_confidence,
+                      "appeal_ci_confidence": args.appeal_ci_confidence,
+                      "ci_bootstrap": args.ci_bootstrap, "ci_seed": args.ci_seed,
+                      "expectancy_bound_frac": args.expectancy_bound_frac,
+                      "dry_run": True, "workers": args.workers,
+                      "chunk_size": args.chunk_size})
+    eta = ev._conservative_slippage_eta()
+    ctx = multiprocessing.get_context("fork")
+    args.results.parent.mkdir(parents=True, exist_ok=True)
+    with args.results.open("a", buffering=1) as out, ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+        for start in range(0, len(pending), args.chunk_size):
+            futures = {pool.submit(score_one, row, args_dict, eta): row
+                       for row in pending[start:start + args.chunk_size]}
+            for future in as_completed(futures):
+                result = future.result()
+                result["manifest_hash"] = expected
+                out.write(json.dumps(result, sort_keys=True, allow_nan=False) + "\n")
+    print(json.dumps({"manifest": str(args.manifest), "results": str(args.results),
+                      "population": len(rows), "resumed": len(prior),
+                      "scored": len(pending), "manifest_hash": expected}))
+
+
+if __name__ == "__main__":
+    main()
