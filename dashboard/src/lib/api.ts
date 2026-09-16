@@ -370,6 +370,18 @@ export interface Winner {
   ft_forward_score_pa?: number | null;
 }
 
+export interface WinnerIdentityMatch {
+  id: string;
+  name: string | null;
+  strategy_type_id: string;
+  instrument_id: string;
+  status: string;
+  sl_floor_status: string | null;
+  edge_status: string | null;
+  created_at: string;
+  exclusion_reasons: string[];
+}
+
 export type EvidenceHealth = 'strong' | 'passing' | 'degraded' | 'critical' | 'insufficient' | 'unavailable' | 'stale';
 export interface ScoreEvidence { kind: 'recent_proxy_30d' | 'fresh_proxy_all_history' | 'discovery_apex_simulation'; value: number | null; valid: boolean; classification: EvidenceHealth; scored_at: string | null; trade_count: number | null }
 export interface DiscoveryDecisionEvidence { publication_id:string; as_of:string|null; source:{snapshot_id:string|null;snapshot_hash:string|null;revision:string|null}; policy:{version:string|null;validation_status:string|null}; conditionality:{recommendation_eligible:boolean;status:string|null;explanation:string}; metrics:Record<string,{value:number|null;label:string;window:string;unit:string;source_path:string}> }
@@ -859,6 +871,10 @@ export const api = {
   run: (id: string) => fetchAPI<Run>(`/api/runs/${id}`),
   
   winners: () => fetchAPI<Winner[]>('/api/winners'),
+  winnerIdentitySearch: (query: string, init?: RequestInit) => {
+    const searchParams = new URLSearchParams({ q: query });
+    return fetchAPI<{ matches: WinnerIdentityMatch[] }>(`/api/winners/search?${searchParams}`, init);
+  },
   winner: (id: string) => fetchAPI<Winner>(`/api/winners/${id}`),
   
   // V3.4.2 Leaderboard endpoints
