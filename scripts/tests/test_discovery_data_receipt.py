@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -134,3 +136,39 @@ def test_expected_active_symbol_set_excludes_stale_inactive_cache(tmp_path: Path
     )
     assert value["active_symbols"] == ["ES", "NQ"]
     assert [part["symbol"] for part in value["partitions"]] == ["ES", "NQ"]
+
+
+def test_synced_receipt_recomputes_generation_and_coverage_contract(tmp_path: Path):
+    cache = tmp_path / "cache"
+    output = tmp_path / "receipts" / "latest.json"
+    cache.mkdir()
+    artifact = cache / "NQ_stitched.parquet"
+    artifact.write_bytes(b"stable-market-data")
+    inspected = {
+        "symbol": "NQ",
+        "file": artifact.name,
+        "size_bytes": artifact.stat().st_size,
+        "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        "rows": 10,
+        "timestamp_start_utc": "2026-09-15T00:00:00Z",
+        "timestamp_end_utc": "2026-09-16T00:00:00Z",
+    }
+    value = receipt.build_receipt(
+        cache,
+        output,
+        producer="test",
+        producer_run_id="run-1",
+        expected_symbols=["NQ"],
+        inspector=lambda _path: inspected,
+    )
+    assert receipt.validate_synced_receipt(cache, output)["generation_id"] == value["generation_id"]
+
+    tampered = dict(value)
+    tampered["generation_id"] = "f" * 64
+    unsigned = {key: item for key, item in tampered.items() if key != "receipt_sha256"}
+    tampered["receipt_sha256"] = hashlib.sha256(
+        receipt._canonical_text(unsigned).encode()
+    ).hexdigest()
+    output.write_text(json.dumps(tampered))
+    with pytest.raises(receipt.ReceiptError, match="generation identity mismatch"):
+        receipt.validate_synced_receipt(cache, output)

@@ -9,6 +9,7 @@ import uuid
 import pytest
 
 import discovery_refresh as refresh
+import discovery_data_receipt as data_receipt
 
 
 def meta(**overrides):
@@ -449,12 +450,16 @@ def test_receipt_validation_rejects_partial_sync(tmp_path, monkeypatch):
     cache.mkdir(parents=True)
     receipts.mkdir(parents=True)
     (cache / "NQ_stitched.parquet").write_bytes(b"complete")
-    raw = {"status": "ready", "generation_id": "g", "completed_at": "2026-09-16T23:00:00Z",
-           "session_cutoff": "2026-09-16T00:00:00Z",
-           "partitions": [{"file": "NQ_stitched.parquet", "sha256": hashlib.sha256(b"wrong").hexdigest()}]}
-    raw["receipt_sha256"] = refresh.sha256_bytes(refresh.canonical(raw).encode())
     receipt = receipts / "latest.json"
-    receipt.write_text(json.dumps(raw))
+    def wrong_inspector(path):
+        return {"symbol": "NQ", "file": path.name, "size_bytes": path.stat().st_size,
+                "sha256": hashlib.sha256(b"wrong").hexdigest(), "rows": 1,
+                "timestamp_start_utc": "2026-09-15T00:00:00Z",
+                "timestamp_end_utc": "2026-09-16T00:00:00Z"}
+    data_receipt.build_receipt(
+        cache, receipt, producer="test", producer_run_id="partial-sync",
+        expected_symbols=["NQ"], inspector=wrong_inspector,
+    )
     monkeypatch.setattr(refresh, "ROOT", tmp_path)
     with pytest.raises(ValueError, match="partition hash mismatch"):
         refresh.load_and_validate_receipt(receipt)

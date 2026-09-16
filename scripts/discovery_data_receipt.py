@@ -284,34 +284,90 @@ def _generation_lock(output_path: Path):
 def validate_synced_receipt(cache_dir: Path, receipt_path: Path) -> dict[str, Any]:
     """Verify a synced receipt and every referenced byte before consumption."""
     try:
-        value = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt_handle, _ = _open_regular(receipt_path)
+        try:
+            value = json.load(receipt_handle)
+        finally:
+            receipt_handle.close()
     except (OSError, json.JSONDecodeError) as exc:
         raise ReceiptError(f"cannot read synced receipt {receipt_path}: {exc}") from exc
+    if value.get("schema_version") != SCHEMA_VERSION or value.get("receipt_type") != RECEIPT_TYPE:
+        raise ReceiptError("synced receipt has an unsupported contract")
     if value.get("status") not in {"ready", "unchanged"}:
         raise ReceiptError("synced receipt is not ready")
-    if not isinstance(value.get("generation_id"), str) or not value["generation_id"]:
+    if not isinstance(value.get("generation_id"), str) or not re.fullmatch(
+        r"[a-f0-9]{64}", value["generation_id"]
+    ):
         raise ReceiptError("synced receipt has no generation identity")
     partitions = value.get("partitions")
     if not isinstance(partitions, list) or not partitions:
         raise ReceiptError("synced receipt has no partitions")
+    seen_symbols: set[str] = set()
+    seen_files: set[str] = set()
     for partition in partitions:
         if not isinstance(partition, dict):
             raise ReceiptError("synced receipt partition is not an object")
         name, expected = partition.get("file"), partition.get("sha256")
+        symbol = partition.get("symbol")
         if not isinstance(name, str) or Path(name).name != name:
             raise ReceiptError("synced receipt has an unsafe partition path")
+        match = _SYMBOL_RE.fullmatch(name)
+        if (not isinstance(symbol, str) or match is None
+                or symbol != symbol.upper() or match.group("symbol").upper() != symbol):
+            raise ReceiptError(f"synced receipt partition identity is invalid: {name}")
+        if symbol in seen_symbols or name in seen_files:
+            raise ReceiptError(f"synced receipt has a duplicate partition: {name}")
+        seen_symbols.add(symbol)
+        seen_files.add(name)
         if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
             raise ReceiptError(f"synced receipt partition {name} has no SHA-256")
+        if not isinstance(partition.get("size_bytes"), int) or partition["size_bytes"] <= 0:
+            raise ReceiptError(f"synced receipt partition {name} has invalid byte size")
+        if not isinstance(partition.get("rows"), int) or partition["rows"] <= 0:
+            raise ReceiptError(f"synced receipt partition {name} has invalid row count")
+        try:
+            start = datetime.fromisoformat(str(partition["timestamp_start_utc"]).replace("Z", "+00:00"))
+            end = datetime.fromisoformat(str(partition["timestamp_end_utc"]).replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ReceiptError(f"synced receipt partition {name} has invalid coverage") from exc
+        if start.tzinfo is None or end.tzinfo is None or start > end:
+            raise ReceiptError(f"synced receipt partition {name} has invalid coverage")
         target = cache_dir / name
-        handle, _ = _open_regular(target)
+        handle, file_stat = _open_regular(target)
         try:
             actual = hashlib.sha256()
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 actual.update(chunk)
         finally:
             handle.close()
+        if file_stat.st_size != partition["size_bytes"]:
+            raise ReceiptError(f"synced partition size mismatch: {name}")
         if actual.hexdigest() != expected:
             raise ReceiptError(f"synced partition hash mismatch: {name}")
+    content_basis = {
+        "schema_version": SCHEMA_VERSION,
+        "receipt_type": RECEIPT_TYPE,
+        "artifacts": partitions,
+    }
+    computed_generation = hashlib.sha256(_canonical_json(content_basis)).hexdigest()
+    if (value["generation_id"] != computed_generation
+            or value.get("content_identity") != computed_generation):
+        raise ReceiptError("synced receipt generation identity mismatch")
+    expected_symbols = sorted(seen_symbols)
+    if value.get("active_symbols") != expected_symbols:
+        raise ReceiptError("synced receipt active-symbol coverage mismatch")
+    cutoff = min(str(item["timestamp_end_utc"]) for item in partitions)
+    dataset = value.get("dataset")
+    if (value.get("session_cutoff") != cutoff or not isinstance(dataset, dict)
+            or dataset.get("artifacts") != partitions
+            or dataset.get("artifact_count") != len(partitions)
+            or dataset.get("total_rows") != sum(int(item["rows"]) for item in partitions)
+            or dataset.get("session_cutoff_utc") != cutoff
+            or dataset.get("active_symbols") != expected_symbols):
+        raise ReceiptError("synced receipt dataset coverage does not reconcile")
+    producer_run = value.get("producer_run")
+    if not isinstance(producer_run, dict) or producer_run.get("status") != "success":
+        raise ReceiptError("synced receipt has no successful producer run")
     unsigned = {key: item for key, item in value.items() if key != "receipt_sha256"}
     if value.get("receipt_sha256") != hashlib.sha256(_canonical_text(unsigned).encode()).hexdigest():
         raise ReceiptError("synced receipt content hash mismatch")
