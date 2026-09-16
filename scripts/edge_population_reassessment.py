@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import multiprocessing
 import os
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +36,16 @@ def jsonable(v):
         return {str(k): jsonable(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [jsonable(x) for x in v]
+    if hasattr(v, "item"):
+        return jsonable(v.item())
+    if not isinstance(v, (str, int, float, bool, type(None))):
+        return str(v)
     return v
+
+
+def revision():
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+                          capture_output=True, text=True).stdout.strip()
 
 
 def load_population():
@@ -62,7 +72,7 @@ def freeze(path: Path, rows, args):
     payload = {
         "contract": "edge-population-reassessment/v1",
         "frozen_at": datetime.now(timezone.utc).isoformat(),
-        "source_revision": os.popen("git rev-parse HEAD").read().strip(),
+        "source_revision": revision(),
         "selection": "non-archived, active instrument, eval/pa winner_mode, mode-matched run",
         "scoring": {"min_oos_trades": args.min_oos_trades, "ci_confidence": args.ci_confidence,
                     "appeal_ci_confidence": args.appeal_ci_confidence,
@@ -83,7 +93,7 @@ def load_frozen(path: Path):
     actual = digest({k: v for k, v in payload.items() if k != "manifest_hash"})
     if not claimed or claimed != actual:
         raise SystemExit("frozen manifest hash mismatch")
-    current = os.popen("git rev-parse HEAD").read().strip()
+    current = revision()
     if payload.get("source_revision") != current:
         raise SystemExit("frozen manifest source revision differs from current checkout")
     return payload
@@ -93,13 +103,19 @@ def cache_receipt():
     """Hash the preloaded bar frames so a rerun can prove its input cache identity."""
     from src.data.loader import DataLoader
     frames = getattr(DataLoader, "_global_cache", {})
+    if not frames:
+        raise RuntimeError("bar preload produced an empty DataLoader cache")
     entries = []
     import pandas as pd
     for key in sorted(frames, key=str):
         frame = frames[key]
         values = pd.util.hash_pandas_object(frame, index=True).values.tobytes()
-        entries.append({"key": str(key), "rows": len(frame),
-                        "sha256": hashlib.sha256(values).hexdigest()})
+        entries.append({"key": str(key), "rows": len(frame), "columns": list(frame.columns),
+                        "start": str(frame.index.min()) if len(frame) else None,
+                        "end": str(frame.index.max()) if len(frame) else None,
+                        "sha256": hashlib.sha256(values).hexdigest(),
+                        "source": jsonable(getattr(DataLoader, "_global_cache_provenance", {}).get(key, {})),
+                        "signature": jsonable(getattr(DataLoader, "_global_cache_signatures", {}).get(key))})
     return {"frames": entries, "cache_hash": digest(entries)}
 
 
@@ -141,6 +157,13 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.workers < 1 or args.chunk_size < 1:
         p.error("workers and chunk-size must be positive")
+    if (args.min_oos_trades != ev.DEFAULT_MIN_OOS_TRADES or
+            args.ci_confidence != ev.DEFAULT_CI_CONFIDENCE or
+            args.appeal_ci_confidence != ev.DEFAULT_APPEAL_CI_CONFIDENCE or
+            args.ci_bootstrap != ev.DEFAULT_CI_BOOTSTRAP or
+            args.ci_seed != ev.DEFAULT_CI_SEED or
+            args.expectancy_bound_frac != ev.DEFAULT_EXPECTANCY_BOUND_FRAC):
+        p.error("population contract uses only the registered edge-validator defaults")
     if args.manifest.exists():
         frozen = load_frozen(args.manifest)
         rows = frozen["rows"]
@@ -186,6 +209,17 @@ def main(argv=None):
                 result = future.result()
                 result["manifest_hash"] = expected
                 out.write(json.dumps(result, sort_keys=True, allow_nan=False) + "\n")
+    all_results = [json.loads(line) for line in args.results.read_text().splitlines() if line]
+    summary = {"contract": "edge-population-reassessment-summary/v1",
+               "manifest_hash": expected, "total": len(all_results), "by_prior_status": {},
+               "by_observed_status": {}}
+    for result in all_results:
+        prior_status = result.get("prior_status", "unknown")
+        observed_status = result.get("edge_status", "unknown")
+        summary["by_prior_status"][prior_status] = summary["by_prior_status"].get(prior_status, 0) + 1
+        summary["by_observed_status"][observed_status] = summary["by_observed_status"].get(observed_status, 0) + 1
+    args.results.with_suffix(args.results.suffix + ".summary.json").write_text(
+        json.dumps(summary, sort_keys=True, indent=2) + "\n")
     print(json.dumps({"manifest": str(args.manifest), "results": str(args.results),
                       "population": len(rows), "resumed": len(prior),
                       "scored": len(pending), "manifest_hash": expected}))
