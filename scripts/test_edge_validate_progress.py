@@ -104,6 +104,7 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
                 # #1473 — persist_result REFUSES a verdict whose appeal status is unknown,
                 # so a fixture must carry what every production producer now stamps.
                 "is_appeal": False, "appeal_consumed": False, "appeal_ci_confidence": None,
+                "is_rescore": False, "prior_verdict": None,
                 "edge_gate_version": "edge_validate/2.0",   # #1470
                 "edge_fill_model": "pessimistic+conservative_tp",
                 "edge_oos_start": None, "edge_oos_end": None}
@@ -172,7 +173,16 @@ def test_main_zero_committed_chunk_not_counted(tmpdir_path):
     # Every per-winner persist fails (savepoint rolls back) but db.commit() succeeds →
     # zero verdicts banked → progress MUST stay 0, not len(chunk) (Forge HIGH fail-open):
     # else a systemic write bug masks a wedge as a healthy PARTIAL drain.
-    calls = _drive_main(n_winners=5, chunk_size=2, persist_fails=True, commit_ok=True)
+    # #1485 deliberately turns a selected-but-zero-progress run into a non-zero
+    # exit so the drain loop cannot re-select the same batch forever. Keep the
+    # sentinel assertions below: the exit is part of the producer contract, not
+    # a reason to abort before checking the final value.
+    import pytest
+
+    with pytest.raises(SystemExit) as exc:
+        calls = _drive_main(n_winners=5, chunk_size=2, persist_fails=True, commit_ok=True)
+    assert exc.value.code == 2, "zero committed progress must fail the run loudly"
+    calls = exc.value.progress_calls
     assert calls == [0, 0, 0, 0], \
         f"a chunk that banks zero verdicts must not count as progress: got {calls}"
     assert calls[-1] == 0, "final sentinel must be 0 → consumer reads WEDGED, not a false PARTIAL"
