@@ -29,6 +29,14 @@ EOF
 cat > "$BIN/systemctl" <<'EOF'
 #!/bin/bash
 set -u
+[[ "${XDG_RUNTIME_DIR:-}" == /run/user/0 ]] || {
+    echo "missing root user-manager runtime directory" >&2
+    exit 1
+}
+[[ "${DBUS_SESSION_BUS_ADDRESS:-}" == unix:path=/run/user/0/bus ]] || {
+    echo "missing root user-manager bus address" >&2
+    exit 1
+}
 case " $* " in
     *" show "*)
         count_file="${SYSTEMCTL_COUNT_FILE:?}"
