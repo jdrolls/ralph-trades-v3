@@ -125,6 +125,9 @@ def cache_receipt():
         # replacement between chunks.
         from src.data.loader import source_signature
         fresh_signature = source_signature(loader._matching_source_paths(str(key)))
+        loaded_signature = DataLoader._global_cache_signatures.get(key)
+        if loaded_signature is None or jsonable(loaded_signature) != jsonable(fresh_signature):
+            raise RuntimeError(f"source changed between preload and freeze: {key}")
         values = pd.util.hash_pandas_object(frame, index=True).values.tobytes()
         entries.append({"key": str(key), "rows": len(frame), "columns": list(frame.columns),
                         "start": str(frame.index.min()) if len(frame) else None,
@@ -261,6 +264,8 @@ def main(argv=None):
                 if r["winner_id"] in prior:
                     raise SystemExit("duplicate winner ID in results JSONL")
                 prior[r["winner_id"]] = r
+    if not set(prior).issubset({str(r["id"]) for r in rows}):
+        raise SystemExit("foreign winner ID in results JSONL")
     pending = [r for r in rows if str(r["id"]) not in prior]
     args_dict = vars(ev.build_parser().parse_args([])).copy()
     args_dict.update({"min_oos_trades": args.min_oos_trades,
