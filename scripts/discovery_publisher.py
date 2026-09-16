@@ -47,6 +47,11 @@ def required_mapping(value, name: str) -> dict:
     return value
 
 
+def compact_quality(value: dict) -> dict:
+    """Keep publication evidence aggregates; full start rows stay in capture."""
+    return {key: item for key, item in value.items() if key != "starts"}
+
+
 def validate_population_identities(candidates: list, excluded: list) -> None:
     """Fail closed when the capture's winner universe is not a partition.
 
@@ -102,7 +107,7 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
     source_age = (captured - cutoff).total_seconds() / 86400
     recent = required_mapping(raw.get("recent"), f"candidate {winner_id} recent")
     historical_quality = raw.get("quality") if isinstance(raw.get("quality"), dict) else {}
-    post_discovery = raw.get("post_discovery") or {}
+    post_discovery = dict(raw.get("post_discovery") or {})
     has_forward = post_discovery.get("status") == "measured"
     quality = post_discovery.get("quality") if has_forward and isinstance(post_discovery.get("quality"), dict) else historical_quality
     deadlines = quality.get("deadlines") if isinstance(quality.get("deadlines"), list) else []
@@ -167,7 +172,10 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
             "provenance": {"dataset": raw.get("source"), "execution_contract": raw.get("execution_contract"),
                 "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"),
                 "instrument_availability": raw.get("instrument_availability"),
-                "post_discovery": post_discovery, "historical_quality": historical_quality}},
+                "post_discovery": {**post_discovery,
+                    **({"quality": compact_quality(post_discovery["quality"])}
+                       if isinstance(post_discovery.get("quality"), dict) else {})},
+                "historical_quality": compact_quality(historical_quality)}},
         "product": product,
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
         "economic": {"status": "unknown", "costs": None}, "legacy_selection": raw.get("legacy_selection"),
@@ -203,6 +211,18 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
     validate_population_identities(candidates, excluded)
     source_revision = capture.get("source_revision")
     captured_at = capture.get("captured_at")
+    population_scope = capture.get("population_scope")
+    if population_scope is not None:
+        expected_scope_keys = {"kind", "source_publication_id", "winner_count", "purpose"}
+        if (not isinstance(population_scope, dict)
+                or set(population_scope) != expected_scope_keys
+                or population_scope.get("kind") != "prior_latest_discovery_publication_winners"
+                or not isinstance(population_scope.get("source_publication_id"), str)
+                or not population_scope["source_publication_id"]
+                or not isinstance(population_scope.get("winner_count"), int)
+                or population_scope["winner_count"] != inventory_count
+                or population_scope.get("purpose") != "issue-1947-live-multi-firm-refresh"):
+            raise ValueError("capture population_scope is invalid")
     inventory_hash = capture.get("inventory_hash")
     artifact_hash = capture.get("artifact_hash")
     if not isinstance(source_revision, str) or not source_revision or not isinstance(captured_at, str):
@@ -276,6 +296,7 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
     publication = {"contract_version": CONTRACT, "as_of": captured_at,
         "source": {"snapshot_id": "discovery-capture:" + artifact_hash,
             "snapshot_hash": artifact_hash, "inventory_hash": inventory_hash, "revision": source_revision,
+            "population_scope": population_scope,
             "data_start": [item.get("data_start") for item in candidates if item.get("data_start")],
             "data_end": [item.get("data_end") for item in candidates if item.get("data_end")], "available_at": captured_at},
         "policy": {"version": POLICY, "objective": "eval_pass_probability",

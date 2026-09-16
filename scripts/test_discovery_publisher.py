@@ -97,6 +97,33 @@ def test_scenario_and_recency_are_explicit():
     assert result["research"]["recent"]["strength"] is None
 
 
+def test_publication_compacts_per_start_rows_but_retains_capture_scope():
+    raw = capture()
+    scenario = raw["candidates"][0]["scenarios"][0]
+    scenario["quality"]["starts"] = [{"decision_day": day} for day in range(100)]
+    scenario["post_discovery"] = {"status": "measured", "scope": "holdout",
+        "quality": {**scenario["quality"], "starts": [{"decision_day": 1}]}}
+    raw["population_scope"] = {"kind": "prior_latest_discovery_publication_winners",
+        "source_publication_id": "prior-publication", "winner_count": 1,
+        "purpose": "issue-1947-live-multi-firm-refresh"}
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
+    result = build_publication(raw, THRESHOLDS)
+    provenance = result["items"][0]["research"]["provenance"]
+    assert "starts" not in provenance["historical_quality"]
+    assert "starts" not in provenance["post_discovery"]["quality"]
+    assert result["source"]["population_scope"] == raw["population_scope"]
+
+
+def test_rejects_unreconciled_population_scope():
+    raw = capture()
+    raw["population_scope"] = {"kind": "prior_latest_discovery_publication_winners",
+        "source_publication_id": "prior-publication", "winner_count": 2,
+        "purpose": "issue-1947-live-multi-firm-refresh"}
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
+    with pytest.raises(ValueError, match="population_scope"):
+        build_publication(raw, THRESHOLDS)
+
+
 def test_mixed_firm_products_are_published_without_apex_projection():
     raw = capture()
     goat = {**raw["product_catalog"][0], "firm": "goat", "plan": "eod-challenge",
