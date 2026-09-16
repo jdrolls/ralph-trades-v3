@@ -45,8 +45,8 @@ DO $$
 DECLARE
     receipt_count integer;
     changed integer;
-    w record;
-    r record;
+    v_w record;
+    v_r record;
     expected_reason constant text := 'missing immutable discovery provenance';
 BEGIN
     PERFORM pg_advisory_xact_lock(1935);
@@ -94,40 +94,40 @@ BEGIN
         RAISE EXCEPTION '#1935 refused: exact two winners are not both present';
     END IF;
 
-    FOR w IN
+    FOR v_w IN
         SELECT * FROM winners WHERE id IN (
             '67444abc-e955-495c-80f3-9f782f9be53b'::uuid,
             'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid
         ) ORDER BY id FOR UPDATE
     LOOP
-        SELECT * INTO r FROM runs WHERE id = w.run_id AND optimization_mode = 'pa' FOR UPDATE;
-        IF NOT FOUND THEN RAISE EXCEPTION '#1935 refused: winner % run is missing', w.id; END IF;
-        IF w.run_id IS DISTINCT FROM CASE w.id
+        SELECT * INTO v_r FROM runs WHERE id = v_w.run_id AND optimization_mode = 'pa' FOR UPDATE;
+        IF NOT FOUND THEN RAISE EXCEPTION '#1935 refused: winner % run is missing', v_w.id; END IF;
+        IF v_w.run_id IS DISTINCT FROM (CASE v_w.id
             WHEN '67444abc-e955-495c-80f3-9f782f9be53b'::uuid THEN '0b1bb9f1-507c-4864-a617-7b5270a8f7ec'::uuid
-            WHEN 'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid THEN 'd27dfa05-cc37-4ca0-9d6f-551d6974132c'::uuid END
-        THEN RAISE EXCEPTION '#1935 refused: winner % run identity drift', w.id; END IF;
-        IF w.strategy_type_id IS DISTINCT FROM CASE w.id WHEN '67444abc-e955-495c-80f3-9f782f9be53b'::uuid THEN 'donchian' WHEN 'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid THEN 'stoch_pop' END
-           OR w.instrument_id IS DISTINCT FROM CASE w.id WHEN '67444abc-e955-495c-80f3-9f782f9be53b'::uuid THEN 'MES.v.0' WHEN 'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid THEN 'MYM.v.0' END
-           OR r.strategy_type_id IS DISTINCT FROM w.strategy_type_id OR r.instrument_id IS DISTINCT FROM w.instrument_id
-           OR w.winner_mode IS DISTINCT FROM 'pa' OR r.optimization_mode IS DISTINCT FROM 'pa'
-           OR r.holdout_boundary IS NOT NULL OR r.provenance IS NOT NULL
-           OR r.train_start IS NOT NULL OR r.train_end IS NOT NULL OR r.holdout_end IS NOT NULL OR r.evaluated_start IS NOT NULL OR r.evaluated_end IS NOT NULL
-           OR r.dataset_hash IS NOT NULL OR r.dataset_manifest IS NOT NULL OR r.code_revision IS NOT NULL OR r.rule_version IS NOT NULL OR r.metric_version IS NOT NULL
-           OR r.calendar_version IS NOT NULL OR r.fill_model_version IS NOT NULL OR r.source_contract_policy IS NOT NULL OR r.objective_identity IS NOT NULL OR r.trial_identity IS NOT NULL OR r.random_seed IS NOT NULL
-           OR w.edge_status IS DISTINCT FROM 'discovered'
-           OR w.discovery_source IS DISTINCT FROM 'live' OR w.discovery_data_end IS NOT NULL
-           OR w.status IS DISTINCT FROM 'discovered'
-           OR w.assignment_eligible IS DISTINCT FROM true
-           OR w.assignment_ineligible_reason IS NOT NULL
+            WHEN 'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid THEN 'd27dfa05-cc37-4ca0-9d6f-551d6974132c'::uuid END)
+        THEN RAISE EXCEPTION '#1935 refused: winner % run identity drift', v_w.id; END IF;
+        IF v_w.strategy_type_id IS DISTINCT FROM (CASE v_w.id WHEN '67444abc-e955-495c-80f3-9f782f9be53b'::uuid THEN 'donchian' WHEN 'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid THEN 'stoch_pop' END)
+           OR v_w.instrument_id IS DISTINCT FROM (CASE v_w.id WHEN '67444abc-e955-495c-80f3-9f782f9be53b'::uuid THEN 'MES.v.0' WHEN 'd8850bb7-4085-40c5-b52e-8184ca5cad4e'::uuid THEN 'MYM.v.0' END)
+           OR v_r.strategy_type_id IS DISTINCT FROM v_w.strategy_type_id OR v_r.instrument_id IS DISTINCT FROM v_w.instrument_id
+           OR v_w.winner_mode IS DISTINCT FROM 'pa' OR v_r.optimization_mode IS DISTINCT FROM 'pa'
+           OR v_r.holdout_boundary IS NOT NULL OR v_r.provenance IS NOT NULL
+           OR v_r.train_start IS NOT NULL OR v_r.train_end IS NOT NULL OR v_r.holdout_end IS NOT NULL OR v_r.evaluated_start IS NOT NULL OR v_r.evaluated_end IS NOT NULL
+           OR v_r.dataset_hash IS NOT NULL OR v_r.dataset_manifest IS NOT NULL OR v_r.code_revision IS NOT NULL OR v_r.rule_version IS NOT NULL OR v_r.metric_version IS NOT NULL
+           OR v_r.calendar_version IS NOT NULL OR v_r.fill_model_version IS NOT NULL OR v_r.source_contract_policy IS NOT NULL OR v_r.objective_identity IS NOT NULL OR v_r.trial_identity IS NOT NULL OR v_r.random_seed IS NOT NULL
+           OR v_w.edge_status IS DISTINCT FROM 'discovered'
+           OR v_w.discovery_source IS DISTINCT FROM 'live' OR v_w.discovery_data_end IS NOT NULL
+           OR v_w.status IS DISTINCT FROM 'discovered'
+           OR v_w.assignment_eligible IS DISTINCT FROM true
+           OR v_w.assignment_ineligible_reason IS NOT NULL
         THEN
-            RAISE EXCEPTION '#1935 refused: winner % exact identity/provenance state drift', w.id;
+            RAISE EXCEPTION '#1935 refused: winner % exact identity/provenance state drift', v_w.id;
         END IF;
-        IF (SELECT count(*) FROM live_strategies WHERE winner_id = w.id) <> 0
-           OR (SELECT count(*) FROM forward_test_bench WHERE winner_id = w.id) <> 0 THEN
-            RAISE EXCEPTION '#1935 refused: winner % has a seat or bench row', w.id;
+        IF (SELECT count(*) FROM live_strategies WHERE winner_id = v_w.id) <> 0
+           OR (SELECT count(*) FROM forward_test_bench WHERE winner_id = v_w.id) <> 0 THEN
+            RAISE EXCEPTION '#1935 refused: winner % has a seat or bench row', v_w.id;
         END IF;
-        IF EXISTS (SELECT 1 FROM run_trade_artifacts WHERE run_id = w.run_id) THEN
-            RAISE EXCEPTION '#1935 refused: winner % has run-trade artifacts', w.id;
+        IF EXISTS (SELECT 1 FROM run_trade_artifacts WHERE run_id = v_w.run_id) THEN
+            RAISE EXCEPTION '#1935 refused: winner % has run-trade artifacts', v_w.id;
         END IF;
     END LOOP;
 
