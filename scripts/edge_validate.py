@@ -2927,7 +2927,9 @@ def main():
 
             # #1485: surface zero-banked chunks so the drain log shows exactly WHERE
             # the cursor stall happened, not just the summary.
-            if not args.dry_run and chunk_progress == 0 and chunk_results:
+            if (not args.dry_run and chunk_progress == 0
+                    and any(r.get("disposition") != INACTIVE_INSTRUMENT_DISPOSITION
+                            for r in chunk_results)):
                 print(f"  ⚠ chunk [{offset}:{offset + len(chunk_results)}] persisted 0 of "
                       f"{len(chunk_results)} — all per-winner SAVEPOINTs rolled back (#1485)")
 
@@ -2954,8 +2956,8 @@ def main():
     print(f"  edge_validated : {counts.get('edge_validated', 0)}")
     print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
     print(f"  edge_rejected_final: {counts.get(EDGE_REJECTED_FINAL, 0)}")
-    print(f"  inactive/undeployable: {counts.get('inactive', 0)}  (report-only; no appeal consumed or promotion)")
     print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
+    print(f"  inactive/undeployable: {counts.get('inactive', 0)}  (report-only; no appeal consumed or promotion)")
     print(f"  errors         : {errors}")
     print(f"  appeals decided: {appeal_counts['decided']}  "
           f"(overturned {appeal_counts['overturned']} / upheld {appeal_counts['upheld']}; "
@@ -3012,13 +3014,14 @@ def main():
     # this guard the wrapper re-invokes the same batch indefinitely.
     #
     # Exit non-zero ONLY when all three conditions hold:
-    #   1. we selected at least one winner
+    #   1. we attempted to score at least one winner (inactive diagnostics are report-only)
     #   2. we were NOT in dry-run mode (dry-run writes nothing by design)
     #   3. zero verdicts were actually persisted
     # A partial persist (persisted > 0 but < len(winners)) is fine — that's the
     # expected backlog-drain shape on a timeout (rc=124).
-    attempted_winner = any(r.get("disposition") != INACTIVE_INSTRUMENT_DISPOSITION for r in computed)
-    if attempted_winner and not args.dry_run and persisted == 0:
+    scoring_attempts = [r for r in computed
+                        if r.get("disposition") != INACTIVE_INSTRUMENT_DISPOSITION]
+    if scoring_attempts and not args.dry_run and persisted == 0:
         print(f"\n🚨 ZERO-PROGRESS: selected {len(winners)} winner(s) but persisted 0 — "
               f"every per-winner persist failed (errors={errors}).  Exiting non-zero so "
               f"the drain loop does not re-select the same batch indefinitely (#1485).")
