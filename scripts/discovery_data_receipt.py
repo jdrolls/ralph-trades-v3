@@ -326,11 +326,16 @@ def validate_synced_receipt(cache_dir: Path, receipt_path: Path) -> dict[str, An
         if not isinstance(partition.get("rows"), int) or partition["rows"] <= 0:
             raise ReceiptError(f"synced receipt partition {name} has invalid row count")
         try:
-            start = datetime.fromisoformat(str(partition["timestamp_start_utc"]).replace("Z", "+00:00"))
-            end = datetime.fromisoformat(str(partition["timestamp_end_utc"]).replace("Z", "+00:00"))
+            start_raw = partition["timestamp_start_utc"]
+            end_raw = partition["timestamp_end_utc"]
+            if not isinstance(start_raw, str) or not isinstance(end_raw, str):
+                raise ValueError("coverage timestamps must be strings")
+            start = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+            end = datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
         except (KeyError, TypeError, ValueError) as exc:
             raise ReceiptError(f"synced receipt partition {name} has invalid coverage") from exc
-        if start.tzinfo is None or end.tzinfo is None or start > end:
+        if (start.tzinfo is None or end.tzinfo is None or start > end
+                or _timestamp(start) != start_raw or _timestamp(end) != end_raw):
             raise ReceiptError(f"synced receipt partition {name} has invalid coverage")
         target = cache_dir / name
         handle, file_stat = _open_regular(target)
