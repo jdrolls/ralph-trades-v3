@@ -9,6 +9,14 @@ from src.core.apex import ApexPhaseSimulator
 
 
 def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
+    timed_path_calls = []
+    original_build_timed_paths = capture.build_timed_paths
+
+    def counted_build_timed_paths(*args, **kwargs):
+        timed_path_calls.append(args[2])
+        return original_build_timed_paths(*args, **kwargs)
+
+    monkeypatch.setattr(capture, 'build_timed_paths', counted_build_timed_paths)
     sessions = pd.date_range('2026-09-01', periods=8, freq='B', tz='UTC')
     times = pd.DatetimeIndex([day + pd.Timedelta(hours=15, minutes=minute)
         for day in sessions for minute in range(4)])
@@ -57,6 +65,7 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
     assert 'fee_context' not in result
     assert result['historical_run_provenance_available'] is False
     assert apex['post_discovery']['status'] == 'unavailable'
+    assert timed_path_calls == [calendar]
     assert result['legacy_selection'] == {
         'status': 'archived', 'edge_status': 'edge_rejected', 'edge_validated_at': None,
         'edge_gate_version': None, 'edge_fill_model': None,
