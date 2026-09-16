@@ -145,7 +145,7 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
         except SystemExit as exc:
             # Zero banked verdicts must fail loudly (#1485), while leaving the
             # progress sentinel at zero for the nightly wrapper.
-            if not persist_fails or exc.code != 1:
+            if not persist_fails or exc.code != 2:
                 raise
         else:
             assert not persist_fails, "all writes failing must exit nonzero"

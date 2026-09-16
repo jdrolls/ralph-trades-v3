@@ -154,3 +154,31 @@ def test_explicit_inactive_diagnostic_is_distinct_and_report_only(monkeypatch):
     before = db.conn.total_changes
     assert edge_validate.persist_result(db, verdict, dry_run=False) is False
     assert db.conn.total_changes == before
+
+
+def test_inactive_diagnostic_main_is_successful_report_only(monkeypatch, capsys):
+    import contextlib
+
+    winner = {"id": "inactive", "strategy_type_id": "trend", "instrument_id": "MBT",
+              "parameters": {}, "edge_status": "edge_rejected_final",
+              "instrument_active": False}
+
+    class ReadOnlyDb:
+        def begin_nested(self):
+            return contextlib.nullcontext()
+
+        def commit(self):
+            pass
+
+    connection = types.ModuleType("src.database.connection")
+    connection.get_db = lambda: contextlib.nullcontext(ReadOnlyDb())
+    monkeypatch.setitem(sys.modules, "src.database.connection", connection)
+    monkeypatch.setattr(edge_validate, "_load_winners", lambda *a, **k: [winner])
+    monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.1)
+    monkeypatch.setattr(edge_validate, "_report_overturn_rate", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["edge_validate.py", "--winner-id", "inactive", "--no-appeals"])
+    edge_validate.main()
+    output = capsys.readouterr().out
+    assert "inactive/undeployable: 1" in output
+    assert "discovered/defer: 0" in output
+    assert "ZERO-PROGRESS" not in output
