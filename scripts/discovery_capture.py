@@ -193,7 +193,6 @@ def _evaluate_product_scenario(
     paths = clock.paths
     end_day = clock.end_day
     decisions = clock.decisions
-    cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
     observed = replay.get('market_session_days', {}).get(config.session_calendar_id)
     if not isinstance(observed, list):
         raise CandidateExclusion(
