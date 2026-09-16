@@ -263,6 +263,35 @@ def test_invalid_instrument_preserves_scorer_error_precedence(monkeypatch):
     assert 'No instrument config' in raised.value.detail
 
 
+def test_invalid_strategy_preserves_scorer_error_precedence(monkeypatch):
+    winner = _coverage_winner()
+    winner['strategy_type_id'] = 'not-a-strategy'
+
+    monkeypatch.setattr(
+        'src.strategies.get_strategy',
+        lambda _strategy: (_ for _ in ()).throw(ValueError('unknown strategy')),
+    )
+    monkeypatch.setattr(
+        capture, 'score_winner_all_firms_batched',
+        lambda *args, **kwargs: {
+            ('apex', 50000): {'error': 'Unknown strategy not-a-strategy'}
+        },
+    )
+    with pytest.raises(capture.CandidateExclusion) as raised:
+        capture.replay_candidate(winner, data_loader=object())
+    assert raised.value.reason == 'unsupported_strategy'
+    assert 'Unknown strategy' in raised.value.detail
+
+
+def test_empty_pinned_frame_is_failure_not_deterministic_exclusion():
+    class Loader:
+        def get_data(self, _symbol):
+            return pd.DataFrame()
+
+    with pytest.raises(RuntimeError, match='pinned market data unavailable'):
+        capture.replay_candidate(_coverage_winner(), data_loader=Loader())
+
+
 def test_incomplete_snapshot_is_accounted_before_expensive_replay(monkeypatch):
     frame = _complete_coverage_frame()
     winner = _coverage_winner()

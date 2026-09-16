@@ -211,6 +211,7 @@ def _load_preflight_frame(winner, data_loader):
     successfully resolved strategy/instrument with no pinned market data and
     remains eligible for the fail-closed coverage exclusion.
     """
+    import pandas as pd
     from src.core.apex import ApexPhaseSimulator
     from src.strategies import get_strategy
 
@@ -233,10 +234,13 @@ def _load_preflight_frame(winner, data_loader):
                 (strategy.required_timeframes if is_mtf else [base_timeframe])
                 + ['1m']
             ))
-            return data_loader.get_multi_timeframe_data(
+            data = data_loader.get_multi_timeframe_data(
                 base_symbol, timeframes
-            ).get('1m')
-        return data_loader.get_data(base_symbol)
+            )
+            frame = data.get('1m') if isinstance(data, dict) else None
+        else:
+            frame = data_loader.get_data(base_symbol)
+        return frame if isinstance(frame, pd.DataFrame) else None
     except Exception:
         # The corrected scorer owns data-load error classification. Do not
         # replace a transient/load failure with a deterministic exclusion.
@@ -442,6 +446,10 @@ def replay_candidate(winner, *, data_loader=None):
         # compatible product is incomplete, account for each product in the
         # candidate exclusion and avoid the expensive replay entirely.
         preflight_frame = _load_preflight_frame(winner, data_loader)
+        if preflight_frame is not None and preflight_frame.empty:
+            raise RuntimeError(
+                f"pinned market data unavailable for {winner['instrument_id']}"
+            )
         preflight = (preflight_market_session_coverage(winner, preflight_frame)
                      if preflight_frame is not None else None)
         if preflight is not None and not preflight['eligible_products']:
