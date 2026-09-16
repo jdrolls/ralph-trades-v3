@@ -996,7 +996,9 @@ class DataLoader:
     _tf_hits: int = 0
     _tf_misses: int = 0
 
-    def __init__(self, cache_dir: Optional[str] = None, preload: bool = False):
+    def __init__(self, cache_dir: Optional[str] = None, preload: bool = False,
+                 nt_exports_dir: Optional[str] = None,
+                 strict_nt_exports: bool = False):
         # V3.8.1: Instance-level cache (deprecated in V3.10, kept for compatibility)
         # V3.10: Now uses class-level _global_cache instead
         self._data_cache: Dict[str, pd.DataFrame] = DataLoader._global_cache
@@ -1004,8 +1006,14 @@ class DataLoader:
         # NT exports directory (primary source)
         # Path: engine/data/nt_exports (go up 3 levels from src/data/loader.py)
         self.nt_exports_dir = (
-            Path(__file__).parent.parent.parent / "data" / "nt_exports"
+            Path(nt_exports_dir).resolve()
+            if nt_exports_dir
+            else Path(__file__).parent.parent.parent / "data" / "nt_exports"
         )
+        # A frozen discovery generation must never silently fall back to the
+        # mutable legacy cache when its pinned canonical partition is absent.
+        # Ordinary engine callers retain the historical fallback behavior.
+        self.strict_nt_exports = bool(strict_nt_exports)
 
         # Load manifest if available
         self.manifest: Dict = {}
@@ -1501,7 +1509,14 @@ class DataLoader:
                 df = resample_to_continuous(df)
             return df
 
-        # 2. Fallback to legacy parquet cache
+        # 2. Fallback to legacy parquet cache.  A pinned discovery replay is
+        # intentionally fail-closed here: using a different cache would mix
+        # data generations while producing a seemingly valid replay.
+        if self.strict_nt_exports:
+            log.error("pinned_nt_data_not_found", symbol=base_symbol)
+            self._record_selected_source(base_symbol, "unavailable", [])
+            self.get_source_manifest(base_symbol)
+            return pd.DataFrame()
         log.warning(
             "nt_data_not_found_trying_cache",
             symbol=base_symbol,

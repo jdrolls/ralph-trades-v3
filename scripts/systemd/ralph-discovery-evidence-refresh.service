@@ -1,0 +1,24 @@
+[Unit]
+Description=Ralph full-universe discovery evidence refresh (#1952)
+After=network-online.target
+StartLimitIntervalSec=6h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/live/ralph-trades-v3
+EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/discovery-refresh-wrapper.sh
+ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/restore-discovery-engine.sh
+Restart=on-failure
+RestartSec=30min
+TimeoutStartSec=14h
+TimeoutStopSec=300
+KillMode=mixed
+MemoryMax=24G
+CPUQuota=1100%
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

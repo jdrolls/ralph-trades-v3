@@ -7,6 +7,9 @@
 # Unit files address the checkout with %h, never a baked /home/<user> or /root (issue #1421): one file has to be correct on ralph-discovery (HOME=/root) and on ralph-live (HOME=/home/ubuntu). system:* rows are the sole exception, per the rule above.
 # NO systemd unit file may live outside scripts/systemd/ (issue #1421 AC-4). check-units-manifest.sh enforces that unconditionally — there is no allowlist. A unit the deploy rail must not touch declares that with a none or system:* box here, not by hiding outside the directory.
 ralph-weekend-refresh.timer	discovery	canonical full-population daily sweep incl. archived, 23:30 UTC (#1199, #1343)
+ralph-discovery-evidence-refresh.timer	discovery	#1952 receipt-gated full-universe capture/publication catch-up; primary trigger is successful system parquet sync
+ralph-discovery-evidence-watchdog.timer	discovery	#1952 independent publication-deadline liveness watchdog at 14:00 UTC
+ralph-parquet-sync.timer	system:discovery	SYSTEM-level live-to-discovery data sync; success bridges into the root user refresh service (#804, #1952)
 ralph-weekend-refresh-catchup.timer	discovery	Sat/Sun 14:00 UTC deep-failure net; inert unless 4+ consecutive daily sweeps fail (#1275, #1343)
 ralph-nightly-batch.timer	discovery	nightly engine batch jobs
 ralph-post-market-audit.timer	live	money-path post-market fidelity audit, 15:05 MT (#821, #1155)

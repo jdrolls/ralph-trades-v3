@@ -166,6 +166,7 @@ if [ "$BOX" = "discovery" ]; then
         forward-test-bench-refresh forward-test-weekly-digest
         ralph-edge-validate ralph-firm-score ralph-ft-funnel
         ralph-health-check ralph-winner-refresh
+        ralph-discovery-evidence-watchdog # (#1952) read-only completion/session deadline check
         ralph-campaign-reverse-checks # (#1100, scheduled by #1421) read-only campaign + account evidence reader; appends only its own receipt
         ralph-funnel-freshness-watchdog # (#883) read-only per-stage funnel freshness pager
         ralph-incident-responder # (#1584) bounded monitoring-only lease writes; no broker, order, service-control, UI, copier, GitHub, deploy, or remediation action
@@ -176,6 +177,7 @@ if [ "$BOX" = "discovery" ]; then
     HEAVY=(
         ralph-nightly-batch ralph-weekend-refresh # pause + restart discovery engine (#535, #1199)
         ralph-weekend-refresh-catchup # (#1275, #1343) same engine-pausing wrapper as weekend-refresh
+        ralph-discovery-evidence-refresh # (#1952) bounded full-universe replay; pauses and restores engine
     )
 else # live
     SAFE=(

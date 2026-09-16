@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { buildDiscoveryResponse, rankDiscoveryCandidates, validateDiscoveryPublication } from './discovery-contract';
+import { buildDiscoveryResponse, rankDiscoveryCandidates, validateDiscoveryPublication,
+  validateNormalizedDiscoveryPublication, normalizedResultSetHash } from './discovery-contract';
 
 const policy = { version: 'account-fit-profitability/v1', validation_status: 'validated', validation_report_hash: 'b'.repeat(64), thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
 
@@ -49,6 +50,49 @@ describe('fee-independent discovery contract', () => {
     expect(rankDiscoveryCandidates({ policy, items: [row] })[0].objective)
       .toMatchObject({ name: 'eval_pass_probability', value: 0.62 });
   });
+});
+
+test('normalized publications require complete winner and product accounting', () => {
+  const publication = {
+    contract_version: 'discovery-evidence/v2',
+    publication_id: '11111111-1111-4111-8111-111111111111',
+    as_of: '2026-09-16T20:00:00Z',
+    source: { snapshot_id: 'market-data-generation:g', snapshot_hash: 'a'.repeat(64), revision: 'r' },
+    policy: { ...policy, objective: 'eval_pass_probability', validation_status: 'not_required' },
+    population: { candidate_count: 9, winner_inventory_count: 2,
+      published_winner_count: 1, winner_excluded_count: 1, accounted_winner_count: 2,
+      scenario_excluded_count: 0, product_catalog_count: 9, product_candidate_counts: { apex: 9 },
+      failed_count: 0, unprocessed_count: 0 },
+    storage: { kind: 'normalized_rows/v1', manifest_hash: 'b'.repeat(64) },
+  };
+  expect(validateNormalizedDiscoveryPublication(publication, publication.publication_id)).toBeNull();
+  expect(validateNormalizedDiscoveryPublication({ ...publication,
+    population: { ...publication.population, failed_count: 1 } }, publication.publication_id))
+    .toBe('population_reconciliation_failed');
+  expect(validateNormalizedDiscoveryPublication({ ...publication,
+    population: { ...publication.population, scenario_excluded_count: 1 } }, publication.publication_id))
+    .toBe('population_reconciliation_failed');
+});
+
+test('normalized validation rejects malformed identity and product counts', () => {
+  const valid = {
+    contract_version: 'discovery-evidence/v2', publication_id: 'pub', as_of: '2026-09-16T20:00:00Z',
+    source: { snapshot_id: 'snapshot', snapshot_hash: 'a'.repeat(64), revision: 'r' },
+    policy: { version: 'account-fit-profitability/v1', objective: 'eval_pass_probability', validation_status: 'not_required', thresholds: {} },
+    population: { candidate_count: 1, winner_inventory_count: 1, published_winner_count: 1,
+      winner_excluded_count: 0, accounted_winner_count: 1, scenario_excluded_count: 0,
+      product_catalog_count: 1, product_candidate_counts: { apex: 1 }, failed_count: 0, unprocessed_count: 0 },
+    storage: { kind: 'normalized_rows/v1', manifest_hash: 'b'.repeat(64) },
+  };
+  expect(validateNormalizedDiscoveryPublication({ ...valid, as_of: 1 } as never, 'pub')).toBe('incomplete_source_identity');
+  expect(validateNormalizedDiscoveryPublication({ ...valid, population: { ...valid.population, product_candidate_counts: { apex: 2 } } }, 'pub')).toBe('product_candidate_counts_invalid');
+});
+
+test('normalized result hashes include selector identity', () => {
+  const all = normalizedResultSetHash('pub', 'a'.repeat(64), { firm: null });
+  const apex = normalizedResultSetHash('pub', 'a'.repeat(64), { firm: 'apex' });
+  expect(all).not.toBe(apex);
+  expect(all).toMatch(/^sha256:[a-f0-9]{64}$/);
 });
 
 

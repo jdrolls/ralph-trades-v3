@@ -121,7 +121,11 @@ EOF
     # hostname stub (wrapper interpolates \$(hostname)); harmless if real one exists.
     local wrapper_exit=0
     (
-        PATH="$stub_bin:$PATH" bash "$test_scripts/daily-ibkr-backfill.sh"
+        # Keep the receipt active-symbol query hermetic; the wrapper's
+        # production default queries the instruments table, while this harness
+        # intentionally has no PostgreSQL dependency.
+        RALPH_DISCOVERY_RECEIPT_EXPECTED_SYMBOLS=TEST \
+            PATH="$stub_bin:$PATH" bash "$test_scripts/daily-ibkr-backfill.sh"
     ) > "$test_tmp/out" 2> "$test_tmp/err" || wrapper_exit=$?
 
     echo "$transcript"

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ralph.rhds.dev/contracts/discovery-evidence-v2.json",
+  "title": "Ralph normalized full-universe discovery evidence publication",
+  "type": "object",
+  "required": ["contract_version", "publication_id", "as_of", "source", "policy", "population", "storage"],
+  "properties": {
+    "contract_version": { "const": "discovery-evidence/v2" },
+    "publication_id": { "type": "string", "format": "uuid" },
+    "as_of": { "type": "string", "format": "date-time" },
+    "source": {
+      "type": "object",
+      "required": ["snapshot_id", "snapshot_hash", "revision"],
+      "properties": {
+        "snapshot_id": { "type": "string", "minLength": 1 },
+        "snapshot_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "revision": { "type": "string", "minLength": 1 },
+        "data_generation_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "inventory_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      },
+      "additionalProperties": true
+    },
+    "policy": {
+      "type": "object",
+      "required": ["version", "objective", "validation_status", "thresholds"],
+      "properties": {
+        "version": { "const": "account-fit-profitability/v1" },
+        "objective": { "const": "eval_pass_probability" },
+        "validation_status": { "const": "not_required" },
+        "thresholds": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "population": {
+      "type": "object",
+      "required": ["candidate_count", "winner_inventory_count", "published_winner_count", "winner_excluded_count", "accounted_winner_count", "scenario_excluded_count", "product_catalog_count", "unprocessed_count", "failed_count", "product_candidate_counts"],
+      "properties": {
+        "candidate_count": { "type": "integer", "minimum": 0 },
+        "winner_inventory_count": { "type": "integer", "minimum": 0 },
+        "published_winner_count": { "type": "integer", "minimum": 0 },
+        "winner_excluded_count": { "type": "integer", "minimum": 0 },
+        "accounted_winner_count": { "type": "integer", "minimum": 0 },
+        "scenario_excluded_count": { "type": "integer", "minimum": 0 },
+        "product_catalog_count": { "type": "integer", "minimum": 1 },
+        "unprocessed_count": { "const": 0 },
+        "failed_count": { "const": 0 },
+        "product_candidate_counts": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "additionalProperties": true
+    },
+    "storage": {
+      "type": "object",
+      "required": ["kind", "manifest_hash"],
+      "properties": {
+        "kind": { "const": "normalized_rows/v1" },
+        "manifest_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "not": { "anyOf": [{ "required": ["items"] }, { "required": ["candidates"] }] },
+  "additionalProperties": true
+}

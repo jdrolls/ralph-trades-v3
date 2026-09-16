@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 
 export const DISCOVERY_CONTRACT_VERSION = 'discovery-evidence/v1' as const;
+export const DISCOVERY_NORMALIZED_CONTRACT_VERSION = 'discovery-evidence/v2' as const;
 export const DISCOVERY_POLICY_VERSION = 'account-fit-profitability/v1' as const;
+
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export type DiscoveryCandidate = Record<string, unknown> & {
   candidate_id?: string | null;
@@ -25,6 +28,64 @@ export type DiscoveryPublication = {
   items?: DiscoveryCandidate[];
   candidates?: DiscoveryCandidate[];
 };
+
+/** Validate the small metadata payload used by normalized v2 publications. */
+export function validateNormalizedDiscoveryPublication(
+  publication: DiscoveryPublication,
+  publicationId: string,
+): string | null {
+  if (publication.contract_version !== DISCOVERY_NORMALIZED_CONTRACT_VERSION) return 'contract_version_mismatch';
+  if (publication.publication_id !== publicationId) return 'publication_id_mismatch';
+  if (typeof publication.as_of !== 'string' || !ISO_DATE_TIME.test(publication.as_of)
+    || Number.isNaN(Date.parse(publication.as_of))
+    || typeof publication.source?.snapshot_id !== 'string' || !publication.source.snapshot_id.trim()
+    || typeof publication.source?.snapshot_hash !== 'string'
+    || !/^[a-f0-9]{64}$/.test(publication.source.snapshot_hash)
+    || typeof publication.source?.revision !== 'string' || !publication.source.revision.trim()) return 'incomplete_source_identity';
+  if (publication.policy?.version !== DISCOVERY_POLICY_VERSION
+    || publication.policy?.objective !== 'eval_pass_probability'
+    || publication.policy?.validation_status !== 'not_required'
+    || !publication.policy?.thresholds || typeof publication.policy.thresholds !== 'object'
+    || Array.isArray(publication.policy.thresholds)) return 'policy_contract_incomplete';
+  if ((publication as Record<string, unknown>).items !== undefined
+    || (publication as Record<string, unknown>).candidates !== undefined) return 'normalized_payload_must_not_embed_items';
+  const count = numberOrNull(publication.population?.candidate_count);
+  if (count === null || !safeCount(count) || count < 0) return 'population_count_invalid';
+  const inventory = numberOrNull(publication.population?.winner_inventory_count);
+  const published = numberOrNull(publication.population?.published_winner_count);
+  const excluded = numberOrNull(publication.population?.winner_excluded_count);
+  const accounted = numberOrNull(publication.population?.accounted_winner_count);
+  const failed = numberOrNull(publication.population?.failed_count);
+  const unprocessed = numberOrNull(publication.population?.unprocessed_count);
+  const productCount = numberOrNull(publication.population?.product_catalog_count);
+  const scenarioExcluded = numberOrNull(publication.population?.scenario_excluded_count);
+  if ([inventory, published, excluded, accounted, failed, unprocessed, productCount, scenarioExcluded]
+    .some((value) => value === null || !safeCount(value) || Number(value) < 0)
+    || Number(published) + Number(excluded) !== Number(inventory)
+    || Number(accounted) !== Number(inventory)
+    || Number(failed) !== 0 || Number(unprocessed) !== 0 || Number(productCount) < 1
+    || count + Number(scenarioExcluded) !== Number(published) * Number(productCount)) {
+    return 'population_reconciliation_failed';
+  }
+  const storage = (publication as Record<string, unknown>).storage as Record<string, unknown> | undefined;
+  if (storage?.kind !== 'normalized_rows/v1'
+    || typeof storage.manifest_hash !== 'string'
+    || !/^[a-f0-9]{64}$/.test(storage.manifest_hash)) return 'normalized_storage_identity_missing';
+  const productCandidateCounts = publication.population?.product_candidate_counts;
+  if (!productCandidateCounts || typeof productCandidateCounts !== 'object' || Array.isArray(productCandidateCounts)) {
+    return 'product_candidate_counts_missing';
+  }
+  const productCounts = Object.values(productCandidateCounts as Record<string, unknown>);
+  if (productCounts.some((value) => typeof value !== 'number' || !safeCount(value) || value < 0)
+    || productCounts.reduce((sum, value) => sum + Number(value), 0) !== count) {
+    return 'product_candidate_counts_invalid';
+  }
+  return null;
+}
+
+function safeCount(value: number): boolean {
+  return Number.isSafeInteger(value);
+}
 
 function numberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -159,7 +220,12 @@ export function researchOnlyCandidates(publication: DiscoveryPublication): Disco
 export function validateDiscoveryPublication(publication: DiscoveryPublication, publicationId: string): string | null {
   if (publication.contract_version !== DISCOVERY_CONTRACT_VERSION) return 'contract_version_mismatch';
   if (publication.publication_id !== publicationId) return 'publication_id_mismatch';
-  if (!publication.as_of || Number.isNaN(Date.parse(publication.as_of)) || !publication.source?.snapshot_id || typeof publication.source?.snapshot_hash !== 'string' || !/^[a-f0-9]{64}$/.test(publication.source.snapshot_hash) || !publication.source?.revision) return 'incomplete_source_identity';
+  if (typeof publication.as_of !== 'string' || !ISO_DATE_TIME.test(publication.as_of)
+    || Number.isNaN(Date.parse(publication.as_of))
+    || typeof publication.source?.snapshot_id !== 'string' || !publication.source.snapshot_id.trim()
+    || typeof publication.source?.snapshot_hash !== 'string'
+    || !/^[a-f0-9]{64}$/.test(publication.source.snapshot_hash)
+    || typeof publication.source?.revision !== 'string' || !publication.source.revision.trim()) return 'incomplete_source_identity';
   if (publication.policy?.version !== DISCOVERY_POLICY_VERSION) return 'policy_version_mismatch';
   // Historical validation state, report hashes, and threshold values are
   // retained as provenance. They describe research quality and must not veto
@@ -174,7 +240,7 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
   if (population?.inventory_count !== undefined || population?.excluded_count !== undefined) {
     const inventory = numberOrNull(population.inventory_count);
     const excluded = numberOrNull(population.excluded_count);
-    if (inventory === null || excluded === null || !Number.isInteger(inventory) || !Number.isInteger(excluded)
+    if (inventory === null || excluded === null || !safeCount(inventory) || !safeCount(excluded)
       || excluded < 0 || inventory !== candidates.length + excluded
       || !Array.isArray(population.exclusions) || population.exclusions.length !== excluded) return 'population_reconciliation_failed';
   }
@@ -194,7 +260,7 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
     const winnerExcluded = numberOrNull(population.winner_excluded_count);
     const scenarioExcluded = numberOrNull(population.scenario_excluded_count);
     const productAvailability = population.product_availability;
-    if ([inventory, published, winnerExcluded, scenarioExcluded].some((value) => value === null || !Number.isInteger(value) || Number(value) < 0)
+    if ([inventory, published, winnerExcluded, scenarioExcluded].some((value) => value === null || !safeCount(value) || Number(value) < 0)
       || Number(published) + Number(winnerExcluded) !== Number(inventory)
       || !Array.isArray(population.winner_exclusions) || population.winner_exclusions.length !== winnerExcluded
       || !Array.isArray(population.scenario_exclusions) || population.scenario_exclusions.length !== scenarioExcluded
@@ -228,7 +294,7 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
       const availability = entry as Record<string, unknown>;
       const count = numberOrNull(availability.candidate_count);
       const key = productIdentity(availability.product);
-      if (count === null || !Number.isInteger(count) || count < 0
+      if (count === null || !safeCount(count) || count < 0
         || !['available', 'unavailable'].includes(String(availability.status))
         || key === null || catalogKeys.has(key)
         || (count > 0) !== (availability.status === 'available')
@@ -272,7 +338,7 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
       if (value !== null && (value < 0 || value > 1)) return 'invalid_probability';
     }
     for (const raw of [recent.trades, forward.blocks, forward.sample_count, forward.effective_sample_size, forward.total_starts, forward.censored_starts]) {
-      if (raw !== null && raw !== undefined && (numberOrNull(raw) === null || !Number.isInteger(raw) || Number(raw) < 0)) return 'invalid_sample_count';
+      if (raw !== null && raw !== undefined && (numberOrNull(raw) === null || !safeCount(Number(raw)) || Number(raw) < 0)) return 'invalid_sample_count';
     }
     if (numberOrNull(recent.max_drawdown) !== null && Number(recent.max_drawdown) < 0) return 'invalid_drawdown';
   }
@@ -307,4 +373,13 @@ export function buildDiscoveryResponse(
     recommendation: ranked.find((candidate) => (candidate.objective as { positive?: boolean } | undefined)?.positive === true) ?? null,
     pagination: { limit, offset, total: ranked.length, result_set_hash: resultSetHash, order: 'objective_desc,survival_desc,failure_asc,drawdown_asc,candidate_id' },
   };
+}
+
+/** Stable identity for one normalized result universe and its selectors. */
+export function normalizedResultSetHash(
+  publicationId: string,
+  manifestHash: string,
+  filters: Record<string, unknown>,
+): string {
+  return `sha256:${hash({ publication_id: publicationId, manifest_hash: manifestHash, filters })}`;
 }
