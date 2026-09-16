@@ -1,4 +1,6 @@
 """Exercise the research producer with actual corrected backtest paths."""
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -8,7 +10,48 @@ from src.backtest.execution_profile import build_instrument_backtest_config
 from src.core.apex import ApexPhaseSimulator
 
 
+def test_scenario_clock_cache_isolated_by_calendar(monkeypatch):
+    calls = []
+
+    def build_clock(_replay, calendar, _values, _offsets, _costs):
+        calls.append(calendar)
+        return capture._ScenarioClock(paths=(), end_day=2, decisions=(1, 2))
+
+    monkeypatch.setattr(capture, '_build_scenario_clock', build_clock)
+    monkeypatch.setattr(capture, 'get_firm_config', lambda firm, _size:
+        SimpleNamespace(drawdown_type='intraday', session_calendar_id=f'calendar-{firm}'))
+    replay = {
+        'market_bar_index': [1],
+        'market_session_days': {'calendar-one': [], 'calendar-two': []},
+    }
+    cache = {}
+    common = dict(replay=replay, winner={}, sizing=1, values=(), offsets=(), costs=(),
+                  clock_cache=cache)
+    one = SimpleNamespace(firm='one', account_size=50000, platform='rithmic',
+                          drawdown_type='intraday')
+    two = SimpleNamespace(firm='two', account_size=50000, platform='rithmic',
+                          drawdown_type='intraday')
+
+    with pytest.raises(capture.CandidateExclusion, match='missing_market_sessions'):
+        capture._evaluate_product_scenario(product=one, **common)
+    with pytest.raises(capture.CandidateExclusion, match='missing_market_sessions'):
+        capture._evaluate_product_scenario(product=one, **common)
+    with pytest.raises(capture.CandidateExclusion, match='missing_market_sessions'):
+        capture._evaluate_product_scenario(product=two, **common)
+
+    assert calls == ['calendar-one', 'calendar-two']
+    assert set(cache) == {'calendar-one', 'calendar-two'}
+
+
 def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
+    timed_path_calls = []
+    original_build_timed_paths = capture.build_timed_paths
+
+    def counted_build_timed_paths(*args, **kwargs):
+        timed_path_calls.append(args[2])
+        return original_build_timed_paths(*args, **kwargs)
+
+    monkeypatch.setattr(capture, 'build_timed_paths', counted_build_timed_paths)
     sessions = pd.date_range('2026-09-01', periods=8, freq='B', tz='UTC')
     times = pd.DatetimeIndex([day + pd.Timedelta(hours=15, minutes=minute)
         for day in sessions for minute in range(4)])
@@ -57,6 +100,7 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
     assert 'fee_context' not in result
     assert result['historical_run_provenance_available'] is False
     assert apex['post_discovery']['status'] == 'unavailable'
+    assert timed_path_calls == [calendar]
     assert result['legacy_selection'] == {
         'status': 'archived', 'edge_status': 'edge_rejected', 'edge_validated_at': None,
         'edge_gate_version': None, 'edge_fill_model': None,

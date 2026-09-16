@@ -8,7 +8,7 @@ technical inventory and corrected replay determine whether a row is captured.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -31,6 +31,49 @@ from src.core.firm_configs import get_firm_config, score_winner_all_firms_batche
 from src.core.firm_instrument_matrix import DISALLOWED, availability
 from src.database.connection import get_db
 from src.utils.trading_calendar import trading_session_ordinals, get_trading_days
+from discovery_timed_paths import build_timed_paths
+
+
+@dataclass(frozen=True)
+class _ScenarioClock:
+    """Calendar-specific clocks shared by every product in one replay.
+
+    A replay's verified equity paths and bar index are immutable inputs.  The
+    Discovery products currently share one session calendar, but keeping
+    this cache keyed by calendar preserves correctness if a product later uses
+    a different session boundary.
+    """
+
+    paths: tuple
+    end_day: int
+    decisions: tuple[int, ...]
+
+
+def _build_scenario_clock(replay, calendar, values, offsets, costs):
+    """Build the expensive timed-path/session clock once per calendar."""
+    import pandas as pd
+
+    frame = replay['trades'].copy()
+    frame['CloseTime'] = pd.to_datetime(frame['CloseTime'], utc=True)
+    frame = frame.sort_values('CloseTime', kind='stable')
+    paths = build_timed_paths(
+        frame, replay['market_bar_index'], calendar, values, offsets, costs,
+    )
+    cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
+    cutoff_session = int(
+        trading_session_ordinals(pd.DatetimeIndex([cutoff]), calendar)[0]
+    )
+    end_day = cutoff_session - 1
+    first_day = int(trading_session_ordinals(pd.DatetimeIndex([
+        pd.to_datetime(replay['dataset_provenance']['start'], utc=True),
+    ]), calendar)[0])
+    decisions = tuple(
+        day.toordinal() for day in get_trading_days(
+            date.fromordinal(max(first_day, end_day - 364)),
+            date.fromordinal(end_day),
+        )
+    )
+    return _ScenarioClock(paths=paths, end_day=end_day, decisions=decisions)
 
 
 def digest(value):
@@ -121,9 +164,11 @@ def discovery_inventory_query():
     )
 
 
-def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offsets, costs):
+def _evaluate_product_scenario(
+    replay, winner, product, *, sizing, values, offsets, costs, clock=None,
+    clock_cache=None,
+):
     import pandas as pd
-    from discovery_timed_paths import build_timed_paths
     config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
               if product.firm == 'apex'
               else get_firm_config(product.firm, product.account_size))
@@ -132,23 +177,22 @@ def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offse
             f'discovery catalog/config drawdown mismatch for {product.firm}: '
             f'{product.drawdown_type} != {config.drawdown_type}'
         )
-    frame = replay['trades'].copy()
-    frame['CloseTime'] = pd.to_datetime(frame['CloseTime'], utc=True)
-    frame = frame.sort_values('CloseTime', kind='stable')
     if replay.get('market_bar_index') is None:
         raise CandidateExclusion(
             'missing_market_bar_clock',
             f"session_calendar={config.session_calendar_id}; market_bar_index is absent",
         )
-    paths = build_timed_paths(frame, replay['market_bar_index'], config.session_calendar_id,
-                              values, offsets, costs)
-    cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
-    cutoff_session = int(trading_session_ordinals(pd.DatetimeIndex([cutoff]), config.session_calendar_id)[0])
-    end_day = cutoff_session - 1
-    first_day = int(trading_session_ordinals(pd.DatetimeIndex([
-        pd.to_datetime(replay['dataset_provenance']['start'], utc=True)]), config.session_calendar_id)[0])
-    decisions = [day.toordinal() for day in get_trading_days(
-        date.fromordinal(max(first_day, end_day - 364)), date.fromordinal(end_day))]
+    if clock is None and clock_cache is not None:
+        clock = clock_cache.get(config.session_calendar_id)
+    if clock is None:
+        clock = _build_scenario_clock(
+            replay, config.session_calendar_id, values, offsets, costs,
+        )
+        if clock_cache is not None:
+            clock_cache[config.session_calendar_id] = clock
+    paths = clock.paths
+    end_day = clock.end_day
+    decisions = clock.decisions
     observed = replay.get('market_session_days', {}).get(config.session_calendar_id)
     if not isinstance(observed, list):
         raise CandidateExclusion(
@@ -247,6 +291,7 @@ def replay_candidate(winner, *, data_loader=None):
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
     scenarios = []
     scenario_exclusions = []
+    scenario_clocks = {}
     for product in DISCOVERY_EVALUATION_PRODUCTS:
         try:
             config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
@@ -270,6 +315,7 @@ def replay_candidate(winner, *, data_loader=None):
         try:
             scenario = _evaluate_product_scenario(
                 replay, winner, product, sizing=sizing, values=values, offsets=offsets, costs=costs,
+                clock_cache=scenario_clocks,
             )
         except CandidateExclusion as exc:
             # Coverage is product/calendar specific.  One firm's unavailable
