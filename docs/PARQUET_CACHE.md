@@ -50,7 +50,7 @@ Two scheduled triggers:
 | Timer | Schedule | Wrapper | Window | Purpose |
 |-------|----------|---------|--------|---------|
 | `ralph-daily-ibkr-backfill.timer` | Mon-Fri 22:30 UTC | `scripts/daily-ibkr-backfill.sh` | `--gap-driven --days 7` | Daily incremental refresh — each instrument's window self-sizes from its cache gap, clamped `[7, 20]`d, so one successful run heals an orphaned evening up to ~20 days old (issues #349, #925, #928) |
-| `ralph-sunday-ibkr-backfill.timer` | Sat 23:00 UTC | `scripts/sunday-ibkr-backfill.sh` | `--days 365` + `--reenable` + `--restart-engine` | Weekly full re-baseline, instrument-lifecycle changes, engine restart (issues #181, #268) |
+| `ralph-sunday-ibkr-backfill.timer` | Sat 23:00 UTC | `scripts/sunday-ibkr-backfill.sh` | `--days 365` + `--reenable` | Weekly full re-baseline and instrument-lifecycle changes (issues #181, #268); the discovery-host data-ready sync pauses and restores the active `ralph-engine` after receipt validation |
 
 Both wrappers:
 

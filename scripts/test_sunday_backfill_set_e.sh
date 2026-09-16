@@ -66,6 +66,9 @@ EOF
 cat > "$FAKE_ENGINE/.env" <<'EOF'
 TELEGRAM_BOT_TOKEN=stub-token
 TELEGRAM_CHAT_ID=stub-chat
+POSTGRES_USER=file_user
+POSTGRES_PASSWORD=file_password
+POSTGRES_DB=file_db
 EOF
 
 # Pre-create the log file so `>> "$LOG_FILE"` always appends to a real path,
@@ -136,7 +139,13 @@ chmod +x "$STUB_BIN/curl"
 # empty list (which the gate treats as UNEVALUATED and fails loudly).
 cat > "$STUB_BIN/psql" <<EOF
 #!/bin/bash
-echo "psql \$@" >> "$TRANSCRIPT"
+if [[ "\${PGPASSWORD:-}" == fixture_password ]]; then
+    echo "psql configured-password \$@" >> "$TRANSCRIPT"
+elif [[ "\${PGPASSWORD:-}" == file_password ]]; then
+    echo "psql file-password \$@" >> "$TRANSCRIPT"
+else
+    echo "psql missing-configured-password \$@" >> "$TRANSCRIPT"
+fi
 printf 'GC\nPL\n'
 EOF
 chmod +x "$STUB_BIN/psql"
@@ -160,8 +169,8 @@ exit 0
 EOF
 chmod +x "$FAKE_ENGINE/.venv/bin/python"
 
-# systemctl stub — wrapper's --restart-engine path may shell out to systemctl.
-# Record but no-op.
+# systemctl stub — the wrapper must not call it, but keeping a no-op stub makes
+# any accidental direct control attempt observable without touching the host.
 cat > "$STUB_BIN/systemctl" <<EOF
 #!/bin/bash
 echo "systemctl \$@" >> "$TRANSCRIPT"
@@ -179,12 +188,18 @@ WRAPPER_ERR="$TEST_TMP/wrapper.stderr"
 run_wrapper() {
     local python_exit="$1"
     local span_short="${2:-0}"
+    local configured_env="${3:-0}"
 
     : > "$TRANSCRIPT"
     WRAPPER_EXIT=0
     (
-        PATH="$STUB_BIN:$PATH" PYTHON_STUB_EXIT="$python_exit" SPAN_STUB_SHORT="$span_short" \
-            bash "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
+        unset PGPASSWORD POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
+        if [[ "$configured_env" == "1" ]]; then
+            export PGPASSWORD=fixture_password POSTGRES_USER=fixture_user \
+                POSTGRES_PASSWORD=fixture_password POSTGRES_DB=fixture_db
+        fi
+        PATH="$STUB_BIN:$PATH" PYTHON_STUB_EXIT="$python_exit" \
+            SPAN_STUB_SHORT="$span_short" bash "$TEST_SCRIPTS/sunday-ibkr-backfill.sh"
     ) > "$WRAPPER_OUT" 2> "$WRAPPER_ERR" || WRAPPER_EXIT=$?
 }
 
@@ -302,11 +317,39 @@ else
     fail "coverage gate did NOT run on the success path — a partial re-baseline would still report COMPLETED"
 fi
 
+# Assertion 10: the split-host wrapper must use the configured database
+# environment for the coverage query, and must not try to restart a service on
+# ralph-live. The discovery-host data-ready sync owns that restart.
+if grep -q "^psql file-password .* -U file_user -d file_db " "$TRANSCRIPT"; then
+    pass "manual wrapper loaded configured Postgres values from engine .env"
+else
+    fail "manual wrapper did not load configured Postgres values from engine .env"
+fi
+if grep -q "^systemctl " "$TRANSCRIPT"; then
+    fail "weekly live-host wrapper attempted a systemctl operation"
+else
+    pass "weekly live-host wrapper left engine control to discovery sync"
+fi
+if grep -q '^python3 .*--restart-engine' "$TRANSCRIPT"; then
+    fail "weekly live-host wrapper passed --restart-engine to ibkr_backfill.py"
+else
+    pass "weekly live-host wrapper omitted --restart-engine"
+fi
+
+# Exercise systemd-style precedence separately: inherited values must win over
+# the engine .env fallback used by manual invocation.
+run_wrapper 0 0 1
+if grep -q "^psql configured-password .* -U fixture_user -d fixture_db " "$TRANSCRIPT"; then
+    pass "systemd-provided Postgres values override engine .env fallback"
+else
+    fail "systemd-provided Postgres values were overwritten by engine .env fallback"
+fi
+
 # Exercise the partial-re-baseline path: backfill exits 0 but a symbol is short.
 run_wrapper 0 1
 PARTIAL_EXIT="$WRAPPER_EXIT"
 
-# Assertion 10: a short symbol downgrades the run to the distinct coverage exit
+# Assertion 11: a short symbol downgrades the run to the distinct coverage exit
 # code so systemd fails the unit (and the ExecStopPost observer also fires).
 if [ "$PARTIAL_EXIT" -eq 65 ]; then
     pass "partial re-baseline exits 65 (coverage-gate failure, distinct from a backfill failure)"
@@ -314,7 +357,7 @@ else
     fail "partial re-baseline exit code was $PARTIAL_EXIT, expected 65"
 fi
 
-# Assertion 11: the partial run alerts and does NOT claim COMPLETED.
+# Assertion 12: the partial run alerts and does NOT claim COMPLETED.
 if grep -q "PARTIAL RE-BASELINE" "$TRANSCRIPT"; then
     pass "partial re-baseline sent the PARTIAL RE-BASELINE alert"
 else
