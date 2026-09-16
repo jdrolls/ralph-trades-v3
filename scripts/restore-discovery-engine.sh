@@ -6,7 +6,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="${RALPH_ENGINE_DIR:-$(dirname "$SCRIPT_DIR")/engine}"
 STATE_ROOT="${DISCOVERY_REFRESH_RUN_ROOT:-$ENGINE_DIR/state/discovery_refresh}"
-ENGINE_UNIT="${DISCOVERY_REFRESH_ENGINE_UNIT:-ralph-engine}"
+ENGINE_UNIT="ralph-engine.service"
 MARKER="${DISCOVERY_REFRESH_ENGINE_OWNERSHIP_MARKER:-$STATE_ROOT/.engine-owned-by-discovery-refresh}"
 LOG_FILE="${DISCOVERY_REFRESH_LOG:-$ENGINE_DIR/discovery_refresh.log}"
 

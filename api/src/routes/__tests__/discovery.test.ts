@@ -46,6 +46,9 @@ describe('GET /api/discovery/shortlist', () => {
   test.serial('rejects account sizes outside the PostgreSQL integer range before querying', async () => {
     expect((await router.request('/api/discovery/shortlist?account_size=2147483648', { headers: auth })).status).toBe(400);
   });
+  test.serial('rejects pagination offsets beyond the bounded full-universe envelope', async () => {
+    expect((await router.request('/api/discovery/shortlist?offset=500001', { headers: auth })).status).toBe(400);
+  });
   test.serial('keeps normal no-fee discovery explicit and filters supported product identity', async () => {
     const response = await router.request('/api/discovery/shortlist?firm=apex&plan=50k&account_type=evaluation', { headers: auth });
     const body = await response.json();

@@ -2182,7 +2182,8 @@ ssh ralph-live 'cd ~/live/ralph-trades-v3 && psql "$DATABASE_URL" -v ON_ERROR_ST
 Create two dedicated LOGIN roles with independent generated passwords, grant
 one only `ralph_discovery_publication_writer` and the other only
 `ralph_discovery_retention_writer`, and place their local tunnel DSNs in the
-discovery host's protected `engine/.env` as
+discovery host's root-only
+`~/.config/ralph/discovery-refresh-writer.env` (mode `0600`) as
 `DISCOVERY_PUBLISH_DATABASE_URL` and `DISCOVERY_RETENTION_DATABASE_URL`.
 Neither URL is optional when `DISCOVERY_REFRESH_PUBLISH=1`. Do not reuse the
 API, owner, or money-path login, and never print either DSN during verification.
@@ -2206,8 +2207,7 @@ ssh ralph-discovery 'cd ~/live/ralph-trades-v3 && DISCOVERY_REFRESH_PUBLISH=0 ba
 ssh ralph-discovery 'systemctl --user restart ralph-discovery-evidence-refresh'
 
 # Inspect the latest append-only publication and run receipt
-ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -X -c \
-\"SELECT publication_id, candidate_count, as_of, published_at FROM discovery_evidence_publications ORDER BY published_at DESC LIMIT 3;\""
+ssh ralph-live 'psql "$DATABASE_URL" -X -c "SELECT publication_id, candidate_count, as_of, published_at FROM discovery_evidence_publications ORDER BY published_at DESC LIMIT 3;"'
 ```
 
 Failure/rollback:

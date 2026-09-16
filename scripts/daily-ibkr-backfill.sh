@@ -232,7 +232,9 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     if [[ -n "${RALPH_DISCOVERY_RECEIPT_EXPECTED_SYMBOLS:-}" ]]; then
         RECEIPT_SYMBOLS_RAW="${RALPH_DISCOVERY_RECEIPT_EXPECTED_SYMBOLS//,/$'\n'}"
     else
-        RECEIPT_SYMBOLS_RAW="$(PGPASSWORD="${PGPASSWORD:-ralph}" psql -h 127.0.0.1 -U ralph -d ralph -tAc \
+        # Use the service's configured libpq authentication.  Never provide a
+        # source-controlled password fallback for this production query.
+        RECEIPT_SYMBOLS_RAW="$(psql -h 127.0.0.1 -U ralph -d ralph -tAc \
             "SELECT DISTINCT symbol FROM instruments WHERE active = true ORDER BY symbol")" || RECEIPT_SYMBOL_QUERY_CODE=$?
     fi
     if [[ "$RECEIPT_SYMBOL_QUERY_CODE" -ne 0 || -z "${RECEIPT_SYMBOLS_RAW//[[:space:]]/}" ]]; then

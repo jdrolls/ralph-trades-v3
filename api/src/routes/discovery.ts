@@ -52,7 +52,10 @@ router.get('/api/discovery/shortlist', async (c) => {
   const unknown = [...new URL(c.req.url).searchParams.keys()].find((key) => !allowed.has(key));
   if (unknown) return c.json({ error: 'unsupported_discovery_parameter', parameter: unknown }, 400);
   const limit = bounded(c.req.query('limit'), 5, 5);
-  const offset = bounded(c.req.query('offset'), 0, 2_000_000);
+  // The full expected universe is roughly 400k winner/product rows. Keep
+  // replay-compatible offset pagination, but cap adversarial deep scans close
+  // to that measured envelope instead of permitting multi-million-row OFFSETs.
+  const offset = bounded(c.req.query('offset'), 0, 500_000);
   if (limit === null || offset === null || limit < 1) return c.json({ error: 'invalid_pagination' }, 400);
   const accountSize = c.req.query('account_size');
   const evaluationFee = c.req.query('evaluation_fee');

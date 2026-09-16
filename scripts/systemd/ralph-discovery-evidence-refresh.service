@@ -8,6 +8,10 @@ StartLimitBurst=3
 Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
+# Dedicated least-privilege publication/retention DSNs live outside the broad
+# engine environment. Optional here so shadow mode remains usable; --publish
+# fails closed in discovery_refresh.py if either credential is absent.
+EnvironmentFile=-%h/.config/ralph/discovery-refresh-writer.env
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/discovery-refresh-wrapper.sh
 ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/restore-discovery-engine.sh
 Restart=on-failure

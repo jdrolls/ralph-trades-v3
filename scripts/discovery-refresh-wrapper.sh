@@ -14,7 +14,10 @@ BATCH_SIZE="${DISCOVERY_REFRESH_BATCH_SIZE:-100}"
 REFRESH_LOCK="${DISCOVERY_REFRESH_LOCK:-/tmp/ralph-discovery-refresh.lock}"
 WEEKEND_LOCK="${WEEKEND_REFRESH_LOCK:-/tmp/ralph-weekend-refresh.lock}"
 NIGHTLY_LOCK="${NIGHTLY_BATCH_LOCK:-/tmp/ralph-nightly-batch.lock}"
-ENGINE_UNIT="${DISCOVERY_REFRESH_ENGINE_UNIT:-ralph-engine}"
+# This root-user service may pause only the canonical discovery engine.  Do not
+# make the systemctl target configurable through an EnvironmentFile that also
+# carries operational settings.
+ENGINE_UNIT="ralph-engine.service"
 LOG_FILE="${DISCOVERY_REFRESH_LOG:-$ENGINE_DIR/discovery_refresh.log}"
 FAILURE_MARKER="$STATE_ROOT/.failure-alerted"
 ENGINE_OWNERSHIP_MARKER="${DISCOVERY_REFRESH_ENGINE_OWNERSHIP_MARKER:-$STATE_ROOT/.engine-owned-by-discovery-refresh}"
