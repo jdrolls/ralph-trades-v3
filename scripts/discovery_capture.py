@@ -15,6 +15,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from typing import MutableMapping
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'engine'), str(ROOT / 'scripts')]
@@ -31,7 +32,7 @@ from src.core.firm_configs import get_firm_config, score_winner_all_firms_batche
 from src.core.firm_instrument_matrix import DISALLOWED, availability
 from src.database.connection import get_db
 from src.utils.trading_calendar import trading_session_ordinals, get_trading_days
-from discovery_timed_paths import build_timed_paths
+from discovery_timed_paths import PreparedBarClock, build_timed_paths, prepare_bar_clock
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class _ScenarioClock:
     decisions: tuple[int, ...]
 
 
-def _build_scenario_clock(replay, calendar, values, offsets, costs):
+def _build_scenario_clock(replay, calendar, values, offsets, costs, *, bar_clock=None):
     """Build the expensive timed-path/session clock once per calendar."""
     import pandas as pd
 
@@ -58,6 +59,7 @@ def _build_scenario_clock(replay, calendar, values, offsets, costs):
     frame = frame.sort_values('CloseTime', kind='stable')
     paths = build_timed_paths(
         frame, replay['market_bar_index'], calendar, values, offsets, costs,
+        clock=bar_clock,
     )
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
     cutoff_session = int(
@@ -342,7 +344,7 @@ def preflight_market_session_coverage(winner, frame):
 
 def _evaluate_product_scenario(
     replay, winner, product, *, sizing, values, offsets, costs, clock=None,
-    clock_cache=None,
+    clock_cache=None, bar_clock: PreparedBarClock | None = None,
 ):
     import pandas as pd
     config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
@@ -361,9 +363,15 @@ def _evaluate_product_scenario(
     if clock is None and clock_cache is not None:
         clock = clock_cache.get(config.session_calendar_id)
     if clock is None:
-        clock = _build_scenario_clock(
-            replay, config.session_calendar_id, values, offsets, costs,
-        )
+        if bar_clock is None:
+            clock = _build_scenario_clock(
+                replay, config.session_calendar_id, values, offsets, costs,
+            )
+        else:
+            clock = _build_scenario_clock(
+                replay, config.session_calendar_id, values, offsets, costs,
+                bar_clock=bar_clock,
+            )
         if clock_cache is not None:
             clock_cache[config.session_calendar_id] = clock
     paths = clock.paths
@@ -436,7 +444,8 @@ def _evaluate_product_scenario(
     })
 
 
-def replay_candidate(winner, *, data_loader=None):
+def replay_candidate(winner, *, data_loader=None,
+                     timed_clock_cache: MutableMapping[tuple[str, str], PreparedBarClock] | None = None):
     import pandas as pd
     try:
         sizing = float(winner['parameters'].get('contract_size', 1))
@@ -493,6 +502,29 @@ def replay_candidate(winner, *, data_loader=None):
     scenarios = []
     scenario_exclusions = []
     scenario_clocks = {}
+
+    # The refresh worker supplies a cache scoped to one instrument-local
+    # batch.  A local fallback keeps attended/single-candidate callers just as
+    # efficient without allowing clocks to survive beyond the candidate.
+    clock_cache = timed_clock_cache if timed_clock_cache is not None else {}
+    clock_instrument = str(winner.get('instrument_id') or '').split('.')[0].upper()
+
+    def clock_for(calendar_id: str) -> PreparedBarClock | None:
+        # Preserve the product-local CandidateExclusion emitted by
+        # _evaluate_product_scenario when a replay has no market clock.
+        if replay.get('market_bar_index') is None:
+            return None
+        key = (clock_instrument, calendar_id)
+        clock = clock_cache.get(key)
+        if clock is None:
+            clock = prepare_bar_clock(replay['market_bar_index'], calendar_id)
+            clock_cache[key] = clock
+        elif not clock.matches(replay['market_bar_index'], calendar_id):
+            # A shared worker cache must never silently associate one
+            # instrument/data generation's positions with another's bars.
+            raise RuntimeError("replay bar clock cache identity mismatch")
+        return clock
+
     for product in DISCOVERY_EVALUATION_PRODUCTS:
         config, instrument_availability, compatibility_reason, compatibility_detail = _product_context(
             winner, product, sizing
@@ -507,6 +539,7 @@ def replay_candidate(winner, *, data_loader=None):
             scenario = _evaluate_product_scenario(
                 replay, winner, product, sizing=sizing, values=values, offsets=offsets, costs=costs,
                 clock_cache=scenario_clocks,
+                bar_clock=clock_for(config.session_calendar_id),
             )
         except CandidateExclusion as exc:
             # Coverage is product/calendar specific.  One firm's unavailable

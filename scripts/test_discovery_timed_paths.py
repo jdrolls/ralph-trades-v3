@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import discovery_timed_paths
 from discovery_timed_paths import build_timed_paths
 from src.backtest.vectorized import VectorizedBacktester
 from src.core.apex import _equity_paths_for_simulation, _transaction_costs_for_eval
@@ -55,3 +56,29 @@ def test_actual_backtester_path_clock_rejects_corrupt_offsets():
     with pytest.raises(ValueError, match="offsets"):
         build_timed_paths(trades, index, "cme-globex", values,
                           np.asarray([0, len(values) - 1]), costs)
+
+
+def test_prepared_bar_clock_is_reused_without_recomputing_session_ordinals(monkeypatch):
+    trades, index, values, offsets, costs = _run_actual("TP")
+    calls = 0
+    original = discovery_timed_paths.trading_session_ordinals
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(discovery_timed_paths, "trading_session_ordinals", counted)
+    clock = discovery_timed_paths.prepare_bar_clock(index, "cme-globex")
+    assert calls == 1
+    build_timed_paths(trades, index, "cme-globex", values, offsets, costs, clock=clock)
+    build_timed_paths(trades, index, "cme-globex", values, offsets, costs, clock=clock)
+    assert calls == 1
+
+
+def test_prepared_bar_clock_rejects_a_different_bar_index():
+    trades, index, values, offsets, costs = _run_actual("TP")
+    clock = discovery_timed_paths.prepare_bar_clock(index, "cme-globex")
+    shifted = index + pd.Timedelta(minutes=1)
+    with pytest.raises(ValueError, match="prepared bar clock"):
+        build_timed_paths(trades, shifted, "cme-globex", values, offsets, costs, clock=clock)

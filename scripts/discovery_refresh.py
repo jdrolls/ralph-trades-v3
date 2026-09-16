@@ -489,6 +489,10 @@ def replay_batch(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     data_dir = str(rows[0].pop("__data_dir", "")) if rows else ""
     from src.data.loader import DataLoader
     loader = DataLoader(nt_exports_dir=data_dir or None, strict_nt_exports=True)
+    # RunStore yields instrument-local batches.  Keep at most one prepared
+    # timestamp/session clock per instrument and calendar for this bounded
+    # worker invocation; the cache is discarded with the batch.
+    timed_clock_cache = {}
     results: list[dict[str, Any]] = []
     for encoded in rows:
         encoded.pop("__data_dir", None)
@@ -496,7 +500,9 @@ def replay_batch(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         winner_id = str(encoded.get("winner_id"))
         started = time.monotonic()
         try:
-            value = replay_candidate(encoded, data_loader=loader)
+            value = replay_candidate(
+                encoded, data_loader=loader, timed_clock_cache=timed_clock_cache,
+            )
             outcome = {"position": position, "winner_id": winner_id,
                        "status": "replayed", "value": value}
         except CandidateExclusion as exc:

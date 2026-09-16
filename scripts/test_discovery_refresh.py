@@ -427,6 +427,24 @@ def test_failed_outcome_never_becomes_exclusion(monkeypatch):
     assert "feed disappeared" in result["detail"]
 
 
+def test_replay_batch_scopes_prepared_clock_cache_to_one_worker_batch(monkeypatch):
+    caches = []
+
+    def fake_replay(_winner, **kwargs):
+        caches.append(kwargs["timed_clock_cache"])
+        return {"winner_id": "ok"}
+
+    monkeypatch.setattr(refresh, "replay_candidate", fake_replay)
+    rows = [
+        {"__position": 1, "winner_id": "w1", "instrument_id": "NQ"},
+        {"__position": 2, "winner_id": "w2", "instrument_id": "NQ"},
+    ]
+    outcomes = refresh.replay_batch(rows)
+    assert [outcome["status"] for outcome in outcomes] == ["replayed", "replayed"]
+    assert len(caches) == 2
+    assert caches[0] is caches[1]
+
+
 def test_compact_item_keeps_auditable_reference_not_heavy_quality():
     item = {
         "candidate_id": "w:apex", "winner_id": "w",
