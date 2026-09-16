@@ -192,6 +192,8 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--results", type=Path, required=True)
+    p.add_argument("--population-input", type=Path,
+                   help="pre-captured JSON array (or {rows:[...]}); avoids a live selection query")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--chunk-size", type=int, default=50)
     p.add_argument("--min-oos-trades", type=int, default=ev.DEFAULT_MIN_OOS_TRADES)
@@ -213,6 +215,12 @@ def main(argv=None):
     if args.manifest.exists():
         frozen = load_frozen(args.manifest)
         rows = frozen["rows"]
+    elif args.population_input:
+        captured = json.loads(args.population_input.read_text())
+        rows = captured["rows"] if isinstance(captured, dict) else captured
+        if not isinstance(rows, list) or not rows:
+            raise SystemExit("population input must contain a non-empty rows array")
+        frozen = freeze(args.manifest, rows, args)
     else:
         rows = load_population()
         frozen = freeze(args.manifest, rows, args)
