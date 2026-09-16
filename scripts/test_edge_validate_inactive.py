@@ -143,14 +143,14 @@ def test_explicit_inactive_diagnostic_is_distinct_and_report_only(monkeypatch):
     winner = edge_validate._load_winners(db, args(winner_id="inactive-sibling"), appeals_enabled=False)[0]
     assert winner["instrument_id"] == "ES.v.1"
     assert winner["instrument_active"] is False
+    monkeypatch.setattr(edge_validate, "run_full_backtest", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("inactive diagnostics must not backtest")))
     verdict = edge_validate.compute_winner_verdict(
         winner, SimpleNamespace(tp_optimistic_fill=False), 0.1
     )
     assert verdict["edge_status"] == "inactive"
     assert verdict["disposition"] == edge_validate.INACTIVE_INSTRUMENT_DISPOSITION
     assert verdict["appeal_consumed"] is False
-    monkeypatch.setattr(edge_validate, "run_full_backtest", lambda *a, **k: (_ for _ in ()).throw(
-        AssertionError("inactive diagnostics must not backtest")))
     before = db.conn.total_changes
     assert edge_validate.persist_result(db, verdict, dry_run=False) is False
     assert db.conn.total_changes == before
