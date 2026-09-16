@@ -112,6 +112,7 @@ def load_frozen(path: Path):
 def cache_receipt():
     """Hash the preloaded bar frames so a rerun can prove its input cache identity."""
     from src.data.loader import DataLoader
+    loader = DataLoader()
     frames = getattr(DataLoader, "_global_cache", {})
     if not frames:
         raise RuntimeError("bar preload produced an empty DataLoader cache")
@@ -119,13 +120,18 @@ def cache_receipt():
     import pandas as pd
     for key in sorted(frames, key=str):
         frame = frames[key]
+        # Read the source directory on every guard call. The worker processes have
+        # copy-on-write caches, so parent cache metadata alone cannot detect a disk
+        # replacement between chunks.
+        from src.data.loader import source_signature
+        fresh_signature = source_signature(loader._matching_source_paths(str(key)))
         values = pd.util.hash_pandas_object(frame, index=True).values.tobytes()
         entries.append({"key": str(key), "rows": len(frame), "columns": list(frame.columns),
                         "start": str(frame.index.min()) if len(frame) else None,
                         "end": str(frame.index.max()) if len(frame) else None,
                         "sha256": hashlib.sha256(values).hexdigest(),
                         "source": jsonable(getattr(DataLoader, "_global_cache_provenance", {}).get(key, {})),
-                        "signature": jsonable(getattr(DataLoader, "_global_cache_signatures", {}).get(key))})
+                        "signature": jsonable(fresh_signature)})
     return {"frames": entries, "cache_hash": digest(entries),
             "signature_hash": digest([(e["key"], e["signature"]) for e in entries])}
 

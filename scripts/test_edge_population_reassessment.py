@@ -56,8 +56,11 @@ def test_cache_guard_rejects_missing_and_changed_symbols(monkeypatch):
         _global_cache = {"ES": Frame()}
         _global_cache_signatures = {"ES": "one"}
         _global_cache_provenance = {"ES": {}}
+        def _matching_source_paths(self, symbol): return [symbol]
     fake = types.ModuleType("src.data.loader")
     fake.DataLoader = Loader
+    disk_signature = ["one"]
+    fake.source_signature = lambda paths: disk_signature[0]
     monkeypatch.setitem(sys.modules, "src.data.loader", fake)
     pandas = types.ModuleType("pandas")
     pandas.util = types.SimpleNamespace(hash_pandas_object=lambda frame, index=True:
@@ -66,7 +69,7 @@ def test_cache_guard_rejects_missing_and_changed_symbols(monkeypatch):
     expected = {"cache_hash": "unused", "signature_hash": namespace["digest"]([("ES", "one")])}
     with pytest.raises(RuntimeError, match="missing"):
         namespace["assert_cache_unchanged"](expected, [{"instrument_id": "NQ.v.0"}])
-    Loader._global_cache_signatures["ES"] = "changed"
+    disk_signature[0] = "replaced-on-disk"
     with pytest.raises(RuntimeError, match="changed"):
         namespace["assert_cache_unchanged"](expected, [{"instrument_id": "ES.v.0"}])
 
