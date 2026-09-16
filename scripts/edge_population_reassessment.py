@@ -142,6 +142,25 @@ def score_one(winner, args_dict, eta):
     return result
 
 
+def repeat_probe(rows, args_dict, eta):
+    """Score a fixed ID-only sample twice to detect nondeterministic computation."""
+    selected = []
+    for mode in ("eval", "pa"):
+        selected.extend(sorted((r for r in rows if r.get("winner_mode") == mode),
+                               key=lambda r: str(r["id"]))[:2])
+    checks = []
+    for row in selected:
+        first = score_one(row, args_dict, eta)
+        second = score_one(row, args_dict, eta)
+        first_hash = digest(first)
+        second_hash = digest(second)
+        checks.append({"winner_id": str(row["id"]), "mode": row.get("winner_mode"),
+                       "first_hash": first_hash, "second_hash": second_hash,
+                       "match": first_hash == second_hash})
+    return {"contract": "edge-population-repeat/v1", "sample_rule": "first two IDs per mode",
+            "checks": checks, "all_match": all(c["match"] for c in checks)}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--manifest", type=Path, required=True)
@@ -199,6 +218,11 @@ def main(argv=None):
                       "dry_run": True, "workers": args.workers,
                       "chunk_size": args.chunk_size})
     eta = ev._conservative_slippage_eta()
+    repeat = repeat_probe(rows, args_dict, eta)
+    args.results.with_suffix(args.results.suffix + ".repeat.json").write_text(
+        json.dumps(repeat, sort_keys=True, indent=2) + "\n")
+    if not repeat["all_match"]:
+        raise SystemExit("deterministic repeat probe failed")
     ctx = multiprocessing.get_context("fork")
     args.results.parent.mkdir(parents=True, exist_ok=True)
     with args.results.open("a", buffering=1) as out, ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
