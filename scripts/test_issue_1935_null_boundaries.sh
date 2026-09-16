@@ -27,6 +27,12 @@ assert_true "SELECT status='discovered' AND assignment_eligible FROM winners WHE
 if psql_test -c "UPDATE issue_1935_winner_archive_receipts SET reason=reason" >/dev/null 2>&1; then
     echo 'Receipt mutation unexpectedly accepted' >&2; exit 1
 fi
+if psql_test -c "TRUNCATE issue_1935_winner_archive_receipts" >/dev/null 2>&1; then
+    echo 'Receipt truncation unexpectedly accepted' >&2; exit 1
+fi
+psql_test -c "UPDATE runs SET marker='drift' WHERE optimization_mode='pa'" >/dev/null
+if migrate >/dev/null 2>&1; then echo 'Run drift unexpectedly accepted' >&2; exit 1; fi
+assert_true "SELECT count(*)=2 FROM issue_1935_winner_archive_receipts"
 # Each unexpected state must roll back both winner updates and the receipt DDL.
 for mutation in \
     "UPDATE winners SET edge_status='edge_validated' WHERE strategy_type_id='stoch_pop'" \

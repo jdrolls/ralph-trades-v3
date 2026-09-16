@@ -40,6 +40,10 @@ DROP TRIGGER IF EXISTS trg_issue_1935_receipts_immutable ON issue_1935_winner_ar
 CREATE TRIGGER trg_issue_1935_receipts_immutable
 BEFORE UPDATE OR DELETE ON issue_1935_winner_archive_receipts
 FOR EACH ROW EXECUTE FUNCTION issue_1935_receipts_immutable();
+DROP TRIGGER IF EXISTS trg_issue_1935_receipts_no_truncate ON issue_1935_winner_archive_receipts;
+CREATE TRIGGER trg_issue_1935_receipts_no_truncate
+BEFORE TRUNCATE ON issue_1935_winner_archive_receipts
+FOR EACH STATEMENT EXECUTE FUNCTION issue_1935_receipts_immutable();
 
 DO $$
 DECLARE
@@ -84,6 +88,14 @@ BEGIN
         ) THEN
             RAISE EXCEPTION '#1935 refused: receipt contains run mutation or reason drift';
         END IF;
+        IF EXISTS (
+            SELECT 1 FROM issue_1935_winner_archive_receipts q
+            LEFT JOIN runs r ON r.id = q.run_id AND r.optimization_mode = 'pa'
+            WHERE to_jsonb(r) IS DISTINCT FROM q.before_run
+               OR EXISTS (SELECT 1 FROM live_strategies WHERE winner_id = q.winner_id)
+               OR EXISTS (SELECT 1 FROM forward_test_bench WHERE winner_id = q.winner_id)
+               OR EXISTS (SELECT 1 FROM run_trade_artifacts WHERE run_id = q.run_id)
+        ) THEN RAISE EXCEPTION '#1935 refused: source run or occupancy drifted since receipt'; END IF;
         RAISE NOTICE '#1935 idempotent: exact two-row archive already applied';
         RETURN;
     END IF;
