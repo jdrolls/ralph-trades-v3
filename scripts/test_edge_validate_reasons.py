@@ -62,3 +62,90 @@ def test_receipt_insert_is_append_only_attempt_with_effective_config(monkeypatch
     assert "INSERT INTO edge_verdict_receipts" in sql
     assert "winner_id" in sql and "failed_conditions" in sql
     assert params["kind"] == "appeal"
+
+
+def _compute_args(**kw):
+    return types.SimpleNamespace(**{
+        "min_oos_trades": 20, "ci_confidence": .95, "ci_bootstrap": 100,
+        "ci_seed": 486, "expectancy_bound_frac": .5, "tp_optimistic_fill": False,
+        "appeal_ci_confidence": .975, **kw,
+    })
+
+
+def _winner(**kw):
+    return {"id": "w", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+            "parameters": {}, "discovery_data_end": "2026-01-01", **kw}
+
+
+def test_compute_producer_defers_have_explicit_reason_codes(monkeypatch):
+    cases = [
+        ("boundary", _winner(discovery_data_end=None), None, "defer_discovery_boundary_missing"),
+        ("backtest", _winner(), {"error": "missing bars"}, "defer_backtest_error"),
+    ]
+    for kind, winner, backtest, expected in cases:
+        if kind == "backtest": monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: backtest)
+        result = ev.compute_winner_verdict(winner, _compute_args(), .10)
+        assert result["decisive_reason"] == expected
+        assert result["attempt_kind"] == "validation"
+
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
+    monkeypatch.setattr(ev, "_split_oos_insample_full", lambda *a, **k: (_ for _ in ()).throw(ValueError("split")))
+    result = ev.compute_winner_verdict(_winner(), _compute_args(), .10)
+    assert result["decisive_reason"] == "defer_split_error"
+
+    monkeypatch.setattr(ev, "_split_oos_insample_full", lambda *a, **k: ([1.0], ["d"], [1.0], True, None, None))
+    result = ev.compute_winner_verdict(_winner(), _compute_args(), .10)
+    assert result["decisive_reason"] == "defer_bad_trade_mark"
+
+    monkeypatch.setattr(ev, "_split_oos_insample_full", lambda *a, **k: ([1.0] * 20, ["d"] * 20, [1.0] * 20, False, None, None))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("ci")))
+    result = ev.compute_winner_verdict(_winner(), _compute_args(), .10)
+    assert result["decisive_reason"] == "defer_ci_error"
+
+
+@pytest.mark.parametrize("ci, ins, expected_status, expected_reason", [
+    (None, 1.0, "discovered", "defer_oos_metrics_missing"),
+    (.1, 1.0, "discovered", "defer_insufficient_oos_trades"),
+    (.1, None, "discovered", "defer_insample_expectancy_missing"),
+    (-.1, 1.0, "edge_rejected", "reject_ci_includes_zero"),
+    (.1, -1.0, "edge_rejected", "reject_nonpositive_insample_expectancy"),
+    (.1, 4.0, "edge_rejected", "reject_expectancy_below_floor"),
+    (.1, 1.0, "edge_validated", "pass_edge_generalizes"),
+])
+def test_compute_producer_records_each_gate_reason(monkeypatch, ci, ins, expected_status, expected_reason):
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object(), "daily_regime": None})
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda *a, **k: ([1.0] * 30, ["d"] * 30, ([ins] * 30 if ins is not None else []), False, None, None))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (1.0, ci, 30))
+    monkeypatch.setattr(ev, "evaluate_regime_anomaly", lambda *a, **k: (False, None, False))
+    n = 3 if expected_reason == "defer_insufficient_oos_trades" else 30
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (1.0, ci, n))
+    result = ev.compute_winner_verdict(_winner(), _compute_args(), .10)
+    assert result["edge_status"] == expected_status
+    assert result["decisive_reason"] == expected_reason
+
+
+def test_regime_appeal_and_worker_paths_keep_explicit_metadata(monkeypatch):
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object(), "daily_regime": None})
+    monkeypatch.setattr(ev, "_split_oos_insample_full",
+                        lambda *a, **k: ([1.0] * 30, ["d"] * 30, [1.0] * 30, False, None, None))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (1.0, .1, 30))
+    monkeypatch.setattr(ev, "evaluate_regime_anomaly", lambda *a, **k: (True, "anomaly", False))
+    result = ev.compute_winner_verdict(_winner(), _compute_args(), .10)
+    assert result["decisive_reason"] == "defer_regime_anomalous"
+
+    rejected = _winner(edge_status="edge_rejected", edge_first_oos_n=30)
+    monkeypatch.setattr(ev, "evaluate_regime_anomaly", lambda *a, **k: (False, None, False))
+    result = ev.compute_winner_verdict(rejected, _compute_args(), .10)
+    assert result["attempt_kind"] == "appeal"
+    assert result["decisive_reason"] == "defer_appeal_not_ripe"
+    assert result["appeal_consumed"] is False
+
+    result = ev.compute_winner_verdict({**rejected, "edge_first_oos_n": 15}, _compute_args(), .10)
+    assert result["appeal_consumed"] is True
+    assert result["attempt_kind"] == "appeal"
+
+    worker = ev._compute_error_defer(_winner(), RuntimeError("worker"), _compute_args())
+    assert worker["decisive_reason"] == "defer_backtest_error"
+    assert worker["gate_config"]["min_oos_trades"] == 20
+    assert len(worker["scoring_fingerprint"]) == 64
