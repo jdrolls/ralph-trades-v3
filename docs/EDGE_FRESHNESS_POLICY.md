@@ -33,8 +33,8 @@ review below.
 ## Version and legacy rules
 
 The registered identity has three parts: the edge gate version, fill model
-version, and `scoring_fingerprint`; an optional effective configuration
-fingerprint can make CLI/configuration changes invalidating as well. A trailing `?` is explicitly inferred
+version, and `scoring_fingerprint`; the required effective configuration
+fingerprint makes CLI/configuration changes invalidating as well. A trailing `?` is explicitly inferred
 and is treated as unknown. Historical rows without these values remain
 `unknown_legacy`; a missing value is never reconstructed from a date or status.
 The existing `edge_scored_at` timestamp is authoritative for both passes and
@@ -42,6 +42,12 @@ rejections. `edge_validated_at` is only a compatibility fallback for old pass
 rows and cannot make a legacy row current when provenance is unknown. The
 stricter appeal gate version is accepted only as the registered
 `<edge_gate_version>-appeal` identity; no arbitrary suffix is stripped.
+
+`from_receipt` accepts only a complete governing verdict receipt and maps its
+`verdict_status`, `attempted_at`, `gate_version`, `fill_model`,
+`scoring_fingerprint`, and `effective_config_fingerprint` fields. A
+non-consuming deferred appeal receipt is rejected; it cannot refresh or
+replace the winner's governing verdict.
 
 `edge_rejected_final` is terminal and is retained regardless of age or version.
 It may only change through the existing one-shot appeal or a separately

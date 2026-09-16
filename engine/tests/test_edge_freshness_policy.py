@@ -5,11 +5,13 @@ from src.core.edge_freshness_policy import (
     Decision,
     FreshnessPolicy,
     evaluate_freshness,
+    from_receipt,
+    gate_config_fingerprint,
 )
 
 
 NOW = datetime(2026, 9, 15, tzinfo=timezone.utc)
-POLICY = FreshnessPolicy("edge/v3", "fill/v2", "semantic/abc")
+POLICY = FreshnessPolicy("edge/v3", "fill/v2", "semantic/abc", "config/1", appeal_gate_version="edge/v3-appeal")
 
 
 def row(**overrides):
@@ -19,6 +21,7 @@ def row(**overrides):
         "edge_gate_version": "edge/v3",
         "edge_fill_model": "fill/v2",
         "scoring_fingerprint": "semantic/abc",
+        "effective_config_fingerprint": "config/1",
     }
     value.update(overrides)
     return value
@@ -114,7 +117,9 @@ def test_policy_rejects_invalid_windows_and_versions():
     ]
     for args, kwargs in cases:
         try:
-            FreshnessPolicy("edge/v3", "fill/v2", *(args or ("semantic/abc",)), **kwargs)
+            base_kwargs = {"effective_config_fingerprint": "config/1"}
+            base_kwargs.update(kwargs)
+            FreshnessPolicy("edge/v3", "fill/v2", *(args or ("semantic/abc",)), **base_kwargs)
         except ValueError:
             pass
         else:
@@ -122,7 +127,7 @@ def test_policy_rejects_invalid_windows_and_versions():
 
 
 def test_effective_config_fingerprint_is_part_of_version_identity_when_registered():
-    policy = FreshnessPolicy("edge/v3", "fill/v2", "semantic/abc", effective_config_fingerprint="config/1")
+    policy = FreshnessPolicy("edge/v3", "fill/v2", "semantic/abc", "config/1")
     assert evaluate_freshness(row(effective_config_fingerprint="config/2"), ConsumerStage.RESEARCH_ADMISSION, policy, now=NOW).decision is Decision.RESCORE
     assert evaluate_freshness(row(effective_config_fingerprint="config/1"), ConsumerStage.RESEARCH_ADMISSION, policy, now=NOW).decision is Decision.CURRENT_EDGE_PREREQUISITE
 
@@ -132,3 +137,21 @@ def test_appeal_receipt_does_not_reset_stale_rejection_or_overturn_terminal():
     terminal = evaluate_freshness(row(edge_status="edge_rejected_final", edge_appeal_count=1), ConsumerStage.RECOMMENDATION, POLICY, now=NOW)
     assert stale.decision is Decision.RESCORE
     assert terminal.decision is Decision.RETAIN_REJECTION
+
+
+def test_receipt_adapter_maps_governing_verdict_and_rejects_deferred_appeal():
+    receipt = {"verdict_status": "edge_validated", "attempted_at": "2026-09-14T00:00:00Z", "gate_version": "edge/v3", "fill_model": "fill/v2", "scoring_fingerprint": "semantic/abc", "effective_config_fingerprint": "config/1"}
+    adapted = from_receipt(receipt)
+    assert evaluate_freshness(adapted, "recommendation", POLICY, now=NOW).decision is Decision.CURRENT_EDGE_PREREQUISITE
+    receipt["appeal_attempted"] = True
+    receipt["verdict_status"] = "deferred"
+    try:
+        from_receipt(receipt)
+    except ValueError as exc:
+        assert "non-consuming appeal" in str(exc)
+    else:
+        raise AssertionError("deferred appeal was accepted as governing verdict")
+
+
+def test_gate_config_fingerprint_is_canonical():
+    assert gate_config_fingerprint({"b": 2, "a": 1}) == gate_config_fingerprint({"a": 1, "b": 2})

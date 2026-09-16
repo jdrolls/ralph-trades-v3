@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import json
 from enum import Enum
 from typing import Mapping
 
@@ -39,7 +41,8 @@ class FreshnessPolicy:
     edge_gate_version: str
     fill_model_version: str
     semantic_code_version: str
-    effective_config_fingerprint: str | None = None
+    effective_config_fingerprint: str
+    appeal_gate_version: str | None = None
     research_max_age_days: int = 30
     recommendation_max_age_days: int = 7
     execution_max_age_days: int = 1
@@ -56,12 +59,16 @@ class FreshnessPolicy:
             raise ValueError("freshness windows must be non-negative integers")
         if not (self.execution_max_age_days <= self.recommendation_max_age_days <= self.research_max_age_days):
             raise ValueError("freshness windows must be monotonic execution <= recommendation <= research")
-        if self.effective_config_fingerprint is not None and (
-            not isinstance(self.effective_config_fingerprint, str)
-            or not self.effective_config_fingerprint.strip()
-            or self.effective_config_fingerprint.endswith("?")
-        ):
+        if (not isinstance(self.effective_config_fingerprint, str)
+                or not self.effective_config_fingerprint.strip()
+                or self.effective_config_fingerprint.endswith("?")):
             raise ValueError("effective_config_fingerprint must be concrete when supplied")
+        if self.appeal_gate_version is not None and (
+            not isinstance(self.appeal_gate_version, str)
+            or not self.appeal_gate_version.strip()
+            or self.appeal_gate_version.endswith("?")
+        ):
+            raise ValueError("appeal_gate_version must be concrete when supplied")
 
 
 @dataclass(frozen=True)
@@ -103,12 +110,11 @@ def _age_days(row: Mapping[str, object], now: datetime) -> float | None:
 def _version_state(row: Mapping[str, object], policy: FreshnessPolicy) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     values = {
-        "edge_gate_version": (policy.edge_gate_version, f"{policy.edge_gate_version}-appeal"),
+        "edge_gate_version": tuple(v for v in (policy.edge_gate_version, policy.appeal_gate_version) if v),
         "edge_fill_model": policy.fill_model_version,
         "semantic_code_version": policy.semantic_code_version,
     }
-    if policy.effective_config_fingerprint is not None:
-        values["effective_config_fingerprint"] = policy.effective_config_fingerprint
+    values["effective_config_fingerprint"] = policy.effective_config_fingerprint
     actual_code = row.get("scoring_fingerprint")
     for field, expected in values.items():
         actual = row.get(field) if field != "semantic_code_version" else actual_code
@@ -173,11 +179,28 @@ def evaluate_freshness(
 
 
 def from_receipt(receipt: Mapping[str, object]) -> dict[str, object]:
-    """Adapt the persisted receipt names without guessing legacy provenance."""
+    """Adapt one governing verdict receipt; deferred appeal attempts are not verdicts."""
+    required = ("verdict_status", "attempted_at", "gate_version", "fill_model",
+                "scoring_fingerprint", "effective_config_fingerprint")
+    missing = [key for key in required if not isinstance(receipt.get(key), str) or not receipt[key]]
+    if missing:
+        raise ValueError(f"incomplete governing verdict receipt: {', '.join(missing)}")
+    if receipt.get("appeal_attempted") is True and receipt.get("verdict_status") in {"discovered", "deferred"}:
+        raise ValueError("non-consuming appeal receipt cannot govern a winner")
     return {
-        **receipt,
-        "semantic_code_version": receipt.get("scoring_fingerprint"),
+        "edge_status": receipt["verdict_status"],
+        "edge_scored_at": receipt["attempted_at"],
+        "edge_gate_version": receipt["gate_version"],
+        "edge_fill_model": receipt["fill_model"],
+        "scoring_fingerprint": receipt["scoring_fingerprint"],
+        "effective_config_fingerprint": receipt["effective_config_fingerprint"],
     }
 
 
-__all__ = ["ConsumerStage", "Decision", "FreshnessPolicy", "FreshnessResult", "evaluate_freshness", "from_receipt"]
+def gate_config_fingerprint(config: Mapping[str, object]) -> str:
+    """Return a stable identity for effective scoring configuration."""
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+__all__ = ["ConsumerStage", "Decision", "FreshnessPolicy", "FreshnessResult", "evaluate_freshness", "from_receipt", "gate_config_fingerprint"]
