@@ -82,6 +82,8 @@ import os
 import argparse
 import math
 import random
+import hashlib
+import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -254,6 +256,114 @@ EDGE_GATE_VERSION = "edge_validate/2.1"
 # one constant without the other would split provenance across two gate generations, which is
 # harder to detect than never having bumped at all.
 EDGE_GATE_VERSION_APPEAL = f"{EDGE_GATE_VERSION}-appeal"
+
+# #1936: closed-set, machine-readable receipt vocabulary.  The human ``reason``
+# remains intact for operators; these values are the stable join keys.  Legacy
+# winners are deliberately not backfilled: absence of a receipt means unknown.
+EDGE_REASON_ENUM = (
+    "defer_discovery_boundary_missing", "defer_backtest_error", "defer_split_error", "defer_ci_error", "defer_regime_error",
+    "defer_bad_trade_mark", "defer_oos_metrics_missing", "defer_oos_metric_nonfinite",
+    "defer_insufficient_oos_trades", "defer_insample_expectancy_missing",
+    "defer_regime_anomalous", "defer_appeal_not_ripe", "reject_ci_includes_zero",
+    "reject_nonpositive_insample_expectancy", "reject_expectancy_below_floor",
+    "reject_appeal", "pass_edge_generalizes", "pass_appeal_overturned",
+    "rescore_deferred", "unknown",
+)
+EDGE_FAILED_CONDITION_ENUM = (
+    "oos_expectancy_missing", "oos_ci_low_missing", "oos_trade_count_missing",
+    "oos_metric_nonfinite", "insufficient_oos_trades", "ci_includes_zero",
+    "insample_expectancy_missing", "insample_expectancy_nonpositive",
+    "expectancy_below_floor", "regime_anomalous", "appeal_not_ripe",
+)
+EDGE_RECEIPT_SCHEMA_VERSION = "edge-verdict-receipt/1"
+
+
+def _receipt_fields(result, *, args=None, insample_expectancy=None,
+                    decisive_reason=None, failed_conditions=None):
+    """Attach #1936 structured reason fields without changing gate decisions.
+
+    Conditions are evaluated independently so the receipt explains all observed
+    failures even when the ordered gate stops at the first decisive one.
+    """
+    reason = str(result.get("reason") or "")
+    status = result.get("edge_status")
+    if decisive_reason is None:
+        if "NULL discovery_data_end" in reason:
+            decisive_reason = "defer_discovery_boundary_missing"
+        elif "backtest error" in reason or "compute exception" in reason:
+            decisive_reason = "defer_backtest_error"
+        elif "split error" in reason:
+            decisive_reason = "defer_split_error"
+        elif "non-finite Profit / NaT" in reason:
+            decisive_reason = "defer_bad_trade_mark"
+        elif "regime" in reason and "anomal" in reason:
+            decisive_reason = "defer_regime_anomalous"
+        elif "appeal not ripe" in reason or "appeal deferred" in reason:
+            decisive_reason = "defer_appeal_not_ripe"
+        elif "metrics uncomputable" in reason:
+            decisive_reason = "defer_oos_metrics_missing"
+        elif "non-finite OOS" in reason:
+            decisive_reason = "defer_oos_metric_nonfinite"
+        elif "OOS trades <" in reason:
+            decisive_reason = "defer_insufficient_oos_trades"
+        elif "discovery-time (in-sample) expectancy uncomputable" in reason:
+            decisive_reason = "defer_insample_expectancy_missing"
+        elif "CI includes zero" in reason:
+            decisive_reason = "reject_ci_includes_zero"
+        elif "non-positive discovery-time" in reason:
+            decisive_reason = "reject_nonpositive_insample_expectancy"
+        elif "appeal PASSED" in reason:
+            decisive_reason = "pass_appeal_overturned"
+        elif "appeal FAILED" in reason:
+            decisive_reason = "reject_appeal"
+        elif "OOS expectancy" in reason and "floor" in reason:
+            decisive_reason = "reject_expectancy_below_floor"
+        elif status == "edge_validated":
+            decisive_reason = "pass_edge_generalizes"
+        elif status in ("edge_rejected", EDGE_REJECTED_FINAL):
+            decisive_reason = "reject_appeal" if result.get("is_appeal") else "reject_ci_includes_zero"
+        elif status == "discovered":
+            decisive_reason = "rescore_deferred"
+        else:
+            decisive_reason = "unknown"
+
+    if failed_conditions is None:
+        failed_conditions = []
+        oos_exp, ci, n = result.get("oos_expectancy"), result.get("oos_ci_low"), result.get("oos_trade_count")
+        if oos_exp is None: failed_conditions.append("oos_expectancy_missing")
+        if ci is None: failed_conditions.append("oos_ci_low_missing")
+        if n is None: failed_conditions.append("oos_trade_count_missing")
+        if any(v is not None and (not isinstance(v, (int, float)) or not math.isfinite(float(v)))
+               for v in (oos_exp, ci)):
+            failed_conditions.append("oos_metric_nonfinite")
+        if n is not None and args is not None and n < max(HARD_MIN_OOS_TRADES, int(args.min_oos_trades)):
+            failed_conditions.append("insufficient_oos_trades")
+        if ci is not None and isinstance(ci, (int, float)) and math.isfinite(float(ci)) and ci <= 0:
+            failed_conditions.append("ci_includes_zero")
+        ins = insample_expectancy
+        if ins is None and "discovery-time" in reason:
+            failed_conditions.append("insample_expectancy_missing")
+        if ins is not None and isinstance(ins, (int, float)) and math.isfinite(float(ins)):
+            if ins <= 0: failed_conditions.append("insample_expectancy_nonpositive")
+            if oos_exp is not None and args is not None and oos_exp < args.expectancy_bound_frac * ins:
+                failed_conditions.append("expectancy_below_floor")
+        if "regime" in reason and "anomal" in reason:
+            failed_conditions.append("regime_anomalous")
+        if "appeal not ripe" in reason or "appeal deferred" in reason:
+            failed_conditions.append("appeal_not_ripe")
+    # Stable de-duplication prevents a condition being counted twice by consumers.
+    result["decisive_reason"] = decisive_reason if decisive_reason in EDGE_REASON_ENUM else "unknown"
+    result["failed_conditions"] = list(dict.fromkeys(c for c in failed_conditions if c in EDGE_FAILED_CONDITION_ENUM))
+    result["attempt_kind"] = "appeal" if result.get("is_appeal") else ("rescore" if result.get("is_rescore") else "validation")
+    if "scoring_fingerprint" not in result:
+        identity = {"schema": EDGE_RECEIPT_SCHEMA_VERSION,
+                    **(result.get("scoring_identity") or {}),
+                    **{k: result.get(k) for k in ("strategy_type", "instrument",
+                                                   "edge_gate_version", "edge_fill_model", "attempt_kind")}}
+        result["scoring_fingerprint"] = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, default=str, separators=(",", ":")).encode()
+        ).hexdigest()
+    return result
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -466,6 +576,55 @@ def compute_expectancy_ci(
     return (mean, _percentile_low(boot_list, confidence, n_boot), n)
 
 
+def decide_edge_verdict_receipt(
+    oos_expectancy, oos_ci_low, oos_n, insample_expectancy,
+    min_oos_trades, expectancy_bound_frac,
+):
+    """Return ``(status, human_reason, decisive_reason, failed_conditions)``."""
+    failed = []
+    effective_min = max(HARD_MIN_OOS_TRADES, int(min_oos_trades))
+    missing = [name for value, name in ((oos_expectancy, "oos_expectancy_missing"),
+                                        (oos_ci_low, "oos_ci_low_missing"),
+                                        (oos_n, "oos_trade_count_missing")) if value is None]
+    failed.extend(missing)
+    nonfinite = any(value is not None and (not isinstance(value, (int, float)) or not math.isfinite(float(value)))
+                    for value in (oos_expectancy, oos_ci_low))
+    if nonfinite: failed.append("oos_metric_nonfinite")
+    if oos_n is not None and oos_n < effective_min: failed.append("insufficient_oos_trades")
+    ci_bad = isinstance(oos_ci_low, (int, float)) and math.isfinite(float(oos_ci_low)) and oos_ci_low <= 0
+    if ci_bad: failed.append("ci_includes_zero")
+    ins_missing = insample_expectancy is None or (
+        isinstance(insample_expectancy, (int, float)) and not math.isfinite(float(insample_expectancy)))
+    if ins_missing: failed.append("insample_expectancy_missing")
+    ins_nonpositive = not ins_missing and insample_expectancy <= 0
+    if ins_nonpositive: failed.append("insample_expectancy_nonpositive")
+    retention_bad = (not ins_missing and not ins_nonpositive and
+                     isinstance(oos_expectancy, (int, float)) and math.isfinite(float(oos_expectancy)) and
+                     oos_expectancy < expectancy_bound_frac * insample_expectancy)
+    if retention_bad: failed.append("expectancy_below_floor")
+    if missing:
+        decisive, human = "defer_oos_metrics_missing", "defer: OOS metrics uncomputable (missing/NaN mark) — fail-safe, never pass"
+        if nonfinite: decisive, human = "defer_oos_metric_nonfinite", "defer: non-finite OOS metric — fail-safe, never pass"
+    elif nonfinite:
+        decisive, human = "defer_oos_metric_nonfinite", "defer: non-finite OOS metric — fail-safe, never pass"
+    elif oos_n < effective_min:
+        decisive, human = "defer_insufficient_oos_trades", f"defer: {oos_n} OOS trades < min {effective_min}"
+    elif ci_bad:
+        decisive, human = "reject_ci_includes_zero", f"reject: OOS expectancy CI includes zero (ci_low={oos_ci_low:.4f} <= 0)"
+    elif ins_missing:
+        decisive, human = "defer_insample_expectancy_missing", "defer: discovery-time (in-sample) expectancy uncomputable — fail-safe, never pass"
+    elif ins_nonpositive:
+        decisive, human = "reject_nonpositive_insample_expectancy", f"reject: non-positive discovery-time expectancy ({insample_expectancy:.4f}) — overfit signature"
+    elif retention_bad:
+        floor = expectancy_bound_frac * insample_expectancy
+        decisive, human = "reject_expectancy_below_floor", f"reject: OOS expectancy {oos_expectancy:.4f} < {expectancy_bound_frac:.2f}×discovery {insample_expectancy:.4f} (floor {floor:.4f})"
+    else:
+        decisive, human = "pass_edge_generalizes", f"validated: ci_low={oos_ci_low:.4f}>0, n={oos_n}, oos_exp={oos_expectancy:.4f}"
+    return ("edge_validated" if decisive == "pass_edge_generalizes" else
+            "edge_rejected" if decisive.startswith("reject_") else "discovered", human, decisive,
+            list(dict.fromkeys(failed)))
+
+
 def decide_edge_verdict(
     oos_expectancy: Optional[float],
     oos_ci_low: Optional[float],
@@ -485,41 +644,10 @@ def decide_edge_verdict(
       5. within-bound— OOS expectancy ≥ frac × discovery expectancy → else 'edge_rejected'.
       6. pass        → 'edge_validated'.
     """
-    effective_min = max(HARD_MIN_OOS_TRADES, int(min_oos_trades))
-
-    # 1. Fail-safe: uncomputable mark → DEFER, never pass.
-    if oos_expectancy is None or oos_ci_low is None or oos_n is None:
-        return ("discovered", "defer: OOS metrics uncomputable (missing/NaN mark) — fail-safe, never pass")
-    if not (math.isfinite(oos_expectancy) and math.isfinite(oos_ci_low)):
-        return ("discovered", "defer: non-finite OOS metric — fail-safe, never pass")
-
-    # 2. Sub-N → DEFER (stay discovered; NOT rejected — more data may arrive).
-    if oos_n < effective_min:
-        return ("discovered", f"defer: {oos_n} OOS trades < min {effective_min}")
-
-    # 3. CI must exclude zero (lower bound strictly positive).
-    if oos_ci_low <= 0:
-        return ("edge_rejected", f"reject: OOS expectancy CI includes zero (ci_low={oos_ci_low:.4f} <= 0)")
-
-    # 4. Discovery-time baseline. An uncomputable baseline can't anchor the bound → DEFER.
-    #    A non-positive baseline (lost/break-even money in-sample) but positive OOS is the
-    #    signature of overfit-to-OOS / a data artifact, NOT generalization → REJECT.
-    if insample_expectancy is None or not math.isfinite(insample_expectancy):
-        return ("discovered", "defer: discovery-time (in-sample) expectancy uncomputable — fail-safe, never pass")
-    if insample_expectancy <= 0:
-        return ("edge_rejected",
-                f"reject: non-positive discovery-time expectancy ({insample_expectancy:.4f}) — overfit signature")
-
-    # 5. Within a bound of the (positive) discovery-time expectancy.
-    floor = expectancy_bound_frac * insample_expectancy
-    if oos_expectancy < floor:
-        return ("edge_rejected",
-                f"reject: OOS expectancy {oos_expectancy:.4f} < "
-                f"{expectancy_bound_frac:.2f}×discovery {insample_expectancy:.4f} (floor {floor:.4f})")
-
-    # 6. Edge generalizes.
-    return ("edge_validated",
-            f"validated: ci_low={oos_ci_low:.4f}>0, n={oos_n}, oos_exp={oos_expectancy:.4f}")
+    status, human, _decisive, _failed = decide_edge_verdict_receipt(
+        oos_expectancy, oos_ci_low, oos_n, insample_expectancy,
+        min_oos_trades, expectancy_bound_frac)
+    return status, human
 
 
 def _percentile_rank(sample, x: float) -> Optional[float]:
@@ -1398,20 +1526,32 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         "edge_fill_model": edge_fill_model_tag(conservative_tp_fill),
         "edge_oos_start": None,
         "edge_oos_end": None,
+        # #1936: capture effective inputs, never infer them from a later config.
+        "gate_config": {
+            "min_oos_trades": int(args.min_oos_trades),
+            "ci_confidence": float(getattr(args, "ci_confidence", DEFAULT_CI_CONFIDENCE)),
+            "ci_bootstrap": int(args.ci_bootstrap),
+            "expectancy_bound_frac": float(args.expectancy_bound_frac),
+            "ci_seed": int(args.ci_seed),
+        },
+        "data_context": {"discovery_data_end": str(boundary) if boundary is not None else None},
+        "scoring_identity": {"parameters": params, "discovery_data_end": str(boundary) if boundary is not None else None},
     }
 
-    def _defer(reason, n=0, error=None, is_error=True):
+    def _defer(reason, n=0, error=None, is_error=True, decisive_reason="unknown", failed_conditions=None):
         # An appeal that cannot be computed must NOT fall back to 'discovered' —
         # that would launder a rejection into the un-gated pool. It stays rejected
         # with its appeal unspent.
         result.update(edge_status="edge_rejected" if is_appeal else "discovered",
                       oos_trade_count=n, reason=reason,
                       error=error, is_error_defer=is_error)
-        return result
+        return _receipt_fields(result, args=args, decisive_reason=decisive_reason,
+                               failed_conditions=failed_conditions or [])
 
     # Fail-safe: no discovery boundary → cannot define OOS → DEFER (never pass).
     if boundary is None:
-        return _defer("defer: NULL discovery_data_end — cannot define OOS boundary")
+        return _defer("defer: NULL discovery_data_end — cannot define OOS boundary",
+                      decisive_reason="defer_discovery_boundary_missing")
 
     # #1472: regime features ride the SAME backtest call the verdict is computed from, so
     # the regime window and the trade window are the same period by construction.
@@ -1420,21 +1560,22 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     bt = run_full_backtest(stype, instrument, params, slippage_eta, conservative_tp_fill,
                            with_regime_features=True)
     if "error" in bt:
-        return _defer(f"defer: {bt['error']}", error=bt["error"])
+        return _defer(f"defer: {bt['error']}", error=bt["error"], decisive_reason="defer_backtest_error")
 
     try:
         oos_profits, oos_days, insample_profits, bad_mark, oos_start, oos_end = _split_oos_insample_full(
             bt["trades_df"], boundary
         )
     except Exception as e:
-        return _defer(f"defer: split error: {e}", error=str(e))
+        return _defer(f"defer: split error: {e}", error=str(e), decisive_reason="defer_split_error")
 
     if bad_mark:
         # Window deliberately left None: a NaT entry or non-finite mark means the trade set
         # could not be trusted or placed relative to the boundary, so its span is not a window
         # this verdict can claim to have been computed over.
         return _defer("defer: non-finite Profit / NaT EntryTime (in-sample or OOS) — fail-safe, never pass",
-                      n=len(oos_profits))
+                      n=len(oos_profits), decisive_reason="defer_bad_trade_mark",
+                      failed_conditions=["oos_metric_nonfinite"])
 
     result.update(edge_oos_start=oos_start, edge_oos_end=oos_end)
 
@@ -1453,11 +1594,12 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
             seed=args.ci_seed, days=ci_days,
         )
     except Exception as e:
-        return _defer(f"defer: CI error: {e}", n=len(oos_profits), error=str(e))
+        return _defer(f"defer: CI error: {e}", n=len(oos_profits), error=str(e),
+                      decisive_reason="defer_ci_error")
 
     insample_exp = (sum(insample_profits) / len(insample_profits)) if insample_profits else None
 
-    status, reason = decide_edge_verdict(
+    status, reason, decisive_reason, failed_conditions = decide_edge_verdict_receipt(
         oos_exp, oos_ci_low, oos_n, insample_exp, args.min_oos_trades, args.expectancy_bound_frac
     )
 
@@ -1496,7 +1638,9 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
                           reason=regime_reason,
                           oos_expectancy=oos_exp, oos_ci_low=oos_ci_low,
                           oos_trade_count=oos_n, is_error_defer=regime_is_error)
-            return result
+            return _receipt_fields(result, args=args, insample_expectancy=insample_exp,
+                                   decisive_reason="defer_regime_error" if regime_is_error else "defer_regime_anomalous",
+                                   failed_conditions=["regime_anomalous"])
 
     if is_appeal:
         first_n = winner.get("edge_first_oos_n")
@@ -1518,7 +1662,8 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     # is a benign data condition, NOT a systemic error.
     result.update(edge_status=status, reason=reason, oos_expectancy=oos_exp,
                   oos_ci_low=oos_ci_low, oos_trade_count=oos_n, is_error_defer=False)
-    return result
+    return _receipt_fields(result, args=args, insample_expectancy=insample_exp,
+                           decisive_reason=decisive_reason, failed_conditions=failed_conditions)
 
 
 def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
@@ -1581,10 +1726,56 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:  # noqa: C901
             f"edge_validate: verdict for winner {r.get('winner_id')} carries a re-score batch "
             "tag without is_rescore — refusing to route a normal verdict through #1474 provenance."
         )
+    if not dry_run and db is not None:
+        required_receipt = ("decisive_reason", "failed_conditions", "attempt_kind",
+                            "scoring_fingerprint", "gate_config", "data_context")
+        missing_receipt = [key for key in required_receipt if key not in r]
+        if missing_receipt:
+            raise RuntimeError(
+                f"edge_validate: verdict for winner {r.get('winner_id')} is missing structured receipt fields: {missing_receipt}"
+            )
+        _insert_reason_receipt(db, r)
     if r["is_appeal"] and not r.get("appeal_consumed"):
         return False
     _persist_result(db, r, dry_run=dry_run)
     return not dry_run
+
+
+def _insert_reason_receipt(db, r: dict) -> None:
+    """Append one immutable #1936 receipt in the caller's transaction.
+
+    It is intentionally inserted before the winner UPDATE.  A SAVEPOINT around
+    ``persist_result`` therefore rolls both back together if the guarded winner
+    write fails, while a non-consuming appeal still records its scoring attempt.
+    """
+    from sqlalchemy import text  # type: ignore
+    sql = """
+        INSERT INTO edge_verdict_receipts
+          (winner_id, attempt_kind, verdict_status, decisive_reason,
+           failed_conditions, human_reason, gate_version, fill_model,
+           scoring_fingerprint, gate_config, data_context, oos_expectancy,
+           oos_ci_low, oos_trade_count, is_error_defer, prior_verdict,
+           rescore_batch, appeal_consumed)
+        VALUES
+          (:wid, :kind, :status, :decisive, :failed, :human,
+           :gv, :fm, :fingerprint, CAST(:config AS jsonb), CAST(:context AS jsonb),
+           :exp, :ci, :n, :error_defer, :prior, :rescore_batch, :appeal_consumed)
+    """
+    params = {
+        "wid": r["winner_id"], "kind": r.get("attempt_kind", "validation"),
+        "status": r.get("edge_status"), "decisive": r.get("decisive_reason", "unknown"),
+        "failed": r.get("failed_conditions", []), "human": r.get("reason"),
+        "gv": r.get("edge_gate_version"), "fm": r.get("edge_fill_model"),
+        "fingerprint": r.get("scoring_fingerprint"),
+        "config": json.dumps(r.get("gate_config") or {}, sort_keys=True),
+        "context": json.dumps(r.get("data_context") or {}, sort_keys=True),
+        "exp": r.get("oos_expectancy"), "ci": r.get("oos_ci_low"),
+        "n": r.get("oos_trade_count"), "error_defer": bool(r.get("is_error_defer")),
+        "prior": r.get("prior_verdict"),
+        "rescore_batch": r.get("rescore_batch"),
+        "appeal_consumed": bool(r.get("appeal_consumed")),
+    }
+    db.execute(text(sql), params)
 
 
 def _persist_result(db, r: dict, dry_run: bool):
@@ -2383,7 +2574,7 @@ def _compute_error_defer(winner: dict, error, args) -> dict:
     # oos_trade_count that the ripeness test falls back on. A compute crash must never
     # be a promotion path.
     is_appeal = winner.get("edge_status") == "edge_rejected"
-    return {
+    result = {
         "winner_id": wid,
         "strategy_type": winner.get("strategy_type_id"),
         "instrument": winner.get("instrument_id"),
@@ -2408,7 +2599,18 @@ def _compute_error_defer(winner: dict, error, args) -> dict:
             not bool(getattr(args, "tp_optimistic_fill", False))),
         "edge_oos_start": None,
         "edge_oos_end": None,
+        "gate_config": {
+            "min_oos_trades": int(args.min_oos_trades),
+            "ci_confidence": float(getattr(args, "ci_confidence", DEFAULT_CI_CONFIDENCE)),
+            "ci_bootstrap": int(args.ci_bootstrap),
+            "expectancy_bound_frac": float(args.expectancy_bound_frac),
+            "ci_seed": int(args.ci_seed),
+        },
+        "data_context": {},
+        "scoring_identity": {"parameters": winner.get("parameters") or {},
+                              "discovery_data_end": str(winner.get("discovery_data_end"))},
     }
+    return _receipt_fields(result, args=args, decisive_reason="defer_backtest_error")
 
 
 def preload_bars(winners: list[dict]) -> None:
