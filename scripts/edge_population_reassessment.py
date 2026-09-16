@@ -136,10 +136,22 @@ def cache_receipt():
             "signature_hash": digest([(e["key"], e["signature"]) for e in entries])}
 
 
+def source_signature_receipt():
+    """Cheap disk identity probe used between chunks (never hashes frame contents)."""
+    from src.data.loader import DataLoader, source_signature
+    loader = DataLoader()
+    frames = getattr(DataLoader, "_global_cache", {})
+    if not frames:
+        raise RuntimeError("bar preload produced an empty DataLoader cache")
+    signatures = [(str(key), jsonable(source_signature(loader._matching_source_paths(str(key)))))
+                  for key in sorted(frames, key=str)]
+    return {"signature_hash": digest(signatures), "symbols": [key for key, _ in signatures]}
+
+
 def assert_cache_unchanged(expected, rows):
-    current = cache_receipt()
+    current = source_signature_receipt()
     required = {str(r["instrument_id"]).split(".")[0].upper() for r in rows}
-    present = {e["key"].split(".")[0].upper() for e in current["frames"]}
+    present = {str(key).split(".")[0].upper() for key in current["symbols"]}
     if not required.issubset(present):
         raise RuntimeError(f"preloaded cache missing selected symbols: {sorted(required - present)}")
     if current["signature_hash"] != expected["signature_hash"]:

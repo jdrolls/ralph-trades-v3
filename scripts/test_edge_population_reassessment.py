@@ -46,7 +46,7 @@ def test_cache_guard_rejects_missing_and_changed_symbols(monkeypatch):
     namespace = {"hashlib": hashlib, "json": json, "math": __import__("math")}
     tree = ast.parse(SOURCE.read_text())
     keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and
-            n.name in {"digest", "jsonable", "cache_receipt", "assert_cache_unchanged"}]
+            n.name in {"digest", "jsonable", "cache_receipt", "source_signature_receipt", "assert_cache_unchanged"}]
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(SOURCE), "exec"), namespace)
     class Loader:
         class Frame:
