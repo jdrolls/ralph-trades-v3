@@ -294,7 +294,11 @@ def _receipt_fields(result, *, args=None, insample_expectancy=None,
     result["decisive_reason"] = decisive_reason
     result["failed_conditions"] = list(dict.fromkeys(failed_conditions))
     result["insample_expectancy"] = insample_expectancy
-    result["attempt_kind"] = "appeal" if result.get("is_appeal") else ("rescore" if result.get("is_rescore") else "validation")
+    result.setdefault("data_context", {}).update({
+        key: str(result[key]) if result.get(key) is not None else None
+        for key in ("edge_oos_start", "edge_oos_end")
+    })
+    result["attempt_kind"] = "appeal" if result.get("is_appeal") else ("rescore" if result.get("is_rescore") or result.get("prior_verdict") == "edge_validated" else "validation")
     result["scoring_fingerprint"] = _scoring_source_fingerprint()
     return result
 

@@ -66,6 +66,7 @@ def pg():
         try:
             with conn.cursor() as cur:
                 cur.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+                cur.execute("CREATE ROLE ralph NOLOGIN")
                 cur.execute("""
                     CREATE TABLE winners (
                       id uuid PRIMARY KEY, edge_status text NOT NULL,
@@ -145,7 +146,11 @@ def test_receipts_migration_and_persistence_contract(pg):
         # separate session because the migration owns its transaction).
         assert db.execute(text("SELECT count(*) FROM edge_verdict_receipts")).scalar_one() == 0
 
+        # Exercise the actual restricted runtime role, not just the migration owner.
+        db.execute(text("GRANT SELECT, UPDATE ON winners TO ralph"))
+        db.execute(text("SET LOCAL ROLE ralph"))
         ev.persist_result(db, base, dry_run=False)
+        db.execute(text("RESET ROLE"))
         assert db.execute(text("SELECT count(*) FROM edge_verdict_receipts WHERE winner_id=:id"), {"id": winner}).scalar_one() == 1
 
         # Closed enum and independent-condition uniqueness are database contracts.
@@ -198,6 +203,8 @@ def test_receipts_migration_and_persistence_contract(pg):
         # Receipt rows are immutable and append-only.
         _assert_rejected(db, "UPDATE edge_verdict_receipts SET human_reason='tampered' WHERE winner_id=:id", {"id": winner})
         _assert_rejected(db, "DELETE FROM edge_verdict_receipts WHERE winner_id=:id", {"id": winner})
+
+        _assert_rejected(db, "TRUNCATE edge_verdict_receipts", {})
 
         # A winner UPDATE failure must roll back its receipt insert atomically.
         db.execute(text("CREATE OR REPLACE FUNCTION fail_winner_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic winner update failure'; END $$"))

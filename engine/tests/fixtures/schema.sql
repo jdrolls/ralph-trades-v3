@@ -10038,6 +10038,17 @@ CREATE TRIGGER edge_verdict_receipts_immutable
     BEFORE UPDATE OR DELETE ON edge_verdict_receipts
     FOR EACH ROW EXECUTE FUNCTION prevent_edge_verdict_receipt_mutation();
 
+-- Production runtime cannot CREATE in public. Apply as the migration owner;
+-- runtime needs only append/read rights, including after restrictive defaults.
+GRANT SELECT, INSERT ON edge_verdict_receipts TO ralph;
+GRANT USAGE, SELECT ON SEQUENCE edge_verdict_receipts_id_seq TO ralph;
+REVOKE UPDATE, DELETE, TRUNCATE ON edge_verdict_receipts FROM ralph;
+
+DROP TRIGGER IF EXISTS edge_verdict_receipts_no_truncate ON edge_verdict_receipts;
+CREATE TRIGGER edge_verdict_receipts_no_truncate
+    BEFORE TRUNCATE ON edge_verdict_receipts
+    FOR EACH STATEMENT EXECUTE FUNCTION prevent_edge_verdict_receipt_mutation();
+
 COMMENT ON TABLE edge_verdict_receipts IS
     'Issue #1936: one structured receipt per edge score attempt; absent legacy receipts mean unknown, never inferred.';
 

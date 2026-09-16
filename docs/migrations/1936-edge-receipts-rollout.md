@@ -14,9 +14,9 @@ winner update fails. A deferred appeal must retain the governing rejection and
 its unspent appeal while recording the new attempt separately.
 
 Require independent complete-diff and dedicated security review. Deploy only
-merged git content. Apply the migration on the live database as the `ralph` role
-before the discovery validator next executes; the runtime role must own or have
-INSERT/SELECT access to the table and access to its sequence. Verify both hosts
+merged git content. Apply the migration on the live database as the migration owner (`postgres`)
+before the discovery validator next executes; the migration grants the runtime `ralph` role
+INSERT/SELECT on the table and sequence usage, withholding mutation rights. Verify both hosts
 are tracked-clean at the merged revision.
 
 The bounded production canary is one existing non-archived `discovered` winner

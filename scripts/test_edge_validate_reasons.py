@@ -197,3 +197,11 @@ def test_fingerprint_changes_with_strategy_and_lock_but_not_docs(tmp_path, monke
             fingerprint()
     finally:
         ev._scoring_source_fingerprint.cache_clear()
+
+
+def test_weekly_revalidation_is_labeled_rescore_and_retains_oos_window():
+    result = {"is_appeal": False, "is_rescore": False, "prior_verdict": "edge_validated",
+              "edge_oos_start": "2026-09-01", "edge_oos_end": "2026-09-10", "data_context": {}}
+    ev._receipt_fields(result, decisive_reason="pass_edge_generalizes", failed_conditions=[])
+    assert result["attempt_kind"] == "rescore"
+    assert result["data_context"]["edge_oos_end"] == "2026-09-10"
