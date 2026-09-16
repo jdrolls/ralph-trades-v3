@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build an attended, immutable fee-independent discovery publication.
 
-This command only maps a reviewed ``discovery_capture/v1`` JSON artifact to a
+This command only maps a reviewed ``discovery-capture/v2`` JSON artifact to a
 publication JSON artifact. It never opens a database connection or writes
 production tables. Historical edge and calibration fields are retained as
 diagnostics while the published ranking uses current replay profitability.
@@ -22,7 +22,7 @@ from datetime import date
 
 CONTRACT = "discovery-evidence/v1"
 POLICY = "account-fit-profitability/v1"
-CAPTURE = "discovery-capture/v1"
+CAPTURE = "discovery-capture/v2"
 DIAGNOSTIC_THRESHOLDS = {"min_recent_trades": 10, "max_source_age_days": 7,
                          "max_failure_probability": 0.5, "max_drawdown": 1000,
                          "min_blocks": 1}
@@ -142,7 +142,12 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
     strength = (proxy_score(recent_net, recent_drawdown, recent_trades)
                 if recent_net is not None and recent_drawdown is not None and recent_trades is not None
                 else None)
-    return {"candidate_id": winner_id, "winner_id": winner_id, "winner_name": raw.get("winner_name"),
+    product = required_mapping(raw.get("product"), f"candidate {winner_id} product")
+    required_product_fields = ("firm", "product", "plan", "account_size", "platform", "drawdown_type", "rule_version")
+    if any(product.get(field) in (None, "") for field in required_product_fields):
+        raise ValueError(f"candidate {winner_id} has incomplete product identity")
+    candidate_id = ":".join((winner_id, str(product["firm"]), str(product["account_size"]), str(product["plan"])))
+    return {"candidate_id": candidate_id, "winner_id": winner_id, "winner_name": raw.get("winner_name"),
         "strategy": strategy, "diversity_key": f"{strategy['type']}:{strategy['instrument']}:{strategy['session']}",
         "objective": {"name": "eval_pass_probability", "value": pass_probability, "positive": qualifies, "source": "corrected_account_replay"},
         "research": {"recommendation_eligible": qualifies, "status": "rankable",
@@ -160,8 +165,10 @@ def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: b
                 "blocks": quality.get("nonoverlapping_block_count") if has_forward else None, "deadlines": deadlines if has_forward else [],
                 "probability_definition": "lower_bound=passed_count/total_starts; upper_bound adds right-censored starts"},
             "provenance": {"dataset": raw.get("source"), "execution_contract": raw.get("execution_contract"),
-                "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"), "post_discovery": post_discovery, "historical_quality": historical_quality}},
-        "product": {"status": "modeled_scenario", "goal": "evaluation", "firm": "apex", "product": "evaluation", "plan": "50k-trailing-intraday", "account_size": 50000, "platform": "tradovate", "drawdown_type": "intraday", "rule_version": raw.get("rule_version")},
+                "historical_run_provenance_available": raw.get("historical_run_provenance_available"), "candidate_availability": raw.get("candidate_availability"),
+                "instrument_availability": raw.get("instrument_availability"),
+                "post_discovery": post_discovery, "historical_quality": historical_quality}},
+        "product": product,
         "execution": {"status": "research_only", "certificate_status": None, "certificate_id": None},
         "economic": {"status": "unknown", "costs": None}, "legacy_selection": raw.get("legacy_selection"),
         "reasons": diagnostic_reasons or ["current_profitability_available"],
@@ -185,7 +192,7 @@ def _diagnostic_thresholds(thresholds: dict, report: dict | None) -> tuple[dict,
 
 def build_publication(capture: dict, thresholds: dict, validation_report: dict | None = None) -> dict:
     if capture.get("contract_version") != CAPTURE:
-        raise ValueError("input is not discovery-capture/v1")
+        raise ValueError("input is not discovery-capture/v2")
     candidates = capture.get("candidates")
     excluded = capture.get("excluded")
     if not isinstance(candidates, list) or not isinstance(excluded, list):
@@ -208,9 +215,64 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
     if digest(unsigned_capture) != artifact_hash:
         raise ValueError("capture artifact_hash does not match content")
     effective_thresholds, report_hash = _diagnostic_thresholds(thresholds, validation_report)
+    product_catalog = capture.get("product_catalog")
+    if not isinstance(product_catalog, list) or not product_catalog:
+        raise ValueError("capture product_catalog is required")
+    catalog_by_identity = {}
+    for entry in product_catalog:
+        product = required_mapping(entry, "product catalog entry")
+        identity = (product.get("firm"), product.get("account_size"), product.get("plan"))
+        if any(value in (None, "") for value in identity) or identity in catalog_by_identity:
+            raise ValueError("product catalog identity is incomplete or duplicated")
+        catalog_by_identity[identity] = product
     items = []
+    scenario_exclusions = []
     for item in candidates:
-        items.append(map_candidate(required_mapping(item, "candidate"), captured_at, thresholds=effective_thresholds))
+        candidate = required_mapping(item, "candidate")
+        scenarios = candidate.get("scenarios")
+        if not isinstance(scenarios, list) or not scenarios:
+            raise ValueError(f"candidate {candidate.get('winner_id')} scenarios are required")
+        represented_identities = set()
+        for scenario in scenarios:
+            scenario = required_mapping(scenario, "candidate scenario")
+            scenario_product = required_mapping(scenario.get("product"), "candidate scenario product")
+            identity = (scenario_product.get("firm"), scenario_product.get("account_size"), scenario_product.get("plan"))
+            if scenario_product != catalog_by_identity.get(identity):
+                raise ValueError(f"candidate scenario product is not in the capture catalog: {identity}")
+            if identity in represented_identities:
+                raise ValueError(f"duplicate candidate product scenario: {identity}")
+            represented_identities.add(identity)
+            items.append(map_candidate(
+                {**candidate, **scenario}, captured_at, thresholds=effective_thresholds,
+            ))
+        for exclusion in candidate.get("scenario_exclusions", []):
+            exclusion = required_mapping(exclusion, "scenario exclusion")
+            exclusion_product = required_mapping(exclusion.get("product"), "scenario exclusion product")
+            identity = (exclusion_product.get("firm"), exclusion_product.get("account_size"), exclusion_product.get("plan"))
+            if exclusion_product != catalog_by_identity.get(identity):
+                raise ValueError(f"scenario exclusion product is not in the capture catalog: {identity}")
+            if identity in represented_identities:
+                raise ValueError(f"duplicate candidate product outcome: {identity}")
+            represented_identities.add(identity)
+            scenario_exclusions.append({"winner_id": candidate.get("winner_id"), **exclusion})
+        if represented_identities != set(catalog_by_identity):
+            raise ValueError(
+                f"candidate {candidate.get('winner_id')} does not reconcile every catalog product"
+            )
+    product_availability = []
+    for identity, product in catalog_by_identity.items():
+        count = sum(item["product"] == product for item in items)
+        exclusions_for_product = [entry for entry in scenario_exclusions
+            if (entry.get("product") or {}).get("firm") == identity[0]
+            and (entry.get("product") or {}).get("account_size") == identity[1]
+            and (entry.get("product") or {}).get("plan") == identity[2]]
+        product_availability.append({
+            "product": product,
+            "status": "available" if count else "unavailable",
+            "candidate_count": count,
+            "exclusion_count": len(exclusions_for_product),
+            "reasons": sorted({str(entry.get("reason")) for entry in exclusions_for_product if entry.get("reason")}),
+        })
     publication = {"contract_version": CONTRACT, "as_of": captured_at,
         "source": {"snapshot_id": "discovery-capture:" + artifact_hash,
             "snapshot_hash": artifact_hash, "inventory_hash": inventory_hash, "revision": source_revision,
@@ -221,8 +283,16 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
             "thresholds": effective_thresholds, "validation_report_hash": report_hash, "threshold_semantics": "diagnostic_only",
             "shortlist_style": "account_objective", "alternative_objectives": [],
             "perspectives": []},
-        "population": {"candidate_count": len(items), "inventory_count": inventory_count,
-            "excluded_count": len(excluded), "exclusions": excluded}, "items": items}
+        "population": {"candidate_count": len(items),
+            "winner_inventory_count": inventory_count,
+            "published_winner_count": len(candidates),
+            "winner_excluded_count": len(excluded),
+            "winner_exclusions": excluded,
+            "scenario_excluded_count": len(scenario_exclusions),
+            "scenario_exclusions": scenario_exclusions,
+            "product_availability": product_availability,
+            "published_firms": sorted({item["product"]["firm"] for item in items})},
+        "items": items}
     publication["publication_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, "ralph:discovery:" + digest(publication)))
     return publication
 

@@ -162,7 +162,7 @@ def test_cash_contract_requires_identity_and_serializes_without_guessing():
     assert restored["cash_lifecycle"]["payout"]["denied_ordinals"] == []
     # #1899 cut over the producer while keeping the bounded legacy pa_score in
     # its original unit; corrected cash is published in the immutable ledger.
-    assert CURRENT_SCORE_VERSION == 11
+    assert CURRENT_SCORE_VERSION == 12
     assert restored["simulation_contract_version"] == FIRM_SIMULATION_CONTRACT_VERSION
     assert FIRM_SIMULATION_CONTRACT_VERSION == "firm-simulation-v3-declared-equity-path"
     assert restored["score_epoch"] == "firm-score-corrected-economics-v2"

@@ -77,14 +77,21 @@ test('rejects invalid source hashes and unreconciled publication populations', (
   expect(validateDiscoveryPublication({ ...p, source: { ...p.source, snapshot_hash: 'a'.repeat(64) }, population: { candidate_count: 2 } }, 'pub')).toBe('population_count_mismatch');
 });
 
-test('rejects a publication that mixes incomparable eval and PA objectives', () => {
+  test('rejects a publication that mixes incomparable eval and PA objectives', () => {
   const evalRow = candidate('eval', 80, 0.8);
   const paRow: any = candidate('pa', 80, null);
   paRow.product = { goal: 'pa', product: 'performance-account' };
   paRow.economic = { net_received_cash: 500 };
   const publication = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy, population: { candidate_count: 2 }, items: [evalRow, paRow] };
   expect(validateDiscoveryPublication(publication, 'pub')).toBe('mixed_objective_population');
-});
+  });
+
+  test('rejects non-Apex rows that bypass the multi-firm population contract', () => {
+    const row = candidate('goat-row', 80, 0.8);
+    row.product = { ...row.product, firm: 'goat' };
+    const p = { contract_version: 'discovery-evidence/v1', publication_id: 'pub', as_of: '2026-09-15T00:00:00Z', source: { snapshot_id: 's', snapshot_hash: 'a'.repeat(64), revision: 'r' }, policy, population: { candidate_count: 1 }, items: [row] };
+    expect(validateDiscoveryPublication(p, 'pub')).toBe('multi_firm_population_reconciliation_missing');
+  });
 
 test('rejects candidates whose lifecycle objective cannot be identified', () => {
   const row: any = candidate('unknown', 80, 0.8);

@@ -76,6 +76,31 @@ def _replay_start(rows: Sequence[TradePath], start: int, config, decision_day: i
     current_session = decision_day
     day_pnl = 0.0
     paused = False
+    session_open_equity = balance
+    last_equity = balance
+    daily_profits: dict[int, float] = {}
+
+    def target_result(terminal_day: int, max_drawdown: float) -> EvaluationStart | None:
+        total_profit = balance - float(config.account_size)
+        if total_profit < float(config.profit_target):
+            return None
+        consistency = float(getattr(config, "eval_consistency_threshold", 0))
+        max_day = max(daily_profits.values()) if daily_profits else 0.0
+        threshold = total_profit * consistency
+        consistency_failed = consistency > 0 and daily_profits and (
+            max_day > threshold
+            or (bool(getattr(config, "eval_consistency_equality_fails", False))
+                and max_day >= threshold)
+        )
+        if consistency_failed:
+            return EvaluationStart(decision_day, "failed", "consistency", None, None, max_drawdown)
+        return EvaluationStart(
+            decision_day, "passed", "target_reached",
+            terminal_day - decision_day + 1,
+            count_trading_days(date.fromordinal(decision_day), date.fromordinal(terminal_day)),
+            max_drawdown,
+        )
+
     for row in rows[start:]:
         if isinstance(row, TimedTradePath):
             # A fresh account waits for the next new strategy trade. It never
@@ -84,27 +109,53 @@ def _replay_start(rows: Sequence[TradePath], start: int, config, decision_day: i
                 continue
             if row.entry_session_day - decision_day + 1 > horizon_days:
                 break
-            if config.drawdown_type != 'intraday' or getattr(config, 'daily_loss_limit', 0) > 0:
-                raise ValueError('timed paths currently support intraday evaluation without daily loss limit only')
             completed = True
             for point, point_day in zip(row.path_points, row.point_session_days):
                 if point_day - decision_day + 1 > horizon_days:
+                    completed = False
+                    break
+                if point_day != current_session:
+                    if config.drawdown_type == "eod" and last_equity > peak:
+                        peak = last_equity
+                        floor = max(floor, peak - float(config.trailing_drawdown))
+                    current_session = point_day
+                    session_open_equity = last_equity
+                    day_pnl = 0.0
+                    paused = False
+                if paused:
                     completed = False
                     break
                 equity = balance + float(point)
                 max_dd = max(max_dd, peak - equity)
                 if equity <= floor:
                     return EvaluationStart(decision_day, 'failed', 'drawdown', None, None, max_dd)
-                if equity > peak:
+                if config.drawdown_type == "intraday" and equity > peak:
                     peak = equity
                     floor = max(floor, peak - float(config.trailing_drawdown))
+                daily_loss_limit = float(getattr(config, "daily_loss_limit", 0))
+                if daily_loss_limit > 0 and equity - session_open_equity <= -daily_loss_limit:
+                    # Match the established non-timed simulator: flatten at the
+                    # limit and ignore the rest of that session, then resume on
+                    # the next independent strategy trade.
+                    daily_profits[point_day] = daily_profits.get(point_day, 0.0) + equity - balance
+                    balance = equity
+                    last_equity = equity
+                    day_pnl = equity - session_open_equity
+                    paused = True
+                    completed = False
+                    break
+                last_equity = equity
             if not completed or not row.closed:
+                if paused:
+                    continue
                 break
             balance += float(row.terminal_profit)
-            if balance - float(config.account_size) >= float(config.profit_target):
-                return EvaluationStart(decision_day, 'passed', 'target_reached',
-                    row.session_day - decision_day + 1,
-                    count_trading_days(date.fromordinal(decision_day), date.fromordinal(row.session_day)), max_dd)
+            daily_profits[row.session_day] = daily_profits.get(row.session_day, 0.0) + float(row.terminal_profit)
+            last_equity = balance
+            day_pnl = balance - session_open_equity
+            terminal = target_result(row.session_day, max_dd)
+            if terminal is not None:
+                return terminal
             continue
         if row.session_day < decision_day:
             continue
@@ -135,13 +186,12 @@ def _replay_start(rows: Sequence[TradePath], start: int, config, decision_day: i
         else:
             balance += float(row.terminal_profit)
             day_pnl += float(row.terminal_profit)
+            daily_profits[row.session_day] = daily_profits.get(row.session_day, 0.0) + float(row.terminal_profit)
             if balance <= floor:
                 return EvaluationStart(decision_day, "failed", "drawdown", None, None, max_dd)
-            if balance - float(config.account_size) >= float(config.profit_target):
-                calendar_days = elapsed
-                trading_sessions = count_trading_days(date.fromordinal(decision_day), date.fromordinal(row.session_day))
-                return EvaluationStart(decision_day, "passed", "target_reached", calendar_days,
-                                       trading_sessions, max_dd)
+            terminal = target_result(row.session_day, max_dd)
+            if terminal is not None:
+                return terminal
     return EvaluationStart(decision_day, "expired", "evaluation_expired", None, None, max_dd)
 
 

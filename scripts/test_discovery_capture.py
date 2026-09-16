@@ -38,14 +38,25 @@ def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):
         'status': 'archived', 'edge_status': 'edge_rejected', 'edge_validated_at': None,
         'assignment_eligible': False, 'assignment_ineligible_reason': 'legacy_gate',
         'sl_floor_status': 'nonpass'})
-    assert result['quality']['starts']
-    assert result['quality']['censored_count'] > 0
-    assert result['fully_observed_through_day'] < data.index[-1].date().toordinal()
-    assert all(start['decision_day'] <= result['fully_observed_through_day']
-        for start in result['quality']['starts'])
+    assert {scenario['product']['firm'] for scenario in result['scenarios']} == {
+        'apex', 'tradeify', 'bulenox', 'mffu', 'lucid', 'blusky', 'goat',
+        'tradeday', 'blueguardian'}
+    apex = next(scenario for scenario in result['scenarios']
+                if scenario['product']['firm'] == 'apex')
+    goat = next(scenario for scenario in result['scenarios']
+                if scenario['product']['firm'] == 'goat')
+    bulenox = next(scenario for scenario in result['scenarios']
+                   if scenario['product']['firm'] == 'bulenox')
+    assert apex['quality']['starts']
+    assert apex['quality']['censored_count'] > 0
+    assert apex['fully_observed_through_day'] < data.index[-1].date().toordinal()
+    assert all(start['decision_day'] <= apex['fully_observed_through_day']
+        for start in apex['quality']['starts'])
+    assert goat['product']['drawdown_type'] == 'eod'
+    assert bulenox['product']['platform'] == 'rithmic'
     assert 'fee_context' not in result
     assert result['historical_run_provenance_available'] is False
-    assert result['post_discovery']['status'] == 'unavailable'
+    assert apex['post_discovery']['status'] == 'unavailable'
     assert result['legacy_selection'] == {
         'status': 'archived', 'edge_status': 'edge_rejected', 'edge_validated_at': None,
         'edge_gate_version': None, 'edge_fill_model': None,
