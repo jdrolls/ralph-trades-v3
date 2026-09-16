@@ -182,3 +182,16 @@ def test_inactive_diagnostic_main_is_successful_report_only(monkeypatch, capsys)
     assert "inactive/undeployable: 1" in output
     assert "discovered/defer: 0" in output
     assert "ZERO-PROGRESS" not in output
+
+
+def test_unknown_instrument_is_not_silently_classified_as_inactive(monkeypatch):
+    sqlalchemy = types.ModuleType("sqlalchemy")
+    sqlalchemy.text = lambda sql: sql
+    monkeypatch.setitem(sys.modules, "sqlalchemy", sqlalchemy)
+    db = SQLiteDb()
+    seed(db)
+    db.conn.execute("UPDATE winners SET instrument_id=NULL WHERE id='mbt'")
+    db.conn.commit()
+    winners = edge_validate._load_winners(db, args(), appeals_enabled=False)
+    assert {w["id"] for w in winners} == {"active", "mbt"}
+    assert edge_validate._count_inactive_winners(db) == 1

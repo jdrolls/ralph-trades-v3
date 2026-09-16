@@ -2281,7 +2281,7 @@ def _load_winners(db, args, appeals_enabled: bool = True):
               AND edge_validated_at >= :rfrom
               AND edge_validated_at < :rto
               AND (edge_rescore_batch IS DISTINCT FROM :rtag)
-              AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)
+              AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)
             ORDER BY edge_validated_at ASC, id ASC
             LIMIT :rlim
         """), {"rfrom": args.rescore_from, "rto": args.rescore_to,
@@ -2319,7 +2319,7 @@ def _load_winners(db, args, appeals_enabled: bool = True):
         # The default drain is deployability-scoped.  This is deliberately keyed to
         # instruments.id, which is the winners.instrument_id primary-key identity, so
         # an inactive ES row cannot hide an active sibling sharing the ES symbol.
-        where += " AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)"
+        where += " AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)"
         rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             {where}
@@ -2346,7 +2346,7 @@ def _load_winners(db, args, appeals_enabled: bool = True):
             WHERE status != 'archived'
               AND edge_status = 'edge_rejected'
               AND edge_appeal_count = 0
-              AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)
+              AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)
               AND created_at <= (now() - make_interval(days => :win))
             ORDER BY created_at ASC
             LIMIT :lim
