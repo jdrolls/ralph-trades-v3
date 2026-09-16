@@ -152,15 +152,39 @@ def test_receipts_migration_and_persistence_contract(pg):
         _assert_rejected(db, "INSERT INTO edge_verdict_receipts (winner_id,attempt_kind,verdict_status,decisive_reason,gate_version,fill_model,scoring_fingerprint,failed_conditions) VALUES (:id,'validation','discovered','bogus','v','f',:fp,'{}')", {"id": winner, "fp": "b" * 64})
         _assert_rejected(db, "INSERT INTO edge_verdict_receipts (winner_id,attempt_kind,verdict_status,decisive_reason,gate_version,fill_model,scoring_fingerprint,failed_conditions) VALUES (:id,'validation','discovered','unknown','v','f',:fp,ARRAY['ci_includes_zero','ci_includes_zero'])", {"id": winner, "fp": "c" * 64})
 
+        deferred_winner = str(uuid.uuid4())
+        db.execute(text("""
+            INSERT INTO winners(id, edge_status, oos_expectancy, oos_ci_low, oos_trade_count,
+                                edge_scored_at, edge_gate_version, edge_fill_model)
+            VALUES (:id, 'edge_rejected', 2.5, -0.1, 30, '2026-01-02T03:04:05Z', 'old-gate', 'old-fill')
+        """), {"id": deferred_winner})
+        winner_cols = "edge_status, edge_appeal_count, oos_expectancy, oos_ci_low, oos_trade_count, edge_scored_at, edge_gate_version, edge_fill_model"
+        before_defer = db.execute(text(f"SELECT {winner_cols} FROM winners WHERE id=:id"), {"id": deferred_winner}).one()
+        deferred = _row(winner_id=deferred_winner, attempt_kind="appeal", edge_status="edge_rejected",
+                        decisive_reason="defer_appeal_not_ripe", failed_conditions=["appeal_not_ripe"],
+                        is_appeal=True, prior_verdict="edge_rejected", appeal_consumed=False)
+        assert ev.persist_result(db, deferred, dry_run=False) is False
+        after_defer = db.execute(text(f"SELECT {winner_cols} FROM winners WHERE id=:id"), {"id": deferred_winner}).one()
+        assert after_defer == before_defer, "non-consuming appeal must leave the winner byte-for-byte unchanged"
+        assert db.execute(text("SELECT count(*) FROM edge_verdict_receipts WHERE winner_id=:id AND attempt_kind='appeal' AND appeal_consumed=false"), {"id": deferred_winner}).scalar_one() == 1
+
         appeal_winner = str(uuid.uuid4())
         db.execute(text("INSERT INTO winners(id, edge_status) VALUES (:id, 'edge_rejected')"), {"id": appeal_winner})
-        appeal = _row(winner_id=appeal_winner, attempt_kind="appeal", edge_status="edge_rejected",
+        appeal = _row(winner_id=appeal_winner, attempt_kind="appeal", edge_status="edge_validated",
                       decisive_reason="pass_appeal_overturned", is_appeal=True,
                       prior_verdict="edge_rejected", appeal_consumed=True)
         assert ev.persist_result(db, appeal, dry_run=False) is True
-        got = db.execute(text("SELECT edge_status, edge_appeal_count, edge_first_verdict FROM winners WHERE id=:id"), {"id": appeal_winner}).one()
-        assert got == ("edge_rejected", 1, "edge_rejected")
+        got = db.execute(text("SELECT edge_status, edge_appeal_count, edge_appeal_outcome, edge_first_verdict FROM winners WHERE id=:id"), {"id": appeal_winner}).one()
+        assert got == ("edge_validated", 1, "overturned", "edge_rejected")
         assert db.execute(text("SELECT attempt_kind, appeal_consumed FROM edge_verdict_receipts WHERE winner_id=:id ORDER BY id DESC LIMIT 1"), {"id": appeal_winner}).one() == ("appeal", True)
+
+        upheld_winner = str(uuid.uuid4())
+        db.execute(text("INSERT INTO winners(id, edge_status) VALUES (:id, 'edge_rejected')"), {"id": upheld_winner})
+        upheld = _row(winner_id=upheld_winner, attempt_kind="appeal", edge_status="edge_rejected_final",
+                      decisive_reason="reject_appeal", is_appeal=True,
+                      prior_verdict="edge_rejected", appeal_consumed=True)
+        assert ev.persist_result(db, upheld, dry_run=False) is True
+        assert db.execute(text("SELECT edge_status, edge_appeal_count, edge_appeal_outcome FROM winners WHERE id=:id"), {"id": upheld_winner}).one() == ("edge_rejected_final", 1, "upheld")
 
         rescore_winner = str(uuid.uuid4())
         db.execute(text("INSERT INTO winners(id, edge_status) VALUES (:id, 'edge_validated')"), {"id": rescore_winner})
@@ -173,6 +197,7 @@ def test_receipts_migration_and_persistence_contract(pg):
 
         # Receipt rows are immutable and append-only.
         _assert_rejected(db, "UPDATE edge_verdict_receipts SET human_reason='tampered' WHERE winner_id=:id", {"id": winner})
+        _assert_rejected(db, "DELETE FROM edge_verdict_receipts WHERE winner_id=:id", {"id": winner})
 
         # A winner UPDATE failure must roll back its receipt insert atomically.
         db.execute(text("CREATE OR REPLACE FUNCTION fail_winner_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic winner update failure'; END $$"))
