@@ -107,3 +107,11 @@ It does not claim to reproduce the contradictory historical implementation.
 The retained `historical-numeric-rule-audit.json` records this distinction.
 Platform-specific historical permission, instrument permissions, certificates,
 and historical fee quotes are not established by this numeric audit.
+
+## Completed full replay and additional decision-date diagnostic
+
+The full 1,411-candidate replay and the fixed-policy August NQ diagnostic are
+complete. See `1930-review-status.md` and the linked issue record for their
+counts, hashes, release receipts, and limitations. Both retain negative findings;
+no recommendation policy was promoted. Earlier bounded reports above remain
+unchanged historical records, not the final population totals.
