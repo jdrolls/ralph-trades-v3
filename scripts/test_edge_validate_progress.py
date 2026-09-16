@@ -76,6 +76,9 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
     calls = []
 
     class _FakeDB:
+        def execute(self, sql, params=None):
+            return types.SimpleNamespace(rowcount=1)
+
         def begin_nested(self):
             return contextlib.nullcontext()
 
@@ -105,6 +108,9 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
                 # so a fixture must carry what every production producer now stamps.
                 "is_appeal": False, "appeal_consumed": False, "appeal_ci_confidence": None,
                 "is_rescore": False, "prior_verdict": None,
+                "decisive_reason": "pass_edge_generalizes", "failed_conditions": [],
+                "attempt_kind": "validation", "scoring_fingerprint": "a" * 64,
+                "gate_config": {}, "data_context": {},
                 "edge_gate_version": "edge_validate/2.0",   # #1470
                 "edge_fill_model": "pessimistic+conservative_tp",
                 "edge_oos_start": None, "edge_oos_end": None}

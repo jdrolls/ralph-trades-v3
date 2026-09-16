@@ -140,11 +140,11 @@ def test_appeal_receipt_does_not_reset_stale_rejection_or_overturn_terminal():
 
 
 def test_receipt_adapter_maps_governing_verdict_and_rejects_deferred_appeal():
-    receipt = {"verdict_status": "edge_validated", "attempted_at": "2026-09-14T00:00:00Z", "gate_version": "edge/v3", "fill_model": "fill/v2", "scoring_fingerprint": "semantic/abc", "effective_config_fingerprint": "config/1"}
+    receipt = {"verdict_status": "edge_validated", "attempted_at": "2026-09-14T00:00:00Z", "gate_version": "edge/v3", "fill_model": "fill/v2", "scoring_fingerprint": "semantic/abc", "gate_config": {"ci_confidence": 0.95}, "attempt_kind": "validation", "appeal_consumed": False}
     adapted = from_receipt(receipt)
-    assert evaluate_freshness(adapted, "recommendation", POLICY, now=NOW).decision is Decision.CURRENT_EDGE_PREREQUISITE
-    receipt["appeal_attempted"] = True
-    receipt["verdict_status"] = "deferred"
+    assert evaluate_freshness(adapted, "recommendation", FreshnessPolicy("edge/v3", "fill/v2", "semantic/abc", gate_config_fingerprint(receipt["gate_config"])), now=NOW).decision is Decision.CURRENT_EDGE_PREREQUISITE
+    receipt["attempt_kind"] = "appeal"
+    receipt["verdict_status"] = "edge_rejected"
     try:
         from_receipt(receipt)
     except ValueError as exc:

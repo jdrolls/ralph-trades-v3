@@ -15,6 +15,9 @@ from enum import Enum
 from typing import Mapping
 
 
+EDGE_FRESHNESS_POLICY_VERSION = "edge-freshness/1"
+
+
 class ConsumerStage(str, Enum):
     RESEARCH_ADMISSION = "research_admission"
     RECOMMENDATION = "recommendation"
@@ -180,26 +183,31 @@ def evaluate_freshness(
 
 def from_receipt(receipt: Mapping[str, object]) -> dict[str, object]:
     """Adapt one governing verdict receipt; deferred appeal attempts are not verdicts."""
-    required = ("verdict_status", "attempted_at", "gate_version", "fill_model",
-                "scoring_fingerprint", "effective_config_fingerprint")
-    missing = [key for key in required if not isinstance(receipt.get(key), str) or not receipt[key]]
-    if missing:
-        raise ValueError(f"incomplete governing verdict receipt: {', '.join(missing)}")
-    if receipt.get("appeal_attempted") is True and receipt.get("verdict_status") in {"discovered", "deferred"}:
+    if receipt.get("attempt_kind") == "appeal" and receipt.get("appeal_consumed") is not True:
         raise ValueError("non-consuming appeal receipt cannot govern a winner")
+    if receipt.get("attempt_kind") not in {"validation", "appeal", "rescore"}:
+        raise ValueError("unknown receipt attempt kind")
+    required = ("verdict_status", "gate_version", "fill_model", "scoring_fingerprint")
+    if any(not isinstance(receipt.get(key), str) or not receipt[key] for key in required):
+        raise ValueError("incomplete governing verdict receipt")
+    if not isinstance(receipt.get("attempted_at"), (str, datetime)):
+        raise ValueError("missing receipt timestamp")
+    config = receipt.get("gate_config")
+    if not isinstance(config, Mapping) or not config:
+        raise ValueError("missing effective gate configuration")
     return {
         "edge_status": receipt["verdict_status"],
         "edge_scored_at": receipt["attempted_at"],
         "edge_gate_version": receipt["gate_version"],
         "edge_fill_model": receipt["fill_model"],
         "scoring_fingerprint": receipt["scoring_fingerprint"],
-        "effective_config_fingerprint": receipt["effective_config_fingerprint"],
+        "effective_config_fingerprint": gate_config_fingerprint(config),
     }
 
 
 def gate_config_fingerprint(config: Mapping[str, object]) -> str:
     """Return a stable identity for effective scoring configuration."""
-    encoded = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 

@@ -18,6 +18,12 @@ DO $$ BEGIN
     CREATE TYPE edge_verdict_attempt_kind AS ENUM ('validation', 'appeal', 'rescore');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
+CREATE OR REPLACE FUNCTION edge_failed_conditions_distinct(values_array text[])
+RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+    SELECT cardinality(values_array) = count(DISTINCT value)
+    FROM unnest(values_array) AS value
+$$;
+
 CREATE TABLE IF NOT EXISTS edge_verdict_receipts (
     id BIGSERIAL PRIMARY KEY,
     winner_id UUID NOT NULL REFERENCES winners(id),
@@ -32,6 +38,7 @@ CREATE TABLE IF NOT EXISTS edge_verdict_receipts (
     scoring_fingerprint CHAR(64) NOT NULL CHECK (scoring_fingerprint ~ '^[0-9a-f]{64}$'),
     gate_config JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(gate_config) = 'object'),
     data_context JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(data_context) = 'object'),
+    insample_expectancy DOUBLE PRECISION,
     oos_expectancy DOUBLE PRECISION,
     oos_ci_low DOUBLE PRECISION,
     oos_trade_count INTEGER,
@@ -42,11 +49,12 @@ CREATE TABLE IF NOT EXISTS edge_verdict_receipts (
     CONSTRAINT edge_verdict_receipts_failed_conditions_closed_set CHECK (
       failed_conditions <@ ARRAY[
         'oos_expectancy_missing', 'oos_ci_low_missing', 'oos_trade_count_missing',
-        'oos_metric_nonfinite', 'insufficient_oos_trades', 'ci_includes_zero',
+        'oos_metric_nonfinite', 'oos_expectancy_nonpositive', 'insufficient_oos_trades', 'ci_includes_zero',
         'insample_expectancy_missing', 'insample_expectancy_nonpositive',
         'expectancy_below_floor', 'regime_anomalous', 'appeal_not_ripe'
       ]::text[]
     ),
+    CONSTRAINT edge_verdict_receipts_conditions_distinct CHECK (edge_failed_conditions_distinct(failed_conditions)),
     CONSTRAINT edge_verdict_receipts_trade_count_nonnegative CHECK (oos_trade_count IS NULL OR oos_trade_count >= 0)
 );
 

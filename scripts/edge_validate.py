@@ -272,7 +272,7 @@ EDGE_REASON_ENUM = (
 )
 EDGE_FAILED_CONDITION_ENUM = (
     "oos_expectancy_missing", "oos_ci_low_missing", "oos_trade_count_missing",
-    "oos_metric_nonfinite", "insufficient_oos_trades", "ci_includes_zero",
+    "oos_metric_nonfinite", "oos_expectancy_nonpositive", "insufficient_oos_trades", "ci_includes_zero",
     "insample_expectancy_missing", "insample_expectancy_nonpositive",
     "expectancy_below_floor", "regime_anomalous", "appeal_not_ripe",
 )
@@ -289,35 +289,57 @@ def _receipt_fields(result, *, args=None, insample_expectancy=None,
     if decisive_reason is None or failed_conditions is None:
         raise ValueError("structured edge receipt requires explicit decisive_reason and failed_conditions")
     # Stable de-duplication prevents a condition being counted twice by consumers.
-    result["decisive_reason"] = decisive_reason if decisive_reason in EDGE_REASON_ENUM else "unknown"
-    result["failed_conditions"] = list(dict.fromkeys(c for c in failed_conditions if c in EDGE_FAILED_CONDITION_ENUM))
+    if decisive_reason not in EDGE_REASON_ENUM or any(c not in EDGE_FAILED_CONDITION_ENUM for c in failed_conditions):
+        raise ValueError("unknown structured edge reason/condition")
+    result["decisive_reason"] = decisive_reason
+    result["failed_conditions"] = list(dict.fromkeys(failed_conditions))
+    result["insample_expectancy"] = insample_expectancy
     result["attempt_kind"] = "appeal" if result.get("is_appeal") else ("rescore" if result.get("is_rescore") else "validation")
-    if "scoring_fingerprint" not in result:
-        identity = {"schema": EDGE_RECEIPT_SCHEMA_VERSION, "source": _scoring_source_fingerprint(),
-                    "gate": result.get("edge_gate_version"), "fill": result.get("edge_fill_model"),
-                    "config": result.get("gate_config") or {}}
-        result["scoring_fingerprint"] = hashlib.sha256(
-            json.dumps(identity, sort_keys=True, default=str, separators=(",", ":")).encode()
-        ).hexdigest()
+    result["scoring_fingerprint"] = _scoring_source_fingerprint()
     return result
 
 
 @lru_cache(maxsize=1)
 def _scoring_source_fingerprint() -> str:
     """Hash the source that determines scoring semantics, cached per process."""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    paths = ("scripts/edge_validate.py", "engine/src/backtest/vectorized.py",
-             "engine/src/backtest/execution_profile.py", "engine/src/data/loader.py",
-             "engine/src/config.py", "engine/pyproject.toml", "engine/uv.lock")
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    paths = {root / "scripts/edge_validate.py", root / "engine/src/core/apex.py",
+             root / "engine/src/config.py", root / "engine/requirements.lock"}
+    for directory in ("backtest", "strategies", "data", "utils"):
+        directory_path = root / "engine/src" / directory
+        if not directory_path.is_dir():
+            raise RuntimeError(f"missing scoring source directory: {directory}")
+        paths.update(directory_path.rglob("*.py"))
     digest = hashlib.sha256()
-    for rel in paths:
-        path = os.path.join(root, rel)
-        digest.update(rel.encode())
-        try:
-            with open(path, "rb") as fh: digest.update(fh.read())
-        except OSError:
-            digest.update(b"<missing>")
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(path.read_bytes())  # Missing/unreadable source fails loudly.
+        digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _attempt_context(winner, args, slippage_eta):
+    """Known effective inputs only; raw dataset identity remains explicitly unknown."""
+    appeal = winner.get("edge_status") == "edge_rejected"
+    return {
+        "gate_config": {
+            "min_oos_trades": max(HARD_MIN_OOS_TRADES, args.min_oos_trades),
+            "ci_confidence": (getattr(args, "appeal_ci_confidence", DEFAULT_APPEAL_CI_CONFIDENCE)
+                              if appeal else args.ci_confidence),
+            "ci_bootstrap": args.ci_bootstrap, "ci_seed": args.ci_seed,
+            "expectancy_bound_frac": args.expectancy_bound_frac,
+            "ci_iid_bootstrap": bool(getattr(args, "ci_iid_bootstrap", False)),
+            "slippage_eta": slippage_eta,
+            "conservative_tp_fill": not bool(getattr(args, "tp_optimistic_fill", False)),
+        },
+        "data_context": {
+            "discovery_data_end": str(winner["discovery_data_end"]) if winner.get("discovery_data_end") is not None else None,
+            "strategy_type": winner.get("strategy_type_id"),
+            "instrument": winner.get("instrument_id"),
+            "parameters": winner.get("parameters"), "dataset_hash": None,
+        },
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -547,6 +569,8 @@ def decide_edge_verdict_receipt(
     if oos_n is not None and oos_n < effective_min: failed.append("insufficient_oos_trades")
     ci_bad = isinstance(oos_ci_low, (int, float)) and math.isfinite(float(oos_ci_low)) and oos_ci_low <= 0
     if ci_bad: failed.append("ci_includes_zero")
+    if isinstance(oos_expectancy, (int, float)) and math.isfinite(oos_expectancy) and oos_expectancy <= 0:
+        failed.append("oos_expectancy_nonpositive")
     ins_missing = insample_expectancy is None or (
         isinstance(insample_expectancy, (int, float)) and not math.isfinite(float(insample_expectancy)))
     if ins_missing: failed.append("insample_expectancy_missing")
@@ -1425,11 +1449,9 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     params = winner["parameters"]
     boundary = winner.get("discovery_data_end")
 
-    # Explicit winner diagnostics are the one intentional exception to the default
-    # active-instrument cohort.  An inactive row is undeployable and must never enter
-    # the backtest/appeal state machine: classify it separately, preserve the current
-    # DB verdict, and let persist_result make this a report-only no-op.  ``is False``
-    # is deliberate: a missing instrument row is unknown, not evidence of inactivity.
+    # Inactive instruments are diagnostic-only: never backtest, appeal, receipt,
+    # or mutate their existing winner verdict. This must happen before any
+    # worker-specific failure path can turn the row into a normal defer.
     if winner.get("instrument_active") is False:
         return {
             "winner_id": wid, "strategy_type": stype, "instrument": instrument,
@@ -1438,11 +1460,9 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
             "oos_expectancy": None, "oos_ci_low": None, "oos_trade_count": None,
             "error": None, "is_error_defer": False, "is_appeal": False,
             "appeal_consumed": False, "appeal_ci_confidence": None,
-            "is_rescore": bool(winner.get("_rescore")),
-            "prior_verdict": winner.get("edge_status"),
+            "is_rescore": bool(winner.get("_rescore")), "prior_verdict": winner.get("edge_status"),
             "edge_gate_version": EDGE_GATE_VERSION,
-            "edge_fill_model": edge_fill_model_tag(
-                not bool(getattr(args, "tp_optimistic_fill", False))),
+            "edge_fill_model": edge_fill_model_tag(not bool(getattr(args, "tp_optimistic_fill", False))),
             "edge_oos_start": None, "edge_oos_end": None,
         }
 
@@ -1480,16 +1500,7 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         "edge_fill_model": edge_fill_model_tag(conservative_tp_fill),
         "edge_oos_start": None,
         "edge_oos_end": None,
-        # #1936: capture effective inputs, never infer them from a later config.
-        "gate_config": {
-            "min_oos_trades": int(args.min_oos_trades),
-            "ci_confidence": float(getattr(args, "ci_confidence", DEFAULT_CI_CONFIDENCE)),
-            "ci_bootstrap": int(args.ci_bootstrap),
-            "expectancy_bound_frac": float(args.expectancy_bound_frac),
-            "ci_seed": int(args.ci_seed),
-        },
-        "data_context": {"discovery_data_end": str(boundary) if boundary is not None else None},
-        "scoring_identity": {"parameters": params, "discovery_data_end": str(boundary) if boundary is not None else None},
+        **_attempt_context(winner, args, slippage_eta),
     }
 
     def _defer(reason, n=0, error=None, is_error=True, decisive_reason="unknown", failed_conditions=None):
@@ -1578,7 +1589,7 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     # terminal. Letting an appeal be decided inside a hostile window would spend the single
     # remaining look on a calendar artifact and then close the door forever: the exact
     # failure #1469 describes, upgraded to a life sentence. Held here, the appeal is not
-    # consumed (`appeal_consumed` stays False), `persist_result` writes nothing, and the
+    # consumed (`appeal_consumed` stays False), only the attempt receipt is written, and the
     # winner keeps its look for a window the gate can actually read.
     if status in ("edge_validated", "edge_rejected"):
         regime_defer, regime_reason, regime_is_error = evaluate_regime_anomaly(
@@ -1594,16 +1605,17 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
                           oos_trade_count=oos_n, is_error_defer=regime_is_error)
             return _receipt_fields(result, args=args, insample_expectancy=insample_exp,
                                    decisive_reason="defer_regime_error" if regime_is_error else "defer_regime_anomalous",
-                                   failed_conditions=["regime_anomalous"])
+                                   failed_conditions=[*failed_conditions, *([] if regime_is_error else ["regime_anomalous"])])
 
     if is_appeal:
         first_n = winner.get("edge_first_oos_n")
         if first_n is None:
             first_n = winner.get("oos_trade_count")
+        base_status = status
         status, reason, consumed = decide_appeal_outcome(status, reason, oos_n, first_n)
         result.update(appeal_consumed=consumed, appeal_ci_confidence=ci_confidence)
         reason = f"[appeal ci={ci_confidence:g}] {reason}"
-        if not consumed:
+        if not consumed and base_status != "discovered":
             decisive_reason = "defer_appeal_not_ripe"
             failed_conditions = list(dict.fromkeys([*failed_conditions, "appeal_not_ripe"]))
     elif status == "edge_rejected" and (winner.get("edge_appeal_count") or 0) >= 1:
@@ -1635,16 +1647,15 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:  # noqa: C901
     """Persist one computed verdict. Returns True iff a row was written.
 
     #1473 — a NON-CONSUMING appeal outcome (not ripe, or the re-score DEFERred)
-    writes NOTHING. That is load-bearing, not an optimization: the ripeness test is
+    leaves winner columns unchanged but inserts an attempt receipt. That is load-bearing, not an optimization: the ripeness test is
     ``current OOS n >= 2x the FIRST test's n``, and the first test's n lives in the
     very columns an unconditional write would overwrite. Rewriting them each night
     would raise the target by exactly the amount the evidence grew, so the appeal
     could never become ripe — a receding horizon that no test of the verdict logic
     alone would catch.
     """
-    # Inactive explicit diagnostics are report-only.  In particular, do not write a
-    # new edge_status (the DB closed set intentionally contains scoring verdicts only),
-    # consume an appeal, or create any path toward promotion.
+    # Inactive diagnostics are report-only. In particular, do not insert a
+    # receipt with a business verdict status or mutate the winner row.
     if r.get("disposition") == INACTIVE_INSTRUMENT_DISPOSITION:
         return False
 
@@ -1712,11 +1723,11 @@ def _insert_reason_receipt(db, r: dict) -> None:
            failed_conditions, human_reason, gate_version, fill_model,
            scoring_fingerprint, gate_config, data_context, oos_expectancy,
            oos_ci_low, oos_trade_count, is_error_defer, prior_verdict,
-           rescore_batch, appeal_consumed)
+           rescore_batch, appeal_consumed, insample_expectancy)
         VALUES
           (:wid, :kind, :status, :decisive, :failed, :human,
            :gv, :fm, :fingerprint, CAST(:config AS jsonb), CAST(:context AS jsonb),
-           :exp, :ci, :n, :error_defer, :prior, :rescore_batch, :appeal_consumed)
+           :exp, :ci, :n, :error_defer, :prior, :rescore_batch, :appeal_consumed, :insample)
     """
     params = {
         "wid": r["winner_id"], "kind": r.get("attempt_kind", "validation"),
@@ -1731,6 +1742,7 @@ def _insert_reason_receipt(db, r: dict) -> None:
         "prior": r.get("prior_verdict"),
         "rescore_batch": r.get("rescore_batch"),
         "appeal_consumed": bool(r.get("appeal_consumed")),
+        "insample": r.get("insample_expectancy"),
     }
     db.execute(text(sql), params)
 
@@ -2383,12 +2395,7 @@ def filter_appeal_eligible(winners, appeals_enabled: bool = True, now=None,
     eligible, skipped = [], []
     for w in winners:
         status = w.get("edge_status")
-        if w.get("instrument_active") is False:
-            # Explicit diagnostics must reach the scorer so they produce the distinct
-            # inactive disposition; do not let the appeal gate turn this into a normal
-            # rejected/appeal skip.
-            eligible.append(w)
-        elif status == EDGE_REJECTED_FINAL:
+        if status == EDGE_REJECTED_FINAL:
             skipped.append((w, "terminal 'edge_rejected_final' — appeal already spent, no third look"))
         elif status == "edge_rejected":
             if not appeals_enabled:
@@ -2426,25 +2433,16 @@ def _load_winners(db, args, appeals_enabled: bool = True):
             SELECT {sel} FROM winners
             WHERE status != 'archived'
               AND edge_status = 'edge_validated'
+              AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)
               AND edge_validated_at >= :rfrom
               AND edge_validated_at < :rto
               AND (edge_rescore_batch IS DISTINCT FROM :rtag)
-              AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)
             ORDER BY edge_validated_at ASC, id ASC
             LIMIT :rlim
         """), {"rfrom": args.rescore_from, "rto": args.rescore_to,
                 "rtag": args.rescore_batch_tag, "rlim": args.rescore_batch_size}).fetchall()
     elif args.winner_id:
-        # Explicit diagnostics may inspect an inactive legacy winner, but carry the
-        # primary-key-resolved availability through to the scorer.  Do not join on the
-        # base symbol: instruments.symbol is not unique (e.g. ES.v.0 and ES.v.1).
-        diag_cols = cols + ["instrument_active"]
-        sel_diag = ", ".join("w." + c for c in cols) + ", i.active AS instrument_active"
-        rows = db.execute(text(f"""
-            SELECT {sel_diag}
-            FROM winners w LEFT JOIN instruments i ON i.id = w.instrument_id
-            WHERE w.id = :wid
-        """),
+        rows = db.execute(text(f"SELECT w.{sel.replace(', ', ', w.')} , i.active AS instrument_active FROM winners w LEFT JOIN instruments i ON i.id = w.instrument_id WHERE w.id = :wid"),
                           {"wid": args.winner_id}).fetchall()
     elif args.strategy_id:
         sel_w = ", ".join("w." + c for c in cols) + ", i.active AS instrument_active"
@@ -2456,7 +2454,7 @@ def _load_winners(db, args, appeals_enabled: bool = True):
         """), {"sid": args.strategy_id}).fetchall()
     else:
         # The 'discovered' drain is unchanged: same predicate, same apex ordering.
-        where = "WHERE status != 'archived'"
+        where = "WHERE status != 'archived' AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)"
         if not args.include_all_statuses:
             where += " AND edge_status = 'discovered'"
         else:
@@ -2464,17 +2462,13 @@ def _load_winners(db, args, appeals_enabled: bool = True):
             # below (stricter bar, one shot). Letting the all-statuses sweep pick
             # them up would be a lax-bar back door — resurrect-until-lucky, weekly.
             where += " AND edge_status NOT IN ('edge_rejected', 'edge_rejected_final')"
-        # The default drain is deployability-scoped.  This is deliberately keyed to
-        # instruments.id, which is the winners.instrument_id primary-key identity, so
-        # an inactive ES row cannot hide an active sibling sharing the ES symbol.
-        where += " AND NOT EXISTS (SELECT 1 FROM instruments i WHERE i.id = winners.instrument_id AND i.active = false)"
         rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             {where}
             ORDER BY apex_potential_score DESC NULLS LAST
         """)).fetchall()
 
-    row_cols = diag_cols if args.winner_id else (cols + ["instrument_active"] if args.strategy_id else cols)
+    row_cols = cols + ["instrument_active"] if args.winner_id or args.strategy_id else cols
     winners = [dict(zip(row_cols, row)) for row in rows]
     if args.rescore_validated:
         # Preserve the selected row's original verdict before any worker can replace it.
@@ -2507,12 +2501,9 @@ def _load_winners(db, args, appeals_enabled: bool = True):
 
 
 def _count_inactive_winners(db) -> int:
-    """Count non-archived winners held out by the deployability rule for reporting."""
     from sqlalchemy import text  # type: ignore
-
     row = db.execute(text("""
-        SELECT count(*)
-        FROM winners
+        SELECT count(*) FROM winners
         WHERE status != 'archived'
           AND instrument_id IN (SELECT id FROM instruments WHERE active = false)
     """)).fetchone()
@@ -2521,8 +2512,10 @@ def _count_inactive_winners(db) -> int:
     return int(row[0])
 
 
-def _compute_error_defer(winner: dict, error, args) -> dict:
+def _compute_error_defer(winner: dict, error, args, slippage_eta=None) -> dict:
     wid = str(winner["id"])
+    if winner.get("instrument_active") is False:
+        return compute_winner_verdict(winner, args, slippage_eta)
     # #1473 — this is the WORKER-POOL exception path (a crashed child, a broken pool).
     # It builds its own result dict, so it must carry the appeal fields independently:
     # emitting a bare 'discovered' here would DOWNGRADE a rejected winner into the
@@ -2551,23 +2544,14 @@ def _compute_error_defer(winner: dict, error, args) -> dict:
         "is_error_defer": True,
         # #1470: a pool/worker crash is still a scoring ATTEMPT under a known gate + fill
         # model, so those stamp. No split ran, so the OOS window is genuinely unknown.
-        "edge_gate_version": EDGE_GATE_VERSION,
+        "edge_gate_version": EDGE_GATE_VERSION_APPEAL if is_appeal else EDGE_GATE_VERSION,
         "edge_fill_model": edge_fill_model_tag(
             not bool(getattr(args, "tp_optimistic_fill", False))),
         "edge_oos_start": None,
         "edge_oos_end": None,
-        "gate_config": {
-            "min_oos_trades": int(args.min_oos_trades),
-            "ci_confidence": float(getattr(args, "ci_confidence", DEFAULT_CI_CONFIDENCE)),
-            "ci_bootstrap": int(args.ci_bootstrap),
-            "expectancy_bound_frac": float(args.expectancy_bound_frac),
-            "ci_seed": int(args.ci_seed),
-        },
-        "data_context": {},
-        "scoring_identity": {"parameters": winner.get("parameters") or {},
-                              "discovery_data_end": str(winner.get("discovery_data_end"))},
+        **_attempt_context(winner, args, slippage_eta),
     }
-    return _receipt_fields(result, args=args, decisive_reason="defer_backtest_error")
+    return _receipt_fields(result, args=args, decisive_reason="defer_backtest_error", failed_conditions=[])
 
 
 def preload_bars(winners: list[dict]) -> None:
@@ -2631,7 +2615,7 @@ def _compute_all_winner_verdicts_with_executor(
                 pool_broke = True
                 break
             except Exception as e:
-                results[i] = _compute_error_defer(w, f"worker: {e}", args)
+                results[i] = _compute_error_defer(w, f"worker: {e}", args, slippage_eta)
         for fut in as_completed(fut_to_idx):
             i = fut_to_idx[fut]
             try:
@@ -2640,7 +2624,7 @@ def _compute_all_winner_verdicts_with_executor(
                 pool_broke = True
                 break
             except Exception as e:
-                results[i] = _compute_error_defer(winners[i], f"worker: {e}", args)
+                results[i] = _compute_error_defer(winners[i], f"worker: {e}", args, slippage_eta)
     except BrokenProcessPool:
         pool_broke = True
 
@@ -2655,7 +2639,7 @@ def _compute_all_winner_verdicts_with_executor(
         for i, w in enumerate(winners):
             if results[i] is None:
                 results[i] = _compute_error_defer(
-                    w, "pool_broke: gap item error-deferred (fail-closed, #618)", args)
+                    w, "pool_broke: gap item error-deferred (fail-closed, #618)", args, slippage_eta)
 
     assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
     return results
@@ -2671,7 +2655,7 @@ def compute_all_winner_verdicts(
             try:
                 results.append(compute_winner_verdict(w, args, slippage_eta))
             except Exception as e:
-                results.append(_compute_error_defer(w, e, args))
+                results.append(_compute_error_defer(w, e, args, slippage_eta))
         return results
 
     eff = max(1, min(workers, os.cpu_count() or 1))
@@ -2687,7 +2671,7 @@ def compute_all_winner_verdicts(
     except BrokenProcessPool:
         print("🚨 WARNING: worker pool broke (BrokenProcessPool) before any verdict — "
               "error-deferring all winners (fail-closed, #618)")
-        results = [_compute_error_defer(w, "pool_broke: error-deferred (fail-closed, #618)", args)
+        results = [_compute_error_defer(w, "pool_broke: error-deferred (fail-closed, #618)", args, slippage_eta)
                    for w in winners]
         assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
         return results
@@ -2906,7 +2890,7 @@ def main():
                             with db.begin_nested():
                                 wrote = persist_result(db, r, dry_run=False)
                             if not wrote:
-                                # A non-consuming appeal writes nothing by design (#1473) — it is
+                                # A non-consuming appeal writes only a receipt (#1936) — it is
                                 # neither progress nor an error, so it must not inflate the
                                 # wedged-run sentinel that classifies a timeout as a healthy drain.
                                 continue
@@ -2936,9 +2920,7 @@ def main():
 
             # #1485: surface zero-banked chunks so the drain log shows exactly WHERE
             # the cursor stall happened, not just the summary.
-            if (not args.dry_run and chunk_progress == 0
-                    and any(r.get("disposition") != INACTIVE_INSTRUMENT_DISPOSITION
-                            for r in chunk_results)):
+            if not args.dry_run and chunk_progress == 0 and chunk_results:
                 print(f"  ⚠ chunk [{offset}:{offset + len(chunk_results)}] persisted 0 of "
                       f"{len(chunk_results)} — all per-winner SAVEPOINTs rolled back (#1485)")
 
@@ -2966,7 +2948,6 @@ def main():
     print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
     print(f"  edge_rejected_final: {counts.get(EDGE_REJECTED_FINAL, 0)}")
     print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
-    print(f"  inactive/undeployable: {counts.get('inactive', 0)}  (report-only; no appeal consumed or promotion)")
     print(f"  errors         : {errors}")
     print(f"  appeals decided: {appeal_counts['decided']}  "
           f"(overturned {appeal_counts['overturned']} / upheld {appeal_counts['upheld']}; "
@@ -3023,14 +3004,12 @@ def main():
     # this guard the wrapper re-invokes the same batch indefinitely.
     #
     # Exit non-zero ONLY when all three conditions hold:
-    #   1. we attempted to score at least one winner (inactive diagnostics are report-only)
+    #   1. we selected at least one winner
     #   2. we were NOT in dry-run mode (dry-run writes nothing by design)
     #   3. zero verdicts were actually persisted
     # A partial persist (persisted > 0 but < len(winners)) is fine — that's the
     # expected backlog-drain shape on a timeout (rc=124).
-    scoring_attempts = [r for r in computed
-                        if r.get("disposition") != INACTIVE_INSTRUMENT_DISPOSITION]
-    if scoring_attempts and not args.dry_run and persisted == 0:
+    if winners and not args.dry_run and persisted == 0:
         print(f"\n🚨 ZERO-PROGRESS: selected {len(winners)} winner(s) but persisted 0 — "
               f"every per-winner persist failed (errors={errors}).  Exiting non-zero so "
               f"the drain loop does not re-select the same batch indefinitely (#1485).")

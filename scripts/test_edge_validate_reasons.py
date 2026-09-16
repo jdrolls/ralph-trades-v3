@@ -149,3 +149,51 @@ def test_regime_appeal_and_worker_paths_keep_explicit_metadata(monkeypatch):
     assert worker["decisive_reason"] == "defer_backtest_error"
     assert worker["gate_config"]["min_oos_trades"] == 20
     assert len(worker["scoring_fingerprint"]) == 64
+
+
+def test_regime_hold_retains_independent_statistical_failures(monkeypatch):
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": object()})
+    monkeypatch.setattr(ev, "_split_oos_insample_full", lambda *a, **k: ([-1.] * 30, ["d"] * 30, [4.] * 30, False, None, None))
+    monkeypatch.setattr(ev, "compute_expectancy_ci", lambda *a, **k: (-1., -2., 30))
+    monkeypatch.setattr(ev, "evaluate_regime_anomaly", lambda *a, **k: (True, "hold", False))
+    r = ev.compute_winner_verdict(_winner(), _compute_args(), .1)
+    assert r["decisive_reason"] == "defer_regime_anomalous"
+    assert set(r["failed_conditions"]) == {"regime_anomalous", "ci_includes_zero", "oos_expectancy_nonpositive", "expectancy_below_floor"}
+
+
+def test_attempt_config_records_actual_appeal_bar_and_slippage():
+    winner = _winner(edge_status="edge_rejected", discovery_data_end=None)
+    r = ev.compute_winner_verdict(winner, _compute_args(min_oos_trades=1), .17)
+    crash = ev._compute_error_defer(winner, RuntimeError("crash"), _compute_args(min_oos_trades=1), .17)
+    assert r["gate_config"] == crash["gate_config"]
+    assert r["gate_config"]["ci_confidence"] == .975
+    assert r["gate_config"]["min_oos_trades"] == ev.HARD_MIN_OOS_TRADES
+    assert r["gate_config"]["slippage_eta"] == .17
+    assert crash["edge_gate_version"] == ev.EDGE_GATE_VERSION_APPEAL
+
+
+def test_fingerprint_changes_with_strategy_and_lock_but_not_docs(tmp_path, monkeypatch):
+    paths = ["scripts/edge_validate.py", "engine/src/core/apex.py", "engine/src/config.py", "engine/requirements.lock"]
+    paths += [f"engine/src/{d}/sample.py" for d in ("backtest", "strategies", "data", "utils")]
+    for rel in paths:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("initial")
+    monkeypatch.setattr(ev, "__file__", str(tmp_path / paths[0]))
+    def fingerprint():
+        ev._scoring_source_fingerprint.cache_clear()
+        return ev._scoring_source_fingerprint()
+    try:
+        first = fingerprint()
+        (tmp_path / "README.md").write_text("documentation edit")
+        assert fingerprint() == first
+        (tmp_path / "engine/src/strategies/sample.py").write_text("new strategy semantics")
+        second = fingerprint()
+        assert second != first
+        (tmp_path / "engine/requirements.lock").write_text("new numerical dependency")
+        assert fingerprint() != second
+        (tmp_path / "engine/src/core/apex.py").unlink()
+        with pytest.raises(FileNotFoundError):
+            fingerprint()
+    finally:
+        ev._scoring_source_fingerprint.cache_clear()
