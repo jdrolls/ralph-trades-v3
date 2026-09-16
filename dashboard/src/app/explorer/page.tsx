@@ -3,16 +3,19 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { api, Winner } from '@/lib/api';
+import { api, Winner, WinnerIdentityMatch } from '@/lib/api';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
 import ScoreAgeBadge from '@/components/ScoreAgeBadge';
+import ExplorerIdentityMatches, { resolveExternalIdentityMatches } from '@/components/ExplorerIdentityMatches';
 
 export default function ExplorerPage() {
   const router = useRouter();
   const [winners, setWinners] = useState<Winner[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const [identityMatches, setIdentityMatches] = useState<WinnerIdentityMatch[]>([]);
+  const [identityLoading, setIdentityLoading] = useState(false);
 
   useEffect(() => {
     loadData();
@@ -34,11 +37,44 @@ export default function ExplorerPage() {
     if (!search) return true;
     const searchLower = search.toLowerCase();
     return (
+      w.id.toLowerCase().includes(searchLower) ||
       w.strategy_type_id.toLowerCase().includes(searchLower) ||
       w.instrument_id.toLowerCase().includes(searchLower) ||
       w.name?.toLowerCase().includes(searchLower)
     );
   });
+
+  useEffect(() => {
+    const query = search.trim();
+    if (!query) {
+      setIdentityMatches([]);
+      setIdentityLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIdentityLoading(true);
+    const timeout = window.setTimeout(async () => {
+      try {
+        const result = await api.winnerIdentitySearch(query, { signal: controller.signal });
+        if (!controller.signal.aborted) setIdentityMatches(result.matches);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error('Failed to resolve exact strategy identity:', error);
+          setIdentityMatches([]);
+        }
+      } finally {
+        if (!controller.signal.aborted) setIdentityLoading(false);
+      }
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [search]);
+
+  const externalIdentityMatches = resolveExternalIdentityMatches(winners, identityMatches);
 
   if (loading) {
     return (
@@ -77,7 +113,8 @@ export default function ExplorerPage() {
           </span>
         </div>
         <div className="text-sm text-ralph-muted self-center">
-          {filteredWinners.length} strategies
+          {filteredWinners.length} listed
+          {externalIdentityMatches.length > 0 && ` · ${externalIdentityMatches.length} exact match${externalIdentityMatches.length === 1 ? '' : 'es'}`}
         </div>
       </div>
 
@@ -169,9 +206,17 @@ export default function ExplorerPage() {
         ))}
       </div>
 
-      {filteredWinners.length === 0 && (
+      {externalIdentityMatches.length > 0 && (
+        <ExplorerIdentityMatches matches={externalIdentityMatches} />
+      )}
+
+      {filteredWinners.length === 0 && externalIdentityMatches.length === 0 && identityLoading && (
+        <div className="text-center py-12 text-ralph-muted">Checking exact strategy identity…</div>
+      )}
+
+      {filteredWinners.length === 0 && !identityLoading && externalIdentityMatches.length === 0 && (
         <div className="text-center py-12 text-ralph-muted">
-          No strategies found matching "{search}"
+          No strategies found matching &quot;{search}&quot;
         </div>
       )}
     </div>

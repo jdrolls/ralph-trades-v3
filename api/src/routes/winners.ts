@@ -703,6 +703,20 @@ function getStrategyLogic(strategyType: string, period: number): string {
 const _winnersCache = new Map<string, { data: unknown[]; ts: number }>();
 const WINNERS_CACHE_TTL = 60_000;
 
+function explorerExclusionReasons(row: Record<string, unknown>): string[] {
+  const reasons: string[] = [];
+  if (row.status === 'archived') reasons.push('Archived lifecycle record');
+  if (row.sl_floor_status === 'fail') {
+    reasons.push('Stop-loss floor validation failed');
+  } else if (row.sl_floor_status !== 'pass') {
+    reasons.push('Stop-loss floor validation is not passed');
+  }
+  if (row.edge_status === 'edge_rejected' || row.edge_status === 'edge_rejected_final') {
+    reasons.push('Out-of-sample edge validation rejected');
+  }
+  return reasons;
+}
+
 router.get('/api/winners', async (c) => {
   const status = c.req.query('status');
   const modeParsed = c.req.query('mode')
@@ -769,6 +783,43 @@ router.get('/api/winners', async (c) => {
 
   _winnersCache.set(cacheKey, { data: rows, ts: now });
   return c.json(rows);
+});
+
+// Exact identity lookup for Explorer. This intentionally searches beyond the
+// default 100-row, fail-closed card population so discovery links always have
+// a deterministic inspection path without promoting excluded candidates.
+router.get('/api/winners/search', async (c) => {
+  const query = c.req.query('q')?.trim();
+  if (!query) return c.json({ error: 'q is required' }, 400);
+  if (query.length > 200) return c.json({ error: 'q must be 200 characters or fewer' }, 400);
+
+  const selectByIdentity = (predicate: ReturnType<typeof sql>) => sql`
+    SELECT w.id,
+           w.name,
+           w.strategy_type_id,
+           w.instrument_id,
+           w.status,
+           w.sl_floor_status,
+           w.edge_status,
+           w.created_at
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id AND r.optimization_mode = w.winner_mode
+    WHERE ${predicate}
+    ORDER BY w.created_at DESC
+    LIMIT 20
+  `;
+
+  const isUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(query);
+  const rows = isUuid
+    ? await selectByIdentity(sql`w.id = ${query}::uuid`)
+    : await selectByIdentity(sql`lower(w.name) = lower(${query})`);
+
+  return c.json({
+    matches: rows.map((row) => ({
+      ...row,
+      exclusion_reasons: explorerExclusionReasons(row),
+    })),
+  });
 });
 
 router.get('/api/winners/:id', async (c) => {
