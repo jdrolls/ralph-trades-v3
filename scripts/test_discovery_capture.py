@@ -1,6 +1,6 @@
 """Exercise the research producer with actual corrected backtest paths."""
 from types import SimpleNamespace
-
+import json
 import numpy as np
 import pandas as pd
 import pytest
@@ -169,6 +169,85 @@ def test_product_local_exclusion_preserves_other_firm_scenarios(monkeypatch):
         'reason': 'missing_market_sessions',
         'detail': '{"missing_session_days":[739509],"session_calendar":"cme_futures"}',
     }]
+
+
+def _coverage_winner():
+    return {
+        'winner_id': 'coverage-fixture', 'run_id': 'coverage-run',
+        'strategy_type_id': 'orb', 'instrument_id': 'NQ',
+        'parameters': {'contract_size': 1}, 'winner_mode': 'eval',
+    }
+
+
+def _complete_coverage_frame():
+    # Weekdays are sufficient here: the shared trading calendar removes full
+    # CME closures from the required set, while the extra early-close weekdays
+    # remain valid observed sessions.
+    index = pd.date_range('2025-01-02T15:00:00Z', '2026-09-15T15:00:00Z',
+                          freq='B', tz='UTC')
+    return pd.DataFrame({'Open': 1.0, 'High': 1.0, 'Low': 1.0,
+                         'Close': 1.0, 'Volume': 1.0}, index=index)
+
+
+def test_market_session_preflight_matches_reference_on_complete_snapshot():
+    frame = _complete_coverage_frame()
+    winner = _coverage_winner()
+    result = capture.preflight_market_session_coverage(winner, frame)
+
+    reference = capture._required_market_session_days(
+        frame.index[0], frame.index[-1], 'cme-globex'
+    )
+    observed = set(map(int, capture.trading_session_ordinals(
+        frame.index, 'cme-globex'
+    )))
+    assert set(reference) <= observed
+    assert len(result['products']) == len(capture.DISCOVERY_EVALUATION_PRODUCTS)
+    assert len(result['eligible_products']) == len(capture.DISCOVERY_EVALUATION_PRODUCTS)
+    assert result['exclusions'] == []
+
+
+def test_incomplete_snapshot_is_accounted_before_expensive_replay(monkeypatch):
+    frame = _complete_coverage_frame()
+    winner = _coverage_winner()
+    expected = capture._required_market_session_days(
+        frame.index[0], frame.index[-1], 'cme-globex'
+    )
+    missing_day = expected[len(expected) // 2]
+    missing_stamp = pd.Timestamp.fromordinal(missing_day).tz_localize('UTC') + pd.Timedelta(hours=15)
+    frame = frame.loc[frame.index != missing_stamp]
+
+    class Loader:
+        def get_data(self, _symbol):
+            return frame
+
+    def should_not_backtest(*_args, **_kwargs):
+        raise AssertionError('coverage preflight must run before signals/backtest')
+
+    monkeypatch.setattr(capture, 'score_winner_all_firms_batched', should_not_backtest)
+    with pytest.raises(capture.CandidateExclusion) as raised:
+        capture.replay_candidate(winner, data_loader=Loader())
+    assert raised.value.reason == 'no_compatible_discovery_product'
+    details = json.loads(raised.value.detail)
+    assert len(details['scenario_exclusions']) == len(capture.DISCOVERY_EVALUATION_PRODUCTS)
+    assert all(item['reason'] == 'missing_market_sessions'
+               for item in details['scenario_exclusions'])
+    assert all(str(missing_day) in item['detail']
+               for item in details['scenario_exclusions'])
+
+
+def test_complete_coverage_preserves_no_backtest_trades_precedence(monkeypatch):
+    frame = _complete_coverage_frame()
+    winner = _coverage_winner()
+
+    class Loader:
+        def get_data(self, _symbol):
+            return frame
+
+    monkeypatch.setattr(capture, 'score_winner_all_firms_batched',
+                        lambda *args, **kwargs: {'__meta__': {'trade_count': 0}})
+    with pytest.raises(capture.CandidateExclusion) as raised:
+        capture.replay_candidate(winner, data_loader=Loader())
+    assert raised.value.reason == 'no_backtest_trades'
 
 
 def test_population_scope_describes_full_inventory_without_prior_publication():
