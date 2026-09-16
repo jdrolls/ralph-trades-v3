@@ -1,27 +1,40 @@
 import Link from 'next/link';
-import type { Winner, WinnerIdentityMatch } from '@/lib/api';
+import type { WinnerIdentityMatch } from '@/lib/api';
 
-export function resolveExternalIdentityMatches(
-  winners: Winner[],
-  matches: WinnerIdentityMatch[],
-): WinnerIdentityMatch[] {
-  return matches.flatMap((match) => {
-    const listed = winners.some((winner) => winner.id === match.id);
-    if (listed && match.exclusion_reasons.length === 0) return [];
-    return [{
-      ...match,
-      exclusion_reasons: listed || match.exclusion_reasons.length > 0
-        ? match.exclusion_reasons
-        : ['Outside the 100 strategies currently loaded by Explorer'],
-    }];
-  });
+export function partitionExplorerResults(matches: WinnerIdentityMatch[]) {
+  return {
+    eligible: matches.filter((match) => match.exclusion_reasons.length === 0),
+    excluded: matches.filter((match) => match.exclusion_reasons.length > 0),
+  };
+}
+
+export function ExplorerSearchState({
+  query,
+  pending,
+  failed,
+  empty,
+}: {
+  query: string;
+  pending: boolean;
+  failed: boolean;
+  empty: boolean;
+}) {
+  if (!query) return null;
+  if (pending) return <div className="text-center py-12 text-ralph-muted">Searching all strategies…</div>;
+  if (failed) {
+    return <div role="alert" className="text-center py-12 text-red-300">Strategy search is unavailable. Try again.</div>;
+  }
+  if (empty) {
+    return <div className="text-center py-12 text-ralph-muted">No strategies found matching &quot;{query}&quot;</div>;
+  }
+  return null;
 }
 
 export default function ExplorerIdentityMatches({ matches }: { matches: WinnerIdentityMatch[] }) {
   if (matches.length === 0) return null;
 
   return (
-    <section className="space-y-3" aria-label="Exact strategy matches">
+    <section className="space-y-3" aria-label="Strategies excluded from the default Explorer list">
       {matches.map((match) => (
         <div key={match.id} className="rounded-lg border border-amber-500/50 bg-amber-950/20 p-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">

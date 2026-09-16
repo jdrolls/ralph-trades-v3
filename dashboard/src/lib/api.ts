@@ -370,15 +370,7 @@ export interface Winner {
   ft_forward_score_pa?: number | null;
 }
 
-export interface WinnerIdentityMatch {
-  id: string;
-  name: string | null;
-  strategy_type_id: string;
-  instrument_id: string;
-  status: string;
-  sl_floor_status: string | null;
-  edge_status: string | null;
-  created_at: string;
+export interface WinnerIdentityMatch extends Winner {
   exclusion_reasons: string[];
 }
 
@@ -871,9 +863,9 @@ export const api = {
   run: (id: string) => fetchAPI<Run>(`/api/runs/${id}`),
   
   winners: () => fetchAPI<Winner[]>('/api/winners'),
-  winnerIdentitySearch: (query: string, init?: RequestInit) => {
+  winnerSearch: (query: string, init?: RequestInit) => {
     const searchParams = new URLSearchParams({ q: query });
-    return fetchAPI<{ matches: WinnerIdentityMatch[] }>(`/api/winners/search?${searchParams}`, init);
+    return fetchAPI<{ matches: WinnerIdentityMatch[]; truncated: boolean }>(`/api/winners/search?${searchParams}`, init);
   },
   winner: (id: string) => fetchAPI<Winner>(`/api/winners/${id}`),
   
