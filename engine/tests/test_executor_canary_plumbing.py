@@ -146,7 +146,7 @@ asyncio.run(exercise())
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_executor_load_reload_shapes_and_real_seat_predicate_remain_pinned() -> None:
+def test_executor_load_reload_use_shared_entry_eligibility_contract() -> None:
     source = EXECUTOR_PATH.read_text()
     load_block = source.split("async def load_strategies", 1)[1].split(
         "async def _maybe_reload_strategies", 1
@@ -163,8 +163,5 @@ def test_executor_load_reload_shapes_and_real_seat_predicate_remain_pinned() -> 
     assert 'getattr(s, "executor_revision", "stable")' in load_block
 
     normalized = " ".join(source.split())
-    pinned = (
-        "AND (ls.role <> 'live' OR ls.execution_status IN "
-        "('execution_verified', 'grandfathered'))"
-    )
-    assert normalized.count(pinned) == 2
+    assert normalized.count("live_strategy_entry_eligibility(ls.id)") >= 4
+    assert "AS authorization_revision" in normalized

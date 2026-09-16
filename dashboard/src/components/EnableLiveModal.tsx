@@ -89,10 +89,11 @@ interface EnableLiveModalProps {
   accounts: SimAccountEntry[];
   onClose: () => void;
   onEnable: (winnerId: string, config: EnableStrategyConfig) => Promise<void>;
+  onSaveDisabled?: (winnerId: string, config: EnableStrategyConfig) => Promise<void>;
   defaultAccountId?: number | null;
 }
 
-export default function EnableLiveModal({ winner, accounts, onClose, onEnable, defaultAccountId }: EnableLiveModalProps) {
+export default function EnableLiveModal({ winner, accounts, onClose, onEnable, onSaveDisabled, defaultAccountId }: EnableLiveModalProps) {
   const instrumentId = winner.instrument_id || '';
   const hasMini = HAS_MINI_INSTRUMENTS.has(instrumentId);
   const requiresInteger = !hasMini;
@@ -168,6 +169,24 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, d
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to enable strategy');
+    } finally {
+      setSubmitting(false);
+      submitGuardRef.current.end();
+    }
+  }
+
+  async function handleSaveDisabled() {
+    if (submitting || !onSaveDisabled || !canSubmit(false, accounts.length)) return;
+    if (!submitGuardRef.current.begin()) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSaveDisabled(winner.id, buildEnablePayload({
+        accountId, contractSize, maxDrawdown, dailyLossLimit, maxPositions,
+      }));
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to save assignment');
     } finally {
       setSubmitting(false);
       submitGuardRef.current.end();
@@ -329,6 +348,16 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, d
           >
             Cancel
           </button>
+          {onSaveDisabled && (
+            <button
+              type="button"
+              onClick={handleSaveDisabled}
+              disabled={submitting}
+              className="px-4 py-2 text-sm border border-ralph-border text-ralph-text rounded hover:bg-ralph-bg disabled:opacity-50"
+            >
+              Save disabled
+            </button>
+          )}
           <button
             type="button"
             onClick={handleSubmit}

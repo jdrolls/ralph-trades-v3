@@ -13,8 +13,10 @@
  */
 
 import type { Context, Next } from 'hono';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const STARTUP_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? '';
+const STARTUP_OPERATOR_SECRET = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? '';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 if (IS_PROD && STARTUP_INTERNAL_SECRET.length < 32) {
@@ -23,15 +25,55 @@ if (IS_PROD && STARTUP_INTERNAL_SECRET.length < 32) {
   );
   process.exit(1);
 }
+if (IS_PROD && STARTUP_OPERATOR_SECRET.length < 32) {
+  throw new Error(
+    '[ralph-api] FATAL: RALPH_OPERATOR_SIGNING_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
+  );
+}
 
 export const AUTH_EXEMPT_PATHS = new Set(['/health', '/api/health']);
 export const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+export const OPERATOR_SUBJECT_HEADER = 'x-ralph-operator-subject';
+export const OPERATOR_EMAIL_HEADER = 'x-ralph-operator-email';
+export const OPERATOR_SIGNATURE_HEADER = 'x-ralph-operator-signature';
+
+export type TrustedOperator = {
+  subject: string;
+  email: string | null;
+  source: 'cloudflare_access';
+};
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+/**
+ * The dashboard signs the identity it learned from a verified Cloudflare
+ * Access JWT before forwarding the request.  The API refuses plain inbound
+ * actor headers: this keeps a caller from selecting an operator by JSON or a
+ * forged header while preserving the existing bearer boundary.
+ */
+function trustedOperatorFromRequest(c: Context): TrustedOperator | null {
+  const subject = c.req.header(OPERATOR_SUBJECT_HEADER)?.trim() ?? '';
+  const emailRaw = c.req.header(OPERATOR_EMAIL_HEADER)?.trim().toLowerCase() ?? '';
+  const signature = c.req.header(OPERATOR_SIGNATURE_HEADER)?.trim() ?? '';
+  const signingSecret = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? '';
+  if (signingSecret.length < 32 || !subject || !signature || subject.length > 256 || emailRaw.length > 320) return null;
+
+  const identity = `${subject}\n${emailRaw}`;
+  const expected = createHmac('sha256', signingSecret)
+    .update(identity)
+    .digest('hex');
+  if (signature.length !== expected.length) return null;
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  return { subject, email: emailRaw || null, source: 'cloudflare_access' };
+}
+
+export function getTrustedOperator(c: Context): TrustedOperator | null {
+  return c.get('trustedOperator' as never) as TrustedOperator | null;
 }
 
 export async function requireBearerAuth(c: Context, next: Next) {
@@ -46,6 +88,7 @@ export async function requireBearerAuth(c: Context, next: Next) {
   if (!timingSafeEqualStr(header, expected)) {
     return c.json({ error: 'unauthorized' }, 401);
   }
+  c.set('trustedOperator' as never, trustedOperatorFromRequest(c) as never);
   return next();
 }
 

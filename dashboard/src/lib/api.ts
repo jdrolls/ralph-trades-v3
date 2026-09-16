@@ -1089,12 +1089,44 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(config),
     }),
+  liveCreateAssignment: (winnerId: string, config: EnableStrategyConfig) =>
+    fetchAPI<LiveStrategyEntry>('/api/live/assignments', {
+      method: 'POST',
+      body: JSON.stringify({ winner_id: winnerId, ...config }),
+    }),
+  liveActivationPreview: (id: number) =>
+    fetchAPI<ActivationPreview>(`/api/live/assignments/${id}/activation-preview`),
+  liveActivateAssignment: (id: number, request: ActivationRequest) =>
+    fetchAPI<LiveStrategyEntry & { authorization_id?: string | null; mode: 'normal' | 'override' }>(
+      `/api/live/assignments/${id}/activate`,
+      { method: 'POST', body: JSON.stringify(request) },
+    ),
+  liveAuthorizationHistory: (id: number) =>
+    fetchAPI<{ authorizations: LiveAuthorization[]; events: AuthorizationEvent[] }>(
+      `/api/live/assignments/${id}/authorization-history`,
+    ),
   liveDiversificationCheck: (winnerId: string, accountId: number) =>
     fetchAPI<DiversificationCheckResult>(
       `/api/live/diversification-check?winner_id=${encodeURIComponent(winnerId)}&account_id=${accountId}`,
     ),
-  liveDisableStrategy: (id: number) =>
-    fetchAPI<{ ok: boolean }>(`/api/live/strategies/${id}/disable`, { method: 'POST' }),
+  liveDisableStrategy: (id: number, expectedUpdatedAt?: string, reason = 'Disabled from Strategy Management') =>
+    fetchAPI<{ ok: boolean }>(`/api/live/assignments/${id}/disable`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expected_updated_at: expectedUpdatedAt,
+        reason,
+        idempotency_key: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-disable`,
+      }),
+    }),
+  liveRevokeAuthorization: (id: number, expectedUpdatedAt: string, reason: string) =>
+    fetchAPI<{ ok: boolean }>(`/api/live/assignments/${id}/authorization/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expected_updated_at: expectedUpdatedAt,
+        reason,
+        idempotency_key: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-revoke`,
+      }),
+    }),
   liveAddAccount: (name: string, tradovateAccountId: string, environment = 'demo') =>
     fetchAPI<SimAccountEntry>('/api/live/accounts', {
       method: 'POST',
@@ -1257,6 +1289,104 @@ export interface LiveStrategyEntry {
   daily_pnl: number;
   total_pnl: number;
   last_signal_time: string | null;
+  created_at: string;
+  updated_at: string;
+  role?: string;
+  execution_status?: string | null;
+  edge_status?: string | null;
+  authorization_id?: string | null;
+  authorization_revision?: number | null;
+  authorization_actor?: string | null;
+  authorization_expires_at?: string | null;
+  runtime_loaded_at?: string | null;
+  runtime_loaded_fingerprint?: string | null;
+  runtime_acknowledged?: boolean;
+}
+
+export type EligibilityGateCode =
+  | 'edge_rejected'
+  | 'execution_verification_pending'
+  | 'execution_failed'
+  | 'quarantined'
+  | 'inactive_account'
+  | string;
+
+export interface ActivationPreview {
+  live_strategy_id: number;
+  winner_id: string;
+  sim_account_id: number;
+  account_name: string;
+  winner_name: string;
+  edge_status: string | null;
+  execution_status: string | null;
+  is_enabled: boolean;
+  updated_at: string;
+  fingerprint: string;
+  configuration: {
+    assignment?: {
+      contract_size?: number;
+      max_positions?: number;
+      daily_loss_limit?: number | null;
+      max_drawdown?: number | null;
+      session_start?: string | null;
+      session_end?: string | null;
+    };
+    master?: {
+      name?: string;
+      broker_account_name?: string | null;
+      environment?: string | null;
+    };
+    active_followers?: Array<{
+      id?: number;
+      account_name?: string | null;
+      firm?: string | null;
+      status?: string | null;
+    }>;
+  };
+  gate_codes: EligibilityGateCode[];
+  waivable_gate_codes: EligibilityGateCode[];
+  operational_blockers: EligibilityGateCode[];
+  normally_eligible: boolean;
+  entry_eligible: boolean;
+  active_authorization: LiveAuthorization | null;
+  runtime: {
+    loaded_at: string | null;
+    loaded_fingerprint: string | null;
+    acknowledged: boolean;
+  };
+}
+
+export interface ActivationRequest {
+  mode: 'normal' | 'override';
+  expected_updated_at: string;
+  preview_fingerprint: string;
+  idempotency_key: string;
+  reason?: string;
+  gate_codes?: EligibilityGateCode[];
+  expires_at?: string | null;
+}
+
+export interface LiveAuthorization {
+  id: string;
+  live_strategy_id: number;
+  revision: number;
+  actor: string;
+  reason: string;
+  gate_codes: EligibilityGateCode[];
+  config_fingerprint: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  revoked_by?: string | null;
+  revoke_reason?: string | null;
+}
+
+export interface AuthorizationEvent {
+  id: number;
+  authorization_id: string;
+  event_type: 'granted' | 'revoked' | 'invalidated' | string;
+  actor: string;
+  reason: string | null;
   created_at: string;
 }
 

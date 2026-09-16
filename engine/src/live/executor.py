@@ -1245,6 +1245,11 @@ class LiveStrategy:
     # #1097: per-seat executor cohort. Existing and defensively-constructed
     # strategies stay on stable unless explicitly designated by the guarded CLI.
     executor_revision: str = "stable"
+    # #1943: monotonically increasing assignment authorization revision.  This
+    # is loaded with the DB eligibility snapshot so a grant/revoke/configuration
+    # change is visible to the hot-reload fingerprint and dispatch guard.
+    authorization_revision: int = 0
+    configuration_fingerprint: str = ""
     winner_instrument_id: str = ""  # Preserve DB identity alongside the canonical feed key.
     contract_size: float = 1.0
     max_positions: Optional[int] = None
@@ -2186,6 +2191,9 @@ class StrategyExecutor:
                            -- live-trading-check canary. Selected so the loaded LiveStrategy
                            -- can be inspected/logged.
                            ls.role, ls.execution_status, ls.executor_revision,
+                           COALESCE((live_strategy_entry_eligibility(ls.id)->>'authorization_revision')::bigint, 0)
+                               AS authorization_revision,
+                           live_strategy_configuration_fingerprint(ls.id) AS configuration_fingerprint,
                            w.parameters, w.name as winner_name, ls.sim_account_id, sa.tradovate_account_id,
                            COALESCE(sa.broker_account_name, sa.name) as broker_account_name,
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
@@ -2300,16 +2308,10 @@ class StrategyExecutor:
                         LIMIT 1
                     ) real_bal ON TRUE
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
-                      -- #488 FT-pipeline P5 cutover: a real (role='live') seat may trade only
-                      -- when it is execution-verified, or explicitly grandfathered (the
-                      -- pre-existing live seats the P0 migration kept legal at cutover — they
-                      -- keep running; no trading outage). Bench/test sims (role <> 'live') are
-                      -- UNAFFECTED so execution-verify keeps scoring them. NULL execution_status
-                      -- on a real seat fails SAFE (excluded). The DB invariant
-                      -- (trg_live_strategies_verification_guard, gated by ft_pipeline_config)
-                      -- is the backstop; this predicate is defense-in-depth at the executor.
-                      AND (ls.role <> 'live'
-                           OR ls.execution_status IN ('execution_verified', 'grandfathered'))
+                      -- #1943: the DB function is the single eligibility contract
+                      -- shared with API/guard. It includes assignment-scoped
+                      -- authorization and must fail closed on missing/degraded data.
+                      AND (ls.role <> 'live' OR live_strategy_entry_eligible(ls.id))
                 """)
             ).fetchall()
             # #1097: cache an immutable rollout snapshot alongside the strategy
@@ -2413,6 +2415,8 @@ class StrategyExecutor:
                     if row.executor_revision in ("stable", "canary")
                     else "stable"
                 ),
+                authorization_revision=int(row.authorization_revision or 0),
+                configuration_fingerprint=row.configuration_fingerprint or "",
                 contract_size=float(row.contract_size or 1.0),
                 max_positions=row.max_positions,  # None = no limit (faithful execution)
                 daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
@@ -2591,6 +2595,7 @@ class StrategyExecutor:
             )
 
         log.info("strategies_loaded: count=%d", len(self.strategies))
+        self._persist_runtime_acknowledgements()
 
         # #708: exit-fill attribution collision guard. `_lookup_broker_exit_fill_price`
         # matches nt_executions rows by account + base-instrument + close-side + time,
@@ -2715,7 +2720,166 @@ class StrategyExecutor:
             # a seat identity that no longer matches the DB.
             getattr(s, "role", "") or "",
             getattr(s, "executor_revision", "stable") or "stable",
+            int(getattr(s, "authorization_revision", 0) or 0),
+            getattr(s, "configuration_fingerprint", "") or "",
         )
+
+    @staticmethod
+    def _row_value(row, name: str, index: int = 0):
+        """Read a SQLAlchemy or lightweight test row without widening failures."""
+        value = getattr(row, name, None)
+        if value is not None:
+            return value
+        try:
+            return row[index]
+        except (IndexError, KeyError, TypeError):
+            return None
+
+    def _entry_eligibility_snapshot(
+        self, strategy_id: int, expected_fingerprint: str = ""
+    ) -> tuple[bool, int | None]:
+        """Read the shared DB entry gate immediately before a new order.
+
+        The function is deliberately authoritative: a missing row, false result,
+        malformed revision, or DB error all fail closed.  The revision is returned
+        separately so the in-memory config acknowledgement and reload fingerprint
+        identify the exact authorization generation that was observed.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT live_strategy_entry_eligible(ls.id) AS eligible,
+                               live_strategy_entry_eligibility(ls.id) AS eligibility,
+                               live_strategy_configuration_fingerprint(ls.id) AS configuration_fingerprint,
+                               COALESCE((live_strategy_entry_eligibility(ls.id)->>'authorization_revision')::bigint, 0)
+                                   AS authorization_revision
+                        FROM live_strategies ls
+                        WHERE ls.id = :strategy_id AND ls.is_enabled = TRUE
+                    """),
+                    {"strategy_id": strategy_id},
+                ).fetchone()
+            if row is None:
+                log.error(
+                    "entry_authorization_blocked: strategy_id=%d reason=assignment_missing",
+                    strategy_id,
+                )
+                return False, None
+            eligible = self._row_value(row, "eligible", 0)
+            current_fingerprint = self._row_value(row, "configuration_fingerprint", 2)
+            revision_raw = self._row_value(row, "authorization_revision", 3)
+            revision = int(revision_raw)
+            if expected_fingerprint and current_fingerprint != expected_fingerprint:
+                log.warning(
+                    "entry_authorization_blocked: strategy_id=%d reason=config_fingerprint_changed",
+                    strategy_id,
+                )
+                return False, revision if revision >= 0 else None
+            if eligible is not True or revision < 0:
+                log.warning(
+                    "entry_authorization_blocked: strategy_id=%d eligible=%s revision=%s",
+                    strategy_id, eligible, revision_raw,
+                )
+                return False, revision if revision >= 0 else None
+            return True, revision
+        except Exception as exc:  # noqa: BLE001 - money gate must fail closed
+            log.error(
+                "entry_authorization_read_failed: strategy_id=%d error=%s — entry blocked",
+                strategy_id, type(exc).__name__,
+            )
+            return False, None
+
+    def _entry_authorization_required(self, strategy: "LiveStrategy") -> bool:
+        """Apply #1943 only to real live assignments.
+
+        Bench/test seats remain executor-managed so forward-test evidence can
+        continue to accumulate; the shared SQL contract adjudicates those seats
+        separately when they are promoted to ``role='live'``.
+        """
+        return getattr(strategy, "role", "") == "live"
+
+    def _persist_runtime_acknowledgements(self) -> None:
+        """Persist the loaded assignment/config/authorization acknowledgement.
+
+        This is an additive rollout seam. Older databases have no acknowledgement
+        table or canonical fingerprint function, so the capability is discovered
+        without referencing absent objects; once the migration is present, every
+        successfully loaded assignment gets a narrow row-scoped acknowledgement.
+        A failed acknowledgement never turns a valid load into an empty executor,
+        but is logged for operator visibility.
+        """
+        if not self.strategies:
+            return
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                supported = db.execute(
+                    text("SELECT to_regclass('public.live_strategy_runtime_acknowledgements') IS NOT NULL"),
+                ).scalar()
+                if supported is not True:
+                    return
+                fingerprint_fn = db.execute(
+                    text("""
+                        SELECT to_regprocedure(
+                            'public.live_strategy_configuration_fingerprint(integer,jsonb)'
+                        ) IS NOT NULL
+                    """),
+                ).scalar()
+                if fingerprint_fn is not True:
+                    return
+                for strategy in self.strategies:
+                    eligibility_row = db.execute(
+                        text("""
+                            SELECT live_strategy_entry_eligibility(:strategy_id) AS eligibility,
+                                   live_strategy_configuration_fingerprint(:strategy_id) AS config_fingerprint
+                        """),
+                        {"strategy_id": strategy.id},
+                    ).fetchone()
+                    config_fingerprint = self._row_value(eligibility_row, "config_fingerprint", 1)
+                    if not isinstance(config_fingerprint, str) or not config_fingerprint:
+                        log.error(
+                            "runtime_strategy_acknowledgement_skipped: strategy_id=%d "
+                            "reason=missing_config_fingerprint",
+                            strategy.id,
+                        )
+                        continue
+                    eligibility = self._row_value(eligibility_row, "eligibility", 0) or {}
+                    if isinstance(eligibility, str):
+                        eligibility = json.loads(eligibility)
+                    auth_id = eligibility.get("authorization_id") if isinstance(eligibility, dict) else None
+                    db_revision = eligibility.get("authorization_revision") if isinstance(eligibility, dict) else None
+                    db.execute(
+                        text("""
+                            INSERT INTO live_strategy_runtime_acknowledgements
+                                (live_strategy_id, configuration_fingerprint, authorization_id,
+                                 authorization_revision, state, detail, observed_at)
+                            VALUES (:strategy_id, :config_fingerprint, :authorization_id,
+                                    :authorization_revision, 'loaded', CAST(:detail AS jsonb), NOW())
+                            ON CONFLICT (live_strategy_id) DO UPDATE SET
+                                configuration_fingerprint = EXCLUDED.configuration_fingerprint,
+                                authorization_id = EXCLUDED.authorization_id,
+                                authorization_revision = EXCLUDED.authorization_revision,
+                                state = EXCLUDED.state,
+                                detail = EXCLUDED.detail,
+                                observed_at = EXCLUDED.observed_at,
+                                received_at = NOW()
+                        """),
+                        {
+                            "strategy_id": strategy.id,
+                            "config_fingerprint": config_fingerprint,
+                            "authorization_id": int(auth_id) if auth_id is not None else None,
+                            "authorization_revision": int(db_revision) if db_revision is not None else 0,
+                            "detail": json.dumps(eligibility, sort_keys=True, default=str),
+                        },
+                    )
+        except Exception as exc:  # noqa: BLE001 - acknowledgement is observability
+            log.error(
+                "runtime_strategy_acknowledgement_failed: loaded=%d error=%s",
+                len(self.strategies), type(exc).__name__,
+            )
 
     async def _maybe_reload_strategies(self) -> None:
         """Check if enabled strategies changed in DB and reload if needed."""
@@ -2727,15 +2891,16 @@ class StrategyExecutor:
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
                            ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
                            ls.orphan_quarantined_at, ls.entry_timing_mode,
-                           ls.role, ls.executor_revision
+                           ls.role, ls.executor_revision,
+                           COALESCE((live_strategy_entry_eligibility(ls.id)->>'authorization_revision')::bigint, 0)
+                               AS authorization_revision,
+                           live_strategy_configuration_fingerprint(ls.id) AS configuration_fingerprint
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
-                      -- #488: MUST mirror load_strategies()'s real-seat predicate exactly,
-                      -- or db_ids and self.strategies diverge and the hot-reload flaps
-                      -- (an unverified real seat would be perpetually "added" then dropped).
-                      AND (ls.role <> 'live'
-                           OR ls.execution_status IN ('execution_verified', 'grandfathered'))
+                      -- #1943: keep reload membership on the same DB eligibility
+                      -- contract used by startup and dispatch.
+                      AND (ls.role <> 'live' OR live_strategy_entry_eligible(ls.id))
                 """)
             ).fetchall()
             # Feature phase transitions are rollout state in their own right;
@@ -2790,6 +2955,8 @@ class StrategyExecutor:
                 # the in-memory sanitized role (''), forcing a 60s reload/resubscribe loop.
                 (row.role if row.role in ("live", "bench", "test") else ""),
                 (row.executor_revision if row.executor_revision in ("stable", "canary") else "stable"),
+                int(row.authorization_revision or 0),
+                row.configuration_fingerprint or "",
             )
             if db_fp != self._strategy_field_fingerprint(s):
                 diverged.append(row.id)
@@ -2819,6 +2986,10 @@ class StrategyExecutor:
         # reload checks so a DB correction clears stale validation failures
         # without forcing the heavy strategy reload / IBKR resubscribe path.
         await self._maybe_refresh_follower_accounts()
+        # Refresh the exact-revision runtime receipt on every reload poll so
+        # the dashboard can distinguish a live executor from a stale matching
+        # acknowledgement left by a stopped process.
+        self._persist_runtime_acknowledgements()
 
     def _read_latest_account_snapshot(
         self, account_name: Optional[str]
@@ -5340,6 +5511,32 @@ class StrategyExecutor:
             _dispatch_sl_ticks = 0
         for attempt in range(1, 3):
             _order_format_used = None
+            # #1943: do not create an unresolved-entry quarantine for a row that
+            # is already disabled or ineligible.  The shared DB function is
+            # re-read again immediately before the broker call below because a
+            # disable/revoke may race this preparation work.
+            if self._entry_authorization_required(strategy):
+                entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
+                    strategy.id, strategy.configuration_fingerprint
+                )
+            else:
+                entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
+            if not entry_allowed:
+                log.warning(
+                    "entry_dispatch_suppressed: strategy_id=%d reason=authorization_gate",
+                    strategy.id,
+                )
+                return
+            expected_revision = getattr(strategy, "authorization_revision", 0)
+            if authorization_revision != expected_revision:
+                log.warning(
+                    "entry_dispatch_suppressed: strategy_id=%d "
+                    "reason=authorization_revision_changed loaded=%s current=%s",
+                    strategy.id, expected_revision, authorization_revision,
+                )
+                return
+            if authorization_revision is not None:
+                strategy.authorization_revision = authorization_revision
             if self.broker == "crosstrade":
                 # Persist the entry gate BEFORE the fire-and-forget webhook.
                 # A process crash after an accepted send must restart into a
@@ -5379,6 +5576,30 @@ class StrategyExecutor:
                             getattr(strategy, "id", "?"), type(exc).__name__,
                         )
 
+                # #1943: final fail-closed check at the order-dispatch boundary.
+                # Existing-position management uses separate close paths and
+                # never reaches this entry-only gate.
+                if self._entry_authorization_required(strategy):
+                    entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
+                        strategy.id, strategy.configuration_fingerprint
+                    )
+                else:
+                    entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
+                if not entry_allowed:
+                    log.warning(
+                        "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
+                        strategy.id,
+                    )
+                    return
+                if authorization_revision != getattr(strategy, "authorization_revision", 0):
+                    log.warning(
+                        "entry_dispatch_suppressed: strategy_id=%d "
+                        "reason=authorization_revision_changed_at_dispatch loaded=%s current=%s",
+                        strategy.id, getattr(strategy, "authorization_revision", 0),
+                        authorization_revision,
+                    )
+                    return
+
                 try:
                     result = await self._execute_crosstrade(
                         strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks, instrument,
@@ -5398,6 +5619,29 @@ class StrategyExecutor:
                         error=getattr(result, "error", None),
                     )
             else:
+                # #1943: the fallback broker has the same fresh entry gate as
+                # CrossTrade.  Exit/position-management methods do not call
+                # this entry dispatch loop.
+                if self._entry_authorization_required(strategy):
+                    entry_allowed, authorization_revision = self._entry_eligibility_snapshot(
+                        strategy.id, strategy.configuration_fingerprint
+                    )
+                else:
+                    entry_allowed, authorization_revision = True, getattr(strategy, "authorization_revision", 0)
+                if not entry_allowed:
+                    log.warning(
+                        "entry_dispatch_suppressed: strategy_id=%d reason=authorization_changed",
+                        strategy.id,
+                    )
+                    return
+                if authorization_revision != getattr(strategy, "authorization_revision", 0):
+                    log.warning(
+                        "entry_dispatch_suppressed: strategy_id=%d "
+                        "reason=authorization_revision_changed_at_dispatch loaded=%s current=%s",
+                        strategy.id, getattr(strategy, "authorization_revision", 0),
+                        authorization_revision,
+                    )
+                    return
                 result = await self._execute_tradovate(strategy, action, quantity, _dispatch_tp_ticks, _dispatch_sl_ticks)
 
             if getattr(result, "status", "") != "Rejected":

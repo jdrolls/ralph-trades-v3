@@ -4,12 +4,17 @@ import { useEffect, useState, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import { api, AvailableWinner, SimAccountEntry, LiveStrategyEntry, EnableStrategyConfig } from '@/lib/api';
 import EnableLiveModal from '@/components/EnableLiveModal';
+import AssignmentActivationModal from '@/components/AssignmentActivationModal';
+import AssignmentHistoryModal from '@/components/AssignmentHistoryModal';
 
 export default function StrategyManagement() {
   const [winners, setWinners] = useState<AvailableWinner[]>([]);
   const [liveStrategies, setLiveStrategies] = useState<LiveStrategyEntry[]>([]);
   const [accounts, setAccounts] = useState<SimAccountEntry[]>([]);
   const [enableWinner, setEnableWinner] = useState<AvailableWinner | null>(null);
+  const [activateAssignment, setActivateAssignment] = useState<LiveStrategyEntry | null>(null);
+  const [historyAssignment, setHistoryAssignment] = useState<LiveStrategyEntry | null>(null);
+  const [accountFilter, setAccountFilter] = useState<number | 'all'>('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -52,21 +57,37 @@ export default function StrategyManagement() {
   useEffect(() => { setPage(1); }, [search]);
 
   const handleEnable = async (winnerId: string, config: EnableStrategyConfig) => {
-    await api.liveEnableStrategy(winnerId, config);
+    const assignment = await api.liveCreateAssignment(winnerId, config);
     try {
+      const preview = await api.liveActivationPreview(assignment.id);
+      await api.liveActivateAssignment(assignment.id, {
+        mode: 'normal',
+        expected_updated_at: preview.updated_at,
+        preview_fingerprint: preview.fingerprint,
+        idempotency_key: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-activate`,
+      });
       await fetchData();
-    } catch {
-      // Enable already committed; a refresh failure must not look like an enable failure.
+    } catch (err) {
+      // Assignment creation already committed. Refresh so the disabled row is
+      // visible for an explicit override review instead of encouraging retry.
+      await fetchData();
+      throw err;
     }
   };
 
   const handleDisable = async (id: number) => {
     try {
-      await api.liveDisableStrategy(id);
+      const row = liveStrategies.find((strategy) => strategy.id === id);
+      await api.liveDisableStrategy(id, row?.updated_at);
       await fetchData();
     } catch (err) {
       setError('Failed to disable strategy');
     }
+  };
+
+  const handleSaveDisabled = async (winnerId: string, config: EnableStrategyConfig) => {
+    await api.liveCreateAssignment(winnerId, config);
+    await fetchData();
   };
 
   if (loading) return <div className="text-ralph-muted">Loading...</div>;
@@ -76,6 +97,13 @@ export default function StrategyManagement() {
       <div>
         <Link href="/live" className="text-sm text-ralph-muted hover:text-ralph-accent mb-1 inline-block">&larr; Back to Live</Link>
         <h1 className="text-2xl font-bold text-ralph-text">Strategy Management</h1>
+        <div className="mt-3 flex items-center gap-2 text-sm">
+          <label htmlFor="account-filter" className="text-ralph-muted">Account</label>
+          <select id="account-filter" value={accountFilter} onChange={(e) => setAccountFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))} className="bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-ralph-text">
+            <option value="all">All accounts</option>
+            {accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
+          </select>
+        </div>
       </div>
 
       {error && (
@@ -87,9 +115,11 @@ export default function StrategyManagement() {
 
       {/* Currently Live Strategies — split by category */}
       {(() => {
-        const enabled = liveStrategies.filter((s) => s.is_enabled);
+        const scoped = liveStrategies.filter((s) => accountFilter === 'all' || s.sim_account_id === accountFilter);
+        const enabled = scoped.filter((s) => s.is_enabled);
         const copyTrade = enabled.filter((s) => s.account_name?.startsWith('SimCT-'));
         const forward = enabled.filter((s) => !s.account_name?.startsWith('SimCT-'));
+        const disabled = scoped.filter((s) => !s.is_enabled);
 
         const renderRows = (rows: typeof enabled) => (
           <div className="overflow-x-auto">
@@ -104,6 +134,7 @@ export default function StrategyManagement() {
                 <th className="px-3 py-2 text-right" title="Score on data from discovery date forward (out-of-sample)">Fwd</th>
                 <th className="px-3 py-2 text-right" title="Score on last 30 days only (regime sensitivity)">30d</th>
                 <th className="px-3 py-2 text-right" title="Total P&L from live trading">P&L</th>
+                <th className="px-3 py-2">Eligibility</th>
                 <th className="px-3 py-2 text-right">Actions</th>
               </tr>
             </thead>
@@ -144,13 +175,20 @@ export default function StrategyManagement() {
                         ${Number(s.total_pnl).toFixed(0)}
                       </span>
                     </td>
+                    <td className="px-3 py-2 text-xs text-ralph-muted">
+                      {s.edge_status ?? 'unknown'} / {s.execution_status ?? 'unknown'}
+                      {s.authorization_id && <div className="text-yellow-300">owner override</div>}
+                      {s.is_enabled && <div className={s.runtime_acknowledged ? 'text-green-400' : 'text-yellow-400'}>{s.runtime_acknowledged ? 'loaded exact revision' : 'awaiting or stale acknowledgement'}</div>}
+                    </td>
                     <td className="px-3 py-2 text-right">
-                      <button
-                        onClick={() => handleDisable(s.id)}
-                        className="px-2 py-1 text-xs text-red-400 border border-red-400/30 rounded hover:bg-red-400/10"
-                      >
-                        Disable
-                      </button>
+                      <div className="flex justify-end gap-2">
+                      <button onClick={() => setHistoryAssignment(s)} className="px-2 py-1 text-xs text-ralph-muted border border-ralph-border rounded hover:bg-ralph-bg">History</button>
+                      {s.is_enabled ? (
+                        <button onClick={() => handleDisable(s.id)} className="px-2 py-1 text-xs text-red-400 border border-red-400/30 rounded hover:bg-red-400/10">Disable</button>
+                      ) : (
+                        <button onClick={() => setActivateAssignment(s)} className="px-2 py-1 text-xs text-ralph-accent border border-ralph-accent/30 rounded hover:bg-ralph-accent/10">Review and enable</button>
+                      )}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -162,15 +200,20 @@ export default function StrategyManagement() {
 
         if (enabled.length === 0) {
           return (
-            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-              <div className="px-4 py-3 border-b border-ralph-border">
-                <h2 className="text-lg font-semibold text-ralph-text">Live Strategies (0)</h2>
-                <p className="text-xs text-ralph-muted mt-1">
-                  Scores refreshed weekly (Mon 11:00 UTC). Color: <span className="text-green-400">held</span> / <span className="text-yellow-400">degraded</span> / <span className="text-red-400">stale</span>
-                </p>
+            <>
+              <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-ralph-border">
+                  <h2 className="text-lg font-semibold text-ralph-text">Live Strategies (0)</h2>
+                </div>
+                <div className="p-6 text-center text-ralph-muted">No strategies are currently live.</div>
               </div>
-              <div className="p-6 text-center text-ralph-muted">No strategies are currently live.</div>
-            </div>
+              <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-ralph-border">
+                  <h2 className="text-lg font-semibold text-ralph-text">Disabled assignments ({disabled.length})</h2>
+                </div>
+                {disabled.length === 0 ? <div className="p-6 text-center text-ralph-muted">No saved assignments.</div> : renderRows(disabled)}
+              </div>
+            </>
           );
         }
 
@@ -203,6 +246,14 @@ export default function StrategyManagement() {
               ) : (
                 renderRows(forward)
               )}
+            </div>
+
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-ralph-border">
+                <h2 className="text-lg font-semibold text-ralph-text">Disabled assignments ({disabled.length})</h2>
+                <p className="text-xs text-ralph-muted mt-1">Saved account-specific assignments remain visible and can be reviewed against current eligibility.</p>
+              </div>
+              {disabled.length === 0 ? <div className="p-6 text-center text-ralph-muted text-sm">No disabled assignments.</div> : renderRows(disabled)}
             </div>
           </>
         );
@@ -251,12 +302,12 @@ export default function StrategyManagement() {
                     )}
                   </td>
                   <td className="px-4 py-2 text-right">
-                    {!w.is_live && accounts.length > 0 && (
+                    {accounts.length > 0 && (
                       <button
                         onClick={() => setEnableWinner(w)}
                         className="px-2 py-1 text-xs text-ralph-accent border border-ralph-accent/30 rounded hover:bg-ralph-accent/10"
                       >
-                        Trade
+                        Add to account
                       </button>
                     )}
                   </td>
@@ -298,6 +349,21 @@ export default function StrategyManagement() {
           accounts={accounts}
           onClose={() => setEnableWinner(null)}
           onEnable={handleEnable}
+          onSaveDisabled={handleSaveDisabled}
+        />
+      )}
+      {activateAssignment && (
+        <AssignmentActivationModal
+          assignment={activateAssignment}
+          onClose={() => setActivateAssignment(null)}
+          onActivated={fetchData}
+        />
+      )}
+      {historyAssignment && (
+        <AssignmentHistoryModal
+          assignment={historyAssignment}
+          onClose={() => setHistoryAssignment(null)}
+          onChanged={fetchData}
         />
       )}
     </div>
