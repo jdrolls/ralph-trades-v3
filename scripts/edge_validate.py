@@ -84,6 +84,7 @@ import math
 import random
 import hashlib
 import json
+from functools import lru_cache
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -285,85 +286,38 @@ def _receipt_fields(result, *, args=None, insample_expectancy=None,
     Conditions are evaluated independently so the receipt explains all observed
     failures even when the ordered gate stops at the first decisive one.
     """
-    reason = str(result.get("reason") or "")
-    status = result.get("edge_status")
-    if decisive_reason is None:
-        if "NULL discovery_data_end" in reason:
-            decisive_reason = "defer_discovery_boundary_missing"
-        elif "backtest error" in reason or "compute exception" in reason:
-            decisive_reason = "defer_backtest_error"
-        elif "split error" in reason:
-            decisive_reason = "defer_split_error"
-        elif "non-finite Profit / NaT" in reason:
-            decisive_reason = "defer_bad_trade_mark"
-        elif "regime" in reason and "anomal" in reason:
-            decisive_reason = "defer_regime_anomalous"
-        elif "appeal not ripe" in reason or "appeal deferred" in reason:
-            decisive_reason = "defer_appeal_not_ripe"
-        elif "metrics uncomputable" in reason:
-            decisive_reason = "defer_oos_metrics_missing"
-        elif "non-finite OOS" in reason:
-            decisive_reason = "defer_oos_metric_nonfinite"
-        elif "OOS trades <" in reason:
-            decisive_reason = "defer_insufficient_oos_trades"
-        elif "discovery-time (in-sample) expectancy uncomputable" in reason:
-            decisive_reason = "defer_insample_expectancy_missing"
-        elif "CI includes zero" in reason:
-            decisive_reason = "reject_ci_includes_zero"
-        elif "non-positive discovery-time" in reason:
-            decisive_reason = "reject_nonpositive_insample_expectancy"
-        elif "appeal PASSED" in reason:
-            decisive_reason = "pass_appeal_overturned"
-        elif "appeal FAILED" in reason:
-            decisive_reason = "reject_appeal"
-        elif "OOS expectancy" in reason and "floor" in reason:
-            decisive_reason = "reject_expectancy_below_floor"
-        elif status == "edge_validated":
-            decisive_reason = "pass_edge_generalizes"
-        elif status in ("edge_rejected", EDGE_REJECTED_FINAL):
-            decisive_reason = "reject_appeal" if result.get("is_appeal") else "reject_ci_includes_zero"
-        elif status == "discovered":
-            decisive_reason = "rescore_deferred"
-        else:
-            decisive_reason = "unknown"
-
-    if failed_conditions is None:
-        failed_conditions = []
-        oos_exp, ci, n = result.get("oos_expectancy"), result.get("oos_ci_low"), result.get("oos_trade_count")
-        if oos_exp is None: failed_conditions.append("oos_expectancy_missing")
-        if ci is None: failed_conditions.append("oos_ci_low_missing")
-        if n is None: failed_conditions.append("oos_trade_count_missing")
-        if any(v is not None and (not isinstance(v, (int, float)) or not math.isfinite(float(v)))
-               for v in (oos_exp, ci)):
-            failed_conditions.append("oos_metric_nonfinite")
-        if n is not None and args is not None and n < max(HARD_MIN_OOS_TRADES, int(args.min_oos_trades)):
-            failed_conditions.append("insufficient_oos_trades")
-        if ci is not None and isinstance(ci, (int, float)) and math.isfinite(float(ci)) and ci <= 0:
-            failed_conditions.append("ci_includes_zero")
-        ins = insample_expectancy
-        if ins is None and "discovery-time" in reason:
-            failed_conditions.append("insample_expectancy_missing")
-        if ins is not None and isinstance(ins, (int, float)) and math.isfinite(float(ins)):
-            if ins <= 0: failed_conditions.append("insample_expectancy_nonpositive")
-            if oos_exp is not None and args is not None and oos_exp < args.expectancy_bound_frac * ins:
-                failed_conditions.append("expectancy_below_floor")
-        if "regime" in reason and "anomal" in reason:
-            failed_conditions.append("regime_anomalous")
-        if "appeal not ripe" in reason or "appeal deferred" in reason:
-            failed_conditions.append("appeal_not_ripe")
+    if decisive_reason is None or failed_conditions is None:
+        raise ValueError("structured edge receipt requires explicit decisive_reason and failed_conditions")
     # Stable de-duplication prevents a condition being counted twice by consumers.
     result["decisive_reason"] = decisive_reason if decisive_reason in EDGE_REASON_ENUM else "unknown"
     result["failed_conditions"] = list(dict.fromkeys(c for c in failed_conditions if c in EDGE_FAILED_CONDITION_ENUM))
     result["attempt_kind"] = "appeal" if result.get("is_appeal") else ("rescore" if result.get("is_rescore") else "validation")
     if "scoring_fingerprint" not in result:
-        identity = {"schema": EDGE_RECEIPT_SCHEMA_VERSION,
-                    **(result.get("scoring_identity") or {}),
-                    **{k: result.get(k) for k in ("strategy_type", "instrument",
-                                                   "edge_gate_version", "edge_fill_model", "attempt_kind")}}
+        identity = {"schema": EDGE_RECEIPT_SCHEMA_VERSION, "source": _scoring_source_fingerprint(),
+                    "gate": result.get("edge_gate_version"), "fill": result.get("edge_fill_model"),
+                    "config": result.get("gate_config") or {}}
         result["scoring_fingerprint"] = hashlib.sha256(
             json.dumps(identity, sort_keys=True, default=str, separators=(",", ":")).encode()
         ).hexdigest()
     return result
+
+
+@lru_cache(maxsize=1)
+def _scoring_source_fingerprint() -> str:
+    """Hash the source that determines scoring semantics, cached per process."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    paths = ("scripts/edge_validate.py", "engine/src/backtest/vectorized.py",
+             "engine/src/backtest/execution_profile.py", "engine/src/data/loader.py",
+             "engine/src/config.py", "engine/pyproject.toml", "engine/uv.lock")
+    digest = hashlib.sha256()
+    for rel in paths:
+        path = os.path.join(root, rel)
+        digest.update(rel.encode())
+        try:
+            with open(path, "rb") as fh: digest.update(fh.read())
+        except OSError:
+            digest.update(b"<missing>")
+    return digest.hexdigest()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1649,6 +1603,9 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
         status, reason, consumed = decide_appeal_outcome(status, reason, oos_n, first_n)
         result.update(appeal_consumed=consumed, appeal_ci_confidence=ci_confidence)
         reason = f"[appeal ci={ci_confidence:g}] {reason}"
+        if not consumed:
+            decisive_reason = "defer_appeal_not_ripe"
+            failed_conditions = list(dict.fromkeys([*failed_conditions, "appeal_not_ripe"]))
     elif status == "edge_rejected" and (winner.get("edge_appeal_count") or 0) >= 1:
         # A winner whose appeal was already SPENT (overturned to edge_validated, then
         # re-scored later by the all-statuses sweep) has no look left. Landing it in

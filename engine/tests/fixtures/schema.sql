@@ -9964,6 +9964,24 @@ CREATE INDEX idx_execution_transport_attempts_settlement
     ON public.execution_transport_attempts USING btree (attempted_at)
     WHERE (transport_state = ANY (ARRAY['pending'::text, 'uncertain'::text]));
 
+-- #1936 edge verdict receipt snapshot (migration v5.2.12).
+CREATE TYPE public.edge_verdict_reason AS ENUM (
+ 'defer_discovery_boundary_missing','defer_backtest_error','defer_split_error','defer_ci_error','defer_regime_error',
+ 'defer_bad_trade_mark','defer_oos_metrics_missing','defer_oos_metric_nonfinite','defer_insufficient_oos_trades',
+ 'defer_insample_expectancy_missing','defer_regime_anomalous','defer_appeal_not_ripe','reject_ci_includes_zero',
+ 'reject_nonpositive_insample_expectancy','reject_expectancy_below_floor','reject_appeal','pass_edge_generalizes',
+ 'pass_appeal_overturned','rescore_deferred','unknown');
+CREATE TYPE public.edge_verdict_attempt_kind AS ENUM ('validation','appeal','rescore');
+CREATE TABLE public.edge_verdict_receipts (
+ id bigint NOT NULL, winner_id uuid NOT NULL, attempted_at timestamp with time zone DEFAULT now() NOT NULL,
+ attempt_kind public.edge_verdict_attempt_kind NOT NULL, verdict_status text NOT NULL,
+ decisive_reason public.edge_verdict_reason NOT NULL, failed_conditions text[] DEFAULT '{}'::text[] NOT NULL,
+ human_reason text, gate_version text NOT NULL, fill_model text NOT NULL, scoring_fingerprint character(64) NOT NULL,
+ gate_config jsonb DEFAULT '{}'::jsonb NOT NULL, data_context jsonb DEFAULT '{}'::jsonb NOT NULL,
+ oos_expectancy double precision, oos_ci_low double precision, oos_trade_count integer,
+ is_error_defer boolean DEFAULT false NOT NULL, prior_verdict text, rescore_batch text,
+ appeal_consumed boolean DEFAULT false NOT NULL, CONSTRAINT edge_verdict_receipts_pkey PRIMARY KEY (id));
+
 --
 -- PostgreSQL database dump complete
 --

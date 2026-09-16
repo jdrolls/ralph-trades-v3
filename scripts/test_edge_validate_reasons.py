@@ -29,13 +29,14 @@ def args(**kw):
 ])
 def test_reason_receipt_retains_first_decisive_and_independent_failures(values, expected, failed):
     oos, ci, n, ins = values
-    status, human = ev.decide_edge_verdict(oos, ci, n, ins, 20, .5)
+    status, human, decisive, failed_conditions = ev.decide_edge_verdict_receipt(oos, ci, n, ins, 20, .5)
     result = {"winner_id": "w", "strategy_type": "orb", "instrument": "ES",
               "edge_status": status, "reason": human, "oos_expectancy": oos,
               "oos_ci_low": ci, "oos_trade_count": n, "is_appeal": False,
               "is_rescore": False, "edge_gate_version": "edge_validate/2.1",
               "edge_fill_model": "pessimistic+conservative_tp"}
-    ev._receipt_fields(result, args=args(), insample_expectancy=ins)
+    ev._receipt_fields(result, args=args(), insample_expectancy=ins,
+                       decisive_reason=decisive, failed_conditions=failed_conditions)
     assert result["decisive_reason"] == expected
     assert set(failed).issubset(result["failed_conditions"])
     assert len(result["failed_conditions"]) == len(set(result["failed_conditions"]))
