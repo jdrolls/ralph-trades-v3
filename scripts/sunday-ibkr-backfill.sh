@@ -1,8 +1,8 @@
 #!/bin/bash
 # Weekend IBKR Backfill (formerly "Sunday Evening")
 # Waits for IB Gateway, backfills all instruments, and re-enables disabled instruments.
-# The data-ready sync on ralph-discovery owns the engine restart; this wrapper runs
-# on ralph-live and must not try to control a service on the other host.
+# The data-ready sync on ralph-discovery owns active-engine pause/restore; this
+# wrapper runs on ralph-live and must not control a service on the other host.
 # Scheduled via systemd: ralph-sunday-ibkr-backfill.timer (Sat 23:00 UTC = 5:00 PM MT / 6:00 PM ET).
 # Rescheduled from Sun 22:30 UTC to Sat 23:00 UTC in issue #268 — Sunday evening UTC sits inside
 # IBKR's weekly maintenance window and four consecutive runs timed out on `--wait-for-gateway`.
@@ -274,9 +274,10 @@ source .venv/bin/activate
 #                     IBKR_GATEWAY_WAIT_MINUTES (issue #268). Set in .env to dial up.
 # --reenable: re-enable instruments that successfully receive data; instruments
 #             that return no_data stay disabled until the underlying issue is resolved.
-# The discovery-host data-ready sync restarts ralph-engine after validating the
-# receipt. This live-host wrapper must not use --restart-engine: that would
-# target the wrong host and can leave the split architecture stale.
+# The discovery-host data-ready sync pauses/restores an active ralph-engine
+# after validating the receipt. This live-host wrapper must not use
+# --restart-engine: that would target the wrong host and can leave the split
+# architecture stale.
 # python3 -u: unbuffered output so logs appear in real-time through any pipeline.
 EXIT_CODE=0
 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
