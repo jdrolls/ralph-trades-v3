@@ -206,6 +206,26 @@ def test_market_session_preflight_matches_reference_on_complete_snapshot():
     assert result['exclusions'] == []
 
 
+def test_market_session_preflight_maps_shared_calendar_once(monkeypatch):
+    frame = _complete_coverage_frame()
+    calls = []
+    original = capture.trading_session_ordinals
+
+    def counted(index, calendar_id):
+        calls.append((len(index), calendar_id))
+        return original(index, calendar_id)
+
+    monkeypatch.setattr(capture, 'trading_session_ordinals', counted)
+    result = capture.preflight_market_session_coverage(_coverage_winner(), frame)
+
+    assert len(result['eligible_products']) == len(capture.DISCOVERY_EVALUATION_PRODUCTS)
+    # Two scalar calls establish the required start/end sessions, and one
+    # vector call maps the immutable frame. All products currently share the
+    # CME calendar, so no product may remap the full bar index.
+    full_frame_calls = [call for call in calls if call[0] == len(frame)]
+    assert full_frame_calls == [(len(frame), 'cme-globex')]
+
+
 def test_incomplete_snapshot_is_accounted_before_expensive_replay(monkeypatch):
     frame = _complete_coverage_frame()
     winner = _coverage_winner()

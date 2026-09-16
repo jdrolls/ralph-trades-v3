@@ -226,6 +226,7 @@ def preflight_market_session_coverage(winner, frame):
     frame = frame if frame is not None else pd.DataFrame()
     decisions = []
     eligible_products = []
+    coverage_by_calendar = {}
     if not frame.empty:
         data_start = frame.index[0]
         data_end = frame.index[-1]
@@ -253,19 +254,25 @@ def preflight_market_session_coverage(winner, frame):
                 'detail': f'no verified 1m market data for {symbol}',
             })
             continue
-        required = _required_market_session_days(
-            data_start, data_end, config.session_calendar_id
-        )
-        observed = sorted(set(int(day) for day in trading_session_ordinals(
-            frame.index, config.session_calendar_id
-        )))
-        missing = sorted(set(required) - set(observed))
+        calendar_id = config.session_calendar_id
+        coverage = coverage_by_calendar.get(calendar_id)
+        if coverage is None:
+            required = _required_market_session_days(
+                data_start, data_end, calendar_id
+            )
+            observed = frozenset(int(day) for day in trading_session_ordinals(
+                frame.index, calendar_id
+            ))
+            coverage = (tuple(required), observed,
+                        tuple(sorted(set(required) - observed)))
+            coverage_by_calendar[calendar_id] = coverage
+        required, observed, missing = coverage
         if missing:
             detail = json.dumps({
-                'session_calendar': config.session_calendar_id,
+                'session_calendar': calendar_id,
                 'expected_session_count': len(required),
                 'observed_session_count': len(observed),
-                'missing_session_days': missing,
+                'missing_session_days': list(missing),
             }, sort_keys=True)
             decisions.append({
                 'product': product_dict,
