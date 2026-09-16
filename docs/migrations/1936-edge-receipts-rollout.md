@@ -64,3 +64,7 @@ counts group by `decisive_reason` (one per attempt); secondary-condition counts
 unnest `failed_conditions` and are overlapping. Never add those counts together,
 or count multiple attempts as independent winners. Appeals retain the underlying
 gate reason; `attempt_kind` and `appeal_consumed` describe the appeal outcome.
+Weekly rechecks of existing passes have `attempt_kind=rescore` without a cohort
+`rescore_batch`; only explicitly tagged cohort runs populate that tag. Inactive
+instrument diagnostics are report-only skips, not scoring attempts, and never
+write receipts or winner verdicts, including on worker failures.

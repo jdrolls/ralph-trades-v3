@@ -1,3 +1,5 @@
+FUNCTION|edge_failed_conditions_distinct|values_array text[]
+FUNCTION|prevent_edge_verdict_receipt_mutation|
 alert_dedup|ack_at|timestamp with time zone
 alert_dedup|alert_type|text
 alert_dedup|first_fired|timestamp with time zone
@@ -548,6 +550,27 @@ edge_appeal_overturn_rate|kill_switch_threshold|numeric
 edge_appeal_overturn_rate|kill_switch_tripped|boolean
 edge_appeal_overturn_rate|last_appeal_at|timestamp without time zone
 edge_appeal_overturn_rate|overturn_rate|numeric
+edge_verdict_receipts|appeal_consumed|boolean
+edge_verdict_receipts|attempt_kind|USER-DEFINED
+edge_verdict_receipts|attempted_at|timestamp with time zone
+edge_verdict_receipts|data_context|jsonb
+edge_verdict_receipts|decisive_reason|USER-DEFINED
+edge_verdict_receipts|failed_conditions|ARRAY
+edge_verdict_receipts|fill_model|text
+edge_verdict_receipts|gate_config|jsonb
+edge_verdict_receipts|gate_version|text
+edge_verdict_receipts|human_reason|text
+edge_verdict_receipts|id|bigint
+edge_verdict_receipts|insample_expectancy|double precision
+edge_verdict_receipts|is_error_defer|boolean
+edge_verdict_receipts|oos_ci_low|double precision
+edge_verdict_receipts|oos_expectancy|double precision
+edge_verdict_receipts|oos_trade_count|integer
+edge_verdict_receipts|prior_verdict|text
+edge_verdict_receipts|rescore_batch|text
+edge_verdict_receipts|scoring_fingerprint|character
+edge_verdict_receipts|verdict_status|text
+edge_verdict_receipts|winner_id|uuid
 eval_auto_transitions|account_id|integer
 eval_auto_transitions|completed_at|timestamp with time zone
 eval_auto_transitions|created_at|timestamp with time zone
