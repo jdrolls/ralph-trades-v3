@@ -1,4 +1,6 @@
 """Exercise the research producer with actual corrected backtest paths."""
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -6,6 +8,39 @@ import discovery_capture as capture
 from src.backtest.vectorized import VectorizedBacktester
 from src.backtest.execution_profile import build_instrument_backtest_config
 from src.core.apex import ApexPhaseSimulator
+
+
+def test_scenario_clock_cache_isolated_by_calendar(monkeypatch):
+    calls = []
+
+    def build_clock(_replay, calendar, _values, _offsets, _costs):
+        calls.append(calendar)
+        return capture._ScenarioClock(paths=(), end_day=2, decisions=(1, 2))
+
+    monkeypatch.setattr(capture, '_build_scenario_clock', build_clock)
+    monkeypatch.setattr(capture, 'get_firm_config', lambda firm, _size:
+        SimpleNamespace(drawdown_type='intraday', session_calendar_id=f'calendar-{firm}'))
+    replay = {
+        'market_bar_index': [1],
+        'market_session_days': {'calendar-one': [], 'calendar-two': []},
+    }
+    cache = {}
+    common = dict(replay=replay, winner={}, sizing=1, values=(), offsets=(), costs=(),
+                  clock_cache=cache)
+    one = SimpleNamespace(firm='one', account_size=50000, platform='rithmic',
+                          drawdown_type='intraday')
+    two = SimpleNamespace(firm='two', account_size=50000, platform='rithmic',
+                          drawdown_type='intraday')
+
+    with pytest.raises(capture.CandidateExclusion, match='missing_market_sessions'):
+        capture._evaluate_product_scenario(product=one, **common)
+    with pytest.raises(capture.CandidateExclusion, match='missing_market_sessions'):
+        capture._evaluate_product_scenario(product=one, **common)
+    with pytest.raises(capture.CandidateExclusion, match='missing_market_sessions'):
+        capture._evaluate_product_scenario(product=two, **common)
+
+    assert calls == ['calendar-one', 'calendar-two']
+    assert set(cache) == {'calendar-one', 'calendar-two'}
 
 
 def test_recent_short_history_is_not_excluded_by_cash_horizon(monkeypatch):

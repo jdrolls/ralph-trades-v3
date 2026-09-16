@@ -39,7 +39,7 @@ class _ScenarioClock:
     """Calendar-specific clocks shared by every product in one replay.
 
     A replay's verified equity paths and bar index are immutable inputs.  The
-    nine discovery products currently share one session calendar, but keeping
+    Discovery products currently share one session calendar, but keeping
     this cache keyed by calendar preserves correctness if a product later uses
     a different session boundary.
     """
