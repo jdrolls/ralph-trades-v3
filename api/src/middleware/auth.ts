@@ -60,7 +60,18 @@ function trustedOperatorFromRequest(c: Context): TrustedOperator | null {
   const subject = c.req.header(OPERATOR_SUBJECT_HEADER)?.trim() ?? '';
   const emailRaw = c.req.header(OPERATOR_EMAIL_HEADER)?.trim().toLowerCase() ?? '';
   const signature = c.req.header(OPERATOR_SIGNATURE_HEADER)?.trim() ?? '';
-  const signingSecret = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? '';
+  return verifyTrustedOperatorIdentity(subject, emailRaw, signature, process.env.RALPH_OPERATOR_SIGNING_SECRET ?? '');
+}
+
+export function verifyTrustedOperatorIdentity(
+  subject: string,
+  email: string,
+  signature: string,
+  signingSecret: string,
+): TrustedOperator | null {
+  const emailRaw = email.trim().toLowerCase();
+  subject = subject.trim();
+  signature = signature.trim();
   if (signingSecret.length < 32 || !subject || !signature || subject.length > 256 || emailRaw.length > 320) return null;
 
   const identity = `${subject}\n${emailRaw}`;
@@ -88,7 +99,12 @@ export async function requireBearerAuth(c: Context, next: Next) {
   if (!timingSafeEqualStr(header, expected)) {
     return c.json({ error: 'unauthorized' }, 401);
   }
-  c.set('trustedOperator' as never, trustedOperatorFromRequest(c) as never);
+  // Several isolated route tests use the historical minimal Context mock. Real
+  // Hono contexts always expose set(); keeping those mocks compatible does not
+  // create an identity because assignment handlers still require c.get().
+  if (typeof (c as any).set === 'function') {
+    c.set('trustedOperator' as never, trustedOperatorFromRequest(c) as never);
+  }
   return next();
 }
 
