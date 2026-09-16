@@ -14,6 +14,16 @@ SYNC_LOCK="${RALPH_PARQUET_SYNC_LOCK:-/tmp/ralph-parquet-sync.lock}"
 MAX_REFRESH_WAIT_SECONDS="${RALPH_PARQUET_SYNC_MAX_REFRESH_WAIT_SECONDS:-54000}"
 REFRESH_POLL_SECONDS="${RALPH_PARQUET_SYNC_REFRESH_POLL_SECONDS:-30}"
 
+# This script runs under the system manager, while the refresh belongs to the
+# root user manager. Every user-manager operation needs the explicit root bus
+# environment; applying it only to `start` makes the preceding state probe fail
+# before the bridge can ever reach the consumer.
+user_systemctl() {
+    /usr/bin/env XDG_RUNTIME_DIR=/run/user/0 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus \
+        "$SYSTEMCTL" --user "$@"
+}
+
 # Never allow an operator override to turn the handoff into an indefinite
 # system-unit job. Fifteen hours is longer than the user refresh's 14-hour
 # execution deadline plus its 5-minute stop budget.
@@ -30,7 +40,7 @@ fi
 wait_for_refresh_idle() {
     local elapsed=0 state="" sleep_for=0 remaining=0
     while :; do
-        state="$($SYSTEMCTL --user show --property=ActiveState --value \
+        state="$(user_systemctl show --property=ActiveState --value \
             ralph-discovery-evidence-refresh.service)" || {
             echo "parquet-sync: unable to inspect existing refresh state" >&2
             return 70
@@ -100,9 +110,7 @@ fi
 # fresh invocation completes successfully.
 wait_for_refresh_idle
 
-/usr/bin/env XDG_RUNTIME_DIR=/run/user/0 \
-    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus \
-    "$SYSTEMCTL" --user --wait start ralph-discovery-evidence-refresh.service
+user_systemctl --wait start ralph-discovery-evidence-refresh.service
 mkdir -p "$STATE"
 TEMP_MARKER="$MARKER.tmp.$$"
 printf '%s\n' "$RECEIPT_FILE_HASH" > "$TEMP_MARKER"
