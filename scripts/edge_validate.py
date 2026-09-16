@@ -2328,10 +2328,6 @@ def _load_winners(db, args, appeals_enabled: bool = True):
 
     row_cols = diag_cols if args.winner_id else (cols + ["instrument_active"] if args.strategy_id else cols)
     winners = [dict(zip(row_cols, row)) for row in rows]
-    for winner in winners:
-        if "instrument_active" in winner and winner["instrument_active"] is not None:
-            # PostgreSQL returns bool; lightweight SQL fixtures may return 0/1.
-            winner["instrument_active"] = bool(winner["instrument_active"])
     if args.rescore_validated:
         # Preserve the selected row's original verdict before any worker can replace it.
         for w in winners:

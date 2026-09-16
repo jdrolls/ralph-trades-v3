@@ -46,7 +46,13 @@ class SQLiteDb:
         return self
 
     def fetchall(self):
-        return self.cursor.fetchall()
+        rows = self.cursor.fetchall()
+        names = [column[0] for column in self.cursor.description or ()]
+        if "instrument_active" in names:
+            i = names.index("instrument_active")
+            rows = [tuple(bool(value) if j == i and value is not None else value
+                          for j, value in enumerate(row)) for row in rows]
+        return rows
 
     def fetchone(self):
         return self.cursor.fetchone()
@@ -143,4 +149,8 @@ def test_explicit_inactive_diagnostic_is_distinct_and_report_only(monkeypatch):
     assert verdict["edge_status"] == "inactive"
     assert verdict["disposition"] == edge_validate.INACTIVE_INSTRUMENT_DISPOSITION
     assert verdict["appeal_consumed"] is False
+    monkeypatch.setattr(edge_validate, "run_full_backtest", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("inactive diagnostics must not backtest")))
+    before = db.conn.total_changes
     assert edge_validate.persist_result(db, verdict, dry_run=False) is False
+    assert db.conn.total_changes == before
