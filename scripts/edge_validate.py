@@ -198,6 +198,7 @@ MASS_REJECTION_MARKER = "🚨 MASS-REJECTION"
 # standard sequential-testing hygiene — it fixes unlucky-cohort permanence without
 # institutionalizing cherry-picking.
 EDGE_REJECTED_FINAL = "edge_rejected_final"
+INACTIVE_INSTRUMENT_DISPOSITION = "inactive_instrument"
 # The appeal is ripe at the LATER of: 90 days post-DISCOVERY, and OOS trades having
 # reached 2x the first test's n. Keying the calendar leg off DISCOVERY (not the
 # rejection) is deliberate: nothing timestamps a rejection today (epic sibling
@@ -1342,6 +1343,27 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     params = winner["parameters"]
     boundary = winner.get("discovery_data_end")
 
+    # Explicit winner diagnostics are the one intentional exception to the default
+    # active-instrument cohort.  An inactive row is undeployable and must never enter
+    # the backtest/appeal state machine: classify it separately, preserve the current
+    # DB verdict, and let persist_result make this a report-only no-op.  ``is False``
+    # is deliberate: a missing instrument row is unknown, not evidence of inactivity.
+    if winner.get("instrument_active") is False:
+        return {
+            "winner_id": wid, "strategy_type": stype, "instrument": instrument,
+            "edge_status": "inactive", "disposition": INACTIVE_INSTRUMENT_DISPOSITION,
+            "reason": "inactive instrument: excluded from edge validation and appeal; no promotion",
+            "oos_expectancy": None, "oos_ci_low": None, "oos_trade_count": None,
+            "error": None, "is_error_defer": False, "is_appeal": False,
+            "appeal_consumed": False, "appeal_ci_confidence": None,
+            "is_rescore": bool(winner.get("_rescore")),
+            "prior_verdict": winner.get("edge_status"),
+            "edge_gate_version": EDGE_GATE_VERSION,
+            "edge_fill_model": edge_fill_model_tag(
+                not bool(getattr(args, "tp_optimistic_fill", False))),
+            "edge_oos_start": None, "edge_oos_end": None,
+        }
+
     # #1473: any 'edge_rejected' row reaching the scorer IS this winner's one-shot
     # appeal — derived from the row itself, never from a caller-supplied flag, so
     # every entry path (nightly drain, --include-all-statuses, --winner-id) obeys
@@ -1518,6 +1540,12 @@ def persist_result(db, r: dict, dry_run: bool) -> bool:  # noqa: C901
     could never become ripe — a receding horizon that no test of the verdict logic
     alone would catch.
     """
+    # Inactive explicit diagnostics are report-only.  In particular, do not write a
+    # new edge_status (the DB closed set intentionally contains scoring verdicts only),
+    # consume an appeal, or create any path toward promotion.
+    if r.get("disposition") == INACTIVE_INSTRUMENT_DISPOSITION:
+        return False
+
     # Defense in depth: every result-dict producer MUST declare whether it is an
     # appeal. A producer that forgets the key would otherwise inherit the falsy
     # default and quietly write a rejected winner back to 'discovered' — the
@@ -2207,7 +2235,12 @@ def filter_appeal_eligible(winners, appeals_enabled: bool = True, now=None,
     eligible, skipped = [], []
     for w in winners:
         status = w.get("edge_status")
-        if status == EDGE_REJECTED_FINAL:
+        if w.get("instrument_active") is False:
+            # Explicit diagnostics must reach the scorer so they produce the distinct
+            # inactive disposition; do not let the appeal gate turn this into a normal
+            # rejected/appeal skip.
+            eligible.append(w)
+        elif status == EDGE_REJECTED_FINAL:
             skipped.append((w, "terminal 'edge_rejected_final' — appeal already spent, no third look"))
         elif status == "edge_rejected":
             if not appeals_enabled:
@@ -2248,18 +2281,29 @@ def _load_winners(db, args, appeals_enabled: bool = True):
               AND edge_validated_at >= :rfrom
               AND edge_validated_at < :rto
               AND (edge_rescore_batch IS DISTINCT FROM :rtag)
+              AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)
             ORDER BY edge_validated_at ASC, id ASC
             LIMIT :rlim
         """), {"rfrom": args.rescore_from, "rto": args.rescore_to,
                 "rtag": args.rescore_batch_tag, "rlim": args.rescore_batch_size}).fetchall()
     elif args.winner_id:
-        rows = db.execute(text(f"SELECT {sel} FROM winners WHERE id = :wid"),
+        # Explicit diagnostics may inspect an inactive legacy winner, but carry the
+        # primary-key-resolved availability through to the scorer.  Do not join on the
+        # base symbol: instruments.symbol is not unique (e.g. ES.v.0 and ES.v.1).
+        diag_cols = cols + ["instrument_active"]
+        sel_diag = ", ".join("w." + c for c in cols) + ", i.active AS instrument_active"
+        rows = db.execute(text(f"""
+            SELECT {sel_diag}
+            FROM winners w LEFT JOIN instruments i ON i.id = w.instrument_id
+            WHERE w.id = :wid
+        """),
                           {"wid": args.winner_id}).fetchall()
     elif args.strategy_id:
-        sel_w = ", ".join("w." + c for c in cols)
+        sel_w = ", ".join("w." + c for c in cols) + ", i.active AS instrument_active"
         rows = db.execute(text(f"""
             SELECT {sel_w}
             FROM winners w JOIN live_strategies ls ON ls.winner_id = w.id
+            LEFT JOIN instruments i ON i.id = w.instrument_id
             WHERE ls.id = :sid
         """), {"sid": args.strategy_id}).fetchall()
     else:
@@ -2272,13 +2316,18 @@ def _load_winners(db, args, appeals_enabled: bool = True):
             # below (stricter bar, one shot). Letting the all-statuses sweep pick
             # them up would be a lax-bar back door — resurrect-until-lucky, weekly.
             where += " AND edge_status NOT IN ('edge_rejected', 'edge_rejected_final')"
+        # The default drain is deployability-scoped.  This is deliberately keyed to
+        # instruments.id, which is the winners.instrument_id primary-key identity, so
+        # an inactive ES row cannot hide an active sibling sharing the ES symbol.
+        where += " AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)"
         rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             {where}
             ORDER BY apex_potential_score DESC NULLS LAST
         """)).fetchall()
 
-    winners = [dict(zip(cols, row)) for row in rows]
+    row_cols = diag_cols if args.winner_id else (cols + ["instrument_active"] if args.strategy_id else cols)
+    winners = [dict(zip(row_cols, row)) for row in rows]
     if args.rescore_validated:
         # Preserve the selected row's original verdict before any worker can replace it.
         for w in winners:
@@ -2297,6 +2346,7 @@ def _load_winners(db, args, appeals_enabled: bool = True):
             WHERE status != 'archived'
               AND edge_status = 'edge_rejected'
               AND edge_appeal_count = 0
+              AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)
               AND created_at <= (now() - make_interval(days => :win))
             ORDER BY created_at ASC
             LIMIT :lim
@@ -2306,6 +2356,25 @@ def _load_winners(db, args, appeals_enabled: bool = True):
     if args.limit:
         winners = winners[: args.limit]
     return winners
+
+
+def _count_inactive_winners(db) -> int:
+    """Count non-archived winners held out by the deployability rule for reporting."""
+    from sqlalchemy import text  # type: ignore
+
+    result = db.execute(text("""
+        SELECT count(*)
+        FROM winners
+        WHERE status != 'archived'
+          AND instrument_id IN (SELECT id FROM instruments WHERE active = false)
+    """))
+    fetchone = getattr(result, "fetchone", None)
+    if fetchone:
+        row = fetchone()
+    else:
+        fetchall = getattr(result, "fetchall", None)
+        row = (fetchall() or [None])[0] if fetchall else None
+    return int(row[0]) if row else 0
 
 
 def _compute_error_defer(winner: dict, error, args) -> dict:
@@ -2558,6 +2627,7 @@ def main():
     from src.database.connection import get_db  # type: ignore
 
     appeals_enabled = not args.no_appeals
+    inactive_excluded = 0
     with get_db() as db:
         if appeals_enabled and not appeal_schema_present(db):
             # Degrade loudly (see appeal_schema_present): the wrapper pages on this
@@ -2567,6 +2637,8 @@ def main():
                   "scripts/migrate_2026-08-06_1473_edge_appeal.sql, then re-run.\n")
             appeals_enabled = False
         winners = _load_winners(db, args, appeals_enabled=appeals_enabled)
+        if not args.winner_id and not args.strategy_id and not args.rescore_validated:
+            inactive_excluded = _count_inactive_winners(db)
 
     # ---- winners-query DB session is now CLOSED ----
     # One chokepoint decides every second look, for every entry path (#1473).
@@ -2574,6 +2646,9 @@ def main():
                                               window_days=args.appeal_window_days)
     for w, why in skipped:
         print(f"  SKIP {str(w.get('id'))[:8]} [{w.get('edge_status')}]: {why}")
+
+    if not args.winner_id and not args.strategy_id and not args.rescore_validated:
+        print(f"Inactive instruments excluded from default cohort: {inactive_excluded}")
 
     if not winners:
         print("No winners to process.")
@@ -2585,7 +2660,7 @@ def main():
               f"post-discovery, oldest-first, decided at CI {args.appeal_ci_confidence:g}).")
 
     print(f"Processing {len(winners)} winner(s)...\n")
-    counts = {"edge_validated": 0, "edge_rejected": 0, "discovered": 0}
+    counts = {"edge_validated": 0, "edge_rejected": 0, "discovered": 0, "inactive": 0}
     appeal_counts = {"decided": 0, "overturned": 0, "upheld": 0, "deferred": 0}
     errors = 0
     error_defers = 0
@@ -2734,6 +2809,7 @@ def main():
     print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
     print(f"  edge_rejected_final: {counts.get(EDGE_REJECTED_FINAL, 0)}")
     print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
+    print(f"  inactive/undeployable: {counts.get('inactive', 0)}  (report-only; no appeal consumed or promotion)")
     print(f"  errors         : {errors}")
     print(f"  appeals decided: {appeal_counts['decided']}  "
           f"(overturned {appeal_counts['overturned']} / upheld {appeal_counts['upheld']}; "
