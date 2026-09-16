@@ -13,6 +13,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import multiprocessing
 import os
@@ -30,6 +31,8 @@ def digest(value):
 
 
 def jsonable(v):
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
     if hasattr(v, "isoformat"):
         return v.isoformat()
     if isinstance(v, dict):
@@ -83,8 +86,15 @@ def freeze(path: Path, rows, args):
     }
     payload["population_hash"] = digest(payload["rows"])
     payload["manifest_hash"] = digest({k: v for k, v in payload.items() if k != "manifest_hash"})
-    path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+    write_atomic(path, payload)
     return payload
+
+
+def write_atomic(path: Path, payload):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(jsonable(payload), sort_keys=True, indent=2,
+                                    allow_nan=False) + "\n")
+    temporary.replace(path)
 
 
 def load_frozen(path: Path):
@@ -196,7 +206,7 @@ def main(argv=None):
     if "data_cache_receipt" not in frozen:
         frozen["data_cache_receipt"] = receipt
         frozen["manifest_hash"] = digest({k: v for k, v in frozen.items() if k != "manifest_hash"})
-        args.manifest.write_text(json.dumps(frozen, sort_keys=True, indent=2) + "\n")
+        write_atomic(args.manifest, frozen)
     elif frozen["data_cache_receipt"]["cache_hash"] != receipt["cache_hash"]:
         raise SystemExit("preloaded bar cache hash differs from frozen manifest")
     expected = frozen["manifest_hash"]
@@ -207,6 +217,8 @@ def main(argv=None):
                 r = json.loads(line)
                 if r.get("manifest_hash") != expected:
                     raise SystemExit("results manifest hash does not match frozen manifest")
+                if r["winner_id"] in prior:
+                    raise SystemExit("duplicate winner ID in results JSONL")
                 prior[r["winner_id"]] = r
     pending = [r for r in rows if str(r["id"]) not in prior]
     args_dict = vars(ev.build_parser().parse_args([])).copy()
@@ -232,8 +244,15 @@ def main(argv=None):
             for future in as_completed(futures):
                 result = future.result()
                 result["manifest_hash"] = expected
+                result["durable_status_unchanged"] = True
                 out.write(json.dumps(result, sort_keys=True, allow_nan=False) + "\n")
+                out.flush(); os.fsync(out.fileno())
+            print(json.dumps({"checkpoint": start + len(futures), "total": len(rows)}), flush=True)
     all_results = [json.loads(line) for line in args.results.read_text().splitlines() if line]
+    manifest_ids = {str(r["id"]) for r in rows}
+    result_ids = {str(r["winner_id"]) for r in all_results}
+    if result_ids != manifest_ids:
+        raise SystemExit(f"incomplete result coverage: {len(result_ids)}/{len(manifest_ids)}")
     summary = {"contract": "edge-population-reassessment-summary/v1",
                "manifest_hash": expected, "total": len(all_results), "by_prior_status": {},
                "by_observed_status": {}}
