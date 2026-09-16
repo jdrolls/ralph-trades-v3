@@ -2328,6 +2328,10 @@ def _load_winners(db, args, appeals_enabled: bool = True):
 
     row_cols = diag_cols if args.winner_id else (cols + ["instrument_active"] if args.strategy_id else cols)
     winners = [dict(zip(row_cols, row)) for row in rows]
+    for winner in winners:
+        if "instrument_active" in winner and winner["instrument_active"] is not None:
+            # PostgreSQL returns bool; lightweight SQL fixtures may return 0/1.
+            winner["instrument_active"] = bool(winner["instrument_active"])
     if args.rescore_validated:
         # Preserve the selected row's original verdict before any worker can replace it.
         for w in winners:
@@ -2362,19 +2366,15 @@ def _count_inactive_winners(db) -> int:
     """Count non-archived winners held out by the deployability rule for reporting."""
     from sqlalchemy import text  # type: ignore
 
-    result = db.execute(text("""
+    row = db.execute(text("""
         SELECT count(*)
         FROM winners
         WHERE status != 'archived'
           AND instrument_id IN (SELECT id FROM instruments WHERE active = false)
-    """))
-    fetchone = getattr(result, "fetchone", None)
-    if fetchone:
-        row = fetchone()
-    else:
-        fetchall = getattr(result, "fetchall", None)
-        row = (fetchall() or [None])[0] if fetchall else None
-    return int(row[0]) if row else 0
+    """)).fetchone()
+    if row is None:
+        raise RuntimeError("edge_validate: inactive-instrument count returned no row")
+    return int(row[0])
 
 
 def _compute_error_defer(winner: dict, error, args) -> dict:

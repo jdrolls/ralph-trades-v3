@@ -189,6 +189,9 @@ class FakeDb:
         self.calls.append((str(sql), copy.deepcopy(params or {})))
         return self
 
+    def fetchone(self):
+        return (0,)
+
     def commit(self) -> None:
         self.commit_count += 1
         if self.fail_commit_on == self.commit_count:
@@ -233,6 +236,8 @@ def fake_winner_verdict(winner, args, slippage_eta):
             "oos_trade_count": None,
             "error": "synthetic",
             "is_error_defer": True,
+            "is_appeal": False,
+            "appeal_consumed": False,
             # #1470 provenance — compute_winner_verdict stamps these on every exit path,
             # so a synthetic verdict must carry them or _persist_result raises KeyError.
             "edge_gate_version": "edge_validate/2.0",
@@ -252,6 +257,8 @@ def fake_winner_verdict(winner, args, slippage_eta):
         "oos_trade_count": 20 + idx,
         "error": None,
         "is_error_defer": False,
+        "is_appeal": False,
+        "appeal_consumed": False,
         "edge_gate_version": "edge_validate/2.0",   # #1470
         "edge_fill_model": "pessimistic+conservative_tp",
         "edge_oos_start": None,
@@ -383,6 +390,7 @@ class RecordingGetDb:
 
 
 def install_recording_get_db(monkeypatch, db):
+    monkeypatch.setattr(sys.modules["edge_validate"], "_count_inactive_winners", lambda _db: 0)
     fake_conn = types.ModuleType("src.database.connection")
     fake_conn.get_db = lambda: RecordingGetDb(db)
 
@@ -419,6 +427,8 @@ def fake_main_winner_verdict(winner, args, slippage_eta):
         "oos_trade_count": 0,
         "error": None,
         "is_error_defer": False,
+        "is_appeal": False,
+        "appeal_consumed": False,
         "edge_gate_version": "edge_validate/2.0",   # #1470
         "edge_fill_model": "pessimistic+conservative_tp",
         "edge_oos_start": None,
