@@ -4,6 +4,8 @@ import ast
 import hashlib
 import json
 import sys
+import types
+import pytest
 
 HERE = Path(__file__).parent
 SOURCE = HERE / "edge_population_reassessment.py"
@@ -38,6 +40,43 @@ def test_terminal_and_rejected_labels_are_explicit():
     assert "rejected_hypothetical_first_test" in text
     assert "terminal_stricter_control" in text
     assert "edge_rejected_final" in text
+
+
+def test_cache_guard_rejects_missing_and_changed_symbols(monkeypatch):
+    namespace = {"hashlib": hashlib, "json": json, "math": __import__("math")}
+    tree = ast.parse(SOURCE.read_text())
+    keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and
+            n.name in {"digest", "jsonable", "cache_receipt", "assert_cache_unchanged"}]
+    exec(compile(ast.Module(body=keep, type_ignores=[]), str(SOURCE), "exec"), namespace)
+    class Loader:
+        class Frame:
+            columns = ["Close"]
+            index = types.SimpleNamespace(min=lambda: 1, max=lambda: 1)
+            def __len__(self): return 1
+        _global_cache = {"ES": Frame()}
+        _global_cache_signatures = {"ES": "one"}
+        _global_cache_provenance = {"ES": {}}
+    fake = types.ModuleType("src.data.loader")
+    fake.DataLoader = Loader
+    monkeypatch.setitem(sys.modules, "src.data.loader", fake)
+    pandas = types.ModuleType("pandas")
+    pandas.util = types.SimpleNamespace(hash_pandas_object=lambda frame, index=True:
+                                        types.SimpleNamespace(values=types.SimpleNamespace(tobytes=lambda: b"frame")))
+    monkeypatch.setitem(sys.modules, "pandas", pandas)
+    expected = {"cache_hash": "unused", "signature_hash": namespace["digest"]([("ES", "one")])}
+    with pytest.raises(RuntimeError, match="missing"):
+        namespace["assert_cache_unchanged"](expected, [{"instrument_id": "NQ.v.0"}])
+    Loader._global_cache_signatures["ES"] = "changed"
+    with pytest.raises(RuntimeError, match="changed"):
+        namespace["assert_cache_unchanged"](expected, [{"instrument_id": "ES.v.0"}])
+
+
+def test_resume_and_checkpoint_guards_are_present():
+    text = SOURCE.read_text()
+    assert "duplicate winner ID in results JSONL" in text
+    assert "incomplete result coverage" in text
+    assert "os.fsync(out.fileno())" in text
+    assert "source revision differs" in text
 
 
 if __name__ == "__main__":

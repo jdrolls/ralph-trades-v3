@@ -126,7 +126,18 @@ def cache_receipt():
                         "sha256": hashlib.sha256(values).hexdigest(),
                         "source": jsonable(getattr(DataLoader, "_global_cache_provenance", {}).get(key, {})),
                         "signature": jsonable(getattr(DataLoader, "_global_cache_signatures", {}).get(key))})
-    return {"frames": entries, "cache_hash": digest(entries)}
+    return {"frames": entries, "cache_hash": digest(entries),
+            "signature_hash": digest([(e["key"], e["signature"]) for e in entries])}
+
+
+def assert_cache_unchanged(expected, rows):
+    current = cache_receipt()
+    required = {str(r["instrument_id"]).split(".")[0].upper() for r in rows}
+    present = {e["key"].split(".")[0].upper() for e in current["frames"]}
+    if not required.issubset(present):
+        raise RuntimeError(f"preloaded cache missing selected symbols: {sorted(required - present)}")
+    if current["signature_hash"] != expected["signature_hash"]:
+        raise RuntimeError("bar source/cache signature changed during reassessment")
 
 
 def score_one(winner, args_dict, eta):
@@ -203,6 +214,10 @@ def main(argv=None):
     # the immutable cache copy. This is also the scorer's established efficient path.
     ev._prepare_for_fork(rows)
     receipt = cache_receipt()
+    required_symbols = {str(r["instrument_id"]).split(".")[0].upper() for r in rows}
+    present_symbols = {e["key"].split(".")[0].upper() for e in receipt["frames"]}
+    if not required_symbols.issubset(present_symbols):
+        raise RuntimeError(f"preloaded cache missing selected symbols: {sorted(required_symbols - present_symbols)}")
     if "data_cache_receipt" not in frozen:
         frozen["data_cache_receipt"] = receipt
         frozen["manifest_hash"] = digest({k: v for k, v in frozen.items() if k != "manifest_hash"})
@@ -239,6 +254,7 @@ def main(argv=None):
     args.results.parent.mkdir(parents=True, exist_ok=True)
     with args.results.open("a", buffering=1) as out, ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
         for start in range(0, len(pending), args.chunk_size):
+            assert_cache_unchanged(receipt, rows)
             futures = {pool.submit(score_one, row, args_dict, eta): row
                        for row in pending[start:start + args.chunk_size]}
             for future in as_completed(futures):
@@ -247,6 +263,7 @@ def main(argv=None):
                 result["durable_status_unchanged"] = True
                 out.write(json.dumps(result, sort_keys=True, allow_nan=False) + "\n")
                 out.flush(); os.fsync(out.fileno())
+            assert_cache_unchanged(receipt, rows)
             print(json.dumps({"checkpoint": start + len(futures), "total": len(rows)}), flush=True)
     all_results = [json.loads(line) for line in args.results.read_text().splitlines() if line]
     manifest_ids = {str(r["id"]) for r in rows}
