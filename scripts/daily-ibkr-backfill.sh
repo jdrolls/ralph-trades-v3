@@ -234,7 +234,11 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     else
         # Use the service's configured libpq authentication.  Never provide a
         # source-controlled password fallback for this production query.
-        RECEIPT_SYMBOLS_RAW="$(psql -h 127.0.0.1 -U ralph -d ralph -tAc \
+        # The service EnvironmentFile uses the engine's POSTGRES_PASSWORD
+        # convention; map it only for this libpq process without embedding a
+        # credential fallback in source.
+        RECEIPT_SYMBOLS_RAW="$(PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD:-}}" \
+            psql -h 127.0.0.1 -U "${POSTGRES_USER:-ralph}" -d "${POSTGRES_DB:-ralph}" -tAc \
             "SELECT DISTINCT symbol FROM instruments WHERE active = true ORDER BY symbol")" || RECEIPT_SYMBOL_QUERY_CODE=$?
     fi
     if [[ "$RECEIPT_SYMBOL_QUERY_CODE" -ne 0 || -z "${RECEIPT_SYMBOLS_RAW//[[:space:]]/}" ]]; then
