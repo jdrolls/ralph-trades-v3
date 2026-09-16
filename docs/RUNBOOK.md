@@ -2133,3 +2133,109 @@ asyncio.run(main())
 ```
 
 Always verify on the broker UI afterward — `closeposition` is fire-and-forget.
+
+---
+
+## Full-universe discovery evidence refresh (#1952)
+
+This is a **new unattended production DB write path**, but it is isolated from
+the money path. `ralph-discovery-evidence-refresh` runs on `ralph-discovery`,
+reads a successful IBKR cache-generation receipt, freezes the full mode-correct
+winner inventory, replays it with bounded workers, and commits only append-only
+discovery publication tables. One service login has only the
+`ralph_discovery_publication_writer` NOLOGIN capability. A second credential has
+only `ralph_discovery_retention_writer` and can target an older publication for
+pruning after local SHA-256 and gzip verification. Neither has DML on
+`live_strategies`, `prop_farm_accounts`, orders, positions, or executions.
+
+The system-level `ralph-parquet-sync.service` is the primary trigger: only a
+successful sync with a receipt whose partition hashes validate starts the root
+user service. It retries bounded late-producer windows at 23:15, hourly through
+03:15, then 06:15 and 09:15 UTC, and records a receipt-file marker only after
+the consumer succeeds. Repeated syncs therefore do not repeat a completed
+heavy run. The 00:30 UTC user timer is an inventory/catch-up trigger, not
+evidence that data is ready. The consumer independently validates every receipt
+hash, hard-links the validated generation into its run directory, and fails
+closed on a partial transfer. `ralph-discovery-evidence-watchdog.timer` checks
+positive publication liveness at 14:00 UTC.
+
+### First install / migration (operator action)
+
+The parquet bridge is intentionally a **system** unit on `ralph-discovery`; the
+refresh and watchdog are **root user** units on `ralph-discovery`. Do not copy
+the bridge into the user unit directory (that creates a second, unsupervised
+sync rail), and do not install the refresh as a system service (its user-bus
+and engine ownership boundary would be lost).
+
+```bash
+# ralph-discovery: install the system-scoped producer/sync bridge
+ssh ralph-discovery 'cd ~/live/ralph-trades-v3 && sudo install -m 0644 scripts/systemd/ralph-parquet-sync.service /etc/systemd/system/ && sudo install -m 0644 scripts/systemd/ralph-parquet-sync.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ralph-parquet-sync.timer'
+
+# ralph-discovery: install the root user refresh/watchdog rail
+ssh ralph-discovery 'cd ~/live/ralph-trades-v3 && install -d -m 0755 ~/.config/systemd/user && install -m 0644 scripts/systemd/ralph-discovery-evidence-refresh.service scripts/systemd/ralph-discovery-evidence-refresh.timer scripts/systemd/ralph-discovery-evidence-watchdog.service scripts/systemd/ralph-discovery-evidence-watchdog.timer ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now ralph-discovery-evidence-refresh.timer ralph-discovery-evidence-watchdog.timer'
+
+# Run once, as the database owner, before enabling DISCOVERY_REFRESH_PUBLISH=1.
+# Never paste a production password into shell history.
+ssh ralph-live 'cd ~/live/ralph-trades-v3 && psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrate_2026-09-16_1952_discovery_refresh_storage.sql'
+```
+
+Create two dedicated LOGIN roles with independent generated passwords, grant
+one only `ralph_discovery_publication_writer` and the other only
+`ralph_discovery_retention_writer`, and place their local tunnel DSNs in the
+discovery host's root-only
+`~/.config/ralph/discovery-refresh-writer.env` (mode `0600`) as
+`DISCOVERY_PUBLISH_DATABASE_URL` and `DISCOVERY_RETENTION_DATABASE_URL`.
+Neither URL is optional when `DISCOVERY_REFRESH_PUBLISH=1`. Do not reuse the
+API, owner, or money-path login, and never print either DSN during verification.
+
+Verify the migration's writer capability and both manager boundaries before
+the first scheduled run. A missing migration or a bridge installed in the
+wrong manager must fail closed; do not work around it by granting the refresh
+service direct writes to money-path tables.
+
+```bash
+# Status and progress
+ssh ralph-discovery 'systemctl --user status ralph-discovery-evidence-refresh --no-pager'
+ssh ralph-discovery 'tail -n 50 ~/live/ralph-trades-v3/engine/discovery_refresh.log'
+ssh ralph-discovery 'find ~/live/ralph-trades-v3/engine/state/discovery_refresh -name completion.json -printf "%T@ %p\n" | sort -n | tail'
+
+# Shadow run: capture/artifacts only, no DB write
+ssh ralph-discovery 'cd ~/live/ralph-trades-v3 && DISCOVERY_REFRESH_PUBLISH=0 bash scripts/discovery-refresh-wrapper.sh'
+
+# Resume is automatic: use the same command. The frozen SQLite manifest resets
+# interrupted processing leases and retains completed winner outcomes.
+ssh ralph-discovery 'systemctl --user restart ralph-discovery-evidence-refresh'
+
+# Inspect the latest append-only publication and run receipt
+ssh ralph-live 'psql "$DATABASE_URL" -X -c "SELECT publication_id, candidate_count, as_of, published_at FROM discovery_evidence_publications ORDER BY published_at DESC LIMIT 3;"'
+```
+
+Failure/rollback:
+
+1. Disable the writer without deleting evidence:
+   `systemctl --user disable --now ralph-discovery-evidence-refresh.timer` on
+   `ralph-discovery` and set `DISCOVERY_REFRESH_PUBLISH=0` in its engine `.env`.
+2. Leave the last good publication in place. The API continues serving it and
+   reports honest freshness; failed/partial runs never become latest.
+3. Fix the receipt, capacity, or replay failure and restart the service. Do not
+   edit `progress.sqlite3`; the frozen manifest is the resume boundary.
+4. For a source backfill, repair IBKR data on `ralph-live`, let
+   `discovery_data_receipt.py` publish a new generation, run the system parquet
+   sync, then start the refresh. Never waive `missing_market_sessions`.
+
+Artifacts are `evidence.jsonl.gz` plus `publication-metadata.json` and
+`completion.json` below `engine/state/discovery_refresh/<run-id>/`. Preserve at
+least the current and previous successful run; verify gzip and the recorded
+SHA-256 before restoring or using an artifact for audit.
+
+The database keeps normalized rows for the current and previous successful
+publication. Older immutable publication/attempt/commit metadata remains, with
+an append-only `discovery_publication_archive_receipts` row pointing to the
+artifact SHA-256. The discovery host retains every artifact for at least seven
+days and at least seven completed publications (the count can be higher during
+the age window). To
+restore an archived publication for analysis, first compare `sha256sum` with
+the archive receipt, run `gzip -t`, and read/reconstruct it from the exact
+`source_revision` recorded in the publication; do not edit or reuse its old
+publication ID. Pinned API reads return 410 and the checksum while it is outside
+the hot tier.

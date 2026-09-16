@@ -7,11 +7,13 @@ const policy = { version: 'account-fit-profitability/v1', validation_status: 'va
 const item = (id: string, product: Record<string, unknown> = {}) => ({ candidate_id: id, diversity_key: id, strategy: { instrument: 'NQ', session: 'RTH' }, research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', net_profit: 100, max_drawdown: 10, trades: 20, strength: 80 }, forward: { status: 'measured', total_pass_probability: 0.8, pass_probability_5_sessions: 0.8, failure_probability: 0.1, blocks: 2 } }, product: { goal: 'evaluation', product: 'apex', firm: 'apex', plan: '50k', account_type: 'evaluation', account_size: 50000, ...product }, execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null } });
 const payload = () => ({ contract_version: 'discovery-evidence/v1', publication_id: '11111111-1111-4111-8111-111111111111', as_of: new Date().toISOString(), source: { snapshot_id: 'snapshot-1', snapshot_hash: 'a'.repeat(64), revision: 'r1' }, policy: { ...policy, thresholds: { ...policy.thresholds } }, population: { candidate_count: 2 }, items: [item('a'), item('b')] });
 let rows: unknown[] = [];
-const sql = ((strings: TemplateStringsArray, ...values: unknown[]) => Promise.resolve(rows)) as unknown as { (...args: unknown[]): Promise<unknown[]> };
+let rowQueue: unknown[][] | null = null;
+const tx = ((_strings: TemplateStringsArray, ..._values: unknown[]) => Promise.resolve(rowQueue?.shift() ?? rows)) as unknown as { (...args: unknown[]): Promise<unknown[]> };
+const sql = { begin: async (_mode: string, callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx) };
 mock.module('../../db', () => ({ sql }));
 let router: Hono;
 beforeAll(async () => { router = (await import('../discovery')).default; });
-beforeEach(() => { rows = [{ publication_id: '11111111-1111-4111-8111-111111111111', payload: payload() }]; });
+beforeEach(() => { rowQueue = null; rows = [{ publication_id: '11111111-1111-4111-8111-111111111111', payload: payload() }]; });
 
 describe('GET /api/discovery/shortlist', () => {
   test.serial('keeps stale evidence visible as diagnostics for latest and pinned replay', async () => {
@@ -40,6 +42,12 @@ describe('GET /api/discovery/shortlist', () => {
     const response = await router.request('/api/discovery/shortlist?account_size=50000&evaluation_fee=20&activation_fee=80', { headers: auth });
     const body = await response.json();
     expect(body.economic_overlay).toMatchObject({ status: 'supplied', affects_ranking: false, account_size: 50000, costs: { evaluation_fee: 20, activation_fee: 80 } });
+  });
+  test.serial('rejects account sizes outside the PostgreSQL integer range before querying', async () => {
+    expect((await router.request('/api/discovery/shortlist?account_size=2147483648', { headers: auth })).status).toBe(400);
+  });
+  test.serial('rejects pagination offsets beyond the bounded full-universe envelope', async () => {
+    expect((await router.request('/api/discovery/shortlist?offset=500001', { headers: auth })).status).toBe(400);
   });
   test.serial('keeps normal no-fee discovery explicit and filters supported product identity', async () => {
     const response = await router.request('/api/discovery/shortlist?firm=apex&plan=50k&account_type=evaluation', { headers: auth });
@@ -101,5 +109,57 @@ describe('GET /api/discovery/shortlist', () => {
     const response = await router.request('/api/discovery/shortlist?account_size=50000&activation_fee=0', { headers: auth });
     const body = await response.json();
     expect(body.economic_overlay).toMatchObject({ status: 'supplied', compatibility: 'compatible', costs: { activation_fee: 0, evaluation_fee: null }, affects_ranking: false });
+  });
+  test.serial('pages normalized full-universe publications without loading a giant payload', async () => {
+    const publication = { ...payload(), contract_version: 'discovery-evidence/v2',
+      policy: { ...policy, objective: 'eval_pass_probability', validation_status: 'not_required' },
+      population: { candidate_count: 43785, winner_inventory_count: 46934,
+        published_winner_count: 5000, winner_excluded_count: 41934,
+        accounted_winner_count: 46934, scenario_excluded_count: 1215,
+        product_catalog_count: 9, product_candidate_counts: { apex: 43785 }, unprocessed_count: 0, failed_count: 0 },
+      storage: { kind: 'normalized_rows/v1', manifest_hash: 'c'.repeat(64) } } as any;
+    delete publication.items;
+    const normalized = { ...item('normalized-1'), winner_id: 'normalized-1', objective: { name: 'eval_pass_probability', value: 0.8, positive: true } };
+    const selectedAttemptId = '33333333-3333-4333-8333-333333333333';
+    rowQueue = [
+      [{ publication_id: publication.publication_id, payload: publication, committed_attempt_id: selectedAttemptId,
+        committed_item_count: 43785, committed_manifest_hash: 'c'.repeat(64) }],
+      [{ attempt_id: '22222222-2222-4222-8222-222222222222', status: 'failed' }],
+      [{ failure_id: '55555555-5555-4555-8555-555555555555', stage: 'publish', failure_code: 'temporary_db', retryable: true }],
+      [{ attempt_id: selectedAttemptId, status: 'committed' }],
+      [{ total: '43785' }], [{ total: '12' }],
+      [{ item: normalized, rank: 123456 }], [],
+      [{ item: normalized, rank: 1 }],
+    ];
+    const response = await router.request('/api/discovery/shortlist?offset=123455&limit=1&firm=apex', { headers: auth });
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.contract_version).toBe('discovery-evidence/v2');
+    expect(body.items[0]).toMatchObject({ candidate_id: 'normalized-1', rank: 123456 });
+    expect(body.pagination.total).toBe(43785);
+    expect(body.pagination.result_set_hash).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(body.research_pagination.total).toBe(12);
+    expect(body.latest_refresh_status.attempt.status).toBe('failed');
+    expect(body.latest_refresh_status.failure.failure_code).toBe('temporary_db');
+    expect(body.selected_publication_status.status).toBe('committed');
+  });
+  test.serial('reports an explicitly archived pinned v2 publication without returning an empty list', async () => {
+    const publication = { ...payload(), contract_version: 'discovery-evidence/v2',
+      policy: { ...policy, objective: 'eval_pass_probability', validation_status: 'not_required' },
+      population: { candidate_count: 9, winner_inventory_count: 1,
+        published_winner_count: 1, winner_excluded_count: 0,
+        accounted_winner_count: 1, scenario_excluded_count: 0,
+        product_catalog_count: 9, product_candidate_counts: { apex: 9 }, unprocessed_count: 0, failed_count: 0 },
+      storage: { kind: 'normalized_rows/v1', manifest_hash: 'c'.repeat(64) } } as any;
+    delete publication.items;
+    rows = [{ publication_id: publication.publication_id, payload: publication,
+      committed_attempt_id: '44444444-4444-4444-8444-444444444444', committed_item_count: 9,
+      committed_manifest_hash: 'c'.repeat(64),
+      archived_at: '2026-09-20T00:00:00Z', artifact_sha256: 'd'.repeat(64),
+      archived_item_count: 9 }];
+    const response = await router.request(`/api/discovery/shortlist?publication_id=${publication.publication_id}`, { headers: auth });
+    expect(response.status).toBe(410);
+    expect(await response.json()).toMatchObject({ error: 'discovery_publication_archived',
+      candidate_count: 9, artifact_sha256: 'd'.repeat(64) });
   });
 });

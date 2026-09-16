@@ -78,6 +78,40 @@ def validate_population_identities(candidates: list, excluded: list) -> None:
         raise ValueError(f"candidate/excluded winner_id overlap: {sorted(overlap)[0]}")
 
 
+def validate_population_scope(scope: object, *, inventory_count: int,
+                              inventory_hash: str) -> dict | None:
+    """Accept historical attended scope and the versioned daily full scope."""
+    if scope is None:
+        return None
+    if not isinstance(scope, dict):
+        raise ValueError("capture population_scope is invalid")
+    if scope.get("kind") == "prior_latest_discovery_publication_winners":
+        expected = {"kind", "source_publication_id", "winner_count", "purpose"}
+        if (set(scope) != expected
+                or not isinstance(scope.get("source_publication_id"), str)
+                or not scope["source_publication_id"]
+                or scope.get("winner_count") != inventory_count
+                or scope.get("purpose") != "issue-1947-live-multi-firm-refresh"):
+            raise ValueError("capture population_scope is invalid")
+        return scope
+    if scope.get("kind") == "full_inventory":
+        if (scope.get("contract_version") != "discovery-population-scope/v1"
+                or scope.get("purpose") != "daily_full_universe_discovery"
+                or scope.get("inventory_count") != inventory_count
+                or scope.get("inventory_hash") != inventory_hash
+                or scope.get("completed_count") != inventory_count
+                or not isinstance(scope.get("eligible_count"), int)
+                or scope.get("eligible_count") < 0
+                or scope.get("attempted_count") != scope.get("eligible_count")
+                or not isinstance(scope.get("coverage"), dict)
+                or not isinstance(scope.get("counts"), dict)
+                or not isinstance(scope.get("dataset_identities"), list)
+                or not isinstance(scope.get("source_cutoffs"), list)):
+            raise ValueError("capture population_scope is invalid")
+        return scope
+    raise ValueError("capture population_scope is invalid")
+
+
 def map_candidate(raw: dict, captured_at: str, *, thresholds: dict, validated: bool = False) -> dict:
     """Map one technically replayable row.
 
@@ -211,24 +245,16 @@ def build_publication(capture: dict, thresholds: dict, validation_report: dict |
     validate_population_identities(candidates, excluded)
     source_revision = capture.get("source_revision")
     captured_at = capture.get("captured_at")
-    population_scope = capture.get("population_scope")
-    if population_scope is not None:
-        expected_scope_keys = {"kind", "source_publication_id", "winner_count", "purpose"}
-        if (not isinstance(population_scope, dict)
-                or set(population_scope) != expected_scope_keys
-                or population_scope.get("kind") != "prior_latest_discovery_publication_winners"
-                or not isinstance(population_scope.get("source_publication_id"), str)
-                or not population_scope["source_publication_id"]
-                or not isinstance(population_scope.get("winner_count"), int)
-                or population_scope["winner_count"] != inventory_count
-                or population_scope.get("purpose") != "issue-1947-live-multi-firm-refresh"):
-            raise ValueError("capture population_scope is invalid")
     inventory_hash = capture.get("inventory_hash")
     artifact_hash = capture.get("artifact_hash")
     if not isinstance(source_revision, str) or not source_revision or not isinstance(captured_at, str):
         raise ValueError("capture source identity is incomplete")
     if not isinstance(inventory_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", inventory_hash):
         raise ValueError("capture inventory_hash must be sha256")
+    population_scope = validate_population_scope(
+        capture.get("population_scope"), inventory_count=inventory_count,
+        inventory_hash=inventory_hash,
+    )
     if not isinstance(artifact_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact_hash):
         raise ValueError("capture artifact_hash must be sha256")
     unsigned_capture = {key: value for key, value in capture.items() if key != "artifact_hash"}

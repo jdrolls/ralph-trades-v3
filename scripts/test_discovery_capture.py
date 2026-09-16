@@ -80,3 +80,77 @@ def test_unknown_backtest_failure_remains_fatal(monkeypatch):
         capture.replay_candidate({'winner_id': 'broken', 'run_id': 'run',
             'strategy_type_id': 'orb', 'instrument_id': 'NQ',
             'parameters': {'contract_size': 1}, 'winner_mode': 'eval'})
+
+
+def test_product_local_exclusion_preserves_other_firm_scenarios(monkeypatch):
+    class FakeFrame:
+        def copy(self):
+            return self
+
+    replay = {
+        'trades': FakeFrame(), 'strategy_contracts': 1.0,
+        'parameters': {'contract_size': 1},
+        'equity_path_contract': {},
+        'dataset_provenance': {'start': '2026-01-01T00:00:00+00:00'},
+        'data_end_timestamp': '2026-09-15T00:00:00+00:00',
+        'backtest_execution_contract': {},
+    }
+    monkeypatch.setattr(capture, 'score_winner_all_firms_batched',
+        lambda *args, **kwargs: {'__backtest__': replay})
+    monkeypatch.setattr(capture, '_transaction_costs_for_eval', lambda frame: [0.0])
+    monkeypatch.setattr(capture, '_equity_paths_for_simulation',
+        lambda frame, contract: ([0.0], [0, 1], True))
+
+    def evaluate(replay, winner, product, **kwargs):
+        if product.firm == 'goat':
+            raise capture.CandidateExclusion(
+                'missing_market_sessions',
+                '{"missing_session_days":[739509],"session_calendar":"cme_futures"}',
+            )
+        return {'product': product.as_dict()}
+
+    monkeypatch.setattr(capture, '_evaluate_product_scenario', evaluate)
+    result = capture.replay_candidate({
+        'winner_id': 'fixture', 'run_id': 'fixture-run',
+        'strategy_type_id': 'orb', 'instrument_id': 'NQ',
+        'parameters': {'contract_size': 1}, 'winner_mode': 'eval',
+    })
+
+    assert {scenario['product']['firm'] for scenario in result['scenarios']} == {
+        'apex', 'tradeify', 'bulenox', 'mffu', 'lucid', 'blusky', 'tradeday', 'blueguardian',
+    }
+    assert result['scenario_exclusions'] == [{
+        'product': next(product.as_dict() for product in capture.DISCOVERY_EVALUATION_PRODUCTS
+                        if product.firm == 'goat'),
+        'reason': 'missing_market_sessions',
+        'detail': '{"missing_session_days":[739509],"session_calendar":"cme_futures"}',
+    }]
+
+
+def test_population_scope_describes_full_inventory_without_prior_publication():
+    report = {
+        'product_catalog': [{'firm': 'apex'}, {'firm': 'goat'}],
+        'candidates': [{
+            'source': {'dataset_hash': 'dataset-a'},
+            'data_end': '2026-09-15T00:00:00+00:00',
+            'scenarios': [{'product': {'firm': 'apex'}}],
+            'scenario_exclusions': [{
+                'product': {'firm': 'goat'}, 'reason': 'missing_market_sessions',
+            }],
+        }],
+        'excluded': [{'reasons': ['missing_market_sessions']}],
+    }
+    scope = capture._full_inventory_population_scope(
+        [{'instrument_id': 'NQ'}, {'instrument_id': 'NQ'}, {'instrument_id': 'ES'}],
+        [{'winner_id': 'w1'}], report, inventory_hash='a' * 64,
+        attempted_at='2026-09-16T00:00:00+00:00',
+        completed_at='2026-09-16T00:01:00+00:00',
+    )
+    assert scope['kind'] == 'full_inventory'
+    assert 'source_publication_id' not in scope
+    assert scope['inventory_count'] == 3
+    assert scope['coverage']['scenarios_by_firm'] == {'apex': 1}
+    assert scope['coverage']['scenario_exclusions_by_firm'] == {'goat': 1}
+    assert scope['counts']['instruments'] == {'ES': 1, 'NQ': 2}
+    assert scope['counts']['winner_exclusions_by_reason'] == {'missing_market_sessions': 1}
+    assert scope['dataset_identities'] == ['dataset-a']

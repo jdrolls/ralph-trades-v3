@@ -38,6 +38,76 @@ def digest(value):
         separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def _increment(counts, key):
+    key = str(key)
+    counts[key] = counts.get(key, 0) + 1
+
+
+def _full_inventory_population_scope(inventory, eligible, report, *, inventory_hash,
+                                     attempted_at, completed_at):
+    """Describe the captured universe without referring to a prior publication.
+
+    This scope is deliberately derived from the frozen inventory and replay
+    outcomes.  A prior publication is a useful source for a backfill, but it
+    must not silently become the denominator for a full-universe capture.
+    """
+    instruments = {}
+    for row in inventory:
+        _increment(instruments, row.get('instrument_id'))
+    winner_exclusions = {}
+    for entry in report['excluded']:
+        for reason in entry.get('reasons', []):
+            _increment(winner_exclusions, reason)
+    scenarios_by_firm = {}
+    scenario_exclusions_by_firm = {}
+    scenario_exclusions_by_reason = {}
+    dataset_hashes = set()
+    source_cutoffs = set()
+    scenario_count = 0
+    scenario_exclusion_count = 0
+    for candidate in report['candidates']:
+        source = candidate.get('source') or {}
+        if source.get('dataset_hash'):
+            dataset_hashes.add(str(source['dataset_hash']))
+        if candidate.get('data_end'):
+            source_cutoffs.add(str(candidate['data_end']))
+        for scenario in candidate.get('scenarios', []):
+            scenario_count += 1
+            product = scenario.get('product') or {}
+            _increment(scenarios_by_firm, product.get('firm'))
+        for exclusion in candidate.get('scenario_exclusions', []):
+            scenario_exclusion_count += 1
+            product = exclusion.get('product') or {}
+            _increment(scenario_exclusions_by_firm, product.get('firm'))
+            _increment(scenario_exclusions_by_reason, exclusion.get('reason'))
+    return {
+        'contract_version': 'discovery-population-scope/v1',
+        'kind': 'full_inventory',
+        'purpose': 'daily_full_universe_discovery',
+        'inventory_hash': inventory_hash,
+        'inventory_count': len(inventory),
+        'eligible_count': len(eligible),
+        'attempted_count': len(eligible),
+        'completed_count': len(report['candidates']) + len(report['excluded']),
+        'attempted_at': attempted_at,
+        'completed_at': completed_at,
+        'coverage': {
+            'product_catalog_count': len(report['product_catalog']),
+            'scenario_count': scenario_count,
+            'scenario_exclusion_count': scenario_exclusion_count,
+            'scenarios_by_firm': scenarios_by_firm,
+            'scenario_exclusions_by_firm': scenario_exclusions_by_firm,
+        },
+        'counts': {
+            'instruments': instruments,
+            'winner_exclusions_by_reason': winner_exclusions,
+            'scenario_exclusions_by_reason': scenario_exclusions_by_reason,
+        },
+        'dataset_identities': sorted(dataset_hashes),
+        'source_cutoffs': sorted(source_cutoffs),
+    }
+
+
 def discovery_inventory_query():
     # Retain the canonical mode-filtered inventory and add discovery-time identity.
     query = inventory_query()
@@ -66,7 +136,10 @@ def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offse
     frame['CloseTime'] = pd.to_datetime(frame['CloseTime'], utc=True)
     frame = frame.sort_values('CloseTime', kind='stable')
     if replay.get('market_bar_index') is None:
-        raise CandidateExclusion('missing_market_bar_clock')
+        raise CandidateExclusion(
+            'missing_market_bar_clock',
+            f"session_calendar={config.session_calendar_id}; market_bar_index is absent",
+        )
     paths = build_timed_paths(frame, replay['market_bar_index'], config.session_calendar_id,
                               values, offsets, costs)
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
@@ -78,10 +151,26 @@ def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offse
         date.fromordinal(max(first_day, end_day - 364)), date.fromordinal(end_day))]
     observed = replay.get('market_session_days', {}).get(config.session_calendar_id)
     if not isinstance(observed, list):
-        raise CandidateExclusion('missing_market_sessions')
+        raise CandidateExclusion(
+            'missing_market_sessions',
+            json.dumps({
+                'session_calendar': config.session_calendar_id,
+                'expected_session_count': len(decisions),
+                'observed_session_count': None,
+                'missing_session_days': decisions,
+            }, sort_keys=True),
+        )
     missing = sorted(set(decisions) - set(observed))
     if missing:
-        raise CandidateExclusion('missing_market_sessions')
+        raise CandidateExclusion(
+            'missing_market_sessions',
+            json.dumps({
+                'session_calendar': config.session_calendar_id,
+                'expected_session_count': len(decisions),
+                'observed_session_count': len(set(observed)),
+                'missing_session_days': missing,
+            }, sort_keys=True),
+        )
     quality = asdict(evaluate_quality(paths, decisions, config, data_end_day=end_day))
     post_discovery = {'status': 'unavailable', 'reason': 'missing_candidate_availability_or_parameter_identity'}
     if (winner.get('discovered_at') and winner.get('backtest_end')
@@ -110,7 +199,10 @@ def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offse
         'product': product.as_dict(),
         'fully_observed_through_day': end_day,
         'market_session_coverage': {'status': 'no_missing_session_dates',
-            'expected_session_count': len(decisions), 'missing_session_days': missing,
+            'session_calendar': config.session_calendar_id,
+            'expected_session_count': len(decisions),
+            'observed_session_count': len(set(observed)),
+            'missing_session_days': missing,
             'limitation': 'Session-date coverage does not certify every intraday minute.'},
         'quality': quality, 'post_discovery': post_discovery,
         'recent': {'window_calendar_days': 30, 'start_day': end_day - 29,
@@ -121,7 +213,7 @@ def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offse
     })
 
 
-def replay_candidate(winner):
+def replay_candidate(winner, *, data_loader=None):
     import pandas as pd
     try:
         sizing = float(winner['parameters'].get('contract_size', 1))
@@ -131,7 +223,8 @@ def replay_candidate(winner):
         raise CandidateExclusion('incompatible_contract_size', 'contract size must be positive and finite')
     result = score_winner_all_firms_batched(winner['winner_id'], discovery_product_pairs(),
         (winner['strategy_type_id'], winner['instrument_id'], winner['parameters'],
-         winner.get('apex_potential_score', 0), winner['winner_mode']), backtest_only=True)
+         winner.get('apex_potential_score', 0), winner['winner_mode']), backtest_only=True,
+        data_loader=data_loader)
     replay = result.get('__backtest__')
     if not replay:
         meta = result.get('__meta__') or {}
@@ -174,16 +267,30 @@ def replay_candidate(winner):
             scenario_exclusions.append({'product': product.as_dict(),
                 'reason': 'incompatible_contract_size_or_instrument'})
             continue
-        scenario = _evaluate_product_scenario(
-            replay, winner, product, sizing=sizing, values=values, offsets=offsets, costs=costs,
-        )
+        try:
+            scenario = _evaluate_product_scenario(
+                replay, winner, product, sizing=sizing, values=values, offsets=offsets, costs=costs,
+            )
+        except CandidateExclusion as exc:
+            # Coverage is product/calendar specific.  One firm's unavailable
+            # sessions must remain an explicit scenario outcome, not discard a
+            # candidate whose other products have complete evidence.
+            scenario_exclusions.append({
+                'product': product.as_dict(),
+                'reason': exc.reason,
+                'detail': exc.detail,
+            })
+            continue
         scenario['instrument_availability'] = {
             'state': instrument_availability.state,
             'provenance': instrument_availability.provenance,
         }
         scenarios.append(scenario)
     if not scenarios:
-        raise CandidateExclusion('no_compatible_discovery_product')
+        raise CandidateExclusion(
+            'no_compatible_discovery_product',
+            json.dumps({'scenario_exclusions': scenario_exclusions}, sort_keys=True),
+        )
     return _jsonable({
         'winner_id': winner['winner_id'], 'run_id': winner['run_id'],
         'winner_name': winner.get('winner_name'),
@@ -260,7 +367,8 @@ def main():
             report['candidates'].append(value)
             completed[str(winner['winner_id'])] = {'status': 'replayed', 'value': value}
         except CandidateExclusion as exc:
-            report['excluded'].append({'winner_id': winner['winner_id'], 'reasons': [exc.reason]})
+            report['excluded'].append({'winner_id': winner['winner_id'],
+                'reasons': [exc.reason], 'detail': exc.detail})
             completed[str(winner['winner_id'])] = {'status': 'excluded', 'reasons': [exc.reason], 'detail': str(exc)}
         if (index + 1) % 25 == 0:
             save_replay_checkpoint(
@@ -276,6 +384,10 @@ def main():
     )
     if len(report['candidates']) + len(report['excluded']) != len(inventory):
         raise RuntimeError('inventory reconciliation failed')
+    report['population_scope'] = _full_inventory_population_scope(
+        inventory, eligible, report, inventory_hash=inventory_hash,
+        attempted_at=report['captured_at'], completed_at=datetime.now(timezone.utc).isoformat(),
+    )
     report['artifact_hash'] = digest(report)
     output = Path(args.output)
     temporary = output.with_suffix(output.suffix + '.tmp')

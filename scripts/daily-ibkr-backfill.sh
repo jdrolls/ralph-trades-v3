@@ -35,13 +35,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$SCRIPT_DIR/../engine"
 LOG_FILE="$ENGINE_DIR/ibkr_backfill.log"
 ENV_FILE="$ENGINE_DIR/.env"
-# Distinct lockfile from the Sunday wrapper so the two can co-exist if their
-# windows ever overlap (e.g. Friday 22:30 UTC daily + Saturday 23:00 UTC weekly,
-# 24.5h apart in normal operation — but a hung Friday run could spill into
-# Saturday's window and we must not block the weekly re-baseline). Each wrapper
-# guards its OWN lock; the systemd timer schedule guarantees no overlap within
-# a single wrapper.
+RECEIPT_CACHE_DIR="${RALPH_DISCOVERY_RECEIPT_CACHE_DIR:-$ENGINE_DIR/data/nt_exports/cache}"
+RECEIPT_OUTPUT="${RALPH_DISCOVERY_RECEIPT_OUTPUT:-$ENGINE_DIR/data/discovery_receipts/latest.json}"
+# Per-job lock for duplicate invocations. A second shared generation lock below
+# serializes this with the Sunday producer so receipt snapshots cannot straddle
+# two cache writers.
 LOCK_FILE="/tmp/ralph-daily-ibkr-backfill.lock"
+# One producer-generation lock is shared with the weekly job.  The per-job
+# locks above prevent duplicate instances; this lock additionally prevents a
+# daily and weekly writer from interleaving cache replacements while a receipt
+# is being built (issue #1952).
+GENERATION_LOCK_FILE="${RALPH_IBKR_GENERATION_LOCK_FILE:-/tmp/ralph-ibkr-data-generation.lock}"
 
 # Load Telegram credentials from engine .env so the systemd timer fires loud
 # alerts without depending on the systemd EnvironmentFile alone. (EnvironmentFile
@@ -81,6 +85,12 @@ exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
     exit 0
+fi
+
+exec 10>"$GENERATION_LOCK_FILE"
+if ! flock -n 10; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') DEFERRED: another IBKR producer owns the generation lock (lock: $GENERATION_LOCK_FILE)" >> "$LOG_FILE"
+    exit 75
 fi
 
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -213,8 +223,50 @@ python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
 END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 if [ "$EXIT_CODE" -eq 0 ]; then
-    echo "$END_TS Daily backfill completed successfully" >> "$LOG_FILE"
-else
+    # A successful backfill process is not sufficient evidence for discovery:
+    # publish a stable byte identity and coverage receipt before announcing
+    # completion. Keep the gotcha #81 recovery form so receipt failures reach
+    # the normal failure/alert path under `set -e`.
+    RECEIPT_CODE=0
+    RECEIPT_SYMBOL_QUERY_CODE=0
+    if [[ -n "${RALPH_DISCOVERY_RECEIPT_EXPECTED_SYMBOLS:-}" ]]; then
+        RECEIPT_SYMBOLS_RAW="${RALPH_DISCOVERY_RECEIPT_EXPECTED_SYMBOLS//,/$'\n'}"
+    else
+        # Use the service's configured libpq authentication.  Never provide a
+        # source-controlled password fallback for this production query.
+        RECEIPT_SYMBOLS_RAW="$(psql -h 127.0.0.1 -U ralph -d ralph -tAc \
+            "SELECT DISTINCT symbol FROM instruments WHERE active = true ORDER BY symbol")" || RECEIPT_SYMBOL_QUERY_CODE=$?
+    fi
+    if [[ "$RECEIPT_SYMBOL_QUERY_CODE" -ne 0 || -z "${RECEIPT_SYMBOLS_RAW//[[:space:]]/}" ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: active-symbol receipt gate unevaluated (exit=$RECEIPT_SYMBOL_QUERY_CODE)" >> "$LOG_FILE"
+        RECEIPT_CODE=67
+    else
+        RECEIPT_ARGS=(
+            --cache-dir "$RECEIPT_CACHE_DIR"
+            --output "$RECEIPT_OUTPUT"
+            --producer daily-ibkr-backfill
+            --producer-run-id "$START_TS"
+        )
+        while IFS= read -r RECEIPT_SYMBOL; do
+            [[ -n "${RECEIPT_SYMBOL//[[:space:]]/}" ]] && RECEIPT_ARGS+=(--expected-symbol "$RECEIPT_SYMBOL")
+        done <<< "$RECEIPT_SYMBOLS_RAW"
+        if [[ "${#RECEIPT_ARGS[@]}" -eq 8 ]]; then
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: active-symbol receipt gate returned no usable symbols" >> "$LOG_FILE"
+            RECEIPT_CODE=67
+        else
+            python3 -u "$SCRIPT_DIR/discovery_data_receipt.py" "${RECEIPT_ARGS[@]}" \
+                >> "$LOG_FILE" 2>&1 || RECEIPT_CODE=$?
+        fi
+    fi
+    if [ "$RECEIPT_CODE" -eq 0 ]; then
+        echo "$END_TS Daily backfill completed successfully" >> "$LOG_FILE"
+    else
+        echo "$END_TS Daily backfill receipt FAILED with exit code $RECEIPT_CODE" >> "$LOG_FILE"
+        EXIT_CODE="$RECEIPT_CODE"
+    fi
+fi
+
+if [ "$EXIT_CODE" -ne 0 ]; then
     echo "$END_TS Daily backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
     # Issue #427: ALSO emit the failure + last log lines to stderr so the systemd
     # journal (journalctl --user -u ralph-daily-ibkr-backfill) shows WHY directly.

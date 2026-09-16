@@ -1,0 +1,11 @@
+[Unit]
+Description=Catch-up trigger for Ralph discovery evidence refresh (#1952)
+
+[Timer]
+# The successful parquet-sync bridge is primary. This timer catches a missed
+# bridge/user-bus outage; the service still requires a validated receipt.
+OnCalendar=*-*-* 00:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

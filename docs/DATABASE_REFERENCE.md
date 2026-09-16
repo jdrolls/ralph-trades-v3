@@ -1197,3 +1197,44 @@ are append-only ingest logs. Probed 2026-09-09 on ralph-live: **11.0M snapshot r
 **Job:** `scripts/archive_telemetry.py` via `ralph-telemetry-archive.timer` (08:00 UTC / 02:00 MT). Self-skips Mon–Fri 09:30–17:00 ET. Smoke-audit class **DENY** (force-run would DELETE). Kill switch `TELEMETRY_ARCHIVE_ENABLED=0`.
 
 **Migration:** `scripts/migrate_2026-09-09_1705_telemetry_tier.sql`
+
+### Normalized discovery evidence publications (#1952)
+
+The legacy `discovery_evidence_publications` row remains the immutable metadata
+anchor and preserves old `discovery-evidence/v1` payloads. Full-universe v2
+publications keep candidates in `discovery_publication_items` so API filtering
+and pagination do not load multi-gigabyte JSON payloads.
+
+| Object | Purpose |
+|---|---|
+| `discovery_refresh_attempts` | Frozen source/inventory identity and terminal attempt receipt |
+| `discovery_refresh_staging_batches` | Bounded (≤500 item) append-only batches used before atomic commit |
+| `discovery_publication_items` | Immutable normalized candidate/product rows with indexed selectors and deterministic rank |
+| `discovery_publication_commits` | One commit receipt per attempt, including source cutoff and manifest hash |
+| `discovery_refresh_batch_receipts` | Immutable count/hash lineage retained after transient staging JSON is removed |
+| `discovery_publication_archive_receipts` | Immutable pointer to the checksum of a publication moved out of the hot query tier |
+| `discovery_refresh_failures` | Append-only retryable capture/publish/retention failure events; does not terminalize a resumable attempt |
+| `ralph_create_discovery_refresh_attempt(...)` | Idempotent attempt creation |
+| `ralph_stage_discovery_refresh_batch(...)` | Bounded staging entry point |
+| `ralph_record_discovery_refresh_failure(...)` | Bounded failure-event writer |
+| `ralph_discovery_refresh_manifest(...)` | Hash of ordered staged batch identities |
+| `ralph_commit_discovery_publication(...)` | Count/hash/catalog reconciliation and stale-writer-fenced atomic commit |
+| `ralph_prune_discovery_publication_hot_tier(publication_id, artifact_sha256)` | Targeted retention call after the caller verifies the exact local artifact; refuses either of the newest two publications |
+
+`ralph_discovery_publication_writer` is a NOLOGIN capability role with EXECUTE
+only on create/stage/failure/manifest/commit. The separate NOLOGIN
+`ralph_discovery_retention_writer` can execute only the targeted prune routine.
+Deployment grants each capability to a different service login; the normal
+`ralph` API role stays read-only. The migration explicitly revokes money-path
+DML and verifies that none of the SECURITY DEFINER routines writes accounts,
+live strategies, orders, positions, or executions.
+
+Staging JSON is removed only inside the successful commit transaction, after
+normalized rows, immutable per-batch receipts, and the aggregate manifest are
+durable. The latest and immediately previous normalized publications form the
+hot query tier. Older publication metadata remains append-only and receives an
+archive receipt containing the full evidence artifact SHA-256 before its hot
+rows are pruned. A pinned request for an archived v2 publication returns HTTP
+410 with that checksum instead of silently returning an empty result.
+
+**Migration:** `scripts/migrate_2026-09-16_1952_discovery_refresh_storage.sql`

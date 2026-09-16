@@ -1,0 +1,9 @@
+[Unit]
+Description=Ralph parquet sync ralph-live to discovery with success bridge (#804, #1952)
+After=network-online.target ralph-db-tunnel.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/live/ralph-trades-v3/scripts/parquet-sync.sh
+TimeoutStartSec=infinity

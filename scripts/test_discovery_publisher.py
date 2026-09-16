@@ -124,6 +124,23 @@ def test_rejects_unreconciled_population_scope():
         build_publication(raw, THRESHOLDS)
 
 
+def test_accepts_reconciled_full_inventory_scope():
+    raw = capture()
+    raw["population_scope"] = {
+        "contract_version": "discovery-population-scope/v1",
+        "kind": "full_inventory", "purpose": "daily_full_universe_discovery",
+        "inventory_hash": raw["inventory_hash"], "inventory_count": 1,
+        "eligible_count": 1, "attempted_count": 1, "completed_count": 1,
+        "attempted_at": raw["captured_at"], "completed_at": raw["captured_at"],
+        "coverage": {}, "counts": {}, "dataset_identities": ["d" * 64],
+        "source_cutoffs": [raw["candidates"][0]["data_end"]],
+    }
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items()
+                                    if key != "artifact_hash"})
+    result = build_publication(raw, THRESHOLDS)
+    assert result["source"]["population_scope"]["kind"] == "full_inventory"
+
+
 def test_mixed_firm_products_are_published_without_apex_projection():
     raw = capture()
     goat = {**raw["product_catalog"][0], "firm": "goat", "plan": "eod-challenge",

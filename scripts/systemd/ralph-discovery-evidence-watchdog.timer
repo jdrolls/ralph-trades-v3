@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily Ralph discovery evidence deadline watchdog (#1952)
+
+[Timer]
+OnCalendar=*-*-* 14:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

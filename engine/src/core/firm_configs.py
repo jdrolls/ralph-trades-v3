@@ -1780,6 +1780,7 @@ def score_winner_all_firms_batched(
         Mapping[tuple[str, int], PALifecycleContract]
     ] = None,
     backtest_only: bool = False,
+    data_loader=None,
 ) -> dict:
     """Score a winner against many (firm, account_size) pairs with a shared
     backtest. The expensive work (data load, signal generation, backtest) runs
@@ -1854,7 +1855,7 @@ def score_winner_all_firms_batched(
         return results
 
     # Load data + backtest ONCE
-    loader = DataLoader()
+    loader = data_loader or DataLoader()
     params_copy = params.copy()
     params_copy.pop("contract_size", None)
 

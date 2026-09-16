@@ -15,6 +15,7 @@ ENGINE_DIR="$SCRIPT_DIR/../engine"
 LOG_FILE="$ENGINE_DIR/ibkr_backfill.log"
 ENV_FILE="$ENGINE_DIR/.env"
 LOCK_FILE="/tmp/ralph-sunday-ibkr-backfill.lock"
+GENERATION_LOCK_FILE="${RALPH_IBKR_GENERATION_LOCK_FILE:-/tmp/ralph-ibkr-data-generation.lock}"
 
 # Issue #1341 AC4 — post-success per-symbol coverage floor. A re-baseline that
 # exits 0 having repaired only SOME instruments is a partial success reported as
@@ -32,6 +33,9 @@ SPAN_EXEMPT="${RALPH_SUNDAY_SPAN_EXEMPT:-}"
 # Distinct exit code so an operator can tell "the backfill itself failed" (the
 # python exit code) from "the backfill ran but the re-baseline is incomplete".
 SPAN_FAIL_EXIT=65
+RECEIPT_CACHE_DIR="${RALPH_DISCOVERY_RECEIPT_CACHE_DIR:-$SPAN_CACHE_DIR}"
+RECEIPT_OUTPUT="${RALPH_DISCOVERY_RECEIPT_OUTPUT:-$ENGINE_DIR/data/discovery_receipts/latest.json}"
+RECEIPT_FAIL_EXIT=66
 
 # Prevent concurrent runs (e.g. crontab + systemd timer both firing at 22:30).
 # The lock is released automatically when the script exits (fd 9 closes).
@@ -39,6 +43,12 @@ exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
     exit 0
+fi
+
+exec 10>"$GENERATION_LOCK_FILE"
+if ! flock -n 10; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') DEFERRED: another IBKR producer owns the generation lock (lock: $GENERATION_LOCK_FILE)" >> "$LOG_FILE"
+    exit 75
 fi
 
 # Load Telegram credentials
@@ -107,6 +117,7 @@ Per-symbol coverage is therefore UNVERIFIED — treat this run as NOT a confirme
     while IFS= read -r sym; do
         [[ -n "${sym//[[:space:]]/}" ]] && symbol_args+=("$sym")
     done <<<"$symbols"
+    ACTIVE_SYMBOLS="$symbols"
 
     if [[ -x "$SPAN_PYTHON" ]]; then
         python_bin="$SPAN_PYTHON"
@@ -244,11 +255,40 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     SPAN_OK=0
     assert_cache_span_floor || SPAN_OK=$?
     if [ "$SPAN_OK" -eq 0 ]; then
-        echo "$END_TS Backfill completed successfully" >> "$LOG_FILE"
-        send_telegram "✅ <b>Sunday IBKR Backfill: COMPLETED</b>
+        # Coverage proves span, but discovery also needs a stable content
+        # identity for the exact cache generation. Publish it before claiming
+        # completion; a receipt failure is a failed backfill outcome.
+        RECEIPT_CODE=0
+        RECEIPT_ARGS=(
+            --cache-dir "$RECEIPT_CACHE_DIR"
+            --output "$RECEIPT_OUTPUT"
+            --producer sunday-ibkr-backfill
+            --producer-run-id "$START_TS"
+        )
+        RECEIPT_SYMBOLS_RAW="${RALPH_DISCOVERY_RECEIPT_EXPECTED_SYMBOLS:-${ACTIVE_SYMBOLS:-}}"
+        while IFS= read -r RECEIPT_SYMBOL; do
+            [[ -n "${RECEIPT_SYMBOL//[[:space:]]/}" ]] && RECEIPT_ARGS+=(--expected-symbol "$RECEIPT_SYMBOL")
+        done < <(printf '%s\n' "$RECEIPT_SYMBOLS_RAW" | tr ',' '\n')
+        if [[ "${#RECEIPT_ARGS[@]}" -eq 8 ]]; then
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: active-symbol receipt gate returned no usable symbols" >> "$LOG_FILE"
+            RECEIPT_CODE=67
+        else
+            python3 -u "$SCRIPT_DIR/discovery_data_receipt.py" "${RECEIPT_ARGS[@]}" \
+                >> "$LOG_FILE" 2>&1 || RECEIPT_CODE=$?
+        fi
+        if [ "$RECEIPT_CODE" -eq 0 ]; then
+            echo "$END_TS Backfill completed successfully" >> "$LOG_FILE"
+            send_telegram "✅ <b>Sunday IBKR Backfill: COMPLETED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 Log: ${LOG_FILE}"
+        else
+            echo "$END_TS Backfill receipt FAILED with exit code $RECEIPT_CODE" >> "$LOG_FILE"
+            send_telegram_alert "❌ <b>Sunday IBKR Backfill: RECEIPT FAILED</b>
+The backfill and coverage floor passed, but the immutable discovery data receipt could not be published (exit ${RECEIPT_CODE}).
+Treat this run as NOT data-ready. Log: ${LOG_FILE}" CRITICAL sunday_ibkr_backfill_receipt_failed
+            EXIT_CODE="$RECEIPT_FAIL_EXIT"
+        fi
     else
         echo "$END_TS Backfill exited 0 but the ${SPAN_MIN_DAYS}d coverage gate FAILED" >> "$LOG_FILE"
         EXIT_CODE="$SPAN_FAIL_EXIT"
