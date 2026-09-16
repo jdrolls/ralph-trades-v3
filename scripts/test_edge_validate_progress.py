@@ -121,6 +121,7 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
         "_load_winners": edge_validate._load_winners,
         "compute_all_winner_verdicts": edge_validate.compute_all_winner_verdicts,
         "_persist": edge_validate._persist,
+        "_count_inactive_winners": edge_validate._count_inactive_winners,
     }
     saved_argv = sys.argv[:]
     try:
@@ -137,8 +138,17 @@ def _drive_main(n_winners, chunk_size, persist_fails, commit_ok):
         edge_validate.compute_all_winner_verdicts = \
             lambda chunk, args, eta, workers: [_fake_result(w["id"]) for w in chunk]
         edge_validate._persist = _fake_persist
+        edge_validate._count_inactive_winners = lambda _db: 0
         sys.argv = ["edge_validate.py", "--workers", "1", "--chunk-size", str(chunk_size)]
-        edge_validate.main()
+        try:
+            edge_validate.main()
+        except SystemExit as exc:
+            # Zero banked verdicts must fail loudly (#1485), while leaving the
+            # progress sentinel at zero for the nightly wrapper.
+            if not persist_fails or exc.code != 2:
+                raise
+        else:
+            assert not persist_fails, "all writes failing must exit nonzero"
     finally:
         for k, v in saved_attrs.items():
             setattr(edge_validate, k, v)
