@@ -74,7 +74,7 @@ from src.utils.trading_calendar import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 11
+CURRENT_SCORE_VERSION = 12
 # #1899 is the first producer epoch that publishes corrected execution/cash
 # economics.  Keep the identity explicit: consumers must not compare a legacy
 # proxy score with a corrected lifecycle result merely because both are numeric.
@@ -166,6 +166,7 @@ class FirmConfig(ApexAccountConfig):
     """
     firm_name: str = ""
     eval_consistency_threshold: float = 0.0   # 0.0 = no rule, 0.40 = 40% rule
+    eval_consistency_equality_fails: bool = False  # True when exactly-at-threshold fails
     lock_drawdown_after: float = 0.0          # 0 = never lock, 100 = lock at start+$100
     pa_consistency_threshold: float = 0.0     # Separate from eval consistency
     max_accounts: int = 1
@@ -494,6 +495,7 @@ GOAT_EOD_ACCOUNTS = {
         safety_net_buffer=100,
         consistency_threshold=0.30,        # Apex-field; tighter than Apex default
         eval_consistency_threshold=0.50,   # 50% eval (≥50% day fails)
+        eval_consistency_equality_fails=True,
         pa_consistency_threshold=0.30,     # 30% funded — stricter than most firms
         lock_drawdown_after=0,             # No documented DD lock
         payout_qualifying_days=7,          # 7 winning days per cycle
@@ -520,6 +522,7 @@ GOAT_EOD_ACCOUNTS = {
         safety_net_buffer=100,
         consistency_threshold=0.30,
         eval_consistency_threshold=0.50,
+        eval_consistency_equality_fails=True,
         pa_consistency_threshold=0.30,
         lock_drawdown_after=0,
         payout_qualifying_days=7,
@@ -1032,6 +1035,7 @@ def _check_eval_consistency(
     start_indices: np.ndarray,
     target_profit: float,
     consistency_threshold: float,
+    equality_fails: bool = False,
 ) -> np.ndarray:
     """Post-check consistency rule on successful eval sims.
 
@@ -1073,7 +1077,8 @@ def _check_eval_consistency(
 
         # Check: no single day > threshold of total profit
         max_day = max(daily_pnl.values()) if daily_pnl else 0.0
-        if max_day > cumulative * consistency_threshold:
+        threshold = cumulative * consistency_threshold
+        if max_day > threshold or (equality_fails and max_day >= threshold):
             adjusted[s] = 0.0
 
     return adjusted
@@ -1175,6 +1180,7 @@ def run_eval_sim_firm(
             profits_arr, dates_arr, successes, start_indices,
             firm_config.profit_target,
             firm_config.eval_consistency_threshold,
+            firm_config.eval_consistency_equality_fails,
         )
 
     passes = int(np.sum(successes[complete_mask]))

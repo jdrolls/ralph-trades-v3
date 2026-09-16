@@ -71,7 +71,7 @@ router.get('/api/discovery/shortlist', async (c) => {
     const firm = c.req.query('firm');
     const drawdown = c.req.query('drawdown_type');
     const platform = c.req.query('platform');
-    if (goal || product || plan || accountType || firm || drawdown || platform || instrument || session) {
+    if (goal || product || plan || accountType || firm || drawdown || platform || instrument || session || accountSize) {
       const items = (publication.items ?? publication.candidates ?? []).filter((candidate) => {
         const strategy = (candidate.strategy ?? {}) as Record<string, unknown>;
         const candidateProduct = (candidate.product ?? {}) as Record<string, unknown>;
@@ -82,10 +82,31 @@ router.get('/api/discovery/shortlist', async (c) => {
           && (!firm || candidateProduct.firm === firm)
           && (!drawdown || candidateProduct.drawdown_type === drawdown)
           && (!platform || candidateProduct.platform === platform)
+          && (!accountSize || candidateProduct.account_size === Number(accountSize))
           && (!instrument || strategy.instrument === instrument)
           && (!session || strategy.session === session);
       });
-      publication = { ...publication, items, population: { ...publication.population, filtered_candidate_count: items.length } };
+      const productAvailability = Array.isArray(publication.population?.product_availability)
+        ? publication.population.product_availability as Array<Record<string, unknown>> : [];
+      const requestedProductAvailability = productAvailability.filter((entry) => {
+        const identity = (entry.product ?? {}) as Record<string, unknown>;
+        return (!goal || identity.goal === goal)
+          && (!accountType || identity.account_type === accountType)
+          && (!firm || identity.firm === firm)
+          && (!product || identity.product === product)
+          && (!plan || identity.plan === plan)
+          && (!drawdown || identity.drawdown_type === drawdown)
+          && (!platform || identity.platform === platform)
+          && (!accountSize || identity.account_size === Number(accountSize));
+      });
+      publication = { ...publication, items, population: { ...publication.population,
+        filtered_candidate_count: items.length,
+        requested_product_availability: requestedProductAvailability,
+        filter_status: items.length ? 'available'
+          : !requestedProductAvailability.length ? 'unsupported_product'
+          : requestedProductAvailability.some((entry) => entry.status === 'available')
+            ? 'no_matching_candidates' : 'unavailable',
+      } };
     }
     const response = buildDiscoveryResponse(publication, row.publication_id, limit, offset);
     const selectedCandidates = publication.items ?? publication.candidates ?? [];

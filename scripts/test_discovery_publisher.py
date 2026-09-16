@@ -10,16 +10,24 @@ def digest(value):
 
 
 def capture():
-    result = {"contract_version": "discovery-capture/v1", "source_revision": "abc123",
+    product = {"status": "modeled_scenario", "goal": "evaluation",
+        "account_type": "evaluation", "firm": "apex", "product": "evaluation",
+        "plan": "50k-trailing-intraday", "account_size": 50000,
+        "platform": "tradovate", "drawdown_type": "intraday", "rule_version": "r1"}
+    scenario = {"product": product,
+        "recent": {"status": "insufficient", "start_day": 10, "end_day": 20,
+            "net_profit": 0, "max_drawdown": 0, "trades": 2},
+        "quality": {"complete_count": 1, "censored_count": 0,
+            "failure_count": 1, "pass_count": 0, "nonoverlapping_block_count": 1,
+            "deadlines": [{"deadline_trading_sessions": 5, "lower_bound": 0.0}]}}
+    result = {"contract_version": "discovery-capture/v2", "source_revision": "abc123",
         "captured_at": "2026-09-15T00:00:00+00:00", "inventory_count": 1,
-        "inventory_hash": "a" * 64, "excluded": [],
+        "inventory_hash": "a" * 64, "excluded": [], "product_catalog": [product],
         "candidates": [{"winner_id": "w1", "strategy_type": "orb", "instrument": "NQ",
             "session": "GLOBEX", "parameters": {}, "parameter_hash": digest({}), "sizing": 1,
-            "rule_version": "r1", "source": {"dataset_hash": "d" * 64}, "data_end": "2026-09-14T00:00:00+00:00", "execution_contract": {},
+            "source": {"dataset_hash": "d" * 64}, "data_end": "2026-09-14T00:00:00+00:00", "execution_contract": {},
             "historical_run_provenance_available": False,
-            "recent": {"status": "insufficient", "start_day": 10, "end_day": 20, "net_profit": 0, "max_drawdown": 0, "trades": 2},
-            "quality": {"complete_count": 1, "censored_count": 0, "failure_count": 1, "pass_count": 0, "nonoverlapping_block_count": 1,
-                "deadlines": [{"deadline_trading_sessions": 5, "lower_bound": 0.0}]}}]}
+            "scenarios": [scenario]}]}
     result["artifact_hash"] = digest(result)
     return result
 
@@ -32,8 +40,8 @@ def test_maps_full_universe_and_ranks_the_evaluation_account_objective():
     result = build_publication(capture(), THRESHOLDS)
     assert result["policy"]["validation_status"] == "not_required"
     assert result["policy"]["threshold_semantics"] == "diagnostic_only"
-    assert result["population"]["inventory_count"] == 1
-    assert result["population"]["excluded_count"] == 0
+    assert result["population"]["winner_inventory_count"] == 1
+    assert result["population"]["winner_excluded_count"] == 0
     assert result["items"][0]["economic"] == {"status": "unknown", "costs": None}
     assert result["items"][0]["research"]["recommendation_eligible"] is False
     assert result["items"][0]["research"]["status"] == "rankable"
@@ -63,7 +71,7 @@ def test_rejects_nonpartitioned_winner_population(mutate, message):
 
 def test_missing_deadline_evidence_is_diagnostic_only():
     raw = capture()
-    raw["candidates"][0]["quality"]["deadlines"] = []
+    raw["candidates"][0]["scenarios"][0]["quality"]["deadlines"] = []
     raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
     result = build_publication(raw, THRESHOLDS)
     assert result["items"][0]["research"]["forward"]["pass_probability_5_sessions"] is None
@@ -89,6 +97,21 @@ def test_scenario_and_recency_are_explicit():
     assert result["research"]["recent"]["strength"] is None
 
 
+def test_mixed_firm_products_are_published_without_apex_projection():
+    raw = capture()
+    goat = {**raw["product_catalog"][0], "firm": "goat", "plan": "eod-challenge",
+            "drawdown_type": "eod", "rule_version": "goat-eod-v1"}
+    raw["product_catalog"].append(goat)
+    raw["candidates"][0]["scenarios"].append({
+        **raw["candidates"][0]["scenarios"][0], "product": goat})
+    raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
+    result = build_publication(raw, THRESHOLDS)
+    assert [item["product"]["firm"] for item in result["items"]] == ["apex", "goat"]
+    assert len({item["candidate_id"] for item in result["items"]}) == 2
+    assert result["population"]["published_firms"] == ["apex", "goat"]
+    assert all(entry["status"] == "available" for entry in result["population"]["product_availability"])
+
+
 def validation_report():
     return {"schema": "discovery-policy-comparison/v1", "policy_version": "account-fit-profitability/v1",
             "validation_status": "reviewed_for_release", "calibration_status": "selected_on_calibration",
@@ -100,7 +123,7 @@ def validation_report():
 
 def validated_capture():
     raw = capture()
-    candidate = raw["candidates"][0]
+    candidate = raw["candidates"][0]["scenarios"][0]
     candidate["recent"].update({"status": "observed_positive", "net_profit": 100, "max_drawdown": 100, "trades": 10})
     candidate["post_discovery"] = {"status": "measured", "scope": "holdout", "quality": {
         "complete_count": 1, "censored_count": 0, "failure_count": 0, "pass_count": 1,
@@ -119,7 +142,7 @@ def test_validation_report_is_retained_as_a_diagnostic_receipt():
 
 def test_observed_pass_count_remains_diagnostic_when_the_published_pass_estimate_is_positive():
     raw = validated_capture()
-    raw["candidates"][0]["post_discovery"]["quality"]["pass_count"] = 0
+    raw["candidates"][0]["scenarios"][0]["post_discovery"]["quality"]["pass_count"] = 0
     raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
     candidate = build_publication(raw, THRESHOLDS, validation_report())["items"][0]
     assert candidate["research"]["recommendation_eligible"] is True
@@ -129,7 +152,7 @@ def test_observed_pass_count_remains_diagnostic_when_the_published_pass_estimate
 
 def test_quality_status_failure_never_claims_all_gates_passed():
     raw = validated_capture()
-    raw["candidates"][0]["post_discovery"]["quality"]["status"] = "insufficient"
+    raw["candidates"][0]["scenarios"][0]["post_discovery"]["quality"]["status"] = "insufficient"
     raw["artifact_hash"] = digest({key: value for key, value in raw.items() if key != "artifact_hash"})
     candidate = build_publication(raw, THRESHOLDS, validation_report())["items"][0]
     assert candidate["research"]["recommendation_eligible"] is True

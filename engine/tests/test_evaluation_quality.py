@@ -104,3 +104,90 @@ def test_fresh_account_waits_for_new_entry_and_forced_data_end_is_not_a_pass():
     quality = evaluate_quality([inherited, still_open], [start], config, data_end_day=start + 1)
     assert quality.starts[0].status == 'censored'
     assert quality.pass_count == 0
+
+
+def test_timed_eod_path_updates_trailing_floor_only_at_session_boundary():
+    from src.core.evaluation_quality import TimedTradePath
+    start = date(2026, 7, 1).toordinal()
+    eod = SimpleNamespace(account_size=50_000, trailing_drawdown=2_000,
+                          profit_target=3_000, drawdown_type="eod",
+                          daily_loss_limit=0)
+    # The +$1,500 intraday high must not raise an EOD floor. A later -$1,000
+    # point is therefore safe against the original $48K floor.
+    path = TimedTradePath(start, -1_000., (0., 1_500., -1_000.),
+        entry_session_day=start, point_session_days=(start, start, start))
+    quality = evaluate_quality([path], [start], eod, data_end_day=start)
+    assert quality.starts[0].status == "censored"
+
+
+def test_timed_eod_path_applies_prior_close_to_next_session_floor():
+    from src.core.evaluation_quality import TimedTradePath
+    start = date(2026, 7, 1).toordinal()
+    eod = SimpleNamespace(account_size=50_000, trailing_drawdown=2_000,
+                          profit_target=10_000, drawdown_type="eod",
+                          daily_loss_limit=0)
+    first = TimedTradePath(start, 1_500., (0., 1_500.),
+        entry_session_day=start, point_session_days=(start, start))
+    # Prior EOD close raises the next session's floor to 49,500. A -$2,100
+    # excursion from the 51,500 balance therefore breaches at 49,400.
+    second = TimedTradePath(start + 1, -2_100., (0., -2_100.),
+        entry_session_day=start + 1, point_session_days=(start + 1, start + 1))
+    quality = evaluate_quality([first, second], [start], eod, data_end_day=start + 1)
+    assert quality.starts[0].status == "failed"
+    assert quality.starts[0].reason == "drawdown"
+
+
+def test_timed_eod_daily_loss_flattens_and_resumes_next_session():
+    from src.core.evaluation_quality import TimedTradePath
+    start = date(2026, 7, 1).toordinal()
+    eod = SimpleNamespace(account_size=50_000, trailing_drawdown=2_000,
+                          profit_target=3_000, drawdown_type="eod",
+                          daily_loss_limit=1_000)
+    stopped = TimedTradePath(start, 3_000., (0., -1_000., 3_000.),
+        entry_session_day=start, point_session_days=(start, start, start))
+    next_day = TimedTradePath(start + 1, 4_000., (0., 4_000.),
+        entry_session_day=start + 1, point_session_days=(start + 1, start + 1))
+    quality = evaluate_quality([stopped, next_day], [start], eod,
+                               data_end_day=start + 1)
+    assert quality.starts[0].status == "passed"
+    assert quality.starts[0].pass_duration_calendar_days == 2
+
+
+def test_timed_product_consistency_rejects_concentrated_pass():
+    from src.core.evaluation_quality import TimedTradePath
+    start = date(2026, 7, 1).toordinal()
+    config = SimpleNamespace(account_size=50_000, trailing_drawdown=2_000,
+        profit_target=3_000, drawdown_type="eod", daily_loss_limit=0,
+        eval_consistency_threshold=0.50)
+    concentrated = TimedTradePath(start, 3_000., (0., 3_000.),
+        entry_session_day=start, point_session_days=(start, start))
+    result = evaluate_quality([concentrated], [start], config, data_end_day=start)
+    assert result.starts[0].status == "failed"
+    assert result.starts[0].reason == "consistency"
+
+
+def test_timed_product_consistency_accepts_distributed_pass():
+    from src.core.evaluation_quality import TimedTradePath
+    start = date(2026, 7, 1).toordinal()
+    config = SimpleNamespace(account_size=50_000, trailing_drawdown=2_000,
+        profit_target=3_000, drawdown_type="eod", daily_loss_limit=0,
+        eval_consistency_threshold=0.50)
+    paths = [TimedTradePath(start + index, 1_000., (0., 1_000.),
+        entry_session_day=start + index,
+        point_session_days=(start + index, start + index)) for index in range(3)]
+    result = evaluate_quality(paths, [start], config, data_end_day=start + 2)
+    assert result.starts[0].status == "passed"
+
+
+def test_timed_product_consistency_can_fail_exact_threshold_by_product_rule():
+    from src.core.evaluation_quality import TimedTradePath
+    start = date(2026, 7, 1).toordinal()
+    config = SimpleNamespace(account_size=50_000, trailing_drawdown=2_000,
+        profit_target=3_000, drawdown_type="eod", daily_loss_limit=0,
+        eval_consistency_threshold=0.50, eval_consistency_equality_fails=True)
+    paths = [TimedTradePath(start + index, 1_500., (0., 1_500.),
+        entry_session_day=start + index,
+        point_session_days=(start + index, start + index)) for index in range(2)]
+    result = evaluate_quality(paths, [start], config, data_end_day=start + 1)
+    assert result.starts[0].status == "failed"
+    assert result.starts[0].reason == "consistency"

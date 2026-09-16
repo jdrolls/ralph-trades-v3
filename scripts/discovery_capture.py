@@ -12,6 +12,7 @@ from dataclasses import asdict
 from datetime import date, datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -23,10 +24,11 @@ from evaluation_publisher import (CandidateExclusion, classify_inventory,
     inventory_query, source_revision, _jsonable, load_replay_checkpoint,
     save_replay_checkpoint)
 from src.core.apex import _equity_paths_for_simulation, _transaction_costs_for_eval
-from src.core.apex_evaluation_product import purchased_apex_50k_contracts, EVALUATION_RULE_VERSION
+from src.core.apex_evaluation_product import purchased_apex_50k_contracts
+from src.core.discovery_products import DISCOVERY_EVALUATION_PRODUCTS, discovery_product_pairs
 from src.core.evaluation_quality import evaluate_quality
-from src.core.firm_configs import score_winner_all_firms_batched
-from src.core.pa_lifecycle import TradePath
+from src.core.firm_configs import get_firm_config, score_winner_all_firms_batched
+from src.core.firm_instrument_matrix import DISALLOWED, availability
 from src.database.connection import get_db
 from src.utils.trading_calendar import trading_session_ordinals, get_trading_days
 
@@ -49,52 +51,29 @@ def discovery_inventory_query():
     )
 
 
-def replay_candidate(winner):
+def _evaluate_product_scenario(replay, winner, product, *, sizing, values, offsets, costs):
     import pandas as pd
     from discovery_timed_paths import build_timed_paths
-    try:
-        sizing = float(winner['parameters'].get('contract_size', 1))
-        config, _ = purchased_apex_50k_contracts(sizing, platform='tradovate')
-    except (ValueError, TypeError) as exc:
-        raise CandidateExclusion('incompatible_contract_size', str(exc)) from exc
-    result = score_winner_all_firms_batched(winner['winner_id'], [('apex', 50000)],
-        (winner['strategy_type_id'], winner['instrument_id'], winner['parameters'],
-         winner.get('apex_potential_score', 0), winner['winner_mode']), backtest_only=True)
-    replay = result.get('__backtest__')
-    if not replay:
-        meta = result.get('__meta__') or {}
-        if meta.get('trade_count') == 0:
-            raise CandidateExclusion('no_backtest_trades')
-        pair = result.get(('apex', 50000))
-        pair_error = pair.get('error') if isinstance(pair, dict) else None
-        if isinstance(pair_error, str) and pair_error.startswith('No instrument config'):
-            raise CandidateExclusion('unsupported_instrument', pair_error)
-        if isinstance(pair_error, str) and ('Unknown strategy' in pair_error or 'Strategy not found' in pair_error):
-            raise CandidateExclusion('unsupported_strategy', pair_error)
-        raise RuntimeError(f"corrected backtest failed for winner {winner['winner_id']}: {pair_error or 'missing __backtest__'}")
-    if float(replay['strategy_contracts']) != sizing:
-        raise CandidateExclusion('sizing_mismatch')
+    config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
+              if product.firm == 'apex'
+              else get_firm_config(product.firm, product.account_size))
+    if config.drawdown_type != product.drawdown_type:
+        raise RuntimeError(
+            f'discovery catalog/config drawdown mismatch for {product.firm}: '
+            f'{product.drawdown_type} != {config.drawdown_type}'
+        )
     frame = replay['trades'].copy()
     frame['CloseTime'] = pd.to_datetime(frame['CloseTime'], utc=True)
     frame = frame.sort_values('CloseTime', kind='stable')
-    costs = _transaction_costs_for_eval(frame)
-    values, offsets, verified = _equity_paths_for_simulation(frame, replay['equity_path_contract'])
-    if costs is None or not verified:
-        raise CandidateExclusion('missing_verified_equity_paths')
-    days = trading_session_ordinals(frame['CloseTime'], config.session_calendar_id)
-    entry_days = trading_session_ordinals(pd.to_datetime(frame['EntryTime'], utc=True), config.session_calendar_id)
     if replay.get('market_bar_index') is None:
         raise CandidateExclusion('missing_market_bar_clock')
     paths = build_timed_paths(frame, replay['market_bar_index'], config.session_calendar_id,
                               values, offsets, costs)
     cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
-    # A bar timestamp does not prove that its session has finished. Use only
-    # preceding sessions for fully observed deadline denominators.
     cutoff_session = int(trading_session_ordinals(pd.DatetimeIndex([cutoff]), config.session_calendar_id)[0])
     end_day = cutoff_session - 1
     first_day = int(trading_session_ordinals(pd.DatetimeIndex([
         pd.to_datetime(replay['dataset_provenance']['start'], utc=True)]), config.session_calendar_id)[0])
-    # Start the research clock on market sessions, including sessions with no trades.
     decisions = [day.toordinal() for day in get_trading_days(
         date.fromordinal(max(first_day, end_day - 364)), date.fromordinal(end_day))]
     observed = replay.get('market_session_days', {}).get(config.session_calendar_id)
@@ -109,8 +88,6 @@ def replay_candidate(winner):
             and winner.get('run_parameters') == winner.get('parameters')):
         known = max(pd.to_datetime(winner['discovered_at'], utc=True),
                     pd.to_datetime(winner['backtest_end'], utc=True))
-        # Begin on the next session so a partially observed discovery day cannot
-        # contribute trades that happened before this strategy existed.
         known_day = int(trading_session_ordinals(pd.DatetimeIndex([known]), config.session_calendar_id)[0])
         forward_decisions = [day for day in decisions if day > known_day]
         if forward_decisions:
@@ -129,6 +106,84 @@ def replay_candidate(winner):
             peak = max(peak, balance + point)
             drawdown = max(drawdown, peak - balance - point)
         balance += path.terminal_profit
+    return _jsonable({
+        'product': product.as_dict(),
+        'fully_observed_through_day': end_day,
+        'market_session_coverage': {'status': 'no_missing_session_dates',
+            'expected_session_count': len(decisions), 'missing_session_days': missing,
+            'limitation': 'Session-date coverage does not certify every intraday minute.'},
+        'quality': quality, 'post_discovery': post_discovery,
+        'recent': {'window_calendar_days': 30, 'start_day': end_day - 29,
+            'scope': 'completed_trades_entered_and_exited_inside_window',
+            'end_day': end_day, 'net_profit': net, 'trades': len(recent),
+            'max_drawdown': drawdown, 'status': 'insufficient' if len(recent) < 10
+                else 'observed_positive' if net > 0 else 'observed_nonpositive'},
+    })
+
+
+def replay_candidate(winner):
+    import pandas as pd
+    try:
+        sizing = float(winner['parameters'].get('contract_size', 1))
+    except (ValueError, TypeError) as exc:
+        raise CandidateExclusion('incompatible_contract_size', str(exc)) from exc
+    if not math.isfinite(sizing) or sizing <= 0:
+        raise CandidateExclusion('incompatible_contract_size', 'contract size must be positive and finite')
+    result = score_winner_all_firms_batched(winner['winner_id'], discovery_product_pairs(),
+        (winner['strategy_type_id'], winner['instrument_id'], winner['parameters'],
+         winner.get('apex_potential_score', 0), winner['winner_mode']), backtest_only=True)
+    replay = result.get('__backtest__')
+    if not replay:
+        meta = result.get('__meta__') or {}
+        if meta.get('trade_count') == 0:
+            raise CandidateExclusion('no_backtest_trades')
+        pair = result.get(('apex', 50000))
+        pair_error = pair.get('error') if isinstance(pair, dict) else None
+        if isinstance(pair_error, str) and pair_error.startswith('No instrument config'):
+            raise CandidateExclusion('unsupported_instrument', pair_error)
+        if isinstance(pair_error, str) and ('Unknown strategy' in pair_error or 'Strategy not found' in pair_error):
+            raise CandidateExclusion('unsupported_strategy', pair_error)
+        raise RuntimeError(f"corrected backtest failed for winner {winner['winner_id']}: {pair_error or 'missing __backtest__'}")
+    if float(replay['strategy_contracts']) != sizing:
+        raise CandidateExclusion('sizing_mismatch')
+    frame = replay['trades'].copy()
+    costs = _transaction_costs_for_eval(frame)
+    values, offsets, verified = _equity_paths_for_simulation(frame, replay['equity_path_contract'])
+    if costs is None or not verified:
+        raise CandidateExclusion('missing_verified_equity_paths')
+    cutoff = pd.to_datetime(replay['data_end_timestamp'], utc=True)
+    scenarios = []
+    scenario_exclusions = []
+    for product in DISCOVERY_EVALUATION_PRODUCTS:
+        try:
+            config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
+                      if product.firm == 'apex'
+                      else get_firm_config(product.firm, product.account_size))
+        except (KeyError, TypeError, ValueError) as exc:
+            scenario_exclusions.append({'product': product.as_dict(),
+                'reason': 'unsupported_product_config', 'detail': str(exc)})
+            continue
+        instrument_availability = availability(product.firm, winner['instrument_id'])
+        if instrument_availability.state == DISALLOWED:
+            scenario_exclusions.append({'product': product.as_dict(),
+                'reason': 'unsupported_instrument', 'detail': instrument_availability.provenance})
+            continue
+        compatible = (sizing <= float(config.eval_max_contracts)
+            and winner['instrument_id'].split('.')[0] not in getattr(config, 'suspended_instruments', set()))
+        if not compatible:
+            scenario_exclusions.append({'product': product.as_dict(),
+                'reason': 'incompatible_contract_size_or_instrument'})
+            continue
+        scenario = _evaluate_product_scenario(
+            replay, winner, product, sizing=sizing, values=values, offsets=offsets, costs=costs,
+        )
+        scenario['instrument_availability'] = {
+            'state': instrument_availability.state,
+            'provenance': instrument_availability.provenance,
+        }
+        scenarios.append(scenario)
+    if not scenarios:
+        raise CandidateExclusion('no_compatible_discovery_product')
     return _jsonable({
         'winner_id': winner['winner_id'], 'run_id': winner['run_id'],
         'winner_name': winner.get('winner_name'),
@@ -154,20 +209,12 @@ def replay_candidate(winner):
         'start_policy': 'fresh_account_waits_for_next_new_strategy_trade; never_inherits_open_position',
         'strategy_type': winner['strategy_type_id'], 'instrument': winner['instrument_id'],
         'parameters': replay['parameters'], 'parameter_hash': digest(replay['parameters']),
-        'sizing': sizing, 'session': 'GLOBEX', 'rule_version': EVALUATION_RULE_VERSION,
+        'sizing': sizing, 'session': 'GLOBEX',
         'data_start': replay['dataset_provenance']['start'], 'data_end': cutoff,
-        'fully_observed_through_day': end_day,
-        'market_session_coverage': {'status': 'no_missing_session_dates',
-            'expected_session_count': len(decisions), 'missing_session_days': missing,
-            'limitation': 'Session-date coverage does not certify every intraday minute.'},
         'source': replay['dataset_provenance'],
         'execution_contract': replay['backtest_execution_contract'],
-        'quality': quality, 'post_discovery': post_discovery,
-        'recent': {'window_calendar_days': 30, 'start_day': end_day - 29,
-            'scope': 'completed_trades_entered_and_exited_inside_window',
-            'end_day': end_day, 'net_profit': net, 'trades': len(recent),
-            'max_drawdown': drawdown, 'status': 'insufficient' if len(recent) < 10
-                else 'observed_positive' if net > 0 else 'observed_nonpositive'},
+        'scenarios': scenarios,
+        'scenario_exclusions': scenario_exclusions,
         'historical_run_provenance_available': bool(winner.get('dataset_hash') and winner.get('provenance')),
     })
 
@@ -183,9 +230,10 @@ def main():
         inventory = [dict(row._mapping) for row in db.execute(text(discovery_inventory_query()))]
     eligible, excluded = classify_inventory(inventory)
     inventory_hash = digest(inventory)
-    report = {'contract_version': 'discovery-capture/v1', 'source_revision': revision,
+    report = {'contract_version': 'discovery-capture/v2', 'source_revision': revision,
         'captured_at': datetime.now(timezone.utc).isoformat(),
         'inventory_count': len(inventory), 'inventory_hash': inventory_hash,
+        'product_catalog': [product.as_dict() for product in DISCOVERY_EVALUATION_PRODUCTS],
         'initial_eligible_count': len(eligible), 'excluded': excluded, 'candidates': [],
         'policy_validation_status': 'not_evaluated',
         'sampling': {'horizon_calendar_days': 30, 'window_calendar_days': 365,
@@ -195,7 +243,7 @@ def main():
     checkpoint = load_replay_checkpoint(
         checkpoint_path, source_revision=revision,
         inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
-        replay_context_hash='discovery-capture-v1',
+        replay_context_hash='discovery-capture-v2-all-firms',
     )
     completed = dict(checkpoint.get('completed', {}))
     for index, winner in enumerate(eligible):
@@ -218,13 +266,13 @@ def main():
             save_replay_checkpoint(
                 checkpoint_path, source_revision=revision,
                 inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
-                replay_context_hash='discovery-capture-v1',
+                replay_context_hash='discovery-capture-v2-all-firms',
                 completed=completed,
             )
     save_replay_checkpoint(
         checkpoint_path, source_revision=revision,
         inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
-        replay_context_hash='discovery-capture-v1', completed=completed,
+        replay_context_hash='discovery-capture-v2-all-firms', completed=completed,
     )
     if len(report['candidates']) + len(report['excluded']) != len(inventory):
         raise RuntimeError('inventory reconciliation failed')

@@ -178,6 +178,78 @@ export function validateDiscoveryPublication(publication: DiscoveryPublication, 
       || excluded < 0 || inventory !== candidates.length + excluded
       || !Array.isArray(population.exclusions) || population.exclusions.length !== excluded) return 'population_reconciliation_failed';
   }
+  // Legacy v1 publications were Apex-only. Any multi-firm payload must carry
+  // the winner×product reconciliation below; otherwise malformed product rows
+  // could bypass catalog identity validation while claiming the same contract.
+  if (population?.winner_inventory_count === undefined
+    && candidates.some((candidate) => {
+      const firm = (candidate.product as Record<string, unknown> | undefined)?.firm;
+      return firm !== undefined && firm !== 'apex';
+    })) {
+    return 'multi_firm_population_reconciliation_missing';
+  }
+  if (population?.winner_inventory_count !== undefined) {
+    const inventory = numberOrNull(population.winner_inventory_count);
+    const published = numberOrNull(population.published_winner_count);
+    const winnerExcluded = numberOrNull(population.winner_excluded_count);
+    const scenarioExcluded = numberOrNull(population.scenario_excluded_count);
+    const productAvailability = population.product_availability;
+    if ([inventory, published, winnerExcluded, scenarioExcluded].some((value) => value === null || !Number.isInteger(value) || Number(value) < 0)
+      || Number(published) + Number(winnerExcluded) !== Number(inventory)
+      || !Array.isArray(population.winner_exclusions) || population.winner_exclusions.length !== winnerExcluded
+      || !Array.isArray(population.scenario_exclusions) || population.scenario_exclusions.length !== scenarioExcluded
+      || !Array.isArray(productAvailability) || productAvailability.length < 1
+      || Number(published) * productAvailability.length !== candidates.length + Number(scenarioExcluded)) return 'population_reconciliation_failed';
+    const productIdentity = (value: unknown): string | null => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+      const product = value as Record<string, unknown>;
+      const strings = ['firm', 'product', 'plan', 'platform', 'drawdown_type', 'rule_version'] as const;
+      if (strings.some((field) => typeof product[field] !== 'string' || !(product[field] as string).trim())
+        || !Number.isInteger(product.account_size) || Number(product.account_size) < 1
+        || product.goal !== 'evaluation' || product.account_type !== 'evaluation'
+        || !['intraday', 'eod'].includes(String(product.drawdown_type))) return null;
+      return JSON.stringify(strings.map((field) => product[field]).concat(String(product.account_size)));
+    };
+    const candidateCounts = new Map<string, number>();
+    const winnerProducts = new Set<string>();
+    const publishedWinnerIds = new Set<string>();
+    for (const candidate of candidates) {
+      const key = productIdentity(candidate.product);
+      const winnerId = typeof candidate.winner_id === 'string' && candidate.winner_id ? candidate.winner_id : null;
+      if (key === null || winnerId === null || winnerProducts.has(`${winnerId}\u0000${key}`)) return 'product_identity_invalid';
+      winnerProducts.add(`${winnerId}\u0000${key}`);
+      publishedWinnerIds.add(winnerId);
+      candidateCounts.set(key, (candidateCounts.get(key) ?? 0) + 1);
+    }
+    let productCandidateCount = 0;
+    const catalogKeys = new Set<string>();
+    for (const entry of productAvailability) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'population_reconciliation_failed';
+      const availability = entry as Record<string, unknown>;
+      const count = numberOrNull(availability.candidate_count);
+      const key = productIdentity(availability.product);
+      if (count === null || !Number.isInteger(count) || count < 0
+        || !['available', 'unavailable'].includes(String(availability.status))
+        || key === null || catalogKeys.has(key)
+        || (count > 0) !== (availability.status === 'available')
+        || (candidateCounts.get(key) ?? 0) !== count) return 'population_reconciliation_failed';
+      catalogKeys.add(key);
+      productCandidateCount += count;
+    }
+    if (productCandidateCount !== candidates.length) return 'population_reconciliation_failed';
+    for (const exclusion of population.scenario_exclusions as unknown[]) {
+      if (!exclusion || typeof exclusion !== 'object' || Array.isArray(exclusion)) return 'population_reconciliation_failed';
+      const row = exclusion as Record<string, unknown>;
+      const key = productIdentity(row.product);
+      const winnerId = typeof row.winner_id === 'string' && row.winner_id ? row.winner_id : null;
+      if (key === null || winnerId === null || !catalogKeys.has(key)
+        || winnerProducts.has(`${winnerId}\u0000${key}`)) return 'population_reconciliation_failed';
+      winnerProducts.add(`${winnerId}\u0000${key}`);
+      publishedWinnerIds.add(winnerId);
+    }
+    if (publishedWinnerIds.size !== Number(published)
+      || winnerProducts.size !== Number(published) * catalogKeys.size) return 'population_reconciliation_failed';
+  }
   const ids = new Set<string>();
   for (const candidate of candidates) {
     if (!id(candidate) || ids.has(id(candidate)) || !candidate.research || !candidate.product || !candidate.execution || !candidate.economic) return 'candidate_axes_missing_or_duplicate';
