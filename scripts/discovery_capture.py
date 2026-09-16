@@ -203,6 +203,46 @@ def _product_context(winner, product, sizing):
     return config, instrument_availability, None, ''
 
 
+def _load_preflight_frame(winner, data_loader):
+    """Load the exact 1m evidence frame used by the corrected scorer.
+
+    Invalid strategy/instrument inputs return ``None`` so the scorer preserves
+    its established, more specific error precedence. An empty DataFrame is a
+    successfully resolved strategy/instrument with no pinned market data and
+    remains eligible for the fail-closed coverage exclusion.
+    """
+    from src.core.apex import ApexPhaseSimulator
+    from src.strategies import get_strategy
+
+    instrument_id = str(winner.get('instrument_id') or '')
+    base_symbol = instrument_id.split('.')[0]
+    if base_symbol not in ApexPhaseSimulator.INSTRUMENT_CONFIG:
+        return None
+    try:
+        strategy = get_strategy(winner.get('strategy_type_id'))
+    except (TypeError, ValueError):
+        return None
+    parameters = winner.get('parameters')
+    parameters = parameters if isinstance(parameters, dict) else {}
+    base_timeframe = parameters.get('base_timeframe', '1m')
+    is_mtf = (hasattr(strategy, 'required_timeframes')
+              and len(strategy.required_timeframes) > 1)
+    try:
+        if is_mtf or base_timeframe != '1m':
+            timeframes = list(set(
+                (strategy.required_timeframes if is_mtf else [base_timeframe])
+                + ['1m']
+            ))
+            return data_loader.get_multi_timeframe_data(
+                base_symbol, timeframes
+            ).get('1m')
+        return data_loader.get_data(base_symbol)
+    except Exception:
+        # The corrected scorer owns data-load error classification. Do not
+        # replace a transient/load failure with a deterministic exclusion.
+        return None
+
+
 def preflight_market_session_coverage(winner, frame):
     """Build deterministic per-product coverage outcomes before backtesting.
 
@@ -228,8 +268,8 @@ def preflight_market_session_coverage(winner, frame):
     eligible_products = []
     coverage_by_calendar = {}
     if not frame.empty:
-        data_start = frame.index[0]
-        data_end = frame.index[-1]
+        data_start = frame.index.min()
+        data_end = frame.index.max()
 
     for product in DISCOVERY_EVALUATION_PRODUCTS:
         product_dict = product.as_dict()
@@ -389,7 +429,7 @@ def _evaluate_product_scenario(
     })
 
 
-def replay_candidate(winner, *, data_loader=None, coverage_preflight=None):
+def replay_candidate(winner, *, data_loader=None):
     import pandas as pd
     try:
         sizing = float(winner['parameters'].get('contract_size', 1))
@@ -397,15 +437,14 @@ def replay_candidate(winner, *, data_loader=None, coverage_preflight=None):
         raise CandidateExclusion('incompatible_contract_size', str(exc)) from exc
     if not math.isfinite(sizing) or sizing <= 0:
         raise CandidateExclusion('incompatible_contract_size', 'contract size must be positive and finite')
-    preflight = None
     if data_loader is not None:
         # Coverage is checked before signal generation/backtesting.  If every
         # compatible product is incomplete, account for each product in the
         # candidate exclusion and avoid the expensive replay entirely.
-        preflight = coverage_preflight or preflight_market_session_coverage(
-            winner, data_loader.get_data(str(winner['instrument_id']).split('.')[0])
-        )
-        if not preflight['eligible_products']:
+        preflight_frame = _load_preflight_frame(winner, data_loader)
+        preflight = (preflight_market_session_coverage(winner, preflight_frame)
+                     if preflight_frame is not None else None)
+        if preflight is not None and not preflight['eligible_products']:
             raise CandidateExclusion(
                 'no_compatible_discovery_product',
                 json.dumps({'scenario_exclusions': preflight['exclusions']}, sort_keys=True),

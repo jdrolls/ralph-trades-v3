@@ -37,7 +37,6 @@ from sqlalchemy import create_engine, text
 from discovery_capture import (
     digest,
     discovery_inventory_query,
-    preflight_market_session_coverage,
     replay_candidate,
 )
 from discovery_data_receipt import ReceiptError, validate_synced_receipt
@@ -484,17 +483,6 @@ def _reset_worker_cache() -> None:
         pass
 
 
-def preflight_refresh_candidate(winner: Mapping[str, Any], data_loader: Any) -> dict[str, Any]:
-    """Run the capture preflight against this run's pinned snapshot.
-
-    Keeping this call in the refresh worker makes the ordering explicit: an
-    incomplete instrument is accounted for before ``replay_candidate`` can
-    enter strategy signal generation or the corrected backtester.
-    """
-    symbol = str(winner['instrument_id']).split('.')[0]
-    return preflight_market_session_coverage(winner, data_loader.get_data(symbol))
-
-
 def replay_batch(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Worker entry point. Unknown exceptions are explicit failed outcomes."""
     _reset_worker_cache()
@@ -508,10 +496,7 @@ def replay_batch(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         winner_id = str(encoded.get("winner_id"))
         started = time.monotonic()
         try:
-            coverage_preflight = preflight_refresh_candidate(encoded, loader)
-            value = replay_candidate(
-                encoded, data_loader=loader, coverage_preflight=coverage_preflight
-            )
+            value = replay_candidate(encoded, data_loader=loader)
             outcome = {"position": position, "winner_id": winner_id,
                        "status": "replayed", "value": value}
         except CandidateExclusion as exc:

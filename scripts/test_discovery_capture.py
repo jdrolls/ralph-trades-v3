@@ -226,6 +226,43 @@ def test_market_session_preflight_maps_shared_calendar_once(monkeypatch):
     assert full_frame_calls == [(len(frame), 'cme-globex')]
 
 
+def test_preflight_uses_same_filtered_1m_frame_as_mtf_scorer():
+    frame = _complete_coverage_frame()
+    winner = _coverage_winner()
+    winner['strategy_type_id'] = 'trend_mtf'
+
+    class Loader:
+        def get_data(self, _symbol):
+            raise AssertionError('MTF preflight must use multi-timeframe loading')
+
+        def get_multi_timeframe_data(self, symbol, timeframes):
+            assert symbol == 'NQ'
+            assert {'1m', '15m'} <= set(timeframes)
+            return {'1m': frame, '15m': frame.iloc[::15]}
+
+    assert capture._load_preflight_frame(winner, Loader()) is frame
+
+
+def test_invalid_instrument_preserves_scorer_error_precedence(monkeypatch):
+    winner = _coverage_winner()
+    winner['instrument_id'] = 'NOTREAL'
+
+    class Loader:
+        def get_data(self, _symbol):
+            raise AssertionError('invalid instrument must be classified by scorer')
+
+    monkeypatch.setattr(
+        capture, 'score_winner_all_firms_batched',
+        lambda *args, **kwargs: {
+            ('apex', 50000): {'error': 'No instrument config for NOTREAL'}
+        },
+    )
+    with pytest.raises(capture.CandidateExclusion) as raised:
+        capture.replay_candidate(winner, data_loader=Loader())
+    assert raised.value.reason == 'unsupported_instrument'
+    assert 'No instrument config' in raised.value.detail
+
+
 def test_incomplete_snapshot_is_accounted_before_expensive_replay(monkeypatch):
     frame = _complete_coverage_frame()
     winner = _coverage_winner()
