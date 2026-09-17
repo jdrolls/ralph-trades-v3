@@ -306,13 +306,19 @@ def test_incomplete_snapshot_is_accounted_before_expensive_replay(monkeypatch):
         def get_data(self, _symbol):
             return frame
 
-    def should_not_backtest(*_args, **_kwargs):
-        raise AssertionError('coverage preflight must run before signals/backtest')
+    scorer_calls = []
 
-    monkeypatch.setattr(capture, 'score_winner_all_firms_batched', should_not_backtest)
+    def hypothetical_zero_trade_scorer(*_args, **_kwargs):
+        scorer_calls.append(True)
+        return {'__meta__': {'trade_count': 0}}
+
+    # Zero-trade evidence is not trustworthy when the immutable snapshot is
+    # incomplete; the coverage exclusion must win before the scorer runs.
+    monkeypatch.setattr(capture, 'score_winner_all_firms_batched', hypothetical_zero_trade_scorer)
     with pytest.raises(capture.CandidateExclusion) as raised:
         capture.replay_candidate(winner, data_loader=Loader())
     assert raised.value.reason == 'no_compatible_discovery_product'
+    assert scorer_calls == []
     details = json.loads(raised.value.detail)
     assert len(details['scenario_exclusions']) == len(capture.DISCOVERY_EVALUATION_PRODUCTS)
     assert all(item['reason'] == 'missing_market_sessions'
