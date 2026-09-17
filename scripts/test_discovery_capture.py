@@ -209,21 +209,31 @@ def test_market_session_preflight_matches_reference_on_complete_snapshot():
 def test_market_session_preflight_maps_shared_calendar_once(monkeypatch):
     frame = _complete_coverage_frame()
     calls = []
-    original = capture.trading_session_ordinals
+    original = capture.prepare_bar_clock
 
     def counted(index, calendar_id):
         calls.append((len(index), calendar_id))
         return original(index, calendar_id)
 
-    monkeypatch.setattr(capture, 'trading_session_ordinals', counted)
+    monkeypatch.setattr(capture, 'prepare_bar_clock', counted)
     result = capture.preflight_market_session_coverage(_coverage_winner(), frame)
 
     assert len(result['eligible_products']) == len(capture.DISCOVERY_EVALUATION_PRODUCTS)
-    # Two scalar calls establish the required start/end sessions, and one
-    # vector call maps the immutable frame. All products currently share the
-    # CME calendar, so no product may remap the full bar index.
-    full_frame_calls = [call for call in calls if call[0] == len(frame)]
-    assert full_frame_calls == [(len(frame), 'cme-globex')]
+    # All products currently share the CME calendar, so one prepared clock
+    # maps the immutable frame for every product.
+    assert calls == [(len(frame), 'cme-globex')]
+
+
+def test_preflight_clock_rejects_a_mismatched_frame_or_calendar():
+    frame = _complete_coverage_frame()
+    cache = {}
+    capture.preflight_market_session_coverage(
+        _coverage_winner(), frame, timed_clock_cache=cache,
+    )
+    with pytest.raises(RuntimeError, match='prepared bar clock cache identity mismatch'):
+        capture.preflight_market_session_coverage(
+            _coverage_winner(), frame.iloc[1:], timed_clock_cache=cache,
+        )
 
 
 def test_preflight_uses_same_filtered_1m_frame_as_mtf_scorer():

@@ -6,13 +6,18 @@ trade entry/exit indices; it never recalculates P&L or changes the simulator.
 """
 from __future__ import annotations
 
-from typing import Any, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
 from src.core.pa_lifecycle import TradePath
-from src.utils.trading_calendar import trading_session_ordinals
+from src.utils.trading_calendar import (
+    get_trading_session_calendar,
+    trading_session_ordinals,
+)
 
 from src.core.evaluation_quality import TimedTradePath
 
@@ -24,6 +29,85 @@ def _utc(value: Any) -> pd.Timestamp:
     return value
 
 
+@dataclass(frozen=True)
+class PreparedBarClock:
+    """Immutable bar-to-position/session lookup for one replay data frame.
+
+    A worker handles an instrument-local batch, so all of its candidates share
+    the same 1m bar index.  Keeping this clock for that batch avoids rebuilding
+    a large timestamp dictionary and session ordinal array for every product
+    scenario (and every candidate).  The index is retained as the normalized
+    identity guard; pandas does not copy it when it is already UTC.
+    """
+
+    bar_index: pd.DatetimeIndex
+    calendar: str
+    calendar_version: str
+    calendar_timezone: str
+    calendar_reopen_hour: int
+    positions: Mapping[pd.Timestamp, int]
+    session_ordinals: np.ndarray
+
+    def matches(self, bar_index: Sequence[Any], calendar: str) -> bool:
+        definition = get_trading_session_calendar(calendar)
+        if (
+            definition.calendar_id != self.calendar
+            or definition.version != self.calendar_version
+            or definition.timezone != self.calendar_timezone
+            or definition.reopen_hour != self.calendar_reopen_hour
+        ):
+            return False
+        # DataLoader returns the cached frame's index object for every
+        # candidate of an instrument.  Avoid an O(number-of-bars) equality
+        # scan on every product when that identity is available.
+        if bar_index is self.bar_index:
+            return True
+        index = _normalize_bar_index(bar_index)
+        return self.bar_index.equals(index)
+
+
+def _normalize_bar_index(bar_index: Sequence[Any]) -> pd.DatetimeIndex:
+    # DataLoader's cached 1m frame is already a UTC DatetimeIndex.  Preserve
+    # that object identity so cache validation is O(1) for every later
+    # candidate/product in the worker batch.  Other inputs still follow the
+    # historical normalization contract below.
+    if isinstance(bar_index, pd.DatetimeIndex) and bar_index.tz is not None \
+            and str(bar_index.tz) == "UTC":
+        idx = bar_index
+    else:
+        idx = pd.DatetimeIndex(bar_index)
+        if idx.tz is None:
+            idx = idx.tz_localize("UTC")
+        else:
+            idx = idx.tz_convert("UTC")
+    if idx.hasnans or not idx.is_unique or not idx.is_monotonic_increasing:
+        raise ValueError("bar_index must be unique, ordered, and timestamped")
+    return idx
+
+
+def prepare_bar_clock(
+    bar_index: Sequence[Any], calendar: str,
+) -> PreparedBarClock:
+    """Build one validated timestamp/session clock for a replay batch."""
+    definition = get_trading_session_calendar(calendar)
+    idx = _normalize_bar_index(bar_index)
+    sessions = np.asarray(
+        trading_session_ordinals(idx, calendar_id=calendar), dtype=np.int64,
+    )
+    # A prepared clock is shared by all scenarios in the worker.  Marking the
+    # array read-only makes accidental cross-candidate mutation fail loudly.
+    sessions.setflags(write=False)
+    return PreparedBarClock(
+        bar_index=idx,
+        calendar=definition.calendar_id,
+        calendar_version=definition.version,
+        calendar_timezone=definition.timezone,
+        calendar_reopen_hour=definition.reopen_hour,
+        positions=MappingProxyType({stamp: pos for pos, stamp in enumerate(idx)}),
+        session_ordinals=sessions,
+    )
+
+
 def build_timed_paths(
     trades: pd.DataFrame,
     bar_index: Sequence[Any],
@@ -31,6 +115,8 @@ def build_timed_paths(
     verified_values: np.ndarray,
     offsets: np.ndarray,
     costs: np.ndarray,
+    *,
+    clock: PreparedBarClock | None = None,
 ) -> tuple[TimedTradePath, ...]:
     """Reconstruct exact path-point session ownership from a verified replay.
 
@@ -43,15 +129,12 @@ def build_timed_paths(
     required = {"EntryTime", "ExitTime", "ExitReason", "Profit", "MAE"}
     if not isinstance(trades, pd.DataFrame) or not required.issubset(trades.columns):
         raise ValueError("trades missing timed-path columns")
-    idx = pd.DatetimeIndex(bar_index)
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC")
-    else:
-        idx = idx.tz_convert("UTC")
-    if idx.hasnans or not idx.is_unique or not idx.is_monotonic_increasing:
-        raise ValueError("bar_index must be unique, ordered, and timestamped")
-    lookup = {stamp: pos for pos, stamp in enumerate(idx)}
-    sessions = np.asarray(trading_session_ordinals(idx, calendar_id=calendar), dtype=np.int64)
+    if clock is None:
+        clock = prepare_bar_clock(bar_index, calendar)
+    elif not clock.matches(bar_index, calendar):
+        raise ValueError("prepared bar clock does not match bar_index/calendar")
+    lookup = clock.positions
+    sessions = clock.session_ordinals
     values = np.asarray(verified_values, dtype=np.float64)
     off = np.asarray(offsets)
     fee = np.asarray(costs, dtype=np.float64)
