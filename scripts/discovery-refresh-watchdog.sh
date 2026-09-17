@@ -22,6 +22,17 @@ receipt = json.loads(receipt_path.read_text()); generation = receipt.get('genera
 now = datetime.now(timezone.utc)
 def age_hours(value):
     return (now - datetime.fromisoformat(value.replace('Z', '+00:00'))).total_seconds() / 3600
+published_completed_at = []
+for path in root.glob('*/completion.json'):
+    try:
+        value = json.loads(path.read_text())
+        if value.get('status') == 'published':
+            published_completed_at.append(
+                datetime.fromisoformat(value['completed_at'].replace('Z', '+00:00'))
+            )
+    except Exception as exc:
+        print(f'WARN|cannot read published completion {path.parent.name}: {exc}', file=sys.stderr)
+latest_published_at = max(published_completed_at, default=None)
 active = []
 for progress in root.glob('*/progress.sqlite3'):
     if (progress.parent / 'completion.json').is_file():
@@ -29,7 +40,19 @@ for progress in root.glob('*/progress.sqlite3'):
     try:
         with sqlite3.connect(progress, timeout=1) as db:
             row = db.execute("SELECT value FROM meta WHERE key='started_at'").fetchone()
-        if row and age_hours(json.loads(row[0])) > max_active_hours:
+        if not row:
+            raise RuntimeError('started_at metadata is missing')
+        started_at = datetime.fromisoformat(json.loads(row[0]).replace('Z', '+00:00'))
+        # A run interrupted before a later successful publication is no longer
+        # an active liveness threat. Its frozen identity cannot be resumed by a
+        # new publication, but the newer completion proves the scheduled
+        # pipeline recovered; only runs started after that completion remain
+        # eligible for the active-run deadline alarm.  The refresh wrapper's
+        # process-wide flock prevents a newer publication from masking a
+        # concurrently hung refresh.
+        if latest_published_at is not None and latest_published_at >= started_at:
+            continue
+        if (now - started_at).total_seconds() / 3600 > max_active_hours:
             active.append(f'{progress.parent.name} active beyond {max_active_hours:g}h')
     except Exception:
         active.append(f'{progress.parent.name} active-run metadata unreadable')
