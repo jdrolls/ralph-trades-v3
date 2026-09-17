@@ -6,10 +6,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import uuid
 
+import pandas as pd
 import pytest
 
+import discovery_capture as capture
 import discovery_refresh as refresh
 import discovery_data_receipt as data_receipt
+import discovery_timed_paths
 
 
 def meta(**overrides):
@@ -443,6 +446,40 @@ def test_replay_batch_scopes_prepared_clock_cache_to_one_worker_batch(monkeypatc
     assert [outcome["status"] for outcome in outcomes] == ["replayed", "replayed"]
     assert len(caches) == 2
     assert caches[0] is caches[1]
+
+
+def test_replay_batch_maps_each_instrument_calendar_once_for_preflight(monkeypatch):
+    calls = []
+    original = discovery_timed_paths.trading_session_ordinals
+
+    def counted(index, calendar_id):
+        if len(index) > 1:
+            calls.append((len(index), calendar_id))
+        return original(index, calendar_id)
+
+    monkeypatch.setattr(discovery_timed_paths, "trading_session_ordinals", counted)
+    frame = pd.DataFrame(
+        {"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": 1.0, "Volume": 1.0},
+        index=pd.date_range("2026-09-14", periods=2, freq="D", tz="UTC"),
+    )
+
+    def fake_replay(winner, **kwargs):
+        capture.preflight_market_session_coverage(
+            {"instrument_id": winner["instrument_id"],
+             "parameters": {"contract_size": 1}},
+            frame,
+            timed_clock_cache=kwargs["timed_clock_cache"],
+        )
+        return {"winner_id": winner["winner_id"]}
+
+    monkeypatch.setattr(refresh, "replay_candidate", fake_replay)
+    rows = [
+        {"__position": 1, "winner_id": "w1", "instrument_id": "NQ"},
+        {"__position": 2, "winner_id": "w2", "instrument_id": "NQ"},
+    ]
+    outcomes = refresh.replay_batch(rows)
+    assert [outcome["status"] for outcome in outcomes] == ["replayed", "replayed"]
+    assert calls == [(len(frame), "cme-globex")]
 
 
 def test_compact_item_keeps_auditable_reference_not_heavy_quality():

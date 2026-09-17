@@ -249,7 +249,36 @@ def _load_preflight_frame(winner, data_loader):
         return None
 
 
-def preflight_market_session_coverage(winner, frame):
+def _batch_bar_clock(
+    frame,
+    calendar_id: str,
+    *,
+    timed_clock_cache: MutableMapping[tuple[str, str], PreparedBarClock] | None,
+    instrument: str,
+) -> PreparedBarClock:
+    """Get the instrument-local clock shared by preflight and timed paths.
+
+    A cache entry is deliberately validated against the current frame on every
+    use. This makes a reused cache fail closed if a worker accidentally mixes
+    data generations or instruments in one batch.
+    """
+    key = (instrument, calendar_id)
+    clock = timed_clock_cache.get(key) if timed_clock_cache is not None else None
+    if clock is None:
+        clock = prepare_bar_clock(frame.index, calendar_id)
+        if timed_clock_cache is not None:
+            timed_clock_cache[key] = clock
+    elif not clock.matches(frame.index, calendar_id):
+        raise RuntimeError("prepared bar clock cache identity mismatch")
+    return clock
+
+
+def preflight_market_session_coverage(
+    winner,
+    frame,
+    *,
+    timed_clock_cache: MutableMapping[tuple[str, str], PreparedBarClock] | None = None,
+):
     """Build deterministic per-product coverage outcomes before backtesting.
 
     ``frame`` is the immutable snapshot's real 1-minute data for the winner's
@@ -306,9 +335,11 @@ def preflight_market_session_coverage(winner, frame):
             required = _required_market_session_days(
                 data_start, data_end, calendar_id
             )
-            observed = frozenset(int(day) for day in trading_session_ordinals(
-                frame.index, calendar_id
-            ))
+            bar_clock = _batch_bar_clock(
+                frame, calendar_id, timed_clock_cache=timed_clock_cache,
+                instrument=symbol,
+            )
+            observed = frozenset(int(day) for day in bar_clock.session_ordinals)
             coverage = (tuple(required), observed,
                         tuple(sorted(set(required) - observed)))
             coverage_by_calendar[calendar_id] = coverage
@@ -453,6 +484,11 @@ def replay_candidate(winner, *, data_loader=None,
         raise CandidateExclusion('incompatible_contract_size', str(exc)) from exc
     if not math.isfinite(sizing) or sizing <= 0:
         raise CandidateExclusion('incompatible_contract_size', 'contract size must be positive and finite')
+    # The refresh worker supplies a cache scoped to one instrument-local
+    # batch. A local fallback keeps attended/single-candidate callers just as
+    # efficient without allowing clocks to survive beyond the candidate.
+    clock_cache = timed_clock_cache if timed_clock_cache is not None else {}
+    clock_instrument = str(winner.get('instrument_id') or '').split('.')[0].upper()
     if data_loader is not None:
         # Coverage is checked before signal generation/backtesting.  If every
         # compatible product is incomplete, account for each product in the
@@ -462,7 +498,9 @@ def replay_candidate(winner, *, data_loader=None,
             raise RuntimeError(
                 f"pinned market data unavailable for {winner['instrument_id']}"
             )
-        preflight = (preflight_market_session_coverage(winner, preflight_frame)
+        preflight = (preflight_market_session_coverage(
+            winner, preflight_frame, timed_clock_cache=clock_cache,
+        )
                      if preflight_frame is not None else None)
         if preflight is not None and not preflight['eligible_products']:
             raise CandidateExclusion(
@@ -503,27 +541,15 @@ def replay_candidate(winner, *, data_loader=None,
     scenario_exclusions = []
     scenario_clocks = {}
 
-    # The refresh worker supplies a cache scoped to one instrument-local
-    # batch.  A local fallback keeps attended/single-candidate callers just as
-    # efficient without allowing clocks to survive beyond the candidate.
-    clock_cache = timed_clock_cache if timed_clock_cache is not None else {}
-    clock_instrument = str(winner.get('instrument_id') or '').split('.')[0].upper()
-
     def clock_for(calendar_id: str) -> PreparedBarClock | None:
         # Preserve the product-local CandidateExclusion emitted by
         # _evaluate_product_scenario when a replay has no market clock.
         if replay.get('market_bar_index') is None:
             return None
-        key = (clock_instrument, calendar_id)
-        clock = clock_cache.get(key)
-        if clock is None:
-            clock = prepare_bar_clock(replay['market_bar_index'], calendar_id)
-            clock_cache[key] = clock
-        elif not clock.matches(replay['market_bar_index'], calendar_id):
-            # A shared worker cache must never silently associate one
-            # instrument/data generation's positions with another's bars.
-            raise RuntimeError("replay bar clock cache identity mismatch")
-        return clock
+        return _batch_bar_clock(
+            pd.DataFrame(index=replay['market_bar_index']), calendar_id,
+            timed_clock_cache=clock_cache, instrument=clock_instrument,
+        )
 
     for product in DISCOVERY_EVALUATION_PRODUCTS:
         config, instrument_availability, compatibility_reason, compatibility_detail = _product_context(
