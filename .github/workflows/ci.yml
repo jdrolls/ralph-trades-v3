@@ -129,7 +129,9 @@ jobs:
             tests/test_1335_db_guard.py \
             tests/test_trading_calendar.py \
             tests/test_922_thanksgiving_early_close.py \
-            tests/test_1683_shared_session_calendar.py
+            tests/test_1683_shared_session_calendar.py \
+            ../scripts/test_discovery_capture.py \
+            ../scripts/test_discovery_refresh.py
 
   api-tests:
     name: API tests
