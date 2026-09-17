@@ -55,7 +55,7 @@ IBKR is now also used for **historical data backfill** for the discovery engine 
 | Script | Purpose |
 |--------|---------|
 | `scripts/ibkr_backfill.py` | Fetches 1-year of 1-min bars from IB Gateway, saves to parquet cache |
-| `scripts/sunday-ibkr-backfill.sh` | Cron wrapper: waits for gateway, backfills, re-enables instruments, restarts engine |
+| `scripts/sunday-ibkr-backfill.sh` | Cron wrapper: waits for gateway, backfills, and re-enables instruments; discovery-host data-ready sync pauses/restores the active engine after receipt validation |
 
 ### Usage
 
@@ -65,10 +65,10 @@ cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
 python3 ../scripts/ibkr_backfill.py --instruments ZS.v.0,ZC.v.0,6S --days 365
 
 # Full backfill of all instruments
-python3 ../scripts/ibkr_backfill.py --wait-for-gateway --restart-engine
+python3 ../scripts/ibkr_backfill.py --wait-for-gateway
 
 # Re-enable disabled instruments after backfill
-python3 ../scripts/ibkr_backfill.py --reenable ZS,ZC,6S --restart-engine
+python3 ../scripts/ibkr_backfill.py --reenable ZS,ZC,6S
 ```
 
 **Canonical IDs matter:** pass Ralph instrument IDs where they have `.v.0` suffixes. `--instruments NQ,ZN` returns `No IBKR mapping`; `--instruments NQ.v.0,ZN.v.0` resolves the contracts and writes fresh `cache/NQ_stitched.parquet` / `cache/ZN_stitched.parquet`. Verify the actual cache end timestamp after every backfill:
@@ -90,7 +90,7 @@ PY
 30 22 * * 0 /home/administrator/live/ralph-trades-v3/scripts/sunday-ibkr-backfill.sh
 ```
 
-Waits for IB Gateway (up to 30 min), backfills all instruments, re-enables ZS/ZL/ZW/ZC/ZM/MET/6S, restarts engine.
+Waits for IB Gateway (up to 30 min), backfills all instruments, and re-enables ZS/ZL/ZW/ZC/ZM/MET/6S. The discovery-host data-ready sync pauses and restores the active engine after validating the receipt.
 
 ### Instrument Map
 

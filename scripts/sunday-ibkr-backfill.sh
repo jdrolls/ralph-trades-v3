@@ -1,6 +1,8 @@
 #!/bin/bash
 # Weekend IBKR Backfill (formerly "Sunday Evening")
-# Waits for IB Gateway, backfills all instruments, re-enables disabled instruments, restarts engine.
+# Waits for IB Gateway, backfills all instruments, and re-enables disabled instruments.
+# The data-ready sync on ralph-discovery owns active-engine pause/restore; this
+# wrapper runs on ralph-live and must not control a service on the other host.
 # Scheduled via systemd: ralph-sunday-ibkr-backfill.timer (Sat 23:00 UTC = 5:00 PM MT / 6:00 PM ET).
 # Rescheduled from Sun 22:30 UTC to Sat 23:00 UTC in issue #268 — Sunday evening UTC sits inside
 # IBKR's weekly maintenance window and four consecutive runs timed out on `--wait-for-gateway`.
@@ -36,6 +38,42 @@ SPAN_FAIL_EXIT=65
 RECEIPT_CACHE_DIR="${RALPH_DISCOVERY_RECEIPT_CACHE_DIR:-$SPAN_CACHE_DIR}"
 RECEIPT_OUTPUT="${RALPH_DISCOVERY_RECEIPT_OUTPUT:-$ENGINE_DIR/data/discovery_receipts/latest.json}"
 RECEIPT_FAIL_EXIT=66
+
+# Manual invocations do not get systemd's EnvironmentFile injection. Load only
+# the three libpq settings needed by the coverage query from the engine .env;
+# never source the whole file (it contains executable-looking credentials and
+# other service settings), and never echo the values. Existing environment
+# values win, which preserves systemd's configured service credentials.
+read_env_value() {
+    local key="$1" line value found=false
+    [[ -f "$ENV_FILE" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}= ]] || continue
+        value="${line#*=}"
+        if [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+            value="${value:1:${#value}-2}"
+        elif [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        found=true
+    done < "$ENV_FILE"
+    [[ "$found" == "true" ]] || return 1
+    printf '%s' "$value"
+}
+
+load_env_value_if_unset() {
+    local key="$1" value
+    [[ -v "$key" ]] && return 0
+    if value="$(read_env_value "$key")"; then
+        printf -v "$key" '%s' "$value"
+        export "$key"
+    fi
+}
+
+load_env_value_if_unset POSTGRES_USER
+load_env_value_if_unset POSTGRES_PASSWORD
+load_env_value_if_unset POSTGRES_DB
 
 # Prevent concurrent runs (e.g. crontab + systemd timer both firing at 22:30).
 # The lock is released automatically when the script exits (fd 9 closes).
@@ -102,7 +140,8 @@ assert_cache_span_floor() {
     local symbols query_exit=0 python_bin inspection inspect_exit=0 detail
 
     query_exit=0
-    symbols="$(PGPASSWORD="${PGPASSWORD:-ralph}" "$SPAN_PSQL" -h 127.0.0.1 -U ralph -d ralph -tAc \
+    symbols="$(PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD:-}}" "$SPAN_PSQL" -h 127.0.0.1 \
+        -U "${POSTGRES_USER:-ralph}" -d "${POSTGRES_DB:-ralph}" -tAc \
         "SELECT DISTINCT symbol FROM instruments WHERE active = true ORDER BY symbol")" || query_exit=$?
     if [[ "$query_exit" -ne 0 || -z "${symbols//[[:space:]]/}" ]]; then
         send_telegram_alert "⚠️ <b>Sunday IBKR Backfill: COVERAGE GATE UNEVALUATED</b>
@@ -235,14 +274,16 @@ source .venv/bin/activate
 #                     IBKR_GATEWAY_WAIT_MINUTES (issue #268). Set in .env to dial up.
 # --reenable: re-enable instruments that successfully receive data; instruments
 #             that return no_data stay disabled until the underlying issue is resolved.
-# --restart-engine: restart ralph-engine to pick up new data + re-enabled instruments.
+# The discovery-host data-ready sync pauses/restores an active ralph-engine
+# after validating the receipt. This live-host wrapper must not use
+# --restart-engine: that would target the wrong host and can leave the split
+# architecture stale.
 # python3 -u: unbuffered output so logs appear in real-time through any pipeline.
 EXIT_CODE=0
 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
     --days 365 \
     --reenable "ZS,ZC,6S" \
-    --restart-engine \
     >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
 
 END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
