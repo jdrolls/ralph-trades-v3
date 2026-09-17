@@ -45,7 +45,7 @@ RECEIPT_FAIL_EXIT=66
 # other service settings), and never echo the values. Existing environment
 # values win, which preserves systemd's configured service credentials.
 read_env_value() {
-    local key="$1" line value
+    local key="$1" line value found=false
     [[ -f "$ENV_FILE" ]] || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
@@ -56,10 +56,10 @@ read_env_value() {
         elif [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
             value="${value:1:${#value}-2}"
         fi
-        printf '%s' "$value"
-        return 0
+        found=true
     done < "$ENV_FILE"
-    return 1
+    [[ "$found" == "true" ]] || return 1
+    printf '%s' "$value"
 }
 
 load_env_value_if_unset() {

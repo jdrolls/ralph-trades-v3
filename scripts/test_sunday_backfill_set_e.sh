@@ -66,6 +66,9 @@ EOF
 cat > "$FAKE_ENGINE/.env" <<'EOF'
 TELEGRAM_BOT_TOKEN=stub-token
 TELEGRAM_CHAT_ID=stub-chat
+POSTGRES_USER=obsolete_duplicate
+POSTGRES_PASSWORD=obsolete_duplicate
+POSTGRES_DB=obsolete_duplicate
 POSTGRES_USER=file_user
 POSTGRES_PASSWORD=file_password
 POSTGRES_DB=file_db
@@ -321,9 +324,9 @@ fi
 # environment for the coverage query, and must not try to restart a service on
 # ralph-live. The discovery-host data-ready sync owns that restart.
 if grep -q "^psql file-password .* -U file_user -d file_db " "$TRANSCRIPT"; then
-    pass "manual wrapper loaded configured Postgres values from engine .env"
+    pass "manual wrapper loaded last configured Postgres values from engine .env"
 else
-    fail "manual wrapper did not load configured Postgres values from engine .env"
+    fail "manual wrapper did not apply systemd-compatible last-value-wins .env semantics"
 fi
 if grep -q "^systemctl " "$TRANSCRIPT"; then
     fail "weekly live-host wrapper attempted a systemctl operation"
