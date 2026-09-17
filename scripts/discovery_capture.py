@@ -64,15 +64,9 @@ def _build_scenario_clock(replay, calendar, values, offsets, costs):
         trading_session_ordinals(pd.DatetimeIndex([cutoff]), calendar)[0]
     )
     end_day = cutoff_session - 1
-    first_day = int(trading_session_ordinals(pd.DatetimeIndex([
-        pd.to_datetime(replay['dataset_provenance']['start'], utc=True),
-    ]), calendar)[0])
-    decisions = tuple(
-        day.toordinal() for day in get_trading_days(
-            date.fromordinal(max(first_day, end_day - 364)),
-            date.fromordinal(end_day),
-        )
-    )
+    decisions = tuple(_required_market_session_days(
+        replay['dataset_provenance']['start'], cutoff, calendar
+    ))
     return _ScenarioClock(paths=paths, end_day=end_day, decisions=decisions)
 
 
@@ -162,6 +156,188 @@ def discovery_inventory_query():
         'r.run_timestamp, r.backtest_end, '
         'w.strategy_type_id, w.instrument_id, w.parameters,',
     )
+
+
+def _required_market_session_days(data_start, data_end, calendar_id):
+    """Return the exact session decisions used by product evaluation.
+
+    This intentionally mirrors the historical guard in
+    ``_evaluate_product_scenario``.  Keeping the calculation in one place is
+    important: the preflight must not reject a snapshot that the reference
+    evaluator would accept, and it must not accept one that the evaluator
+    would later classify as incomplete.
+    """
+    import pandas as pd
+
+    cutoff = pd.to_datetime(data_end, utc=True)
+    end_day = int(trading_session_ordinals(
+        pd.DatetimeIndex([cutoff]), calendar_id
+    )[0]) - 1
+    first_day = int(trading_session_ordinals(
+        pd.DatetimeIndex([pd.to_datetime(data_start, utc=True)]), calendar_id
+    )[0])
+    decisions = get_trading_days(
+        date.fromordinal(max(first_day, end_day - 364)),
+        date.fromordinal(end_day),
+    )
+    return [day.toordinal() for day in decisions]
+
+
+def _product_context(winner, product, sizing):
+    """Resolve the exact compatibility checks used by scenario evaluation."""
+    try:
+        config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
+                  if product.firm == 'apex'
+                  else get_firm_config(product.firm, product.account_size))
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, None, 'unsupported_product_config', str(exc)
+    instrument_availability = availability(product.firm, winner['instrument_id'])
+    if instrument_availability.state == DISALLOWED:
+        return None, instrument_availability, 'unsupported_instrument', instrument_availability.provenance
+    compatible = (
+        sizing <= float(config.eval_max_contracts)
+        and winner['instrument_id'].split('.')[0] not in getattr(config, 'suspended_instruments', set())
+    )
+    if not compatible:
+        return config, instrument_availability, 'incompatible_contract_size_or_instrument', ''
+    return config, instrument_availability, None, ''
+
+
+def _load_preflight_frame(winner, data_loader):
+    """Load the exact 1m evidence frame used by the corrected scorer.
+
+    Invalid strategy/instrument inputs return ``None`` so the scorer preserves
+    its established, more specific error precedence. An empty DataFrame is a
+    successfully resolved strategy/instrument with no pinned market data and
+    remains eligible for the fail-closed coverage exclusion.
+    """
+    import pandas as pd
+    from src.core.apex import ApexPhaseSimulator
+    from src.strategies import get_strategy
+
+    instrument_id = str(winner.get('instrument_id') or '')
+    base_symbol = instrument_id.split('.')[0]
+    if base_symbol not in ApexPhaseSimulator.INSTRUMENT_CONFIG:
+        return None
+    try:
+        strategy = get_strategy(winner.get('strategy_type_id'))
+    except (TypeError, ValueError):
+        return None
+    parameters = winner.get('parameters')
+    parameters = parameters if isinstance(parameters, dict) else {}
+    base_timeframe = parameters.get('base_timeframe', '1m')
+    is_mtf = (hasattr(strategy, 'required_timeframes')
+              and len(strategy.required_timeframes) > 1)
+    try:
+        if is_mtf or base_timeframe != '1m':
+            timeframes = list(set(
+                (strategy.required_timeframes if is_mtf else [base_timeframe])
+                + ['1m']
+            ))
+            data = data_loader.get_multi_timeframe_data(
+                base_symbol, timeframes
+            )
+            frame = data.get('1m') if isinstance(data, dict) else None
+        else:
+            frame = data_loader.get_data(base_symbol)
+        return frame if isinstance(frame, pd.DataFrame) else None
+    except Exception:
+        # The corrected scorer owns data-load error classification. Do not
+        # replace a transient/load failure with a deterministic exclusion.
+        return None
+
+
+def preflight_market_session_coverage(winner, frame):
+    """Build deterministic per-product coverage outcomes before backtesting.
+
+    ``frame`` is the immutable snapshot's real 1-minute data for the winner's
+    instrument.  The preflight performs no strategy signal generation or
+    backtest.  Compatibility is evaluated first, matching the reference
+    scenario path; only compatible products are then checked for required
+    market sessions.  A caller can safely use ``eligible_products`` to decide
+    whether an expensive shared replay is worth starting.
+    """
+    import pandas as pd
+
+    try:
+        sizing = float(winner['parameters'].get('contract_size', 1))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise CandidateExclusion('incompatible_contract_size', str(exc)) from exc
+    if not math.isfinite(sizing) or sizing <= 0:
+        raise CandidateExclusion('incompatible_contract_size', 'contract size must be positive and finite')
+
+    symbol = str(winner['instrument_id']).split('.')[0].upper()
+    frame = frame if frame is not None else pd.DataFrame()
+    decisions = []
+    eligible_products = []
+    coverage_by_calendar = {}
+    if not frame.empty:
+        data_start = frame.index.min()
+        data_end = frame.index.max()
+
+    for product in DISCOVERY_EVALUATION_PRODUCTS:
+        product_dict = product.as_dict()
+        config, _, reason, detail = _product_context(winner, product, sizing)
+        if reason:
+            decisions.append({
+                'product': product_dict,
+                'status': 'excluded',
+                'reason': reason,
+                'detail': detail,
+            })
+            continue
+        if frame.empty:
+            # A missing partition is an unsupported snapshot for this
+            # instrument, not a successful zero-trade replay.  The immutable
+            # receipt preflight should normally catch it; this branch keeps a
+            # direct attended capture fail-closed and deterministic.
+            decisions.append({
+                'product': product_dict,
+                'status': 'excluded',
+                'reason': 'unsupported_instrument',
+                'detail': f'no verified 1m market data for {symbol}',
+            })
+            continue
+        calendar_id = config.session_calendar_id
+        coverage = coverage_by_calendar.get(calendar_id)
+        if coverage is None:
+            required = _required_market_session_days(
+                data_start, data_end, calendar_id
+            )
+            observed = frozenset(int(day) for day in trading_session_ordinals(
+                frame.index, calendar_id
+            ))
+            coverage = (tuple(required), observed,
+                        tuple(sorted(set(required) - observed)))
+            coverage_by_calendar[calendar_id] = coverage
+        required, observed, missing = coverage
+        if missing:
+            detail = json.dumps({
+                'session_calendar': calendar_id,
+                'expected_session_count': len(required),
+                'observed_session_count': len(observed),
+                'missing_session_days': list(missing),
+            }, sort_keys=True)
+            decisions.append({
+                'product': product_dict,
+                'status': 'excluded',
+                'reason': 'missing_market_sessions',
+                'detail': detail,
+            })
+            continue
+        eligible_products.append(product_dict)
+        decisions.append({
+            'product': product_dict,
+            'status': 'eligible',
+            'reason': None,
+            'detail': '',
+        })
+    return {
+        'instrument': symbol,
+        'products': decisions,
+        'eligible_products': eligible_products,
+        'exclusions': [decision for decision in decisions if decision['status'] == 'excluded'],
+    }
 
 
 def _evaluate_product_scenario(
@@ -265,6 +441,22 @@ def replay_candidate(winner, *, data_loader=None):
         raise CandidateExclusion('incompatible_contract_size', str(exc)) from exc
     if not math.isfinite(sizing) or sizing <= 0:
         raise CandidateExclusion('incompatible_contract_size', 'contract size must be positive and finite')
+    if data_loader is not None:
+        # Coverage is checked before signal generation/backtesting.  If every
+        # compatible product is incomplete, account for each product in the
+        # candidate exclusion and avoid the expensive replay entirely.
+        preflight_frame = _load_preflight_frame(winner, data_loader)
+        if preflight_frame is not None and preflight_frame.empty:
+            raise RuntimeError(
+                f"pinned market data unavailable for {winner['instrument_id']}"
+            )
+        preflight = (preflight_market_session_coverage(winner, preflight_frame)
+                     if preflight_frame is not None else None)
+        if preflight is not None and not preflight['eligible_products']:
+            raise CandidateExclusion(
+                'no_compatible_discovery_product',
+                json.dumps({'scenario_exclusions': preflight['exclusions']}, sort_keys=True),
+            )
     result = score_winner_all_firms_batched(winner['winner_id'], discovery_product_pairs(),
         (winner['strategy_type_id'], winner['instrument_id'], winner['parameters'],
          winner.get('apex_potential_score', 0), winner['winner_mode']), backtest_only=True,
@@ -273,6 +465,12 @@ def replay_candidate(winner, *, data_loader=None):
     if not replay:
         meta = result.get('__meta__') or {}
         if meta.get('trade_count') == 0:
+            # ``no_backtest_trades`` remains the winner-level result whenever
+            # at least one compatible product had complete session coverage.
+            # Missing sessions win only when no product could be evaluated;
+            # otherwise the per-product coverage exclusions remain part of the
+            # later scenario reconciliation rather than masking a no-trade
+            # replay.
             raise CandidateExclusion('no_backtest_trades')
         pair = result.get(('apex', 50000))
         pair_error = pair.get('error') if isinstance(pair, dict) else None
@@ -293,24 +491,14 @@ def replay_candidate(winner, *, data_loader=None):
     scenario_exclusions = []
     scenario_clocks = {}
     for product in DISCOVERY_EVALUATION_PRODUCTS:
-        try:
-            config = (purchased_apex_50k_contracts(sizing, platform=product.platform)[0]
-                      if product.firm == 'apex'
-                      else get_firm_config(product.firm, product.account_size))
-        except (KeyError, TypeError, ValueError) as exc:
-            scenario_exclusions.append({'product': product.as_dict(),
-                'reason': 'unsupported_product_config', 'detail': str(exc)})
-            continue
-        instrument_availability = availability(product.firm, winner['instrument_id'])
-        if instrument_availability.state == DISALLOWED:
-            scenario_exclusions.append({'product': product.as_dict(),
-                'reason': 'unsupported_instrument', 'detail': instrument_availability.provenance})
-            continue
-        compatible = (sizing <= float(config.eval_max_contracts)
-            and winner['instrument_id'].split('.')[0] not in getattr(config, 'suspended_instruments', set()))
-        if not compatible:
-            scenario_exclusions.append({'product': product.as_dict(),
-                'reason': 'incompatible_contract_size_or_instrument'})
+        config, instrument_availability, compatibility_reason, compatibility_detail = _product_context(
+            winner, product, sizing
+        )
+        if compatibility_reason:
+            exclusion = {'product': product.as_dict(), 'reason': compatibility_reason}
+            if compatibility_detail:
+                exclusion['detail'] = compatibility_detail
+            scenario_exclusions.append(exclusion)
             continue
         try:
             scenario = _evaluate_product_scenario(
@@ -398,6 +586,10 @@ def main():
         inventory_manifest_hash=inventory_hash, inventory_count=len(inventory),
         replay_context_hash='discovery-capture-v2-all-firms',
     )
+    # Reuse one loader so the coverage preflight and corrected replay observe
+    # the same source snapshot without re-reading each instrument.
+    from src.data.loader import DataLoader
+    data_loader = DataLoader()
     completed = dict(checkpoint.get('completed', {}))
     for index, winner in enumerate(eligible):
         print(json.dumps({'progress': index+1, 'eligible': len(eligible)}), flush=True)
@@ -409,7 +601,7 @@ def main():
             report['excluded'].append({'winner_id': winner['winner_id'], 'reasons': prior.get('reasons', []), 'detail': prior.get('detail', '')})
             continue
         try:
-            value = replay_candidate(winner)
+            value = replay_candidate(winner, data_loader=data_loader)
             report['candidates'].append(value)
             completed[str(winner['winner_id'])] = {'status': 'replayed', 'value': value}
         except CandidateExclusion as exc:

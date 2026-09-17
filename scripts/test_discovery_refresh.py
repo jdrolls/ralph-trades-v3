@@ -420,7 +420,8 @@ def test_failed_outcome_never_becomes_exclusion(monkeypatch):
         raise RuntimeError("feed disappeared")
 
     monkeypatch.setattr(refresh, "replay_candidate", broken)
-    result = refresh.replay_batch([{"__position": 3, "winner_id": "w3"}])[0]
+    result = refresh.replay_batch([{"__position": 3, "winner_id": "w3",
+                                    "instrument_id": "NQ"}])[0]
     assert result["status"] == "failed"
     assert result["error_type"] == "RuntimeError"
     assert "feed disappeared" in result["detail"]
