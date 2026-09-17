@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -696,8 +697,7 @@ def load_db_state() -> tuple[
     list[Seat], list[FirmInstrumentPolicy], dict[tuple[str, str], str]
 ]:
     """Read only the bounded reconciliation facts through the engine DB mechanism."""
-    from sqlalchemy import text
-    from src.database.connection import get_db
+    from sqlalchemy import create_engine, text
 
     seats_sql = text("""
         SELECT ls.id AS ls_id, COALESCE(sa.broker_account_name, sa.name) AS master, w.instrument_id,
@@ -737,10 +737,33 @@ def load_db_state() -> tuple[
           UPPER(split_part(split_part(BTRIM(instrument), ' ', 1), '.', 1)),
           nt_time DESC, id DESC
     """)
-    with get_db() as db:
-        seat_rows = db.execute(seats_sql).fetchall()
-        policy_rows = db.execute(policy_sql).fetchall()
-        recent_rows = db.execute(recent_sql).fetchall()
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+    if database_url:
+        # The operator CLI and API already share DATABASE_URL. Using it here
+        # avoids loading a second settings stack with potentially different
+        # defaults while preserving the established engine helper fallback for
+        # standalone/scheduled reconciliation.
+        sqlalchemy_url = (
+            "postgresql://" + database_url[len("postgres://"):]
+            if database_url.startswith("postgres://") else database_url
+        )
+        engine = create_engine(
+            sqlalchemy_url, pool_pre_ping=True,
+            connect_args={"connect_timeout": 5},
+        )
+        try:
+            with engine.connect() as db:
+                seat_rows = db.execute(seats_sql).fetchall()
+                policy_rows = db.execute(policy_sql).fetchall()
+                recent_rows = db.execute(recent_sql).fetchall()
+        finally:
+            engine.dispose()
+    else:
+        from src.database.connection import get_db
+        with get_db() as db:
+            seat_rows = db.execute(seats_sql).fetchall()
+            policy_rows = db.execute(policy_sql).fetchall()
+            recent_rows = db.execute(recent_sql).fetchall()
 
     seats = [Seat(
         live_strategy_id=str(_row_value(row, "ls_id")),
@@ -890,6 +913,61 @@ def _gate_evaluation(
     return Evaluation(tuple(critical), (), len(targets), len(tabs))
 
 
+def _gate_route_payload(
+    master: str,
+    symbol: str,
+    follower: Optional[str],
+    tabs: Sequence[CopierTab],
+) -> Optional[dict[str, object]]:
+    """Return the one observed route evaluated by pre-deploy gate mode.
+
+    The operator-activation CLI needs the exact current contract as part of its
+    durable result.  Keep that value sourced from the same parsed NinjaTrader
+    workspace used by the coverage gate instead of reimplementing XML parsing
+    in TypeScript.  Ambiguous normalized master matches fail closed.
+    """
+    root = symbol_root_from_instrument_id(symbol)
+    matching = [
+        tab for tab in tabs
+        if normalize_account(tab.master) == normalize_account(master)
+        and symbol_root_from_copier_instrument(tab.instrument) == root
+    ]
+    if not matching:
+        return None
+    if len(matching) != 1:
+        raise ValueError(
+            f"ambiguous copier tabs for master={master} instrument={root}"
+        )
+    tab = matching[0]
+    canonical_contract = canonical_nt_contract(tab.instrument)
+    if not canonical_contract:
+        raise ValueError(
+            f"copier tab has an invalid contract for master={master} instrument={root}"
+        )
+    follower_state: Optional[bool] = None
+    if follower:
+        follower_matches = [
+            item for item in tab.followers
+            if item.account == follower.strip()
+        ]
+        if len(follower_matches) > 1:
+            raise ValueError(
+                f"ambiguous copier followers for master={master} instrument={root} "
+                f"follower={follower.strip()}"
+            )
+        if follower_matches:
+            follower_state = follower_matches[0].on
+    return {
+        "requested_master": master.strip(),
+        "observed_master": tab.master.strip(),
+        "instrument_root": root,
+        "observed_instrument": tab.instrument.strip(),
+        "resolved_contract": canonical_contract,
+        "follower": follower.strip() if follower else None,
+        "follower_on": follower_state,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Reconcile enabled money-path seats against Apex Copier tabs (#1380).")
     parser.add_argument("--xml-file", type=Path)
@@ -917,6 +995,9 @@ def main() -> int:
                 args.check_seat, args.check_instrument, seats, tabs, policies,
                 follower=args.check_follower, firm=args.check_firm,
             )
+            route = _gate_route_payload(
+                args.check_seat, args.check_instrument, args.check_follower, tabs,
+            )
             verdict = "mirrorable" if not evaluation.critical else "blocked"
             for finding in evaluation.critical:
                 print(f"🚨 GATE-BLOCK: copier-coverage {finding.code} {finding.detail}")
@@ -926,7 +1007,9 @@ def main() -> int:
                 f"checked={evaluation.seats} critical={len(evaluation.critical)}"
             )
             if args.json:
-                print(json.dumps(_evaluation_json(evaluation), default=str, sort_keys=True))
+                payload = _evaluation_json(evaluation)
+                payload.update({"verdict": verdict, "route": route})
+                print(json.dumps(payload, default=str, sort_keys=True))
             return 0 if not evaluation.critical else 1
         evaluation = evaluate(seats, tabs, policies, recent, today=datetime.now(timezone.utc).date())
     except Exception as exc:

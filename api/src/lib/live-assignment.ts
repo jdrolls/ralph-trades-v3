@@ -1,9 +1,61 @@
 import { z } from 'zod';
 
-export const WAIVABLE_GATE_CODES = new Set([
-  'edge_rejected',
-  'execution_verification_pending',
-]);
+/**
+ * Gate authority is owned by the database migration.  Keep this module free
+ * of a second list of waivable literals: the API receives the current
+ * projection and classifies it with these stable taxonomy values.
+ */
+export const ASSIGNMENT_GATE_CLASS = 'evidence_lifecycle_assignment' as const;
+export const OPERATIONAL_GATE_CLASS = 'operational' as const;
+
+export type AssignmentGateClass =
+  | typeof ASSIGNMENT_GATE_CLASS
+  | typeof OPERATIONAL_GATE_CLASS;
+
+export type GateTaxonomyRow = {
+  gate_code: string;
+  gate_class: string | null;
+  ordinary_override_allowed: boolean | null;
+  operator_direct_allowed?: boolean | null;
+  description?: string | null;
+};
+
+export type GateClassification = {
+  waivable: string[];
+  operational: string[];
+  unclassified: string[];
+};
+
+/**
+ * Classify only against the SQL-owned projection. Missing rows and unknown
+ * classifications are deliberately fail-closed rather than treated as
+ * waivable or silently discarded.
+ */
+export function classifyGateCodes(
+  gateCodes: string[],
+  taxonomy: GateTaxonomyRow[],
+): GateClassification {
+  const byCode = new Map(taxonomy.map((row) => [row.gate_code, row]));
+  const result: GateClassification = { waivable: [], operational: [], unclassified: [] };
+  for (const gate of [...new Set(gateCodes)]) {
+    const taxonomyRow = byCode.get(gate);
+    if (!taxonomyRow || !taxonomyRow.gate_class
+        || typeof taxonomyRow.ordinary_override_allowed !== 'boolean') {
+      result.unclassified.push(gate);
+    } else if (taxonomyRow.gate_class === ASSIGNMENT_GATE_CLASS
+               && taxonomyRow.ordinary_override_allowed === true) {
+      result.waivable.push(gate);
+    } else if (taxonomyRow.gate_class === OPERATIONAL_GATE_CLASS
+               || taxonomyRow.ordinary_override_allowed === false) {
+      // Evidence/lifecycle gates that are direct-only are intentionally
+      // operational blockers for the ordinary dashboard/API path.
+      result.operational.push(gate);
+    } else {
+      result.unclassified.push(gate);
+    }
+  }
+  return result;
+}
 
 export type AssignmentMode = 'normal' | 'override';
 
@@ -85,9 +137,6 @@ export function parseAssignmentMutation(body: unknown): AssignmentParseResult {
     return fail('gate_codes must be an array of strings', 'invalid_gate_codes');
   }
   const gateCodes = [...new Set(rawGates as string[])];
-  const unknown = gateCodes.find((gate) => !WAIVABLE_GATE_CODES.has(gate));
-  if (unknown) return fail(`unsupported gate code: ${unknown}`, 'unsupported_gate_code');
-
   if (mode.data === 'override' && (!reason || gateCodes.length === 0)) {
     return fail('override activation requires a reason and at least one supported gate', 'override_requirements');
   }

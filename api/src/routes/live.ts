@@ -9,9 +9,9 @@ import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
 import { getTrustedOperator } from '../middleware/auth';
 import {
+  classifyGateCodes,
   parseAssignmentMutation,
   parseDisableMutation,
-  WAIVABLE_GATE_CODES,
 } from '../lib/live-assignment';
 import {
   computeDrawdownRemaining,
@@ -73,6 +73,34 @@ function assignmentError(c: Context, status: 401 | 409 | 422 | 503, error: strin
 function actorRequired(c: Context) {
   const actor = getTrustedOperator(c);
   return actor ?? null;
+}
+
+/**
+ * Gate authority is deliberately read from the SQL-owned taxonomy projection.
+ * Keeping this lookup next to the policy consumers prevents API/dashboard
+ * literals from becoming a second waiver authority.
+ */
+async function loadGateTaxonomy(q: typeof sql, gateCodes: string[]) {
+  const uniqueCodes = [...new Set(gateCodes)];
+  if (uniqueCodes.length === 0) return [] as Array<{
+    gate_code: string;
+    gate_class: string | null;
+    ordinary_override_allowed: boolean | null;
+    operator_direct_allowed?: boolean | null;
+    description?: string | null;
+  }>;
+  return await q`
+    SELECT gate_code, gate_class, ordinary_override_allowed,
+           operator_direct_allowed, description
+    FROM live_strategy_gate_taxonomy
+    WHERE gate_code = ANY(${q.array(uniqueCodes)})
+  ` as Array<{
+    gate_code: string;
+    gate_class: string | null;
+    ordinary_override_allowed: boolean | null;
+    operator_direct_allowed?: boolean | null;
+    description?: string | null;
+  }>;
 }
 
 type SeatFirmLimitsRow = {
@@ -391,10 +419,16 @@ async function assignmentPreview(c: Context) {
     const row: any = rows[0];
     const activation = row.activation_eligibility ?? {};
     const gates = Array.isArray(activation.gate_codes) ? activation.gate_codes : [];
+    const taxonomyRows = await loadGateTaxonomy(sql, gates);
+    const classified = classifyGateCodes(gates, taxonomyRows);
     return c.json({
       ...row,
-      waivable_gate_codes: gates.filter((gate: string) => WAIVABLE_GATE_CODES.has(gate)),
-      operational_blockers: gates.filter((gate: string) => !WAIVABLE_GATE_CODES.has(gate)),
+      // An unclassified gate is a blocker. It is never silently promoted to
+      // the operator-waivable set when a migration is partial or stale.
+      waivable_gate_codes: classified.waivable,
+      operational_blockers: [...classified.operational, ...classified.unclassified],
+      unclassified_gate_codes: classified.unclassified,
+      gate_taxonomy: taxonomyRows,
       normally_eligible: Boolean(activation.normal_eligible),
       active_authorization: row.authorization_id ? {
         id: row.authorization_id,
@@ -589,9 +623,15 @@ async function activateAssignment(c: Context) {
       const currentGates = Array.isArray(row.gate_codes) ? row.gate_codes : [];
       const activation = row.activation_eligibility ?? {};
       const prospectiveGates = Array.isArray(activation.gate_codes) ? activation.gate_codes : currentGates;
-      const waivableGates = prospectiveGates.filter((gate: string) => WAIVABLE_GATE_CODES.has(gate));
-      const unknown = prospectiveGates.find((gate: string) => !WAIVABLE_GATE_CODES.has(gate));
-      if (unknown) throw Object.assign(new Error(`unsupported gate blocks activation: ${unknown}`), { code: 'unsupported_gate' });
+      const taxonomyRows = await loadGateTaxonomy(q, prospectiveGates);
+      const classified = classifyGateCodes(prospectiveGates, taxonomyRows);
+      if (classified.unclassified.length > 0) {
+        throw Object.assign(
+          new Error(`unclassified gate blocks activation: ${classified.unclassified.join(', ')}`),
+          { code: 'unclassified_gate' },
+        );
+      }
+      const waivableGates = classified.waivable;
       if (mutation.mode === 'normal' && !activation.normal_eligible) {
         throw Object.assign(new Error('assignment is not eligible for normal activation'), { code: 'eligibility_blocked' });
       }
@@ -665,7 +705,7 @@ async function activateAssignment(c: Context) {
     if (err?.code === 'stale_state' || err?.code === 'idempotency_conflict') return assignmentError(c, 409, err.message, err.code);
     if (err?.code === 'instrument_conflict') return assignmentError(c, 409, err.message, err.code);
     if (String(err?.code) === '23505') return assignmentError(c, 409, 'idempotency key was already used', 'idempotency_conflict');
-    if (err?.code === 'eligibility_blocked' || err?.code === 'gate_confirmation_required' || err?.code === 'gate_confirmation_mismatch' || err?.code === 'unsupported_gate'
+    if (err?.code === 'eligibility_blocked' || err?.code === 'gate_confirmation_required' || err?.code === 'gate_confirmation_mismatch' || err?.code === 'unsupported_gate' || err?.code === 'unclassified_gate'
         || err?.code === 'terminal_execution_blocked' || err?.code === 'stop_floor_blocked'
         || err?.code === 'risk_limits_blocked') return assignmentError(c, 422, err.message, err.code);
     const message = pgCheckViolationMessage(err);

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  classifyGateCodes,
   canonicalAssignmentAuthorizationPayload,
   parseAssignmentMutation,
   parseDisableMutation,
@@ -16,13 +17,33 @@ describe('assignment authorization request parsing', () => {
     })).toMatchObject({ ok: true });
   });
 
-  test('unknown and normal mode gate requests fail closed', () => {
+  test('gate syntax is parsed without a second API authority list', () => {
     expect(parseAssignmentMutation({
       mode: 'override', idempotency_key: 'one', reason: 'reviewed', gate_codes: ['quarantine'],
-    })).toMatchObject({ ok: false, code: 'unsupported_gate_code' });
+    })).toMatchObject({ ok: true, value: { gate_codes: ['quarantine'] } });
     expect(parseAssignmentMutation({
       mode: 'normal', idempotency_key: 'one', gate_codes: ['edge_rejected'],
     })).toMatchObject({ ok: false, code: 'unexpected_gate_codes' });
+  });
+
+  test('taxonomy projection is the only waiver authority and fails closed', () => {
+    expect(classifyGateCodes(
+      ['edge_rejected', 'execution_verification_pending', 'stop_floor_missing', 'new_gate'],
+      [
+        { gate_code: 'edge_rejected', gate_class: 'evidence_lifecycle_assignment', ordinary_override_allowed: true },
+        { gate_code: 'execution_verification_pending', gate_class: 'evidence_lifecycle_assignment', ordinary_override_allowed: true },
+        { gate_code: 'stop_floor_missing', gate_class: 'operational', ordinary_override_allowed: false },
+      ],
+    )).toEqual({
+      waivable: ['edge_rejected', 'execution_verification_pending'],
+      operational: ['stop_floor_missing'],
+      unclassified: ['new_gate'],
+    });
+
+    expect(classifyGateCodes(
+      ['winner_edge_unknown', 'new_gate'],
+      [{ gate_code: 'winner_edge_unknown', gate_class: 'evidence_lifecycle_assignment', ordinary_override_allowed: false }],
+    )).toEqual({ waivable: [], operational: ['winner_edge_unknown'], unclassified: ['new_gate'] });
   });
 
   test('preview fingerprint and timestamps are validated', () => {

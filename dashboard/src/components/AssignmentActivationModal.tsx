@@ -3,13 +3,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, ActivationPreview, EligibilityGateCode, LiveStrategyEntry } from '@/lib/api';
 
-const LABELS: Record<string, string> = {
-  edge_rejected: 'Research edge is rejected',
-  execution_verification_pending: 'Execution verification is pending',
-  execution_failed: 'Execution verification failed',
-  quarantined: 'Assignment is quarantined',
-  inactive_account: 'Account is inactive',
-};
+function gateLabel(code: string, preview?: ActivationPreview): string {
+  return preview?.gate_taxonomy?.find((row) => row.gate_code === code)?.description
+    ?? code.replaceAll('_', ' ');
+}
 
 export function newIdempotencyKey(): string {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -111,7 +108,7 @@ export default function AssignmentActivationModal({ assignment, onClose, onActiv
 
             {preview.operational_blockers.length > 0 && (
               <div className="border border-red-500/40 bg-red-500/10 rounded p-3 text-sm text-red-300">
-                Activation unavailable: {preview.operational_blockers.map((g) => LABELS[g] ?? g).join('; ')}. These safety gates cannot be waived.
+                Activation unavailable: {preview.operational_blockers.map((code) => gateLabel(code, preview)).join('; ')}. These gates are not waivable by this authorization path.
               </div>
             )}
 
@@ -122,7 +119,7 @@ export default function AssignmentActivationModal({ assignment, onClose, onActiv
                 {preview.waivable_gate_codes.map((code) => (
                   <label key={code} className="flex gap-2 text-sm text-ralph-text">
                     <input type="checkbox" checked={selected.includes(code)} onChange={() => toggle(code)} disabled={submitting} />
-                    I accept: {LABELS[code] ?? code}
+                    I accept: {gateLabel(code, preview)}
                   </label>
                 ))}
                 <label className="block text-xs text-ralph-muted">Reason

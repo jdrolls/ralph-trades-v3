@@ -28,6 +28,7 @@ plan_copier_state = MODULE.plan_copier_state
 evaluate = MODULE.evaluate
 parse_copier_tabs = MODULE.parse_copier_tabs
 gate_evaluation = MODULE._gate_evaluation
+gate_route_payload = MODULE._gate_route_payload
 load_db_state = MODULE.load_db_state
 
 
@@ -480,6 +481,35 @@ def test_gate_passes_a_healthy_binding_across_the_apex_name_quirk() -> None:
     )
 
     assert result.critical == ()
+
+
+def test_gate_route_payload_returns_the_exact_observed_current_contract() -> None:
+    payload = gate_route_payload(
+        "SimCT-Apex-3", "NQ.v.0", "APEX2573690000060",
+        [tab(master="SimCT-Apex3", instrument="NQ SEP26",
+             followers=(CopierFollower("APEX2573690000060", True),))],
+    )
+
+    assert payload == {
+        "requested_master": "SimCT-Apex-3",
+        "observed_master": "SimCT-Apex3",
+        "instrument_root": "NQ",
+        "observed_instrument": "NQ SEP26",
+        "resolved_contract": "NQ 09-26",
+        "follower": "APEX2573690000060",
+        "follower_on": True,
+    }
+
+
+def test_gate_route_payload_fails_closed_on_ambiguous_normalized_master() -> None:
+    with pytest.raises(ValueError, match="ambiguous copier tabs"):
+        gate_route_payload(
+            "SimCT-Apex-3", "NQ", "APEX2573690000060",
+            [
+                tab(master="SimCT-Apex3", instrument="NQ SEP26"),
+                tab(master="SimCT_Apex_3", instrument="NQ SEP26"),
+            ],
+        )
 
 
 def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
