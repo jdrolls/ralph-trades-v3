@@ -2085,9 +2085,11 @@ class StrategyExecutor:
         # Recomputed by load_strategies; empty in the current (non-sharing) live config.
         self._exit_attribution_collisions: set[tuple[str, str]] = set()
 
-        # Hot-reload: check for strategy changes every 60s
+        # #1963: direct operator deployments promise a bounded, sub-60-second
+        # acknowledgement. Keep the inexpensive strategy-set/fingerprint check
+        # frequent enough that a just-missed tick still reloads promptly.
         self._last_reload_check: float = 0.0
-        self._reload_interval: float = 60.0
+        self._reload_interval: float = 5.0
 
     def _accumulate_risk_block_events(self, reasons: dict[int, str]) -> None:
         """Best-effort, bounded persistence of current per-seat risk blocks (#1142)."""

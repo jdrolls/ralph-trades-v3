@@ -15,6 +15,7 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 | [VPS_VERIFICATION.md](VPS_VERIFICATION.md) | Render-proof pattern for verifying dashboard changes against real VPS data |
 | [PA_CASH_LIFECYCLE.md](PA_CASH_LIFECYCLE.md) | Versioned funded-account cash, payout debit, receipts, costs, and rollout boundary |
 | [INVENTORY_CUTOVER.md](INVENTORY_CUTOVER.md) | Resumable corrected-economics inventory manifest, coverage, and activation gate |
+| [OPERATOR_ACTIVATION.md](OPERATOR_ACTIVATION.md) | Attended direct strategy activation CLI, result contract, and rollback |
 
 ---
 

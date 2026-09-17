@@ -130,3 +130,8 @@ def test_executor_load_and_reload_use_one_db_entry_contract():
     normalized = " ".join(source.split())
     assert normalized.count("live_strategy_entry_eligible(ls.id)") >= 2
     assert "live_strategy_configuration_fingerprint" in source
+
+
+def test_operator_activation_ack_reload_interval_is_bounded():
+    source = (Path(__file__).parents[1] / "src/live/executor.py").read_text(encoding="utf-8")
+    assert "self._reload_interval: float = 5.0" in source

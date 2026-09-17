@@ -1354,6 +1354,15 @@ export interface ActivationPreview {
   gate_codes: EligibilityGateCode[];
   waivable_gate_codes: EligibilityGateCode[];
   operational_blockers: EligibilityGateCode[];
+  /** Gates absent from (or with an unknown class in) the SQL taxonomy. */
+  unclassified_gate_codes?: EligibilityGateCode[];
+  gate_taxonomy?: Array<{
+    gate_code: EligibilityGateCode;
+    gate_class: string | null;
+    ordinary_override_allowed: boolean | null;
+    operator_direct_allowed?: boolean | null;
+    description?: string | null;
+  }>;
   normally_eligible: boolean;
   entry_eligible: boolean;
   active_authorization: LiveAuthorization | null;
