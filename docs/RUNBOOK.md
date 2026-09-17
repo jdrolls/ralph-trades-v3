@@ -2214,7 +2214,11 @@ Failure/rollback:
 
 1. Disable the writer without deleting evidence:
    `systemctl --user disable --now ralph-discovery-evidence-refresh.timer` on
-   `ralph-discovery` and set `DISCOVERY_REFRESH_PUBLISH=0` in its engine `.env`.
+   `ralph-discovery` and set `DISCOVERY_REFRESH_PUBLISH=0` in the authoritative
+   root-only `/root/.config/ralph/discovery-refresh-writer.env`. The service
+   loads that file after `engine/.env`, so changing only `engine/.env` does not
+   reliably disable publication. Keep the writer file owned by root at mode
+   `0600`, then run `systemctl --user daemon-reload` before any attended retry.
 2. Leave the last good publication in place. The API continues serving it and
    reports honest freshness; failed/partial runs never become latest.
 3. Fix the receipt, capacity, or replay failure and restart the service. Do not
