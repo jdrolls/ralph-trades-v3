@@ -26,7 +26,7 @@ from evaluation_publisher import (CandidateExclusion, classify_inventory,
 from src.core.apex import _equity_paths_for_simulation, _transaction_costs_for_eval
 from src.core.apex_evaluation_product import purchased_apex_50k_contracts
 from src.core.discovery_products import DISCOVERY_EVALUATION_PRODUCTS, discovery_product_pairs
-from src.core.evaluation_quality import evaluate_quality
+from src.core.evaluation_quality import evaluate_quality, subset_quality
 from src.core.firm_configs import get_firm_config, score_winner_all_firms_batched
 from src.core.firm_instrument_matrix import DISALLOWED, availability
 from src.database.connection import get_db
@@ -391,7 +391,8 @@ def _evaluate_product_scenario(
                 'missing_session_days': missing,
             }, sort_keys=True),
         )
-    quality = asdict(evaluate_quality(paths, decisions, config, data_end_day=end_day))
+    quality_result = evaluate_quality(paths, decisions, config, data_end_day=end_day)
+    quality = asdict(quality_result)
     post_discovery = {'status': 'unavailable', 'reason': 'missing_candidate_availability_or_parameter_identity'}
     if (winner.get('discovered_at') and winner.get('backtest_end')
             and winner.get('run_parameters') == winner.get('parameters')):
@@ -403,7 +404,9 @@ def _evaluate_product_scenario(
             post_discovery = {'status': 'measured',
                 'scope': 'post_discovery_corrected_replay_not_live_forward_test',
                 'known_at': known.isoformat(),
-                'quality': asdict(evaluate_quality(paths, forward_decisions, config, data_end_day=end_day))}
+                'quality': asdict(subset_quality(
+                    quality_result, forward_decisions, data_end_day=end_day,
+                ))}
         else:
             post_discovery = {'status': 'insufficient', 'reason': 'no_fully_observed_session_since_discovery'}
     recent = [path for path in paths if end_day - 29 <= path.session_day <= end_day
