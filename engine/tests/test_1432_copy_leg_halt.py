@@ -240,6 +240,13 @@ def test_entry_gate_is_wired_into_the_signal_loop():
     assert failure_recovery < copy_leg_halt < live_only_block
 
 
+def test_production_clear_minutes_default_is_sticky():
+    from src.config import Settings
+
+    field = Settings.model_fields["ralph_follower_divergence_halt_clear_minutes"]
+    assert field.default == 0
+
+
 @pytest.mark.asyncio
 async def test_flat_resolve_retains_streak_so_next_fired_alert_arms_halt():
     ex = _executor()
@@ -343,6 +350,49 @@ async def test_zero_clear_minutes_is_sticky_until_informative_resolve():
     with patch("src.config.get_settings", return_value=settings):
         await ex._check_and_track_follower_divergences(strategy)
     assert strategy.id not in ex._copy_leg_halted
+
+
+@pytest.mark.asyncio
+async def test_missing_clear_setting_defaults_sticky_until_positive_runtime_proof():
+    """#1967: all-flat quiet time must not claim a dead copier recovered.
+
+    Production had no env override, so the fallback is part of the money-path
+    contract: only a later non-flat source/follower match may release the halt.
+    """
+    ex = _executor()
+    strategy = _strategy()
+    ex._copy_leg_halted[strategy.id] = "prior halt"
+    ex._copy_leg_halt_last_divergence[strategy.id] = time.monotonic() - 7200.0
+    ex._check_follower_divergence = AsyncMock(return_value=[])
+    ex._last_follower_check_ok = True
+    ex._last_follower_check_sim_net = 0
+
+    with patch("src.config.get_settings", return_value=SimpleNamespace()):
+        await ex._check_and_track_follower_divergences(strategy)
+    assert strategy.id in ex._copy_leg_halted
+
+    ex._last_follower_check_sim_net = 1
+    with patch("src.config.get_settings", return_value=SimpleNamespace()):
+        await ex._check_and_track_follower_divergences(strategy)
+    assert strategy.id not in ex._copy_leg_halted
+
+
+@pytest.mark.asyncio
+async def test_settings_failure_falls_back_to_sticky_halt(caplog):
+    """A config read failure must fail closed instead of timing the halt out."""
+    ex = _executor()
+    strategy = _strategy()
+    ex._copy_leg_halted[strategy.id] = "prior halt"
+    ex._copy_leg_halt_last_divergence[strategy.id] = time.monotonic() - 7200.0
+    ex._check_follower_divergence = AsyncMock(return_value=[])
+    ex._last_follower_check_ok = True
+    ex._last_follower_check_sim_net = 0
+
+    with patch("src.config.get_settings", side_effect=RuntimeError("config unavailable")):
+        await ex._check_and_track_follower_divergences(strategy)
+
+    assert strategy.id in ex._copy_leg_halted
+    assert "copy_leg_halt_clear_config_unavailable" in caplog.text
 
 
 @pytest.mark.asyncio

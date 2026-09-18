@@ -52,12 +52,13 @@ alerts / 90 minutes; its halt then cleared after 25 minutes on a flat read.
 
 The retained streak expires after
 `RALPH_FOLLOWER_DIVERGENCE_STREAK_TTL_MINUTES` (default `180`; `0` disables
-expiry). An armed halt clears immediately on an informative resolve, or after
-`RALPH_FOLLOWER_DIVERGENCE_HALT_CLEAR_MINUTES` (default `60`) of no fired
-divergence on a clean read. Set the latter to `0` for a sticky halt that clears
-only on positive proof (apart from follower-loss, reload, or restart paths).
-Timed releases record `reason='divergence_quiet_dwell'`; positively proven
-resolves retain `reason='divergence_resolved'`.
+expiry). An armed halt clears immediately on an informative resolve. The
+`RALPH_FOLLOWER_DIVERGENCE_HALT_CLEAR_MINUTES` default is `0`, so an all-flat
+read cannot release it without positive copy-leg proof (apart from
+strategy/follower removal or executor restart). A non-zero override restores the
+legacy timed release after that many quiet minutes; those releases record
+`reason='divergence_quiet_dwell'`, while positively proven resolves retain
+`reason='divergence_resolved'`.
 
 For diagnosis, grep the executor journal for `copy_leg_halt_activated` and
 `copy_leg_halt_cleared`; the durable audit rows use

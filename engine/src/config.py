@@ -519,8 +519,12 @@ class Settings(BaseSettings):
     # #1432: retained alert streaks older than this reset before the next alert;
     # 0 disables expiry so a retained incident never ages out.
     ralph_follower_divergence_streak_ttl_minutes: int = Field(default=180)
-    # #1432: quiet dwell before an unproven flat read can release a halt; 0 is sticky.
-    ralph_follower_divergence_halt_clear_minutes: int = Field(default=60)
+    # #1432 / #1967: quiet dwell before an unproven flat read can release a
+    # halt.  Default sticky: an all-flat read proves only that the source trade
+    # ended, not that the copier recovered.  A non-zero override retains the
+    # legacy timed release; the normal proof-bearing release is an informative
+    # broker-to-broker match while the source is non-flat.
+    ralph_follower_divergence_halt_clear_minutes: int = Field(default=0)
 
     # #1659: durable source/follower copy-episode detector. Observe-only by
     # default: the episode/audit path records a source-only round trip but cannot

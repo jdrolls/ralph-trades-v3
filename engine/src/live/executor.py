@@ -14114,14 +14114,19 @@ class StrategyExecutor:
                 from src.config import get_settings
                 settings = get_settings()
                 clear_minutes = getattr(
-                    settings, "ralph_follower_divergence_halt_clear_minutes", 60
+                    settings, "ralph_follower_divergence_halt_clear_minutes", 0
                 )
-            except Exception:
+            except Exception as exc:
                 # The import itself must sit inside the guard: a config-module
                 # failure here would otherwise propagate out of a clean-read
                 # clear path that previously imported nothing, aborting the whole
                 # per-strategy tracking pass instead of falling back.
-                clear_minutes = 60
+                clear_minutes = 0
+                log.warning(
+                    "copy_leg_halt_clear_config_unavailable: strategy_id=%d "
+                    "default=sticky error=%s",
+                    strategy.id, str(exc),
+                )
             now_mono = time.monotonic()
             # An armed halt ALWAYS gets a timestamp when it arms, and reload
             # prunes the two together — but if the pair is ever out of sync, the
