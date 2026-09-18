@@ -30,6 +30,7 @@ parse_copier_tabs = MODULE.parse_copier_tabs
 gate_evaluation = MODULE._gate_evaluation
 gate_route_payload = MODULE._gate_route_payload
 load_db_state = MODULE.load_db_state
+resolve_executor_contract = MODULE.resolve_executor_contract
 
 
 def seat(
@@ -71,6 +72,16 @@ def eligible_seat(**kwargs: object) -> object:
 
 def current_contracts(value: str = "GC AUG26") -> dict[tuple[str, str], str]:
     return {("SimCT-Tradeify-2", "GC"): value}
+
+
+def executor_contracts(
+    *,
+    master: str = "SimCT-Tradeify-2",
+    root: str = "GC",
+    value: str = "GC AUG26",
+) -> dict[tuple[str, str], str]:
+    """Build the frozen forward-contract authority passed to ``evaluate``."""
+    return {(master, root): value}
 
 
 def exclusion_evidence(
@@ -118,6 +129,9 @@ def test_apex_master_name_quirk_normalizes_before_matching() -> None:
         [tab(master="SimCT-Apex3", followers=(CopierFollower("APEX2573690000060", True),))],
         [],
         {},
+        executor_contracts(
+            master="SimCT-Apex-3", root="GC", value="GC AUG26",
+        ),
     )
 
     assert result.critical == ()
@@ -125,7 +139,10 @@ def test_apex_master_name_quirk_normalizes_before_matching() -> None:
 
 
 def test_c1_reports_one_missing_tab() -> None:
-    result = evaluate([seat(instrument_id="MNQ.v.0")], [tab()], [], {})
+    result = evaluate(
+        [seat(instrument_id="MNQ.v.0")], [tab()], [], {},
+        executor_contracts(root="MNQ", value="MNQ SEP26"),
+    )
 
     assert codes(result, "critical") == ["no_copier_tab"]
 
@@ -135,7 +152,9 @@ def test_c1_reports_one_missing_tab() -> None:
     (CopierFollower("ANOTHER-FOLLOWER", True),),
 ])
 def test_c2_reports_follower_off_or_absent(followers: tuple[object, ...]) -> None:
-    result = evaluate([seat()], [tab(followers=followers)], [], {})
+    result = evaluate(
+        [seat()], [tab(followers=followers)], [], {}, executor_contracts(),
+    )
 
     assert codes(result, "critical") == ["follower_off"]
 
@@ -146,31 +165,34 @@ def test_c3_is_independent_of_missing_tab() -> None:
         [tab()],
         [FirmInstrumentPolicy("tradeify", "ZN", "disallowed")],
         {},
+        executor_contracts(root="ZN", value="ZN SEP26"),
     )
 
     assert codes(result, "critical") == ["no_copier_tab", "firm_disallowed"]
 
 
 @pytest.mark.parametrize(
-    "recent_contract,expected_drift",
+    "recent_contract",
     [
-        ("MGC 12-26", False),
-        ("MGC NOV26", True),
-        ("MGC 13-26", True),
-        ("MGC invalid", True),
+        "MGC 12-26",
+        "MGC NOV26",
+        "MGC 13-26",
+        "MGC invalid",
     ],
 )
-def test_contract_month_drift_uses_canonical_nt_contracts(
-    recent_contract: str, expected_drift: bool,
+def test_contract_month_drift_uses_forward_authority_not_historical_fill(
+    recent_contract: str,
 ) -> None:
     result = evaluate(
         [seat(instrument_id="MGC.v.0")],
         [tab(instrument="MGC DEC26")],
         [],
         {("SimCT-Tradeify-2", "MGC"): recent_contract},
+        executor_contracts(root="MGC", value="MGC DEC26"),
     )
 
-    assert ("contract_month_drift" in codes(result, "warning")) is expected_drift
+    assert result.critical == ()
+    assert "contract_month_drift" not in codes(result, "warning")
 
 
 @pytest.mark.parametrize(
@@ -179,7 +201,7 @@ def test_contract_month_drift_uses_canonical_nt_contracts(
         "MGC ²²-26", "MGC 12-26 EXTRA",
     ],
 )
-def test_identical_invalid_numeric_or_malformed_contracts_retain_drift_warning(
+def test_invalid_observed_contracts_are_critical_against_forward_authority(
     contract: str,
 ) -> None:
     result = evaluate(
@@ -187,9 +209,10 @@ def test_identical_invalid_numeric_or_malformed_contracts_retain_drift_warning(
         [tab(instrument=contract)],
         [],
         {("SimCT-Tradeify-2", "MGC"): contract},
+        executor_contracts(root="MGC", value="MGC DEC26"),
     )
 
-    assert "contract_month_drift" in codes(result, "warning")
+    assert "contract_month_drift" in codes(result, "critical")
 
 
 def test_warning_checks_cover_contract_drift_missing_eval_date_and_orphan_tab() -> None:
@@ -205,11 +228,12 @@ def test_warning_checks_cover_contract_drift_missing_eval_date_and_orphan_tab() 
         ],
         [],
         {("SimCT-Tradeify-2", "GC"): "GC DEC26"},
+        executor_contracts(root="GC", value="GC DEC26"),
     )
 
-    assert result.critical == ()
+    assert codes(result, "critical") == ["contract_month_drift"]
     assert codes(result, "warning") == [
-        "contract_month_drift", "missing_eval_start_date", "orphan_armed_tab",
+        "missing_eval_start_date", "orphan_armed_tab",
     ]
 
 
@@ -223,6 +247,7 @@ def test_contract_month_drift_ignores_newer_execution_for_an_unrelated_root() ->
             ("SimCT-Tradeify-2", "MYM"): "MYM SEP26",
             ("SimCT-Tradeify-2", "GC"): "GC DEC26",
         },
+        executor_contracts(root="MYM", value="MYM SEP26"),
     )
 
     assert "contract_month_drift" not in codes(result, "warning")
@@ -308,6 +333,7 @@ def _eval_age_result(**seat_kwargs: object) -> object:
         [tab(instrument="NQ SEP26")],
         [],
         {},
+        executor_contracts(root="NQ", value="NQ SEP26"),
         today=date(2026, 9, 9),
     )
 
@@ -347,6 +373,7 @@ def test_non_apex_eval_never_ages_out() -> None:
         [tab()],
         [],
         {},
+        executor_contracts(),
         today=date(2026, 9, 9),
     )
 
@@ -367,6 +394,7 @@ def test_eval_age_checks_are_skipped_without_injected_clock() -> None:
         [tab()],
         [],
         {},
+        executor_contracts(),
     )
 
     assert result.critical == ()
@@ -416,6 +444,7 @@ def test_clean_fixture_matches_live_shape_with_only_w2_and_w3() -> None:
         ],
         [],
         {},
+        executor_contracts(),
     )
 
     assert result.critical == ()
@@ -431,6 +460,7 @@ def test_gate_predeploy_blocks_when_no_tab_exists_for_the_target_instrument() ->
     MNQ while the only MNQ tab was mastered by SimCT-Tradeify-1."""
     result = gate_evaluation(
         "SimCT-Tradeify-2", "MNQ", [], [tab()], [],
+        "MNQ SEP26",
         follower="TDFYSL50762429131", firm="tradeify",
     )
 
@@ -444,7 +474,7 @@ def test_gate_predeploy_blocks_when_follower_is_off_on_the_matching_tab() -> Non
         "SimCT-Tradeify-1", "MNQ", [],
         [tab(master="SimCT-Tradeify-1", instrument="MNQ SEP26",
              followers=(CopierFollower("TDFYSL50762429131", False),))],
-        [], follower="TDFYSL50762429131", firm="tradeify",
+        [], "MNQ SEP26", follower="TDFYSL50762429131", firm="tradeify",
     )
 
     assert codes(result, "critical") == ["follower_off"]
@@ -456,7 +486,7 @@ def test_gate_predeploy_blocks_on_firm_disallowed_symbol() -> None:
     result = gate_evaluation(
         "SimCT-Tradeify-2", "ZN", [], [tab()],
         [FirmInstrumentPolicy("tradeify", "ZN", "disallowed")],
-        follower="TDFYSL50762429131", firm="tradeify",
+        "ZN SEP26", follower="TDFYSL50762429131", firm="tradeify",
     )
 
     assert codes(result, "critical") == ["no_copier_tab", "firm_disallowed"]
@@ -466,7 +496,7 @@ def test_gate_fails_closed_when_it_could_only_evaluate_tab_existence() -> None:
     """A gate that silently checks less than it claims is the defect class, not the
     fix. With no enabled seat and no explicit follower/firm, only C1 is evaluable —
     so the gate must BLOCK on `insufficient_input`, never pass."""
-    result = gate_evaluation("SimCT-Tradeify-2", "GC", [], [tab()], [])
+    result = gate_evaluation("SimCT-Tradeify-2", "GC", [], [tab()], [], "GC AUG26")
 
     assert "insufficient_input" in codes(result, "critical")
     assert result.critical  # blocked, not mirrorable
@@ -477,7 +507,7 @@ def test_gate_passes_a_healthy_binding_across_the_apex_name_quirk() -> None:
         "SimCT-Apex-3", "NQ", [],
         [tab(master="SimCT-Apex3", instrument="NQ SEP26",
              followers=(CopierFollower("APEX2573690000060", True),))],
-        [], follower="APEX2573690000060", firm="apex",
+        [], "NQ SEP26", follower="APEX2573690000060", firm="apex",
     )
 
     assert result.critical == ()
@@ -488,6 +518,7 @@ def test_gate_route_payload_returns_the_exact_observed_current_contract() -> Non
         "SimCT-Apex-3", "NQ.v.0", "APEX2573690000060",
         [tab(master="SimCT-Apex3", instrument="NQ SEP26",
              followers=(CopierFollower("APEX2573690000060", True),))],
+        "NQ SEP26",
     )
 
     assert payload == {
@@ -509,6 +540,7 @@ def test_gate_route_payload_fails_closed_on_ambiguous_normalized_master() -> Non
                 tab(master="SimCT-Apex3", instrument="NQ SEP26"),
                 tab(master="SimCT_Apex_3", instrument="NQ SEP26"),
             ],
+            "NQ SEP26",
         )
 
 
@@ -519,11 +551,125 @@ def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
         "SimCT-Tradeify-2", "GC",
         [seat(follower="TDFYSL50762429131")],
         [tab(followers=(CopierFollower("TDFYSL50762429131", True),))],
-        [],
+        [], "GC AUG26",
     )
 
     assert result.critical == ()
     assert result.seats == 1
+
+
+@pytest.mark.parametrize("root", ["M2K", "MNQ", "MYM"])
+def test_executor_authority_rolls_september_to_december_on_expiry_week_tuesday(
+    root: str,
+) -> None:
+    """Pin the same 2026 roll boundary used by the next live order."""
+    before_roll = datetime(2026, 9, 14, 12, tzinfo=timezone.utc)
+    at_roll = datetime(2026, 9, 15, 12, tzinfo=timezone.utc)
+
+    assert resolve_executor_contract(f"{root}.v.0", ref_date=before_roll) == f"{root} 09-26"
+    assert resolve_executor_contract(f"{root}.v.0", ref_date=at_roll) == f"{root} 12-26"
+
+
+@pytest.mark.parametrize("root", ["M2K", "MNQ", "MYM"])
+def test_2026_09_17_roll_boundary_blocks_stale_september_tab_in_gate_and_full(
+    root: str,
+) -> None:
+    """The Sep→Dec 2026 index roll must block an armed Sep Copier tab.
+
+    This includes the production miss from 2026-09-17 (M2K DEC26 executor
+    authority versus an M2K SEP26 tab) and keeps MNQ/MYM on the same boundary.
+    """
+    master = "SimCT-Tradeify-3"
+    follower = "TDFYSL50948981871"
+    seat_for_root = seat(
+        master=master,
+        instrument_id=f"{root}.v.0",
+        follower=follower,
+    )
+    stale_tab = tab(
+        master=master,
+        instrument=f"{root} SEP26",
+        followers=(CopierFollower(follower, True),),
+    )
+    expected = f"{root} DEC26"
+
+    gate = gate_evaluation(
+        master,
+        f"{root}.v.0",
+        [],
+        [stale_tab],
+        [],
+        expected,
+        follower=follower,
+        firm="tradeify",
+    )
+    assert codes(gate, "critical") == ["contract_month_drift"]
+
+    full = evaluate(
+        [seat_for_root],
+        [stale_tab],
+        [],
+        {(master, root): f"{root} SEP26"},
+        {(master, root): expected},
+        today=date(2026, 9, 17),
+    )
+    assert codes(full, "critical") == ["contract_month_drift"]
+    assert "contract_month_drift" not in codes(full, "warning")
+
+
+@pytest.mark.parametrize("root", ["M2K", "MNQ", "MYM"])
+def test_correct_december_roll_is_clean_with_september_historical_fill(root: str) -> None:
+    """Historical last-fill month cannot dirty a correctly rolled route."""
+    master = "SimCT-Tradeify-3"
+    follower = "TDFYSL50948981871"
+    expected = f"{root} DEC26"
+    current_tab = tab(
+        master=master,
+        instrument=expected,
+        followers=(CopierFollower(follower, True),),
+    )
+    result = evaluate(
+        [seat(master=master, instrument_id=f"{root}.v.0", follower=follower)],
+        [current_tab],
+        [],
+        {(master, root): f"{root} SEP26"},
+        {(master, root): expected},
+        today=date(2026, 9, 17),
+    )
+    assert result.critical == ()
+    assert "contract_month_drift" not in codes(result, "warning")
+
+
+def test_contract_authority_is_required_and_fails_closed_when_malformed() -> None:
+    route_seat = seat(master="SimCT-Tradeify-3", instrument_id="M2K.v.0")
+    route_tab = tab(master="SimCT-Tradeify-3", instrument="M2K DEC26")
+    with pytest.raises(ValueError, match="executor current contract authority is missing"):
+        evaluate([route_seat], [route_tab], [], {}, {})
+
+    for malformed in ("", "M2K", "M2K 13-26", "M2K DEC26 EXTRA"):
+        with pytest.raises(ValueError, match="executor current contract"):
+            evaluate(
+                [route_seat],
+                [route_tab],
+                [],
+                {},
+                {("SimCT-Tradeify-3", "M2K"): malformed},
+            )
+
+
+@pytest.mark.parametrize("malformed", ["", "M2K", "M2K 13-26", "M2K DEC26 EXTRA"])
+def test_gate_fails_closed_on_missing_or_malformed_contract_authority(malformed: str) -> None:
+    with pytest.raises(ValueError, match="executor current contract"):
+        gate_evaluation(
+            "SimCT-Tradeify-3",
+            "M2K.v.0",
+            [],
+            [tab(master="SimCT-Tradeify-3", instrument="M2K DEC26")],
+            [],
+            malformed,
+            follower="TDFYSL50948981871",
+            firm="tradeify",
+        )
 
 
 def test_desired_state_requires_attested_exclusion_evidence() -> None:
