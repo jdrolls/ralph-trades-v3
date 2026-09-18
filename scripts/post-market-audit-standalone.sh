@@ -8,15 +8,21 @@
 set -uo pipefail
 
 AUDIT_DATE="${1:-$(date -u +%Y-%m-%d)}"
+STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 VERDICT_FILE="$REPO_DIR/engine/post_market_audit_verdict.txt"
+STATE_FILE="$REPO_DIR/engine/state/post-market-audit-service.state"
+mkdir -p "$(dirname "$STATE_FILE")"
+printf 'audit_date=%s\nstarted_at=%s\nterminal=0\n' \
+    "$AUDIT_DATE" "$STARTED_AT" > "$STATE_FILE"
 
 # Capture stdout so the verdict can be relayed, then print it unchanged so the
 # systemd journal retains the wrapper's complete operator-facing audit output.
 audit_output=""
 rc=0
-audit_output="$(bash "$SCRIPT_DIR/post-market-audit-wrapper.sh" "$AUDIT_DATE")" || rc=$?
+audit_output="$(RALPH_POST_MARKET_AUDIT_STARTED_AT="$STARTED_AT" \
+    bash "$SCRIPT_DIR/post-market-audit-wrapper.sh" "$AUDIT_DATE")" || rc=$?
 [[ -n "$audit_output" ]] && printf '%s\n' "$audit_output"
 
 verdict_line=""

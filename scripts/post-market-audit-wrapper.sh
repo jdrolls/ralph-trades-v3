@@ -13,7 +13,16 @@ ARTIFACT_DIR="$REPO_DIR/logs/post-market-audit"
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT="$ARTIFACT_DIR/${AUDIT_DATE}.log"
 VERDICT_FILE="$REPO_DIR/engine/post_market_audit_verdict.txt"
-STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+STARTED_AT="${RALPH_POST_MARKET_AUDIT_STARTED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+STATE_FILE="$REPO_DIR/engine/state/post-market-audit-service.state"
+
+mark_terminal_receipt() {
+    local state_tmp="${STATE_FILE}.tmp.$$"
+    mkdir -p "$(dirname "$STATE_FILE")" || return 1
+    printf 'audit_date=%s\nstarted_at=%s\nterminal=1\n' \
+        "$AUDIT_DATE" "$STARTED_AT" > "$state_tmp" || return 1
+    mv -f "$state_tmp" "$STATE_FILE"
+}
 
 rc=0
 bash "$SCRIPT_DIR/run_full_post_market_audit.sh" "$AUDIT_DATE" > "$ARTIFACT" 2>&1 || rc=$?
@@ -78,6 +87,12 @@ if [[ "$rc" == "0" ]]; then
         echo "ALARM: audit-runs JSONL append FAILED — consumer gate signal lost (PMC skill will fall back to manual mode)"
         exit 1
     fi
+    if ! mark_terminal_receipt; then
+        # The JSONL row above is already durable and remains the authority. This
+        # marker failure is loud because ExecStopPost may need to deduplicate by
+        # scanning that row instead of taking the fast marker path.
+        echo "ALARM: terminal receipt marker write FAILED after durable JSONL append"
+    fi
     exit 0
 fi
 
@@ -88,5 +103,7 @@ printf '%s\n' "$verdict"
 # Preserve the audit script's failure code; surface (don't swallow) an append failure.
 if ! bash "$SCRIPT_DIR/log_audit_run.sh" post_market nightly-batch error "${AUDIT_DATE}: audit script exited ${rc}" "" "audit script exited ${rc}" "$STARTED_AT"; then
     echo "ALARM: audit-runs JSONL append FAILED on error path — consumer gate signal lost"
+elif ! mark_terminal_receipt; then
+    echo "ALARM: terminal receipt marker write FAILED after durable error JSONL append"
 fi
 exit "$rc"

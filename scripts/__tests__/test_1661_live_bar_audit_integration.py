@@ -117,6 +117,28 @@ def test_daily_and_live_disagreement_is_never_merged_or_selected(monkeypatch):
     assert metadata["reconciliation"]["conflicts"][0]["fields"] == ["close"]
 
 
+def test_reconciliation_receipts_are_bounded_to_target_session(monkeypatch):
+    """#1969: historical signal context must not expand target-day receipts."""
+    historical = _frame(START - timedelta(days=100), 100_000)
+    session = _frame(START, 3)
+    cache = pd.concat([historical, session])
+    monkeypatch.setattr(
+        pma,
+        "_load_cache_and_daily_frames",
+        lambda *_: (cache, session.copy()),
+    )
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB(_live_rows()), STRATEGY, TARGET,
+        as_of_utc=START + timedelta(hours=1),
+    )
+
+    assert error is None
+    assert frame is not None and len(frame) == len(cache)
+    assert metadata["reconciliation"]["receipt_count"] == 3
+    assert metadata["reconciliation"]["missing_source_receipt_count"] == 0
+
+
 def test_missing_daily_with_incomplete_or_reader_failed_live_is_explicitly_degraded(monkeypatch):
     monkeypatch.setattr(pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame()))
 
@@ -247,6 +269,24 @@ def test_daily_present_keeps_legacy_source_when_live_is_unattested(monkeypatch):
     assert metadata["reconciliation"]["missing_source_receipt_count"] == 3
     assert metadata["live_bar_source_degraded"] is True
     assert "unattested" in metadata["live_bar_source_error"]
+
+
+def test_off_session_daily_rows_do_not_count_as_target_session_evidence(monkeypatch):
+    off_session = _frame(START - timedelta(days=1), 3)
+    monkeypatch.setattr(
+        pma,
+        "_load_cache_and_daily_frames",
+        lambda *_: (pd.DataFrame(), off_session),
+    )
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB([]), STRATEGY, TARGET, as_of_utc=START + timedelta(hours=1)
+    )
+
+    assert frame is None
+    assert "daily parquet absent" in error
+    assert metadata["selected_source"] is None
+    assert metadata["live_bar_source_degraded"] is True
 
 
 def test_daily_present_reader_failure_blocks_selection_when_live_proof_is_impossible(monkeypatch):
