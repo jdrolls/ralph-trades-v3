@@ -263,6 +263,46 @@ def _route_contract(value: object, root: str, label: str) -> str:
     return contract
 
 
+def resolve_executor_contract(
+    instrument_id: str,
+    *,
+    ref_date: Optional[datetime] = None,
+) -> str:
+    """Resolve the exact contract the CrossTrade executor will send next.
+
+    Keep this adapter deliberately thin: ``_instrument_for_nt`` is the shared
+    production order-path resolver.  Importing it lazily keeps the parser-only
+    module usable without initializing the CrossTrade client stack, while any
+    missing or unreadable resolver still raises and makes the caller fail closed.
+    """
+    if not isinstance(instrument_id, str) or not instrument_id.strip():
+        raise ValueError("executor contract authority requires an instrument")
+    from src.crosstrade.trading import _instrument_for_nt
+
+    root = symbol_root_from_instrument_id(instrument_id)
+    resolved = _instrument_for_nt(instrument_id.strip(), ref_date=ref_date)
+    return _route_contract(resolved, root, "executor current contract")
+
+
+def resolve_executor_contracts(
+    seats: Sequence[Seat],
+    *,
+    ref_date: Optional[datetime] = None,
+) -> dict[tuple[str, str], str]:
+    """Freeze forward contract authority once for one full reconciliation."""
+    resolved: dict[tuple[str, str], str] = {}
+    for seat in seats:
+        if not isinstance(seat, Seat):
+            raise ValueError("contract authority input contains a malformed seat")
+        key = (normalize_account(seat.master), seat.instrument_root)
+        contract = resolve_executor_contract(seat.instrument_id, ref_date=ref_date)
+        previous = resolved.get(key)
+        if previous is not None and previous != contract:
+            raise ValueError(f"conflicting executor contract authority for {key}")
+        resolved[key] = contract
+    return resolved
+
+
 def _route_exclusion_key(item: CopierExclusion) -> tuple[str, str, str, str]:
     root = item.instrument_root.strip().upper()
     return (
@@ -592,10 +632,13 @@ def evaluate(
     tabs: Sequence[CopierTab],
     policy: Sequence[FirmInstrumentPolicy],
     master_recent_instruments: Mapping[tuple[str, str], str],
+    executor_contracts: Mapping[tuple[str, str], str],
     today: Optional[date] = None,
 ) -> Evaluation:
     """Evaluate all coverage checks without I/O or wall-clock access.
 
+    ``executor_contracts`` must be a frozen snapshot produced from the live
+    order-path resolver; historical executions are diagnostics only.
     ``today`` is the caller's clock injection for the Apex eval-age warnings;
     when it is omitted the age checks are skipped entirely.
     """
@@ -615,11 +658,28 @@ def evaluate(
         if isinstance(master, str) and isinstance(root, str)
         and root.strip() and isinstance(instrument, str) and instrument.strip()
     }
+    if not isinstance(executor_contracts, Mapping):
+        raise ValueError("executor current contract authority is required")
+    current_by_master_root: dict[tuple[str, str], str] = {}
+    for (master, root), instrument in executor_contracts.items():
+        if not isinstance(master, str) or not isinstance(root, str) or not root.strip():
+            raise ValueError("executor current contract authority contains a malformed key")
+        canonical_root = root.strip().upper()
+        current_by_master_root[(normalize_account(master), canonical_root)] = _route_contract(
+            instrument, canonical_root, "executor current contract",
+        )
     covered: set[tuple[str, str]] = set()
 
     for seat in seats:
         root = seat.instrument_root
         matches = _matching_tabs(seat, tabs)
+        authority_key = (normalize_account(seat.master), root)
+        if authority_key not in current_by_master_root:
+            raise ValueError(
+                f"executor current contract authority is missing for master={seat.master} "
+                f"instrument={root}"
+            )
+        expected_contract = current_by_master_root[authority_key]
         seat_detail = (
             f"pfa_id={seat.pfa_id} follower={seat.follower} firm={seat.firm} "
             f"master={seat.master} instrument={root}"
@@ -635,19 +695,22 @@ def evaluate(
             if not follower_on:
                 critical.append(Finding("follower_off", seat_detail, "CRITICAL"))
 
-            # A sim master can trade different roots over time. Compare a copier
-            # tab only with the newest execution for this exact master/root; an
-            # unrelated later fill must not manufacture contract-month drift.
+            # The live order-path resolver is the sole forward authority.  A
+            # historical fill can explain a mismatch, but can neither certify a
+            # stale tab nor make a correctly rolled tab dirty.
             recent = recent_by_master_root.get((normalize_account(seat.master), root))
-            if recent and any(not _same_contract(tab.instrument, recent) for tab in matches):
-                # One master/root pair is expected to have one tab. If a malformed
-                # duplicate exists, do not claim drift when any matching tab agrees.
-                if not any(_same_contract(tab.instrument, recent) for tab in matches):
-                    warning.append(Finding(
-                        "contract_month_drift",
-                        f"{seat_detail} copier_instrument={matches[0].instrument} recent_instrument={recent}",
-                        "WARNING",
-                    ))
+            wrong_contracts = [
+                tab.instrument for tab in matches
+                if not _same_contract(tab.instrument, expected_contract)
+            ]
+            if wrong_contracts:
+                history = f" recent_instrument={recent}" if recent else ""
+                critical.append(Finding(
+                    "contract_month_drift",
+                    f"{seat_detail} copier_instrument={wrong_contracts[0]} "
+                    f"expected_instrument={expected_contract}{history}",
+                    "CRITICAL",
+                ))
 
         if (seat.firm.strip().lower(), root) in disallowed:
             critical.append(Finding("firm_disallowed", seat_detail, "CRITICAL"))
@@ -848,10 +911,11 @@ def _gate_evaluation(
     seats: Sequence[Seat],
     tabs: Sequence[CopierTab],
     policies: Sequence[FirmInstrumentPolicy],
+    executor_contract: str,
     follower: Optional[str] = None,
     firm: Optional[str] = None,
 ) -> Evaluation:
-    """Evaluate only C1/C2/C3 for a deploy target, never W1/W2/W3.
+    """Evaluate exact contract coverage plus C1/C2/C3 for a deploy target.
 
     The gate's whole purpose is to run BEFORE a money-path row is enabled, so it
     must not depend on an enabled `live_strategies` row existing. An explicit
@@ -863,6 +927,9 @@ def _gate_evaluation(
     """
     normalized = normalize_account(master)
     root = symbol_root_from_instrument_id(symbol)
+    expected_contract = _route_contract(
+        executor_contract, root, "executor current contract",
+    )
     matching = [
         tab for tab in tabs
         if normalize_account(tab.master) == normalized
@@ -873,6 +940,18 @@ def _gate_evaluation(
         critical.append(Finding(
             "no_copier_tab", f"master={master} instrument={root}", "CRITICAL"
         ))
+    else:
+        wrong_contracts = [
+            tab.instrument for tab in matching
+            if not _same_contract(tab.instrument, expected_contract)
+        ]
+        if wrong_contracts:
+            critical.append(Finding(
+                "contract_month_drift",
+                f"master={master} instrument={root} copier_instrument={wrong_contracts[0]} "
+                f"expected_instrument={expected_contract}",
+                "CRITICAL",
+            ))
     disallowed = {
         (item.firm.strip().lower(), item.symbol.strip().upper())
         for item in policies if item.state.strip().lower() == "disallowed"
@@ -918,13 +997,14 @@ def _gate_route_payload(
     symbol: str,
     follower: Optional[str],
     tabs: Sequence[CopierTab],
+    executor_contract: str,
 ) -> Optional[dict[str, object]]:
     """Return the one observed route evaluated by pre-deploy gate mode.
 
     The operator-activation CLI needs the exact current contract as part of its
-    durable result.  Keep that value sourced from the same parsed NinjaTrader
-    workspace used by the coverage gate instead of reimplementing XML parsing
-    in TypeScript.  Ambiguous normalized master matches fail closed.
+    durable result. Keep that value sourced from the executor's production
+    resolver; the parsed NinjaTrader workspace remains the observed side of the
+    exact comparison. Ambiguous normalized master matches fail closed.
     """
     root = symbol_root_from_instrument_id(symbol)
     matching = [
@@ -939,11 +1019,14 @@ def _gate_route_payload(
             f"ambiguous copier tabs for master={master} instrument={root}"
         )
     tab = matching[0]
-    canonical_contract = canonical_nt_contract(tab.instrument)
-    if not canonical_contract:
+    observed_contract = canonical_nt_contract(tab.instrument)
+    if not observed_contract:
         raise ValueError(
             f"copier tab has an invalid contract for master={master} instrument={root}"
         )
+    canonical_contract = _route_contract(
+        executor_contract, root, "executor current contract",
+    )
     follower_state: Optional[bool] = None
     if follower:
         follower_matches = [
@@ -987,16 +1070,22 @@ def main() -> int:
     if (args.check_follower or args.check_firm) and not args.check_seat:
         return _fatal("--check-follower/--check-firm require gate mode (--check-seat/--check-instrument)", args.json)
     try:
+        observed_at = datetime.now(timezone.utc)
         xml_text = args.xml_file.read_text(encoding="utf-8") if args.xml_file else fetch_xml(args.nt_host)
         tabs = parse_copier_tabs(xml_text)
         seats, policies, recent = load_db_state()
         if args.check_seat:
+            executor_contract = resolve_executor_contract(
+                args.check_instrument, ref_date=observed_at,
+            )
             evaluation = _gate_evaluation(
                 args.check_seat, args.check_instrument, seats, tabs, policies,
+                executor_contract,
                 follower=args.check_follower, firm=args.check_firm,
             )
             route = _gate_route_payload(
                 args.check_seat, args.check_instrument, args.check_follower, tabs,
+                executor_contract,
             )
             verdict = "mirrorable" if not evaluation.critical else "blocked"
             for finding in evaluation.critical:
@@ -1011,7 +1100,11 @@ def main() -> int:
                 payload.update({"verdict": verdict, "route": route})
                 print(json.dumps(payload, default=str, sort_keys=True))
             return 0 if not evaluation.critical else 1
-        evaluation = evaluate(seats, tabs, policies, recent, today=datetime.now(timezone.utc).date())
+        executor_contracts = resolve_executor_contracts(seats, ref_date=observed_at)
+        evaluation = evaluate(
+            seats, tabs, policies, recent, executor_contracts,
+            today=observed_at.date(),
+        )
     except Exception as exc:
         return _fatal(str(exc), args.json)
 
