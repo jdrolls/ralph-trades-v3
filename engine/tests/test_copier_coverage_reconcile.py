@@ -26,6 +26,7 @@ ExclusionEvidence = MODULE.ExclusionEvidence
 build_desired_state = MODULE.build_desired_state
 plan_copier_state = MODULE.plan_copier_state
 evaluate = MODULE.evaluate
+resolve_authoritative_contract = MODULE._resolve_authoritative_contract
 parse_copier_tabs = MODULE.parse_copier_tabs
 gate_evaluation = MODULE._gate_evaluation
 gate_route_payload = MODULE._gate_route_payload
@@ -171,6 +172,73 @@ def test_contract_month_drift_uses_canonical_nt_contracts(
     )
 
     assert ("contract_month_drift" in codes(result, "warning")) is expected_drift
+
+
+@pytest.mark.parametrize("root", ["M2K", "MNQ", "MYM"])
+def test_forward_authority_rolls_index_contracts_from_september_to_december(root: str) -> None:
+    instrument = f"{root}.v.0"
+    before_roll = resolve_authoritative_contract(
+        instrument, reference_date=datetime(2026, 9, 14, tzinfo=timezone.utc),
+    )
+    on_roll = resolve_authoritative_contract(
+        instrument, reference_date=datetime(2026, 9, 15, tzinfo=timezone.utc),
+    )
+    after_roll = resolve_authoritative_contract(
+        instrument, reference_date=datetime(2026, 9, 16, tzinfo=timezone.utc),
+    )
+
+    assert before_roll == f"{root} 09-26"
+    assert on_roll == f"{root} 12-26"
+    assert after_roll == f"{root} 12-26"
+
+
+@pytest.mark.parametrize("root", ["M2K", "MNQ", "MYM"])
+def test_full_reconcile_blocks_wrong_exact_forward_contract(root: str) -> None:
+    result = evaluate(
+        [seat(
+            master="SimCT-Tradeify-3",
+            instrument_id=f"{root}.v.0",
+            follower="TDFYSL50948981871",
+        )],
+        [tab(
+            master="SimCT-Tradeify-3",
+            instrument=f"{root} SEP26",
+            followers=(CopierFollower("TDFYSL50948981871", True),),
+        )],
+        [],
+        {},
+        authoritative_contracts={
+            ("simcttradeify3", root): f"{root} DEC26",
+        },
+    )
+
+    assert [(item.code, item.severity) for item in result.critical] == [
+        ("contract_month_drift", "CRITICAL"),
+    ]
+    assert result.warning == ()
+
+
+def test_full_reconcile_blocks_the_1966_stale_m2k_contract() -> None:
+    result = evaluate(
+        [seat(
+            master="SimCT-Tradeify-3",
+            instrument_id="M2K.v.0",
+            follower="TDFYSL50948981871",
+        )],
+        [tab(
+            master="SimCT-Tradeify-3",
+            instrument="M2K SEP26",
+            followers=(CopierFollower("TDFYSL50948981871", True),),
+        )],
+        [],
+        {("SimCT-Tradeify-3", "M2K"): "M2K SEP26"},
+        authoritative_contracts={
+            ("simcttradeify3", "M2K"): "M2K DEC26",
+        },
+    )
+
+    assert codes(result, "critical") == ["contract_month_drift"]
+    assert "contract_month_drift" not in codes(result, "warning")
 
 
 @pytest.mark.parametrize(
@@ -445,6 +513,7 @@ def test_gate_predeploy_blocks_when_follower_is_off_on_the_matching_tab() -> Non
         [tab(master="SimCT-Tradeify-1", instrument="MNQ SEP26",
              followers=(CopierFollower("TDFYSL50762429131", False),))],
         [], follower="TDFYSL50762429131", firm="tradeify",
+        reference_date=datetime(2026, 9, 14, tzinfo=timezone.utc),
     )
 
     assert codes(result, "critical") == ["follower_off"]
@@ -460,6 +529,55 @@ def test_gate_predeploy_blocks_on_firm_disallowed_symbol() -> None:
     )
 
     assert codes(result, "critical") == ["no_copier_tab", "firm_disallowed"]
+
+
+def test_gate_blocks_the_1966_stale_m2k_contract() -> None:
+    result = gate_evaluation(
+        "SimCT-Tradeify-3", "M2K", [],
+        [tab(
+            master="SimCT-Tradeify-3",
+            instrument="M2K SEP26",
+            followers=(CopierFollower("TDFYSL50948981871", True),),
+        )],
+        [], follower="TDFYSL50948981871", firm="tradeify",
+        reference_date=datetime(2026, 9, 16, tzinfo=timezone.utc),
+    )
+
+    assert codes(result, "critical") == ["contract_month_drift"]
+
+
+def test_gate_accepts_correct_december_contract_immediately_after_roll() -> None:
+    result = gate_evaluation(
+        "SimCT-Tradeify-3", "M2K", [],
+        [tab(
+            master="SimCT-Tradeify-3",
+            instrument="M2K DEC26",
+            followers=(CopierFollower("TDFYSL50948981871", True),),
+        )],
+        [], follower="TDFYSL50948981871", firm="tradeify",
+        reference_date=datetime(2026, 9, 16, tzinfo=timezone.utc),
+    )
+
+    assert result.critical == ()
+
+
+def test_gate_fails_closed_when_forward_contract_authority_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken_resolver(*_args: object, **_kwargs: object) -> str:
+        raise OSError("resolver unavailable")
+
+    monkeypatch.setattr(MODULE, "_executor_contract_resolver", broken_resolver)
+    with pytest.raises(RuntimeError, match="authoritative current contract resolution failed"):
+        gate_evaluation(
+            "SimCT-Tradeify-3", "M2K", [],
+            [tab(
+                master="SimCT-Tradeify-3",
+                instrument="M2K DEC26",
+                followers=(CopierFollower("TDFYSL50948981871", True),),
+            )],
+            [], follower="TDFYSL50948981871", firm="tradeify",
+        )
 
 
 def test_gate_fails_closed_when_it_could_only_evaluate_tab_existence() -> None:
@@ -478,6 +596,7 @@ def test_gate_passes_a_healthy_binding_across_the_apex_name_quirk() -> None:
         [tab(master="SimCT-Apex3", instrument="NQ SEP26",
              followers=(CopierFollower("APEX2573690000060", True),))],
         [], follower="APEX2573690000060", firm="apex",
+        reference_date=datetime(2026, 9, 14, tzinfo=timezone.utc),
     )
 
     assert result.critical == ()
@@ -519,7 +638,7 @@ def test_gate_derives_follower_and_firm_from_an_already_enabled_seat() -> None:
         "SimCT-Tradeify-2", "GC",
         [seat(follower="TDFYSL50762429131")],
         [tab(followers=(CopierFollower("TDFYSL50762429131", True),))],
-        [],
+        [], reference_date=datetime(2026, 7, 20, tzinfo=timezone.utc),
     )
 
     assert result.critical == ()

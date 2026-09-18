@@ -16,159 +16,16 @@ Key difference from Tradovate:
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
 from typing import Callable, Literal, Optional
 
 from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
+from src.crosstrade.contract_resolver import (
+    _get_front_month_mmyy,
+    _instrument_for_nt,
+    _third_friday,
+)
 
 log = logging.getLogger(__name__)
-
-# NinjaTrader front-month resolution: month code to 2-digit month
-_MONTH_CODES = {
-    "F": "01", "G": "02", "H": "03", "J": "04", "K": "05", "M": "06",
-    "N": "07", "Q": "08", "U": "09", "V": "10", "X": "11", "Z": "12",
-}
-
-# Futures expiry cycles per instrument family
-_QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
-# Equity-index futures expire on the third Friday; roll Tuesday of expiry week (#1454).
-_INDEX_THIRD_FRIDAY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD"}
-_BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Dec (see _BIMONTHLY_MONTHS)
-_SILVER = {"SI", "SIL"}             # Silver: Mar/May/Jul/Sep/Dec (H/K/N/U/Z)
-_COPPER = {"HG", "MHG"}             # Copper: Mar/May/Jul/Sep/Dec (H/K/N/U/Z) — same metals cycle as silver
-_SOYBEANS = {"ZS"}                  # Soybeans: Jan/Mar/May/Jul/Aug/Sep/Nov (F/H/K/N/Q/U/X)
-_PLATINUM_CYCLE = {"PL"}            # Platinum (NYMEX): Jan/Apr/Jul/Oct (F/J/N/V); monthly-style roll
-# Treasury futures are physically delivered; roll before First Position Day rather
-# than retaining the delivery-month contract through index-futures expiry.
-_TREASURY_CYCLE = {"ZN", "ZB", "ZF", "ZT", "UB"}
-# All others are monthly (CL, MCL, NG, etc.)
-
-_QUARTERLY_MONTHS = {3, 6, 9, 12}
-# Gold: CME lists Feb/Apr/Jun/Aug/Oct/Dec, but October is NOT carried by our
-# NinjaTrader/data setup — a probe on 2026-08-05 had NT reject both
-# "GC 10-26" and "MGC 10-26" with "Instrument not found" while 08-26, 12-26 and
-# 02-27 all placed successfully (issue #1451). October gold is the thinnest of
-# the six listed months and liquidity rolls Aug -> Dec, so excluding it here
-# matches both the broker and where the volume actually is.
-_BIMONTHLY_MONTHS = {2, 4, 6, 8, 12}
-_SILVER_MONTHS = {3, 5, 7, 9, 12}
-_COPPER_MONTHS = {3, 5, 7, 9, 12}
-_SOYBEAN_MONTHS = (1, 3, 5, 7, 8, 9, 11)
-_PLATINUM_MONTHS = {1, 4, 7, 10}
-_TREASURY_MONTHS = {3, 6, 9, 12}
-
-# Per-instrument early-roll offsets (days before standard expiry).
-# Prop firms may flag near-expiry contracts as "Liquidation only" before
-# the natural expiry (e.g., Apex rejects CL MAY from ~Apr 18). Setting
-# N here rolls the contract N days earlier than the standard rule.
-_MONTHLY_EARLY_ROLL_DAYS = {
-    "CL": 7,
-    "MCL": 7,
-}
-
-
-def _third_friday(year: int, month: int) -> date:
-    """Return the third Friday of *month*."""
-    first = date(year, month, 1)
-    return first + timedelta(days=(4 - first.weekday()) % 7 + 14)
-
-
-def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None) -> str:
-    """Get NinjaTrader-style 'MM-YY' for the front-month contract.
-
-    NinjaTrader instrument format: 'ES 06-26' (base + space + MM-YY).
-
-    Roll conventions differ by settlement type:
-    - Physically-delivered commodities (metals, energy) roll before the delivery
-      month because first notice day is the last business day of the prior month.
-    - Equity-index futures roll on Tuesday of expiry week, three calendar days
-      before their third-Friday expiry.
-    - Other quarterly futures retain the historical after-the-14th convention.
-    """
-    if ref_date is None:
-        ref_date = datetime.utcnow()
-
-    # The annotation says datetime, but a plain ``date`` has always worked here
-    # because only .month/.day/.year were read. Keep that tolerance: this helper
-    # is on the flatten path, where an AttributeError must never escape.
-    ref_day = ref_date.date() if isinstance(ref_date, datetime) else ref_date
-
-    month = ref_date.month
-    day = ref_date.day
-    year = ref_date.year % 100  # 2-digit year
-
-    # Determine valid expiry months for this instrument
-    if base_symbol in _QUARTERLY:
-        valid_months = sorted(_QUARTERLY_MONTHS)
-    elif base_symbol in _BIMONTHLY:
-        valid_months = sorted(_BIMONTHLY_MONTHS)
-    elif base_symbol in _SILVER:
-        valid_months = sorted(_SILVER_MONTHS)
-    elif base_symbol in _COPPER:
-        valid_months = sorted(_COPPER_MONTHS)
-    elif base_symbol in _SOYBEANS:
-        # ZS is physically delivered, so retain the monthly-style pre-delivery
-        # roll below while constraining the contract grid to listed months.
-        valid_months = _SOYBEAN_MONTHS
-    elif base_symbol in _PLATINUM_CYCLE:
-        # NYMEX PL trades Jan/Apr/Jul/Oct but expires last business day of
-        # month BEFORE delivery — same roll convention as monthly-cycle
-        # contracts. Keep is_monthly=True below so the 25th-of-prior-month
-        # roll math applies; only the valid-months grid changes.
-        valid_months = sorted(_PLATINUM_MONTHS)
-    elif base_symbol in _TREASURY_CYCLE:
-        # CME Treasury contracts are physically delivered. First Position Day
-        # precedes the delivery month, so retain the prior-month roll rule.
-        valid_months = sorted(_TREASURY_MONTHS)
-    else:
-        valid_months = list(range(1, 13))
-
-    is_monthly = base_symbol not in _QUARTERLY
-
-    # Find the first contract that hasn't expired yet
-    roll_day = 25 - _MONTHLY_EARLY_ROLL_DAYS.get(base_symbol, 0)
-    for vm in valid_months:
-        if is_monthly:
-            # Physical delivery requires rolling before first notice day in the prior month.
-            # E.g., NG April delivery expires ~March 25-28 (or earlier per early-roll).
-            if vm == 1:
-                # January delivery expires ~Dec 25 of prior year
-                expired = month >= 1  # If we're in Jan+, Dec 25 has passed
-            else:
-                exp_month = vm - 1
-                expired = month > exp_month or (month == exp_month and day > roll_day)
-        else:
-            if base_symbol in _INDEX_THIRD_FRIDAY:
-                expired = ref_day >= _third_friday(ref_date.year, vm) - timedelta(days=3)
-            else:
-                # Preserve the historical rule for non-index quarterly futures.
-                expired = month > vm or (month == vm and day > 14)
-
-        if not expired:
-            return f"{vm:02d}-{year:02d}"
-
-    # All this year's contracts expired — wrap to first month of next year
-    return f"{valid_months[0]:02d}-{(year + 1) % 100:02d}"
-
-
-def _instrument_for_nt(instrument_id: str, ref_date: Optional[datetime] = None) -> str:
-    """Resolve a Ralph instrument ID to the NinjaTrader contract string.
-
-    Ralph: 'ES.v.0' -> NinjaTrader: 'ES 09-26'
-
-    This module-level production helper is intentionally shared by execution
-    callers and operational preflights, so a monitor cannot independently
-    reimplement (and accidentally disagree with) front-month selection.
-
-    Deliberately does NOT validate its input. `flatten_position()` resolves
-    through this helper, and that is an emergency path — a malformed ID must
-    degrade to a broker rejection the caller can handle, never to an exception
-    raised out of a flatten. Callers that want strictness validate up front;
-    `contract_preflight.py` does exactly that.
-    """
-    base = instrument_id.removesuffix(".v.0")
-    return f"{base} {_get_front_month_mmyy(base, ref_date=ref_date)}"
-
 
 @dataclass
 class OrderResult:
