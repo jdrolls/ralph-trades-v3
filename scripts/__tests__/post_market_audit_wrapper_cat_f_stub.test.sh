@@ -29,9 +29,9 @@ exit "${STUB_AUDIT_RC:-0}"
 EOF
     chmod +x "$T/repo/scripts/run_full_post_market_audit.sh"
 
-    cat > "$T/repo/scripts/log_audit_run.sh" <<'EOF'
+cat > "$T/repo/scripts/log_audit_run.sh" <<'EOF'
 #!/usr/bin/env bash
-exit 0
+exit "${STUB_LOG_RC:-0}"
 EOF
     chmod +x "$T/repo/scripts/log_audit_run.sh"
 }
@@ -128,6 +128,33 @@ out="$(STUB_ARTIFACT="$artifact" run_wrapper 2>&1)"; rc=$?
 [[ "$rc" == "0" && "$out" == *"AUDIT_VERDICT: result=PARTIAL cat_f=0"* ]] \
   && ok "W8 combined live-bar and Unknown/Discarded markers cannot report PASS" \
   || bad "W8 expected PARTIAL for combined producer degradation, got rc=$rc out=[$out]"
+cleanup
+
+# W9: a verdict file alone is not a terminal consumer receipt. If the JSONL
+# append fails, leave the state non-terminal so ExecStopPost can repair it.
+make_sandbox
+mkdir -p "$T/repo/engine/state"
+printf 'audit_date=2026-07-24\nstarted_at=2026-07-24T21:05:00Z\nterminal=0\n' \
+  > "$T/repo/engine/state/post-market-audit-service.state"
+rc=0
+out="$(STUB_ARTIFACT='AUDIT_CAT_F_COUNT=0' STUB_LOG_RC=9 \
+  RALPH_POST_MARKET_AUDIT_STARTED_AT=2026-07-24T21:05:00Z run_wrapper 2>&1)" || rc=$?
+[[ "$rc" == "1" && "$out" == *"JSONL append FAILED"* ]] \
+  && grep -qxF 'terminal=0' "$T/repo/engine/state/post-market-audit-service.state" \
+  && ok "W9 JSONL failure never marks the producer terminal" \
+  || bad "W9 JSONL failure was mistaken for a terminal receipt: rc=$rc out=[$out]"
+cleanup
+
+# W10: after a durable JSONL append, the atomic state marker carries the exact
+# invocation timestamp used by ExecStopPost deduplication.
+make_sandbox
+out="$(STUB_ARTIFACT='AUDIT_CAT_F_COUNT=0' \
+  RALPH_POST_MARKET_AUDIT_STARTED_AT=2026-07-24T21:05:00Z run_wrapper 2>&1)"; rc=$?
+[[ "$rc" == "0" ]] \
+  && grep -qxF 'started_at=2026-07-24T21:05:00Z' "$T/repo/engine/state/post-market-audit-service.state" \
+  && grep -qxF 'terminal=1' "$T/repo/engine/state/post-market-audit-service.state" \
+  && ok "W10 durable JSONL append advances the atomic terminal marker" \
+  || bad "W10 terminal marker missing after durable receipt: rc=$rc out=[$out]"
 cleanup
 
 echo "=================================================================="

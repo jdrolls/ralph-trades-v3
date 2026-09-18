@@ -8,8 +8,25 @@ Type=oneshot
 WorkingDirectory=%h/live/ralph-trades-v3
 EnvironmentFile=-%h/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash %h/live/ralph-trades-v3/scripts/post-market-audit-standalone.sh
-# Intrinsic audit runtime ~18-25 min; generous cap surfaces a hung DB read as a
-# systemd timeout instead of a silently consumed slot.
+# ExecStopPost receives SERVICE_RESULT/EXIT_CODE/EXIT_STATUS from systemd. It is
+# outside the timed-out cgroup's main process path, so it can always emit the
+# explicit terminal error receipt that the consumer requires.
+ExecStopPost=/bin/bash %h/live/ralph-trades-v3/scripts/post-market-audit-service-result.sh
+# The 45-minute cap remains a final wedge guard; the #1969 source reuse keeps
+# healthy full-population runs comfortably inside it.
 TimeoutStartSec=2700
+# Protect the co-located real-money executor even if a future strategy or pandas
+# regression defeats the in-process bounds. Memory pressure throttles at 6 GiB
+# and is killed at 8 GiB (the host has 22 GiB); low CPU/IO scheduling priority
+# ensures live order/risk services win contention.
+MemoryHigh=6G
+MemoryMax=8G
+MemorySwapMax=0
+CPUWeight=10
+CPUQuota=200%
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStopSec=30
 # NO [Install] section — driven exclusively by the timer (enable the TIMER, not
 # the service). Manual one-off: systemctl --user start ralph-post-market-audit.service

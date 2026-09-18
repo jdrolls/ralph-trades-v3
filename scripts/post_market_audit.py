@@ -9,7 +9,7 @@ Usage:
 
 Default mode: log-based classification using executor logs + DB (~5 seconds).
 --run-backtests: also generates backtest signals for each strategy to enable
-    full A/B/C/D/E/F/G/H divergence classification (slow, ~3-5 minutes).
+    full A/B/C/D/E/F/G/H divergence classification (bounded scheduled job).
 
 Output: Structured report on stdout, categorizing each strategy's divergence.
 """
@@ -542,6 +542,33 @@ def _combine_cache_daily(cache: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFra
     return pd.concat([cache, tail]).sort_index()
 
 
+def _session_reconciliation_frame(
+    frame: pd.DataFrame,
+    session_start_utc: datetime,
+    session_end_utc: datetime,
+) -> pd.DataFrame:
+    """Return only bars that can participate in the target-session proof.
+
+    The stitched cache intentionally carries months of historical context for
+    strategy signal generation. Daily and exact-live sources carry only the
+    target session. Reconciling the whole cache against those session-scoped
+    sources manufactures hundreds of thousands of ``missing_sources`` receipts
+    per strategy. At the current enabled population that expanded the audit to
+    roughly 16 GB and prevented it completing.
+
+    Keep the full frame for the later backtest, but constrain the three-source
+    equality proof to the exact session all three sources are able to describe.
+    """
+    if frame.empty:
+        return frame
+    start = pd.Timestamp(session_start_utc)
+    end = pd.Timestamp(session_end_utc)
+    if frame.index.tz is None:
+        start = start.tz_localize(None)
+        end = end.tz_localize(None)
+    return frame[(frame.index >= start) & (frame.index < end)]
+
+
 def _mark_live_bar_source_degraded(metadata: dict, source_error: str) -> str:
     """Retain a single-line live-bar source failure beyond category selection."""
     safe_error = _sanitize_line_text(source_error)
@@ -620,6 +647,9 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
             timeframe="1m",
             session=session,
         )
+        session_start_utc, session_end_utc = _session_bounds_utc(
+            target_date, session
+        )
         evidence = select_exact_live_bars(
             request,
             lambda query: read_exact_live_bars(db, query),
@@ -655,8 +685,18 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
                 _format_reader_error("exact live-bar reader failed", evidence.detail),
             )
             return None, metadata, source_error
-        cache_bars = _frame_to_audit_bars(cache, source="cache")
-        daily_bars = _frame_to_audit_bars(daily, source="daily")
+        # Reconcile only the target-session slice. Historical cache rows remain
+        # available below as signal-generation context, but are outside the
+        # daily/live evidence contract and must not become missing-source receipt
+        # objects (#1969).
+        cache_session = _session_reconciliation_frame(
+            cache, session_start_utc, session_end_utc
+        )
+        daily_session = _session_reconciliation_frame(
+            daily, session_start_utc, session_end_utc
+        )
+        cache_bars = _frame_to_audit_bars(cache_session, source="cache")
+        daily_bars = _frame_to_audit_bars(daily_session, source="daily")
         live_bars = [row.bar for row in evidence.bars]
         reconciliation = reconcile_cache_daily_live(cache_bars, daily_bars, live_bars)
         metadata["reconciliation"] = _source_receipt_metadata(reconciliation)
@@ -667,7 +707,7 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
             )
             return None, metadata, source_error
 
-        if not daily.empty:
+        if not daily_session.empty:
             # Daily/cache retains precedence, but a failed live attestation is
             # still material audit evidence. Keep the valid legacy frame while
             # making the overall verdict PARTIAL rather than silently passing.
@@ -7571,7 +7611,7 @@ def main() -> int:
                         help="Audit date YYYY-MM-DD (default: today)")
     parser.add_argument("--run-backtests", action="store_true",
                         help="Run backtest signal generation per strategy for full A/B/C/D/E/F/G/H "
-                             "classification. Slow (~3-5 min). Default: log-based classification only.")
+                             "classification. Default: log-based classification only.")
     parser.add_argument("--nt-csv", type=str, default=None,
                         help="Path to a NinjaTrader Grid CSV export. Default: auto-discover newest in ~/live/ninjatrader/backtests/.")
     parser.add_argument("--skip-nt-csv", action="store_true",
@@ -7812,7 +7852,8 @@ def main() -> int:
 
     if args.run_backtests:
         print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
-        print(f"   (this may take 3-5 minutes — use without --run-backtests for fast mode)")
+        print("   (source reconciliation is reused per instrument/session; use without "
+              "--run-backtests for fast mode)")
 
     print(f"\nSESSION SUMMARY")
     print(f"  Enabled strategies: {len(strats)}")
@@ -7858,7 +7899,25 @@ def main() -> int:
     print(f"\nDIVERGENCE CLASSIFICATION")
 
     categories = defaultdict(list)
-    for s in strats:
+    # Strategies sharing the exact instrument/session consume the same immutable
+    # raw-source snapshot. Sort by that key and retain only the current group so
+    # the expensive parquet/live reconciliation runs once per source without an
+    # unbounded all-instrument dataframe cache. The report already sorts rows by
+    # strategy id, so processing order is not an external contract.
+    def _source_cache_key(strategy):
+        return (
+            str(strategy[2]),
+            str(strategy[8] or ""),
+            str(strategy[9] or ""),
+            str(strategy[10] or ""),
+        )
+
+    source_as_of_utc = datetime.now(timezone.utc)
+    cached_source_key = None
+    cached_source_value = None
+    source_cache_hits = 0
+    source_cache_misses = 0
+    for s in sorted(strats, key=_source_cache_key):
         sid, stype, instr = s[0], s[1], s[2]
         params = json.loads(s[3])
         account = s[4]
@@ -7870,34 +7929,42 @@ def main() -> int:
         source_error = None
         if args.run_backtests:
             # Full mode: reconcile raw sources before any resample or strategy code.
-            source_db = None
-            try:
-                source_db = SyncSessionLocal()
-                raw_frame, source_metadata, source_error = prepare_audit_bar_source(
-                    source_db, s, target_date
-                )
-            except Exception as exc:  # defensive: source reader failures must stay degraded
-                raw_frame = None
-                source_error = _format_reader_error("audit raw-source setup failed", exc)
-                source_metadata = {"selected_source": None, "reader_error": source_error}
-                # The normal preparation path records this itself. Keep the
-                # outer defensive boundary fail-closed too: if setup aborted
-                # before it could return metadata and no daily parquet exists,
-                # the exact live fallback was unavailable for this strategy.
+            source_key = _source_cache_key(s)
+            if source_key == cached_source_key and cached_source_value is not None:
+                raw_frame, source_metadata, source_error = cached_source_value
+                source_cache_hits += 1
+            else:
+                source_cache_misses += 1
+                source_db = None
                 try:
-                    _, daily_path = _audit_parquet_paths(instr.split(".")[0], target_date)
-                except ValueError:
-                    source_error = _mark_live_bar_source_degraded(
-                        source_metadata, source_error
+                    source_db = SyncSessionLocal()
+                    raw_frame, source_metadata, source_error = prepare_audit_bar_source(
+                        source_db, s, target_date, as_of_utc=source_as_of_utc
                     )
-                else:
-                    if not os.path.exists(daily_path):
+                except Exception as exc:  # defensive: source reader failures must stay degraded
+                    raw_frame = None
+                    source_error = _format_reader_error("audit raw-source setup failed", exc)
+                    source_metadata = {"selected_source": None, "reader_error": source_error}
+                    # The normal preparation path records this itself. Keep the
+                    # outer defensive boundary fail-closed too: if setup aborted
+                    # before it could return metadata and no daily parquet exists,
+                    # the exact live fallback was unavailable for this strategy.
+                    try:
+                        _, daily_path = _audit_parquet_paths(instr.split(".")[0], target_date)
+                    except ValueError:
                         source_error = _mark_live_bar_source_degraded(
                             source_metadata, source_error
                         )
-            finally:
-                if source_db is not None:
-                    source_db.close()
+                    else:
+                        if not os.path.exists(daily_path):
+                            source_error = _mark_live_bar_source_degraded(
+                                source_metadata, source_error
+                            )
+                finally:
+                    if source_db is not None:
+                        source_db.close()
+                cached_source_key = source_key
+                cached_source_value = (raw_frame, source_metadata, source_error)
             if source_error:
                 entries, error = None, f"BT_DATA_DEGRADED: {source_error}"
             else:
@@ -8111,6 +8178,13 @@ def main() -> int:
                 else None
             ),
         })
+
+    if args.run_backtests:
+        print(
+            "AUDIT_SOURCE_CACHE "
+            f"unique={source_cache_misses} hits={source_cache_hits} "
+            f"strategies={len(strats)}"
+        )
 
     sid_to_strat_for_copy = {int(s[0]): s for s in strats}
     for f in copy_trade_records:
