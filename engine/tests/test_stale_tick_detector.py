@@ -422,6 +422,36 @@ def test_mode_window_is_matched_per_contract_not_per_root():
     assert findings[0].mode == FREEZE_MODE_FROZEN
 
 
+def test_finding_carries_matching_heartbeat_source_without_changing_detection():
+    """#1977: the alert names the source already carried by the heartbeat.
+
+    Provenance is diagnostic only. Adding it must not suppress, create, or
+    redirect a finding, including when multiple contracts share a root.
+    """
+    stale_window = replace(
+        _window(advance_s=0.0, ticks=0, lag_s=420.0),
+        source="nt_marketdata",
+        provider="IBKR",
+    )
+    findings = detect_stale_ticks(
+        now_utc=NOW,
+        ibkr_last_bar_utc={"QM.v.0|QM 10-26": _ago(5)},
+        nt_last_tick_utc={"QM OCT26": _ago(420), "QM DEC26": _ago(2)},
+        nt_stale_threshold_s=NT_THRESH,
+        ibkr_fresh_max_age_s=IBKR_FRESH,
+        instrument_nt_contracts={"QM.v.0|QM 10-26": "QM OCT26"},
+        nt_heartbeat_windows={
+            "QM OCT26": stale_window,
+            "QM DEC26": replace(_window(lag_s=2.0), provider="Rithmic"),
+        },
+    )
+
+    assert len(findings) == 1
+    assert findings[0].nt_contract == "QM 10-26"
+    assert findings[0].source == "nt_marketdata"
+    assert findings[0].provider == "IBKR"
+
+
 def test_mode_intermittent_for_a_thin_but_live_contract():
     # UB SEP26, 2026-07-22 13:40Z: 2,676 prints in the 10-minute window (268/min)
     # and the clock advancing 1:1, but one gap between prints touched 60.1s. The

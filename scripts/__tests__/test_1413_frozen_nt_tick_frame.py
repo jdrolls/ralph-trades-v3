@@ -179,3 +179,29 @@ def test_frozen_tick_findings_never_leak_category_f():
 
     assert findings
     assert not any(finding["kind"].startswith("F_") for finding in findings)
+
+
+def test_frozen_tick_finding_attributes_source_without_weakening_detection():
+    """#1977: audit evidence says which NT feed froze and still stays H-class."""
+    heartbeats = [{
+        "instrument": "QM OCT26",
+        "last_tick_utc": datetime(2026, 9, 18, 13, 45),
+        "received_at": datetime(2026, 9, 18, 13, 50),
+        "source": "nt_marketdata",
+        "provider": "IBKR",
+        "quote_snapshot_ok": True,
+    }]
+    fills = _fills(
+        "QM OCT26",
+        times=[datetime(2026, 9, 18, 13, 51)],
+    )
+
+    assessment = assess_frozen_tick_frames(fills, heartbeats)
+    finding = build_frozen_tick_findings(assessment)[0]
+    frozen_fill = assessment["cohorts"][0]["frozen_fills"][0]
+
+    assert finding["kind"] == "H_FROZEN_TICK_FRAME"
+    assert finding["providers"] == ["IBKR"]
+    assert finding["sources"] == ["nt_marketdata"]
+    assert "source=nt_marketdata provider=IBKR" in finding["detail"]
+    assert frozen_fill["quote_snapshot_ok"] is True
