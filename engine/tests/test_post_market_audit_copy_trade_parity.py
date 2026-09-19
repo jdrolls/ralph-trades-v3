@@ -72,6 +72,31 @@ def _fill(
     }
 
 
+def _mirror_rejection(
+    nt_time: datetime,
+    *,
+    account: str = MIRROR,
+    instrument: str = "SI JUL26",
+    order_name: str = " Copied",
+    order_type: str = "Market",
+    order_action: str = "Buy",
+    quantity: float = 1,
+):
+    return {
+        "event_id": 9001,
+        "order_id": "copied-entry-1",
+        "account": account,
+        "instrument": instrument,
+        "order_name": order_name,
+        "order_type": order_type,
+        "order_action": order_action,
+        "order_state": "Rejected",
+        "quantity": quantity,
+        "nt_time": nt_time,
+        "native_reason": "Access is denied",
+    }
+
+
 def test_reconstruct_copy_trade_mirror_pnl_si_roundtrips():
     audit = load_post_market_audit_module()
     result = audit.reconstruct_copy_trade_mirror_pnl(
@@ -888,6 +913,15 @@ def test_loader_sql_includes_linked_source_partial_fills():
     assert "matched_position_id IS NOT NULL" in source
 
 
+def test_loader_sql_includes_persisted_copied_order_rejections():
+    audit = load_post_market_audit_module()
+    source = inspect.getsource(audit.load_copy_trade_parity_records)
+
+    assert "FROM nt_order_events" in source
+    assert "LOWER(BTRIM(order_state)) IN ('reject', 'rejected')" in source
+    assert "= 'copied'" in source
+
+
 def test_mirror_entry_tie_break_is_deterministic_when_fills_are_equally_close():
     audit = load_post_market_audit_module()
     positions = [
@@ -1073,6 +1107,192 @@ def test_fully_dark_mirror_downgrades_clean_parity_gap_to_visible_data_degraded(
     assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
     assert "[MIRROR TELEMETRY ABSENT]" in records[0]["degraded_reason"]
     assert MIRROR in records[0]["degraded_reason"]
+
+
+def test_fully_dark_mirror_with_persisted_entry_rejection_is_actionable():
+    audit = load_post_market_audit_module()
+    position = _position(8807, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    rejection = _mirror_rejection(_utc(2026, 7, 10, 14, 0, 1))
+
+    records = audit.build_copy_trade_parity_records(
+        [position], [], source_fills, [rejection]
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    assert records[0]["mirror_rejection_count"] == 1
+    assert records[0]["positions"][0]["confirmed_mirror_rejection"] is True
+    assert records[0]["positions"][0]["mirror_rejections"] == [rejection]
+    assert "degraded_reason" not in records[0]
+
+
+def test_protective_leg_rejection_does_not_explain_missing_entry_fill():
+    audit = load_post_market_audit_module()
+    position = _position(8808, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    protective_rejection = _mirror_rejection(
+        _utc(2026, 7, 10, 14, 0, 1), order_type="StopMarket", order_action="Sell"
+    )
+
+    records = audit.build_copy_trade_parity_records(
+        [position], [], source_fills, [protective_rejection]
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["mirror_rejection_count"] == 0
+
+
+def test_stale_entry_rejection_does_not_explain_later_dark_session():
+    audit = load_post_market_audit_module()
+    position = _position(8809, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    stale_rejection = _mirror_rejection(_utc(2026, 7, 10, 13, 54, 59))
+
+    records = audit.build_copy_trade_parity_records(
+        [position], [], source_fills, [stale_rejection]
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["mirror_rejection_count"] == 0
+
+
+def test_wrong_side_entry_rejection_does_not_explain_dark_mirror():
+    audit = load_post_market_audit_module()
+    position = _position(8814, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [position], [], source_fills,
+        [_mirror_rejection(_utc(2026, 7, 10, 14, 0, 1), order_action="Sell")],
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["mirror_rejection_count"] == 0
+
+
+def test_entry_rejection_does_not_turn_complete_mirror_fills_into_finding():
+    audit = load_post_market_audit_module()
+    position = _position(8810, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0, 1)),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1, 1)),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [position], mirror_fills, source_fills,
+        [_mirror_rejection(_utc(2026, 7, 10, 14, 0, 2))],
+    )
+
+    assert records == []
+
+
+def test_entry_rejection_is_consumed_once_across_adjacent_positions():
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8811, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 0, 20), -50.0),
+        _position(8812, _utc(2026, 7, 10, 14, 0, 30), _utc(2026, 7, 10, 14, 1), -50.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order", matched_position_id=8811),
+        _fill("Short", 61.990, _utc(2026, 7, 10, 14, 0, 20), account=SOURCE, classification="matched_position_exit", matched_position_id=8811),
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0, 30), account=SOURCE, classification="matched_order", matched_position_id=8812),
+        _fill("Short", 61.990, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit", matched_position_id=8812),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        positions, [], source_fills,
+        [_mirror_rejection(_utc(2026, 7, 10, 14, 0, 1))],
+    )
+
+    assert len(records) == 1
+    assert records[0]["mirror_rejection_count"] == 1
+    assert [p["confirmed_mirror_rejection"] for p in records[0]["positions"]] == [True, False]
+
+
+def test_zero_quantity_rejections_are_still_consumed_one_per_position():
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8815, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 0, 20), -50.0),
+        _position(8816, _utc(2026, 7, 10, 14, 0, 30), _utc(2026, 7, 10, 14, 1), -50.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order", matched_position_id=8815),
+        _fill("Short", 61.990, _utc(2026, 7, 10, 14, 0, 20), account=SOURCE, classification="matched_position_exit", matched_position_id=8815),
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0, 30), account=SOURCE, classification="matched_order", matched_position_id=8816),
+        _fill("Short", 61.990, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit", matched_position_id=8816),
+    ]
+    rejections = [
+        {**_mirror_rejection(_utc(2026, 7, 10, 14, 0, 1), quantity=0), "order_id": "reject-1"},
+        {**_mirror_rejection(_utc(2026, 7, 10, 14, 0, 31), quantity=0), "order_id": "reject-2"},
+    ]
+
+    records = audit.build_copy_trade_parity_records(positions, [], source_fills, rejections)
+
+    assert len(records) == 1
+    assert records[0]["mirror_rejection_count"] == 2
+    assert [p["mirror_rejections"][0]["order_id"] for p in records[0]["positions"]] == [
+        "reject-1", "reject-2",
+    ]
+
+
+def test_noncanonical_copied_substring_does_not_count_as_entry_rejection():
+    audit = load_post_market_audit_module()
+    position = _position(8817, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), 100.0)
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [position], [], source_fills,
+        [_mirror_rejection(_utc(2026, 7, 10, 14, 0, 1), order_name="NotCopied")],
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["mirror_rejection_count"] == 0
+
+
+def test_terminal_mirror_account_remains_data_quality_even_with_rejection():
+    audit = load_post_market_audit_module()
+    position = {
+        **_position(8813, _utc(2026, 7, 10, 14, 0), _utc(2026, 7, 10, 14, 1), -50.0),
+        "mirror_account_status": "closed",
+        "mirror_account_blown_date": date(2026, 7, 10),
+    }
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 10, 14, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 61.990, _utc(2026, 7, 10, 14, 1), account=SOURCE, classification="matched_position_exit"),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [position], [], source_fills,
+        [_mirror_rejection(_utc(2026, 7, 10, 14, 0, 1))],
+    )
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["degraded_cause"] == "mirror_account_terminal"
 
 
 def test_mirror_telemetry_on_another_root_keeps_position_gap_actionable_f():

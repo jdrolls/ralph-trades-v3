@@ -334,6 +334,7 @@ COPY_TRADE_POINT_VALUE_BY_ROOT = {
     "M6A": 10000.0,
     "6C": 100000.0,
     "6J": 12500000.0,
+    "6S": 125000.0,
     # Agriculture — #1362: ZC/ZS added to apex's INSTRUMENT_CONFIG (were missing there
     # entirely, causing every ZC/ZS winner to permanently error-defer); mirrored here
     # per the same #1191 parity contract this map documents above.
@@ -4504,6 +4505,7 @@ def build_copy_trade_parity_records(
     source_positions: list[dict],
     mirror_fills: list[dict],
     source_fills: list[dict] | None = None,
+    mirror_rejections: list[dict] | None = None,
     *,
     window_padding_secs: int = COPY_TRADE_WINDOW_PADDING_SECS,
     extended_window_padding_secs: int = COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS,
@@ -4516,8 +4518,10 @@ def build_copy_trade_parity_records(
     ``classification='mirror'``. Returns actionable ``F_*`` records, honest
     ``G_DATA_QUALITY_DEGRADED`` records when a mirror account is completely dark
     for the session (visible "can't attest", not a silent pass), and
-    benign-but-visible ``B_COPY_TRADE_VARIANCE`` context records. No DB writes;
-    this is pure audit logic.
+    benign-but-visible ``B_COPY_TRADE_VARIANCE`` context records. Persisted
+    copied-order rejections are positive runtime telemetry: they keep a missing
+    mirror fill actionable instead of misclassifying it as an unverifiable dark
+    follower. No DB writes; this is pure audit logic.
     """
     mirror_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
     for idx, fill in enumerate(mirror_fills or []):
@@ -4533,6 +4537,17 @@ def build_copy_trade_parity_records(
     mirror_accounts_with_telemetry = {
         account for account, _root in mirror_by_account_root
     }
+
+    rejection_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
+    for idx, event in enumerate(mirror_rejections or []):
+        if str(event.get("order_state") or "").strip().lower() not in {"reject", "rejected"}:
+            continue
+        if str(event.get("order_name") or "").strip().lower() != "copied":
+            continue
+        account = event.get("account")
+        root = _copy_trade_instrument_root(event.get("instrument"))
+        if account and root:
+            rejection_by_account_root[(account, root)].append((idx, event))
 
     source_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
     for idx, fill in enumerate(source_fills or []):
@@ -4908,10 +4923,13 @@ def build_copy_trade_parity_records(
     mirror_fills_by_sorted_idx: dict[int, list[dict]] = {}
     mirror_notes_by_sorted_idx: dict[int, list[str]] = {}
     mirror_delayed_by_sorted_idx: dict[int, bool] = {}
+    mirror_rejections_by_sorted_idx: dict[int, list[dict]] = {}
     for stream_key, sorted_indices in mirror_stream_sorted_indices.items():
         mirror_account, root = stream_key
         stream_fills = mirror_by_account_root.get((mirror_account, root), [])
+        stream_rejections = rejection_by_account_root.get((mirror_account, root), [])
         used_mirror_indices = used_fill_indices_by_leg[stream_key]
+        used_rejection_indices: set[int] = set()
         for pos_idx, sorted_idx in enumerate(sorted_indices):
             pos = sorted_positions[sorted_idx][5]
             opened_at = pos.get("opened_at")
@@ -4929,6 +4947,33 @@ def build_copy_trade_parity_records(
             entry_anchor = source_entry_anchor_by_sorted_idx.get(sorted_idx) or _ts_naive(opened_at)
             expected_entry_side = _position_entry_side(pos)
             needed_qty = _position_needed_qty(pos)
+            expected_rejection_actions = (
+                {"buy"} if expected_entry_side == "Long" else {"sell", "sellshort"}
+            )
+            rejection_candidates = []
+            for rejection_idx, event in stream_rejections:
+                if rejection_idx in used_rejection_indices:
+                    continue
+                if str(event.get("order_type") or "").strip().lower() != "market":
+                    continue
+                event_action = str(event.get("order_action") or "").replace("_", "").strip().lower()
+                if event_action not in expected_rejection_actions:
+                    continue
+                event_ts = _ts_naive(event.get("nt_time"))
+                if next_entry_anchor is not None and event_ts >= next_entry_anchor:
+                    continue
+                delta = abs((event_ts - entry_anchor).total_seconds())
+                if delta <= extended_window_padding_secs:
+                    rejection_candidates.append((delta, event_ts, rejection_idx, event))
+            selected_rejections = []
+            ordered_rejections = sorted(
+                rejection_candidates, key=lambda item: (item[0], item[1], item[2])
+            )
+            if ordered_rejections:
+                _, _, rejection_idx, event = ordered_rejections[0]
+                selected_rejections.append(event)
+                used_rejection_indices.add(rejection_idx)
+            mirror_rejections_by_sorted_idx[sorted_idx] = selected_rejections
             entry_candidates = []
             for fill_idx, fill in stream_fills:
                 if fill_idx in used_mirror_indices:
@@ -4976,6 +5021,8 @@ def build_copy_trade_parity_records(
             continue
 
         fills = mirror_fills_by_sorted_idx.get(sorted_idx, [])
+        rejections = mirror_rejections_by_sorted_idx.get(sorted_idx, [])
+        confirmed_mirror_rejection = bool(rejections)
         fill_window_notes = mirror_notes_by_sorted_idx.get(sorted_idx, [])
         delayed_mirror_lifecycle = mirror_delayed_by_sorted_idx.get(sorted_idx, False)
         source_diag_fills = []
@@ -5028,6 +5075,7 @@ def build_copy_trade_parity_records(
             or missing_or_bad_source_fills
             or delayed_mirror_lifecycle
             or price_frame["diverged"]
+            or confirmed_mirror_rejection
         )
         variance = (
             abs(diff) > pnl_tolerance
@@ -5055,6 +5103,7 @@ def build_copy_trade_parity_records(
             "copy_slippage_pnl": None,
             "diff": 0.0,
             "entry_suspect_count": 0,
+            "mirror_rejection_count": 0,
             "positions": [],
             "_has_actionable": False,
             "_has_actionable_beyond_mirror": False,
@@ -5077,6 +5126,7 @@ def build_copy_trade_parity_records(
                 (group["copy_slippage_pnl"] or 0.0) + copy_slippage_pnl
             )
         group["entry_suspect_count"] += 1 if entry_suspect else 0
+        group["mirror_rejection_count"] += len(rejections)
         group["_has_actionable"] = group["_has_actionable"] or actionable
         group["_has_actionable_beyond_mirror"] = (
             group["_has_actionable_beyond_mirror"] or actionable_beyond_mirror_fills
@@ -5097,6 +5147,8 @@ def build_copy_trade_parity_records(
             "source_roundtrips": source_reconstructed["roundtrips"] if source_reconstructed else [],
             "source_warnings": source_warnings,
             "fills": fills,
+            "mirror_rejections": rejections,
+            "confirmed_mirror_rejection": confirmed_mirror_rejection,
             "roundtrips": reconstructed["roundtrips"],
             "warnings": reconstructed["warnings"],
             "missing_or_bad_mirror_fills": missing_or_bad_mirror_fills,
@@ -5384,7 +5436,41 @@ def load_copy_trade_parity_records(db, target_date: date) -> list[dict]:
         }
         for r in source_fill_rows
     ]
-    return build_copy_trade_parity_records(source_positions, mirror_fills, source_fills)
+    rejection_stmt = text("""
+        SELECT id, order_id, account, instrument, order_name, order_type,
+               order_action, order_state, quantity, nt_time, native_reason
+        FROM nt_order_events
+        WHERE account IN :accounts
+          AND nt_time >= :start
+          AND nt_time < :end_dt
+          AND LOWER(BTRIM(order_state)) IN ('reject', 'rejected')
+          AND LOWER(BTRIM(COALESCE(order_name, ''))) = 'copied'
+        ORDER BY account, instrument, nt_time
+    """).bindparams(bindparam("accounts", expanding=True))
+    rejection_rows = db.execute(rejection_stmt, {
+        "accounts": mirror_accounts,
+        "start": fill_start,
+        "end_dt": fill_end,
+    }).fetchall()
+    mirror_rejections = [
+        {
+            "event_id": r[0],
+            "order_id": r[1],
+            "account": r[2],
+            "instrument": r[3],
+            "order_name": r[4],
+            "order_type": r[5],
+            "order_action": r[6],
+            "order_state": r[7],
+            "quantity": r[8],
+            "nt_time": r[9],
+            "native_reason": r[10],
+        }
+        for r in rejection_rows
+    ]
+    return build_copy_trade_parity_records(
+        source_positions, mirror_fills, source_fills, mirror_rejections
+    )
 
 
 def load_single_frame_price_sanity(db, target_date: date, sessions=8) -> dict:
@@ -5643,6 +5729,10 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f" unmirrored_positions=[{', '.join(str(i) for i in unmirrored_ids)}]"
             if unmirrored_ids else ""
         )
+        rejection_part = (
+            f" mirror_entry_rejections={f['mirror_rejection_count']}"
+            if f.get("mirror_rejection_count") else ""
+        )
         price_frame_part = (
             f" price_frame_divergence={f['price_frame_divergence_position_count']}pos "
             f"max_delta=${f['price_frame_max_delta_usd']:,.2f}"
@@ -5659,7 +5749,7 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f"instr={f.get('instrument') or '?'} source_pnl=${f['source_pnl']:,.2f} "
             f"mirror_pnl=${f['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
             f"diff=${f['diff']:,.2f}{gross_part}{unmirrored_part}{price_frame_part} "
-            f"entry_suspect={f.get('entry_suspect_count', 0)}{degraded_reason}"
+            f"entry_suspect={f.get('entry_suspect_count', 0)}{rejection_part}{degraded_reason}"
             f"{terminal_amnesty_refused_part}"
         )
         for p in f.get("positions", [])[:8]:
@@ -5693,11 +5783,16 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 if p.get("price_frame_divergence")
                 and p.get("price_frame_max_delta_usd") is not None else ""
             )
+            rejection_diag = (
+                f" mirror_entry_rejections={len(p.get('mirror_rejections', []))}"
+                if p.get("mirror_rejections") else ""
+            )
             print(
                 f"    pos={p.get('position_id')} source=${p['source_pnl']:,.2f} "
                 f"mirror=${p['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
                 f"suspect={str(p.get('entry_suspect')).lower()} "
-                f"fills=[{fills_desc}]{warn}{source_warn}{source_diag}{window_note}{price_frame_part}"
+                f"fills=[{fills_desc}]{warn}{source_warn}{source_diag}{window_note}"
+                f"{price_frame_part}{rejection_diag}"
             )
 
 
@@ -8234,6 +8329,12 @@ def main() -> int:
                 f"; {len(unmirrored_ids)} position(s) never mirrored: "
                 f"{', '.join(str(i) for i in unmirrored_ids)}"
             )
+        mirror_rejection_count = int(f.get("mirror_rejection_count") or 0)
+        if mirror_rejection_count:
+            detail += (
+                f"; {mirror_rejection_count} copied mirror entry order rejection(s) "
+                "persisted in nt_order_events"
+            )
         explanation = (
             f"{label}: source {f.get('source_account') or '?'} "
             f"${f['source_pnl']:,.2f} vs mirror {f.get('mirror_account') or '?'} "
@@ -8250,7 +8351,7 @@ def main() -> int:
             "bt_count": None,
             "live_count": len(f.get("positions", [])),
             "live_pnl": float(f.get("source_pnl") or 0.0),
-            "rejections": 0,
+            "rejections": mirror_rejection_count,
             "explanation": explanation,
             "bt_entries": None,
             "live_trades": pos_map.get(sid, []),
