@@ -1,7 +1,7 @@
 """Tests for issue #370 (Option A): session-close live_bars snapshot.
 
 `bar_drift_analyzer.py` compares `live_bars` PG (written at minute-close with
-`ON CONFLICT DO NOTHING` = original IBKR print) against the `daily_bars/*.parquet`
+with row-aligned capture provenance) against the `daily_bars/*.parquet`
 ring-buffer (which reflects IBKR revisions / late-trade adjustments / reconnect
 refills). Signal evaluation reads the SAME ring buffer the parquet captures, so
 `live_bars` PG is the OUTLIER vs what the executor actually evaluated against —
@@ -14,7 +14,9 @@ source it is diffed against.
 
 These tests assert:
   * the NEW snapshot writer uses DO UPDATE (overwrites the same minute);
-  * the EXISTING intraday writer still uses DO NOTHING (UNTOUCHED);
+  * the snapshot preserves the original live `captured_at` provenance;
+  * a completed live callback replaces only a historical placeholder;
+  * historical subscription loads still use DO NOTHING;
   * both paths share an IDENTICAL column list + conflict target;
   * the snapshot excludes the in-progress trailing bar (== get_bars semantics);
   * a snapshot DB/import failure NEVER raises (trading-safe).
@@ -133,6 +135,9 @@ def test_snapshot_uses_do_update():
     sql = fake_db.calls[0][0]
     assert "DO UPDATE" in sql, f"snapshot must use DO UPDATE, got: {sql}"
     assert "DO NOTHING" not in sql, "snapshot must NOT use DO NOTHING"
+    assert "captured_at = now()" not in sql, (
+        "session-close revision must preserve the original live capture time"
+    )
     assert "ON CONFLICT (instrument_id, timeframe, bar_start_utc)" in sql
     assert all(
         p["executor_version"] == ibkr_feed_module.LIVE_BARS_SNAPSHOT_VERSION
@@ -140,8 +145,8 @@ def test_snapshot_uses_do_update():
     )
 
 
-def test_intraday_writer_still_uses_do_nothing():
-    """The intraday _record_live_bars path MUST remain ON CONFLICT DO NOTHING."""
+def test_intraday_writer_replaces_only_historical_placeholder():
+    """A completed live callback repairs a historical placeholder's provenance."""
     feed = IBKRFeed()
     fake_db = _FakeDB()
     rec = _make_bar_dict(datetime(2026, 5, 22, 16, 0), close=7484.25)
@@ -151,10 +156,44 @@ def test_intraday_writer_still_uses_do_nothing():
 
     assert fake_db.calls, "intraday writer wrote no rows"
     sql = fake_db.calls[0][0]
-    assert "DO NOTHING" in sql, f"intraday writer must stay DO NOTHING, got: {sql}"
-    assert "DO UPDATE" not in sql, "intraday writer must NOT upsert"
+    assert "DO UPDATE" in sql
+    assert "captured_at = now()" in sql
+    assert "WHERE live_bars.executor_version = :historical_executor_version" in sql
+    assert "(:legacy_writer_version, :legacy_snapshot_version)" in sql
+    assert "> INTERVAL '6 minutes'" in sql
     assert all(
         p["executor_version"] == ibkr_feed_module.LIVE_BARS_WRITER_VERSION
+        for _s, p in fake_db.calls
+    )
+    assert all(
+        p["legacy_writer_version"]
+        == ibkr_feed_module.LIVE_BARS_LEGACY_WRITER_VERSION
+        and p["legacy_snapshot_version"]
+        == ibkr_feed_module.LIVE_BARS_LEGACY_SNAPSHOT_VERSION
+        for _s, p in fake_db.calls
+    )
+    assert all(
+        p["historical_executor_version"]
+        == ibkr_feed_module.LIVE_BARS_HISTORICAL_VERSION
+        for _s, p in fake_db.calls
+    )
+
+
+def test_historical_writer_still_uses_do_nothing():
+    """A late historical load cannot manufacture fresh capture provenance."""
+    feed = IBKRFeed()
+    fake_db = _FakeDB()
+    rec = _make_bar_dict(datetime(2026, 5, 22, 16, 0), close=7484.25)
+
+    with _patch_get_db(fake_db):
+        feed._record_live_bars("ES.v.0", [rec], source="historical")
+
+    assert fake_db.calls, "historical writer wrote no rows"
+    sql = fake_db.calls[0][0]
+    assert "DO NOTHING" in sql
+    assert "DO UPDATE" not in sql
+    assert all(
+        p["executor_version"] == ibkr_feed_module.LIVE_BARS_HISTORICAL_VERSION
         for _s, p in fake_db.calls
     )
 

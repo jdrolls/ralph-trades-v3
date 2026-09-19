@@ -1,10 +1,9 @@
 """Audit-local exact-instrument live-bar source contract.
 
-Phase 1 deliberately provides evidence only.  It is not imported by the shipped
-post-market verdict pipeline and cannot change execution, subscriptions, schema,
-or audit classifications.  A future integration may choose to consume an
-``ExactLiveSourceEvidence`` result only when ``fresh_exact_live_attested`` is
-``ATTESTED``.
+This module provides the evidence boundary consumed by the shipped post-market
+verdict pipeline.  It cannot change execution, subscriptions, or schema; the
+pipeline may select an ``ExactLiveSourceEvidence`` result only when
+``fresh_exact_live_attested`` is ``ATTESTED``.
 """
 from __future__ import annotations
 
