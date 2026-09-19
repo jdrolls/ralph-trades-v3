@@ -393,7 +393,13 @@ def build_desired_state(
                 raise ValueError("exclusion identity mismatch: account spelling is not exact")
         if not root:
             raise ValueError(f"seat {seat.live_strategy_id} has blank instrument root")
-        contract_value = current_contracts.get((seat.master.strip(), root))
+        # ``resolve_executor_contracts`` canonicalizes the account component so
+        # equivalent NT spellings cannot create two contract authorities.  Keep
+        # accepting the exact-account fixture shape used by older callers, but
+        # prefer the production resolver's canonical key.
+        contract_value = current_contracts.get((normalize_account(seat.master), root))
+        if contract_value is None:
+            contract_value = current_contracts.get((seat.master.strip(), root))
         contract = _route_contract(contract_value, root, "authoritative current contract")
         for exclusion in normalized_exclusions:
             if (
