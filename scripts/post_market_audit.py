@@ -5520,7 +5520,12 @@ def load_frozen_tick_frames(db, target_date: date) -> dict:
             ORDER BY nt_time, account
         """), {"start": start_dt, "end_dt": end_dt}).fetchall()
         heartbeat_rows = db.execute(text("""
-            SELECT instrument, last_tick_utc, received_at
+            SELECT instrument, last_tick_utc, received_at, source, provider,
+                   CASE
+                     WHEN raw_json->>'quote_snapshot_ok' IN ('true', 'false')
+                     THEN (raw_json->>'quote_snapshot_ok')::boolean
+                     ELSE NULL
+                   END AS quote_snapshot_ok
             FROM nt_tick_heartbeats
             WHERE received_at >= :hb_start
               AND received_at < :end_dt
@@ -5536,6 +5541,7 @@ def load_frozen_tick_frames(db, target_date: date) -> dict:
         heartbeats = [
             {
                 "instrument": row[0], "last_tick_utc": row[1], "received_at": row[2],
+                "source": row[3], "provider": row[4], "quote_snapshot_ok": row[5],
             }
             for row in heartbeat_rows
         ]
@@ -8737,8 +8743,10 @@ def main() -> int:
         })
         recs.append(
             f"FROZEN-TICK: {len(frozen_tick_alerts)} sim-master tick-clock liveness signal(s) — "
-            f"{'; '.join(cohorts)}. The source tick clock — not the strategy — is frozen; "
-            "investigate NinjaTrader market-data/tick-clock health before trusting source fills."
+            f"{'; '.join(cohorts)}. The last observed source tick clock was stale at the "
+            "causal heartbeat boundary; inspect the attributed provider/source plus heartbeat "
+            "receipt gaps to separate source Last-trade inactivity from downstream telemetry loss "
+            "before trusting source fills."
         )
     for item in categories.get("F_BUG_EXTRA_TRADES", []):
         recs.append(f"SYSTEM: Strategy {item['id']} signal-bar dedup may have failed — check logs for signal_bar_dedup_skip events")

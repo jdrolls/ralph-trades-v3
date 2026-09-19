@@ -99,6 +99,12 @@ class HeartbeatWindow:
     # 598-616s for two sessions); a thin contract that merely gapped recovers to
     # ~1s the moment it prints again. This is what separates the two.
     min_lag_s: Optional[float] = None
+    # Diagnostic provenance from the freshest heartbeat in this window. These
+    # fields never participate in detection or gating; they make the alert name
+    # the actual NT market-data source instead of forcing an operator to join the
+    # append log during an incident (#1977).
+    source: Optional[str] = None
+    provider: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,8 @@ class StaleTickFinding:
     ibkr_bar_age_s: float       # age of the executor's IBKR reference bar (seconds)
     nt_contract: Optional[str] = None  # canonical NT contract, e.g. "GC 08-26"
     mode: str = FREEZE_MODE_UNKNOWN    # #1537: frozen | delayed | unknown
+    source: Optional[str] = None        # exporter source, e.g. nt_marketdata
+    provider: Optional[str] = None      # owning NT connection, e.g. IBKR
 
 
 def normalize_root(symbol: Optional[str]) -> str:
@@ -418,6 +426,9 @@ def detect_stale_ticks(
         # 3) NT tick clock frozen past the threshold while IBKR is live -> suspect.
         #    Strict > so the exact boundary does NOT fire.
         if nt_age > nt_stale_threshold_s:
+            window = _lookup_window(
+                nt_heartbeat_windows, contract=nt_contract, root=root
+            )
             findings.append(
                 StaleTickFinding(
                     root=root,
@@ -426,11 +437,10 @@ def detect_stale_ticks(
                     ibkr_bar_age_s=ibkr_age,
                     nt_contract=nt_contract or None,
                     mode=classify_stale_mode(
-                        _lookup_window(
-                            nt_heartbeat_windows, contract=nt_contract, root=root
-                        ),
-                        stale_threshold_s=nt_stale_threshold_s,
+                        window, stale_threshold_s=nt_stale_threshold_s
                     ),
+                    source=window.source if window else None,
+                    provider=window.provider if window else None,
                 )
             )
     return findings

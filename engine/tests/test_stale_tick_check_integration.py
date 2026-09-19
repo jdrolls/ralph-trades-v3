@@ -623,7 +623,10 @@ def test_gate_scope_naming_no_live_seat_warns_once(caplog):
 
 # ── #1537: freeze-mode plumbing through the executor ────────────────────────
 
-def _window_row(instrument, last_tick_utc, *, now, tick_count, min_lag_s, wall_s=585.0):
+def _window_row(
+    instrument, last_tick_utc, *, now, tick_count, min_lag_s, wall_s=585.0,
+    source=None, provider=None,
+):
     """A heartbeat row carrying the #1537 window-aggregate columns."""
     return SimpleNamespace(
         instrument=instrument,
@@ -634,6 +637,8 @@ def _window_row(instrument, last_tick_utc, *, now, tick_count, min_lag_s, wall_s
         tick_count=tick_count,
         samples=40,
         min_lag_s=min_lag_s,
+        source=source,
+        provider=provider,
     )
 
 
@@ -670,6 +675,42 @@ def test_executor_labels_the_delayed_feed_shape_end_to_end():
     assert notify.await_count == 1
     findings = notify.await_args[0][0]
     assert [f.mode for f in findings] == ["delayed"]
+
+
+def test_executor_propagates_latest_heartbeat_source_to_alert():
+    """#1977: a pre-fill alert must identify the affected NT connection."""
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="QM.v.0")],
+        {"QM.v.0": now - timedelta(seconds=5)},
+    )
+    ex._nt_contract_key_for_strategy = lambda _strategy: "QM 10-26"
+    rows = [
+        _window_row(
+            "QM 10-26", now - timedelta(seconds=420), now=now,
+            tick_count=0, min_lag_s=360.0,
+            source="nt_marketdata", provider="IBKR",
+        )
+    ]
+
+    _run(ex, rows)
+    notify, _ = _run(ex, rows)
+    finding = notify.await_args[0][0][0]
+
+    assert finding.nt_contract == "QM 10-26"
+    assert finding.source == "nt_marketdata"
+    assert finding.provider == "IBKR"
+
+
+def test_executor_query_uses_newest_row_provenance_without_older_fallback():
+    """A newest NULL provider is unknown, not ownership borrowed from history."""
+    import inspect
+
+    source = inspect.getsource(StrategyExecutor._check_stale_ticks_impl)
+    assert "(ARRAY_AGG(source ORDER BY received_at DESC))[1] AS source" in source
+    assert "(ARRAY_AGG(provider ORDER BY received_at DESC))[1] AS provider" in source
+    assert "FILTER (WHERE source IS NOT NULL)" not in source
+    assert "FILTER (WHERE provider IS NOT NULL)" not in source
 
 
 def test_executor_labels_a_dead_contract_frozen_not_delayed():

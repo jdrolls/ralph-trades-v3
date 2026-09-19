@@ -64,7 +64,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-08-17-issue1592-ibkr-quote-certification";
+        private const string ADDON_VERSION = "v2026-09-19-issue1977-heartbeat-backpressure";
         // Set locally to RALPH_NT_WEBHOOK_TOKEN before deploying this AddOn.
         private const string AUTH_TOKEN       = "REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
@@ -127,6 +127,14 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly object _mdLock = new object();
 
         private Timer _heartbeatTimer;
+        // At most one fleet heartbeat batch may own the send loop. Timer ticks
+        // that arrive while it is busy leave the live TickState counters intact;
+        // the next snapshot therefore coalesces all intervening ticks instead of
+        // queuing stale batches. Per-window counters remain best-effort after a
+        // network failure (restoring them after an ambiguous timeout could double
+        // count a request the server committed); LastTickUtc remains monotonic and
+        // is retained independently in TickState (#1977).
+        private int _heartbeatBatchInFlight;
 
         // ── AddOn lifecycle ────────────────────────────────────────────────────
 
@@ -396,91 +404,128 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void FireHeartbeats()
         {
-            // Snapshot + reset the per-heartbeat tick counter under lock.
-            List<KeyValuePair<string, TickState>> rows;
-            lock (_tickLock)
+            if (Interlocked.CompareExchange(ref _heartbeatBatchInFlight, 1, 0) != 0)
             {
-                rows = new List<KeyValuePair<string, TickState>>(_ticks.Count);
-                foreach (var kv in _ticks)
-                {
-                    rows.Add(new KeyValuePair<string, TickState>(
-                        kv.Key,
-                        new TickState
-                        {
-                            LastTickUtc           = kv.Value.LastTickUtc,
-                            CountSinceHeartbeat   = kv.Value.CountSinceHeartbeat,
-                            Bid                   = kv.Value.Bid,
-                            Ask                   = kv.Value.Ask,
-                            BidUtc                = kv.Value.BidUtc,
-                            AskUtc                = kv.Value.AskUtc,
-                            QuoteCountSinceHeartbeat = kv.Value.QuoteCountSinceHeartbeat,
-                        }));
-                    kv.Value.CountSinceHeartbeat = 0;       // reset Last window count
-                    kv.Value.QuoteCountSinceHeartbeat = 0;  // reset quote window count
-                }
-            }
-
-            if (rows.Count == 0)
-            {
-                Log("HEARTBEAT_TICK no_instruments_tracked");
+                Log("HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true");
                 return;
             }
 
-            int posted = 0;
-            foreach (var kv in rows)
+            bool handedOff = false;
+            try
             {
-                string full = kv.Key;
-                TickState st = kv.Value;
-
-                // Skip instruments that have never produced a Last tick — no
-                // liveness clock to report (LastTickUtc == default/MinValue). The
-                // executor's fail-safe treats a missing heartbeat as unknown, so
-                // withholding it is correct (don't ship a MinValue timestamp).
-                if (st.LastTickUtc == DateTime.MinValue)
-                    continue;
-
-                string lastTickIso = DateTime.SpecifyKind(st.LastTickUtc, DateTimeKind.Utc)
-                    .ToString("o", CultureInfo.InvariantCulture);
-
-                // Issue #1590 ISC-18: include explicit provider attribution
-                // so heartbeat evidence identifies the data source (IBKR,
-                // Rithmic, Provider31, etc.) rather than generic "nt_marketdata".
-                string provider = ResolveProvider(full);
-                bool quoteSnapshotOk =
-                    IsPositiveFinite(st.Bid) &&
-                    IsPositiveFinite(st.Ask) &&
-                    st.Bid <= st.Ask &&
-                    st.BidUtc != DateTime.MinValue &&
-                    st.AskUtc != DateTime.MinValue;
-                string bidIso = st.BidUtc == DateTime.MinValue ? null :
-                    DateTime.SpecifyKind(st.BidUtc, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
-                string askIso = st.AskUtc == DateTime.MinValue ? null :
-                    DateTime.SpecifyKind(st.AskUtc, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
-
-                var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+                // Snapshot + reset the per-heartbeat tick counter under lock.
+                List<KeyValuePair<string, TickState>> rows;
+                lock (_tickLock)
                 {
-                    ["instrument"]       = full,
-                    ["last_tick_utc"]    = lastTickIso,
-                    ["tick_count"]       = st.CountSinceHeartbeat,
-                    ["bid"]              = IsPositiveFinite(st.Bid) ? (object)st.Bid : null,
-                    ["ask"]              = IsPositiveFinite(st.Ask) ? (object)st.Ask : null,
-                    ["bid_utc"]          = bidIso,
-                    ["ask_utc"]          = askIso,
-                    ["quote_count"]      = st.QuoteCountSinceHeartbeat,
-                    ["quote_snapshot_ok"] = quoteSnapshotOk,
-                    ["source"]           = "nt_marketdata",
-                    ["provider"]         = provider,
-                });
+                    rows = new List<KeyValuePair<string, TickState>>(_ticks.Count);
+                    foreach (var kv in _ticks)
+                    {
+                        rows.Add(new KeyValuePair<string, TickState>(
+                            kv.Key,
+                            new TickState
+                            {
+                                LastTickUtc           = kv.Value.LastTickUtc,
+                                CountSinceHeartbeat   = kv.Value.CountSinceHeartbeat,
+                                Bid                   = kv.Value.Bid,
+                                Ask                   = kv.Value.Ask,
+                                BidUtc                = kv.Value.BidUtc,
+                                AskUtc                = kv.Value.AskUtc,
+                                QuoteCountSinceHeartbeat = kv.Value.QuoteCountSinceHeartbeat,
+                            }));
+                        kv.Value.CountSinceHeartbeat = 0;       // reset Last window count
+                        kv.Value.QuoteCountSinceHeartbeat = 0;  // reset quote window count
+                    }
+                }
 
-                long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (rows.Count == 0)
+                {
+                    Log("HEARTBEAT_TICK no_instruments_tracked");
+                    return;
+                }
+
+                // The webhook reserves execution capacity by accepting only a bounded
+                // number of concurrent telemetry requests. Launching one Task per
+                // instrument made every 15-second fleet heartbeat arrive as a burst;
+                // the server correctly returned 503 for the overflow, but the old
+                // client treated those responses as success. Send this captured batch
+                // sequentially on one background task instead. NT's timer thread never
+                // blocks, every eligible row remains scheduled, and fills/order events
+                // keep their reserved server capacity (#1977).
+                var posts = new List<KeyValuePair<string, string>>();
+                foreach (var kv in rows)
+                {
+                    string full = kv.Key;
+                    TickState st = kv.Value;
+
+                    // Skip instruments that have never produced a Last tick — no
+                    // liveness clock to report (LastTickUtc == default/MinValue). The
+                    // executor's fail-safe treats a missing heartbeat as unknown, so
+                    // withholding it is correct (don't ship a MinValue timestamp).
+                    if (st.LastTickUtc == DateTime.MinValue)
+                        continue;
+
+                    string lastTickIso = DateTime.SpecifyKind(st.LastTickUtc, DateTimeKind.Utc)
+                        .ToString("o", CultureInfo.InvariantCulture);
+
+                    // Issue #1590 ISC-18: include explicit provider attribution
+                    // so heartbeat evidence identifies the data source (IBKR,
+                    // Rithmic, Provider31, etc.) rather than generic "nt_marketdata".
+                    string provider = ResolveProvider(full);
+                    bool quoteSnapshotOk =
+                        IsPositiveFinite(st.Bid) &&
+                        IsPositiveFinite(st.Ask) &&
+                        st.Bid <= st.Ask &&
+                        st.BidUtc != DateTime.MinValue &&
+                        st.AskUtc != DateTime.MinValue;
+                    string bidIso = st.BidUtc == DateTime.MinValue ? null :
+                        DateTime.SpecifyKind(st.BidUtc, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
+                    string askIso = st.AskUtc == DateTime.MinValue ? null :
+                        DateTime.SpecifyKind(st.AskUtc, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
+
+                    var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+                    {
+                        ["instrument"]       = full,
+                        ["last_tick_utc"]    = lastTickIso,
+                        ["tick_count"]       = st.CountSinceHeartbeat,
+                        ["bid"]              = IsPositiveFinite(st.Bid) ? (object)st.Bid : null,
+                        ["ask"]              = IsPositiveFinite(st.Ask) ? (object)st.Ask : null,
+                        ["bid_utc"]          = bidIso,
+                        ["ask_utc"]          = askIso,
+                        ["quote_count"]      = st.QuoteCountSinceHeartbeat,
+                        ["quote_snapshot_ok"] = quoteSnapshotOk,
+                        ["source"]           = "nt_marketdata",
+                        ["provider"]         = provider,
+                    });
+
+                    posts.Add(new KeyValuePair<string, string>(full, payload));
+                }
+
                 Task.Run(async () =>
                 {
-                    await PostHeartbeatAsync(payload, full, startMs).ConfigureAwait(false);
+                    try
+                    {
+                        foreach (var post in posts)
+                        {
+                            long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                            await PostHeartbeatAsync(post.Value, post.Key, startMs).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _heartbeatBatchInFlight, 0);
+                    }
                 });
-                posted++;
-            }
+                handedOff = true;
 
-            Log($"HEARTBEAT_TICK posted={posted} tracked={rows.Count} version={ADDON_VERSION}");
+                Log($"HEARTBEAT_TICK scheduled={posts.Count} tracked={rows.Count} version={ADDON_VERSION}");
+            }
+            finally
+            {
+                // Build/scheduling failures must not wedge heartbeat publication.
+                // Once handed off, the sender task owns releasing the guard.
+                if (!handedOff)
+                    Interlocked.Exchange(ref _heartbeatBatchInFlight, 0);
+            }
         }
 
         // Issue #1590 ISC-18: resolve the NT connection provider that actually OWNS
@@ -692,6 +737,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
                 using (var response = await _http.PostAsync(url, content).ConfigureAwait(false))
                 {
+                    response.EnsureSuccessStatusCode();
                     long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                     Log($"HEARTBEAT_POSTED instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
                 }
@@ -708,6 +754,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
                 using (var response = await _http.PostAsync(url, content).ConfigureAwait(false))
                 {
+                    response.EnsureSuccessStatusCode();
                     long ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                     Log($"HEARTBEAT_POSTED(fallback) instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
                 }

@@ -508,7 +508,12 @@ def assess_frozen_tick_frames(
                     "nt_time": fill.get("nt_time"),
                     "price": _finite_float(fill.get("price")),
                     "frozen_age_s": frozen_age_s,
+                    "heartbeat_age_s": coverage_age_s,
                     "last_tick_utc": heartbeat.get("last_tick_utc"),
+                    "heartbeat_received_at": heartbeat.get("received_at"),
+                    "source": heartbeat.get("source"),
+                    "provider": heartbeat.get("provider"),
+                    "quote_snapshot_ok": heartbeat.get("quote_snapshot_ok"),
                     "_sort_time": fill_time,
                 })
 
@@ -558,9 +563,17 @@ def build_frozen_tick_findings(assessment: dict) -> list[dict]:
                     if fill.get("account") is not None
                 }),
                 "contracts": cohort.get("contracts") or [],
+                "sources": sorted({
+                    str(fill.get("source")) for fill in frozen_fills if fill.get("source")
+                }),
+                "providers": sorted({
+                    str(fill.get("provider")) for fill in frozen_fills if fill.get("provider")
+                }),
                 "detail": (
                     f"{root} {date_label}: {cohort.get('frozen_count', 0)} fill(s) used an NT tick "
-                    f"frame frozen up to {max_age_minutes:.1f} minutes."
+                    f"frame frozen up to {max_age_minutes:.1f} minutes; "
+                    f"source={','.join(sorted({str(fill.get('source')) for fill in frozen_fills if fill.get('source')})) or 'unknown'} "
+                    f"provider={','.join(sorted({str(fill.get('provider')) for fill in frozen_fills if fill.get('provider')})) or 'unknown'}."
                 ),
             })
         # PARTIAL coverage must publish itself too. A cohort that assessed SOME
@@ -607,7 +620,11 @@ def print_frozen_tick_frames(assessment: dict) -> None:
                 print(
                     f"    ⚠ {frozen_fill.get('account') or '?'} {frozen_fill.get('contract') or '?'} "
                     f"{frozen_fill.get('nt_time')} price={frozen_fill.get('price')} "
-                    f"frozen_age={frozen_fill.get('frozen_age_s', 0.0) / 60.0:.1f}m"
+                    f"frozen_age={frozen_fill.get('frozen_age_s', 0.0) / 60.0:.1f}m "
+                    f"heartbeat_age={frozen_fill.get('heartbeat_age_s', 0.0):.1f}s "
+                    f"source={frozen_fill.get('source') or 'unknown'} "
+                    f"provider={frozen_fill.get('provider') or 'unknown'} "
+                    f"quotes={'live' if frozen_fill.get('quote_snapshot_ok') is True else 'unknown'}"
                 )
         else:
             notes = "; ".join(cohort.get("notes") or []) or "no heartbeat coverage"

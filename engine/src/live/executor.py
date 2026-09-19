@@ -9572,7 +9572,9 @@ class StrategyExecutor:
                                COALESCE(SUM(tick_count), 0) AS tick_count,
                                COUNT(*)            AS samples,
                                MIN(EXTRACT(EPOCH FROM (received_at - last_tick_utc)))
-                                                   AS min_lag_s
+                                                   AS min_lag_s,
+                               (ARRAY_AGG(source ORDER BY received_at DESC))[1] AS source,
+                               (ARRAY_AGG(provider ORDER BY received_at DESC))[1] AS provider
                         FROM nt_tick_heartbeats
                         WHERE received_at > NOW() - INTERVAL '10 minutes'
                         GROUP BY instrument
@@ -9596,6 +9598,8 @@ class StrategyExecutor:
                         tick_count=int(getattr(row, "tick_count", 0) or 0),
                         samples=int(getattr(row, "samples", 0) or 0),
                         min_lag_s=None if min_lag_raw is None else float(min_lag_raw),
+                        source=getattr(row, "source", None),
+                        provider=getattr(row, "provider", None),
                     )
                 except Exception as e:  # noqa: BLE001 — diagnostic only, never fatal
                     log.debug(
@@ -9674,9 +9678,10 @@ class StrategyExecutor:
         for f in findings:
             log.warning(
                 "stale_tick_suspect: root=%s instrument=%s nt_contract=%s nt_last_tick_age=%.0fs "
-                "ibkr_bar_age=%.0fs threshold=%.0fs mode=%s",
+                "ibkr_bar_age=%.0fs threshold=%.0fs mode=%s source=%s provider=%s",
                 f.root, f.instrument_id, f.nt_contract or "unknown",
                 f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold, f.mode,
+                f.source or "unknown", f.provider or "unknown",
             )
 
         eligible_roots = sorted(
@@ -9730,9 +9735,10 @@ class StrategyExecutor:
         findings = sorted(findings, key=lambda f: f.root)
         roots = ", ".join(f.root for f in findings)
         lines = "\n".join(
-            f"- {f.root}: NT tick {f.nt_last_tick_age_s:.0f}s ago "
+            f"- {f.root} ({f.nt_contract or 'contract unknown'}): NT tick {f.nt_last_tick_age_s:.0f}s ago "
             f"(threshold {nt_threshold_s:.0f}s); IBKR {f.instrument_id} live "
-            f"({f.ibkr_bar_age_s:.0f}s old) [{f.mode}]"
+            f"({f.ibkr_bar_age_s:.0f}s old) [{f.mode}] "
+            f"source={f.source or 'unknown'} provider={f.provider or 'unknown'}"
             for f in findings
         )
         # #1537: `mode` tells the operator which runbook to open. `delayed` = NT

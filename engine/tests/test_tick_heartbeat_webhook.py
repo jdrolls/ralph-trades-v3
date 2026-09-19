@@ -224,8 +224,8 @@ def test_resolve_provider_logs_all_failure_cases():
 
 
 def test_addon_version_bumped():
-    # Must be bumped for the #1592 quote-certification deployment.
-    assert "v2026-08-17-issue1592-ibkr-quote-certification" in _CS
+    # Must be bumped for the #1977 heartbeat backpressure deployment.
+    assert "v2026-09-19-issue1977-heartbeat-backpressure" in _CS
 
 
 def test_addon_tracks_and_emits_quote_snapshot_evidence_without_changing_last_clock():
@@ -282,20 +282,39 @@ def test_reflection_shape_errors_fail_closed_even_when_another_owner_matches():
 
 
 def test_every_eligible_heartbeat_schedules_a_post_without_backpressure_drops():
-    # Every row with a liveness clock must schedule PostHeartbeatAsync. The
-    # bounded current fleet and HttpClient timeout bound each request; dropping
-    # rows based on transient in-flight posts deterministically starves rows
-    # later in the dictionary iteration order.
+    # Every row with a liveness clock must enter the captured post batch. The
+    # batch is sent sequentially off NT's timer thread so the addon's fleet-wide
+    # 15-second cadence cannot overflow the webhook telemetry lane (#1977).
     fire_start = _CS.index("private void FireHeartbeats()")
     fire_end = _CS.index("private string ResolveProvider", fire_start)
     fire = _CS[fire_start:fire_end]
 
+    guard = fire.index("Interlocked.CompareExchange(ref _heartbeatBatchInFlight, 1, 0)")
+    snapshot = fire.index("lock (_tickLock)")
+    assert guard < snapshot
+    assert "HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true" in fire
     assert "if (st.LastTickUtc == DateTime.MinValue)" in fire
+    assert "posts.Add(new KeyValuePair<string, string>(full, payload));" in fire
     assert "Task.Run(async () =>" in fire
-    assert "await PostHeartbeatAsync(payload, full, startMs).ConfigureAwait(false);" in fire
-    assert "posted++;" in fire
+    assert "foreach (var post in posts)" in fire
+    assert "await PostHeartbeatAsync(post.Value, post.Key, startMs).ConfigureAwait(false);" in fire
+    assert "scheduled={posts.Count}" in fire
+    assert "Interlocked.Exchange(ref _heartbeatBatchInFlight, 0);" in fire
+    assert "if (!handedOff)" in fire
     assert "SemaphoreSlim" not in _CS
     assert "_postSlots" not in _CS
     assert "HEARTBEAT_DROPPED_BACKPRESSURE" not in _CS
     assert "using (var content = new StringContent" in _CS
     assert "using (var response = await _http.PostAsync" in _CS
+
+
+def test_non_success_heartbeat_response_retries_then_fails_loudly():
+    """#1977: HTTP 503 is not a successful heartbeat receipt."""
+    post_start = _CS.index("private async Task PostHeartbeatAsync")
+    post_end = _CS.index("// ── Helpers", post_start)
+    post = _CS[post_start:post_end]
+
+    assert post.count("response.EnsureSuccessStatusCode();") == 2
+    assert "HEARTBEAT_POST_RETRY" in post
+    assert "HEARTBEAT_POST_FAILED" in post
+    assert post.index("response.EnsureSuccessStatusCode();") < post.index("HEARTBEAT_POSTED instrument=")
