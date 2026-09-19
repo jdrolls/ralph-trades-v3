@@ -22,7 +22,7 @@ from copier_sim_mirror_canary import FAIL_NO_MIRROR, PASS, SimFill, prove_sim_mi
 NOW = datetime(2026, 9, 9, 12, 0, tzinfo=timezone.utc)
 XML = """<Workspace>
   <ApexCopierRootNode>
-    <Controls><account>SimCT-Tradeify-2</account><instrument>GC AUG26</instrument></Controls>
+    <Controls><account>SimCT-Tradeify-2</account><instrument>GC 12-26</instrument></Controls>
     <Account1><account>SimRalph-2</account><onoff>false</onoff></Account1>
     <Account2><account>SimRalph-Off</account><onoff>false</onoff></Account2>
   </ApexCopierRootNode>
@@ -41,7 +41,7 @@ def exclusions(*followers: str) -> str:
         {
             "master": "SimCT-Tradeify-2",
             "instrument_root": "GC",
-            "resolved_contract": "GC AUG26",
+            "resolved_contract": "GC 12-26",
             "follower": follower,
             "reason": "deliberate-sim-exclusion",
         }
@@ -153,14 +153,63 @@ def test_apply_without_write_xml_is_refused(tmp_path: Path) -> None:
         "eval_start_date": "2026-07-01", "role": "live", "execution_status": "execution_verified",
         "account_active": True,
     }]))
-    excl.write_text(exclusions())
+    fresh = json.loads(exclusions())
+    fresh["attested_at"] = datetime.now(timezone.utc).isoformat()
+    excl.write_text(json.dumps(fresh))
     with pytest.raises(SystemExit, match="write-xml"):
         main(["--xml-file", str(xml), "--exclusions-file", str(excl), "--seats-json", str(seats), "--apply"])
 
 
+def test_cli_returns_nonzero_when_fast_cycle_is_not_converged(tmp_path: Path) -> None:
+    from copier_desired_repair import main
+    xml = tmp_path / "x.xml"
+    seats = tmp_path / "s.json"
+    excl = tmp_path / "e.json"
+    xml.write_text(XML.replace("GC 12-26", "GC 10-26"))
+    seats.write_text(json.dumps([{
+        "live_strategy_id": "1", "master": "SimCT-Tradeify-2", "instrument_id": "GC.v.0",
+        "pfa_id": "33", "follower": "SimRalph-2", "firm": "tradeify", "status": "eval_passed",
+        "eval_start_date": "2026-07-01", "role": "live", "execution_status": "execution_verified",
+        "account_active": True,
+    }]))
+    fresh = json.loads(exclusions())
+    fresh["attested_at"] = datetime.now(timezone.utc).isoformat()
+    excl.write_text(json.dumps(fresh))
+
+    assert main([
+        "--xml-file", str(xml), "--exclusions-file", str(excl), "--seats-json", str(seats),
+    ]) == 2
+
+
+def test_observed_contract_cannot_become_desired_contract_authority() -> None:
+    evidence = load_exclusion_evidence(exclusions(), now=NOW)
+    stale_xml = XML.replace("GC 12-26", "GC 10-26")
+
+    result = run_repair_cycle([seat()], stale_xml, evidence, apply=False, now=NOW)
+
+    assert result.converged_after is False
+    assert [(diff.status, diff.action, diff.route.resolved_contract) for diff in result.plan.diffs] == [
+        ("wrong_contract", "repair_contract", "GC 12-26"),
+    ]
+
+
+def test_applyable_repair_cannot_hide_unsupported_residual_diff() -> None:
+    evidence = load_exclusion_evidence(exclusions(), now=NOW)
+
+    result = run_repair_cycle(
+        [seat(), seat("SimRalph-Missing")], XML, evidence, apply=True, now=NOW,
+    )
+
+    assert result.repaired_actions == ("arm_follower",)
+    assert result.converged_after is False
+    assert [(diff.status, diff.action, diff.route.follower) for diff in result.plan.diffs] == [
+        ("missing_follower", "add_follower", "SimRalph-Missing"),
+    ]
+
+
 def test_apply_helper_is_importable_for_exact_actions() -> None:
     from copier_coverage_reconcile import CopierRoute, CopierRouteDiff, CopierStatePlan
-    route = CopierRoute("SimCT-Tradeify-2", "GC", "GC AUG26", "SimRalph-2", "tradeify", "1", "33")
+    route = CopierRoute("SimCT-Tradeify-2", "GC", "GC 12-26", "SimRalph-2", "tradeify", "1", "33")
     plan = CopierStatePlan((CopierRouteDiff(route, "follower_off", "disarmed", "arm_follower"),), ())
     repaired = apply_exact_onoff_repairs(XML, plan, simulation_only=True)
     assert repaired.count("true") == 1

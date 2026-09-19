@@ -31,6 +31,7 @@ from copier_coverage_reconcile import (
     build_desired_state,
     parse_copier_tabs,
     plan_copier_state,
+    resolve_executor_contracts,
     symbol_root_from_copier_instrument,
 )
 
@@ -172,7 +173,15 @@ def run_repair_cycle(
     started = time.monotonic()
     clock = now if now is not None else datetime.now(timezone.utc)
     tabs = parse_copier_tabs(xml_text)
-    desired = build_desired_state(seats, contracts_from_tabs(tabs), exclusions, observed_at=clock)
+    # The order-path resolver is the sole forward contract authority.  Observed
+    # copier XML is evidence to compare against desired state, never an input to
+    # desired state itself; otherwise a stale tab certifies its own stale month.
+    desired = build_desired_state(
+        seats,
+        resolve_executor_contracts(seats, ref_date=clock),
+        exclusions,
+        observed_at=clock,
+    )
     plan = plan_copier_state(desired, tabs)
     repaired_xml = None
     repaired_actions: tuple[str, ...] = ()
@@ -183,7 +192,10 @@ def run_repair_cycle(
             repaired_actions = applyable
             tabs = parse_copier_tabs(repaired_xml)
             plan_after = plan_copier_state(desired, tabs)
-            converged = not any(diff.action in _APPLY_ACTIONS for diff in plan_after.diffs)
+            # Arm/disarm is only one supported mutation class.  A missing tab,
+            # wrong contract, absent follower, or manual-review diff is still
+            # unconverged and must keep the timer/wrapper failed closed.
+            converged = plan_after.converged
             elapsed = time.monotonic() - started
             return RepairCycleResult(plan_after, repaired_xml, repaired_actions, elapsed, converged)
     elapsed = time.monotonic() - started
@@ -226,7 +238,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(json.dumps(payload, sort_keys=True))
     if args.apply and args.write_xml and result.repaired_xml is not None:
         Path(args.write_xml).write_text(result.repaired_xml, encoding="utf-8")
-    return 0 if result.within_sla else 2
+    # Detection speed is not convergence.  Missing tabs, wrong contracts, or
+    # unsupported repairs must remain a non-zero timer result even when the
+    # comparison itself completed inside the 30-second SLA.
+    return 0 if result.within_sla and result.converged_after else 2
 
 
 if __name__ == "__main__":
