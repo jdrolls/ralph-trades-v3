@@ -113,6 +113,116 @@ def test_whole_root_basis_shift_finding_and_stable_shift_are_distinguished():
     assert stable["cohorts"][0]["basis_shift"]["shifted"] is False
 
 
+def test_roll_day_basis_shift_keeps_alert_until_exact_contract_evidence(capsys):
+    def resolver(root, session_date):
+        return f"{root} 08-26" if session_date == _START.date() else f"{root} 12-26"
+
+    assessment = _assess(
+        _fills([-18.0] * 8),
+        trailing_basis={"GC": [-28.0, -28.5, -27.5]},
+        contract_resolver=resolver,
+    )
+    cohort = assessment["cohorts"][0]
+    findings = sanity.build_single_frame_findings(assessment)
+
+    assert cohort["roll_transition"] == {
+        "source_contract": "GC 2026-08",
+        "next_contract": "GC 2026-12",
+        "status": "exact_contract_reference_required",
+    }
+    assert assessment["basis_shift_count"] == 1
+    assert assessment["roll_transition_unassessed_count"] == 1
+    assert any(
+        finding["kind"] == "G_SINGLE_FRAME_ROLL_TRANSITION_UNASSESSED"
+        for finding in findings
+    )
+    assert any(finding["kind"] == "H_SINGLE_FRAME_BASIS_SHIFT" for finding in findings)
+
+    sanity.print_single_frame_sanity(assessment)
+    output = capsys.readouterr().out
+    assert "⚠ ALERT + COVERAGE-LIMITED GC" in output
+    assert "ROLL-TRANSITION UNASSESSED" in output
+    assert "✓ clean GC" not in output
+
+
+def test_1978_mcl_october_fills_vs_rolled_root_bars_are_explicitly_unassessed():
+    start = datetime(2026, 9, 18, 13, 30)
+    samples = [
+        (0, 103.03, 97.65),
+        (0, 103.03, 97.65),
+        (2, 103.32, 97.735),
+        (5, 103.28, 97.775),
+        (15, 103.29, 97.83),
+        (391, 99.73, 95.665),
+        (391, 99.78, 95.665),
+        (392, 99.75, 95.655),
+    ]
+    fills = [
+        {
+            "account": f"source-{index}",
+            "instrument": "MCL OCT26",
+            "price": price,
+            "nt_time": start + timedelta(minutes=minutes),
+        }
+        for index, (minutes, price, _bar_mid) in enumerate(samples)
+    ]
+    bars = {
+        start + timedelta(minutes=minutes): (bar_mid + 0.01, bar_mid - 0.01)
+        for minutes, _price, bar_mid in samples
+    }
+
+    assessment = sanity.assess_single_frame_prices(
+        fills,
+        lambda _root, _session_date: bars,
+        {"MCL": 100.0},
+        trailing_basis={"MCL": [0.0, 0.0, 0.0]},
+        contract_resolver=lambda root, session_date: (
+            f"{root} 10-26" if session_date == start.date() else f"{root} 11-26"
+        ),
+    )
+    findings = sanity.build_single_frame_findings(assessment)
+
+    assert assessment["outlier_count"] == 0
+    assert assessment["roll_transition_unassessed_count"] == 1
+    assert [finding["kind"] for finding in findings] == [
+        "G_SINGLE_FRAME_ROLL_TRANSITION_UNASSESSED",
+        "H_SINGLE_FRAME_BASIS_SHIFT",
+    ]
+    assert findings[0]["source_contract"] == "MCL 2026-10"
+    assert findings[0]["next_contract"] == "MCL 2026-11"
+
+
+def test_non_roll_basis_shift_remains_loud():
+    assessment = _assess(
+        _fills([-18.0] * 8),
+        trailing_basis={"GC": [-28.0, -28.5, -27.5]},
+        contract_resolver=lambda root, session_date: f"{root} 08-26",
+    )
+
+    assert assessment["basis_shift_count"] == 1
+    assert assessment["cohorts"][0]["roll_transition"] is None
+    assert any(
+        finding["kind"] == "H_SINGLE_FRAME_BASIS_SHIFT"
+        for finding in sanity.build_single_frame_findings(assessment)
+    )
+
+
+def test_contract_month_key_equates_nt_and_resolver_spellings():
+    assert sanity.contract_month_key("MCL OCT26") == "MCL 2026-10"
+    assert sanity.contract_month_key("MCL 10-26") == "MCL 2026-10"
+    assert sanity.contract_month_key("MCL.v.0") is None
+
+
+def test_alert_summary_does_not_mislabel_basis_shift_as_per_leg_floor():
+    label = sanity.format_single_frame_alert_cohort(
+        {"kind": "H_SINGLE_FRAME_BASIS_SHIFT", "root": "MCL", "delta_usd": 537.12},
+        {"MCL": 750.0},
+    )
+
+    assert label == "MCL (whole-root basis shift $537.12)"
+    assert "$750" not in label
+
+
 def test_too_little_basis_history_is_not_a_pass():
     assessment = _assess(_fills([-28.0] * 8), trailing_basis={"GC": [-28.0, -27.0]})
     cohort = assessment["cohorts"][0]

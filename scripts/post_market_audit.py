@@ -57,6 +57,7 @@ from single_frame_price_sanity import (
     assess_single_frame_prices,
     build_frozen_tick_findings,
     build_single_frame_findings,
+    format_single_frame_alert_cohort,
     print_frozen_tick_frames,
     print_single_frame_sanity,
 )
@@ -5483,6 +5484,7 @@ def load_single_frame_price_sanity(db, target_date: date, sessions=8) -> dict:
     empty = {
         "cohorts": [], "outlier_count": 0, "outlier_cohort_count": 0,
         "basis_shift_count": 0, "unassessed_cohort_count": 0,
+        "roll_transition_unassessed_count": 0,
         "unmatched_fill_count": 0, "assessed_cohort_count": 0,
         "sensitivity_usd_by_root": {},
     }
@@ -5569,11 +5571,21 @@ def load_single_frame_price_sanity(db, target_date: date, sessions=8) -> dict:
             # admitting them would manufacture false H_SINGLE_FRAME_BASIS_SHIFT alarms.
             if cohort.get("status") == "assessed" and cohort.get("basis_points") is not None:
                 trailing_basis[cohort["root"]].append(cohort["basis_points"])
+        # Use the same dated resolver that execution uses.  This lets the
+        # detector identify a whole-root basis move that overlaps the outgoing
+        # contract's final session.  Calendar metadata is explanatory, not
+        # exculpatory: the basis-shift alert remains active until independent
+        # exact-contract market evidence clears it.
+        from src.crosstrade.trading import _instrument_for_nt
+
         return assess_single_frame_prices(
             target_fills,
             _bar_lookup,
             COPY_TRADE_POINT_VALUE_BY_ROOT,
             trailing_basis=dict(trailing_basis),
+            contract_resolver=lambda root, session_date: _instrument_for_nt(
+                f"{root}.v.0", ref_date=session_date
+            ),
         )
     except Exception as exc:  # noqa: BLE001 — sanity supplement must never abort the audit
         print(f"⚠ single-frame price sanity unavailable: {exc} — continuing audit")
@@ -7871,6 +7883,7 @@ def main() -> int:
     single_frame_assessment = {
         "cohorts": [], "outlier_count": 0, "outlier_cohort_count": 0,
         "basis_shift_count": 0, "unassessed_cohort_count": 0,
+        "roll_transition_unassessed_count": 0,
         "unmatched_fill_count": 0, "assessed_cohort_count": 0,
         "sensitivity_usd_by_root": {},
     }
@@ -8823,8 +8836,7 @@ def main() -> int:
     if single_frame_alerts:
         sensitivity_by_root = single_frame_assessment.get("sensitivity_usd_by_root", {})
         cohorts = sorted({
-            f"{finding.get('root', '?')} (minimum detectable per-leg frame error "
-            f"${finding.get('sensitivity_usd', sensitivity_by_root.get(finding.get('root'), 0.0)):,.2f})"
+            format_single_frame_alert_cohort(finding, sensitivity_by_root)
             for finding in single_frame_alerts
         })
         recs.append(

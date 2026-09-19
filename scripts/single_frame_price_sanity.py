@@ -6,7 +6,7 @@ third-party dependencies.
 from __future__ import annotations
 
 from bisect import bisect_right
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from statistics import median
 import re
@@ -21,6 +21,12 @@ FROZEN_TICK_STALE_THRESHOLD_S = 300.0    # NT tick clock older than this at fill
 FROZEN_TICK_COVERAGE_MAX_GAP_S = 300.0   # heartbeat must have been RECEIVED within this of the fill
 
 _ROOT_RE = re.compile(r"^[A-Za-z0-9]+$")
+_NUMERIC_CONTRACT_RE = re.compile(r"^(\d{2})-(\d{2})$")
+_NAMED_CONTRACT_RE = re.compile(r"^([A-Z]{3})(\d{2}|\d{4})$")
+_MONTH_NUMBER = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
 
 
 def instrument_root(instrument: str | None) -> str | None:
@@ -40,6 +46,35 @@ def contract_key(instrument: str | None) -> str | None:
         return None
     normalized = " ".join(instrument.split())
     return normalized.upper() if normalized else None
+
+
+def contract_month_key(instrument: str | None) -> str | None:
+    """Return ``ROOT YYYY-MM`` for common NT contract spellings.
+
+    Execution receipts use names such as ``MCL OCT26`` while the production
+    resolver emits ``MCL 10-26``.  Roll-boundary classification must compare
+    their contract identity rather than their presentation.
+    """
+    exact = contract_key(instrument)
+    if exact is None:
+        return None
+    parts = exact.split()
+    if len(parts) != 2:
+        return None
+    root, token = parts
+    numeric = _NUMERIC_CONTRACT_RE.fullmatch(token)
+    if numeric:
+        month, year = int(numeric.group(1)), 2000 + int(numeric.group(2))
+    else:
+        named = _NAMED_CONTRACT_RE.fullmatch(token)
+        if not named:
+            return None
+        month = _MONTH_NUMBER.get(named.group(1))
+        year_token = named.group(2)
+        year = int(year_token) + (2000 if len(year_token) == 2 else 0)
+    if month is None or not 1 <= month <= 12 or not 2000 <= year <= 2199:
+        return None
+    return f"{root} {year:04d}-{month:02d}"
 
 
 def _naive_utc(value) -> datetime | None:
@@ -71,6 +106,7 @@ def _empty_assessment() -> dict:
         "outlier_count": 0,
         "outlier_cohort_count": 0,
         "basis_shift_count": 0,
+        "roll_transition_unassessed_count": 0,
         "unassessed_cohort_count": 0,
         "unmatched_fill_count": 0,
         "assessed_cohort_count": 0,
@@ -88,6 +124,7 @@ def assess_single_frame_prices(
     min_cohort_fills: int = SINGLE_FRAME_MIN_COHORT_FILLS,
     basis_shift_usd: float = SINGLE_FRAME_BASIS_SHIFT_USD,
     basis_min_sessions: int = SINGLE_FRAME_BASIS_MIN_SESSIONS,
+    contract_resolver: Callable[[str, date], str | None] | None = None,
 ) -> dict:
     """Assess injected fills against minute bars using a per-root/day basis.
 
@@ -132,6 +169,7 @@ def assess_single_frame_prices(
             "sensitivity_usd": None,
             "outliers": [],
             "basis_shift": None,
+            "roll_transition": None,
             "notes": [],
         }
         point_value = _finite_float(point_value_by_root.get(root))
@@ -242,6 +280,48 @@ def assess_single_frame_prices(
                 "delta_usd": delta_usd,
                 "shifted": delta_usd > shift_usd_value,
             }
+            if record["basis_shift"]["shifted"] and contract_resolver is not None:
+                # A root-only bar series can switch to the incoming contract before
+                # CrossTrade rolls the exact NT contract.  The resulting calendar
+                # spread is a plausible explanation, but schedule metadata alone
+                # cannot prove that the source frame was sound.  Mark the missing
+                # exact-contract coverage while retaining the H basis-shift signal;
+                # per-leg outlier detection remains active above as well.
+                try:
+                    parsed_source_contracts = [
+                        contract_month_key(fill.get("instrument"))
+                        for fill in cohort_fills
+                    ]
+                    source_contracts = sorted({
+                        key for key in parsed_source_contracts if key is not None
+                    })
+                    expected_contract = contract_month_key(
+                        contract_resolver(root, session_date)
+                    )
+                    next_contract = contract_month_key(
+                        contract_resolver(root, session_date + timedelta(days=1))
+                    )
+                except Exception as exc:
+                    record["notes"].append(
+                        f"contract roll lookup failed: {type(exc).__name__}"
+                    )
+                else:
+                    if (
+                        expected_contract is not None
+                        and next_contract is not None
+                        and expected_contract != next_contract
+                        and all(key is not None for key in parsed_source_contracts)
+                        and source_contracts == [expected_contract]
+                    ):
+                        record["roll_transition"] = {
+                            "source_contract": expected_contract,
+                            "next_contract": next_contract,
+                            "status": "exact_contract_reference_required",
+                        }
+                        record["notes"].append(
+                            "whole-root basis shift overlaps the scheduled contract roll; "
+                            "exact-contract reference required"
+                        )
         else:
             record["notes"].append(
                 f"basis shift unavailable: {len(prior)}/{basis_min_sessions} trailing sessions"
@@ -253,7 +333,11 @@ def assess_single_frame_prices(
     assessment["outlier_count"] = sum(len(cohort["outliers"]) for cohort in cohorts)
     assessment["outlier_cohort_count"] = sum(1 for cohort in cohorts if cohort["outliers"])
     assessment["basis_shift_count"] = sum(
-        1 for cohort in cohorts if cohort["basis_shift"] and cohort["basis_shift"]["shifted"]
+        1 for cohort in cohorts
+        if cohort["basis_shift"] and cohort["basis_shift"]["shifted"]
+    )
+    assessment["roll_transition_unassessed_count"] = sum(
+        1 for cohort in cohorts if cohort.get("roll_transition")
     )
     assessment["unassessed_cohort_count"] = sum(
         1 for cohort in cohorts if cohort["status"] != "assessed"
@@ -303,6 +387,21 @@ def build_single_frame_findings(assessment: dict) -> list[dict]:
             root = cohort.get("root")
             session_date = cohort.get("session_date")
             date_label = session_date.isoformat() if hasattr(session_date, "isoformat") else str(session_date)
+            roll_transition = cohort.get("roll_transition")
+            if roll_transition:
+                findings.append({
+                    "kind": "G_SINGLE_FRAME_ROLL_TRANSITION_UNASSESSED",
+                    "root": root,
+                    "session_date": session_date,
+                    "delta_usd": shift["delta_usd"],
+                    "source_contract": roll_transition["source_contract"],
+                    "next_contract": roll_transition["next_contract"],
+                    "detail": (
+                        f"{root} {date_label}: ${shift['delta_usd']:,.2f} whole-root basis move "
+                        f"over scheduled roll {roll_transition['source_contract']} -> "
+                        f"{roll_transition['next_contract']}; exact-contract reference required."
+                    ),
+                })
             findings.append({
                 "kind": "H_SINGLE_FRAME_BASIS_SHIFT",
                 "root": root,
@@ -333,6 +432,25 @@ def build_single_frame_findings(assessment: dict) -> list[dict]:
     return findings
 
 
+def format_single_frame_alert_cohort(
+    finding: dict, sensitivity_by_root: Mapping[str, float]
+) -> str:
+    """Render the detector leg that actually caused an H finding.
+
+    A basis-shift alert is governed by its measured shift threshold, not by the
+    independent per-leg outlier floor.  Keeping this distinction here prevents
+    operator recommendations from turning a whole-root signal into a fictitious
+    ``$750 per-leg`` finding.
+    """
+    root = finding.get("root", "?")
+    if finding.get("kind") == "H_SINGLE_FRAME_BASIS_SHIFT":
+        return f"{root} (whole-root basis shift ${finding.get('delta_usd', 0.0):,.2f})"
+    sensitivity = finding.get(
+        "sensitivity_usd", sensitivity_by_root.get(root, 0.0)
+    )
+    return f"{root} (minimum detectable per-leg frame error ${sensitivity:,.2f})"
+
+
 def print_single_frame_sanity(assessment: dict) -> None:
     """Print the compact operator-facing single-frame sanity section."""
     cohorts = assessment.get("cohorts", []) if isinstance(assessment, dict) else []
@@ -346,7 +464,12 @@ def print_single_frame_sanity(assessment: dict) -> None:
         date_label = session_date.isoformat() if hasattr(session_date, "isoformat") else str(session_date)
         if cohort.get("status") == "assessed":
             sensitivity = cohort.get("sensitivity_usd", 0.0)
-            verdict = "⚠ OUTLIERS" if cohort.get("outliers") else "✓ clean"
+            if cohort.get("outliers"):
+                verdict = "⚠ OUTLIERS"
+            elif cohort.get("roll_transition"):
+                verdict = "⚠ ALERT + COVERAGE-LIMITED"
+            else:
+                verdict = "✓ clean"
             print(
                 f"  {verdict} {root} {date_label} fills={cohort.get('assessed_count', 0)}/"
                 f"{cohort.get('fill_count', 0)} minimum detectable per-leg frame error=${sensitivity:,.2f}"
@@ -363,7 +486,16 @@ def print_single_frame_sanity(assessment: dict) -> None:
                 if notes:
                     print(f"    · {notes[0]}")
             elif shift.get("shifted"):
-                print(f"    ⚠ basis shift=${shift['delta_usd']:,.2f} from trailing median")
+                roll_transition = cohort.get("roll_transition")
+                if roll_transition:
+                    print(
+                        f"    ⚠ basis shift=${shift['delta_usd']:,.2f} from trailing median\n"
+                        f"    ⚑ ROLL-TRANSITION UNASSESSED; "
+                        f"{roll_transition['source_contract']} -> {roll_transition['next_contract']} "
+                        "requires an exact-contract reference before clearing the alert"
+                    )
+                else:
+                    print(f"    ⚠ basis shift=${shift['delta_usd']:,.2f} from trailing median")
         else:
             notes = "; ".join(cohort.get("notes") or []) or str(cohort.get("status"))
             print(
