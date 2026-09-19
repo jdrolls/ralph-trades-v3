@@ -23,6 +23,10 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from src.data.resampling import attach_cme_coverage_provenance
+from src.tradovate.instrument_identity import (
+    INSTRUMENT_MAP,
+    canonical_ibkr_instrument_id,
+)
 
 try:
     from ib_async import IB, ContFuture, BarData, Contract
@@ -71,7 +75,21 @@ STUCK_RECONNECT_THRESHOLD = 5
 # Tag stamped on every live_bars row so the diff script can attribute
 # observed drift to a specific deploy. Bump on any change to the writer
 # semantics or the bar-arrival timing path.
-LIVE_BARS_WRITER_VERSION = "v5.2.4-live-bars-instr"
+LIVE_BARS_WRITER_VERSION = "v5.2.5-live-bars-instr"
+
+# Historical subscription loads are useful for filling context, but their
+# database write time is not evidence that each old bar was observed live near
+# its close.  Keep a distinct tag so the first real-time completion callback can
+# replace that placeholder without refreshing an already-attested live row on a
+# duplicate callback/reconnect.
+LIVE_BARS_HISTORICAL_VERSION = "v5.2.5-live-bars-historical"
+
+# The pre-#1975 writer used one tag for historical and live rows, then the close
+# snapshot overwrote it.  A live completion callback may repair those legacy
+# rows only when their stored lag already violates the attestation contract.
+# Timely legacy rows remain immutable.
+LIVE_BARS_LEGACY_WRITER_VERSION = "v5.2.4-live-bars-instr"
+LIVE_BARS_LEGACY_SNAPSHOT_VERSION = "v5.2.4-live-bars-session-snapshot"
 
 # Allow operators to disable the writer at runtime without redeploying
 # (e.g. if PG load becomes a concern). Defaults to enabled.
@@ -91,7 +109,7 @@ _LIVE_BARS_TIMEFRAME = "1m"
 # was last touched by the original-print intraday path vs. the end-of-session
 # snapshot (which reflects accumulated IBKR revisions / refills — i.e. exactly
 # what the executor's signal evaluation saw via md_feed.get_bars()).
-LIVE_BARS_SNAPSHOT_VERSION = "v5.2.4-live-bars-session-snapshot"
+LIVE_BARS_SNAPSHOT_VERSION = "v5.2.5-live-bars-session-snapshot"
 
 
 def _in_ibkr_maintenance_window() -> bool:
@@ -108,65 +126,6 @@ def _in_ibkr_maintenance_window() -> bool:
     if now_et.hour == 0 and now_et.minute <= 15:
         return True
     return False
-
-# Ralph instrument ID -> IBKR (symbol, exchange) mapping
-# All use front-month continuous futures via ib_async's Future() qualifier
-INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
-    # Index futures
-    "ES.v.0": ("ES", "CME"),
-    "NQ.v.0": ("NQ", "CME"),
-    "YM.v.0": ("YM", "CBOT"),
-    "RTY.v.0": ("RTY", "CME"),
-    # Energy
-    "CL.v.0": ("CL", "NYMEX"),
-    "NG.v.0": ("NG", "NYMEX"),
-    "QM.v.0": ("QM", "NYMEX"),
-    # Metals (suspended on Apex but keep mapping for backtesting)
-    "GC.v.0": ("GC", "COMEX"),
-    "SI.v.0": ("SI", "COMEX"),
-    "PL.v.0": ("PL", "NYMEX"),
-    "HG.v.0": ("HG", "COMEX"),
-    # Bonds / Rates
-    "ZN.v.0": ("ZN", "CBOT"),
-    "ZB.v.0": ("ZB", "CBOT"),
-    "ZF.v.0": ("ZF", "CBOT"),
-    "ZT.v.0": ("ZT", "CBOT"),
-    "UB.v.0": ("UB", "CBOT"),
-    # Agriculture
-    "ZC.v.0": ("ZC", "CBOT"),
-    "ZS.v.0": ("ZS", "CBOT"),
-    # Currencies — IBKR uses 3-letter ISO codes, not CME 6-letter codes
-    "6E.v.0": ("EUR", "CME"),
-    "6J.v.0": ("JPY", "CME"),
-    "6B": ("GBP", "CME"),
-    "6C.v.0": ("CAD", "CME"),
-    "6A.v.0": ("AUD", "CME"),
-    "6S": ("CHF", "CME"),
-    # Mini / Micro instruments
-    "MES.v.0": ("MES", "CME"),
-    "MNQ.v.0": ("MNQ", "CME"),
-    "MYM.v.0": ("MYM", "CBOT"),
-    "M2K.v.0": ("M2K", "CME"),
-    "MGC.v.0": ("MGC", "COMEX"),
-    "MCL.v.0": ("MCL", "NYMEX"),
-    "SIL.v.0": ("SIL", "COMEX"),
-    "MNG.v.0": ("MNG", "NYMEX"),
-    "M6E.v.0": ("M6E", "CME"),
-    "M6A.v.0": ("M6A", "CME"),
-}
-
-
-def canonical_ibkr_instrument_id(instrument_id: str) -> str:
-    """Resolve a Ralph ID to a supported IBKR feed key without masking unknowns."""
-    if instrument_id in INSTRUMENT_MAP:
-        return instrument_id
-
-    continuous_candidate = f"{instrument_id}.v.0"
-    if continuous_candidate in INSTRUMENT_MAP:
-        return continuous_candidate
-
-    return instrument_id
-
 
 class IBKRFeed:
     """IBKR market data feed via IB Gateway.
@@ -803,8 +762,13 @@ class IBKRFeed:
                     db,
                     instrument_id,
                     records,
-                    executor_version=LIVE_BARS_WRITER_VERSION,
+                    executor_version=(
+                        LIVE_BARS_WRITER_VERSION
+                        if source == "live"
+                        else LIVE_BARS_HISTORICAL_VERSION
+                    ),
                     upsert=False,
+                    replace_historical=(source == "live"),
                 )
 
                 # Quiet log on the steady-state single-bar path; informative on
@@ -902,13 +866,16 @@ class IBKRFeed:
         records: list[dict],
         executor_version: str,
         upsert: bool,
+        replace_historical: bool = False,
     ) -> tuple[int, int, int]:
         """Write bar records to `live_bars`, reusing ONE column set + conflict key.
 
-        Both the intraday original-print path (``upsert=False`` → ``DO NOTHING``)
-        and the issue #370 session-close snapshot path (``upsert=True`` →
-        ``DO UPDATE``) funnel through here so they can NEVER diverge on the
-        column list or the conflict-target columns.
+        Historical placeholders use ``DO NOTHING``.  A completed real-time bar
+        may replace only a historical placeholder, recording honest row-aligned
+        capture provenance.  The issue #370 session-close snapshot updates the
+        OHLCV values signal evaluation actually saw while preserving that
+        original capture timestamp.  All paths share one column list and
+        conflict target.
 
         A bar whose OHLC ordering violates the ``live_bars_ohlc_ordered`` CHECK
         (issue #781 — the IBKR live feed occasionally emits an inverted/malformed
@@ -929,9 +896,12 @@ class IBKRFeed:
         from sqlalchemy import text
 
         # Identical column list + conflict target for both paths. The ONLY
-        # difference is the conflict ACTION: the intraday writer must stay
-        # DO NOTHING (preserve the original IBKR print); the snapshot writer
-        # overwrites the same minute with what signal-eval actually saw.
+        # difference is the conflict ACTION.  Snapshot OHLCV revisions must not
+        # destroy the original live-capture timestamp: doing so stamps every
+        # morning bar at session close and makes exact-source attestation report
+        # capture_too_late (#1975).  A live callback may replace only a tagged
+        # historical placeholder; duplicate live callbacks leave the first
+        # attested capture untouched.
         if upsert:
             conflict_clause = (
                 "ON CONFLICT (instrument_id, timeframe, bar_start_utc) "
@@ -941,8 +911,24 @@ class IBKRFeed:
                 "    low = EXCLUDED.low, "
                 "    close = EXCLUDED.close, "
                 "    volume = EXCLUDED.volume, "
-                "    captured_at = now(), "
                 "    executor_version = EXCLUDED.executor_version"
+            )
+        elif replace_historical:
+            conflict_clause = (
+                "ON CONFLICT (instrument_id, timeframe, bar_start_utc) "
+                "DO UPDATE SET "
+                "    open = EXCLUDED.open, "
+                "    high = EXCLUDED.high, "
+                "    low = EXCLUDED.low, "
+                "    close = EXCLUDED.close, "
+                "    volume = EXCLUDED.volume, "
+                "    captured_at = now(), "
+                "    executor_version = EXCLUDED.executor_version "
+                "WHERE live_bars.executor_version = :historical_executor_version "
+                "   OR (live_bars.executor_version IN "
+                "       (:legacy_writer_version, :legacy_snapshot_version) "
+                "       AND live_bars.captured_at - live_bars.bar_start_utc "
+                "           > INTERVAL '6 minutes')"
             )
         else:
             conflict_clause = (
@@ -1018,6 +1004,9 @@ class IBKRFeed:
                     "close": c,
                     "volume": vol,
                     "executor_version": executor_version,
+                    "historical_executor_version": LIVE_BARS_HISTORICAL_VERSION,
+                    "legacy_writer_version": LIVE_BARS_LEGACY_WRITER_VERSION,
+                    "legacy_snapshot_version": LIVE_BARS_LEGACY_SNAPSHOT_VERSION,
                 },
             )
             rows_attempted += 1

@@ -85,6 +85,31 @@ def test_live_reader_queries_exact_id_1m_and_session_window_and_maps_schema_loss
     }
 
 
+def test_bare_winner_id_reads_the_exact_canonical_executor_feed_key(monkeypatch):
+    """A bare DB identity must follow executor hydration, not read an empty alias."""
+    bare_strategy = list(STRATEGY)
+    bare_strategy[2] = "ZS"
+    start = START
+    rows = _live_rows(instrument="ZS.v.0")
+    monkeypatch.setattr(
+        pma,
+        "_load_cache_and_daily_frames",
+        lambda *_: (pd.DataFrame(), pd.DataFrame()),
+    )
+    db = _DB(rows)
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        db, tuple(bare_strategy), TARGET, as_of_utc=start + timedelta(hours=1)
+    )
+
+    assert error is None
+    assert frame is not None
+    assert db.calls[0][1]["instrument_id"] == "ZS.v.0"
+    assert metadata["instrument_id"] == "ZS"
+    assert metadata["live_instrument_id"] == "ZS.v.0"
+    assert metadata["live_attestation"]["status"] == "selected"
+
+
 def test_20260901_four_parquet_fresh_live_bars_fixture_selects_live_fallback(monkeypatch):
     """Four affected parquet consumers, no daily export: fresh exact live data enables parity."""
     # Historical cache context models the four-parquet incident without creating files.

@@ -38,6 +38,7 @@ from sqlalchemy import bindparam, text
 from src.config import MINI_INSTRUMENT_MAP
 from src.database.connection import SyncSessionLocal
 from src.live.canary_signal_evidence import PROCESS_COMMIT as AUDIT_SOURCE_COMMIT
+from src.tradovate.instrument_identity import canonical_ibkr_instrument_id
 import execution_fidelity_evidence as fidelity_evidence
 from src.live.signal_evidence import (
     build_source_window_receipt,
@@ -626,8 +627,13 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
     live evidence is retained as explicit audit degradation.
     """
     instrument_id = str(strategy[2])
+    live_instrument_id = canonical_ibkr_instrument_id(instrument_id)
     symbol = instrument_id.split(".")[0]
-    metadata = {"selected_source": None, "instrument_id": instrument_id}
+    metadata = {
+        "selected_source": None,
+        "instrument_id": instrument_id,
+        "live_instrument_id": live_instrument_id,
+    }
     try:
         cache, daily = _load_cache_and_daily_frames(symbol, target_date)
         # Keep the source-selection boundary typed even when a caller/test
@@ -641,8 +647,12 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
             strategy[10] if len(strategy) > 10 else None,
         )
         request = SourceSelectionRequest(
-            strategy_instrument_id=instrument_id,
-            requested_live_instrument_id=instrument_id,
+            # Mirror executor hydration exactly.  Winners may retain a bare DB
+            # identity such as ``ZS`` while the executor subscribes, evaluates,
+            # and records bars under the supported feed key ``ZS.v.0``.  This is
+            # still one exact source identity; it is not a root/sibling search.
+            strategy_instrument_id=live_instrument_id,
+            requested_live_instrument_id=live_instrument_id,
             target_session_date=target_date,
             timeframe="1m",
             session=session,
