@@ -6,6 +6,7 @@ export const queryKeys = {
     ['live-orders', limit, strategyId ?? null] as const,
   liveStrategyDetail: (id: number) => ['live-strategy-detail', id] as const,
   liveStrategyHistory: (id: number, offset = 0) => ['live-strategy-history', id, offset] as const,
+  liveStrategies: ['live-strategies'] as const,
   homeToday: ['home-today'] as const,
   statsEnhanced: ['stats-enhanced'] as const,
   activity: (limit: number) => ['activity', limit] as const,

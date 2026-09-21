@@ -15,6 +15,10 @@
     { "table": "archetype_catalog_targets", "privileges": ["SELECT", "INSERT", "UPDATE"] },
     { "table": "evidence_velocity_plans", "privileges": ["SELECT", "INSERT"] },
     { "table": "evidence_velocity_actions", "privileges": ["SELECT", "INSERT"] },
-    { "table": "evidence_velocity_repair_cycles", "privileges": ["SELECT", "INSERT"] }
+    { "table": "evidence_velocity_repair_cycles", "privileges": ["SELECT", "INSERT"] },
+    { "table": "live_strategy_execution_authorizations", "privileges": ["SELECT", "INSERT", "UPDATE"] },
+    { "table": "live_strategy_execution_authorization_events", "privileges": ["SELECT", "INSERT"] },
+    { "table": "live_strategy_operator_events", "privileges": ["SELECT", "INSERT"] },
+    { "table": "live_strategy_runtime_acknowledgements", "privileges": ["SELECT", "INSERT", "UPDATE"] }
   ]
 }

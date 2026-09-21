@@ -76,4 +76,11 @@ describe('operator activation CLI contract', () => {
       auditOutcomeKey(requestKey, 'activate_direct_acknowledged'),
     );
   });
+
+  test('the default CLI path delegates to the shared fast-activation core', async () => {
+    const source = await Bun.file(new URL('../operator-activate.ts', import.meta.url)).text();
+    expect(source).toContain("import { activatePropFarm } from '../api/src/lib/fast-activation.ts';");
+    expect(source).toContain('if (options.replace) return activateOperatorLegacy(options, db);');
+    expect(source).toContain('const response = await activatePropFarm(request, options.actor, db as unknown as SQL');
+  });
 });
