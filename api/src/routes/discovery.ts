@@ -1,13 +1,19 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
-import { requireBearerAuth } from '../middleware/auth';
+import { requireBearerAuth, requireFindStrategyReadBearerAuth } from '../middleware/auth';
 import { buildDiscoveryResponse, DISCOVERY_CONTRACT_VERSION, DISCOVERY_NORMALIZED_CONTRACT_VERSION,
   validateDiscoveryPublication, validateNormalizedDiscoveryPublication,
   normalizedResultSetHash,
   type DiscoveryCandidate, type DiscoveryPublication } from '../lib/discovery-contract';
 
 const router = new Hono();
-router.use('/api/discovery/shortlist', requireBearerAuth);
+// The canonical GET carries the scoped credential on its handler. Any other
+// method on this exact path remains on the internal boundary rather than
+// allowing the read credential to authorize a mutation-shaped request.
+router.use('/api/discovery/shortlist', async (c, next) => {
+  if (c.req.method === 'GET') return next();
+  return requireBearerAuth(c, next);
+});
 
 export type DiscoveryReplayContext = { mode: 'pinned_snapshot' | 'current_discovery'; refreshed: false };
 
@@ -47,7 +53,7 @@ function normalizedItemError(item: unknown): string | null {
   return null;
 }
 
-router.get('/api/discovery/shortlist', async (c) => {
+router.get('/api/discovery/shortlist', requireFindStrategyReadBearerAuth, async (c) => {
   const allowed = new Set(['publication_id', 'limit', 'offset', 'goal', 'product', 'plan', 'account_type', 'firm', 'drawdown_type', 'platform', 'instrument', 'session', 'account_size', 'evaluation_fee', 'activation_fee']);
   const unknown = [...new URL(c.req.url).searchParams.keys()].find((key) => !allowed.has(key));
   if (unknown) return c.json({ error: 'unsupported_discovery_parameter', parameter: unknown }, 400);

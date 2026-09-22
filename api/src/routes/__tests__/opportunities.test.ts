@@ -6,8 +6,10 @@ import {
   type OpportunityEvidenceRow,
 } from '../../lib/opportunity-contract';
 
-process.env.RALPH_API_INTERNAL_SECRET = 'opportunity-test-secret-32-characters';
+process.env.RALPH_API_INTERNAL_SECRET = 'route-internal-secret-at-least-32-characters';
+process.env.RALPH_FINDSTRATEGY_READ_SECRET = 'route-read-secret-at-least-32-characters';
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
+const readAuth = { authorization: `Bearer ${process.env.RALPH_FINDSTRATEGY_READ_SECRET}` };
 const fixture = await Bun.file(
   new URL('../../../../fixtures/opportunity-contract-v1.json', import.meta.url),
 ).json();
@@ -109,12 +111,23 @@ function catalogRow(overrides: Record<string, unknown> = {}) {
 }
 
 describe('GET /api/opportunities canonical decision contract', () => {
-  test('requires bearer auth even though it is read-only', async () => {
+  test('accepts only the scoped read bearer on the exact GET path', async () => {
     expect((await router.request(url())).status).toBe(401);
+    expect((await router.request(url(), { headers: auth })).status).toBe(401);
+    expect((await router.request(url(), { headers: { authorization: 'Bearer wrong' } })).status).toBe(401);
+  });
+
+  test('does not authorize adjacent paths or mutations with the scoped bearer', async () => {
+    expect((await router.request('/api/opportunities/catalog', { headers: readAuth })).status).toBe(401);
+    expect((await router.request('/api/opportunities/resolve', { headers: readAuth })).status).toBe(401);
+    expect((await router.request('/api/opportunities/anything', { headers: readAuth })).status).toBe(401);
+    expect((await router.request('/api/opportunities/', { headers: readAuth })).status).toBe(401);
+    expect((await router.request(url(), { method: 'POST', headers: readAuth })).status).toBe(401);
+    expect((await router.request('/api/opportunities/anything', { headers: auth })).status).toBe(404);
   });
 
   test('returns the shared golden order from an explicitly read-only snapshot', async () => {
-    const response = await router.request(url(), { headers: auth });
+    const response = await router.request(url(), { headers: readAuth });
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.items.map((item: { winner_id: string }) => item.winner_id)).toEqual(
@@ -126,7 +139,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
   });
 
   test('uses exact immutable identities, availability time, and mode-scoped run join', async () => {
-    await router.request(url(), { headers: auth });
+    await router.request(url(), { headers: readAuth });
     for (const fragment of [
       'wee.source_snapshot_id =', 'wee.source_snapshot_hash =',
       'wee.model_version =', 'wee.cost_model_version =',
@@ -164,7 +177,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
     const snapshotId = '24985582:24985585:24985582,24985583';
     rows.forEach((row) => { row.source_snapshot_id = snapshotId; });
 
-    const response = await router.request(url({ snapshot_id: snapshotId }), { headers: auth });
+    const response = await router.request(url({ snapshot_id: snapshotId }), { headers: readAuth });
 
     expect(response.status).toBe(200);
     expect(queryValues).toContain(snapshotId);
@@ -172,7 +185,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
 
   test('fails closed when a requested stage has no compatible evidence', async () => {
     rows = [];
-    const response = await router.request(url({ stage: 'new_eval_attempt', product: 'evaluation', plan: '50k-trailing-intraday' }), { headers: auth });
+    const response = await router.request(url({ stage: 'new_eval_attempt', product: 'evaluation', plan: '50k-trailing-intraday' }), { headers: readAuth });
     expect(response.status).toBe(409);
     const body = await response.json();
     expect(body.availability).toMatchObject({
@@ -185,7 +198,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
 
   test('never presents research-only evidence as actionable', async () => {
     rows = [structuredClone(fixture.rows[2])];
-    const response = await router.request(url(), { headers: auth });
+    const response = await router.request(url(), { headers: readAuth });
     expect(response.status).toBe(409);
     const body = await response.json();
     expect(body.recommendation).toBeNull();
@@ -204,7 +217,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
     ];
     for (const invalid of cases) {
       queryText = '';
-      const response = await router.request(url(invalid), { headers: auth });
+      const response = await router.request(url(invalid), { headers: readAuth });
       expect(response.status).toBe(400);
       expect(queryText).toBe('');
     }
@@ -215,7 +228,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
     rows = [rows[0]];
     const response = await router.request(url({
       strategy_scope_fingerprint: computeStrategyScopeFingerprint(rows),
-    }), { headers: auth });
+    }), { headers: readAuth });
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.items[0].reasons).toContain('stale_market_data');
@@ -224,14 +237,14 @@ describe('GET /api/opportunities canonical decision contract', () => {
 
   test('future core data and a false strategy-scope claim are hard failures', async () => {
     rows[0].data_end_at = '2026-09-15T00:00:00Z';
-    let response = await router.request(url(), { headers: auth });
+    let response = await router.request(url(), { headers: readAuth });
     expect(response.status).toBe(200);
     let body = await response.json();
     expect(body.items[0].reasons).toContain('future_data_cutoff');
     expect(body.items[0].integrity.hard_valid).toBe(false);
 
     rows = structuredClone(fixture.rows);
-    response = await router.request(url({ strategy_scope_fingerprint: '0'.repeat(64) }), { headers: auth });
+    response = await router.request(url({ strategy_scope_fingerprint: '0'.repeat(64) }), { headers: readAuth });
     expect(response.status).toBe(409);
     body = await response.json();
     expect(body.availability.status).toBe('strategy_scope_fingerprint_mismatch');
@@ -239,7 +252,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
   });
 
   test('round-trips a hash-bound cursor through the HTTP route', async () => {
-    const first = await router.request(url({ limit: 1 }), { headers: auth });
+    const first = await router.request(url({ limit: 1 }), { headers: readAuth });
     expect(first.status).toBe(200);
     const firstBody = await first.json();
     expect(firstBody.items.map((item: { winner_id: string }) => item.winner_id)).toEqual([
@@ -248,7 +261,7 @@ describe('GET /api/opportunities canonical decision contract', () => {
     expect(firstBody.pagination.next_cursor).toBeString();
 
     const second = await router.request(url({ limit: 1, cursor: firstBody.pagination.next_cursor }), {
-      headers: auth,
+      headers: readAuth,
     });
     expect(second.status).toBe(200);
     const secondBody = await second.json();
@@ -271,7 +284,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
   }
 
   test('rejects contradictory stage and partially supplied account state', async () => {
-    expect((await router.request(url({ stage: 'new_eval_attempt' }), { headers: auth })).status).toBe(400);
+    expect((await router.request(url({ stage: 'new_eval_attempt' }), { headers: readAuth })).status).toBe(400);
     for (const flag of ['purchased', 'untouched']) {
       const params = new URLSearchParams({ firm: 'apex', account_size: '50000', economic_context: 'purchased_untouched', [flag]: 'false' });
       const response = await router.request(`/api/opportunities/resolve?${params}`, { headers: auth });
@@ -304,7 +317,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     expect(body.publication).toMatchObject({ complete_inventory: true, excluded_candidate_count: 2 });
     // Replay parsing accepts the resolved user request without another template.
     rows = [];
-    expect((await router.request(body.canonical_url, { headers: auth })).status).toBe(409);
+    expect((await router.request(body.canonical_url, { headers: readAuth })).status).toBe(409);
   });
 
   test('refuses scope drift after closure and does not infer a horizon', async () => {
@@ -363,7 +376,7 @@ describe('GET /api/opportunities/catalog request identity discovery', () => {
     const resolved = await router.request(resolveUrl({ drawdown_type: 'intraday', platform: 'tradovate' }), { headers: auth });
     expect(resolved.status).toBe(200);
     const pin = await resolved.json();
-    const replay = await router.request(pin.canonical_url, { headers: auth });
+    const replay = await router.request(pin.canonical_url, { headers: readAuth });
     expect(replay.status).toBe(200);
     const canonical = await replay.json();
     expect(canonical.request.strategy_scope_fingerprint).toBe(pin.request.strategy_scope_fingerprint);

@@ -280,7 +280,7 @@ ssh ralph-live "curl -sI -H 'Cf-Access-Jwt-Assertion: bogus' http://127.0.0.1:30
 
 ## API Authentication (internal bearer)
 
-The Hono API at `api/src/index.ts` rejects mutating requests (`POST/PUT/PATCH/DELETE`) without `Authorization: Bearer $RALPH_API_INTERNAL_SECRET`. Read-only `GET`s and `/health` are unauthenticated — they're already gated by CF Access on the dashboard side and the blast radius of a leaked GET is bounded.
+The Hono API at `api/src/index.ts` rejects mutating requests (`POST/PUT/PATCH/DELETE`) without `Authorization: Bearer $RALPH_API_INTERNAL_SECRET`. Read-only `GET`s and `/health` are unauthenticated except the two FindStrategy canonical reads: exact `GET /api/discovery/shortlist` and exact `GET /api/opportunities` require `Authorization: Bearer $RALPH_FINDSTRATEGY_READ_SECRET`. The shared internal bearer is deliberately rejected on those two routes; every other opportunities route remains internal-bearer-only.
 
 ### How requests are authenticated end-to-end
 
@@ -308,6 +308,7 @@ Add to **both** services on ralph-live:
 `~/.config/systemd/user/ralph-api.service`:
 ```ini
 Environment=RALPH_API_INTERNAL_SECRET=<32+ char hex>
+Environment=RALPH_FINDSTRATEGY_READ_SECRET=<different 32+ char hex; same value in dashboard unit>
 Environment=RALPH_OPERATOR_SIGNING_SECRET=<different 32+ char random value>
 Environment=NODE_ENV=production
 ```
@@ -315,18 +316,19 @@ Environment=NODE_ENV=production
 `~/.config/systemd/user/ralph-dashboard.service`:
 ```ini
 Environment=RALPH_API_INTERNAL_SECRET=<same value as ralph-api>
+Environment=RALPH_FINDSTRATEGY_READ_SECRET=<same value as ralph-api>
 Environment=RALPH_OPERATOR_SIGNING_SECRET=<same operator-signing value as ralph-api>
 ```
 
-The same `RALPH_API_INTERNAL_SECRET` must also be exported in the shell that runs `bun run build` for the dashboard.
+The same `RALPH_API_INTERNAL_SECRET` and `RALPH_FINDSTRATEGY_READ_SECRET` must also be exported in the shell that runs `bun run build` for the dashboard. The dashboard holds both server-side credentials because it already proxies API calls with the stronger internal bearer; it injects the scoped bearer only for the two exact FindStrategy GET paths. Neither secret is exposed to the browser or copied into engine `.env`.
 
 ### Build-time guard
 
-`dashboard/scripts/check-env.js` refuses to build a production bundle if `RALPH_API_INTERNAL_SECRET` is unset or under 32 chars.
+`dashboard/scripts/check-env.js` refuses to build a production bundle unless the internal and FindStrategy read secrets are distinct values of at least 32 characters.
 
 ### Runtime guard (API)
 
-`api/src/index.ts` `process.exit(1)` at startup in production if `RALPH_API_INTERNAL_SECRET` is unset or under 32 chars. Systemd will keep restarting until you fix it — that's intentional, the alternative is silent unauthenticated production.
+`api/src/index.ts` `process.exit(1)` at startup in production if either required secret is unset, weak, or equal. Systemd will keep restarting until you fix it — that's intentional, the alternative is silent unauthenticated production.
 
 ### Verification probes
 
@@ -344,7 +346,7 @@ ssh ralph-live "curl -s http://127.0.0.1:4000/api/health"
 # → {"status":"ok",...}
 ```
 
-### Rotating the secret
+### Rotating the shared internal secret
 
 1. Generate: `openssl rand -hex 32`
 2. Update both systemd unit env directives
@@ -355,6 +357,19 @@ ssh ralph-live "curl -s http://127.0.0.1:4000/api/health"
              systemctl --user restart ralph-dashboard'
    ```
 4. Re-run the verification probes above.
+
+### Rotating the FindStrategy read secret
+
+This credential authorizes only exact `GET /api/discovery/shortlist` and exact `GET /api/opportunities`; it is distinct from the dashboard's stronger shared internal bearer. The dashboard retains a server-side copy solely to inject this scoped value for those two exact paths.
+
+```bash
+# The value is supplied through stdin and is never placed in the SSH command.
+openssl rand -hex 32 | bash scripts/install-findstrategy-read-secret.sh
+# Check a protected candidate without changing either unit or restarting services.
+bash scripts/install-findstrategy-read-secret.sh --check < /path/to/protected-secret-file
+```
+
+The installer atomically updates `ralph-api.service` and `ralph-dashboard.service`, runs `systemctl --user daemon-reload`, restarts the API, then calls the canonical dashboard deploy script so the new server-side middleware credential is compiled into the dashboard artifact. It never changes `engine/.env`.
 
 ### Issue + PR
 

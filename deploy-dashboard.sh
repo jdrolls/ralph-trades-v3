@@ -16,7 +16,16 @@ cd ~/live/ralph-trades-v3/dashboard
 echo "Stopping ralph-dashboard.service..."
 systemctl --user stop ralph-dashboard.service
 
-# Build production bundle
+# Build production bundle. The dashboard middleware server-injects both API
+# credentials, so the build-time guard needs the scoped read secret too.
+API_INTERNAL_SECRET="$(grep -oE '^Environment=RALPH_API_INTERNAL_SECRET=.*' "$HOME/.config/systemd/user/ralph-dashboard.service" | head -1 | cut -d= -f3-)"
+FINDSTRATEGY_READ_SECRET="$(grep -oE '^Environment=RALPH_FINDSTRATEGY_READ_SECRET=.*' "$HOME/.config/systemd/user/ralph-dashboard.service" | head -1 | cut -d= -f3-)"
+if [[ ${#API_INTERNAL_SECRET} -lt 32 || ${#FINDSTRATEGY_READ_SECRET} -lt 32 ]]; then
+  echo "✗ dashboard API credentials are missing or weak in ralph-dashboard.service"
+  exit 1
+fi
+export RALPH_API_INTERNAL_SECRET="$API_INTERNAL_SECRET"
+export RALPH_FINDSTRATEGY_READ_SECRET="$FINDSTRATEGY_READ_SECRET"
 echo "Building production bundle..."
 ARTIFACT_SHA="$(git -C ~/live/ralph-trades-v3 rev-parse HEAD)"
 ~/.bun/bin/bun run build

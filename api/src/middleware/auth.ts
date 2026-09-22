@@ -16,12 +16,25 @@ import type { Context, Next } from 'hono';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const STARTUP_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? '';
+const STARTUP_FINDSTRATEGY_READ_SECRET = process.env.RALPH_FINDSTRATEGY_READ_SECRET ?? '';
 const STARTUP_OPERATOR_SECRET = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? '';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 if (IS_PROD && STARTUP_INTERNAL_SECRET.length < 32) {
   console.error(
     '[ralph-api] FATAL: RALPH_API_INTERNAL_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
+  );
+  process.exit(1);
+}
+if (IS_PROD && STARTUP_FINDSTRATEGY_READ_SECRET.length < 32) {
+  console.error(
+    '[ralph-api] FATAL: RALPH_FINDSTRATEGY_READ_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
+  );
+  process.exit(1);
+}
+if (IS_PROD && STARTUP_FINDSTRATEGY_READ_SECRET === STARTUP_INTERNAL_SECRET) {
+  console.error(
+    '[ralph-api] FATAL: RALPH_FINDSTRATEGY_READ_SECRET must differ from RALPH_API_INTERNAL_SECRET. Refusing to start.',
   );
   process.exit(1);
 }
@@ -107,6 +120,40 @@ export async function requireBearerAuth(c: Context, next: Next) {
   }
   return next();
 }
+
+/**
+ * Authenticates the two FindStrategy canonical read handlers only when attached
+ * directly to those handlers. It deliberately has no shared-secret fallback:
+ * accepting RALPH_API_INTERNAL_SECRET here would turn a read credential into a
+ * mutation credential by equivalence.
+ */
+type FindStrategyReadSecrets = { readSecret: string; internalSecret: string };
+
+/** Testable factory; production reads the process environment at request time. */
+export function createFindStrategyReadBearerAuth(
+  readSecrets: () => FindStrategyReadSecrets = () => ({
+    readSecret: process.env.RALPH_FINDSTRATEGY_READ_SECRET ?? '',
+    internalSecret: process.env.RALPH_API_INTERNAL_SECRET ?? '',
+  }),
+) {
+  return async function requireFindStrategyReadBearerAuth(c: Context, next: Next) {
+    const { readSecret, internalSecret } = readSecrets();
+    // A duplicate credential would make the internal bearer valid on this
+    // boundary. Fail closed even outside production, where startup validation is
+    // intentionally less strict for local development.
+    if (!readSecret || (internalSecret && readSecret === internalSecret)) {
+      return c.json({ error: 'service_unavailable' }, 503);
+    }
+
+    const header = c.req.header('authorization') ?? '';
+    if (!timingSafeEqualStr(header, `Bearer ${readSecret}`)) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    return next();
+  };
+}
+
+export const requireFindStrategyReadBearerAuth = createFindStrategyReadBearerAuth();
 
 export async function authMiddleware(c: Context, next: Next) {
   if (!MUTATING_METHODS.has(c.req.method)) return next();
