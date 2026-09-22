@@ -885,7 +885,8 @@ export type FastActivationOutcome = 'loaded' | 'waiting_for_executor' | 'ack_tim
 export interface FastActivationResponse {
   outcome: FastActivationOutcome;
   committed: boolean;
-  enabled: boolean;
+  /** null means current enablement could not be verified; never assume the seat is off. */
+  enabled: boolean | null;
   replayed: boolean;
   assignment_id: number | null;
   prop_farm_account_id: number | null;
@@ -901,7 +902,7 @@ function isFastActivationResponse(value: unknown): value is FastActivationRespon
   return typeof body.outcome === 'string'
     && ['loaded', 'waiting_for_executor', 'ack_timeout', 'blocked', 'conflict', 'invalid'].includes(body.outcome)
     && typeof body.committed === 'boolean'
-    && typeof body.enabled === 'boolean'
+    && (typeof body.enabled === 'boolean' || body.enabled === null)
     && typeof body.replayed === 'boolean'
     && (typeof body.assignment_id === 'number' || body.assignment_id === null)
     && (typeof body.prop_farm_account_id === 'number' || body.prop_farm_account_id === null)
@@ -920,6 +921,17 @@ async function postFastActivation(request: FastActivationRequest): Promise<FastA
   });
   const body = await res.json().catch(() => null) as unknown;
   if (isFastActivationResponse(body) && (res.ok || res.status === 409 || res.status === 422)) return body;
+  // This exact error is emitted by schema validation before the domain write.
+  // Other untyped responses retain an unknown commit outcome and require replay.
+  if (res.status === 422 && body && typeof body === 'object'
+    && (body as Record<string, unknown>).code === 'invalid_request') {
+    return {
+      outcome: 'invalid', committed: false, enabled: false, replayed: false,
+      assignment_id: null, prop_farm_account_id: null, authorization_revision: 0,
+      configuration_fingerprint: null, runtime_state: 'not_loaded',
+      detail: parseApiError(res.status, JSON.stringify(body)),
+    };
+  }
   throw new Error(parseApiError(res.status, body ? JSON.stringify(body) : ''));
 }
 

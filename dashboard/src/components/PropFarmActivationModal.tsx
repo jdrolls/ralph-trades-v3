@@ -418,7 +418,7 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
             <div>PFA: {receipt.prop_farm_account_id ?? '—'}</div><div>Assignment: {receipt.assignment_id ?? '—'}</div>
             <div>Authorization revision: {receipt.authorization_revision}</div><div>Runtime: {receipt.runtime_state}</div>
             <div className="sm:col-span-2 break-all">Config fingerprint: {receipt.configuration_fingerprint ?? '—'}</div>
-            <div>Committed: {receipt.committed ? 'yes' : 'no'}</div><div>Replayed: {receipt.replayed ? 'yes' : 'no'}</div>
+            <div>Committed: {receipt.committed ? 'yes' : 'no'}</div><div>Enabled: {receipt.enabled === null ? 'unknown — do not assume off' : receipt.enabled ? 'yes' : 'no'}</div><div>Replayed: {receipt.replayed ? 'yes' : 'no'}</div>
           </div>
           {submittedRequest && <p className="mt-2">Reason: {submittedRequest.mode === 'operator_direct' ? submittedRequest.reason : 'Normal eligibility path (no operator-direct reason)'}</p>}
           {receipt.detail && <p className="mt-2">Detail: {receipt.detail}</p>}

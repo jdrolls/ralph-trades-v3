@@ -49,7 +49,8 @@ export type ParseResult = { ok: true; value: OperatorOptions } | { ok: false; er
 
 export type ActivationResult = {
   verdict: ActivationVerdict;
-  enabled: boolean;
+  enabled: boolean | null;
+  contractSize?: number;
   assignmentId: number | null;
   simAccountId: number | null;
   propFarmAccountId: number | null;
@@ -303,14 +304,14 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
     if (!Number.isSafeInteger(simAccountId) || simAccountId <= 0) return inputErrorResult('resolved master has an invalid identity');
     const byUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.strategy);
     const winnerRows = byUuid
-      ? await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status, r.contract_size,
+      ? await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status,
           ls.id AS assignment_id, ls.is_enabled, ls.updated_at::text AS assignment_updated_at, ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
-          FROM winners w JOIN runs r ON r.id=w.run_id AND r.optimization_mode=w.winner_mode
+          FROM winners w
           LEFT JOIN live_strategies ls ON ls.winner_id=w.id AND ls.sim_account_id=$2
           WHERE w.id=$1`, [options.strategy, simAccountId])
-      : await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status, r.contract_size,
+      : await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status,
           ls.id AS assignment_id, ls.is_enabled, ls.updated_at::text AS assignment_updated_at, ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
-          FROM winners w JOIN runs r ON r.id=w.run_id AND r.optimization_mode=w.winner_mode
+          FROM winners w
           LEFT JOIN live_strategies ls ON ls.winner_id=w.id AND ls.sim_account_id=$2
           WHERE lower(w.name)=lower($1) ORDER BY w.id`, [options.strategy, simAccountId]);
     const winnerResolution = resolveUnique(winnerRows, 'strategy');
@@ -320,8 +321,9 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
     if (!followerResolution.ok) return inputErrorResult(followerResolution.error);
     const winner = winnerResolution.row;
     const follower = followerResolution.row;
-    const contractSize = positiveNumber(winner.assignment_contract_size) ?? positiveNumber(winner.contract_size);
-    if (contractSize === null) return inputErrorResult('strategy has no positive backtest or existing assignment contract size');
+    // Match the legacy executor's one-contract default. Research sizing is not
+    // an attended instruction to increase live exposure. Preserve configured sizes.
+    const contractSize = positiveNumber(winner.assignment_contract_size) ?? 1;
     const propFarmAccountId = Number(follower.id);
     if (!Number.isSafeInteger(propFarmAccountId) || propFarmAccountId <= 0) {
       return inputErrorResult('resolved follower has an invalid identity');
@@ -363,6 +365,7 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
         return { ok: true, route: coverage.route };
       },
     });
+    result.contractSize = request.config.contract_size;
     result.assignmentId = response.assignment_id;
     result.simAccountId = simAccountId;
     result.propFarmAccountId = response.prop_farm_account_id ?? propFarmAccountId;

@@ -11,6 +11,26 @@ const request: FastActivationRequest = {
 };
 
 describe('livePropFarmActivate', () => {
+  test('schema rejection is a known uncommitted receipt that permits correcting the input', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: 'invalid_request', error: 'daily_loss_limit exceeds limit' }), { status: 422 });
+    try {
+      const result = await api.livePropFarmActivate(request);
+      expect(result).toMatchObject({ outcome: 'invalid', committed: false, enabled: false });
+      expect(result.detail).toContain('daily_loss_limit');
+    } finally { globalThis.fetch = originalFetch; }
+  });
+
+  test('unexpected errors retain an unknown commit outcome rather than offering a new mutation', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      for (const status of [422, 500]) {
+        globalThis.fetch = async () => new Response(JSON.stringify({ code: 'unexpected', error: 'receipt unavailable' }), { status });
+        await expect(api.livePropFarmActivate(request)).rejects.toThrow();
+      }
+    } finally { globalThis.fetch = originalFetch; }
+  });
+
   test('preserves a typed blocked receipt from the endpoint instead of throwing away its detail', async () => {
     const originalFetch = globalThis.fetch;
     let captured: RequestInit | undefined;

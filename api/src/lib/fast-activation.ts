@@ -10,7 +10,8 @@ export type ActivationOutcome = 'loaded' | 'waiting_for_executor' | 'ack_timeout
 export type FastActivationResponse = {
   outcome: ActivationOutcome;
   committed: boolean;
-  enabled: boolean;
+  /** null means current enablement could not be verified; never assume the seat is off. */
+  enabled: boolean | null;
   replayed: boolean;
   assignment_id: number | null;
   prop_farm_account_id: number | null;
@@ -144,7 +145,7 @@ async function waitForExactAck(q: Query, assignmentId: number, fingerprint: stri
   const deadline = now().getTime() + Math.max(1, Math.min(dependencies.acknowledgementTimeoutMs ?? 8_000, 59_000));
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let latest: Row | null = null;
-  let enabled = false;
+  let enabled: boolean | null = null;
   while (now().getTime() < deadline) {
     const current = first(await q`
       SELECT ls.is_enabled, live_strategy_configuration_fingerprint(ls.id) AS fingerprint,
@@ -203,7 +204,7 @@ async function preflight(q: Query, request: FastActivationRequest, dependencies:
 function responseFromEvent(event: Row, replayed: boolean): FastActivationResponse {
   const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
   return {
-    outcome: 'waiting_for_executor', committed: true, enabled: true, replayed,
+    outcome: 'waiting_for_executor', committed: true, enabled: null, replayed,
     assignment_id: positive(event.live_strategy_id), prop_farm_account_id: positive(payload.prop_farm_account_id),
     authorization_revision: Number(payload.authorization_revision ?? 0),
     configuration_fingerprint: typeof payload.configuration_fingerprint === 'string' ? payload.configuration_fingerprint : null,
@@ -222,7 +223,7 @@ async function withCurrentAck(q: Query, response: FastActivationResponse, reques
     return { ...response, ...ack };
   } catch {
     // A failed receipt lookup must never erase the durable commit fact.
-    return { ...response, enabled: false, outcome: 'blocked', runtime_state: 'unavailable', detail: 'activation committed; current executor state is unavailable' };
+    return { ...response, enabled: null, outcome: 'blocked', runtime_state: 'unavailable', detail: 'activation committed; current executor state is unavailable' };
   }
 }
 

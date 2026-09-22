@@ -243,6 +243,20 @@ async function main(): Promise<void> {
   assert(!sibling.committed && sibling.detail?.startsWith('pfa_cached_attribution_conflict'), 'new follower cannot change an enabled sibling seat');
   assert(await count('prop_farm_accounts') === 0, 'sibling rejection rolls back the purchase');
 
+  await setup();
+  const unavailableDb = new Proxy(db, {
+    apply(target, context, args) {
+      if (String(args[0]?.[0]).includes('SELECT clock_timestamp()::text')) throw new Error('simulated post-commit connection failure');
+      return Reflect.apply(target, context, args);
+    },
+  });
+  const unavailable = await activatePropFarm(direct, 'operator-a', unavailableDb as never, { preflight });
+  assert(unavailable.committed && unavailable.enabled === null && unavailable.runtime_state === 'unavailable', 'post-commit read failure reports unknown enablement, never disabled');
+  assert((await db`SELECT is_enabled FROM live_strategies`)[0].is_enabled === true, 'failed receipt read leaves the committed enablement intact');
+  await db`UPDATE live_strategies SET is_enabled=false`;
+  const unavailableReplay = await activatePropFarm(direct, 'operator-a', unavailableDb as never);
+  assert(unavailableReplay.committed && unavailableReplay.replayed && unavailableReplay.enabled === null, 'unavailable replay cannot assert either current enabled state');
+
   console.log('PASS #1986 isolated PostgreSQL: atomic creation, rollback guards, replay/conflict, direct gate rejection, authorization supersession, and ACK timeout classification');
 }
 

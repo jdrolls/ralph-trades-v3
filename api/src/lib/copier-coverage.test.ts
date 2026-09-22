@@ -1,9 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { verifyServerCopierRoute } from './copier-coverage';
 
 class FakeChild extends EventEmitter {
   stdout = new EventEmitter();
+  stderr = new EventEmitter();
   kill() { return true; }
 }
 
@@ -52,6 +56,37 @@ describe('server Copier coverage adapter', () => {
         return child as never;
       }) as never);
     expect((await result).ok).toBe(false);
+  });
+
+  test('uses the engine virtual environment and sanitizes dependency failures', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'copier-python-'));
+    const previousRoot = process.env.RALPH_REPO_DIR;
+    try {
+      mkdirSync(join(root, 'scripts'), { recursive: true });
+      mkdirSync(join(root, 'engine', '.venv', 'bin'), { recursive: true });
+      writeFileSync(join(root, 'scripts', 'copier_coverage_reconcile.py'), '');
+      const interpreter = join(root, 'engine', '.venv', 'bin', 'python3');
+      writeFileSync(interpreter, '');
+      process.env.RALPH_REPO_DIR = root;
+      let actualCommand = '';
+      const child = new FakeChild();
+      const result = await verifyServerCopierRoute({ master: 'SimCT-1', instrument: 'CL.v.0', follower: 'PA-1', firm: 'apex' }, 100,
+        ((command: string) => {
+          actualCommand = command;
+          queueMicrotask(() => {
+            child.stderr.emit('data', Buffer.from('ModuleNotFoundError: sqlalchemy; diagnostic-sensitive-value'));
+            child.emit('close', 1);
+          });
+          return child as never;
+        }) as never);
+      expect(actualCommand).toBe(interpreter);
+      expect(result).toEqual({ ok: false, detail: 'copier coverage dependency unavailable; provision the engine virtual environment' });
+      expect(JSON.stringify(result)).not.toContain('diagnostic-sensitive-value');
+    } finally {
+      if (previousRoot === undefined) delete process.env.RALPH_REPO_DIR;
+      else process.env.RALPH_REPO_DIR = previousRoot;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('the HTTP activation implementation never invokes the Bun CLI', async () => {

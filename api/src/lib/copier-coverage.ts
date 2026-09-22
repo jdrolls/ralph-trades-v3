@@ -11,7 +11,7 @@ export type CopierRoute = {
   verdict?: string;
 };
 export type CopierCoverage = { ok: true; route: CopierRoute } | { ok: false; detail: string };
-export type CopierSpawn = (command: string, args: string[], options: { cwd: string; stdio: ['ignore', 'pipe', 'ignore']; env: NodeJS.ProcessEnv }) => ChildProcess;
+export type CopierSpawn = (command: string, args: string[], options: { cwd: string; stdio: ['ignore', 'pipe', 'pipe']; env: NodeJS.ProcessEnv }) => ChildProcess;
 
 function parseLastJson(stdout: string): CopierRoute | null {
   for (const line of stdout.trim().split(/\r?\n/).reverse()) {
@@ -51,18 +51,28 @@ export async function verifyServerCopierRoute(
     '--check-instrument', route.instrument, '--check-follower', route.follower, '--check-firm', route.firm, '--json'];
   let child: ChildProcess;
   try {
-    child = spawnImpl('python3', args, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env } });
+    const enginePython = join(root, 'engine', '.venv', 'bin', 'python3');
+    const python = existsSync(enginePython) ? enginePython : 'python3';
+    child = spawnImpl(python, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env } });
   } catch {
     return { ok: false, detail: 'copier coverage command could not be started' };
   }
   return await new Promise((resolve) => {
     let stdout = '';
+    let stderr = '';
     let settled = false;
     const finish = (result: CopierCoverage) => { if (!settled) { settled = true; clearTimeout(timer); resolve(result); } };
     child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-8192); });
     child.once('error', () => finish({ ok: false, detail: 'copier coverage command could not be started' }));
     child.once('close', (code) => {
-      if (code !== 0) { finish({ ok: false, detail: 'copier coverage command failed' }); return; }
+      if (code !== 0) {
+        // Never echo arbitrary Python/SQL diagnostics, which may contain credentials.
+        const detail = stderr.includes('ModuleNotFoundError')
+          ? 'copier coverage dependency unavailable; provision the engine virtual environment'
+          : `copier coverage command failed (exit ${code ?? 'signal'})`;
+        finish({ ok: false, detail }); return;
+      }
       const observed = parseLastJson(stdout);
       const exact = observed?.verdict === 'mirrorable'
         && observed.requested_master === route.master

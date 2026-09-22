@@ -31,7 +31,10 @@ use `--actor` or `RALPH_OPERATOR_ACTOR` when a stronger attributable identity
 is available. The ordinary CLI path delegates to the same activation core as
 the dashboard. `--replace` is required to replace an occupied execution slot;
 it retains its explicit incumbent-disable workflow and still fails closed for
-open positions or pending orders.
+open positions or pending orders. New CLI assignments use one contract, matching
+the prior executor default; research run sizing is never inherited. Existing
+configured assignment sizing is retained and the standard CLI receipt reports
+`contractSize`. Configure a different live size explicitly before activation.
 
 The named master and follower must already exist in the live account inventory.
 That inventory is authoritative for account size, lifecycle, drawdown type, and
@@ -75,7 +78,8 @@ or `ack_timeout` means the transaction committed but the executor has not yet
 acknowledged the exact assignment/fingerprint/revision; the modal replays the immutable request through the same receipt checks. Each
 check requires a new database-timed observation and verifies current enablement,
 entry eligibility, operation identity, revision, and fingerprint. `committed`
-is historical; `enabled` reports current verified enablement. A superseded or
+is historical; `enabled` reports current verified enablement, or `null` when
+a receipt read fails. Unknown enablement must never be interpreted as off. A superseded or
 disabled operation never reports loaded.
 
 ## Result contract
