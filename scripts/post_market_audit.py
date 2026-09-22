@@ -3901,13 +3901,73 @@ def reconcile_nt_csv_persistence(
 ) -> tuple[list[dict], list[dict]]:
     """Split Grid rows into true source-only fills and loud ambiguous evidence.
 
-    A match is accepted only when it is one-to-one in both directions.  This
-    suppresses attribution-only false positives for physically persisted fills
-    without guessing when same-second partial fills share the same physical
-    fields after the Grid export truncates sub-second timestamps.
+    The Grid export truncates timestamps to whole seconds, so legitimate partial
+    fills can form an indistinguishable cohort even though ``nt_executions``
+    retains their distinct sub-second timestamps.  Reconcile that cohort by
+    maximum cardinality: when every CSV row has a distinct persisted candidate,
+    physical persistence is proven without inventing an individual pairing.
+
+    If a cohort has fewer persisted candidates than CSV rows, the unmatched row
+    remains degraded rather than becoming an attributed race miss.  We still do
+    not know *which* indistinguishable native execution failed to persist.
     """
+    duplicate_stable_identities: dict[str, list[str]] = {}
+    duplicate_row_indexes: set[int] = set()
+    for field in ("id", "execution_id"):
+        indexes_by_value: dict[str, list[int]] = defaultdict(list)
+        for row_idx, row in enumerate(persisted_nt_execs):
+            value = row.get(field)
+            if value is not None and value != "":
+                indexes_by_value[str(value)].append(row_idx)
+        duplicate_values = {
+            value: indexes
+            for value, indexes in indexes_by_value.items()
+            if len(indexes) > 1
+        }
+        if duplicate_values:
+            duplicate_stable_identities[field] = sorted(duplicate_values)
+            for indexes in duplicate_values.values():
+                duplicate_row_indexes.update(indexes)
+    if duplicate_stable_identities:
+        affected_accounts = sorted({
+            str(persisted_nt_execs[idx].get("account"))
+            for idx in duplicate_row_indexes
+            if persisted_nt_execs[idx].get("account")
+        })
+        affected_instruments = sorted({
+            str(persisted_nt_execs[idx].get("instrument"))
+            for idx in duplicate_row_indexes
+            if persisted_nt_execs[idx].get("instrument")
+        })
+        duplicate_summary = "; ".join(
+            f"{field}={values[:5]}" + ("..." if len(values) > 5 else "")
+            for field, values in duplicate_stable_identities.items()
+        )
+        candidate_persisted_ids = [
+            persisted_nt_execs[idx].get("id")
+            for idx in sorted(duplicate_row_indexes)
+        ]
+        return [], [{
+            "kind": "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED",
+            "account": affected_accounts[0] if len(affected_accounts) == 1 else None,
+            "instrument": (
+                affected_instruments[0] if len(affected_instruments) == 1 else None
+            ),
+            "nt_time": None,
+            "unattributed": True,
+            "candidate_persisted_ids": candidate_persisted_ids,
+            "duplicate_stable_identities": duplicate_stable_identities,
+            "affected_accounts": affected_accounts,
+            "affected_instruments": affected_instruments,
+            "detail": (
+                "persisted nt_executions input contains duplicate stable identity "
+                f"values ({duplicate_summary}) for accounts={affected_accounts or ['?']} "
+                f"instruments={affected_instruments or ['?']}; candidate capacity "
+                "is untrustworthy, so F_BUG_RACE_FILL_MISS classification was suppressed"
+            ),
+        }]
+
     candidates_by_csv: dict[int, list[int]] = {}
-    csvs_by_persisted: dict[int, list[int]] = defaultdict(list)
     for csv_idx, csv_exec in enumerate(nt_execs):
         matches = [
             persisted_idx
@@ -3915,17 +3975,34 @@ def reconcile_nt_csv_persistence(
             if _csv_exec_matches_persisted(csv_exec, persisted)
         ]
         candidates_by_csv[csv_idx] = matches
-        for persisted_idx in matches:
-            csvs_by_persisted[persisted_idx].append(csv_idx)
+
+    # Find a one-to-one assignment across the candidate graph. Candidate
+    # edges already require exact account/instrument/side/order/qty/price and the
+    # same half-open source-second bucket, so today's graph decomposes into disjoint
+    # complete-bipartite identity cohorts: two CSV rows either have the same
+    # candidate list or disjoint lists. Greedy selection is therefore maximum
+    # cardinality without recursion. A full assignment proves cohort-level physical
+    # persistence even when multiple assignments are equivalent. It is used only
+    # for presence/absence; it is never exposed as exact native-execution attribution.
+    used_persisted: set[int] = set()
+    matched_csv: set[int] = set()
+    for csv_idx, candidates in candidates_by_csv.items():
+        distinct_candidate = next(
+            (idx for idx in candidates if idx not in used_persisted),
+            None,
+        )
+        if distinct_candidate is not None:
+            used_persisted.add(distinct_candidate)
+            matched_csv.add(csv_idx)
 
     source_only = []
     degraded = []
     for csv_idx, csv_exec in enumerate(nt_execs):
         candidates = candidates_by_csv[csv_idx]
+        if csv_idx in matched_csv:
+            continue
         if not candidates:
             source_only.append(csv_exec)
-            continue
-        if len(candidates) == 1 and len(csvs_by_persisted[candidates[0]]) == 1:
             continue
         degraded.append({
             "kind": "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED",
@@ -3938,8 +4015,9 @@ def reconcile_nt_csv_persistence(
             ],
             "detail": (
                 f"Grid execution {csv_exec.get('exec_id') or '?'} at "
-                f"{csv_exec.get('ts_utc')} has {len(candidates)} persisted candidate(s); "
-                "same-second/partial-fill identity is ambiguous, so no strategy or "
+                f"{csv_exec.get('ts_utc')} could not obtain a distinct persisted "
+                f"candidate from {len(candidates)} candidate(s); same-second/partial-fill "
+                "cardinality is insufficient, so no strategy or "
                 "F_BUG_RACE_FILL_MISS attribution was guessed"
             ),
         })
