@@ -615,7 +615,7 @@ class _DriveExecutor:
         self.save_state_calls: list = []
         # Recovery tests run independently of wall-clock / weekend state;
         # production supplies the real shared CME predicate.
-        self._is_cme_market_open = lambda: True
+        self._is_cme_market_open = lambda **kwargs: True
         self._orphan_alert_subject = lambda strategy: f"{strategy.id}:test-incident"
 
     async def _send_telegram(self, msg: str) -> bool:
@@ -811,7 +811,7 @@ async def test_run_orphan_recovery_parks_while_cme_is_closed(monkeypatch):
     strategy.orphan_quarantined_at = datetime.now()
     market_states = iter([False, True])
 
-    def _market_open():
+    def _market_open(**kwargs):
         return next(market_states, True)
 
     harness._is_cme_market_open = _market_open
@@ -862,7 +862,7 @@ async def test_run_orphan_recovery_resumes_after_cme_reopens_for_globex_seat(mon
     trader = _StubCTTrader(positions_sequence=[[open_pos]])
     harness = _DriveExecutor(trader)
     market_states = iter([False, True, True])
-    harness._is_cme_market_open = lambda: next(market_states, True)
+    harness._is_cme_market_open = lambda **kwargs: next(market_states, True)
     stub_db = _StubDB(rows=[
         _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
     ])
