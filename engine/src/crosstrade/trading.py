@@ -64,6 +64,9 @@ _TREASURY_MONTHS = {3, 6, 9, 12}
 _MONTHLY_EARLY_ROLL_DAYS = {
     "CL": 7,
     "MCL": 7,
+    # QM stops trading one business day before CL (NYMEX rule 401102.F).
+    # Use the crude-oil early roll; the default 25th can select expired QM.
+    "QM": 7,
 }
 
 
