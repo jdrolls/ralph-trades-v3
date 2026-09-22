@@ -387,6 +387,82 @@ def test_live_fallback_skips_legacy_downgrades_only_when_attested():
         assert missing_daily_category == expected_category
 
 
+def test_unattested_live_provenance_downgrades_only_bar_derived_finding():
+    metadata = {
+        "selected_source": "cache_daily_preferred",
+        "live_bar_source_degraded": True,
+        "live_bar_source_error": (
+            "exact live source unattested: capture_before_bar_completed"
+        ),
+    }
+
+    category, explanation = pma.downgrade_signal_divergence_on_live_bar_degradation(
+        "F_BUG_PHANTOM_TRADES", "1 live trades with 0 BT signals", metadata
+    )
+    assert category == "G_DATA_QUALITY_DEGRADED"
+    assert "[LIVE BAR SOURCE DEGRADED] F_BUG_PHANTOM_TRADES" in explanation
+    assert "capture_before_bar_completed" in explanation
+
+    # Exact bars are irrelevant to a copy-fill P&L comparison; do not mask it.
+    copy_category, copy_explanation = (
+        pma.downgrade_signal_divergence_on_live_bar_degradation(
+            "F_COPY_TRADE_PNL_DIVERGENCE", "copy mismatch", metadata
+        )
+    )
+    assert (copy_category, copy_explanation) == (
+        "F_COPY_TRADE_PNL_DIVERGENCE", "copy mismatch"
+    )
+
+
+def test_attested_or_malformed_live_metadata_cannot_suppress_real_finding():
+    for metadata in (
+        {"live_attested_fallback": True},
+        {},
+        None,
+        {"live_bar_source_degraded": "true"},
+    ):
+        category, explanation = (
+            pma.downgrade_signal_divergence_on_live_bar_degradation(
+                "F_BUG_PHANTOM_TRADES", "real mismatch", metadata
+            )
+        )
+        assert (category, explanation) == (
+            "F_BUG_PHANTOM_TRADES", "real mismatch"
+        )
+
+
+def test_1987_bench_phantom_with_unattested_bars_cannot_reach_category_f():
+    metadata = {
+        "live_bar_source_degraded": True,
+        "live_bar_source_error": "capture_before_bar_completed",
+    }
+    category, explanation = pma.downgrade_signal_divergence_on_live_bar_degradation(
+        "F_BUG_PHANTOM_TRADES", "1 live trades with 0 BT signals", metadata
+    )
+    categories = {
+        category: [{
+            "id": 1291,
+            "type": "donchian",
+            "instr": "MES.v.0",
+            "explanation": explanation,
+            "source_metadata": metadata,
+        }]
+    }
+
+    bench_observations = pma.extract_bench_fidelity_observations(
+        categories, {1291}
+    )
+
+    assert bench_observations == []  # already withheld as degraded evidence
+    assert categories.get("F_BUG_PHANTOM_TRADES", []) == []
+    assert [row["id"] for row in categories["G_DATA_QUALITY_DEGRADED"]] == [1291]
+    assert pma.summarize_category_rollup(categories) == {
+        "acceptable_variance": 0,
+        "findings": 0,
+        "needs_review": 1,
+    }
+
+
 def test_custom_session_bounds_are_used_without_fixed_close_assumption(monkeypatch):
     custom = list(STRATEGY)
     custom[8], custom[9] = time(18, 0), time(18, 3)

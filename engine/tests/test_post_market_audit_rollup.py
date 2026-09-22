@@ -11,6 +11,7 @@ on the three category frozensets that are its single source of truth.
 from __future__ import annotations
 
 import importlib.util
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -150,3 +151,156 @@ def test_buckets_cover_the_full_category_roster():
 def test_empty_categories_yield_zero_subtotals():
     r = M.summarize_category_rollup({})
     assert r == {"acceptable_variance": 0, "findings": 0, "needs_review": 0}
+
+
+def test_bench_category_f_is_extracted_without_hiding_live_finding():
+    categories = {
+        "F_BUG_PHANTOM_TRADES": [
+            {"id": 1291, "type": "donchian", "instr": "MES.v.0"},
+            {"id": 77, "type": "orb", "instr": "ES.v.0"},
+        ],
+        "A_MATCH": [{"id": 1291}],
+    }
+
+    observations = M.extract_bench_fidelity_observations(categories, {1291})
+
+    assert observations == [{
+        "id": 1291,
+        "type": "donchian",
+        "instr": "MES.v.0",
+        "original_category": "F_BUG_PHANTOM_TRADES",
+    }]
+    assert categories["F_BUG_PHANTOM_TRADES"] == [
+        {"id": 77, "type": "orb", "instr": "ES.v.0"}
+    ]
+    # Non-F bench rows stay available to the separate parity/summary lanes.
+    assert categories["A_MATCH"] == [{"id": 1291}]
+    assert M.summarize_category_rollup(categories) == {
+        "acceptable_variance": 1,
+        "findings": 1,
+        "needs_review": 0,
+    }
+
+
+def test_bench_extraction_is_fail_closed_on_malformed_rows():
+    malformed = {"F_BUG_EXTRA_TRADES": [None, {}, {"id": "not-an-int"}]}
+    observations = M.extract_bench_fidelity_observations(malformed, {1291})
+    assert observations == []
+    assert malformed["F_BUG_EXTRA_TRADES"] == [None, {}, {"id": "not-an-int"}]
+
+
+def test_bench_extraction_keeps_non_bar_integrity_findings_loud():
+    non_bar_categories = (
+        "F_BUG_PHANTOM_DB_FILL",
+        "F_BUG_RACE_FILL_MISS",
+        "F_BUG_ACCOUNT_COLLISION",
+    )
+    categories = {
+        category: [{"id": 1291, "explanation": category}]
+        for category in non_bar_categories
+    }
+
+    observations = M.extract_bench_fidelity_observations(categories, {1291})
+
+    assert observations == []
+    for category in non_bar_categories:
+        assert categories[category] == [{"id": 1291, "explanation": category}]
+
+
+def test_bench_copy_parity_is_report_only_not_category_f():
+    categories = {
+        "F_COPY_TRADE_PNL_DIVERGENCE": [{"id": 1291, "explanation": "copy gap"}],
+    }
+
+    observations = M.extract_bench_fidelity_observations(categories, {1291})
+
+    assert [row["original_category"] for row in observations] == [
+        "F_COPY_TRADE_PNL_DIVERGENCE"
+    ]
+    assert categories["F_COPY_TRADE_PNL_DIVERGENCE"] == []
+
+
+def test_bench_extraction_rejects_noncanonical_strategy_ids():
+    rows = [{"id": True}, {"id": 1291.9}, {"id": Decimal("1291.0")}]
+    categories = {"F_BUG_PHANTOM_TRADES": list(rows)}
+    assert M.extract_bench_fidelity_observations(categories, {1, 1291}) == []
+    assert categories["F_BUG_PHANTOM_TRADES"] == rows
+
+
+def test_nt_findings_split_bench_only_but_keep_mixed_and_malformed_loud():
+    bench_only = {"kind": "F_BUG_PHANTOM_DB_FILL", "strategy_id": 1291}
+    all_bench_collision = {
+        "kind": "F_BUG_ACCOUNT_COLLISION", "strategy_ids": [1291, 1292]
+    }
+    mixed_collision = {
+        "kind": "F_BUG_ACCOUNT_COLLISION", "strategy_ids": [1291, 77]
+    }
+    malformed = {"kind": "F_BUG_RACE_FILL_MISS", "strategy_id": 1291.9}
+    degraded = {"kind": "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"}
+
+    alerting, observations = M.partition_bench_nt_findings(
+        [bench_only, all_bench_collision, mixed_collision, malformed, degraded],
+        {1291, 1292},
+    )
+
+    assert observations == [bench_only, all_bench_collision]
+    assert alerting == [mixed_collision, malformed, degraded]
+
+
+def test_copy_findings_exclude_bench_but_keep_unresolved_identity_loud():
+    bench = {
+        "kind": "F_COPY_TRADE_PNL_DIVERGENCE", "live_strategy_id": 1291
+    }
+    live = {"kind": "F_COPY_TRADE_PNL_DIVERGENCE", "live_strategy_id": 77}
+    malformed = {
+        "kind": "F_COPY_TRADE_PNL_DIVERGENCE", "live_strategy_id": 1291.9
+    }
+    variance = {"kind": "B_COPY_TRADE_VARIANCE", "live_strategy_id": 77}
+
+    assert M.filter_alerting_copy_trade_findings(
+        [bench, live, malformed, variance], {1291}
+    ) == [live, malformed]
+
+
+def test_bench_copy_renderer_is_explicitly_non_alerting(capsys):
+    bench = {
+        "kind": "F_COPY_TRADE_PNL_DIVERGENCE",
+        "live_strategy_id": 1291,
+        "source_account": "SimRalph-23",
+        "mirror_account": "APEX-TEST",
+        "diff": -12.5,
+    }
+    report_records, observations = M.partition_bench_copy_trade_records(
+        [bench], {1291}
+    )
+
+    M.print_copy_trade_parity(report_records)
+    M.print_bench_copy_trade_observations(observations)
+    output = capsys.readouterr().out
+
+    assert "⚠" not in output
+    assert "[F_COPY_TRADE_PNL_DIVERGENCE]" not in output
+    assert "Bench copy-parity observations (non-alerting): 1" in output
+    assert "bench copy observation: sid=1291" in output
+
+
+def test_bench_extraction_cannot_erase_precollected_source_degradation():
+    categories = {
+        "F_BUG_PHANTOM_TRADES": [{
+            "id": 1291,
+            "type": "donchian",
+            "instr": "MES.v.0",
+            "live_bar_source_degraded": True,
+            "live_bar_source_error": "capture_before_bar_completed",
+        }],
+    }
+
+    degraded = M.collect_live_bar_source_degradation(categories)
+    observations = M.extract_bench_fidelity_observations(categories, {1291})
+
+    assert [row["id"] for row in degraded] == [1291]
+    assert [row["id"] for row in observations] == [1291]
+    assert categories["F_BUG_PHANTOM_TRADES"] == []
+    marker = M._format_live_bar_degraded_marker(degraded)
+    assert "AUDIT_LIVE_BAR_DEGRADED=true" in marker
+    assert "strategies=[1291]" in marker

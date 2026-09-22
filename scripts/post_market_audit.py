@@ -24,7 +24,7 @@ import json
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, date, timedelta, time as dtime, timezone
 from collections import defaultdict, Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -5814,6 +5814,21 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             )
 
 
+def print_bench_copy_trade_observations(records: list[dict]) -> None:
+    """Render bench copy gaps without Category-F/warning syntax."""
+    if not records:
+        return
+    print(f"\n  ℹ Bench copy-parity observations (non-alerting): {len(records)}")
+    for record in records[:10]:
+        print(
+            "    bench copy observation: "
+            f"sid={record.get('live_strategy_id', '?')} "
+            f"source={record.get('source_account') or '?'} "
+            f"mirror={record.get('mirror_account') or '?'} "
+            f"diff=${float(record.get('diff') or 0.0):,.2f}"
+        )
+
+
 # =============================================================================
 # Issue #312 — Signal-Emission Parity
 # =============================================================================
@@ -6016,6 +6031,24 @@ _STALE_DOWNGRADABLE_F_CATEGORIES = frozenset({
     "F_BUG_DIRECTION_MISMATCH",
 })
 
+# Forward-Test F6 excludes bench fills from fidelity alarms. Copy parity is
+# also a live-fidelity comparison, while NT/DB reconciliation needs
+# finding-level routing because an account collision can span mixed cohorts.
+_BENCH_NON_ALERTING_F_CATEGORIES = _STALE_DOWNGRADABLE_F_CATEGORIES | {
+    "F_COPY_TRADE_PNL_DIVERGENCE",
+}
+
+
+def _canonical_strategy_id(value) -> int:
+    """Parse only canonical integer strategy IDs; never truncate numerics."""
+    if isinstance(value, bool):
+        raise ValueError("boolean strategy id")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        return int(value)
+    raise ValueError("non-canonical strategy id")
+
 
 def downgrade_signal_divergence_on_stale_bars(
     cat, explanation, strategy_tuple, target_date, freshness_fn=_is_data_fresh_for_strategy
@@ -6038,6 +6071,39 @@ def downgrade_signal_divergence_on_stale_bars(
     return cat, explanation
 
 
+def downgrade_signal_divergence_on_live_bar_degradation(
+    cat, explanation, source_metadata: Mapping[str, object] | None
+):
+    """Fail closed when exact live-bar provenance is explicitly degraded.
+
+    A daily/cache frame can remain usable enough to run the counterfactual while
+    the exact bars observed by the executor are unavailable, unattested, or in
+    conflict. In that state a bar-derived live-vs-backtest mismatch is not a
+    proven execution bug: the audit cannot establish that both sides evaluated
+    the same immutable input. Keep the row visible as data-quality degradation
+    and let the existing ``AUDIT_LIVE_BAR_DEGRADED`` marker make the run PARTIAL.
+
+    Non-bar findings (copy parity, DB/NT reconciliation, account collision) are
+    intentionally untouched because exact live bars are not their evidence.
+    """
+    if cat not in _STALE_DOWNGRADABLE_F_CATEGORIES:
+        return cat, explanation
+    if not (
+        isinstance(source_metadata, Mapping)
+        and source_metadata.get("live_bar_source_degraded") is True
+    ):
+        return cat, explanation
+
+    reason = _sanitize_line_text(
+        source_metadata.get("live_bar_source_error")
+        or "exact live-bar provenance unavailable or unattested"
+    )
+    return (
+        "G_DATA_QUALITY_DEGRADED",
+        f"[LIVE BAR SOURCE DEGRADED] {cat}: {explanation}; {reason}",
+    )
+
+
 def has_live_attested_fallback(source_metadata: Mapping[str, object] | None) -> bool:
     """Return whether source metadata proves the selected live-bar fallback.
 
@@ -6048,6 +6114,126 @@ def has_live_attested_fallback(source_metadata: Mapping[str, object] | None) -> 
         isinstance(source_metadata, Mapping)
         and source_metadata.get("live_attested_fallback") is True
     )
+
+
+def extract_bench_fidelity_observations(
+    categories: MutableMapping[str, list[dict]], bench_strategy_ids: set[int]
+) -> list[dict]:
+    """Remove bench-only Category-F rows from the fidelity-alarm cohort.
+
+    Forward-test bench seats are paper-trade observations. Policy requires
+    tracking their fills separately, but they must never contribute to the
+    Category-F count, HARD verdict, evidence-filing lane, or GitHub issue
+    creation. Preserve each removed row with its original category so the
+    report can render a distinct non-alerting bench section.
+
+    Category I already excludes bench rows in ``render_signal_parity``. This
+    helper closes the equivalent gap in the older Category-F classifier.
+    """
+    if not bench_strategy_ids:
+        return []
+
+    observations: list[dict] = []
+    for category, rows in list((categories or {}).items()):
+        if category not in _BENCH_NON_ALERTING_F_CATEGORIES:
+            continue
+        retained = []
+        for row in rows or []:
+            try:
+                strategy_id = _canonical_strategy_id(row.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                retained.append(row)
+                continue
+            if strategy_id not in bench_strategy_ids:
+                retained.append(row)
+                continue
+            observation = dict(row)
+            observation["original_category"] = category
+            observations.append(observation)
+        categories[category] = retained
+    return observations
+
+
+def partition_bench_nt_findings(
+    nt_findings: list[dict], bench_strategy_ids: set[int]
+) -> tuple[list[dict], list[dict]]:
+    """Split bench-only NT/DB findings out of the alerting cohort.
+
+    F6 keeps bench fills observable without paging or filing Category F. A
+    collision that includes any non-bench (or unresolved/malformed) strategy
+    remains alerting; only findings whose complete resolved strategy set is
+    bench-only become report-only observations. Non-F/degraded findings are
+    untouched so malformed or unavailable reconciliation stays loud.
+    """
+    if not bench_strategy_ids:
+        return list(nt_findings or []), []
+
+    routed_kinds = {
+        "F_BUG_PHANTOM_DB_FILL",
+        "F_BUG_RACE_FILL_MISS",
+        "F_BUG_ACCOUNT_COLLISION",
+    }
+    alerting: list[dict] = []
+    observations: list[dict] = []
+    for finding in nt_findings or []:
+        if not isinstance(finding, Mapping) or finding.get("kind") not in routed_kinds:
+            alerting.append(finding)
+            continue
+        raw_ids = finding.get("strategy_ids") or [finding.get("strategy_id")]
+        try:
+            if not raw_ids:
+                raise ValueError("missing strategy id")
+            strategy_ids = {_canonical_strategy_id(value) for value in raw_ids}
+            if not strategy_ids:
+                raise ValueError("unresolved strategy id")
+        except (TypeError, ValueError):
+            alerting.append(finding)
+            continue
+        if strategy_ids.issubset(bench_strategy_ids):
+            observations.append(dict(finding))
+        else:
+            alerting.append(finding)
+    return alerting, observations
+
+
+def filter_alerting_copy_trade_findings(
+    copy_trade_records: list[dict], bench_strategy_ids: set[int]
+) -> list[dict]:
+    """Return Category-F copy findings for non-bench/unresolved seats only."""
+    report_records, _observations = partition_bench_copy_trade_records(
+        copy_trade_records, bench_strategy_ids
+    )
+    return [
+        record for record in report_records
+        if isinstance(record, Mapping)
+        and record.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE"
+    ]
+
+
+def partition_bench_copy_trade_records(
+    copy_trade_records: list[dict], bench_strategy_ids: set[int]
+) -> tuple[list[dict], list[dict]]:
+    """Route bench Category-F copy gaps to a non-alerting report lane."""
+    report_records: list[dict] = []
+    observations: list[dict] = []
+    for record in copy_trade_records or []:
+        if not isinstance(record, Mapping) or (
+            record.get("kind") != "F_COPY_TRADE_PNL_DIVERGENCE"
+        ):
+            report_records.append(record)
+            continue
+        raw_strategy_id = record.get("live_strategy_id")
+        # Malformed/unresolved identity stays alerting; only positive bench
+        # identity may remove a fidelity finding from the page/file cohort.
+        try:
+            is_bench = _canonical_strategy_id(raw_strategy_id) in bench_strategy_ids
+        except ValueError:
+            is_bench = False
+        if is_bench:
+            observations.append(dict(record))
+        else:
+            report_records.append(record)
+    return report_records, observations
 
 
 def collect_live_bar_source_degradation(categories: Mapping[str, list[dict]]) -> list[dict]:
@@ -7927,8 +8113,13 @@ def main() -> int:
         print(
             f"⚠ terminal-seat capacity check unavailable: {exc} — continuing audit"
         )
+    copy_trade_report_records, bench_copy_trade_observations = (
+        partition_bench_copy_trade_records(copy_trade_records, bench_strategy_ids)
+    )
     copy_trade_findings = [
-        r for r in copy_trade_records if r.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE"
+        record for record in copy_trade_report_records
+        if isinstance(record, Mapping)
+        and record.get("kind") == "F_COPY_TRADE_PNL_DIVERGENCE"
     ]
 
     # Build rejection and terminal-attempt maps. ``avg_fill_price`` is appended
@@ -8003,7 +8194,8 @@ def main() -> int:
     print(f"  Late fills (ct_late_fill_detected):    {clf}")
     print(f"  Orphan quarantines:                    {oq}")
     print(f"  Orphan auto-cleared (sweep recovered): {oac}")
-    print_copy_trade_parity(copy_trade_records)
+    print_copy_trade_parity(copy_trade_report_records)
+    print_bench_copy_trade_observations(bench_copy_trade_observations)
     print_single_frame_sanity(single_frame_assessment)
     print_frozen_tick_frames(frozen_tick_assessment)
 
@@ -8217,6 +8409,16 @@ def main() -> int:
                 cat, explanation, s, target_date
             )
 
+        # #1987: an available daily/cache replay does not prove executor parity
+        # when the exact live-bar ledger is explicitly unavailable, unattested,
+        # or conflicting. The prior code kept the run-level PARTIAL marker but
+        # still promoted the per-seat mismatch to Category F, which auto-filed a
+        # false execution bug. Only the three bar-derived F categories are
+        # downgraded; DB/NT and copy-trade findings retain their own evidence.
+        cat, explanation = downgrade_signal_divergence_on_live_bar_degradation(
+            cat, explanation, source_metadata
+        )
+
         # #1170: a near-open phantom whose backtest RAW signal sits within ±1 bar of the
         # live entry (but was filtered pre-open) is a live-vs-audit bar-source phase shift,
         # not an executor phantom — reclassify to B_DATA_SOURCE with POSITIVE evidence.
@@ -8421,6 +8623,20 @@ def main() -> int:
                     bt_entry_counts[int(item["id"])] = len(item["bt_entries"])
                     bt_entry_map[int(item["id"])] = item["bt_entries"]
 
+    # #1987 / Forward-Test F6: bench fills remain in the parity sidecar and
+    # summary, but never enter Category F or its issue/evidence-filing lanes.
+    # Extract only after capturing BT entries above so the separate bench parity
+    # cohort retains its full counterfactual counts.
+    # Preserve the run-level source-integrity gate before removing any
+    # non-alerting bench signal-comparison rows.  This keeps a bench-only source
+    # failure PARTIAL and prevents canary observations from claiming the audit
+    # was complete even if classification/extraction ordering changes later.
+    live_bar_degraded = collect_live_bar_source_degradation(categories)
+
+    bench_fidelity_observations = extract_bench_fidelity_observations(
+        categories, bench_strategy_ids
+    )
+
     parity_records = compute_signal_parity(
         strats=strats,
         pos_map=pos_map,
@@ -8551,6 +8767,20 @@ def main() -> int:
             )
             print(f"  {marker} {cat:30} {count} strategies")
 
+    if bench_fidelity_observations:
+        print(
+            "\n  ℹ BENCH FIDELITY OBSERVATIONS (NON-ALERTING): "
+            f"{len(bench_fidelity_observations)} strategies "
+            "(excluded from Category F and issue filing)"
+        )
+        for item in bench_fidelity_observations:
+            print(
+                "    bench observation: "
+                f"{item['original_category']} Strategy {item['id']} "
+                f"({item.get('type', '?')} on {item.get('instr', '?')}, "
+                f"{item.get('account', '?')})"
+            )
+
     # Acceptable-variance rollup (issue #761 Workstream B): fold benign feed-drift
     # and live safety-gate categories into ONE matched/acceptable-variance subtotal
     # so the report visibly treats them as PASS — never as a finding or "unmatched".
@@ -8584,7 +8814,6 @@ def main() -> int:
         run_backtests=args.run_backtests,
     )
     print_audit_degradation(audit_degradation)
-    live_bar_degraded = collect_live_bar_source_degradation(categories)
     if live_bar_degraded:
         print(_format_live_bar_degraded_marker(live_bar_degraded))
         print("AUDIT_VERDICT=PARTIAL")
@@ -8661,6 +8890,7 @@ def main() -> int:
 
     # V4.1.16: NT CSV cross-reference (catches phantom DB fills + race-condition misses)
     nt_findings: list = []
+    bench_nt_observations: list = []
     nt_csv_path = None
     csv_skipped = False
     if not args.skip_nt_csv:
@@ -8692,6 +8922,9 @@ def main() -> int:
                 nt_csv_coverage_max_ts=nt_coverage_max_ts,
                 persisted_nt_execs=persisted_nt_execs,
             )
+            nt_findings, bench_nt_observations = partition_bench_nt_findings(
+                nt_findings, bench_strategy_ids
+            )
             phantom_fills = [f for f in nt_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
             race_misses = [f for f in nt_findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
             print(f"  Phantom DB fills (Ralph Filled, no NT exec): {len(phantom_fills)}")
@@ -8721,6 +8954,20 @@ def main() -> int:
                     f"AUDIT_NT_PERSISTENCE_DEGRADED=true "
                     f"count={len(persistence_degraded)} reason={reason}"
                 )
+            if bench_nt_observations:
+                print(
+                    "  ℹ Bench NT/DB observations (non-alerting): "
+                    f"{len(bench_nt_observations)}"
+                )
+                for finding in bench_nt_observations[:10]:
+                    strategy_ids = finding.get("strategy_ids") or [
+                        finding.get("strategy_id")
+                    ]
+                    print(
+                        "    bench NT observation: "
+                        f"{finding.get('kind', '?')} sids={strategy_ids} "
+                        f"{_sanitize_line_text(finding.get('detail', ''))}"
+                    )
         else:
             print(f"\nNT EXECUTION CROSS-REFERENCE: no CSV for {target_date} found; pass --nt-csv PATH or place export in ~/live/ninjatrader/backtests/")
             csv_skipped = True
