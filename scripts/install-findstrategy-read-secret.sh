@@ -105,7 +105,11 @@ done
 for index in "${!units[@]}"; do mv -f -- "${tmp_units[$index]}" "${units[$index]}"; done
 trap - EXIT HUP INT TERM
 systemctl --user daemon-reload
-systemctl --user restart ralph-api.service ralph-dashboard.service
-printf 'Updated RALPH_FINDSTRATEGY_READ_SECRET in API and dashboard units and restarted both services.\n'
+systemctl --user restart ralph-api.service
+# Next middleware inlines server environment at build time. Rebuild through the
+# canonical deploy script so a rotation cannot leave dashboard proxy requests
+# carrying the prior scoped bearer.
+bash "$HOME/live/ralph-trades-v3/deploy-dashboard.sh"
+printf 'Updated RALPH_FINDSTRATEGY_READ_SECRET in API and dashboard units, restarted the API, and rebuilt the dashboard.\n'
 REMOTE
 } | "$ssh_command" "$ssh_host" "bash -c 'IFS= read -r SECRET; export SECRET; export CHECK_MODE=$check_mode; exec bash -s'"

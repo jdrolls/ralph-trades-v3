@@ -19,8 +19,10 @@ STUB_BIN="$WORK/bin"
 mkdir -p "$STUB_BIN"
 SSH_LOG="$WORK/ssh.log"
 SYSTEMCTL_LOG="$WORK/systemctl.log"
+DASHBOARD_DEPLOY_LOG="$WORK/dashboard-deploy.log"
 : > "$SSH_LOG"
 : > "$SYSTEMCTL_LOG"
+: > "$DASHBOARD_DEPLOY_LOG"
 
 # Capture only ssh argv, then execute the real remote bootstrap with its stdin.
 cat > "$STUB_BIN/ssh-stub" <<'EOF'
@@ -34,7 +36,7 @@ cat > "$STUB_BIN/systemctl" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
 case "$*" in
-  '--user daemon-reload'|'--user restart ralph-api.service ralph-dashboard.service') exit 0 ;;
+  '--user daemon-reload'|'--user restart ralph-api.service') exit 0 ;;
   *) printf 'unexpected systemctl invocation: %s\n' "$*" >&2; exit 99 ;;
 esac
 EOF
@@ -47,7 +49,7 @@ chmod +x "$STUB_BIN/ssh-stub" "$STUB_BIN/systemctl" "$STUB_BIN/ssh"
 
 export RALPH_FINDSTRATEGY_READ_SECRET_SSH="$STUB_BIN/ssh-stub"
 export RALPH_LIVE_SSH_HOST='fake-ralph-live'
-export SSH_LOG SYSTEMCTL_LOG STUB_BIN
+export SSH_LOG SYSTEMCTL_LOG DASHBOARD_DEPLOY_LOG STUB_BIN
 # A real ssh invocation is structurally rejected.
 export PATH="$STUB_BIN:$PATH"
 
@@ -74,6 +76,11 @@ EOF
 DATABENTO_API_KEY=engine-only-value
 RALPH_API_INTERNAL_SECRET=engine-only-value
 EOF
+  cat > "$FAKE_HOME/live/ralph-trades-v3/deploy-dashboard.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'dashboard rebuild\n' >> "$DASHBOARD_DEPLOY_LOG"
+EOF
+  chmod +x "$FAKE_HOME/live/ralph-trades-v3/deploy-dashboard.sh"
   chmod 600 "$API_UNIT" "$DASH_UNIT" "$ENGINE_ENV"
   cp "$DASH_UNIT" "$WORK/dashboard-before-$1"
   cp "$ENGINE_ENV" "$WORK/engine-before-$1"
@@ -117,6 +124,7 @@ ok '--check reports API-unit drift without side effects'
 # Update touches precisely the API/dashboard units and restarts only their services.
 new_fake_home update
 : > "$SYSTEMCTL_LOG"
+: > "$DASHBOARD_DEPLOY_LOG"
 : > "$SSH_LOG"
 run_installer "$SECRET"
 [ "$RC" -eq 0 ] || die "installer update failed ($RC): $OUT"
@@ -127,15 +135,17 @@ for unit in "$API_UNIT" "$DASH_UNIT"; do
     || die "unit does not have exactly one scoped-secret line: $unit"
 done
 cmp -s "$ENGINE_ENV" "$WORK/engine-before-update" || die 'engine .env changed'
-[ "$(cat "$SYSTEMCTL_LOG")" = $'--user daemon-reload\n--user restart ralph-api.service ralph-dashboard.service' ] \
+[ "$(cat "$SYSTEMCTL_LOG")" = $'--user daemon-reload\n--user restart ralph-api.service' ] \
   || die "wrong systemctl sequence: $(cat "$SYSTEMCTL_LOG")"
+[ "$(cat "$DASHBOARD_DEPLOY_LOG")" = 'dashboard rebuild' ] \
+  || die 'installer did not rebuild the dashboard after secret rotation'
 if grep -Fq "$SECRET" <<<"$OUT" || grep -Fq "$SECRET" "$SSH_LOG"; then
   die 'secret leaked in installer output or ssh command arguments'
 fi
 if grep -Eq 'ralph-engine|engine/\.env' "$SYSTEMCTL_LOG"; then
   die "non-API service appeared in systemctl log: $(cat "$SYSTEMCTL_LOG")"
 fi
-ok 'update reaches only API/dashboard units, restarts their services, and redacts the secret'
+ok 'update reaches only API/dashboard units, rebuilds the dashboard, and redacts the secret'
 
 # A matching re-run is a no-op: no temporary replacement and no extra restart.
 cp "$API_UNIT" "$WORK/api-before-idempotent"

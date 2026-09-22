@@ -369,7 +369,7 @@ openssl rand -hex 32 | bash scripts/install-findstrategy-read-secret.sh
 bash scripts/install-findstrategy-read-secret.sh --check < /path/to/protected-secret-file
 ```
 
-The installer atomically updates `ralph-api.service` and `ralph-dashboard.service`, runs `systemctl --user daemon-reload`, then restarts only those two services. It never changes `engine/.env`.
+The installer atomically updates `ralph-api.service` and `ralph-dashboard.service`, runs `systemctl --user daemon-reload`, restarts the API, then calls the canonical dashboard deploy script so the new server-side middleware credential is compiled into the dashboard artifact. It never changes `engine/.env`.
 
 ### Issue + PR
 
