@@ -6491,6 +6491,7 @@ def compute_signal_parity(
     run_backtests: bool,
     bt_entry_counts: dict | None = None,
     bt_entry_map: dict | None = None,
+    source_degradation_by_strategy: dict[int, str] | None = None,
 ) -> list[dict]:
     """Per-strategy signal-emission parity (issue #312).
 
@@ -6659,6 +6660,18 @@ def compute_signal_parity(
             })
 
         data_freshness, data_reason = _is_data_fresh_for_strategy(s, target_date)
+        # #1988 — freshness of a fallback parquet does not establish that the
+        # reconstructed bars are the exact bars the executor evaluated. When
+        # prepare_audit_bar_source retained an unavailable/unattested exact-live
+        # source, close the HARD Category-I gate for that strategy and preserve
+        # the source failure as an explicit unknown reason. The run remains
+        # visibly PARTIAL via AUDIT_LIVE_BAR_DEGRADED; this only prevents an
+        # unauthoritative counterfactual from being mislabeled as a live-money
+        # execution defect.
+        source_degradation = (source_degradation_by_strategy or {}).get(sid)
+        if source_degradation:
+            data_freshness = "unknown"
+            data_reason = f"exact live-bar source degraded: {source_degradation}"
         # Backwards-compatibility: existing JSONL consumers + the
         # HARD-gate logic below still read `data_fresh` as a bool.
         # 'fresh' → True. 'stale' AND 'unknown' → False (HARD stays
@@ -6974,7 +6987,8 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
     if unknown_freshness:
         lines.append(
             f"  ⚠ data_freshness=unknown for {len(unknown_freshness)} "
-            "strategy/strategies — parquet probe failed; HARD gate closed. "
+            "strategy/strategies — source freshness/authority unavailable; "
+            "HARD gate closed. "
             f"Strategy IDs: {sorted(r['strategy_id'] for r in unknown_freshness)}"
         )
 
@@ -8711,6 +8725,15 @@ def main() -> int:
     # was complete even if classification/extraction ordering changes later.
     live_bar_degraded = collect_live_bar_source_degradation(categories)
 
+    # #1988 — source authority is a per-strategy prerequisite for a HARD
+    # signal-parity verdict. A fresh fallback parquet cannot override an exact
+    # live-bar attestation failure. Build this before bench extraction so the
+    # parity sidecar keeps provenance for both live and bench cohorts.
+    source_degradation_by_strategy = {
+        int(item["id"]): str(item.get("live_bar_source_error") or "unavailable")
+        for item in live_bar_degraded
+    }
+
     bench_fidelity_observations = extract_bench_fidelity_observations(
         categories, bench_strategy_ids
     )
@@ -8724,6 +8747,7 @@ def main() -> int:
         run_backtests=args.run_backtests,
         bt_entry_counts=bt_entry_counts,
         bt_entry_map=bt_entry_map,
+        source_degradation_by_strategy=source_degradation_by_strategy,
     )
     parity_lines, parity_findings = render_signal_parity(parity_records)
     for line in parity_lines:

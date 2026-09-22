@@ -595,6 +595,30 @@ assert "T3b.live-bar degradation propagated" "printf '%s' \"\$OUTPUT_3B\" | grep
 assert "T3b.execution-outcome degradation propagated" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^execution_outcome_degraded=true$'"
 assert "T3b.generic producer PARTIAL propagated" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^producer_partial=true$'"
 assert "T3b.clean DB probe remains verified" "printf '%s' \"\$OUTPUT_3B\" | grep -q '^db_probe_ok=true$'"
+assert "T3b.live-bar degradation files durable audit issue" \
+  "grep -q 'issue create.*exact live-bar provenance unavailable.*--label audit-degraded' \"\$PMAUDIT_GH_LOG\""
+assert "T3b.live-bar degradation records recurrence" \
+  "jq -e 'select(.signature == \"AUDIT_DEGRADED LIVE_BARS\" and .action == \"fresh\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+cleanup_tmp
+
+# Same-day reruns must recognize the already-filed live-bar degradation issue
+# instead of creating duplicate tracker/recurrence rows.
+echo
+echo "=== TEST 3c: live-bar degradation same-day dedup ==="
+setup_tmp
+write_mock_audit SAMPLE_1661_COMBINED_PARTIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_GH_LIST_JSON='[{"number":991,"title":"[Audit Degraded 2026-09-01] exact live-bar provenance unavailable"}]'
+OUTPUT_3C="$(bash "$PIPELINE" 2026-09-01 2>"$TMPDIR/stderr.log")"
+EXIT_3C=$?
+unset PMAUDIT_GH_LIST_JSON
+assert "T3c.exit==0" "[ $EXIT_3C -eq 0 ]"
+assert "T3c.no duplicate issue create" "! grep -q 'issue create' \"\$PMAUDIT_GH_LOG\""
+assert "T3c.records same-day dedup" \
+  "jq -e 'select(.signature == \"AUDIT_DEGRADED LIVE_BARS\" and .action == \"dedup_skip\" and .issue == 991)' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
@@ -1526,6 +1550,8 @@ SIG_CATEGORY_I="$(run_title_signature '[Category I tracker] Foo')"
 SIG_UMBRELLA="$(run_title_signature '[Post-Market Umbrella] X')"
 assert "T23.title_signature Post-Market title" "[ \"\$SIG_POST\" = 'PM|F_COPY_TRADE_PNL_DIVERGENCE: Strategy 278 RTY.v.0' ]"
 assert "T23.title_signature Audit Degraded title" "[ \"\$SIG_DEGRADED\" = 'AD|NT CSV cross-reference skipped' ]"
+SIG_LIVE_DEGRADED="$(run_title_signature '[Audit Degraded 2026-07-10] exact live-bar provenance unavailable')"
+assert "T23.title_signature live-bar Audit Degraded title" "[ \"\$SIG_LIVE_DEGRADED\" = 'AD|exact live-bar provenance unavailable' ]"
 assert "T23.title_signature Category I title" "[ \"\$SIG_CATEGORY_I\" = 'CI|Foo' ]"
 assert "T23.title_signature excludes umbrella" "[ -z \"\$SIG_UMBRELLA\" ]"
 
@@ -1908,6 +1934,28 @@ export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":835,"title":"[Audit Degraded 20
 OUTPUT_DEGRADED_LAYER_SKIP="$(bash "$PIPELINE" 2026-07-10 2>"$TMPDIR/stderr.log")"
 EXIT_DEGRADED_LAYER_SKIP=$?
 assert "T23.csv-skipped audit-degraded recurrence never posts green closure comment" "[ $EXIT_DEGRADED_LAYER_SKIP -eq 0 ] && grep -q '^gh issue reopen 835 ' \"\$PMAUDIT_GH_LOG\" && ! grep -q '^gh issue comment 835 ' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
+cleanup_tmp
+
+# Live-bar degradation has its own closure identity/layer. A matching closed
+# issue must reopen with the canonical LIVE_BARS recurrence signature, never
+# be treated as an NT-CSV green day.
+setup_tmp
+SAMPLE_LIVE_DEGRADED_ACTIVITY_OUTPUT="${SAMPLE_1661_COMBINED_PARTIAL_OUTPUT/Strategies with trades: 0/Strategies with trades: 1}"
+SAMPLE_LIVE_DEGRADED_ACTIVITY_OUTPUT="${SAMPLE_LIVE_DEGRADED_ACTIVITY_OUTPUT/Total live trades: 0/Total live trades: 1}"
+write_mock_audit SAMPLE_LIVE_DEGRADED_ACTIVITY_OUTPUT
+write_mock_db 0 0
+write_mock_gh_recurrence
+write_mock_telegram
+write_mock_log
+export PMAUDIT_CLOSURE_DEGRADED_JSON='[{"number":836,"title":"[Audit Degraded 2026-09-01] exact live-bar provenance unavailable","closedAt":"2026-09-08T18:00:00Z","labels":[{"name":"audit-degraded"}]}]'
+OUTPUT_LIVE_DEGRADED_REOPEN="$(bash "$PIPELINE" 2026-09-10 2>"$TMPDIR/stderr.log")"
+EXIT_LIVE_DEGRADED_REOPEN=$?
+assert "T23.live-bar audit-degraded recurrence reopens" \
+  "[ $EXIT_LIVE_DEGRADED_REOPEN -eq 0 ] && grep -q '^gh issue reopen 836 ' \"\$PMAUDIT_GH_LOG\""
+assert "T23.live-bar reopen records canonical signature" \
+  "jq -e 'select(.issue == 836 and .action == \"reopen\" and .signature == \"AUDIT_DEGRADED LIVE_BARS\")' \"\$PMAUDIT_OCCURRENCE_LEDGER\" >/dev/null"
+assert "T23.live-bar recurrence is not greened" \
+  "! grep -q '^gh issue comment 836 ' \"\$PMAUDIT_GH_LOG\" && ! [ -s \"\$PMAUDIT_CLOSURE_WATCH_LEDGER\" ]"
 cleanup_tmp
 
 # Closed-list failure is fail-closed for sweep actions, but ordinary fresh

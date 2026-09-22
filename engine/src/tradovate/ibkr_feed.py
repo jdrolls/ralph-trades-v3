@@ -75,7 +75,7 @@ STUCK_RECONNECT_THRESHOLD = 5
 # Tag stamped on every live_bars row so the diff script can attribute
 # observed drift to a specific deploy. Bump on any change to the writer
 # semantics or the bar-arrival timing path.
-LIVE_BARS_WRITER_VERSION = "v5.2.5-live-bars-instr"
+LIVE_BARS_WRITER_VERSION = "v5.2.6-live-bars-completed"
 
 # Historical subscription loads are useful for filling context, but their
 # database write time is not evidence that each old bar was observed live near
@@ -83,6 +83,16 @@ LIVE_BARS_WRITER_VERSION = "v5.2.5-live-bars-instr"
 # replace that placeholder without refreshing an already-attested live row on a
 # duplicate callback/reconnect.
 LIVE_BARS_HISTORICAL_VERSION = "v5.2.5-live-bars-historical"
+
+# #1988: this version could stamp the newly-opened bar at minute rollover,
+# before the bar had completed.  A corrected completion callback may replace
+# one of those rows only when its timestamp proves that exact failure
+# (captured_at earlier than bar_start + one minute).  This bounded exception
+# repairs a rollout/reconnect collision without rewriting timely legacy proof.
+# Already-snapshotted historical rows stay degraded: changing their capture
+# time after the fact would fabricate provenance, while replacing their OHLCV
+# could destroy the final signal-evaluation snapshot.
+LIVE_BARS_BUGGY_WRITER_VERSION = "v5.2.5-live-bars-instr"
 
 # The pre-#1975 writer used one tag for historical and live rows, then the close
 # snapshot overwrote it.  A live completion callback may repair those legacy
@@ -560,21 +570,32 @@ class IBKRFeed:
             return
 
         if has_new_bar:
-            # ib_async sets has_new_bar=True only when a 1-minute bar completes.
+            # ib_async sets has_new_bar=True when a NEW in-progress bar is
+            # appended. bars[-2] is therefore the bar that just completed;
+            # bars[-1] is the newly-opened minute. Persisting bars[-1] stamps
+            # captured_at near bar START and makes the audit correctly reject
+            # the row as capture_before_bar_completed (#1988).
             self._last_bar_update[instrument_id] = _time.monotonic()
-            bar = bars[-1]
+            completed_bar = bars[-2] if len(bars) >= 2 else None
+            current_bar = bars[-1]
             buf = self._bars[instrument_id]
-            new_bar_dict = self._bar_to_dict(bar)
-            buf.append(new_bar_dict)
+            current_bar_dict = self._bar_to_dict(current_bar)
+            buf.append(current_bar_dict)
 
             # Trim to max size
             if len(buf) > MAX_BARS_PER_INSTRUMENT:
                 self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
 
-            # Issue #309: write the just-completed 1m bar to live_bars.
+            # Issue #309/#1988: write the just-completed 1m bar to live_bars,
+            # never the newly-opened incomplete bar.
             # This is the steady-state arrival path — one DB upsert per
             # (instrument, minute). Idempotent via PK ON CONFLICT DO NOTHING.
-            self._record_live_bars(instrument_id, [new_bar_dict], source="live")
+            if completed_bar is not None:
+                self._record_live_bars(
+                    instrument_id,
+                    [self._bar_to_dict(completed_bar)],
+                    source="live",
+                )
         else:
             # Update to the current (incomplete) bar — update last entry
             bar = bars[-1]
@@ -928,7 +949,10 @@ class IBKRFeed:
                 "   OR (live_bars.executor_version IN "
                 "       (:legacy_writer_version, :legacy_snapshot_version) "
                 "       AND live_bars.captured_at - live_bars.bar_start_utc "
-                "           > INTERVAL '6 minutes')"
+                "           > INTERVAL '6 minutes') "
+                "   OR (live_bars.executor_version = :buggy_writer_version "
+                "       AND live_bars.captured_at < "
+                "           live_bars.bar_start_utc + INTERVAL '1 minute')"
             )
         else:
             conflict_clause = (
@@ -1007,6 +1031,7 @@ class IBKRFeed:
                     "historical_executor_version": LIVE_BARS_HISTORICAL_VERSION,
                     "legacy_writer_version": LIVE_BARS_LEGACY_WRITER_VERSION,
                     "legacy_snapshot_version": LIVE_BARS_LEGACY_SNAPSHOT_VERSION,
+                    "buggy_writer_version": LIVE_BARS_BUGGY_WRITER_VERSION,
                 },
             )
             rows_attempted += 1

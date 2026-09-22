@@ -24,6 +24,7 @@ These tests assert:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -113,6 +114,54 @@ def _patch_now(naive_utc: datetime):
 _LATE = datetime(2026, 5, 22, 17, 0, 0)
 
 
+def _make_ib_bar(ts: datetime, close: float) -> SimpleNamespace:
+    """Minimal ib_async BarData shape consumed by ``_bar_to_dict``."""
+    return SimpleNamespace(
+        date=ts,
+        open=close - 0.25,
+        high=close + 0.25,
+        low=close - 0.50,
+        close=close,
+        volume=1000,
+    )
+
+
+def test_rollover_persists_completed_bar_not_new_in_progress_bar():
+    """#1988: has_new_bar points at a newly opened bars[-1].
+
+    The audit ledger must persist bars[-2], whose minute has actually closed,
+    while the signal-evaluation buffer appends bars[-1] as its new current bar.
+    """
+    feed = _seed_feed(
+        "ES.v.0", [_make_bar_dict(datetime(2026, 9, 21, 13, 30), 100.0)]
+    )
+    completed = _make_ib_bar(datetime(2026, 9, 21, 13, 30), 101.0)
+    current = _make_ib_bar(datetime(2026, 9, 21, 13, 31), 102.0)
+
+    with patch.object(feed, "_record_live_bars") as record:
+        feed._on_bar_update("ES.v.0", [completed, current], has_new_bar=True)
+
+    record.assert_called_once()
+    instrument_id, records = record.call_args.args[:2]
+    assert instrument_id == "ES.v.0"
+    assert record.call_args.kwargs["source"] == "live"
+    assert records[0]["timestamp"] == completed.date
+    assert records[0]["close"] == completed.close
+    assert feed._bars["ES.v.0"][-1]["timestamp"] == current.date
+
+
+def test_rollover_without_completed_bar_does_not_fabricate_capture():
+    """A malformed one-row rollover cannot attest the in-progress minute."""
+    feed = _seed_feed("ES.v.0", [])
+    current = _make_ib_bar(datetime(2026, 9, 21, 13, 31), 102.0)
+
+    with patch.object(feed, "_record_live_bars") as record:
+        feed._on_bar_update("ES.v.0", [current], has_new_bar=True)
+
+    record.assert_not_called()
+    assert feed._bars["ES.v.0"][-1]["timestamp"] == current.date
+
+
 # --------------------------------------------------------------------------
 # Snapshot writer uses DO UPDATE
 # --------------------------------------------------------------------------
@@ -161,6 +210,8 @@ def test_intraday_writer_replaces_only_historical_placeholder():
     assert "WHERE live_bars.executor_version = :historical_executor_version" in sql
     assert "(:legacy_writer_version, :legacy_snapshot_version)" in sql
     assert "> INTERVAL '6 minutes'" in sql
+    assert "executor_version = :buggy_writer_version" in sql
+    assert "bar_start_utc + INTERVAL '1 minute'" in sql
     assert all(
         p["executor_version"] == ibkr_feed_module.LIVE_BARS_WRITER_VERSION
         for _s, p in fake_db.calls
@@ -175,6 +226,11 @@ def test_intraday_writer_replaces_only_historical_placeholder():
     assert all(
         p["historical_executor_version"]
         == ibkr_feed_module.LIVE_BARS_HISTORICAL_VERSION
+        for _s, p in fake_db.calls
+    )
+    assert all(
+        p["buggy_writer_version"]
+        == ibkr_feed_module.LIVE_BARS_BUGGY_WRITER_VERSION
         for _s, p in fake_db.calls
     )
 
