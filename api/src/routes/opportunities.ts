@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
-import { requireBearerAuth } from '../middleware/auth';
+import { requireBearerAuth, requireFindStrategyReadBearerAuth } from '../middleware/auth';
 import {
   EVIDENCE_TIERS,
   OPPORTUNITY_CONTRACT_VERSION,
@@ -19,8 +19,15 @@ import {
 } from '../lib/opportunity-contract';
 
 const router = new Hono();
-router.use('/api/opportunities', requireBearerAuth);
-router.use('/api/opportunities/*', requireBearerAuth);
+// The canonical GET below is intentionally the sole exception to the shared
+// internal bearer. Hono evaluates this wildcard for the exact base route too,
+// so allow only that precise GET to continue to its scoped handler. Every
+// other method or subpath remains internal-only.
+router.use('/api/opportunities/*', async (c, next) => {
+  const pathname = new URL(c.req.url).pathname;
+  if (c.req.method === 'GET' && pathname === '/api/opportunities') return next();
+  return requireBearerAuth(c, next);
+});
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 const SNAPSHOT_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}|\d+:\d+:(?:\d+(?:,\d+)*)?)$/;
@@ -848,7 +855,7 @@ router.get('/api/opportunities/catalog', async (c) => {
   }
 });
 
-router.get('/api/opportunities', async (c) => {
+router.get('/api/opportunities', requireFindStrategyReadBearerAuth, async (c) => {
   const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
   const parsed = parseOpportunityRequest(query);
   if (!parsed.ok) return c.json({ error: 'invalid_opportunity_request', reason: parsed.error }, 400);

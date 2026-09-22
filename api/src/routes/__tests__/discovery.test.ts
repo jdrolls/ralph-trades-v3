@@ -1,8 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import type { Hono } from 'hono';
 
-process.env.RALPH_API_INTERNAL_SECRET = 'discovery-test-secret-32-characters';
-const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
+process.env.RALPH_API_INTERNAL_SECRET = 'route-internal-secret-at-least-32-characters';
+process.env.RALPH_FINDSTRATEGY_READ_SECRET = 'route-read-secret-at-least-32-characters';
+const auth = { authorization: `Bearer ${process.env.RALPH_FINDSTRATEGY_READ_SECRET}` };
+const internalAuth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
 const policy = { version: 'account-fit-profitability/v1', validation_status: 'validated', validation_report_hash: 'b'.repeat(64), thresholds: { min_recent_trades: 10, max_source_age_days: 7, max_failure_probability: 0.5, max_drawdown: 1000, min_blocks: 1 } };
 const item = (id: string, product: Record<string, unknown> = {}) => ({ candidate_id: id, diversity_key: id, strategy: { instrument: 'NQ', session: 'RTH' }, research: { recommendation_eligible: true, status: 'qualified', source_age_days: 1, recent: { status: 'observed_positive', net_profit: 100, max_drawdown: 10, trades: 20, strength: 80 }, forward: { status: 'measured', total_pass_probability: 0.8, pass_probability_5_sessions: 0.8, failure_probability: 0.1, blocks: 2 } }, product: { goal: 'evaluation', product: 'apex', firm: 'apex', plan: '50k', account_type: 'evaluation', account_size: 50000, ...product }, execution: { status: 'research_only' }, economic: { status: 'unknown', costs: null } });
 const payload = () => ({ contract_version: 'discovery-evidence/v1', publication_id: '11111111-1111-4111-8111-111111111111', as_of: new Date().toISOString(), source: { snapshot_id: 'snapshot-1', snapshot_hash: 'a'.repeat(64), revision: 'r1' }, policy: { ...policy, thresholds: { ...policy.thresholds } }, population: { candidate_count: 2 }, items: [item('a'), item('b')] });
@@ -27,7 +29,15 @@ describe('GET /api/discovery/shortlist', () => {
     expect(body.replay_context).toEqual({ mode: 'pinned_snapshot', refreshed: false });
     expect(body.items.map((entry: { candidate_id: string }) => entry.candidate_id)).toEqual(['a', 'b']);
   });
-  test.serial('requires bearer authentication', async () => { expect((await router.request('/api/discovery/shortlist')).status).toBe(401); });
+  test.serial('requires only the scoped read bearer on the exact GET path', async () => {
+    expect((await router.request('/api/discovery/shortlist')).status).toBe(401);
+    expect((await router.request('/api/discovery/shortlist', { headers: internalAuth })).status).toBe(401);
+    expect((await router.request('/api/discovery/shortlist', { headers: { authorization: 'Bearer wrong' } })).status).toBe(401);
+  });
+
+  test.serial('does not authorize mutation-shaped requests with the scoped read bearer', async () => {
+    expect((await router.request('/api/discovery/shortlist', { method: 'POST', headers: auth })).status).toBe(401);
+  });
   test.serial('reports absent publication as unavailable', async () => { rows = []; expect((await router.request('/api/discovery/shortlist', { headers: auth })).status).toBe(503); });
   test.serial('does not turn historical policy thresholds into an approval veto', async () => { (rows[0] as any).payload.policy.thresholds.max_failure_probability = 2; expect((await router.request('/api/discovery/shortlist', { headers: auth })).status).toBe(200); });
   test.serial('pins pagination and applies supported filters without changing rank', async () => {

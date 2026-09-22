@@ -7,6 +7,7 @@ const isProd = process.env.NODE_ENV === 'production'
 const cfEnabled = process.env.CF_ACCESS_ENABLED === 'true'
 const password = process.env.RALPH_SITE_PASSWORD ?? ''
 const apiSecret = process.env.RALPH_API_INTERNAL_SECRET ?? ''
+const findStrategyReadSecret = process.env.RALPH_FINDSTRATEGY_READ_SECRET ?? ''
 const operatorSecret = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? ''
 
 function fail(msg) {
@@ -55,6 +56,9 @@ if (isProd) {
     fail(
       `RALPH_API_INTERNAL_SECRET is ${apiSecret.length} chars — production requires ≥ 32.`,
     )
+  }
+  if (findStrategyReadSecret.length < 32 || findStrategyReadSecret === apiSecret) {
+    fail('RALPH_FINDSTRATEGY_READ_SECRET must be a distinct value of ≥ 32 chars in production.')
   }
   if (cfEnabled && operatorSecret.length < 32) {
     fail(

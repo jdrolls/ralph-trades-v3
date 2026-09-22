@@ -11,6 +11,7 @@ const CF_ACCESS_ALLOWED_EMAILS = (process.env.CF_ACCESS_ALLOWED_EMAILS ?? '')
   .filter(Boolean)
 const RALPH_SITE_PASSWORD = process.env.RALPH_SITE_PASSWORD ?? ''
 const RALPH_API_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? ''
+const RALPH_FINDSTRATEGY_READ_SECRET = process.env.RALPH_FINDSTRATEGY_READ_SECRET ?? ''
 const RALPH_OPERATOR_SIGNING_SECRET = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? ''
 
 const teamIssuer =
@@ -97,16 +98,18 @@ async function authorize(request: NextRequest, operator?: { subject: string; ema
     headers.delete('x-ralph-operator')
     headers.delete('x-ralph-actor')
     headers.delete('x-ralph-approved-by')
-    if (RALPH_API_INTERNAL_SECRET) {
+    const scopedFindStrategyPath = request.method === 'GET'
+      && (url.pathname === '/api/discovery/shortlist' || url.pathname === '/api/opportunities')
+    const apiSecret = scopedFindStrategyPath ? RALPH_FINDSTRATEGY_READ_SECRET : RALPH_API_INTERNAL_SECRET
+    if (apiSecret) {
       if (operator && RALPH_OPERATOR_SIGNING_SECRET.length >= 32) {
         headers.set(OPERATOR_SUBJECT_HEADER, operator.subject)
         headers.set(OPERATOR_EMAIL_HEADER, operator.email)
         headers.set(OPERATOR_SIGNATURE_HEADER, await signOperator(operator.subject, operator.email))
       }
-      // Internal bearer is always server-derived. A missing secret is handled
-      // by the API's existing 503 auth response rather than passing through a
-      // user supplied bearer token.
-      headers.set('authorization', `Bearer ${RALPH_API_INTERNAL_SECRET}`)
+      // The bearer is always server-derived. The two scoped read routes receive
+      // their read capability; every other route retains the internal bearer.
+      headers.set('authorization', `Bearer ${apiSecret}`)
     } else {
       headers.delete('authorization')
     }
