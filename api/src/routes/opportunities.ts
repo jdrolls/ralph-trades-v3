@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
-import { requireBearerAuth } from '../middleware/auth';
+import { requireBearerAuth, requireFindStrategyReadAuth } from '../middleware/auth';
 import {
   EVIDENCE_TIERS,
   OPPORTUNITY_CONTRACT_VERSION,
@@ -19,8 +19,13 @@ import {
 } from '../lib/opportunity-contract';
 
 const router = new Hono();
-router.use('/api/opportunities', requireBearerAuth);
-router.use('/api/opportunities/*', requireBearerAuth);
+// Hono's wildcard also matches the base path. Route both shapes through one
+// discriminator so the scoped token reaches only the exact canonical endpoint.
+router.use('/api/opportunities/*', (c, next) => (
+  new URL(c.req.url).pathname === '/api/opportunities'
+    ? requireFindStrategyReadAuth(c, next)
+    : requireBearerAuth(c, next)
+));
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
 const SNAPSHOT_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}|\d+:\d+:(?:\d+(?:,\d+)*)?)$/;

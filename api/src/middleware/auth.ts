@@ -16,6 +16,7 @@ import type { Context, Next } from 'hono';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const STARTUP_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? '';
+const STARTUP_FINDSTRATEGY_READ_SECRET = process.env.RALPH_FINDSTRATEGY_READ_SECRET ?? '';
 const STARTUP_OPERATOR_SECRET = process.env.RALPH_OPERATOR_SIGNING_SECRET ?? '';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -24,6 +25,17 @@ if (IS_PROD && STARTUP_INTERNAL_SECRET.length < 32) {
     '[ralph-api] FATAL: RALPH_API_INTERNAL_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
   );
   process.exit(1);
+}
+if (IS_PROD && STARTUP_FINDSTRATEGY_READ_SECRET.length < 32) {
+  console.error(
+    '[ralph-api] FATAL: RALPH_FINDSTRATEGY_READ_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
+  );
+  process.exit(1);
+}
+if (IS_PROD && STARTUP_FINDSTRATEGY_READ_SECRET === STARTUP_INTERNAL_SECRET) {
+  throw new Error(
+    '[ralph-api] FATAL: RALPH_FINDSTRATEGY_READ_SECRET must differ from RALPH_API_INTERNAL_SECRET in production. Refusing to start.',
+  );
 }
 if (IS_PROD && STARTUP_OPERATOR_SECRET.length < 32) {
   throw new Error(
@@ -106,6 +118,30 @@ export async function requireBearerAuth(c: Context, next: Next) {
     c.set('trustedOperator' as never, trustedOperatorFromRequest(c) as never);
   }
   return next();
+}
+
+/**
+ * Read-only credential for the FindStrategy loopback client. This middleware
+ * is deliberately attached only to its two exact GET endpoints. The internal
+ * bearer remains valid there for existing callers; only that credential can
+ * establish a trusted operator identity.
+ */
+export async function requireFindStrategyReadAuth(c: Context, next: Next) {
+  // A full internal bearer retains its existing behavior for unsupported
+  // methods; the scoped credential can only reach a GET handler.
+  if (c.req.method !== 'GET') return requireBearerAuth(c, next);
+
+  const readSecret = process.env.RALPH_FINDSTRATEGY_READ_SECRET ?? '';
+  const header = c.req.header('authorization') ?? '';
+  if (readSecret && timingSafeEqualStr(header, `Bearer ${readSecret}`)) {
+    // Do not call requireBearerAuth: the scoped credential must never assign
+    // trusted operator identity.
+    return next();
+  }
+
+  // Preserve established internal-bearer behavior on these endpoints,
+  // including trusted operator propagation for existing callers.
+  return requireBearerAuth(c, next);
 }
 
 export async function authMiddleware(c: Context, next: Next) {

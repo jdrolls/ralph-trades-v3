@@ -7,7 +7,9 @@ import {
 } from '../../lib/opportunity-contract';
 
 process.env.RALPH_API_INTERNAL_SECRET = 'opportunity-test-secret-32-characters';
+process.env.RALPH_FINDSTRATEGY_READ_SECRET = 'findstrategy-read-test-secret-32-characters';
 const auth = { authorization: `Bearer ${process.env.RALPH_API_INTERNAL_SECRET}` };
+const findStrategyReadAuth = { authorization: `Bearer ${process.env.RALPH_FINDSTRATEGY_READ_SECRET}` };
 const fixture = await Bun.file(
   new URL('../../../../fixtures/opportunity-contract-v1.json', import.meta.url),
 ).json();
@@ -109,8 +111,9 @@ function catalogRow(overrides: Record<string, unknown> = {}) {
 }
 
 describe('GET /api/opportunities canonical decision contract', () => {
-  test('requires bearer auth even though it is read-only', async () => {
-    expect((await router.request(url())).status).toBe(401);
+  test('accepts the scoped FindStrategy credential and preserves the internal bearer', async () => {
+    expect((await router.request(url(), { headers: findStrategyReadAuth })).status).toBe(200);
+    expect((await router.request(url(), { headers: auth })).status).toBe(200);
   });
 
   test('returns the shared golden order from an explicitly read-only snapshot', async () => {
@@ -123,6 +126,19 @@ describe('GET /api/opportunities canonical decision contract', () => {
     expect(body.items.map((item: { rank: number | null }) => item.rank)).toEqual(fixture.expected.ranks);
     expect(body.recommendation.winner_id).toBe(fixture.expected.recommendation_winner_id);
     expect(beginMode).toBe('read only isolation level repeatable read');
+  });
+
+  test('rejects missing or wrong scoped credentials on the canonical endpoint', async () => {
+    expect((await router.request(url())).status).toBe(401);
+    expect((await router.request(url(), { headers: { authorization: 'Bearer wrong-test-token' } })).status).toBe(401);
+  });
+
+  test('does not permit the scoped credential on subpaths or mutations', async () => {
+    expect((await router.request(resolveUrl(), { headers: findStrategyReadAuth })).status).toBe(401);
+    expect((await router.request(catalogUrl(), { headers: findStrategyReadAuth })).status).toBe(401);
+    expect((await router.request('/api/opportunities', { method: 'POST', headers: findStrategyReadAuth })).status).toBe(401);
+    expect((await router.request('/api/opportunities', { method: 'POST', headers: auth })).status).toBe(404);
+    expect(queryText).toBe('');
   });
 
   test('uses exact immutable identities, availability time, and mode-scoped run join', async () => {

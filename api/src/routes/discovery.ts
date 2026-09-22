@@ -1,13 +1,13 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
-import { requireBearerAuth } from '../middleware/auth';
+import { requireFindStrategyReadAuth } from '../middleware/auth';
 import { buildDiscoveryResponse, DISCOVERY_CONTRACT_VERSION, DISCOVERY_NORMALIZED_CONTRACT_VERSION,
   validateDiscoveryPublication, validateNormalizedDiscoveryPublication,
   normalizedResultSetHash,
   type DiscoveryCandidate, type DiscoveryPublication } from '../lib/discovery-contract';
 
 const router = new Hono();
-router.use('/api/discovery/shortlist', requireBearerAuth);
+router.use('/api/discovery/shortlist', requireFindStrategyReadAuth);
 
 export type DiscoveryReplayContext = { mode: 'pinned_snapshot' | 'current_discovery'; refreshed: false };
 
