@@ -592,6 +592,8 @@ def get_early_close(
 # "101 minutes short" against a 16:00 ET expectation and false-alarms Bar
 # Export Short every session (issue #1845: ZS fired 7,760x in 2 days).
 # CBOT grains: day session 08:30-13:20 CT (Mon-Fri), DST-stable vs ET.
+CBOT_GRAIN_ROOTS = frozenset({"ZC", "ZS", "ZW", "ZO", "ZM", "ZL"})
+
 _REGULAR_CLOSE_ET: dict[str, time] = {
     "ZC": time(14, 20),  # Corn
     "ZS": time(14, 20),  # Soybeans

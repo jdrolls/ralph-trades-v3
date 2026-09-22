@@ -34,6 +34,8 @@ def grain_session_close(instrument: Optional[str], dt: datetime) -> Optional[dat
 
     CME grains trade Sun-Thu 20:00 ET through next-day 08:45 ET,
     then Mon-Fri 09:30-14:20 ET. Reuse the calendar's mapped grain roots.
+    Like cme_globex_open, this is the regular weekly schedule; holidays
+    and exceptional closures are not inferred from these hours.
     """
     if not instrument:
         return None
@@ -57,10 +59,10 @@ def grain_session_close(instrument: Optional[str], dt: datetime) -> Optional[dat
 def is_grain_instrument(instrument: Optional[str]) -> bool:
     if not instrument:
         return False
-    from src.utils.trading_calendar import get_regular_close
+    from src.utils.trading_calendar import CBOT_GRAIN_ROOTS
 
-    root = (instrument or "").split(".")[0].split(" ")[0].upper()
-    return get_regular_close(datetime.now(ET).date(), root) is not None
+    root = instrument.split(".")[0].split(" ")[0].upper()
+    return root in CBOT_GRAIN_ROOTS
 
 
 def instrument_market_open(instrument: Optional[str], dt: datetime) -> bool:
