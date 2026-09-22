@@ -882,7 +882,8 @@ router.get('/api/live/strategies/:id/activation-preview', assignmentPreview);
 router.post('/api/live/strategies/:id/authorization/revoke', revokeAssignmentAuthorization);
 router.post('/api/live/strategies/:id/revoke', revokeAssignmentAuthorization);
 router.get('/api/live/strategies/:id/authorization-history', assignmentAuthorizationHistory);
-router.get('/api/live/strategies/:id/history', assignmentAuthorizationHistory);
+// /strategies/:id/history belongs to the paginated trade-history router.
+// Registering an authorization alias here shadows it in the mounted API.
 router.get('/api/live/strategies/:id/runtime', async (c) => {
   const parsedId = parsePositiveId(c.req.param('id') ?? '', 'id');
   if (typeof parsedId !== 'number') return configError(c, parsedId);
