@@ -300,6 +300,8 @@ title_signature() {
     printf 'PM|%s\n' "${BASH_REMATCH[1]}"
   elif [[ "$title" =~ ^\[Audit\ Degraded\ [0-9]{4}-[0-9]{2}-[0-9]{2}\]\ NT\ CSV\ cross-reference\ skipped$ ]]; then
     printf 'AD|NT CSV cross-reference skipped\n'
+  elif [[ "$title" =~ ^\[Audit\ Degraded\ [0-9]{4}-[0-9]{2}-[0-9]{2}\]\ exact\ live-bar\ provenance\ unavailable$ ]]; then
+    printf 'AD|exact live-bar provenance unavailable\n'
   elif [[ "$title" =~ ^\[Category\ I\ tracker\][[:space:]]*(.*)$ ]]; then
     printf 'CI|%s\n' "${BASH_REMATCH[1]}"
   fi
@@ -598,6 +600,12 @@ closure_verification_sweep() {
     TODAY_EVIDENCE+="$sig|AUDIT_CSV_SKIPPED=true"$'\n'
     TODAY_OCCURRENCE_SIGNATURES+="$sig|AUDIT_DEGRADED NT_CSV"$'\n'
   fi
+  if [[ "${LIVE_BAR_DEGRADED:-false}" == "true" ]]; then
+    sig="$(title_signature "[Audit Degraded $AUDIT_DATE] exact live-bar provenance unavailable")"
+    TODAY_SIGS+="$sig"$'\n'
+    TODAY_EVIDENCE+="$sig|${LIVE_BAR_DEGRADED_MARKER:-AUDIT_LIVE_BAR_DEGRADED=true}"$'\n'
+    TODAY_OCCURRENCE_SIGNATURES+="$sig|AUDIT_DEGRADED LIVE_BARS"$'\n'
+  fi
 
   rehydrate_reopened_sigs
 
@@ -652,7 +660,10 @@ closure_verification_sweep() {
 
     layer="unobservable"
     layer_ran=false
-    if [[ "$title" == "[Audit Degraded "* ]]; then
+    if [[ "$title" == "[Audit Degraded "*" exact live-bar provenance unavailable" ]]; then
+      layer="live-bars"
+      [[ "${LIVE_BAR_DEGRADED:-false}" != "true" ]] && layer_ran=true
+    elif [[ "$title" == "[Audit Degraded "* ]]; then
       layer="NT-CSV"
       [[ "${CSV_SKIPPED:-false}" != "true" ]] && layer_ran=true
     elif [[ "$title" == "[Post-Market "* ]]; then
@@ -1205,8 +1216,10 @@ fi
 # findings become a false PASS.
 if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_LIVE_BAR_DEGRADED=true'; then
   LIVE_BAR_DEGRADED=true
+  LIVE_BAR_DEGRADED_MARKER="$(printf '%s\n' "$AUDIT_OUTPUT" | grep '^AUDIT_LIVE_BAR_DEGRADED=true' | head -1)"
 else
   LIVE_BAR_DEGRADED=false
+  LIVE_BAR_DEGRADED_MARKER=""
 fi
 if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_EXECUTION_OUTCOME_DEGRADED=true'; then
   EXECUTION_OUTCOME_DEGRADED=true
@@ -1468,7 +1481,7 @@ if [[ "$CSV_SKIPPED" == "true" && "$DRY_RUN" != "1" && "$GH_FAILED" -eq 0 ]]; th
       --label audit-degraded \
       --search "in:title \"$DEGRADED_TITLE\"" \
       --state all \
-      --json number --limit 1 2>&1
+      --json number,title --limit 1 2>&1
   )"
   DEGRADED_EXIT=$?
 
@@ -1500,6 +1513,64 @@ Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)."
         "$DEGRADED_BODY" \
         "[Audit Degraded Umbrella] $DEGRADED_SIGNATURE" \
         "audit-degraded,umbrella"
+      fi
+    fi
+  fi
+fi
+
+# #1988: unavailable/unattested exact live bars close the Category-I HARD gate,
+# but that uncertainty must remain durable and actionable.  File a distinct
+# audit-degraded occurrence rather than allowing a PARTIAL marker to exist only
+# in transient stdout/MEMORY output.
+if [[ "$LIVE_BAR_DEGRADED" == "true" && "$DRY_RUN" != "1" && "$GH_FAILED" -eq 0 ]]; then
+  LIVE_DEGRADED_TITLE="[Audit Degraded $AUDIT_DATE] exact live-bar provenance unavailable"
+  LIVE_DEGRADED_SIGNATURE="AUDIT_DEGRADED LIVE_BARS"
+  LIVE_DEGRADED_LIST="$(
+    $PMAUDIT_GH_CMD issue list \
+      --repo "$REPO" \
+      --label audit-degraded \
+      --search "in:title \"$LIVE_DEGRADED_TITLE\"" \
+      --state all \
+      --json number,title --limit 1 2>&1
+  )"
+  LIVE_DEGRADED_EXIT=$?
+
+  if [[ "$LIVE_DEGRADED_EXIT" -ne 0 ]]; then
+    log "live-bar audit-degraded gh issue list FAILED (exit=$LIVE_DEGRADED_EXIT): $LIVE_DEGRADED_LIST"
+    GH_FAILED=1
+  else
+    EXISTING_LIVE_DEGRADED="$(printf '%s' "$LIVE_DEGRADED_LIST" | jq -r '.[] | select(.title == $title) | .number // empty' --arg title "$LIVE_DEGRADED_TITLE" 2>/dev/null | head -1)"
+    if [[ -n "$EXISTING_LIVE_DEGRADED" ]]; then
+      append_occurrence "$AUDIT_DATE" "$LIVE_DEGRADED_SIGNATURE" "dedup_skip" "$EXISTING_LIVE_DEGRADED"
+      ISSUE_LIST="$ISSUE_LIST #$EXISTING_LIVE_DEGRADED"
+    else
+      LIVE_DEGRADED_BODY="## Audit-Degraded Run — $AUDIT_DATE
+
+The post-market audit could not attest the exact live-bar source used for
+signal-parity reconstruction. Category-I HARD classification was closed rather
+than treating fallback parquet freshness as executor-input proof. The residual
+counts remain diagnostic, and the overall verdict is ⚠️ PARTIAL.
+
+Producer marker:
+
+\`\`\`
+$LIVE_BAR_DEGRADED_MARKER
+\`\`\`
+
+Auto-filed by post_market_audit_pipeline.sh (#1988)."
+      live_degraded_tsig="$(title_signature "$LIVE_DEGRADED_TITLE")"
+      reopened_issue="$(reopened_issue_for_sig "$live_degraded_tsig")"
+      if [[ -n "$reopened_issue" ]]; then
+        log "reopened #$reopened_issue for this signature; skipping fresh file"
+        issue_list_add "$reopened_issue"
+      else
+        record_recurrence \
+          "$LIVE_DEGRADED_SIGNATURE" \
+          "$LIVE_DEGRADED_TITLE" \
+          "audit-degraded" \
+          "$LIVE_DEGRADED_BODY" \
+          "[Audit Degraded Umbrella] $LIVE_DEGRADED_SIGNATURE" \
+          "audit-degraded,umbrella"
       fi
     fi
   fi

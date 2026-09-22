@@ -218,6 +218,49 @@ def test_render_signal_parity_no_hard_when_data_stale():
     )
 
 
+def test_1988_degraded_exact_source_overrides_fresh_fallback_and_closes_hard_gate():
+    """A fresh fallback parquet is not proof of executor-input fidelity.
+
+    Production #1988 had fresh daily/cache bars but an exact live source that
+    failed ``capture_before_bar_completed``. The degraded source must make
+    parity authority unknown, keep the residual visible, and prevent a false
+    Category-I HARD finding.
+    """
+    mod = load_post_market_audit_module()
+    sid = 1264
+    reason = (
+        "exact live-bar source unattested while daily/cache was selected: "
+        "capture_before_bar_completed"
+    )
+
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(sid, "MGC.v.0")],
+            pos_map=_pos_map_with(sid, 1),
+            log_info={
+                "signal_emit_by_strategy": {sid: 1},
+                "suppression_gates_by_strategy": {},
+            },
+            bench_strategy_ids=set(),
+            target_date=date(2026, 9, 21),
+            run_backtests=True,
+            bt_entry_counts={sid: 6},
+            source_degradation_by_strategy={sid: reason},
+        )
+
+    assert records[0]["expected_but_not_emitted"] == 5
+    assert records[0]["data_fresh"] is False
+    assert records[0]["data_freshness"] == "unknown"
+    assert reason in records[0]["data_fresh_reason"]
+
+    lines, findings = mod.render_signal_parity(records)
+    assert findings == []
+    assert any("source freshness/authority unavailable" in line for line in lines)
+    assert any("1264" in line for line in lines)
+
+
 def test_render_signal_parity_bench_excluded():
     """Bench cohort (forward-test paper trades) must NEVER produce
     Category I findings, even when expected_but_not_emitted > 0.
