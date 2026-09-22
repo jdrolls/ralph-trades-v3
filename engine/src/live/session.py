@@ -9,7 +9,7 @@ Manages trading session windows per strategy:
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -29,6 +29,57 @@ CME_MAINTENANCE_HALT_START = time(16, 55)
 CME_MAINTENANCE_HALT_END = time(18, 5)
 
 
+def grain_session_close(instrument: Optional[str], dt: datetime) -> Optional[datetime]:
+    """End of the currently open CBOT grain segment, or None during closure.
+
+    CME grains trade Sun-Thu 20:00 ET through next-day 08:45 ET,
+    then Mon-Fri 09:30-14:20 ET. Reuse the calendar's mapped grain roots.
+    """
+    if not instrument:
+        return None
+    from src.utils.trading_calendar import get_regular_close
+
+    et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
+    root = (instrument or "").split(".")[0].split(" ")[0].upper()
+    day_close = get_regular_close(et.date(), root)
+    if day_close is None:
+        return None
+    wd, wall = et.weekday(), et.time()
+    if wd < 5 and wall < time(8, 45):
+        return datetime.combine(et.date(), time(8, 45), tzinfo=ET)
+    if wd < 5 and time(9, 30) <= wall < day_close.astimezone(ET).time():
+        return day_close.astimezone(ET)
+    if (wd < 4 or wd == 6) and wall >= time(20):
+        return datetime.combine(et.date() + timedelta(days=1), time(8, 45), tzinfo=ET)
+    return None
+
+
+def is_grain_instrument(instrument: Optional[str]) -> bool:
+    if not instrument:
+        return False
+    from src.utils.trading_calendar import get_regular_close
+
+    root = (instrument or "").split(".")[0].split(" ")[0].upper()
+    return get_regular_close(datetime.now(ET).date(), root) is not None
+
+
+def instrument_market_open(instrument: Optional[str], dt: datetime) -> bool:
+    """Product hours for safety exits; independent of a strategy's entry window."""
+    et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
+    if is_grain_instrument(instrument):
+        return grain_session_close(instrument, et) is not None
+    return cme_globex_open(et)
+
+
+def grain_can_enter(instrument: Optional[str], dt: datetime, cutoff_minutes: int = 5) -> bool:
+    """Product entry cutoff, including deferred entries sent after the signal."""
+    if not is_grain_instrument(instrument):
+        return True
+    et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
+    close = grain_session_close(instrument, et)
+    return close is not None and et < close - timedelta(minutes=cutoff_minutes)
+
+
 @dataclass
 class SessionConfig:
     """Trading session configuration."""
@@ -39,6 +90,7 @@ class SessionConfig:
     timezone: str = "America/New_York"
     flatten_minutes_before_close: int = 1  # Flatten 1 min before session end
     no_new_entries_minutes: int = 5  # No entries in last 5 minutes
+    instrument: Optional[str] = None
 
     def is_active(self, dt: Optional[datetime] = None) -> bool:
         """Check if the trading session is currently active."""
@@ -47,6 +99,9 @@ class SessionConfig:
             dt = dt.replace(tzinfo=ZoneInfo(self.timezone))
         else:
             dt = dt.astimezone(ZoneInfo(self.timezone))
+
+        if is_grain_instrument(self.instrument) and not instrument_market_open(self.instrument, dt):
+            return False
 
         # Check day of week
         day_name = dt.strftime("%a")  # Mon, Tue, etc.
@@ -70,6 +125,14 @@ class SessionConfig:
             dt = dt.astimezone(ZoneInfo(self.timezone))
 
         current_time = dt.time()
+
+        # Product closes can precede the configured strategy close, including
+        # the morning break in overnight grain sessions.
+        market_close = grain_session_close(self.instrument, dt)
+        if market_close is not None and timedelta(0) < market_close - dt <= timedelta(
+            minutes=self.flatten_minutes_before_close
+        ):
+            return True
 
         # Calculate flatten time
         end_dt = datetime.combine(dt.date(), self.end_time)
@@ -99,6 +162,9 @@ class SessionConfig:
         if halt_dt.tzinfo is None:
             halt_dt = halt_dt.replace(tzinfo=ZoneInfo(self.timezone))
         if in_cme_maintenance_halt(halt_dt.astimezone(ET)):
+            return False
+
+        if not grain_can_enter(self.instrument, halt_dt, self.no_new_entries_minutes):
             return False
 
         if not self.is_active(dt):
@@ -170,15 +236,17 @@ def get_session_config(
     session_end: Optional[time] = None,
     trading_days: Optional[str] = None,
     preset: Optional[str] = None,
+    instrument: Optional[str] = None,
 ) -> SessionConfig:
     """Get a session config from parameters or a preset name."""
     if preset and preset in SESSION_PRESETS:
-        return SESSION_PRESETS[preset]
+        return replace(SESSION_PRESETS[preset], instrument=instrument)
 
     return SessionConfig(
         start_time=session_start or time(9, 30),
         end_time=session_end or time(16, 0),
         trading_days=(trading_days or "Mon,Tue,Wed,Thu,Fri").split(","),
+        instrument=instrument,
     )
 
 

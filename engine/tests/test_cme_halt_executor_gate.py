@@ -99,3 +99,26 @@ async def test_send_order_now_suppressed_in_halt(executor, monkeypatch, caplog, 
     assert result is None
     assert "cme_maintenance_halt_entry_suppressed" in caplog.text
     assert f"mode={mode}" in caplog.text
+
+
+@pytest.mark.parametrize('mode', ['signal_close', 'next_bar_open'])
+async def test_grain_dispatch_cutoff_covers_none_session(executor, monkeypatch, caplog, mode):
+    from src.live import executor as ex_mod
+    from src.live.session import grain_can_enter as real_grain_can_enter
+
+    monkeypatch.setattr(executor, '_in_cme_maintenance_halt', lambda: False)
+    # Exercise the real product calendar at the incident's late-close time.
+    monkeypatch.setattr(ex_mod, 'grain_can_enter', lambda instrument, now: real_grain_can_enter(
+        instrument, datetime(2026, 9, 22, 15, 59, tzinfo=ET),
+    ))
+    strategy = SimpleNamespace(id=1311, instrument_id='ZS.v.0', live_instrument_id=None, session=None)
+    caplog.set_level(logging.INFO)
+    # A bare executor has no trader: any attempt to dispatch fails the test.
+    await executor._send_order_now(strategy, {'action': 'Sell'}, mode)
+    assert 'grain_session_entry_suppressed' in caplog.text
+
+
+def test_grain_recovery_uses_product_reopen(executor):
+    assert not executor._is_cme_market_open(_et(2026, 9, 22, 18, 30), instrument='ZS.v.0')
+    assert executor._is_cme_market_open(_et(2026, 9, 22, 20, 0), instrument='ZS.v.0')
+    assert executor._is_cme_market_open(_et(2026, 9, 22, 18, 30), instrument='NQ.v.0')

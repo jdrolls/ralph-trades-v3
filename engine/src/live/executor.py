@@ -66,7 +66,9 @@ from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
     cme_globex_open,
+    grain_can_enter,
     get_session_config,
+    instrument_market_open,
     in_cme_maintenance_halt,
     session_date,
 )
@@ -2328,6 +2330,7 @@ class StrategyExecutor:
                 session_start=row.session_start,
                 session_end=row.session_end,
                 trading_days=row.trading_days,
+                instrument=row.instrument_id,
             )
 
             # Reset daily_pnl if last trade was on a previous day
@@ -5204,18 +5207,20 @@ class StrategyExecutor:
             now = now.replace(tzinfo=_SESSION_ET)
         return in_cme_maintenance_halt(now.astimezone(_SESSION_ET))
 
-    def _is_cme_market_open(self, now: Optional[datetime] = None) -> bool:
+    def _is_cme_market_open(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> bool:
         """Standard CME market-open seam for safety recovery paths (#1011).
 
-        This deliberately uses the global Globex envelope, not a strategy's
-        session window: an RTH strategy can still need a safety flatten outside
-        RTH while Globex is trading. The shared helper covers weekend and daily
-        maintenance closures with ET/DST-correct semantics.
+        Uses product trading hours, not the strategy's entry window: an RTH
+        strategy can need an exit at the evening reopen. Grains close at
+        14:20 ET and reopen at 20:00 ET, outside the global Globex envelope.
+        Other products retain the existing weekend/maintenance semantics.
         """
         now = now or datetime.now(_SESSION_ET)
         if now.tzinfo is None:
             now = now.replace(tzinfo=_SESSION_ET)
-        return cme_globex_open(now.astimezone(_SESSION_ET))
+        return instrument_market_open(instrument, now.astimezone(_SESSION_ET))
 
     @staticmethod
     def _orphan_alert_subject(strategy: LiveStrategy) -> str:
@@ -5326,6 +5331,18 @@ class StrategyExecutor:
             log.info(
                 "cme_maintenance_halt_entry_suppressed: strategy_id=%d mode=%s action=%s",
                 strategy.id, mode, signal.get("action", "<unknown>"),
+            )
+            return
+
+        # Product hours also guard deferred and None-session entry dispatch.
+        entry_instrument = (
+            getattr(strategy, "live_instrument_id", None)
+            or getattr(strategy, "instrument_id", None)
+        )
+        if not grain_can_enter(entry_instrument, datetime.now(_SESSION_ET)):
+            log.info(
+                "grain_session_entry_suppressed: strategy_id=%d instrument=%s",
+                strategy.id, entry_instrument,
             )
             return
 
@@ -11184,7 +11201,7 @@ class StrategyExecutor:
 
         async def _wait_for_market_open() -> None:
             parked = False
-            while not self._is_cme_market_open():
+            while not self._is_cme_market_open(instrument=ct_instrument):
                 if not parked:
                     parked = True
                     log.info(
@@ -17371,7 +17388,9 @@ class StrategyExecutor:
                     # is closed. Do not issue futile closeposition calls or
                     # spawn a recovery task that will only page during the
                     # weekend / daily maintenance break (#1011).
-                    if not self._is_cme_market_open():
+                    if not self._is_cme_market_open(
+                        instrument=strategy.live_instrument_id or strategy.instrument_id,
+                    ):
                         continue
                     # V4.1.16: Throttle retries on already-quarantined strategies
                     # so we don't hammer CT every executor tick (~1s).
