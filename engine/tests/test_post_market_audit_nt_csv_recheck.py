@@ -396,8 +396,8 @@ def test_unavailable_persistence_query_degrades_instead_of_guessing_race():
     assert _race_misses(findings) == [], findings
 
 
-def test_same_second_partial_fills_remain_loud_and_unattributed():
-    """Truncated Grid timestamps cannot silently pair indistinguishable partials."""
+def test_same_second_partial_fill_cohort_is_attested_by_cardinality():
+    """Equal cohorts prove persistence without claiming an individual pairing."""
     audit = load_post_market_audit_module()
     csv_ts = datetime(2026, 7, 31, 14, 45, 0)
     csv_execs = [
@@ -408,6 +408,13 @@ def test_same_second_partial_fills_remain_loud_and_unattributed():
         _persisted(817, "SimRalph-16", csv_ts + timedelta(milliseconds=123)),
         _persisted(818, "SimRalph-16", csv_ts + timedelta(milliseconds=598)),
     ]
+    source_only, degraded = audit.reconcile_nt_csv_persistence(
+        csv_execs,
+        persisted,
+    )
+    assert source_only == []
+    assert degraded == []
+
     findings = audit.cross_check_nt(
         strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
         orders=[],
@@ -419,10 +426,115 @@ def test_same_second_partial_fills_remain_loud_and_unattributed():
         f for f in findings
         if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
     ]
-    assert len(degraded) == 2, findings
-    assert all(f["unattributed"] for f in degraded)
-    assert all(f["candidate_persisted_ids"] == [817, 818] for f in degraded)
+    assert degraded == [], findings
     assert _race_misses(findings) == [], findings
+
+
+def test_same_second_partial_fill_shortfall_remains_loud_and_unattributed():
+    """A partial cohort cannot guess which indistinguishable execution is absent."""
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    csv_execs = [
+        _nt_exec("SimRalph-16", csv_ts, "NQ 09-26"),
+        {**_nt_exec("SimRalph-16", csv_ts, "NQ 09-26"), "exec_id": "x2"},
+    ]
+    persisted = [
+        _persisted(817, "SimRalph-16", csv_ts + timedelta(milliseconds=123)),
+    ]
+
+    source_only, degraded = audit.reconcile_nt_csv_persistence(
+        csv_execs,
+        persisted,
+    )
+    assert source_only == []
+    assert len(degraded) == 1, degraded
+    assert degraded[0]["unattributed"] is True
+    assert degraded[0]["candidate_persisted_ids"] == [817]
+
+    findings = audit.cross_check_nt(
+        strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
+        orders=[],
+        positions=[],
+        nt_execs=csv_execs,
+        persisted_nt_execs=persisted,
+    )
+    persistence_degraded = [
+        f for f in findings
+        if f["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+    ]
+    assert len(persistence_degraded) == 1, findings
+    assert _race_misses(findings) == [], findings
+
+
+def test_duplicate_persisted_identity_fails_closed_instead_of_adding_capacity():
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    persisted = _persisted(
+        817,
+        "SimRalph-16",
+        csv_ts + timedelta(milliseconds=123),
+    )
+
+    duplicate_id = {**persisted, "execution_id": "persisted-818"}
+    source_only, degraded = audit.reconcile_nt_csv_persistence(
+        [_nt_exec("SimRalph-16", csv_ts, "NQ 09-26")],
+        [persisted, duplicate_id],
+    )
+
+    assert source_only == []
+    assert len(degraded) == 1
+    assert degraded[0]["unattributed"] is True
+    assert "duplicate stable identity" in degraded[0]["detail"]
+    assert degraded[0]["duplicate_stable_identities"] == {"id": ["817"]}
+    assert degraded[0]["affected_accounts"] == ["SimRalph-16"]
+    assert degraded[0]["affected_instruments"] == ["NQ 09-26"]
+    assert degraded[0]["account"] == "SimRalph-16"
+    assert degraded[0]["instrument"] == "NQ 09-26"
+    assert degraded[0]["candidate_persisted_ids"] == [817, 817]
+
+
+def test_duplicate_execution_id_suppresses_race_classification_end_to_end():
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    first = _persisted(817, "SimRalph-16", csv_ts + timedelta(milliseconds=123))
+    second = {
+        **_persisted(818, "SimRalph-16", csv_ts + timedelta(milliseconds=456)),
+        "execution_id": first["execution_id"],
+    }
+
+    findings = audit.cross_check_nt(
+        strats=[_strat(374, "SimRalph-16", "NQ.v.0")],
+        orders=[],
+        positions=[],
+        nt_execs=[_nt_exec("SimRalph-16", csv_ts, "NQ 09-26")],
+        persisted_nt_execs=[first, second],
+    )
+
+    persistence_degraded = [
+        finding for finding in findings
+        if finding["kind"] == "G_NT_PERSISTENCE_RECONCILIATION_DEGRADED"
+    ]
+    assert len(persistence_degraded) == 1, findings
+    assert persistence_degraded[0]["duplicate_stable_identities"] == {
+        "execution_id": ["persisted-817"]
+    }
+    assert _race_misses(findings) == [], findings
+
+
+def test_duplicate_identity_normalizes_equivalent_string_and_integer_ids():
+    audit = load_post_market_audit_module()
+    csv_ts = datetime(2026, 7, 31, 14, 45, 0)
+    first = _persisted(817, "SimRalph-16", csv_ts + timedelta(milliseconds=123))
+    second = {
+        **_persisted(818, "SimRalph-16", csv_ts + timedelta(milliseconds=456)),
+        "id": "817",
+    }
+
+    source_only, degraded = audit.reconcile_nt_csv_persistence([], [first, second])
+
+    assert source_only == []
+    assert len(degraded) == 1
+    assert degraded[0]["duplicate_stable_identities"] == {"id": ["817"]}
 
 
 def test_archived_grid_csv_shape_matches_unique_persisted_fill(tmp_path):
