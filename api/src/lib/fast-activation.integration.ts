@@ -99,6 +99,11 @@ async function setup(): Promise<void> {
     CREATE FUNCTION live_strategy_activation_eligibility_for_values(strategy_id integer, ignored jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
       SELECT '{"normal_eligible":true}'::jsonb
     $$;
+    CREATE FUNCTION live_strategy_entry_eligibility(strategy_id integer) RETURNS jsonb LANGUAGE sql STABLE AS $$
+      SELECT jsonb_build_object('eligible', true, 'authorization_revision',
+        (SELECT max(authorization_revision) FROM live_strategy_execution_authorizations
+         WHERE live_strategy_id=strategy_id AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())))
+    $$;
     CREATE FUNCTION live_strategy_configuration_snapshot(strategy_id integer) RETURNS jsonb LANGUAGE sql STABLE AS $$
       SELECT jsonb_build_object('id', strategy_id)
     $$;
@@ -157,7 +162,7 @@ async function main(): Promise<void> {
   assert(Number(grants[0]?.active) === 1 && Number(grants[0]?.total) === 2, 'direct reactivation revokes the old active authorization before inserting its replacement');
 
   await db`INSERT INTO prop_farm_accounts(firm, account_name, account_size, status, sim_account_id, winner_id, strategy_type, instrument)
-    VALUES ('apex', 'PA-old', 50000, 'eval', 1, ${incumbentWinnerId}, 'old-trend', 'CL.v.0')`;
+    VALUES ('tradeify', 'PA-old', 50000, 'eval', 1, ${incumbentWinnerId}, 'old-trend', 'CL.v.0')`;
   await db`INSERT INTO live_strategies(winner_id, sim_account_id, is_enabled, role, contract_size, max_positions, daily_loss_limit, max_drawdown)
     VALUES (${incumbentWinnerId}, 1, true, 'live', 1, 1, 500, 1500)`;
   const beforeConflictEvents = await count('live_strategy_operator_events');
@@ -173,6 +178,70 @@ async function main(): Promise<void> {
   const rejectedGate = await activatePropFarm(directOperationalGate, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
   assert(rejectedGate.outcome === 'blocked' && rejectedGate.detail?.startsWith('direct_gate_blocked'), 'operator_direct cannot waive an operational gate');
   assert(await count('prop_farm_accounts') === beforeGatePfas, 'operational-gate rejection rolls back the new PFA and assignment');
+
+  // A successful external preflight must not authorize a changed broker route.
+  await setup();
+  const stale = await activatePropFarm(direct, 'operator-a', db as never, {
+    ...timeoutDependencies(), preflight: async (route) => {
+      await db`UPDATE sim_accounts SET broker_account_name='changed-master' WHERE id=1`;
+      return preflight(route);
+    },
+  });
+  assert(!stale.committed && stale.detail?.startsWith('preflight_stale'), 'changed master identity fails closed');
+  assert(await count('prop_farm_accounts') === 0 && await count('live_strategy_operator_events') === 0, 'stale preflight writes nothing');
+
+  await setup();
+  const eod = request({ ...direct, idempotency_key: 'eod', account: { ...direct.account, drawdown_type: 'eod' },
+    config: { contract_size: 1, max_positions: 1, daily_loss_limit: 5000, max_drawdown: 5000 } });
+  const eodResult = await activatePropFarm(eod, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
+  assert(eodResult.committed, `EOD activation commits: ${JSON.stringify(eodResult)}`);
+  const eodPfa = (await db`SELECT apex_trail_type FROM prop_farm_accounts`)[0];
+  const eodLimits = (await db`SELECT daily_loss_limit, max_drawdown FROM live_strategies`)[0];
+  assert(eodPfa.apex_trail_type === 'eod' && Number(eodLimits.daily_loss_limit) === 1000 && Number(eodLimits.max_drawdown) === 2000, 'EOD trail type persists and caps requested breakers');
+
+  const insertAck = async (revision: number, observed: string, fingerprint = eodResult.configuration_fingerprint!) => {
+    await db`INSERT INTO live_strategy_runtime_acknowledgements(live_strategy_id, configuration_fingerprint, authorization_revision, state, observed_at)
+      VALUES (${eodResult.assignment_id}, ${fingerprint}, ${revision}, 'loaded', ${observed}::timestamptz)`;
+  };
+  await insertAck(1, '2020-01-01');
+  const old = await activatePropFarm(eod, 'operator-a', db as never, timeoutDependencies());
+  assert(old.replayed && old.outcome === 'ack_timeout', 'historical matching ACK cannot satisfy replay');
+  await insertAck(1, '2099-01-01');
+  const future = await activatePropFarm(eod, 'operator-a', db as never, timeoutDependencies());
+  assert(future.outcome === 'ack_timeout', 'future-dated ACK cannot satisfy replay');
+  await db`DELETE FROM live_strategy_runtime_acknowledgements`;
+  let injected = false;
+  const fresh = await activatePropFarm(eod, 'operator-a', db as never, {
+    sleep: async () => {
+      if (!injected) {
+        injected = true;
+        await db`INSERT INTO live_strategy_runtime_acknowledgements(live_strategy_id, configuration_fingerprint, authorization_revision, state)
+          VALUES (${eodResult.assignment_id}, ${eodResult.configuration_fingerprint}, 1, 'loaded')`;
+      }
+    },
+  });
+  assert(fresh.outcome === 'loaded' && fresh.enabled && fresh.replayed, 'fresh exact current ACK reports loaded');
+  await db`UPDATE live_strategies SET is_enabled=false WHERE id=${eodResult.assignment_id}`;
+  const disabled = await activatePropFarm(eod, 'operator-a', db as never, timeoutDependencies());
+  assert(disabled.committed && !disabled.enabled && disabled.outcome === 'blocked' && disabled.runtime_state === 'disabled', 'disabled historical operation is not reported enabled or loaded');
+  const normal = request({ idempotency_key: 'normal-after-direct', winner_id: winnerId, sim_account_id: 1,
+    account: { kind: 'existing', prop_farm_account_id: eodResult.prop_farm_account_id }, config: eod.config, mode: 'normal' });
+  const normalResult = await activatePropFarm(normal, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
+  assert(normalResult.committed && normalResult.authorization_revision === 0, 'normal reactivation commits at revision zero');
+  assert(Number((await db`SELECT count(*) AS n FROM live_strategy_execution_authorizations WHERE revoked_at IS NULL`)[0].n) === 0, 'normal activation retires prior direct grants');
+  const superseded = await activatePropFarm(eod, 'operator-a', db as never, timeoutDependencies());
+  assert(superseded.outcome === 'blocked' && superseded.runtime_state === 'superseded', 'old direct receipt cannot represent normal reactivation');
+  await db`UPDATE live_strategies SET is_enabled=false`;
+  const normalAgain = request({ ...normal, idempotency_key: 'normal-again' });
+  await activatePropFarm(normalAgain, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
+  const normalSuperseded = await activatePropFarm(normal, 'operator-a', db as never, timeoutDependencies());
+  assert(normalSuperseded.runtime_state === 'superseded', 'request identity distinguishes two normal revision-zero generations');
+
+  await setup();
+  await db`INSERT INTO live_strategies(winner_id, sim_account_id, is_enabled) VALUES (${incumbentWinnerId}, 1, true)`;
+  const sibling = await activatePropFarm(direct, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
+  assert(!sibling.committed && sibling.detail?.startsWith('pfa_cached_attribution_conflict'), 'new follower cannot change an enabled sibling seat');
+  assert(await count('prop_farm_accounts') === 0, 'sibling rejection rolls back the purchase');
 
   console.log('PASS #1986 isolated PostgreSQL: atomic creation, rollback guards, replay/conflict, direct gate rejection, authorization supersession, and ACK timeout classification');
 }

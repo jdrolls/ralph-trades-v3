@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_LIMIT } from './live-strategy-config';
 import { canonicalJson, sha256Fingerprint } from './operator-activation-policy';
 
 export { canonicalJson };
@@ -34,13 +35,16 @@ export const fastActivationSchema = z.object({
     // here; validateContractSize() remains the shared authority.
     contract_size: z.number().positive().finite(),
     max_positions: z.number().int().positive().max(10),
-    daily_loss_limit: z.number().positive().finite().optional(),
-    max_drawdown: z.number().positive().finite().optional(),
+    daily_loss_limit: z.number().positive().finite().max(MAX_LIMIT).optional(),
+    max_drawdown: z.number().positive().finite().max(MAX_LIMIT).optional(),
   }).strict(),
   mode: z.enum(['normal', 'operator_direct']),
   reason: optionalText(2000),
   direct_confirmation: z.literal(true).optional(),
 }).strict().superRefine((value, ctx) => {
+  if (value.account.kind === 'new' && value.account.firm.toLowerCase() === 'apex' && !['eod', 'intraday', 'trailing'].includes(value.account.drawdown_type.toLowerCase())) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['account', 'drawdown_type'], message: 'Apex requires eod, intraday, or trailing' });
+  }
   if (value.mode === 'operator_direct' && (!value.reason || value.direct_confirmation !== true)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['direct_confirmation'], message: 'operator_direct requires reason and direct_confirmation: true' });
   }

@@ -154,6 +154,7 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
   const [submittedRequest, setSubmittedRequest] = useState<FastActivationRequest | null>(null);
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const submittedRequestRef = useRef<FastActivationRequest | null>(null);
   const submitGuardRef = useRef(createSubmitGuard());
 
   useEffect(() => {
@@ -211,31 +212,22 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose, polling, submitting]);
 
-  // A committed receipt is only "loaded" after the exact assignment preview
-  // acknowledges this revision/fingerprint. Database enablement alone is not a runtime receipt.
-  const shouldPoll = isPendingActivationReceipt(receipt) && receipt?.assignment_id !== null && receipt?.configuration_fingerprint !== null;
+  // Reuse the server's current-state, revision, and fresh-ACK checks on replay.
+  const shouldPoll = isPendingActivationReceipt(receipt);
   useEffect(() => {
-    if (!shouldPoll || !receipt?.assignment_id || !receipt.configuration_fingerprint) return;
+    const request = submittedRequestRef.current;
+    if (!shouldPoll || !request) return;
     let cancelled = false;
-    const assignmentId = receipt.assignment_id;
-    const fingerprint = receipt.configuration_fingerprint;
     const poll = async () => {
       setPolling(true);
       for (let attempt = 0; attempt < 10 && !cancelled; attempt += 1) {
         await new Promise<void>((resolve) => setTimeout(resolve, 1000));
         if (cancelled) break;
         try {
-          const preview = await api.liveActivationPreview(assignmentId);
+          const current = await api.livePropFarmActivate(request);
           if (cancelled) break;
-          if (preview.runtime.acknowledged && preview.runtime.loaded_fingerprint === fingerprint) {
-            setReceipt((current) => current && current.assignment_id === assignmentId
-              ? { ...current, outcome: 'loaded', runtime_state: 'loaded', detail: 'Executor acknowledged the exact authorization revision and configuration fingerprint.' }
-              : current);
-            break;
-          }
-          setReceipt((current) => current && current.assignment_id === assignmentId
-            ? { ...current, runtime_state: preview.runtime.acknowledged ? 'acknowledged_different_revision' : 'not_loaded' }
-            : current);
+          setReceipt(current);
+          if (!isPendingActivationReceipt(current)) break;
         } catch (e) {
           if (!cancelled) setError(e instanceof Error ? `Receipt poll failed: ${e.message}` : 'Receipt poll failed.');
         }
@@ -243,8 +235,8 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
       if (!cancelled) setPolling(false);
     };
     void poll();
-    return () => { cancelled = true; };
-  }, [receipt?.assignment_id, receipt?.configuration_fingerprint, shouldPoll]);
+    return () => { cancelled = true; setPolling(false); };
+  }, [shouldPoll]);
 
   const draft = (): FastActivationDraft => ({
     accountMode, existingAccountId, firm, accountName, accountSize, drawdownType, status, evalCost, evalStartDate, notes,
@@ -277,11 +269,12 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
   };
 
   const submit = () => {
-    if (submittedRequest || submitting || polling) return;
+    if (submittedRequestRef.current || submitting || polling) return;
     const currentDraft = draft();
     const validation = validateFastActivationDraft(currentDraft);
     if (validation) { setError(validation); return; }
     const request = buildFastActivationRequest(currentDraft, newFastActivationKey());
+    submittedRequestRef.current = request;
     setSubmittedRequest(request);
     void execute(request);
   };
@@ -289,6 +282,7 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
   const startNewAttempt = () => {
     if (!receipt || receipt.committed || submitting || polling) return;
     setReceipt(null);
+    submittedRequestRef.current = null;
     setSubmittedRequest(null);
     setError(null);
   };
@@ -428,7 +422,7 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
           </div>
           {submittedRequest && <p className="mt-2">Reason: {submittedRequest.mode === 'operator_direct' ? submittedRequest.reason : 'Normal eligibility path (no operator-direct reason)'}</p>}
           {receipt.detail && <p className="mt-2">Detail: {receipt.detail}</p>}
-          {polling && <p className="mt-2 text-xs">Polling this exact assignment receipt once per second (up to 10 seconds)…</p>}
+          {polling && <p className="mt-2 text-xs">Waiting for a fresh executor receipt (up to 10 checks)…</p>}
           {submittedRequest && <p className="mt-2 text-xs break-all">Idempotency key: {submittedRequest.idempotency_key}</p>}
         </div>}
         {error && <div className="mt-4 border border-red-500/40 bg-red-500/10 rounded p-3 text-sm text-red-200">{error}</div>}

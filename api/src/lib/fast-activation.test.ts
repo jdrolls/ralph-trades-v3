@@ -32,6 +32,10 @@ describe('fast activation gate and acknowledgement classification', () => {
     });
   });
 
+  test('unknown Apex trail type fails closed even with explicit breakers', () => {
+    expect(resolveFastActivationRiskLimits({ followers: [{ firm: 'apex', accountSize: 50000, apexTrailType: null }], requestedDailyLossLimit: 5000, requestedMaxDrawdown: 5000 })).toMatchObject({ ok: false, code: 'apex_trail_type_required' });
+  });
+
   test('does not call an enabled assignment loaded without an exact executor receipt', () => {
     expect(classifyAck(null, false)).toEqual({ outcome: 'waiting_for_executor', runtime_state: 'not_loaded' });
     expect(classifyAck({ state: 'not_loaded' }, true)).toEqual({ outcome: 'ack_timeout', runtime_state: 'not_loaded' });

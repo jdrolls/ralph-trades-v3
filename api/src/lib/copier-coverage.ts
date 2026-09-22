@@ -61,7 +61,8 @@ export async function verifyServerCopierRoute(
     const finish = (result: CopierCoverage) => { if (!settled) { settled = true; clearTimeout(timer); resolve(result); } };
     child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
     child.once('error', () => finish({ ok: false, detail: 'copier coverage command could not be started' }));
-    child.once('close', () => {
+    child.once('close', (code) => {
+      if (code !== 0) { finish({ ok: false, detail: 'copier coverage command failed' }); return; }
       const observed = parseLastJson(stdout);
       const exact = observed?.verdict === 'mirrorable'
         && observed.requested_master === route.master

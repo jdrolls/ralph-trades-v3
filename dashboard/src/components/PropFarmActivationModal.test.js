@@ -74,7 +74,7 @@ describe('PropFarmActivationModal receipt and submit guard', () => {
   });
 
   test('only a loaded exact receipt is green; waiting and timeout remain pending amber', () => {
-    const base = { committed: true, replayed: false, assignment_id: 9, prop_farm_account_id: 3, authorization_revision: 0, configuration_fingerprint: 'sha256:abc', runtime_state: 'not_loaded' };
+    const base = { committed: true, enabled: true, replayed: false, assignment_id: 9, prop_farm_account_id: 3, authorization_revision: 0, configuration_fingerprint: 'sha256:abc', runtime_state: 'not_loaded' };
     expect(activationReceiptTone({ ...base, outcome: 'loaded', runtime_state: 'loaded' })).toBe('green');
     expect(activationReceiptTone({ ...base, outcome: 'waiting_for_executor' })).toBe('amber');
     expect(activationReceiptTone({ ...base, outcome: 'ack_timeout' })).toBe('amber');

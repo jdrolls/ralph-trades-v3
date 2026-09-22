@@ -72,8 +72,11 @@ identity, or an execution route.
 
 The receipt is authoritative only when it says `loaded`. `waiting_for_executor`
 or `ack_timeout` means the transaction committed but the executor has not yet
-acknowledged the exact assignment/fingerprint/revision; the modal polls the
-assignment preview rather than pretending a database write is runtime-ready.
+acknowledged the exact assignment/fingerprint/revision; the modal replays the immutable request through the same receipt checks. Each
+check requires a new database-timed observation and verifies current enablement,
+entry eligibility, operation identity, revision, and fingerprint. `committed`
+is historical; `enabled` reports current verified enablement. A superseded or
+disabled operation never reports loaded.
 
 ## Result contract
 
@@ -91,8 +94,12 @@ or execution certification. Active-master validity, exact Copier topology,
 account lifecycle, execution-slot collision, risk limits, stop floors, and all
 executor pre-dispatch/risk/broker gates remain independent and non-waivable.
 Follower lifecycle and other fingerprinted configuration changes automatically
-invalidate the grant; rerun the command after reviewing an expected lifecycle
-transition.
+invalidate the grant. Inspect and explicitly disable a stale assignment before
+reactivating it. CLI retries of an enabled assignment reuse its stored request;
+a later disabled generation gets a new key. New Apex accounts persist their
+EOD/intraday trail type, and every Apex follower must have a known trail type
+before risk derivation. Adding or reattributing a follower requires other enabled
+strategies on that master to be disabled first.
 
 ## Rollout and rollback
 

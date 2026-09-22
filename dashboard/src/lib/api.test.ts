@@ -17,7 +17,7 @@ describe('livePropFarmActivate', () => {
     globalThis.fetch = async (_input: Request | URL | string, init?: RequestInit) => {
       captured = init;
       return new Response(JSON.stringify({
-        outcome: 'blocked', committed: false, replayed: false,
+        outcome: 'blocked', committed: false, enabled: false, replayed: false,
         assignment_id: null, prop_farm_account_id: null,
         authorization_revision: 0, configuration_fingerprint: null,
         runtime_state: 'not_loaded', detail: 'copier_topology_blocked: route unavailable',

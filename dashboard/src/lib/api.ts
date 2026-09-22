@@ -885,6 +885,7 @@ export type FastActivationOutcome = 'loaded' | 'waiting_for_executor' | 'ack_tim
 export interface FastActivationResponse {
   outcome: FastActivationOutcome;
   committed: boolean;
+  enabled: boolean;
   replayed: boolean;
   assignment_id: number | null;
   prop_farm_account_id: number | null;
@@ -900,6 +901,7 @@ function isFastActivationResponse(value: unknown): value is FastActivationRespon
   return typeof body.outcome === 'string'
     && ['loaded', 'waiting_for_executor', 'ack_timeout', 'blocked', 'conflict', 'invalid'].includes(body.outcome)
     && typeof body.committed === 'boolean'
+    && typeof body.enabled === 'boolean'
     && typeof body.replayed === 'boolean'
     && (typeof body.assignment_id === 'number' || body.assignment_id === null)
     && (typeof body.prop_farm_account_id === 'number' || body.prop_farm_account_id === null)

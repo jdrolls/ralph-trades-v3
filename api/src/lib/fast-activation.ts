@@ -10,6 +10,7 @@ export type ActivationOutcome = 'loaded' | 'waiting_for_executor' | 'ack_timeout
 export type FastActivationResponse = {
   outcome: ActivationOutcome;
   committed: boolean;
+  enabled: boolean;
   replayed: boolean;
   assignment_id: number | null;
   prop_farm_account_id: number | null;
@@ -60,7 +61,7 @@ function eventIdentity(row: Row | null): { actor: string; payload?: unknown } | 
 
 export type RiskLimitResolution =
   | { ok: true; dailyLossLimit: number; maxDrawdown: number; source: 'derived' | 'internal_breaker' | 'mixed' }
-  | { ok: false; code: 'daily_loss_limit_internal_breaker_required' | 'max_drawdown_internal_breaker_required'; detail: string };
+  | { ok: false; code: 'apex_trail_type_required' | 'daily_loss_limit_internal_breaker_required' | 'max_drawdown_internal_breaker_required'; detail: string };
 
 /**
  * Resolves a target master's final breakers from every nonterminal follower.
@@ -75,6 +76,9 @@ export function resolveFastActivationRiskLimits(args: {
   existingDailyLossLimit?: unknown;
   existingMaxDrawdown?: unknown;
 }): RiskLimitResolution {
+  if (args.followers.some((f) => f.firm?.trim().toLowerCase() === 'apex' && !['eod', 'intraday'].includes(f.apexTrailType ?? ''))) {
+    return { ok: false, code: 'apex_trail_type_required', detail: 'every Apex follower needs an explicit eod or intraday trail type before activation' };
+  }
   const derived = deriveConservativeSeatLimits(args.followers);
   const minPositive = (...values: Array<number | null | undefined>): number | null => {
     const positives = values.filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
@@ -135,29 +139,46 @@ export function classifyAck(row: { state?: unknown } | null, timedOut: boolean):
   return { outcome: timedOut ? 'ack_timeout' : 'waiting_for_executor', runtime_state: state };
 }
 
-async function waitForExactAck(q: Query, assignmentId: number, fingerprint: string, revision: number, cutoff: Date, dependencies: FastActivationDependencies): Promise<Pick<FastActivationResponse, 'outcome' | 'runtime_state'>> {
-  const acknowledgementTimeoutMs = dependencies.acknowledgementTimeoutMs ?? 8_000;
-  const deadline = (dependencies.now ?? (() => new Date()))().getTime() + Math.max(1, Math.min(acknowledgementTimeoutMs, 59_000));
+async function waitForExactAck(q: Query, assignmentId: number, fingerprint: string, revision: number, requestKey: string, cutoff: string, dependencies: FastActivationDependencies): Promise<Pick<FastActivationResponse, 'outcome' | 'runtime_state' | 'enabled'>> {
+  const now = dependencies.now ?? (() => new Date());
+  const deadline = now().getTime() + Math.max(1, Math.min(dependencies.acknowledgementTimeoutMs ?? 8_000, 59_000));
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let latest: Row | null = null;
-  while ((dependencies.now ?? (() => new Date()))().getTime() < deadline) {
-    latest = first(await q`
-      SELECT state FROM live_strategy_runtime_acknowledgements
-      WHERE live_strategy_id=${assignmentId} AND configuration_fingerprint=${fingerprint}
-        AND authorization_revision=${revision} AND observed_at >= ${cutoff.toISOString()}::timestamptz
-      ORDER BY observed_at DESC, id DESC LIMIT 1
+  let enabled = false;
+  while (now().getTime() < deadline) {
+    const current = first(await q`
+      SELECT ls.is_enabled, live_strategy_configuration_fingerprint(ls.id) AS fingerprint,
+        live_strategy_entry_eligibility(ls.id) AS eligibility,
+        (SELECT request_key FROM live_strategy_operator_events WHERE live_strategy_id=ls.id
+          AND action IN ('activate_normal', 'activate_direct') ORDER BY id DESC LIMIT 1) AS request_key,
+        ack.state, ack.configuration_fingerprint AS ack_fingerprint, ack.authorization_revision AS ack_revision,
+        (ack.observed_at >= ${cutoff}::timestamptz
+          AND ack.observed_at >= clock_timestamp() - interval '150 seconds'
+          AND ack.observed_at <= clock_timestamp()) AS fresh
+      FROM live_strategies ls
+      LEFT JOIN LATERAL (SELECT * FROM live_strategy_runtime_acknowledgements WHERE live_strategy_id=ls.id
+        ORDER BY observed_at DESC, id DESC LIMIT 1) ack ON TRUE
+      WHERE ls.id=${assignmentId}
     `);
+    enabled = current?.is_enabled === true;
+    const eligibility = current?.eligibility as Record<string, unknown> | undefined;
+    if (!enabled) return { outcome: 'blocked', runtime_state: 'disabled', enabled };
+    if (current?.fingerprint !== fingerprint || Number(eligibility?.authorization_revision ?? 0) !== revision || current?.request_key !== requestKey) {
+      return { outcome: 'blocked', runtime_state: 'superseded', enabled };
+    }
+    if (eligibility?.eligible !== true) return { outcome: 'blocked', runtime_state: 'entry_blocked', enabled };
+    latest = current?.fresh === true && current.ack_fingerprint === fingerprint && Number(current.ack_revision) === revision ? current : null;
     const classified = classifyAck(latest, false);
-    if (classified.outcome === 'loaded' || classified.outcome === 'blocked') return classified;
+    if (classified.outcome === 'loaded' || classified.outcome === 'blocked') return { ...classified, enabled };
     await sleep(250);
   }
-  return classifyAck(latest, true);
+  return { ...classifyAck(latest, true), enabled };
 }
 
 async function preflight(q: Query, request: FastActivationRequest, dependencies: FastActivationDependencies): Promise<{ winner: Row; master: Row; pfa: Row | null; route: { master: string; instrument: string; follower: string; firm: string } }> {
   const winner = first(await q`SELECT id, instrument_id, strategy_type_id FROM winners WHERE id=${request.winner_id}`);
   if (!winner || !String(winner.instrument_id ?? '').trim()) throw new ActivationError('invalid', 'winner_not_found', 'winner is unavailable or has no instrument');
-  const master = first(await q`SELECT id, name, broker_account_name, is_active FROM sim_accounts WHERE id=${request.sim_account_id}`);
+  const master = first(await q`SELECT * FROM sim_accounts WHERE id=${request.sim_account_id}`);
   if (!master || !bool(master.is_active)) throw new ActivationError('blocked', 'master_unavailable', 'copy-master is unavailable or inactive');
   let pfa: Row | null = null;
   let follower: string;
@@ -182,7 +203,7 @@ async function preflight(q: Query, request: FastActivationRequest, dependencies:
 function responseFromEvent(event: Row, replayed: boolean): FastActivationResponse {
   const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
   return {
-    outcome: 'waiting_for_executor', committed: true, replayed,
+    outcome: 'waiting_for_executor', committed: true, enabled: true, replayed,
     assignment_id: positive(event.live_strategy_id), prop_farm_account_id: positive(payload.prop_farm_account_id),
     authorization_revision: Number(payload.authorization_revision ?? 0),
     configuration_fingerprint: typeof payload.configuration_fingerprint === 'string' ? payload.configuration_fingerprint : null,
@@ -190,14 +211,19 @@ function responseFromEvent(event: Row, replayed: boolean): FastActivationRespons
   };
 }
 
-async function withCurrentAck(q: Query, response: FastActivationResponse, dependencies: FastActivationDependencies): Promise<FastActivationResponse> {
+async function withCurrentAck(q: Query, response: FastActivationResponse, requestKey: string, dependencies: FastActivationDependencies): Promise<FastActivationResponse> {
   if (!response.assignment_id || !response.configuration_fingerprint) return response;
-  // New requests acknowledge observations after commit; semantic replays report
-  // the assignment's current exact revision/fingerprint state, including its
-  // original acknowledgement.
-  const cutoff = response.replayed ? new Date(0) : (dependencies.now ?? (() => new Date()))();
-  const ack = await waitForExactAck(q, response.assignment_id, response.configuration_fingerprint, response.authorization_revision, cutoff, dependencies);
-  return { ...response, ...ack };
+  try {
+    // Database time preserves microsecond precision and excludes all pre-commit
+    // receipts. Replays also demand a fresh observation of the current operation.
+    const clock = first(await q`SELECT clock_timestamp()::text AS cutoff`);
+    if (typeof clock?.cutoff !== 'string') throw new Error('database clock unavailable');
+    const ack = await waitForExactAck(q, response.assignment_id, response.configuration_fingerprint, response.authorization_revision, requestKey, clock.cutoff, dependencies);
+    return { ...response, ...ack };
+  } catch {
+    // A failed receipt lookup must never erase the durable commit fact.
+    return { ...response, enabled: false, outcome: 'blocked', runtime_state: 'unavailable', detail: 'activation committed; current executor state is unavailable' };
+  }
 }
 
 /**
@@ -214,30 +240,39 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
     const prior = first(await q`SELECT live_strategy_id, actor, payload FROM live_strategy_operator_events WHERE request_key=${request.idempotency_key}`);
     const replay = classifyIdempotency(eventIdentity(prior), actor, digest);
     if (replay === 'conflict') {
-      return { outcome: 'conflict', committed: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: 'idempotency_conflict: idempotency_key belongs to another actor or request' };
+      return { outcome: 'conflict', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: 'idempotency_conflict: idempotency_key belongs to another actor or request' };
     }
-    if (replay === 'replay') return withCurrentAck(q, responseFromEvent(prior!, true), dependencies);
+    if (replay === 'replay') return withCurrentAck(q, responseFromEvent(prior!, true), request.idempotency_key, dependencies);
   } catch {
-    return { outcome: 'blocked', committed: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: 'idempotency_lookup_unavailable' };
+    return { outcome: 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: 'idempotency_lookup_unavailable' };
   }
   let preview: Awaited<ReturnType<typeof preflight>>;
   try {
     // External work intentionally precedes all database locks for a new operation.
     preview = await preflight(q, request, dependencies);
   } catch (error) {
-    if (error instanceof ActivationError) return { outcome: error.outcome, committed: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: `${error.code}: ${error.message}` };
-    return { outcome: 'blocked', committed: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: 'preflight_unavailable' };
+    if (error instanceof ActivationError) return { outcome: error.outcome, committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: `${error.code}: ${error.message}` };
+    return { outcome: 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: 'preflight_unavailable' };
   }
   let committed: FastActivationResponse;
   try {
     committed = await q.begin(async (tx) => {
       const db = tx as unknown as Query;
-      // Lock ordering: durable request key, normalized account identity, master.
+      // Lock ordering: durable request key, shared master lock, normalized account identity.
       await db`SELECT pg_advisory_xact_lock(1986, hashtext(${request.idempotency_key}))`;
       const prior = first(await db`SELECT live_strategy_id, actor, payload FROM live_strategy_operator_events WHERE request_key=${request.idempotency_key} FOR UPDATE`);
       const idempotency: IdempotencyClassification = classifyIdempotency(eventIdentity(prior), actor, digest);
       if (idempotency === 'conflict') throw new ActivationError('conflict', 'idempotency_conflict', 'idempotency_key belongs to another actor or request');
       if (idempotency === 'replay') return responseFromEvent(prior!, true);
+
+      await db`SELECT pg_advisory_xact_lock(1944, ${request.sim_account_id})`;
+      const master = first(await db`SELECT * FROM sim_accounts WHERE id=${request.sim_account_id} FOR UPDATE`);
+      const winner = first(await db`SELECT * FROM winners WHERE id=${request.winner_id} FOR SHARE`);
+      if (!master || !bool(master.is_active) || !winner || String(winner.instrument_id) !== preview.route.instrument || Number(master.id) !== Number(preview.master.id)
+        || String(master.broker_account_name ?? master.name ?? '').trim() !== preview.route.master
+        || ['role', 'environment', 'tradovate_account_id'].some((key) => master[key] !== preview.master[key])) {
+        throw new ActivationError('conflict', 'preflight_stale', 'winner or master changed during Copier preflight');
+      }
 
       const accountName = request.account.kind === 'new' ? request.account.account_name : String(preview.pfa!.account_name);
       const firm = request.account.kind === 'new' ? request.account.firm.toLowerCase() : String(preview.pfa!.firm).toLowerCase();
@@ -260,27 +295,20 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
           const account = request.account;
           const profitTargetAmount = getProfitTargetAmount(firm, account.account_size);
           pfa = first(await db`
-            INSERT INTO prop_farm_accounts (firm, account_name, account_size, drawdown_type, status, eval_cost, activation_cost, eval_start_date, eval_pass_date, pa_activation_date, first_payout_date, notes, current_balance, high_water_mark, profit_target_amount)
-            VALUES (${firm}, ${accountName}, ${account.account_size}, ${account.drawdown_type}, ${account.status}, ${account.eval_cost ?? null}, ${account.activation_cost ?? null}, ${account.eval_start_date ?? null}, ${account.eval_pass_date ?? null}, ${account.pa_activation_date ?? null}, ${account.first_payout_date ?? null}, ${account.notes ?? null}, ${account.account_size}, ${account.account_size}, ${profitTargetAmount}) RETURNING *
+            INSERT INTO prop_farm_accounts (firm, account_name, account_size, drawdown_type, apex_trail_type, status, eval_cost, activation_cost, eval_start_date, eval_pass_date, pa_activation_date, first_payout_date, notes, current_balance, high_water_mark, profit_target_amount)
+            VALUES (${firm}, ${accountName}, ${account.account_size}, ${account.drawdown_type}, ${firm === 'apex' ? (account.drawdown_type.toLowerCase() === 'eod' ? 'eod' : 'intraday') : null}, ${account.status}, ${account.eval_cost ?? null}, ${account.activation_cost ?? null}, ${account.eval_start_date ?? null}, ${account.eval_pass_date ?? null}, ${account.pa_activation_date ?? null}, ${account.first_payout_date ?? null}, ${account.notes ?? null}, ${account.account_size}, ${account.account_size}, ${profitTargetAmount}) RETURNING *
           `);
         }
       }
       if (!pfa) throw new ActivationError('blocked', 'prop_farm_account_create_failed', 'prop-farm account could not be created');
-      await db`SELECT pg_advisory_xact_lock(1986, ${request.sim_account_id})`;
-      const master = first(await db`SELECT * FROM sim_accounts WHERE id=${request.sim_account_id} FOR UPDATE`);
-      const winner = first(await db`SELECT * FROM winners WHERE id=${request.winner_id} FOR SHARE`);
-      if (!master || !bool(master.is_active) || !winner || String(winner.instrument_id) !== preview.route.instrument || Number(master.id) !== Number(preview.master.id)) {
-        throw new ActivationError('conflict', 'preflight_stale', 'winner or master changed during Copier preflight');
-      }
       if (pfa.sim_account_id != null && Number(pfa.sim_account_id) !== request.sim_account_id) throw new ActivationError('conflict', 'pfa_master_conflict', 'prop-farm account is linked to another master');
       const winnerInstrument = textOrNull(winner.instrument_id);
       const winnerStrategyType = textOrNull(winner.strategy_type_id);
       if (!winnerInstrument) throw new ActivationError('conflict', 'preflight_stale', 'winner instrument changed during Copier preflight');
       const sized = validateContractSize(winnerInstrument, request.config.contract_size);
       if (!sized.ok) throw new ActivationError('invalid', sized.code, sized.error);
-      const cachedAttributionWouldChange = (pfa.winner_id != null && String(pfa.winner_id) !== request.winner_id)
-        || (pfa.strategy_type != null && String(pfa.strategy_type) !== winnerStrategyType)
-        || (pfa.instrument != null && String(pfa.instrument) !== winnerInstrument);
+      const cachedAttributionWouldChange = Number(pfa.sim_account_id) !== request.sim_account_id
+        || pfa.winner_id !== request.winner_id || pfa.strategy_type !== winnerStrategyType || pfa.instrument !== winnerInstrument;
       if (cachedAttributionWouldChange) {
         const incumbent = first(await db`SELECT id FROM live_strategies
           WHERE sim_account_id=${request.sim_account_id} AND is_enabled=TRUE AND winner_id<>${request.winner_id}
@@ -347,17 +375,17 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
       const eligibility = safety.eligibility && typeof safety.eligibility === 'object' ? safety.eligibility as Record<string, unknown> : {};
       let revision = 0;
       let authorizationId: number | null = null;
+      // Normal activation must also retire an earlier direct grant so revision 0
+      // describes the actual entry policy. All changes roll back on any rejection.
+      await db`UPDATE live_strategy_execution_authorizations
+        SET revoked_at=NOW(), revoked_by=${actor}, revoked_reason='superseded by fast activation'
+        WHERE live_strategy_id=${assignmentId} AND revoked_at IS NULL`;
       if (request.mode === 'normal') {
         if (eligibility.normal_eligible !== true || gates.length > 0) throw new ActivationError('blocked', 'normal_eligibility_blocked', 'normal activation requires strict normal eligibility');
       } else {
         const taxonomy = rows(await db`SELECT gate_code, gate_class, operator_direct_allowed FROM live_strategy_gate_taxonomy WHERE gate_code = ANY(${db.array(gates)})`);
         const forbidden = directForbiddenGates(gates, taxonomy);
         if (forbidden.length) throw new ActivationError('blocked', 'direct_gate_blocked', `operator_direct cannot waive: ${forbidden.join(', ')}`);
-        // An operator-direct reactivation supersedes—not competes with—the
-        // prior grant. This keeps the one-active-grant DB invariant intact.
-        await db`UPDATE live_strategy_execution_authorizations
-          SET revoked_at=NOW(), revoked_by=${actor}, revoked_reason='superseded by fast operator_direct activation'
-          WHERE live_strategy_id=${assignmentId} AND revoked_at IS NULL`;
         const auth = first(await db`
           INSERT INTO live_strategy_execution_authorizations (live_strategy_id, authorization_revision, idempotency_key, winner_id, sim_account_id, allowed_gate_codes, edge_status_snapshot, execution_status_snapshot, evidence_snapshot, configuration_snapshot, configuration_fingerprint, authorization_tier, actor, reason, expires_at)
           VALUES (${assignmentId}, COALESCE((SELECT max(authorization_revision)+1 FROM live_strategy_execution_authorizations WHERE live_strategy_id=${assignmentId}), 1), ${`${request.idempotency_key}:authorization`}, ${request.winner_id}, ${request.sim_account_id}, ${db.array(gates)}, ${textOrNull(winner.edge_status)}, ${textOrNull(assignment.execution_status)}, ${db.json({ gate_codes: gates })}, ${db.json(jsonValue(safety.snapshot))}, ${fingerprint}, 'operator_direct', ${actor}, ${request.reason!}, NULL) RETURNING id, authorization_revision
@@ -368,13 +396,13 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
       const enabled = first(await db`UPDATE live_strategies SET is_enabled=TRUE, updated_at=NOW() WHERE id=${assignmentId} RETURNING id`);
       if (!enabled) throw new ActivationError('blocked', 'enable_failed', 'assignment could not be enabled');
       await db`UPDATE winners SET live_enabled=TRUE WHERE id=${request.winner_id}`;
-      await db`INSERT INTO live_strategy_operator_events (live_strategy_id, authorization_id, action, actor, reason, request_key, payload) VALUES (${assignmentId}, ${authorizationId}, ${request.mode === 'normal' ? 'activate_normal' : 'activate_direct'}, ${actor}, ${request.reason ?? 'Fast normal activation'}, ${request.idempotency_key}, ${db.json({ request_digest: digest, prop_farm_account_id: Number(pfa.id), authorization_revision: revision, configuration_fingerprint: fingerprint, mode: request.mode, route: preview.route })})`;
-      return { outcome: 'waiting_for_executor', committed: true, replayed: false, assignment_id: assignmentId, prop_farm_account_id: Number(pfa.id), authorization_revision: revision, configuration_fingerprint: fingerprint, runtime_state: 'not_loaded' };
+      await db`INSERT INTO live_strategy_operator_events (live_strategy_id, authorization_id, action, actor, reason, request_key, payload) VALUES (${assignmentId}, ${authorizationId}, ${request.mode === 'normal' ? 'activate_normal' : 'activate_direct'}, ${actor}, ${request.reason ?? 'Fast normal activation'}, ${request.idempotency_key}, ${db.json({ request: jsonValue(request), request_digest: digest, prop_farm_account_id: Number(pfa.id), authorization_revision: revision, configuration_fingerprint: fingerprint, mode: request.mode, route: preview.route })})`;
+      return { outcome: 'waiting_for_executor', committed: true, enabled: true, replayed: false, assignment_id: assignmentId, prop_farm_account_id: Number(pfa.id), authorization_revision: revision, configuration_fingerprint: fingerprint, runtime_state: 'not_loaded' };
     });
   } catch (error) {
-    if (error instanceof ActivationError) return { outcome: error.outcome, committed: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: `${error.code}: ${error.message}` };
+    if (error instanceof ActivationError) return { outcome: error.outcome, committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: `${error.code}: ${error.message}` };
     const code = typeof error === 'object' && error && 'code' in error ? String((error as { code?: unknown }).code) : '';
-    return { outcome: code === '23505' ? 'conflict' : 'blocked', committed: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: code === '23505' ? 'unique_conflict' : 'database_policy_blocked' };
+    return { outcome: code === '23505' ? 'conflict' : 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: code === '23505' ? 'unique_conflict' : 'database_policy_blocked' };
   }
-  return withCurrentAck(q, committed, dependencies);
+  return withCurrentAck(q, committed, request.idempotency_key, dependencies);
 }

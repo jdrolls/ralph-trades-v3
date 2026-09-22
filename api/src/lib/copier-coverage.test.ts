@@ -41,6 +41,19 @@ describe('server Copier coverage adapter', () => {
     await expect(result).resolves.toEqual({ ok: false, detail: 'exact copier route is missing, unarmed, or has the wrong contract' });
   });
 
+  test('rejects a mirrorable JSON receipt when the subprocess fails', async () => {
+    const child = new FakeChild();
+    const result = verifyServerCopierRoute({ master: 'SimCT-1', instrument: 'CL.v.0', follower: 'PA-1', firm: 'apex' }, 100,
+      (() => {
+        queueMicrotask(() => {
+          child.stdout.emit('data', Buffer.from(JSON.stringify({ verdict: 'mirrorable', route: { requested_master: 'SimCT-1', follower: 'PA-1', follower_on: true, resolved_contract: 'CL 11-26' } })));
+          child.emit('close', 1);
+        });
+        return child as never;
+      }) as never);
+    expect((await result).ok).toBe(false);
+  });
+
   test('the HTTP activation implementation never invokes the Bun CLI', async () => {
     const source = await Bun.file(new URL('../routes/live.ts', import.meta.url)).text();
     expect(source).not.toMatch(/(?:Bun\.)?spawn\s*\(/);

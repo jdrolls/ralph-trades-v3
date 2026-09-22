@@ -22,6 +22,12 @@ describe('fast activation contract', () => {
     if (parsed.ok) expect(parsed.value.config.contract_size).toBe(0.5);
   });
 
+  test('rejects oversized risk breakers and ambiguous Apex trail types', () => {
+    expect(parseFastActivation({ ...normal, config: { ...normal.config, daily_loss_limit: 1000001 } }).ok).toBe(false);
+    expect(parseFastActivation({ ...normal, config: { ...normal.config, max_drawdown: 1000001 } }).ok).toBe(false);
+    expect(parseFastActivation({ ...normal, account: { ...normal.account, drawdown_type: 'unknown' } }).ok).toBe(false);
+  });
+
   test('canonical request digest and durable ledger classification are deterministic', () => {
     const parsed = parseFastActivation(normal);
     if (!parsed.ok) throw new Error(parsed.error);

@@ -11,6 +11,7 @@
 
 import { spawn } from 'node:child_process';
 import { canonicalJson, classifyDirectGates, sha256Fingerprint } from '../api/src/lib/operator-activation-policy.ts';
+import { parseFastActivation } from '../api/src/lib/fast-activation-contract.ts';
 import { activatePropFarm } from '../api/src/lib/fast-activation.ts';
 import type { FastActivationRequest } from '../api/src/lib/fast-activation-contract.ts';
 import type { CopierCoverage } from '../api/src/lib/copier-coverage.ts';
@@ -303,13 +304,13 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
     const byUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.strategy);
     const winnerRows = byUuid
       ? await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status, r.contract_size,
-          ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
-          FROM winners w JOIN runs r ON r.id=w.run_id
+          ls.id AS assignment_id, ls.is_enabled, ls.updated_at::text AS assignment_updated_at, ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
+          FROM winners w JOIN runs r ON r.id=w.run_id AND r.optimization_mode=w.winner_mode
           LEFT JOIN live_strategies ls ON ls.winner_id=w.id AND ls.sim_account_id=$2
           WHERE w.id=$1`, [options.strategy, simAccountId])
       : await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status, r.contract_size,
-          ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
-          FROM winners w JOIN runs r ON r.id=w.run_id
+          ls.id AS assignment_id, ls.is_enabled, ls.updated_at::text AS assignment_updated_at, ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
+          FROM winners w JOIN runs r ON r.id=w.run_id AND r.optimization_mode=w.winner_mode
           LEFT JOIN live_strategies ls ON ls.winner_id=w.id AND ls.sim_account_id=$2
           WHERE lower(w.name)=lower($1) ORDER BY w.id`, [options.strategy, simAccountId]);
     const winnerResolution = resolveUnique(winnerRows, 'strategy');
@@ -325,8 +326,8 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
     if (!Number.isSafeInteger(propFarmAccountId) || propFarmAccountId <= 0) {
       return inputErrorResult('resolved follower has an invalid identity');
     }
-    const request: FastActivationRequest = {
-      idempotency_key: `operator-activate:${sha256Fingerprint({ winner: winner.id, master: simAccountId, follower: propFarmAccountId, firm: options.firm, contractSize, maxPositions: positiveNumber(winner.max_positions) ?? 1, dailyLossLimit: positiveNumber(winner.daily_loss_limit), maxDrawdown: positiveNumber(winner.max_drawdown) })}`,
+    let request: FastActivationRequest = {
+      idempotency_key: `operator-activate:${sha256Fingerprint({ generation: winner.assignment_updated_at ?? 'new', actor: options.actor, reason: options.reason, winner: winner.id, master: simAccountId, follower: propFarmAccountId, firm: options.firm, contractSize, maxPositions: positiveNumber(winner.max_positions) ?? 1, dailyLossLimit: positiveNumber(winner.daily_loss_limit), maxDrawdown: positiveNumber(winner.max_drawdown) })}`,
       winner_id: String(winner.id),
       sim_account_id: simAccountId,
       account: { kind: 'existing', prop_farm_account_id: propFarmAccountId },
@@ -338,6 +339,20 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
       },
       mode: 'operator_direct', reason: options.reason, direct_confirmation: true,
     };
+    if (winner.is_enabled === true) {
+      const events = await db.unsafe(`SELECT actor, payload FROM live_strategy_operator_events
+        WHERE live_strategy_id=$1 AND action IN ('activate_normal','activate_direct') ORDER BY id DESC LIMIT 1`, [winner.assignment_id]);
+      const event = events[0];
+      const payload = event?.payload as Record<string, unknown> | undefined;
+      const prior = parseFastActivation(payload?.request);
+      if (event?.actor !== options.actor || !prior.ok || prior.value.winner_id !== String(winner.id)
+        || prior.value.sim_account_id !== simAccountId || prior.value.account.kind !== 'existing'
+        || prior.value.account.prop_farm_account_id !== propFarmAccountId
+        || prior.value.mode !== 'operator_direct' || prior.value.reason !== options.reason) {
+        return inputErrorResult('assignment already enabled by a different operation; inspect its receipt or explicitly disable it before a new activation');
+      }
+      request = prior.value;
+    }
     let resolvedContract = String(winner.instrument_id ?? '');
     const response = await activatePropFarm(request, options.actor, db as unknown as SQL, {
       acknowledgementTimeoutMs: options.timeoutSeconds * 1_000,
@@ -354,7 +369,7 @@ export async function activateOperator(options: OperatorOptions, db: DbClient): 
     result.authorizationRevision = response.authorization_revision || null;
     result.route = { master: String(master.broker_account_name ?? master.name ?? options.master), instrument: resolvedContract, follower: String(follower.account_name ?? options.follower) };
     result.warnings.push(...evidenceStatusWarnings(winner.edge_status, winner.execution_status));
-    result.enabled = response.committed;
+    result.enabled = response.enabled;
     if (response.outcome === 'loaded') return finalizePostCommitResult(result, { acknowledged: true, timeout: false, state: 'loaded' });
     if (response.outcome === 'waiting_for_executor' || response.outcome === 'ack_timeout') return finalizePostCommitResult(result, { acknowledged: false, timeout: true, state: response.runtime_state });
     result.verdict = response.outcome === 'invalid' ? 'input_error' : 'blocked_operational';
