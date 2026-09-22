@@ -841,6 +841,100 @@ export interface HomeToday {
   };
 }
 
+// #1986 Fast prop-farm registration and activation contract. Keep this shape
+// deliberately independent of PropFarmAccount: the server accepts only this
+// strict request, never a partial database row.
+export type FastActivationAccount =
+  | {
+    kind: 'new';
+    firm: string;
+    account_name: string;
+    account_size: number;
+    drawdown_type: string;
+    status: 'eval' | 'eval_passed' | 'pa_pending' | 'pa_active' | 'funded' | 'payout_received';
+    eval_cost?: number;
+    activation_cost?: number;
+    eval_start_date?: string;
+    eval_pass_date?: string;
+    pa_activation_date?: string;
+    first_payout_date?: string;
+    notes?: string;
+  }
+  | { kind: 'existing'; prop_farm_account_id: number };
+
+export interface FastActivationConfig {
+  contract_size: number;
+  max_positions: number;
+  daily_loss_limit?: number;
+  max_drawdown?: number;
+}
+
+export type FastActivationRequest = {
+  idempotency_key: string;
+  winner_id: string;
+  sim_account_id: number;
+  account: FastActivationAccount;
+  config: FastActivationConfig;
+} & (
+  | { mode: 'normal'; reason?: never; direct_confirmation?: never }
+  | { mode: 'operator_direct'; reason: string; direct_confirmation: true }
+);
+
+export type FastActivationOutcome = 'loaded' | 'waiting_for_executor' | 'ack_timeout' | 'blocked' | 'conflict' | 'invalid';
+
+export interface FastActivationResponse {
+  outcome: FastActivationOutcome;
+  committed: boolean;
+  /** null means current enablement could not be verified; never assume the seat is off. */
+  enabled: boolean | null;
+  replayed: boolean;
+  assignment_id: number | null;
+  prop_farm_account_id: number | null;
+  authorization_revision: number;
+  configuration_fingerprint: string | null;
+  runtime_state: string;
+  detail?: string;
+}
+
+function isFastActivationResponse(value: unknown): value is FastActivationResponse {
+  if (!value || typeof value !== 'object') return false;
+  const body = value as Record<string, unknown>;
+  return typeof body.outcome === 'string'
+    && ['loaded', 'waiting_for_executor', 'ack_timeout', 'blocked', 'conflict', 'invalid'].includes(body.outcome)
+    && typeof body.committed === 'boolean'
+    && (typeof body.enabled === 'boolean' || body.enabled === null)
+    && typeof body.replayed === 'boolean'
+    && (typeof body.assignment_id === 'number' || body.assignment_id === null)
+    && (typeof body.prop_farm_account_id === 'number' || body.prop_farm_account_id === null)
+    && typeof body.authorization_revision === 'number'
+    && (typeof body.configuration_fingerprint === 'string' || body.configuration_fingerprint === null)
+    && typeof body.runtime_state === 'string'
+    && (typeof body.detail === 'string' || body.detail === undefined);
+}
+
+/** Preserve typed 409/422 operation receipts; other HTTP failures remain errors. */
+async function postFastActivation(request: FastActivationRequest): Promise<FastActivationResponse> {
+  const res = await fetch(`${API_URL}/api/live/prop-farm-activations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  const body = await res.json().catch(() => null) as unknown;
+  if (isFastActivationResponse(body) && (res.ok || res.status === 409 || res.status === 422)) return body;
+  // This exact error is emitted by schema validation before the domain write.
+  // Other untyped responses retain an unknown commit outcome and require replay.
+  if (res.status === 422 && body && typeof body === 'object'
+    && (body as Record<string, unknown>).code === 'invalid_request') {
+    return {
+      outcome: 'invalid', committed: false, enabled: false, replayed: false,
+      assignment_id: null, prop_farm_account_id: null, authorization_revision: 0,
+      configuration_fingerprint: null, runtime_state: 'not_loaded',
+      detail: parseApiError(res.status, JSON.stringify(body)),
+    };
+  }
+  throw new Error(parseApiError(res.status, body ? JSON.stringify(body) : ''));
+}
+
 // API Functions
 export const api = {
   stats: () => fetchAPI<Stats>('/api/stats'),
@@ -1092,6 +1186,10 @@ export const api = {
   },
   livePnl: () => fetchAPI<LivePnlSummary>('/api/live/pnl'),
   liveWinnersAvailable: () => fetchAPI<AvailableWinner[]>('/api/live/winners-available'),
+  // #1986: one server-owned registration + activation transaction. This does
+  // not expose copier routes, actors, or gate selections to the browser.
+  livePropFarmActivate: (request: FastActivationRequest) =>
+    postFastActivation(request),
   liveEnableStrategy: (winnerId: string, config: EnableStrategyConfig) =>
     fetchAPI<LiveStrategyEntry>(`/api/live/strategies/${winnerId}/enable`, {
       method: 'POST',
@@ -1468,6 +1566,10 @@ export interface LiveOrderEntry {
 export interface SimAccountEntry {
   id: number;
   name: string;
+  /** Copier/NinjaTrader identity returned by /api/live/accounts when configured. */
+  broker_account_name?: string | null;
+  /** Copy-master eligibility is server inventory data, never inferred from the name. */
+  role?: 'copy_master' | 'bench' | 'test' | 'retired' | null;
   tradovate_account_id: string;
   environment: string;
   is_active: boolean;
@@ -1714,7 +1816,8 @@ export interface DegradedWinner {
 
 export interface PropFarmAccount {
   id: number;
-  firm: 'apex' | 'tradeify' | 'mffu' | 'bulenox' | 'lucid';
+  /** The tracking API accepts supported provider identifiers beyond the scored PropFirm union. */
+  firm: string;
   account_name: string | null;
   account_size: number;
   drawdown_type: 'trailing' | 'eod' | null;

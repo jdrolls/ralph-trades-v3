@@ -1,9 +1,10 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, PropFarmAccount, PropFarmSummary, PropFarmPayout, PropFarmDecision, PayoutEligibility } from '@/lib/api';
 import AddPayoutModal from '@/components/AddPayoutModal';
+import PropFarmActivationModal from '@/components/PropFarmActivationModal';
 import AddDecisionModal from '@/components/AddDecisionModal';
 import { POLL_ACCOUNT_MS } from '@/lib/poll-policy';
 import { queryKeys } from '@/lib/query-keys';
@@ -187,6 +188,7 @@ async function fetchPropFarmBundle(
 }
 
 export default function PropFarmPage() {
+  const queryClient = useQueryClient();
   const [filterFirm, setFilterFirm] = useState<string>('');
   // Default to 'active' — the synthetic filter showing every account that is
   // NOT closed or blown (current evals + PAs). This is the most relevant view
@@ -196,6 +198,7 @@ export default function PropFarmPage() {
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
   const [showPayoutModal, setShowPayoutModal] = useState(false);
   const [showDecisionModal, setShowDecisionModal] = useState(false);
+  const [showActivationModal, setShowActivationModal] = useState(false);
 
   const filter = { filterFirm, filterStatus };
   const farmQuery = useQuery({
@@ -211,6 +214,16 @@ export default function PropFarmPage() {
   const decisions: PropFarmDecision[] = farmQuery.data?.decisions ?? [];
   const payoutEligibility: PayoutEligibility[] = farmQuery.data?.payoutEligibility ?? [];
   const loading = farmQuery.isPending && !farmQuery.data;
+
+  // A committed fast activation changes both the PFA table and live assignment
+  // inventory. Refetch the former and invalidate/cache-refresh the latter so
+  // other mounted live views do not retain a stale assignment picture.
+  const handleActivationCommitted = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: ['prop-farm'] });
+    const [, liveStrategies] = await Promise.all([farmQuery.refetch(), api.liveStrategies()]);
+    queryClient.setQueryData(queryKeys.liveStrategies, liveStrategies);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.liveStrategies });
+  }, [farmQuery, queryClient]);
 
   // Fetch all accounts (unfiltered) for the payout modal's account dropdown
   // so users can record payouts against any account regardless of current filter.
@@ -308,8 +321,14 @@ export default function PropFarmPage() {
             Next-account opportunities
           </a>
           <button
-            onClick={() => setShowPayoutModal(true)}
+            onClick={() => setShowActivationModal(true)}
             className="px-3 py-1.5 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80"
+          >
+            Register &amp; activate account
+          </button>
+          <button
+            onClick={() => setShowPayoutModal(true)}
+            className="px-3 py-1.5 text-sm bg-ralph-bg border border-ralph-border text-ralph-text rounded hover:bg-ralph-border/40"
           >
             + Add Payout
           </button>
@@ -937,6 +956,12 @@ export default function PropFarmPage() {
         </div>
       </div>
 
+      {showActivationModal && (
+        <PropFarmActivationModal
+          onClose={() => setShowActivationModal(false)}
+          onCommitted={handleActivationCommitted}
+        />
+      )}
       {showPayoutModal && (
         <AddPayoutModal
           accounts={allAccounts}

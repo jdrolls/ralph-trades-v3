@@ -9,8 +9,17 @@
  * Research state is never rewritten by this command.
  */
 
-import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { canonicalJson, classifyDirectGates, sha256Fingerprint } from '../api/src/lib/operator-activation-policy.ts';
+import { parseFastActivation } from '../api/src/lib/fast-activation-contract.ts';
+import { activatePropFarm } from '../api/src/lib/fast-activation.ts';
+import type { FastActivationRequest } from '../api/src/lib/fast-activation-contract.ts';
+import type { CopierCoverage } from '../api/src/lib/copier-coverage.ts';
+import type { SQL } from '../api/src/db.ts';
+
+// Preserve the CLI's public helper contract while sharing the non-CLI policy
+// core used by the attended HTTP operation.
+export { canonicalJson, classifyDirectGates, sha256Fingerprint } from '../api/src/lib/operator-activation-policy.ts';
 import { existsSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +49,8 @@ export type ParseResult = { ok: true; value: OperatorOptions } | { ok: false; er
 
 export type ActivationResult = {
   verdict: ActivationVerdict;
-  enabled: boolean;
+  enabled: boolean | null;
+  contractSize?: number;
   assignmentId: number | null;
   simAccountId: number | null;
   propFarmAccountId: number | null;
@@ -130,34 +140,7 @@ export function resolveUnique<T>(rows: readonly T[], label: string):
   return { ok: false, error: `${label} is ambiguous: ${rows.length} exact case-insensitive matches` };
 }
 
-export type DirectGateTaxonomyRow = {
-  gate_code: string;
-  gate_class: string;
-  operator_direct_allowed: boolean;
-};
-
-export function classifyDirectGates(
-  gates: readonly string[],
-  taxonomyRows: readonly DirectGateTaxonomyRow[],
-): {
-  warnings: string[]; operationalState: string[]; authorizableGates: string[];
-} {
-  const taxonomy = new Map(taxonomyRows.map((row) => [row.gate_code, row]));
-  const warnings: string[] = [];
-  const operationalState: string[] = [];
-  const authorizableGates: string[] = [];
-  for (const gate of [...new Set(gates.map((value) => String(value).trim()).filter(Boolean))]) {
-    const row = taxonomy.get(gate);
-    if (row?.gate_class === 'evidence_lifecycle_assignment'
-        && row.operator_direct_allowed === true) {
-      warnings.push(gate);
-      authorizableGates.push(gate);
-    } else {
-      operationalState.push(row ? gate : `unclassified_gate:${gate}`);
-    }
-  }
-  return { warnings: warnings.sort(), operationalState: operationalState.sort(), authorizableGates: authorizableGates.sort() };
-}
+export type { DirectGateTaxonomyRow } from '../api/src/lib/operator-activation-policy.ts';
 
 export function evidenceStatusWarnings(edgeStatus: unknown, executionStatus: unknown): string[] {
   const warnings: string[] = [];
@@ -173,16 +156,6 @@ export function evidenceStatusWarnings(edgeStatus: unknown, executionStatus: unk
   return [...new Set(warnings)].sort();
 }
 
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
-}
-
-export function sha256Fingerprint(value: unknown): string {
-  return `sha256:${createHash('sha256').update(canonicalJson(value)).digest('hex')}`;
-}
 
 function resultBase(options: OperatorOptions): ActivationResult {
   return {
@@ -307,8 +280,115 @@ async function insertRow(db: DbClient, table: string, values: Record<string, unk
 
 function asArray(value: unknown): string[] { return Array.isArray(value) ? value.map(String) : []; }
 
-/** Execute the direct deployment workflow against a postgres.js-like client. */
+function positiveNumber(value: unknown): number | null {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+/**
+ * Thin attended-CLI adapter over the same #1986 domain transaction as the
+ * dashboard. `--replace` retains the established legacy replacement workflow:
+ * it has distinct, explicit incumbent-disable semantics that the one-switch
+ * HTTP contract intentionally does not expose.
+ */
 export async function activateOperator(options: OperatorOptions, db: DbClient): Promise<ActivationResult> {
+  if (options.replace) return activateOperatorLegacy(options, db);
+  const result = resultBase(options);
+  try {
+    if (!options.authorize) return inputErrorResult('--authorize is required');
+    const masterResolution = resolveUnique(await db.unsafe(`SELECT id, name, broker_account_name FROM sim_accounts
+      WHERE lower(name)=lower($1) OR lower(coalesce(broker_account_name,''))=lower($1) ORDER BY id`, [options.master]), 'master');
+    if (!masterResolution.ok) return inputErrorResult(masterResolution.error);
+    const master = masterResolution.row;
+    const simAccountId = Number(master.id);
+    if (!Number.isSafeInteger(simAccountId) || simAccountId <= 0) return inputErrorResult('resolved master has an invalid identity');
+    const byUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.strategy);
+    const winnerRows = byUuid
+      ? await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status,
+          ls.id AS assignment_id, ls.is_enabled, ls.updated_at::text AS assignment_updated_at, ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
+          FROM winners w
+          LEFT JOIN live_strategies ls ON ls.winner_id=w.id AND ls.sim_account_id=$2
+          WHERE w.id=$1`, [options.strategy, simAccountId])
+      : await db.unsafe(`SELECT w.id, w.instrument_id, w.edge_status,
+          ls.id AS assignment_id, ls.is_enabled, ls.updated_at::text AS assignment_updated_at, ls.contract_size AS assignment_contract_size, ls.max_positions, ls.daily_loss_limit, ls.max_drawdown, ls.execution_status
+          FROM winners w
+          LEFT JOIN live_strategies ls ON ls.winner_id=w.id AND ls.sim_account_id=$2
+          WHERE lower(w.name)=lower($1) ORDER BY w.id`, [options.strategy, simAccountId]);
+    const winnerResolution = resolveUnique(winnerRows, 'strategy');
+    if (!winnerResolution.ok) return inputErrorResult(winnerResolution.error);
+    const followerResolution = resolveUnique(await db.unsafe(`SELECT id, account_name, firm FROM prop_farm_accounts
+      WHERE lower(coalesce(account_name,''))=lower($1) AND lower(firm)=lower($2) ORDER BY id`, [options.follower, options.firm]), 'follower account');
+    if (!followerResolution.ok) return inputErrorResult(followerResolution.error);
+    const winner = winnerResolution.row;
+    const follower = followerResolution.row;
+    // Match the legacy executor's one-contract default. Research sizing is not
+    // an attended instruction to increase live exposure. Preserve configured sizes.
+    const contractSize = positiveNumber(winner.assignment_contract_size) ?? 1;
+    const propFarmAccountId = Number(follower.id);
+    if (!Number.isSafeInteger(propFarmAccountId) || propFarmAccountId <= 0) {
+      return inputErrorResult('resolved follower has an invalid identity');
+    }
+    let request: FastActivationRequest = {
+      idempotency_key: `operator-activate:${sha256Fingerprint({ generation: winner.assignment_updated_at ?? 'new', actor: options.actor, reason: options.reason, winner: winner.id, master: simAccountId, follower: propFarmAccountId, firm: options.firm, contractSize, maxPositions: positiveNumber(winner.max_positions) ?? 1, dailyLossLimit: positiveNumber(winner.daily_loss_limit), maxDrawdown: positiveNumber(winner.max_drawdown) })}`,
+      winner_id: String(winner.id),
+      sim_account_id: simAccountId,
+      account: { kind: 'existing', prop_farm_account_id: propFarmAccountId },
+      config: {
+        contract_size: contractSize,
+        max_positions: Math.max(1, Math.min(10, Math.trunc(positiveNumber(winner.max_positions) ?? 1))),
+        ...(positiveNumber(winner.daily_loss_limit) !== null ? { daily_loss_limit: positiveNumber(winner.daily_loss_limit)! } : {}),
+        ...(positiveNumber(winner.max_drawdown) !== null ? { max_drawdown: positiveNumber(winner.max_drawdown)! } : {}),
+      },
+      mode: 'operator_direct', reason: options.reason, direct_confirmation: true,
+    };
+    if (winner.is_enabled === true) {
+      const events = await db.unsafe(`SELECT actor, payload FROM live_strategy_operator_events
+        WHERE live_strategy_id=$1 AND action IN ('activate_normal','activate_direct') ORDER BY id DESC LIMIT 1`, [winner.assignment_id]);
+      const event = events[0];
+      const payload = event?.payload as Record<string, unknown> | undefined;
+      const prior = parseFastActivation(payload?.request);
+      if (event?.actor !== options.actor || !prior.ok || prior.value.winner_id !== String(winner.id)
+        || prior.value.sim_account_id !== simAccountId || prior.value.account.kind !== 'existing'
+        || prior.value.account.prop_farm_account_id !== propFarmAccountId
+        || prior.value.mode !== 'operator_direct' || prior.value.reason !== options.reason) {
+        return inputErrorResult('assignment already enabled by a different operation; inspect its receipt or explicitly disable it before a new activation');
+      }
+      request = prior.value;
+    }
+    let resolvedContract = String(winner.instrument_id ?? '');
+    const response = await activatePropFarm(request, options.actor, db as unknown as SQL, {
+      acknowledgementTimeoutMs: options.timeoutSeconds * 1_000,
+      preflight: async (route): Promise<CopierCoverage> => {
+        const coverage = await runCopierCoverage({ ...route, xmlFile: options.copierXmlFile, timeoutMs: Math.min(15_000, options.timeoutSeconds * 1_000) });
+        if (!coverage.ok || !coverage.route) return { ok: false, detail: coverage.detail };
+        resolvedContract = String(coverage.route.resolved_contract ?? resolvedContract);
+        return { ok: true, route: coverage.route };
+      },
+    });
+    result.contractSize = request.config.contract_size;
+    result.assignmentId = response.assignment_id;
+    result.simAccountId = simAccountId;
+    result.propFarmAccountId = response.prop_farm_account_id ?? propFarmAccountId;
+    result.authorizationRevision = response.authorization_revision || null;
+    result.route = { master: String(master.broker_account_name ?? master.name ?? options.master), instrument: resolvedContract, follower: String(follower.account_name ?? options.follower) };
+    result.warnings.push(...evidenceStatusWarnings(winner.edge_status, winner.execution_status));
+    result.enabled = response.enabled;
+    if (response.outcome === 'loaded') return finalizePostCommitResult(result, { acknowledged: true, timeout: false, state: 'loaded' });
+    if (response.outcome === 'waiting_for_executor' || response.outcome === 'ack_timeout') return finalizePostCommitResult(result, { acknowledged: false, timeout: true, state: response.runtime_state });
+    result.verdict = response.outcome === 'invalid' ? 'input_error' : 'blocked_operational';
+    result.operationalState.push(response.detail ?? response.outcome);
+    result.nextAction = 'resolve the named activation control and retry';
+    return result;
+  } catch (error) {
+    result.verdict = 'blocked_operational';
+    result.operationalState.push(`database_unavailable:${String(error instanceof Error ? error.message : error)}`);
+    result.nextAction = 'inspect database connectivity and the operator authorization migration, then retry';
+    return result;
+  }
+}
+
+/** Legacy `--replace` workflow; see activateOperator() for the shared-core path. */
+async function activateOperatorLegacy(options: OperatorOptions, db: DbClient): Promise<ActivationResult> {
   const result = resultBase(options);
   const operationDeadline = Date.now() + options.timeoutSeconds * 1000;
   let fingerprint = '';

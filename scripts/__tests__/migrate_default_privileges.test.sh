@@ -76,12 +76,24 @@ fi
 
 "${DB_PSQL[@]}" -c 'CREATE ROLE ralph LOGIN;' >/dev/null
 for table in \
+  alert_fires \
+  incidents \
+  alert_observations \
+  incident_intake_checkpoints \
+  remediation_attempts \
+  consequential_actions \
+  incident_verification_evidence \
+  incident_intake_runs \
   archetype_certificate_events \
   archetype_catalog_snapshots \
   archetype_catalog_targets \
   evidence_velocity_plans \
   evidence_velocity_actions \
-  evidence_velocity_repair_cycles; do
+  evidence_velocity_repair_cycles \
+  live_strategy_execution_authorizations \
+  live_strategy_execution_authorization_events \
+  live_strategy_operator_events \
+  live_strategy_runtime_acknowledgements; do
   "${DB_PSQL[@]}" -c "CREATE TABLE public.$table (id bigserial PRIMARY KEY, payload text, updated_at timestamptz);" >/dev/null
 done
 
@@ -143,19 +155,27 @@ assert_eq f "$("${DB_PSQL[@]}" -tAq -c "SELECT has_table_privilege('ralph', 'pub
 assert_eq t "$("${DB_PSQL[@]}" -tAq -c "SELECT has_sequence_privilege('ralph', 'public.post_migration_probe_id_seq', 'USAGE');")" 'ralph lacks default sequence USAGE'
 
 # 5. Explicit manifest writes and structural sequence USAGE produce a green check.
-"${DB_PSQL[@]}" -c 'GRANT SELECT, INSERT ON TABLE public.archetype_certificate_events TO ralph;' >/dev/null
-"${DB_PSQL[@]}" -c 'GRANT SELECT, INSERT, UPDATE ON TABLE public.archetype_catalog_snapshots TO ralph;' >/dev/null
-"${DB_PSQL[@]}" -c 'GRANT SELECT, INSERT, UPDATE ON TABLE public.archetype_catalog_targets TO ralph;' >/dev/null
-for table in evidence_velocity_plans evidence_velocity_actions evidence_velocity_repair_cycles; do
+for table in \
+  alert_fires alert_observations remediation_attempts consequential_actions \
+  incident_verification_evidence incident_intake_runs archetype_certificate_events \
+  evidence_velocity_plans evidence_velocity_actions evidence_velocity_repair_cycles \
+  live_strategy_execution_authorization_events live_strategy_operator_events; do
   "${DB_PSQL[@]}" -c "GRANT SELECT, INSERT ON TABLE public.$table TO ralph;" >/dev/null
 done
 for table in \
-  archetype_certificate_events \
-  archetype_catalog_snapshots \
-  archetype_catalog_targets \
-  evidence_velocity_plans \
-  evidence_velocity_actions \
-  evidence_velocity_repair_cycles; do
+  incidents incident_intake_checkpoints archetype_catalog_snapshots \
+  archetype_catalog_targets live_strategy_execution_authorizations \
+  live_strategy_runtime_acknowledgements; do
+  "${DB_PSQL[@]}" -c "GRANT SELECT, INSERT, UPDATE ON TABLE public.$table TO ralph;" >/dev/null
+done
+for table in \
+  alert_fires incidents alert_observations incident_intake_checkpoints \
+  remediation_attempts consequential_actions incident_verification_evidence \
+  incident_intake_runs archetype_certificate_events archetype_catalog_snapshots \
+  archetype_catalog_targets evidence_velocity_plans evidence_velocity_actions \
+  evidence_velocity_repair_cycles live_strategy_execution_authorizations \
+  live_strategy_execution_authorization_events live_strategy_operator_events \
+  live_strategy_runtime_acknowledgements; do
   "${DB_PSQL[@]}" -c "GRANT USAGE ON SEQUENCE public.${table}_id_seq TO ralph;" >/dev/null
 done
 

@@ -19,7 +19,7 @@ export const WINNER_UUID_RE =
 export const PG_CHECK_VIOLATION = '23514';
 
 const MAX_CONTRACT_SIZE = 50;
-const MAX_LIMIT = 1_000_000;
+export const MAX_LIMIT = 1_000_000;
 const TENTHS_EPS = 1e-8;
 
 export type ParseOk<T> = { ok: true; value: T };

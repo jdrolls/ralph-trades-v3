@@ -206,21 +206,30 @@ router.post('/api/prop-farm/accounts', async (c) => {
   // for all other insert paths and fills balance_updated_at.
   const seededBalance = current_balance || account_size;
 
-  const result = await sql`
-    INSERT INTO prop_farm_accounts (
-      firm, account_name, account_size, drawdown_type, winner_id,
-      sim_account_id, strategy_type, instrument, status,
-      eval_cost, activation_cost, eval_start_date, current_balance, notes,
-      profit_target_amount, high_water_mark
-    ) VALUES (
-      ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
-      ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
-      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${seededBalance}, ${notes || null},
-      ${profitTargetAmount}, GREATEST(${seededBalance}::numeric, ${account_size}::numeric)
-    )
-    RETURNING *
-  `;
-  return c.json(result[0]);
+  try {
+    const result = await sql`
+      INSERT INTO prop_farm_accounts (
+        firm, account_name, account_size, drawdown_type, winner_id,
+        sim_account_id, strategy_type, instrument, status,
+        eval_cost, activation_cost, eval_start_date, current_balance, notes,
+        profit_target_amount, high_water_mark
+      ) VALUES (
+        ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
+        ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
+        ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${seededBalance}, ${notes || null},
+        ${profitTargetAmount}, GREATEST(${seededBalance}::numeric, ${account_size}::numeric)
+      )
+      RETURNING *
+    `;
+    return c.json(result[0]);
+  } catch (error) {
+    // #1986 normalized identity is intentionally user-visible, rather than a
+    // generic 500 from the legacy create surface.
+    if (typeof error === 'object' && error && (error as { code?: unknown }).code === '23505') {
+      return c.json({ error: 'A prop-farm account with this firm and account name already exists', code: 'prop_farm_account_identity_conflict' }, 409);
+    }
+    throw error;
+  }
 });
 
 // PUT /api/prop-farm/accounts/:id - Update prop farm account

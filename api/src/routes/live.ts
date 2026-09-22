@@ -29,6 +29,8 @@ import {
   type ParseErr,
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
+import { parseFastActivation } from '../lib/fast-activation-contract';
+import { activatePropFarm } from '../lib/fast-activation';
 import {
   fetchAccountHistory,
   fetchDailyBreakdown,
@@ -452,6 +454,23 @@ async function assignmentPreview(c: Context) {
 
 router.get('/api/live/assignments/:id/preview', assignmentPreview);
 router.get('/api/live/assignments/:id/activation-preview', assignmentPreview);
+
+// #1986: this endpoint deliberately invokes the in-process domain operation.
+// It never shells out to scripts/operator-activate.ts; Copier preflight is a
+// server-owned adapter and request fields cannot select its process inputs.
+router.post('/api/live/prop-farm-activations', async (c) => {
+  const actor = actorRequired(c);
+  if (!actor) return assignmentError(c, 401, 'verified Cloudflare Access identity required', 'operator_identity_required');
+  const rawBody = await readJsonBody(c);
+  if (!rawBody.ok) return configError(c, rawBody);
+  const parsed = parseFastActivation(rawBody.value);
+  if (!parsed.ok) return assignmentError(c, 422, parsed.error, parsed.code);
+  const result = await activatePropFarm(parsed.value, actor.subject, sql);
+  const status = result.outcome === 'invalid' ? 422
+    : result.outcome === 'conflict' ? 409
+      : result.outcome === 'blocked' ? 422 : 200;
+  return c.json(result, status);
+});
 
 router.post('/api/live/assignments', async (c) => {
   const actor = actorRequired(c);
