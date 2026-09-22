@@ -466,3 +466,24 @@ def test_zs_never_resolves_to_unlisted_month():
 
 def test_zs_wrapper_emits_exact_nt_contract():
     assert _instrument_for_nt("ZS.v.0", ref_date=datetime(2026, 8, 26)) == "ZS 11-26"
+
+
+@pytest.mark.parametrize("base", ("CL", "MCL", "QM"))
+@pytest.mark.parametrize(
+    "ref, expected",
+    [
+        (datetime(2026, 9, 18), "10-26"),
+        (datetime(2026, 9, 19), "11-26"),
+        # October QM terminated September 21; never route to it on the 22nd.
+        (datetime(2026, 9, 22), "11-26"),
+        (datetime(2026, 11, 18), "12-26"),
+        (datetime(2026, 11, 19), "01-27"),
+    ],
+)
+def test_crude_oil_family_early_roll(base, ref, expected):
+    assert _get_front_month_mmyy(base, ref_date=ref) == expected
+    assert _instrument_for_nt(f"{base}.v.0", ref_date=ref) == f"{base} {expected}"
+
+
+def test_qm_early_roll_does_not_change_natural_gas():
+    assert _instrument_for_nt("NG.v.0", datetime(2026, 9, 22)) == "NG 10-26"
