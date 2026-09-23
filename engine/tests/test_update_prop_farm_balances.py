@@ -86,6 +86,15 @@ def test_main_no_accounts_is_routine_silent(upfb, monkeypatch):
     assert sent == []
 
 
+def test_fetch_accounts_attended_filter_is_bound_and_sql_scoped(upfb):
+    session = MagicMock()
+    session.execute.return_value.fetchall.return_value = []
+    assert upfb.fetch_accounts(session, account_id=55) == []
+    statement, params = session.execute.call_args.args
+    assert "pfa.id = :account_id" in statement._sql
+    assert params == {"account_id": 55}
+
+
 def test_main_fetch_failure_stays_loud(upfb, monkeypatch):
     sent = []
 
@@ -243,6 +252,60 @@ def test_detect_breach_trailing_floor_rises_with_hwm(upfb):
     )
     assert breached is True
     assert "$50,000.00" in reason  # floor
+
+
+def test_apex_intraday_uses_historical_equity_peak_and_current_equity(upfb, monkeypatch):
+    # Production #55: cash stayed below equity. The intraday trail must use
+    # the $51,985.84 equity peak and breach at $49,735.84 equity, while cash
+    # ($49,532.30) remains the persisted current balance.
+    row = {
+        "firm": "Apex",
+        "apex_trail_type": "intraday",
+        "snap_net_liquidation": Decimal("49735.84"),
+        "historical_net_liquidation_peak": Decimal("51985.84"),
+    }
+    breach_balance, hwm = upfb.balance_and_hwm_for_snapshot(row, Decimal("49532.30"))
+    assert breach_balance == Decimal("49735.84")
+    assert hwm == Decimal("51985.84")
+    # Keep this regression independent from optional engine imports (pandas).
+    monkeypatch.setattr(upfb, "get_firm_drawdown_floor", lambda _firm, _size, peak: peak - Decimal("2000"))
+    breached, reason = upfb.detect_breach("apex", 50000, breach_balance, hwm)
+    assert breached is True
+    assert "$49,985.84" in reason
+
+
+@pytest.mark.parametrize("missing", ["snap_net_liquidation", "historical_net_liquidation_peak"])
+def test_apex_intraday_missing_equity_evidence_defers_breach(upfb, missing):
+    row = {
+        "firm": "apex", "apex_trail_type": "intraday",
+        "snap_net_liquidation": Decimal("47000"),
+        "historical_net_liquidation_peak": Decimal("52000"),
+    }
+    row[missing] = None
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("47000")) == (None, None)
+
+
+def test_apex_eod_keeps_cash_as_high_water_mark(upfb):
+    row = {
+        "firm": "apex", "apex_trail_type": "eod",
+        "snap_net_liquidation": Decimal("52000"),
+        "historical_net_liquidation_peak": Decimal("55000"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("51000")) == (
+        Decimal("51000"), Decimal("51000"),
+    )
+
+
+def test_apex_intraday_hwm_preserves_persisted_peak_if_archive_is_incomplete(upfb):
+    row = {
+        "firm": "apex", "apex_trail_type": "intraday",
+        "snap_net_liquidation": Decimal("51000"),
+        "historical_net_liquidation_peak": Decimal("51985.84"),
+        "high_water_mark": Decimal("52500"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("50000")) == (
+        Decimal("51000"), Decimal("52500"),
+    )
 
 
 def test_detect_breach_bulenox_floor_locks_at_50100(upfb):
@@ -639,6 +702,36 @@ def test_main_null_balance_sanity_rejected_snapshot_alarms(upfb, monkeypatch):
     assert updates == []
     session.commit.assert_not_called()
     assert any("UNMEASURABLE" in m and "snapshot rejected" in m for m in telegrams)
+
+
+def test_main_null_cash_snapshot_defers_apex_intraday_breach(upfb, monkeypatch):
+    """Missing cash is not converted to Decimal(0) and must never blow a seat."""
+    import contextlib
+
+    session = MagicMock()
+    updates: list = []
+    telegrams: list[str] = []
+    @contextlib.contextmanager
+    def fake_get_db():
+        yield session
+
+    row = _null_balance_row(
+        current_balance=Decimal("49532.30"), high_water_mark=Decimal("51985.84"),
+        apex_trail_type="intraday", snap_observed_at=dt.datetime.now(dt.timezone.utc),
+        snap_cash_value=None, snap_net_liquidation=Decimal("47000"),
+        historical_net_liquidation_peak=Decimal("51985.84"),
+    )
+    monkeypatch.setattr(upfb, "get_db", fake_get_db)
+    monkeypatch.setattr(upfb, "fetch_accounts", lambda _session: [row])
+    monkeypatch.setattr(upfb, "update_balance_in_db", lambda *args: updates.append(args))
+    monkeypatch.setattr(upfb, "handle_breach", lambda *args, **kwargs: pytest.fail("must not evaluate breach without cash"))
+    monkeypatch.setattr(upfb, "send_telegram", lambda message, _no: telegrams.append(message))
+    monkeypatch.setattr(sys, "argv", ["update_prop_farm_balances.py"])
+
+    assert upfb.main() == 0
+    assert updates == []
+    session.commit.assert_not_called()
+    assert any("cash_value is NULL" in message for message in telegrams)
 
 
 def test_main_loaded_balance_stale_snapshot_still_skips(upfb, monkeypatch):

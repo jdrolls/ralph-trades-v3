@@ -74,6 +74,7 @@ ACCOUNTS_QUERY = text("""
         pfa.account_name,
         pfa.firm,
         pfa.account_size,
+        pfa.apex_trail_type,
         pfa.current_balance,
         pfa.high_water_mark,
         pfa.sim_account_id,
@@ -83,6 +84,10 @@ ACCOUNTS_QUERY = text("""
         pfa.created_at,
         snap.cash_value          AS snap_cash_value,
         snap.net_liquidation     AS snap_net_liquidation,
+        (SELECT MAX(hist.net_liquidation)
+          FROM nt_account_snapshots_all hist
+          WHERE hist.account_name = pfa.account_name
+            AND hist.observed_at >= pfa.created_at) AS historical_net_liquidation_peak,
         snap.observed_at         AS snap_observed_at,
         snap.received_at         AS snap_received_at,
         COALESCE(
@@ -93,6 +98,7 @@ ACCOUNTS_QUERY = text("""
     LEFT JOIN nt_latest_account_snapshots snap
       ON snap.account_name = pfa.account_name
     WHERE pfa.status NOT IN ('blown', 'closed', 'payout_received')
+      AND (:account_id IS NULL OR pfa.id = :account_id)
     ORDER BY pfa.id
 """)
 
@@ -100,7 +106,7 @@ UPDATE_QUERY = text("""
     UPDATE prop_farm_accounts
     SET current_balance = :new_balance,
         balance_updated_at = NOW(),
-        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), :new_balance),
+        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), :new_high_water_mark),
         updated_at = NOW()
     WHERE id = :account_id
 """)
@@ -110,6 +116,10 @@ MARK_BLOWN_QUERY = text("""
     SET status = 'blown',
         blown_date = CURRENT_DATE,
         current_balance = :new_balance,
+        high_water_mark = CASE
+            WHEN :new_high_water_mark IS NULL THEN high_water_mark
+            ELSE GREATEST(COALESCE(high_water_mark, 0), :new_high_water_mark)
+        END,
         balance_updated_at = NOW(),
         updated_at = NOW()
     WHERE id = :account_id
@@ -147,6 +157,10 @@ def parse_args() -> argparse.Namespace:
         "--no-telegram",
         action="store_true",
         help="Skip Telegram notifications (errors, summary, auto-blown alerts).",
+    )
+    parser.add_argument(
+        "--account-id", type=int, default=None,
+        help="Process only this prop_farm_accounts.id (attended reconciliation).",
     )
     return parser.parse_args()
 
@@ -336,19 +350,52 @@ def detect_breach(
     return False, None
 
 
-def update_balance_in_db(session, account_id: int, new_balance: Decimal) -> None:
+def balance_and_hwm_for_snapshot(
+    row: dict, cash_balance: Decimal,
+) -> tuple[Optional[Decimal], Optional[Decimal]]:
+    """Return (breach balance, HWM) for a fresh account snapshot.
+
+    Only Apex intraday uses net liquidation. Missing equity or peak history
+    returns (None, None), requiring callers to defer breach handling.
+    """
+    if not (
+        str(row.get("firm") or "").strip().lower() == "apex"
+        and str(row.get("apex_trail_type") or "").strip().lower() == "intraday"
+    ):
+        return cash_balance, cash_balance
+    equity = row.get("snap_net_liquidation")
+    peak = row.get("historical_net_liquidation_peak")
+    stored_hwm = row.get("high_water_mark")
+    if equity is None or peak is None:
+        return None, None
+    equity_value = to_decimal(equity)
+    candidates = [to_decimal(peak), equity_value]
+    if stored_hwm is not None:
+        candidates.append(to_decimal(stored_hwm))
+    return equity_value, max(candidates)
+
+
+def update_balance_in_db(
+    session, account_id: int, new_balance: Decimal,
+    new_high_water_mark: Optional[Decimal] = None,
+) -> None:
     """Issue the UPDATE statement for one account."""
     session.execute(
         UPDATE_QUERY,
-        {"account_id": account_id, "new_balance": new_balance},
+        {"account_id": account_id, "new_balance": new_balance,
+         "new_high_water_mark": new_high_water_mark if new_high_water_mark is not None else new_balance},
     )
 
 
-def mark_account_blown(session, account_id: int, new_balance: Decimal) -> None:
+def mark_account_blown(
+    session, account_id: int, new_balance: Decimal,
+    new_high_water_mark: Optional[Decimal] = None,
+) -> None:
     """Flip status='blown' + blown_date=today + write the breach balance."""
     session.execute(
         MARK_BLOWN_QUERY,
-        {"account_id": account_id, "new_balance": new_balance},
+        {"account_id": account_id, "new_balance": new_balance,
+         "new_high_water_mark": new_high_water_mark},
     )
 
 
@@ -486,8 +533,8 @@ def alarm_unknown_firm_exempt(row: dict, args: argparse.Namespace) -> None:
     )
 
 
-def fetch_accounts(session) -> list[dict]:
-    result = session.execute(ACCOUNTS_QUERY)
+def fetch_accounts(session, account_id: Optional[int] = None) -> list[dict]:
+    result = session.execute(ACCOUNTS_QUERY, {"account_id": account_id})
     return [dict(row._mapping) for row in result.fetchall()]
 
 
@@ -501,6 +548,8 @@ def handle_breach(
     new_balance: Decimal,
     breach_reason: str,
     args: argparse.Namespace,
+    current_balance: Optional[Decimal] = None,
+    high_water_mark: Optional[Decimal] = None,
 ) -> tuple[str, list[int]]:
     """Auto-blown handling (issue #200).
 
@@ -569,7 +618,15 @@ def handle_breach(
     # Safe to flip + disable.
     disabled: list[int] = []
     if not args.dry_run:
-        mark_account_blown(session, account_id, new_balance)
+        written_balance = current_balance if current_balance is not None else new_balance
+        if current_balance is None and high_water_mark is None:
+            # Preserve the legacy EOD/other-account call shape and HWM semantics.
+            mark_account_blown(session, account_id, written_balance)
+        else:
+            mark_account_blown(
+                session, account_id, written_balance,
+                new_high_water_mark=high_water_mark,
+            )
         for s in strategies:
             if s.get("is_enabled"):
                 disable_strategy(session, s["id"])
@@ -632,7 +689,12 @@ def main() -> int:
     try:
         with get_db() as session:
             try:
-                rows = fetch_accounts(session)
+                account_id_filter = getattr(args, "account_id", None)
+                rows = (
+                    fetch_accounts(session, account_id_filter)
+                    if account_id_filter is not None
+                    else fetch_accounts(session)
+                )
             except Exception as exc:
                 logger.exception("Failed to fetch prop farm accounts: %s", exc)
                 send_telegram(
@@ -686,7 +748,51 @@ def main() -> int:
                         )
                         continue
 
+                    if row["snap_cash_value"] is None:
+                        skipped += 1
+                        logger.warning(
+                            "[SKIP-NO-CASH] #%s %s (%s): latest NT cash_value is NULL; balance update and breach check deferred",
+                            account_id, account_name, firm,
+                        )
+                        send_telegram(
+                            f"⚠️ Prop balance: skipping {account_name} ({firm}) — latest NT cash_value is NULL",
+                            args.no_telegram,
+                        )
+                        continue
                     new_balance = to_decimal(row["snap_cash_value"])
+                    apex_intraday = (
+                        str(firm).strip().lower() == "apex"
+                        and str(row.get("apex_trail_type") or "").strip().lower() == "intraday"
+                    )
+                    breach_balance, new_high_water_mark = balance_and_hwm_for_snapshot(row, new_balance)
+                    if apex_intraday:
+                        # Apex intraday trailing drawdown follows account equity,
+                        # while the dashboard/current_balance remains cash.
+                        # Require a fresh, populated equity sample before making
+                        # any breach decision; never turn missing data into a blow.
+                        if row.get("snap_net_liquidation") is None:
+                            skipped += 1
+                            logger.warning(
+                                "[SKIP-NO-EQUITY] #%s %s (Apex intraday): latest NT net_liquidation is NULL; breach check deferred",
+                                account_id, account_name,
+                            )
+                            send_telegram(
+                                f"⚠️ Prop balance: skipping Apex intraday breach check for {account_name} — latest NT net_liquidation is NULL",
+                                args.no_telegram,
+                            )
+                            continue
+                        if row.get("historical_net_liquidation_peak") is None:
+                            skipped += 1
+                            logger.warning(
+                                "[SKIP-NO-EQUITY-HISTORY] #%s %s (Apex intraday): no historical NT net_liquidation peak; breach check deferred",
+                                account_id, account_name,
+                            )
+                            send_telegram(
+                                f"⚠️ Prop balance: skipping Apex intraday breach check for {account_name} — historical NT net_liquidation peak is unavailable",
+                                args.no_telegram,
+                            )
+                            continue
+                        assert breach_balance is not None and new_high_water_mark is not None
 
                     # #839 (H5): if firm/size doesn't map to a trailing-DD floor,
                     # this account is EXEMPT from auto-blow. Alarm LOUD rather than
@@ -702,13 +808,17 @@ def main() -> int:
                     # matching the #387 executor risk gate. On a falling balance
                     # (the breach case) the stored HWM is the correct peak since
                     # the UPDATE only raises it via GREATEST.
-                    hwm = row.get("high_water_mark")
+                    hwm = new_high_water_mark if apex_intraday else row.get("high_water_mark")
                     breached, breach_reason = detect_breach(
-                        firm, int(row["account_size"]), new_balance,
+                        firm, int(row["account_size"]), breach_balance,
                         high_water_mark=to_decimal(hwm) if hwm is not None else None,
                     )
                     if breached:
-                        outcome, _disabled = handle_breach(session, row, new_balance, breach_reason, args)
+                        outcome, _disabled = handle_breach(
+                            session, row, breach_balance, breach_reason, args,
+                            current_balance=new_balance if apex_intraday else None,
+                            high_water_mark=new_high_water_mark if apex_intraday else None,
+                        )
                         if outcome == "refused_open":
                             refused_open += 1
                         else:
@@ -745,7 +855,7 @@ def main() -> int:
                             format_money(old_balance), format_money(new_balance), format_money(delta),
                         )
                     else:
-                        update_balance_in_db(session, account_id, new_balance)
+                        update_balance_in_db(session, account_id, new_balance, new_high_water_mark)
                         logger.info(
                             "[OK] #%s %s (%s): %s -> %s (Δ%s)",
                             account_id, account_name, firm,

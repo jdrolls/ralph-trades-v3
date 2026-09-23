@@ -1349,6 +1349,8 @@ class LiveStrategy:
     real_account_size: Optional[float] = None
     real_firm: Optional[str] = None
     real_drawdown_type: Optional[str] = None
+    real_apex_trail_type: Optional[str] = None
+    real_account_created_at: Optional[datetime] = None
     # #829: NT account_name of the most-at-risk prop_farm_accounts row (the SAME
     # row that supplies real_hwm / real_firm above). This is the join key into
     # nt_account_snapshots (keyed on account_name) for the fail-closed firm-floor
@@ -2064,6 +2066,7 @@ class StrategyExecutor:
         # stopped snapshot stream.
         self._snapshot_cache: dict[str, tuple[float, Optional[tuple]]] = {}
         self._snapshot_cache_ttl_s: float = 5.0
+        self._intraday_equity_cache: dict[tuple[str, datetime], tuple[float, Optional[tuple]]] = {}
 
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
@@ -2235,6 +2238,8 @@ class StrategyExecutor:
                            real_bal.account_size AS real_account_size,
                            real_bal.firm AS real_firm,
                            real_bal.drawdown_type AS real_drawdown_type,
+                           real_bal.apex_trail_type AS real_apex_trail_type,
+                           real_bal.created_at AS real_account_created_at,
                            real_bal.balance_updated_at AS real_balance_updated_at,
                            -- #829: NT account_name of the most-at-risk prop row —
                            -- the join key into nt_account_snapshots for the
@@ -2302,6 +2307,7 @@ class StrategyExecutor:
                         -- always preferred when one exists.
                         SELECT pfa.id, pfa.current_balance, pfa.high_water_mark,
                                pfa.account_size, pfa.firm, pfa.drawdown_type,
+                               pfa.apex_trail_type, pfa.created_at,
                                pfa.balance_updated_at, pfa.profit_target_amount,
                                pfa.status, pfa.account_name
                         FROM prop_farm_accounts pfa
@@ -2479,6 +2485,8 @@ class StrategyExecutor:
                 ),
                 real_firm=row.real_firm,
                 real_drawdown_type=row.real_drawdown_type,
+                real_apex_trail_type=row.real_apex_trail_type,
+                real_account_created_at=row.real_account_created_at,
                 real_balance_updated_at=row.real_balance_updated_at,
                 # #829: NT account_name join key into nt_account_snapshots.
                 real_account_name=row.real_account_name,
@@ -3063,6 +3071,99 @@ class StrategyExecutor:
 
         self._snapshot_cache[key] = (now_mono, result)
         return result
+
+    def _read_intraday_apex_equity(
+        self, account_name: Optional[str], account_created_at: Optional[datetime]
+    ) -> Optional[tuple[float, float, datetime]]:
+        """Read current equity and its lifetime peak for an Apex intraday trail.
+
+        Cash-only high-water marks miss unrealized peaks.  The archived snapshot
+        view is required because a peak can leave the hot telemetry partition.
+        Missing or degraded evidence blocks the entry caller; it cannot turn
+        into the stale cash-balance fallback.
+        """
+        if not account_name or account_created_at is None:
+            return None
+        key = (str(account_name), account_created_at)
+        now_mono = _time_mod.monotonic()
+        cache = getattr(self, "_intraday_equity_cache", None)
+        if cache is None:
+            cache = self._intraday_equity_cache = {}
+        cached = cache.get(key)
+        if cached is not None and now_mono - cached[0] < self._snapshot_cache_ttl_s:
+            return cached[1]
+
+        from sqlalchemy import text
+
+        result = None
+        try:
+            with get_db() as db:
+                row = db.execute(text("""
+                    SELECT latest.net_liquidation, latest.received_at,
+                           latest.observed_at,
+                           (SELECT MAX(history.net_liquidation)
+                              FROM nt_account_snapshots_all history
+                             WHERE history.account_name = :acct
+                               AND history.observed_at >= :since) AS peak_equity
+                      FROM nt_latest_account_snapshots latest
+                     WHERE latest.account_name = :acct
+                       AND latest.observed_at >= :since
+                """), {"acct": key[0], "since": account_created_at}).fetchone()
+            if (
+                row is not None
+                and row.net_liquidation is not None
+                and row.peak_equity is not None
+                and row.received_at is not None
+                and row.observed_at is not None
+            ):
+                result = (
+                    float(row.net_liquidation),
+                    float(row.peak_equity),
+                    row.received_at,
+                )
+        except Exception as exc:  # noqa: BLE001 — None blocks the caller
+            log.error(
+                "intraday_apex_equity_read_failed: account=%s error=%s — blocking new entries",
+                key[0], type(exc).__name__,
+            )
+        cache[key] = (now_mono, result)
+        return result
+
+    def _intraday_apex_entry_state(
+        self, strategy: LiveStrategy, now: datetime
+    ) -> tuple[Optional[tuple[float, float]], Optional[str]]:
+        """Return verified equity/peak or a reason that blocks new entries."""
+        try:
+            equity = self._read_intraday_apex_equity(
+                strategy.real_account_name, strategy.real_account_created_at
+            )
+            from src.config import get_settings
+            max_age = float(get_settings().ralph_firm_floor_snapshot_max_age_seconds)
+        except Exception as exc:
+            log.error("intraday_apex_equity_unavailable: strategy_id=%d error=%s",
+                      strategy.id, type(exc).__name__)
+            return None, "intraday_apex_equity_unavailable"
+        if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
+            return None, "intraday_apex_equity_unavailable"
+        current_equity, observed_peak, _received = equity
+        peak = max(float(strategy.real_hwm or 0), observed_peak)
+        try:
+            from src.core.firm_configs import get_firm_config
+            trail = float(
+                get_firm_config("apex", int(strategy.real_account_size)).trailing_drawdown
+            )
+        except Exception as exc:
+            log.error("intraday_apex_floor_unavailable: strategy_id=%d error=%s",
+                      strategy.id, type(exc).__name__)
+            return None, "intraday_apex_floor_unavailable"
+        if current_equity <= peak - trail:
+            log.critical(
+                "intraday_apex_floor_breached: strategy_id=%d account=%s equity=%.2f peak=%.2f floor=%.2f — blocking new entry",
+                strategy.id, strategy.real_account_name,
+                current_equity, peak, peak - trail,
+            )
+            return None, "intraday_apex_floor_breached"
+        return (current_equity, peak), None
 
     def _read_follower_accounts_from_db(self, ids: list[int]) -> dict[int, list[str]]:
         """Read current follower account names for loaded live strategies."""
@@ -17164,6 +17265,33 @@ class StrategyExecutor:
                     )
                     _snapshot_balance = None
                     _snapshot_stale = None
+                    _entry_real_balance = strategy.real_balance
+                    _entry_real_hwm = strategy.real_hwm
+                    # #1999: Apex intraday trailing drawdown follows the peak
+                    # *equity*, including unrealized gains. The twice-daily
+                    # cash updater cannot keep that peak current at entry time.
+                    # Read the account's full snapshot peak and current equity
+                    # for every new entry, regardless of this seat's DLL. An
+                    # unavailable/stale read blocks entries without touching
+                    # exits or disabling a seat on uncertain evidence.
+                    if (
+                        _has_real_account
+                        and strategy.real_firm == "apex"
+                        and strategy.real_apex_trail_type == "intraday"
+                    ):
+                        _entry_equity, _intraday_block = self._intraday_apex_entry_state(
+                            strategy, datetime.utcnow()
+                        )
+                        if _intraday_block:
+                            log.error(
+                                "intraday_apex_entry_blocked: strategy_id=%d account=%s reason=%s",
+                                strategy.id, strategy.real_account_name, _intraday_block,
+                            )
+                            _dbg_risk_blocked += 1
+                            _dbg_risk_reasons[strategy.id] = _intraday_block
+                            continue
+                        _entry_real_balance, _entry_real_hwm = _entry_equity
+                        _real_balance_stale = False
                     if self.risk.firm_floor_breaker_enabled and _has_real_account:
                         _dll_inert = (
                             strategy.daily_loss_limit is None
@@ -17212,8 +17340,8 @@ class StrategyExecutor:
                         # #388: carry-forward cumulative P&L into the breaker.
                         historical_pnl=strategy.historical_pnl,
                         # #387: real-balance drawdown gate inputs (None → no-op).
-                        current_balance=strategy.real_balance,
-                        high_water_mark=strategy.real_hwm,
+                        current_balance=_entry_real_balance,
+                        high_water_mark=_entry_real_hwm,
                         account_size=strategy.real_account_size,
                         firm=strategy.real_firm,
                         drawdown_type=strategy.real_drawdown_type,
