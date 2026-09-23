@@ -2127,6 +2127,220 @@ def test_1308_parse_executor_logs_rejection_parse_miss_is_loud(monkeypatch, caps
     assert not patterns["order_rejected_by_strategy"]
 
 
+def test_1308_persisted_rejection_fills_missing_journal_evidence():
+    mod = load_post_market_audit_module()
+    log_info = {
+        "order_rejected_by_strategy": {},
+        "order_rejected_reasons_by_strategy": {},
+    }
+    mod.merge_persisted_order_rejections(
+        log_info,
+        [(407, "Rejected", "You're not allowed to place orders", None,
+          None, None, None, None, None, "decision-a", True)],
+    )
+    assert log_info["order_rejected_by_strategy"][407] == 1
+    assert log_info["order_rejected_reasons_by_strategy"][407] == [
+        "You're not allowed to place orders"
+    ]
+
+
+def test_1308_persisted_and_journal_rejection_are_not_double_counted():
+    mod = load_post_market_audit_module()
+    log_info = {
+        "order_rejected_by_strategy": {407: 1},
+        "order_rejected_reasons_by_strategy": {407: ["journal rejection"]},
+    }
+    mod.merge_persisted_order_rejections(
+        log_info,
+        [(407, "Rejected", "persisted rejection", None,
+          None, None, None, None, None, "decision-a", True),
+         (407, "Rejected", "persisted rejection", None,
+          None, None, None, None, None, "decision-b", True)],
+    )
+    assert log_info["order_rejected_by_strategy"][407] == 2
+    assert log_info["order_rejected_reasons_by_strategy"][407] == [
+        "journal rejection", "persisted rejection"
+    ]
+
+
+def test_2004_rejected_retry_that_later_filled_cannot_cover_emitted_gap():
+    mod = load_post_market_audit_module()
+    log_info = {
+        "order_rejected_by_strategy": {},
+        "order_rejected_reasons_by_strategy": {},
+    }
+    mod.merge_persisted_order_rejections(log_info, [
+        (407, "Rejected", "transient quote", None,
+         None, None, None, None, None, "decision-a", False),
+        (407, "Filled", None, None,
+         None, None, None, None, None, "decision-a", False),
+    ])
+    assert not log_info["order_rejected_by_strategy"]
+    assert not log_info["order_rejected_reasons_by_strategy"]
+
+
+def test_1308_persisted_rejection_only_demotes_emitted_gap_not_expected_gap():
+    mod = load_post_market_audit_module()
+    log_info = {
+        "signal_emit_by_strategy": {407: 5},
+        "suppression_gates_by_strategy": {407: {}},
+        "order_rejected_by_strategy": {},
+        "order_rejected_reasons_by_strategy": {},
+    }
+    mod.merge_persisted_order_rejections(
+        log_info,
+        [(407, "Rejected", "You're not allowed to place orders", None,
+          None, None, None, None, None, "decision-a", True)],
+    )
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(407, "MNQ.v.0")], _pos_map_with(407, 4),
+            log_info, set(), date(2026, 7, 28), True, {407: 7},
+        )[0]
+    assert record["emitted_but_not_executed"] == 1
+    assert record["expected_but_not_emitted"] == 2
+    assert record["emitted_gap_broker_rejected"] is True
+    assert record["expected_gap_explainable"] is False
+
+
+def test_2004_route_halt_markers_cover_exact_unemitted_bars():
+    mod = load_post_market_audit_module()
+    sid = 803
+    strategy = (sid, "orb", "MYM.v.0", '{"base_timeframe":"15m"}', "SimCT-Bulenox-1")
+    entries = [
+        {"time": datetime(2026, 9, 22, 14, 15), "action": "Sell"},
+        {"time": datetime(2026, 9, 22, 15, 30), "action": "Sell"},
+    ]
+    log_info = {
+        "entry_gate_block_markers_by_strategy": {sid: [
+            (datetime(2026, 9, 22, 14, 30, 5), "copy_episode_route_halted"),
+            (datetime(2026, 9, 22, 15, 45, 5), "copy_episode_route_halted"),
+        ]},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [strategy], {}, log_info, set(), date(2026, 9, 22), True,
+            {sid: 2}, {sid: entries},
+        )[0]
+    assert record["expected_but_not_emitted_raw"] == 2
+    assert record["expected_but_not_emitted"] == 0
+    assert record["entry_gate_expected_misses"] == {"copy_episode_route_halted": 2}
+    lines, findings = mod.render_signal_parity([record])
+    assert any("copy_episode_route_halted=2" in line for line in lines)
+    assert not findings
+
+
+def test_2004_gate_attribution_keeps_uncovered_expected_gap():
+    mod = load_post_market_audit_module()
+    sid = 1264
+    strategy = (sid, "micro_scalp", "MGC.v.0", '{"base_timeframe":"5m"}', "SimCT-Goat-1")
+    entries = [
+        {"time": datetime(2026, 9, 22, 13, 30), "action": "Buy"},
+        {"time": datetime(2026, 9, 22, 13, 40), "action": "Buy"},
+        {"time": datetime(2026, 9, 22, 16, 0), "action": "Sell"},
+    ]
+    log_info = {
+        "signal_emit_by_strategy": {sid: 1},
+        "signal_emit_bar_events_by_strategy": {
+            sid: {(datetime(2026, 9, 22, 13, 30), "Buy")}
+        },
+        "entry_gate_block_markers_by_strategy": {sid: [
+            (datetime(2026, 9, 22, 13, 35, 5), "orphan_quarantined"),
+            (datetime(2026, 9, 22, 13, 45, 5), "orphan_quarantined"),
+        ]},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [strategy], {}, log_info, set(), date(2026, 9, 22), True,
+            {sid: 3}, {sid: entries},
+        )[0]
+    assert record["expected_but_not_emitted_raw"] == 2
+    assert record["entry_gate_expected_misses"] == {"orphan_quarantined": 1}
+    assert record["expected_but_not_emitted"] == 1
+    _, findings = mod.render_signal_parity([record])
+    assert any(f.get("subkind") == "expected_but_not_emitted" for f in findings)
+
+
+def test_2004_entry_gate_parser_requires_strategy_reason_and_timestamp(monkeypatch):
+    mod = load_post_market_audit_module()
+    fixture = (
+        "2026-09-22 13:35:05,000 INFO signal_emit: strategy_id=1264 "
+        "bar_time=2026-09-22 13:30:00 action=Buy lookback=2\n"
+        "2026-09-22 14:30:05,000 INFO entry_gate_blocked: "
+        "strategy_id=803 reason=copy_episode_route_halted\n"
+        "2026-09-22 14:30:06,000 INFO entry_gate_blocked: "
+        "strategy_id=803 reason=copy_episode_topology_unverified\n"
+        "malformed entry_gate_blocked: strategy_id=803 reason=warmup_position\n"
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+    parsed = mod.parse_executor_logs("2026-09-22", target_date=date(2026, 9, 22))
+    assert parsed["entry_gate_block_markers_by_strategy"][803] == [
+        (datetime(2026, 9, 22, 14, 30, 5), "copy_episode_route_halted"),
+        (datetime(2026, 9, 22, 14, 30, 6), "copy_episode_topology_unverified"),
+    ]
+    assert parsed["signal_emit_bar_events_by_strategy"][1264] == {
+        (datetime(2026, 9, 22, 13, 30), "Buy")
+    }
+
+
+def test_2004_loud_topology_gate_cannot_hide_expected_gap():
+    mod = load_post_market_audit_module()
+    sid = 803
+    strategy = (sid, "orb", "MYM.v.0", '{"base_timeframe":"15m"}', "SimCT-Bulenox-1")
+    entries = [{"time": datetime(2026, 9, 22, 14, 15), "action": "Sell"}]
+    log_info = {"entry_gate_block_markers_by_strategy": {sid: [
+        (datetime(2026, 9, 22, 14, 30, 5), "copy_episode_topology_unverified"),
+    ]}}
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [strategy], {}, log_info, set(), date(2026, 9, 22), True,
+            {sid: 1}, {sid: entries},
+        )[0]
+    assert record["entry_gate_expected_misses"] == {}
+    assert record["expected_but_not_emitted"] == 1
+
+
+def test_2004_direction_mismatch_cannot_be_counted_as_gate_miss():
+    mod = load_post_market_audit_module()
+    sid = 803
+    strategy = (sid, "orb", "MYM.v.0", '{"base_timeframe":"15m"}', "SimCT-Bulenox-1")
+    entries = [
+        {"time": datetime(2026, 9, 22, 14, 15), "action": "Sell"},
+        {"time": datetime(2026, 9, 22, 15, 30), "action": "Sell"},
+    ]
+    log_info = {
+        "signal_emit_by_strategy": {sid: 1},
+        "signal_emit_bar_events_by_strategy": {sid: {
+            (datetime(2026, 9, 22, 14, 15), "Buy"),
+        }},
+        "entry_gate_block_markers_by_strategy": {sid: [
+            (datetime(2026, 9, 22, 14, 30, 5), "copy_episode_route_halted"),
+        ]},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [strategy], {}, log_info, set(), date(2026, 9, 22), True,
+            {sid: 2}, {sid: entries},
+        )[0]
+    assert record["entry_gate_expected_misses"] == {}
+    assert record["expected_but_not_emitted"] == 1
+
+
+@pytest.mark.parametrize("base_tf,labels,marker", [
+    ("1m", [datetime(2026, 9, 22, 10, 0), datetime(2026, 9, 22, 10, 1)],
+     datetime(2026, 9, 22, 10, 2, 5)),
+    ("2m", [datetime(2026, 9, 22, 10, 0), datetime(2026, 9, 22, 10, 2)],
+     datetime(2026, 9, 22, 10, 4)),
+])
+def test_2004_one_gate_marker_cannot_cover_adjacent_bars(base_tf, labels, marker):
+    mod = load_post_market_audit_module()
+    entries = [{"time": label, "action": "Buy"} for label in labels]
+    misses = mod._entry_gate_expected_misses(
+        entries, set(), [(marker, "orphan_quarantined")], base_tf,
+    )
+    assert misses == {"orphan_quarantined": 1}
+
+
 def test_1308_compute_fully_covered_rejection_preserves_gate_fields():
     r = _compute_1308_record(load_post_market_audit_module(), 5, 4)
     assert r["emitted_but_not_executed"] == 1
