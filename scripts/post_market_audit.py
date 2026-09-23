@@ -3413,6 +3413,11 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
     strategies in full backtest mode, the audit can only attest DB↔NT
     reconciliation — not strategy-signal fidelity. That is PARTIAL, not clean.
     """
+    degraded_items = list(categories.get("G_DATA_QUALITY_DEGRADED", []))
+    mirror_entry_execution_missing_count = sum(
+        1 for item in degraded_items
+        if item.get("degraded_cause") == "mirror_entry_execution_missing"
+    )
     if not run_backtests or enabled_strategy_count <= 0:
         return {
             "degraded": False,
@@ -3420,6 +3425,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
             "degraded_signal_count": 0,
             "mirror_telemetry_absent_count": 0,
             "mirror_account_terminal_count": 0,
+            "mirror_entry_execution_missing_count": mirror_entry_execution_missing_count,
             "enabled_strategy_count": enabled_strategy_count,
             "coverage_pct": 0.0,
             "severity": None,
@@ -3428,7 +3434,6 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
 
     data_quality_items = list(categories.get("G_DATA_QUALITY", []))
     blocked_count = len(data_quality_items)
-    degraded_items = list(categories.get("G_DATA_QUALITY_DEGRADED", []))
     mirror_telemetry_absent_count = sum(
         1 for item in degraded_items
         if item.get("degraded_cause") == "mirror_telemetry_absent"
@@ -3441,12 +3446,14 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
         len(degraded_items)
         - mirror_telemetry_absent_count
         - mirror_account_terminal_count
+        - mirror_entry_execution_missing_count
     )
     if (
         blocked_count <= 0
         and degraded_signal_count <= 0
         and mirror_telemetry_absent_count <= 0
         and mirror_account_terminal_count <= 0
+        and mirror_entry_execution_missing_count <= 0
     ):
         return {
             "degraded": False,
@@ -3454,6 +3461,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
             "degraded_signal_count": 0,
             "mirror_telemetry_absent_count": 0,
             "mirror_account_terminal_count": 0,
+            "mirror_entry_execution_missing_count": 0,
             "enabled_strategy_count": enabled_strategy_count,
             "coverage_pct": 0.0,
             "severity": None,
@@ -3483,6 +3491,7 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
         "degraded_signal_count": degraded_signal_count,
         "mirror_telemetry_absent_count": mirror_telemetry_absent_count,
         "mirror_account_terminal_count": mirror_account_terminal_count,
+        "mirror_entry_execution_missing_count": mirror_entry_execution_missing_count,
         "enabled_strategy_count": enabled_strategy_count,
         "coverage_pct": round((blocked_count / enabled_strategy_count) * 100, 1) if enabled_strategy_count else 0.0,
         "severity": (
@@ -3498,6 +3507,7 @@ def audit_degradation_recommendation(degradation: dict) -> str | None:
     """Return the recommendation that prevents a degraded run from looking clean."""
     mirror_telemetry_absent_count = degradation.get("mirror_telemetry_absent_count", 0)
     mirror_account_terminal_count = degradation.get("mirror_account_terminal_count", 0)
+    mirror_entry_execution_missing_count = degradation.get("mirror_entry_execution_missing_count", 0)
 
     telemetry_sentence = (
         f" Copy-trade parity also could not be attested for {mirror_telemetry_absent_count} "
@@ -3511,20 +3521,26 @@ def audit_degradation_recommendation(degradation: dict) -> str | None:
         "(blown/closed) mirror prop account, not an executor bug; disable the strategy or re-seat it."
         if mirror_account_terminal_count > 0 else ""
     )
+    entry_execution_sentence = (
+        f" {mirror_entry_execution_missing_count} copy-trade group(s) have a corroborated "
+        "copied-order roundtrip but a missing entry execution row; treat mirror P&L as "
+        "unattestable and investigate NT execution telemetry."
+        if mirror_entry_execution_missing_count > 0 else ""
+    )
 
     if degradation.get("degraded"):
         return (
             "AUDIT-DEGRADED: Backtest signal comparison was blocked by "
             f"G_DATA_QUALITY for {degradation['blocked_count']}/{degradation['enabled_strategy_count']} strategies — "
             "treat this run as PARTIAL, inspect the stale daily-bar table, and fix exporter/data freshness before claiming full fidelity."
-            + telemetry_sentence + terminal_sentence
+            + telemetry_sentence + terminal_sentence + entry_execution_sentence
         )
     if degradation.get("degraded_signal_count", 0) > 0:
         return (
             "AUDIT-DEGRADED-SIGNAL: Signal comparison ran on prior-session bars for "
             f"{degradation['degraded_signal_count']}/{degradation['enabled_strategy_count']} strategies — "
             "today's IBKR bars stale; signal-comparison verdicts are lower-confidence but execution-fidelity verdicts (DB↔NT) remain authoritative."
-            + telemetry_sentence + terminal_sentence
+            + telemetry_sentence + terminal_sentence + entry_execution_sentence
         )
     if mirror_telemetry_absent_count > 0:
         return (
@@ -3541,6 +3557,13 @@ def audit_degradation_recommendation(degradation: dict) -> str | None:
             "explained by a terminal (blown/closed) mirror prop account, not an executor bug; "
             "disable the strategy or re-seat it."
         )
+    if mirror_entry_execution_missing_count > 0:
+        return (
+            "AUDIT-DEGRADED-COPY-TRADE-ENTRY-TELEMETRY: A copied-order roundtrip is "
+            f"corroborated for {mirror_entry_execution_missing_count}/"
+            f"{degradation['enabled_strategy_count']} strategies, but its entry execution "
+            "row is missing; mirror P&L is unattestable until NT execution telemetry is repaired."
+        )
     return None
 
 
@@ -3551,11 +3574,13 @@ def print_audit_degradation(degradation: dict) -> None:
     degraded_signal_count = degradation.get("degraded_signal_count", 0)
     mirror_telemetry_absent_count = degradation.get("mirror_telemetry_absent_count", 0)
     mirror_account_terminal_count = degradation.get("mirror_account_terminal_count", 0)
+    mirror_entry_execution_missing_count = degradation.get("mirror_entry_execution_missing_count", 0)
     if (
         not is_audit_degraded
         and degraded_signal_count <= 0
         and mirror_telemetry_absent_count <= 0
         and mirror_account_terminal_count <= 0
+        and mirror_entry_execution_missing_count <= 0
     ):
         return
 
@@ -3589,6 +3614,17 @@ def print_audit_degradation(degradation: dict) -> None:
             f"{mirror_account_terminal_count} strategies — copy-trade divergence expected "
             "(mirror prop account terminal)"
         )
+    if mirror_entry_execution_missing_count > 0:
+        print(
+            "  ⚑ DEGRADED  G_DATA_QUALITY_DEGRADED  "
+            f"{mirror_entry_execution_missing_count} strategies — copied-order roundtrip "
+            "corroborated, but entry execution telemetry is missing (mirror P&L unattestable)"
+        )
+        print(
+            "AUDIT_COPY_TRADE_ENTRY_EXECUTION_TELEMETRY_DEGRADED=true "
+            f"strategies={mirror_entry_execution_missing_count}"
+        )
+        print("AUDIT_VERDICT=PARTIAL")
 
     stale_items = degradation.get("stale_items", [])
     if stale_items:
@@ -5214,6 +5250,7 @@ def build_copy_trade_parity_records(
     mirror_delayed_by_sorted_idx: dict[int, bool] = {}
     mirror_rejections_by_sorted_idx: dict[int, list[dict]] = {}
     mirror_unrecorded_entry_by_sorted_idx: dict[int, dict] = {}
+    mirror_next_entry_anchor_by_sorted_idx: dict[int, pd.Timestamp] = {}
     for stream_key, sorted_indices in mirror_stream_sorted_indices.items():
         mirror_account, root = stream_key
         stream_fills = mirror_by_account_root.get((mirror_account, root), [])
@@ -5234,6 +5271,8 @@ def build_copy_trade_parity_records(
                     exact_source_entry_anchor_by_sorted_idx.get(next_sorted_idx)
                     or _position_opened(next_sorted_idx)
                 )
+            if next_entry_anchor is not None:
+                mirror_next_entry_anchor_by_sorted_idx[sorted_idx] = next_entry_anchor
             entry_anchor = source_entry_anchor_by_sorted_idx.get(sorted_idx) or _ts_naive(opened_at)
             expected_entry_side = _position_entry_side(pos)
             needed_qty = _position_needed_qty(pos)
@@ -5304,10 +5343,9 @@ def build_copy_trade_parity_records(
     candidate_pairs: dict[int, list[tuple[int, int, dict, dict]]] = defaultdict(list)
     for sorted_idx, (_, _, _, _, _, pos) in enumerate(sorted_positions):
         present_fills = mirror_fills_by_sorted_idx.get(sorted_idx, [])
-        if len(present_fills) >= 2 and not reconstruct_copy_trade_mirror_pnl(
-            present_fills,
-            _copy_trade_instrument_root(pos.get("contract_symbol") or pos.get("instrument") or pos.get("instrument_id")),
-        )["warnings"]:
+        # Any assigned mirror execution makes this a real observed lifecycle
+        # (possibly an orphaned entry), so it must remain visible as F.
+        if present_fills:
             continue
         opened_at, closed_at = pos.get("opened_at"), pos.get("closed_at")
         account = pos.get("mirror_account")
@@ -5327,6 +5365,21 @@ def build_copy_trade_parity_records(
         expected_exit = "Short" if expected_entry == "Long" else "Long"
         needed_qty = _position_needed_qty(pos)
         entry_anchor = source_entry_anchor_by_sorted_idx.get(sorted_idx, _ts_naive(opened_at))
+        source_position_fills = source_diag_by_sorted_idx.get(sorted_idx, [])
+        source_exit_candidates = []
+        for source_fill in source_position_fills:
+            if str(source_fill.get("side") or "").strip().lower() != expected_exit.lower():
+                continue
+            try:
+                if abs(float(source_fill.get("quantity") or 0)) != needed_qty:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            source_exit_candidates.append(source_fill)
+        if len(source_exit_candidates) != 1:
+            continue
+        source_exit = source_exit_candidates[0]
+        next_entry_anchor = mirror_next_entry_anchor_by_sorted_idx.get(sorted_idx)
         for order_idx, event in copied_order_by_account_root.get((account, root), []):
             try:
                 order_qty = abs(float(event.get("quantity") or 0))
@@ -5356,7 +5409,9 @@ def build_copy_trade_parity_records(
                     continue
                 matching_close_orders = [
                     close for _, close in close_copied_order_by_account_root.get((account, root), [])
-                    if str(close.get("order_id") or "") == str(fill.get("order_id") or "")
+                    if fill.get("order_id") not in (None, "")
+                    and close.get("order_id") not in (None, "")
+                    and str(close.get("order_id")) == str(fill.get("order_id"))
                     and " ".join(str(close.get("instrument") or "").upper().split()) == contract
                     and str(close.get("order_type") or "").strip().lower() == "market"
                     and str(close.get("order_action") or "").replace("_", "").strip().lower()
@@ -5368,9 +5423,16 @@ def build_copy_trade_parity_records(
                         and " ".join(str(fill.get("instrument") or "").upper().split()) == contract
                         and abs(fill_qty - needed_qty) <= 1e-9
                         and fill_ts >= event_ts
-                        and abs((fill_ts - _ts_naive(closed_at)).total_seconds()) <= extended_window_padding_secs
+                        and (next_entry_anchor is None or fill_ts < next_entry_anchor)
+                        and abs((fill_ts - _ts_naive(source_exit.get("nt_time"))).total_seconds()) <= 5
                         and len(matching_close_orders) == 1):
-                    exits.append((fill_idx, fill))
+                    exit_frame = detect_price_frame_divergence(
+                        [source_exit], [fill], root,
+                        pair_window_secs=5,
+                        threshold_usd=COPY_TRADE_PRICE_FRAME_DIVERGENCE_USD,
+                    )
+                    if len(exit_frame["pairs"]) == 1 and not exit_frame["diverged"]:
+                        exits.append((fill_idx, fill))
             if len(exits) == 1:
                 exit_idx, exit_fill = exits[0]
                 candidate_pairs[sorted_idx].append((order_idx, exit_idx, event, exit_fill))
@@ -5492,6 +5554,8 @@ def build_copy_trade_parity_records(
         )
         telemetry_gap_only = (
             telemetry_incomplete_roundtrip
+            and not fills
+            and not reconstructed["warnings"]
             and not entry_suspect
             and not sign_mismatch
             and not missing_or_bad_source_fills
@@ -5576,6 +5640,7 @@ def build_copy_trade_parity_records(
             "roundtrips": reconstructed["roundtrips"],
             "warnings": reconstructed["warnings"],
             "missing_or_bad_mirror_fills": missing_or_bad_mirror_fills,
+            "missing_or_bad_source_fills": missing_or_bad_source_fills,
             "price_frame_divergence": price_frame["diverged"],
             "price_frame_max_delta_usd": price_frame["max_delta_usd"],
             "price_frame_pairs": price_frame["pairs"],
@@ -5601,6 +5666,38 @@ def build_copy_trade_parity_records(
         # un-mirrored position ids so the operator sees the real magnitude and
         # the actual actionable trigger.
         group["gross_diff"] = sum(abs(p["diff"]) for p in group["positions"])
+        verified_positions = [
+            p for p in group["positions"]
+            if not p.get("missing_or_bad_mirror_fills")
+            and not p.get("missing_or_bad_source_fills")
+        ]
+        group["verified_complete_position_count"] = len(verified_positions)
+        group["verified_complete_source_pnl"] = sum(
+            float(p.get("source_fill_pnl") if p.get("source_fill_pnl") is not None else p.get("source_pnl") or 0.0)
+            for p in verified_positions
+        )
+        group["verified_complete_mirror_pnl"] = sum(
+            float(p.get("mirror_pnl") or 0.0) for p in verified_positions
+        )
+        group["verified_complete_diff"] = sum(
+            float(p.get("source_fill_pnl") if p.get("source_fill_pnl") is not None else p.get("source_pnl") or 0.0)
+            - float(p.get("mirror_pnl") or 0.0)
+            for p in verified_positions
+        )
+        group["verified_complete_gross_diff"] = sum(
+            abs(
+                float(p.get("source_fill_pnl") if p.get("source_fill_pnl") is not None else p.get("source_pnl") or 0.0)
+                - float(p.get("mirror_pnl") or 0.0)
+            )
+            for p in verified_positions
+        )
+        group["verified_complete_variance"] = any(
+            abs(
+                float(p.get("source_fill_pnl") if p.get("source_fill_pnl") is not None else p.get("source_pnl") or 0.0)
+                - float(p.get("mirror_pnl") or 0.0)
+            ) > pnl_tolerance
+            for p in verified_positions
+        )
         group["unmirrored_position_ids"] = [
             p["position_id"] for p in group["positions"]
             if not p["fills"] and not p.get("unrecorded_filled_entry_order")
@@ -6249,6 +6346,13 @@ def print_copy_trade_parity(records: list[dict]) -> None:
             f" terminal_amnesty_refused={f['terminal_amnesty_refused_reason']}"
             if f.get("terminal_amnesty_refused") else ""
         )
+        verified_variance_part = (
+            f" complete_positions={f['verified_complete_position_count']}"
+            f" verified_diff=${f['verified_complete_diff']:,.2f}"
+            f" verified_gross_diff=${f['verified_complete_gross_diff']:,.2f}"
+            if f.get("degraded_cause") == "mirror_entry_execution_missing"
+            and f.get("verified_complete_position_count") else ""
+        )
         print(
             f"  {marker} [{f.get('kind')}] sid={f['live_strategy_id']} "
             f"source={f.get('source_account') or '?'} mirror={f.get('mirror_account') or '?'} "
@@ -6260,7 +6364,7 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 else f"mirror_pnl=${f['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
                      f"diff=${f['diff']:,.2f}{gross_part}"
             )
-            + f"{unmirrored_part}{price_frame_part} "
+            + f"{unmirrored_part}{price_frame_part}{verified_variance_part} "
             f"entry_suspect={f.get('entry_suspect_count', 0)}{rejection_part}{degraded_reason}"
             f"{terminal_amnesty_refused_part}"
         )
@@ -9144,6 +9248,12 @@ def main() -> int:
                 f"; {len(telemetry_ids)} position(s) have a corroborated copied-order "
                 f"roundtrip with incomplete execution telemetry: "
                 f"{', '.join(str(i) for i in telemetry_ids)}"
+            )
+        if telemetry_unattestable and f.get("verified_complete_position_count"):
+            detail += (
+                f"; {f['verified_complete_position_count']} other position(s) have complete fills: "
+                f"verified diff ${f['verified_complete_diff']:,.2f}, "
+                f"gross divergence ${f['verified_complete_gross_diff']:,.2f}"
             )
         mirror_rejection_count = int(f.get("mirror_rejection_count") or 0)
         if mirror_rejection_count:

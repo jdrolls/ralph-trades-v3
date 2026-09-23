@@ -1052,6 +1052,108 @@ def test_copied_filled_order_with_existing_execution_is_not_telemetry_amnesty():
     assert records[0]["positions"][0]["unrecorded_filled_entry_order"] is None
 
 
+def test_mirror_entry_with_different_order_id_remains_visible_as_orphaned_f():
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 22, 14, 40, 18)
+    closed = _utc(2026, 9, 22, 14, 41, 15)
+    position = {**_position(20326, opened, closed, 20.0), "quantity": -1}
+    source_fills = [
+        _fill("Short", 62.0, opened, account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.01, closed, account=SOURCE, classification="matched_position_exit"),
+    ]
+    orders, exit_fill = _issue_1998_copied_evidence(opened, closed)
+    entry_execution = {
+        **_fill("Short", 62.0, orders[0]["nt_time"]), "order_id": "another-entry-order",
+    }
+    records = audit.build_copy_trade_parity_records(
+        [position], [entry_execution], source_fills,
+        copied_filled_orders=orders,
+    )
+
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    pos = records[0]["positions"][0]
+    assert pos["unrecorded_filled_entry_order"] is None
+    assert pos["warnings"] == ["unclosed mirror quantity 1 after replay"]
+    assert pos["fills"] == [entry_execution]
+
+
+def test_exit_corroboration_must_match_source_exit_time_and_price():
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 22, 14, 40, 18)
+    closed = _utc(2026, 9, 22, 14, 40, 20)
+    position = {**_position(20327, opened, closed, 20.0), "quantity": -1}
+    source_fills = [
+        _fill("Short", 62.0, opened, account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.01, closed, account=SOURCE, classification="matched_position_exit"),
+    ]
+    orders, exit_fill = _issue_1998_copied_evidence(opened, closed)
+
+    late_orders = [dict(order) for order in orders]
+    late_fill = dict(exit_fill)
+    late_time = closed.replace(second=50)
+    late_orders[1]["nt_time"] = late_time
+    late_fill["nt_time"] = late_time
+    late = audit.build_copy_trade_parity_records(
+        [position], [late_fill], source_fills, copied_filled_orders=late_orders,
+    )
+    assert late[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+    expensive_fill = {**exit_fill, "price": 62.20}
+    expensive = audit.build_copy_trade_parity_records(
+        [position], [expensive_fill], source_fills, copied_filled_orders=orders,
+    )
+    assert expensive[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+    empty_id_orders = [dict(order) for order in orders]
+    empty_id_fill = {**exit_fill, "order_id": ""}
+    empty_id_orders[1]["order_id"] = ""
+    empty_id = audit.build_copy_trade_parity_records(
+        [position], [empty_id_fill], source_fills, copied_filled_orders=empty_id_orders,
+    )
+    assert empty_id[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+    empty_entry_id_orders = [dict(order) for order in orders]
+    empty_entry_id_orders[0]["order_id"] = ""
+    empty_entry_id = audit.build_copy_trade_parity_records(
+        [position], [exit_fill], source_fills, copied_filled_orders=empty_entry_id_orders,
+    )
+    assert empty_entry_id[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+
+
+def test_exit_corroboration_cannot_cross_next_source_entry_anchor():
+    audit = load_post_market_audit_module()
+    opened1 = _utc(2026, 9, 22, 14, 40, 18)
+    closed1 = _utc(2026, 9, 22, 14, 40, 20)
+    opened2 = _utc(2026, 9, 22, 14, 40, 21)
+    closed2 = _utc(2026, 9, 22, 14, 40, 24)
+    positions = [
+        {**_position(20329, opened1, closed1, 20.0), "quantity": -1},
+        {**_position(20329, opened2, closed2, 20.0), "quantity": -1},
+    ]
+    orders, first_exit = _issue_1998_copied_evidence(opened1, closed1)
+    late_time = _utc(2026, 9, 22, 14, 40, 22)
+    first_exit["nt_time"] = late_time
+    orders[1]["nt_time"] = late_time
+    orders[1]["order_id"] = first_exit["order_id"]
+    source_fills = [
+        _fill("Short", 62.0, opened1, account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.01, closed1, account=SOURCE, classification="matched_position_exit"),
+        _fill("Short", 62.0, opened2, account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.01, closed2, account=SOURCE, classification="matched_position_exit"),
+    ]
+    second_pair = [
+        _fill("Short", 62.0, opened2.replace(second=23)),
+        _fill("Long", 62.01, closed2),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        positions, [first_exit, *second_pair], source_fills, copied_filled_orders=orders,
+    )
+
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    assert all(p["unrecorded_filled_entry_order"] is None for p in records[0]["positions"])
+
+
 def _issue_1998_copied_evidence(opened, closed, order_suffix="1", *, contract="SI JUL26"):
     entry_id, exit_id = f"entry-{order_suffix}", f"exit-{order_suffix}"
     entry_time = opened.replace(microsecond=626000)
@@ -1093,20 +1195,56 @@ def test_telemetry_gap_does_not_downgrade_a_separate_missing_copy_position():
     assert records[0]["unmirrored_position_ids"] == [2002]
 
 
+def test_telemetry_gap_keeps_complete_sibling_variance_visible(capsys):
+    audit = load_post_market_audit_module()
+    opened1 = _utc(2026, 9, 22, 14, 40, 18)
+    closed1 = _utc(2026, 9, 22, 14, 40, 20)
+    opened2 = _utc(2026, 9, 22, 15, 0)
+    closed2 = _utc(2026, 9, 22, 15, 1)
+    first = {**_position(20328, opened1, closed1, 50.0), "quantity": -1}
+    second = {**_position(20328, opened2, closed2, 50.0), "quantity": -1}
+    orders, missing_entry_exit = _issue_1998_copied_evidence(opened1, closed1)
+    source_fills = [
+        _fill("Short", 62.0, opened1, account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.01, closed1, account=SOURCE, classification="matched_position_exit"),
+        _fill("Short", 62.0, opened2, account=SOURCE, classification="matched_order"),
+        _fill("Long", 62.01, closed2, account=SOURCE, classification="matched_position_exit"),
+    ]
+    complete_sibling_fills = [
+        _fill("Short", 62.0, opened2),
+        _fill("Long", 62.028, closed2),
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [first, second], [missing_entry_exit, *complete_sibling_fills],
+        source_fills, copied_filled_orders=orders,
+    )
+    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
+    assert records[0]["verified_complete_position_count"] == 1
+    assert abs(records[0]["verified_complete_diff"]) > audit.COPY_TRADE_PNL_TOLERANCE_DOLLARS
+
+    audit.print_copy_trade_parity(records)
+    out = capsys.readouterr().out
+    assert "complete_positions=1" in out
+    assert "verified_gross_diff=$" in out
+
+
 def test_overlapping_positions_make_filled_order_corroboration_ambiguous():
     audit = load_post_market_audit_module()
     opened = _utc(2026, 9, 22, 14, 40, 18)
     closed = _utc(2026, 9, 22, 14, 40, 20)
+    next_open = _utc(2026, 9, 22, 14, 40, 23)
+    next_close = _utc(2026, 9, 22, 14, 40, 24)
     positions = [
         {**_position(2011, opened, closed, 50.0), "quantity": -1},
-        {**_position(2012, opened, closed, 50.0), "quantity": -1},
+        {**_position(2012, next_open, next_close, 50.0), "quantity": -1},
     ]
     orders, exit_fill = _issue_1998_copied_evidence(opened, closed)
     source_fills = [
-        _fill("Short", 62.0, opened, account=SOURCE, classification="matched_position", matched_position_id=2011),
+        _fill("Short", 62.0, opened.replace(second=17), account=SOURCE, classification="matched_position", matched_position_id=2011),
         _fill("Long", 62.01, closed, account=SOURCE, classification="matched_position", matched_position_id=2011),
-        _fill("Short", 62.0, opened, account=SOURCE, classification="matched_position", matched_position_id=2012),
-        _fill("Long", 62.01, closed, account=SOURCE, classification="matched_position", matched_position_id=2012),
+        _fill("Short", 62.0, next_open, account=SOURCE, classification="matched_position", matched_position_id=2012),
+        _fill("Long", 62.01, next_close, account=SOURCE, classification="matched_position", matched_position_id=2012),
     ]
 
     records = audit.build_copy_trade_parity_records(

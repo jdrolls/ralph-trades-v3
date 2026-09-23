@@ -59,7 +59,8 @@ def test_sparse_data_quality_does_not_downgrade_whole_audit() -> None:
 
     degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=10, run_backtests=True)
 
-    assert degraded == {"degraded": False}
+    assert degraded["degraded"] is False
+    assert degraded["blocked_count"] == 2
 
 
 def test_log_based_mode_does_not_claim_backtest_degradation() -> None:
@@ -68,7 +69,8 @@ def test_log_based_mode_does_not_claim_backtest_degradation() -> None:
 
     degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=17, run_backtests=False)
 
-    assert degraded == {"degraded": False}
+    assert degraded["degraded"] is False
+    assert degraded["blocked_count"] == 0
 
 
 def test_degraded_output_prints_markers_and_stale_timestamp_table(capsys) -> None:
@@ -154,6 +156,8 @@ def test_non_telemetry_degraded_items_keep_prior_degradation_semantics() -> None
         "blocked_count": 0,
         "degraded_signal_count": 2,
         "mirror_telemetry_absent_count": 0,
+        "mirror_account_terminal_count": 0,
+        "mirror_entry_execution_missing_count": 0,
         "enabled_strategy_count": 10,
         "coverage_pct": 0.0,
         "severity": None,
@@ -190,3 +194,41 @@ def test_mirror_telemetry_absence_recommends_copy_trade_investigation() -> None:
     assert rec is not None
     assert rec.startswith("AUDIT-DEGRADED-COPY-TRADE:")
     assert "follower execution stream is absent" in rec
+
+
+def test_missing_entry_execution_is_its_own_degradation_bucket_and_forces_partial(capsys) -> None:
+    audit = load_post_market_audit_module()
+    categories = {
+        "G_DATA_QUALITY_DEGRADED": [
+            {"degraded_cause": "mirror_entry_execution_missing"},
+        ],
+    }
+
+    degradation = audit.compute_audit_degradation(
+        categories, enabled_strategy_count=10, run_backtests=True,
+    )
+    assert degradation["degraded_signal_count"] == 0
+    assert degradation["mirror_entry_execution_missing_count"] == 1
+    audit.print_audit_degradation(degradation)
+    output = capsys.readouterr().out
+    assert "entry execution telemetry is missing" in output
+    assert "AUDIT_COPY_TRADE_ENTRY_EXECUTION_TELEMETRY_DEGRADED=true" in output
+    assert "AUDIT_VERDICT=PARTIAL" in output
+    assert "today's IBKR bars stale" not in output
+
+    recommendation = audit.audit_degradation_recommendation(degradation)
+    assert recommendation is not None
+    assert recommendation.startswith("AUDIT-DEGRADED-COPY-TRADE-ENTRY-TELEMETRY:")
+    assert "mirror P&L is unattestable" in recommendation
+
+
+def test_missing_entry_execution_forces_partial_in_log_based_mode(capsys) -> None:
+    audit = load_post_market_audit_module()
+    degradation = audit.compute_audit_degradation(
+        {"G_DATA_QUALITY_DEGRADED": [{"degraded_cause": "mirror_entry_execution_missing"}]},
+        enabled_strategy_count=10,
+        run_backtests=False,
+    )
+    audit.print_audit_degradation(degradation)
+    output = capsys.readouterr().out
+    assert "AUDIT_VERDICT=PARTIAL" in output
