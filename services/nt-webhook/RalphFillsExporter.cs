@@ -53,7 +53,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-08-08-issue1500-snapshot-seed-r2";
+        private const string ADDON_VERSION   = "v2026-09-22-issue2001-ambiguous-cutover-409";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         // Endpoints target ralph-live (money-path box since the dora split).
@@ -156,8 +156,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // Fill-identity de-dup (issue #1354). Account.ExecutionUpdate re-fires the
         // session's executions when a broker connection is re-established, and on
-        // that replay ex.Order is DETACHED — so the orderId-composited execution_id
-        // no longer matches the live row's and the DB unique key cannot dedupe it.
+        // that replay ex.Order is DETACHED. Native ExecutionId keeps the posted
+        // execution_id stable across that detach when NT supplies it; this guard
+        // remains the fallback for older/unusable native IDs.
         // Keyed on the PHYSICAL fill identity (account|instrument|side|qty|price|ms),
         // which survives the detach. Per-addon-lifecycle and bounded by fills/day
         // (~1k), same growth profile as _orderEventSeen above.
@@ -380,17 +381,23 @@ namespace NinjaTrader.NinjaScript.AddOns
             string orderId   = ex.Order?.OrderId ?? "";
             string timestamp = DateTime.SpecifyKind(ex.Time, DateTimeKind.Utc).ToString("o");  // force UTC regardless of NT's DateTimeKind
 
-            // Unique execution ID from account + orderId + fill timestamp. NOT
-            // collision-stable when ex.Order is detached — see the #1354 block below.
-            string executionId = $"{account}_{orderId}_{ex.Time:yyyyMMddHHmmssfff}";
+            // issue #2001: NT's native ExecutionId distinguishes separate executions
+            // of the same order even when they share a timestamp millisecond. Prefix
+            // the account length to namespace the broker ID without ambiguous joins.
+            // Retain the historical composite only when NT omits its native ID.
+            string nativeExecutionId = ex.ExecutionId;
+            string legacyExecutionId = $"{account}_{orderId}_{ex.Time:yyyyMMddHHmmssfff}";
+            bool useNativeExecutionId = !string.IsNullOrWhiteSpace(nativeExecutionId);
+            string executionId = useNativeExecutionId
+                ? $"nt:{account.Length}:{account}:{nativeExecutionId}"
+                : legacyExecutionId;
 
             // ── issue #1354: suppress broker-reconnect execution replay ──────────
             // NT re-fires ExecutionUpdate for the session's executions when a broker
-            // connection is re-established, and on that replay `ex.Order` is DETACHED
-            // — so orderId degrades to "" and executionId becomes `ACCOUNT__<ts>`,
-            // a DIFFERENT key for the SAME physical fill. The DB's
-            // nt_executions_execution_id_key then cannot collapse the pair and a
-            // phantom fill lands on the authoritative reconciliation surface.
+            // connection is re-established, and on that replay `ex.Order` is DETACHED.
+            // Without a native ID the legacy key degrades to `ACCOUNT__<ts>`, a
+            // DIFFERENT key for the SAME physical fill. Keep the physical identity
+            // guard for that fallback and for NT replays missing native IDs.
             // (2026-07-29: Bulenox-Rithmic reconnected at 20:54:54.726Z; the six
             // 13:3x MNQ fills were re-emitted at 20:54:54 with an empty order_id.)
             //
@@ -403,11 +410,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             //
             // EVERY fill is RECORDED in the set, but only a fill with an
             // UNRESOLVABLE OrderId is ever suppressed by it — the same scoping the
-            // server-side guard uses, and for the same reason: two genuine partial
-            // fills of a multi-lot order can share this identity (same price, same
-            // millisecond) while carrying the same real OrderId, and dropping one of
-            // those would lose a real fill. Those pass through untouched; only the
-            // detached-Order replay, which is never authoritative, is dropped.
+            // server-side guard uses. Two genuine partial fills of a multi-lot
+            // order can share account, order, price and millisecond; #2001 is a
+            // production example. Suppressing either populated-order event would
+            // lose a real fill. Only the detached-Order replay is dropped.
             string identityKey = string.Join("|",
                 account,
                 instrument,
@@ -420,14 +426,15 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 identityAlreadySeen = !_fillIdentitySeen.Add(identityKey);
             }
-            if (string.IsNullOrEmpty(orderId))
+            if (string.IsNullOrEmpty(orderId) && !useNativeExecutionId)
             {
-                // Never silent: an unresolvable OrderId means this fill's execution_id
-                // cannot collide with its own duplicate, so the identity guards are
-                // the only thing standing between it and a phantom row.
+                // Never silent: without a native ExecutionId, an unresolvable OrderId
+                // means this fill's execution_id cannot collide with its own duplicate,
+                // so the identity guards are the only defense against a phantom row.
+                const string identityStatus = "native ExecutionId unavailable; fallback execution_id is NOT collision-stable";
                 Log($"FILL_ORDER_UNRESOLVED account={account} instrument={instrument} " +
                     $"side={side} qty={quantity} px={price} exec_id={executionId} — " +
-                    "ex.Order detached; execution_id is NOT collision-stable (issue #1354)");
+                    $"ex.Order detached; {identityStatus} (issue #1354)");
                 if (identityAlreadySeen)
                 {
                     Log($"FILL_REPLAY_SUPPRESSED account={account} instrument={instrument} " +
@@ -478,6 +485,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
             {
                 ["execution_id"]  = executionId,
+                ["legacy_execution_id"] = legacyExecutionId,
                 ["order_id"]      = orderId,
                 ["account"]       = account,
                 ["instrument"]    = instrument,
@@ -602,6 +610,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             if (status == 401 || status == 403)
                 Log($"AUTH_FAILED surface={surface} status={status} — RALPH_NT_WEBHOOK_TOKEN mismatch with receiver? {surface} POSTs are being dropped.");
+        }
+
+        private static void WarnIfAmbiguousCutover(int status, string account, string instrument)
+        {
+            if (status == 409)
+                Log($"FILL_REJECTED_AMBIGUOUS_CUTOVER account={account} instrument={instrument} status=409 — legacy/native identity collision; operator review required");
         }
 
         private void SafeFireAccountSnapshots()
@@ -771,6 +785,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"POSTED account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAmbiguousCutover((int)response.StatusCode, account, instrument);
                 WarnIfAuthFailure((int)response.StatusCode, "fills");
                 return;
             }
@@ -787,6 +802,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 var response = await _http.PostAsync(url, content).ConfigureAwait(false);
                 long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
                 Log($"POSTED(fallback) account={account} instrument={instrument} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                WarnIfAmbiguousCutover((int)response.StatusCode, account, instrument);
                 WarnIfAuthFailure((int)response.StatusCode, "fills");
             }
             catch (Exception ex)

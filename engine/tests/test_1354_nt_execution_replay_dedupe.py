@@ -20,6 +20,7 @@ so importorskip when absent — same idiom as test_tick_heartbeat_webhook.py.
 from __future__ import annotations
 
 import importlib.util
+from decimal import Decimal
 import os
 import re
 import sys
@@ -68,8 +69,7 @@ def test_replay_payload_takes_the_identity_guard():
 
 
 def test_live_payload_keeps_the_unguarded_insert():
-    # The money path must not change shape: a populated order_id takes the
-    # original 9-parameter INSERT_SQL, unguarded.
+    # Legacy payloads preserve the original 9-parameter INSERT_SQL shape.
     sql, params, guarded = _server.fill_insert_plan(_LIVE)
     assert guarded is False
     assert sql is _server.INSERT_SQL
@@ -141,3 +141,44 @@ def test_handler_logs_loudly_on_the_guarded_path():
     # WARNING or above — an INFO alert would be invisible in the money-path log
     # triage (gotchas #104-105).
     assert "log.warning" in src
+
+
+def test_malformed_native_identity_and_alias_are_rejected():
+    malformed = dict(_LIVE, execution_id="nt:not-a-length:spoofed")
+    with pytest.raises(ValueError, match="malformed native execution identity"):
+        _server.fill_insert_plan(malformed)
+
+    missing_alias = dict(_LIVE, execution_id="nt:16:BX-M103090050562:execution-uuid")
+    with pytest.raises(ValueError, match="malformed native execution identity"):
+        _server.fill_insert_plan(missing_alias)
+
+    spoofed_alias = dict(missing_alias, legacy_execution_id="spoofed-alias")
+    with pytest.raises(ValueError, match="malformed native execution identity"):
+        _server.fill_insert_plan(spoofed_alias)
+
+
+def test_fill_lock_key_canonicalizes_equivalent_price_and_utc_timestamps():
+    first = dict(_LIVE, price=1.0, timestamp="2026-09-22T10:00:00.1230000Z")
+    equivalent = dict(_LIVE, price=Decimal("1.000"), timestamp="2026-09-22T12:00:00.123000+02:00")
+    assert _server._fill_identity_lock_key(first) == _server._fill_identity_lock_key(equivalent)
+
+
+def test_handler_returns_400_for_malformed_native_identity_before_database_access():
+    class HandlerHarness:
+        path = "/fills"
+        payload = dict(_LIVE, execution_id="nt:fake:spoofed")
+        response = None
+
+        def _check_auth(self):
+            return True
+
+        def _read_json_body(self):
+            return self.payload, True
+
+        def _send(self, status, body):
+            self.response = (status, body)
+
+    harness = HandlerHarness()
+    _server.Handler._handle_fills(harness)
+    assert harness.response[0] == 400
+    assert "malformed native" in harness.response[1]["error"]

@@ -154,6 +154,10 @@ n=$((n + 1)); printf '%s' "$n" > "$RECHECK_COUNT"
 [[ "${RECHECK_FAIL:-0}" == 1 ]] && exit 9
 if [[ "${RECHECK_FIRST_PRESENT:-0}" == 1 ]]; then
   echo 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=0'
+elif [[ "${RECHECK_PERSISTENCE_DEGRADED:-0}" == 1 ]]; then
+  echo '  NT persistence reconciliation degraded: one ambiguous CSV execution'
+  echo 'AUDIT_NT_PERSISTENCE_DEGRADED=true count=1'
+  echo 'AUDIT_CSV_RECHECK=absent'
 elif [[ $n -ge 2 && "${RECHECK_SECOND_ABSENT:-0}" != 1 ]]; then
   echo 'AUDIT_CSV_RECHECK=present phantom=0 race=0 collisions=0'
 else
@@ -263,6 +267,19 @@ out="$(run_recover_production_remote "$localdir" "$remote_log" 2>&1)"; rc=$?
 [[ "$(tr '\n' ' ' < "$remote_log/argv")" == 'bash -s -- live/ralph-trades-v3/scripts/run_nt_csv_recheck.sh 2026-07-10 ' ]] && ok production-remote-recheck-argv-and-date || bad production-remote-recheck-argv-and-date
 grep -Fq 'case "$rel" in' "$remote_log/stdin" && grep -Fq 'exec bash "$HOME/$rel" "$2"' "$remote_log/stdin" && ok production-remote-recheck-validates-relative-path || bad production-remote-recheck-validates-relative-path
 assert_one_verdict "$out" present && ok production-remote-recheck-one-verdict || bad production-remote-recheck-one-verdict
+
+echo "RECOVERY #2001: persistence degradation does not trigger bridge repair or delivery issue"
+localdir="$WORK/persistence-degraded-local"; mkdir -p "$localdir"
+out="$(run_recover "$localdir" "$json_absent" RECHECK_PERSISTENCE_DEGRADED=1 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *'one ambiguous CSV execution'* && \
+      "$out" == *'AUDIT_NT_PERSISTENCE_DEGRADED=true count=1'* && \
+      "$out" == *'NT_CSV_PULL=skipped_persistence_degraded'* && \
+      "$(cat "$WORK/count")" == 1 && ! -e "$WORK/calls/hop-status" && \
+      ! -e "$WORK/calls/gh" ]] && assert_one_verdict "$out" absent; then
+  ok recovery-persistence-degraded-skips-bridge
+else
+  bad recovery-persistence-degraded-skips-bridge
+fi
 
 echo "RECOVERY: mode-644 bash-script hop probe is invoked through bash"
 chmod 644 "$BIN/hop-status"
@@ -549,6 +566,36 @@ if [[ $rc -eq 0 && "$verdict_count" -eq 1 && "$python_calls" -eq 1 && "$out" == 
   ok default-absent-upstream-stays-partial
 else
   bad default-absent-upstream-stays-partial
+fi
+
+echo "DEFAULT #2001: persistence degradation preserves diagnostics and skips Path A"
+setup_default_path persistence-degraded
+cat > "$DEFAULT_ROOT/engine/.venv/bin/python3" <<STUB
+#!/usr/bin/env bash
+echo python >> "$DEFAULT_ROOT/calls/python"
+echo 'NT CSV RECHECK — 2026-09-07'
+echo '  nt_executions persistence is degraded; classification remains fail-closed'
+echo 'AUDIT_NT_PERSISTENCE_DEGRADED=true count=3'
+echo 'AUDIT_CSV_RECHECK=absent'
+STUB
+chmod +x "$DEFAULT_ROOT/engine/.venv/bin/python3"
+cat > "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh" <<STUB
+#!/usr/bin/env bash
+echo pull >> "$DEFAULT_ROOT/calls/pull"
+echo 'NT_CSV_PULL=pulled'
+STUB
+chmod +x "$DEFAULT_ROOT/scripts/pull_nt_csv_from_windows.sh"
+out="$(bash "$DEFAULT_ROOT/scripts/run_nt_csv_recheck.sh" 2026-09-07 2>&1)"; rc=$?
+verdict_count="$(printf '%s\n' "$out" | grep -cE '^AUDIT_CSV_RECHECK=' || true)"
+python_calls="$(wc -l < "$DEFAULT_ROOT/calls/python" | tr -d ' ')"
+if [[ $rc -eq 0 && "$verdict_count" -eq 1 && "$python_calls" -eq 1 && ! -s "$DEFAULT_ROOT/calls/pull" && \
+      "$out" == *'nt_executions persistence is degraded'* && \
+      "$out" == *'AUDIT_NT_PERSISTENCE_DEGRADED=true count=3'* && \
+      "$out" == *'AUDIT_CSV_RECHECK=absent'* && \
+      "$out" == *'NT_CSV_PULL=skipped_persistence_degraded'* ]]; then
+  ok default-persistence-degraded-preserves-absent-without-pull
+else
+  bad default-persistence-degraded-preserves-absent-without-pull
 fi
 
 echo "DEFAULT #1711: Path A failure stays PARTIAL (exit 0, original absent)"
