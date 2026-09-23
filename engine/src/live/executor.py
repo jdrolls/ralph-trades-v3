@@ -3116,11 +3116,10 @@ class StrategyExecutor:
                 and row.received_at is not None
                 and row.observed_at is not None
             ):
-                result = (
-                    float(row.net_liquidation),
-                    float(row.peak_equity),
-                    row.received_at,
-                )
+                current = float(row.net_liquidation)
+                peak = float(row.peak_equity)
+                if math.isfinite(current) and math.isfinite(peak):
+                    result = (current, peak, row.received_at)
         except Exception as exc:  # noqa: BLE001 — None blocks the caller
             log.error(
                 "intraday_apex_equity_read_failed: account=%s error=%s — blocking new entries",
@@ -3139,6 +3138,8 @@ class StrategyExecutor:
             )
             from src.config import get_settings
             max_age = float(get_settings().ralph_firm_floor_snapshot_max_age_seconds)
+            if not math.isfinite(max_age) or max_age <= 0:
+                raise ValueError("invalid Apex intraday snapshot max age")
         except Exception as exc:
             log.error("intraday_apex_equity_unavailable: strategy_id=%d error=%s",
                       strategy.id, type(exc).__name__)
@@ -3146,12 +3147,17 @@ class StrategyExecutor:
         if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
             return None, "intraday_apex_equity_unavailable"
         current_equity, observed_peak, _received = equity
-        peak = max(float(strategy.real_hwm or 0), observed_peak)
         try:
+            stored_peak = float(strategy.real_hwm or 0)
+            if not all(math.isfinite(value) for value in (current_equity, observed_peak, stored_peak)):
+                raise ValueError("non-finite Apex intraday equity or peak")
+            peak = max(stored_peak, observed_peak)
             from src.core.firm_configs import get_firm_config
             trail = float(
                 get_firm_config("apex", int(strategy.real_account_size)).trailing_drawdown
             )
+            if not math.isfinite(trail) or trail <= 0:
+                raise ValueError("invalid Apex intraday trail")
         except Exception as exc:
             log.error("intraday_apex_floor_unavailable: strategy_id=%d error=%s",
                       strategy.id, type(exc).__name__)

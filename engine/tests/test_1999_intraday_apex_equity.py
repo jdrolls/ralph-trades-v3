@@ -64,6 +64,15 @@ def test_missing_or_stale_equity_blocks_entry(snapshot):
     assert reason == "intraday_apex_equity_unavailable"
 
 
+def test_nonfinite_equity_cannot_pass_entry_floor():
+    executor = _executor()
+    now = datetime.utcnow()
+    executor._read_intraday_apex_equity = lambda *args: (float("nan"), 51985.84, now)
+    state, reason = executor._intraday_apex_entry_state(_strategy(), now)
+    assert state is None
+    assert reason == "intraday_apex_floor_unavailable"
+
+
 def test_intraday_snapshot_read_requires_lifetime_peak_and_current_equity():
     executor = _executor()
     now = datetime.now(timezone.utc)
@@ -104,6 +113,29 @@ def test_intraday_snapshot_read_fails_closed_without_peak():
         peak_equity=None,
         observed_at=now,
         received_at=now,
+    )
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(fetchone=lambda: row)
+
+    class Context:
+        def __enter__(self):
+            return DB()
+
+        def __exit__(self, *_):
+            return False
+
+    with patch("src.live.executor.get_db", return_value=Context()):
+        assert executor._read_intraday_apex_equity(ACCOUNT, CREATED) is None
+
+
+def test_intraday_snapshot_read_rejects_nonfinite_broker_values():
+    executor = _executor()
+    now = datetime.now(timezone.utc)
+    row = SimpleNamespace(
+        net_liquidation=float("nan"), peak_equity=51985.84,
+        observed_at=now, received_at=now,
     )
 
     class DB:
