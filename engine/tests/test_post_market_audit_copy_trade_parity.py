@@ -652,6 +652,39 @@ def test_mirror_exit_before_lagged_source_close_is_not_delayed_lifecycle():
     assert records == []
 
 
+def test_actual_source_exit_proves_early_follower_exit_even_if_pnl_matches():
+    """#2000: a real source execution an hour later refutes close-recording lag."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 22, 17, 43, 39)
+    source_exit = _utc(2026, 9, 22, 19, 34, 57)
+    position = {
+        **_position(20423, opened, _utc(2026, 9, 22, 19, 35, 36), 1000.0),
+        "quantity": -2,
+    }
+    source_fills = [
+        _fill("Short", 90.86, opened, account=SOURCE,
+              classification="matched_position_backfill", quantity=2,
+              matched_position_id=20423),
+        _fill("Long", 90.76, source_exit, account=SOURCE,
+              classification="matched_position", quantity=2,
+              matched_position_id=20423),
+    ]
+    mirror_fills = [
+        _fill("Short", 90.86, opened, quantity=2),
+        _fill("Long", 90.76, _utc(2026, 9, 22, 18, 35, 39), quantity=2),
+    ]
+
+    records = audit.build_copy_trade_parity_records([position], mirror_fills, source_fills)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    observed = records[0]["positions"][0]
+    assert observed["early_mirror_lifecycle"] is True
+    assert observed["delayed_mirror_lifecycle"] is False
+    assert observed["warnings"] == []
+    assert any("confirmed follower early exit" in note for note in observed["fill_window_notes"])
+
+
 def test_strategy_228_delayed_mirror_after_source_close_yields_1100_and_remains_f():
     audit = load_post_market_audit_module()
     opened = _utc(2026, 7, 8, 14, 48, 4)
