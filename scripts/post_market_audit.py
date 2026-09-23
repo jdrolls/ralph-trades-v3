@@ -647,6 +647,7 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
             strategy[8] if len(strategy) > 8 else None,
             strategy[9] if len(strategy) > 9 else None,
             strategy[10] if len(strategy) > 10 else None,
+            instrument=instrument_id,
         )
         request = SourceSelectionRequest(
             # Mirror executor hydration exactly.  Winners may retain a bare DB
@@ -762,25 +763,36 @@ def prepare_audit_bar_source(db, strategy, target_date: date, *, as_of_utc=None)
         return None, metadata, source_error
 
 
-def _current_session_close(target_date: date) -> datetime:
-    return ET.localize(datetime.combine(target_date, dtime(16, 0))).astimezone(pytz.utc)
+def _current_session_close(target_date: date, instrument_id: str | None = None) -> datetime:
+    """Return the expected close, clamped to a mapped product's regular close."""
+    close = ET.localize(datetime.combine(target_date, dtime(16, 0)))
+    if instrument_id:
+        from src.utils.trading_calendar import CBOT_GRAIN_ROOTS, get_regular_close
+        root = instrument_id.split(".")[0].upper()
+        if root in CBOT_GRAIN_ROOTS:
+            regular_close = get_regular_close(target_date, root)
+            if regular_close is not None:
+                close = min(close, regular_close.astimezone(ET))
+    return close.astimezone(pytz.utc)
 
 
-def _previous_trading_session_close(target_date: date) -> datetime:
+def _previous_trading_session_close(target_date: date, instrument_id: str | None = None) -> datetime:
     # Weekend audits still compare against the most recent Friday close.
     days_back = {0: 3, 5: 1, 6: 2}.get(target_date.weekday(), 1)
     previous_session_date = target_date - timedelta(days=days_back)
-    return _current_session_close(previous_session_date)
+    return _current_session_close(previous_session_date, instrument_id)
 
 
-def _check_bar_freshness(df_1m: pd.DataFrame, target_date: date) -> tuple[str, str | None]:
+def _check_bar_freshness(
+    df_1m: pd.DataFrame, target_date: date, instrument_id: str | None = None,
+) -> tuple[str, str | None]:
     """V4.1.36: classify combined-bar freshness for signal-comparison routing."""
     if df_1m.empty:
         return "STALE", "No bars loaded"
 
     last_bar = df_1m.index[-1]
-    current_session_close = _current_session_close(target_date)
-    previous_session_close = _previous_trading_session_close(target_date)
+    current_session_close = _current_session_close(target_date, instrument_id)
+    previous_session_close = _previous_trading_session_close(target_date, instrument_id)
     if getattr(last_bar, "tzinfo", None) is None:
         current_session_close = current_session_close.replace(tzinfo=None)
         previous_session_close = previous_session_close.replace(tzinfo=None)
@@ -814,7 +826,7 @@ def _to_utc_timestamp(ts) -> pd.Timestamp:
 
 
 def _session_bounds_utc(target_date: date, session) -> tuple[pd.Timestamp, pd.Timestamp]:
-    """Broad target-date session bounds; precise entryability is SessionConfig.can_enter()."""
+    """Return one continuous session segment; reject grain windows spanning closures."""
     start_et = ET.localize(datetime.combine(target_date, session.start_time))
     end_date = (
         target_date + timedelta(days=1)
@@ -822,6 +834,49 @@ def _session_bounds_utc(target_date: date, session) -> tuple[pd.Timestamp, pd.Ti
         else target_date
     )
     end_et = ET.localize(datetime.combine(end_date, session.end_time))
+    instrument = getattr(session, "instrument", None)
+    from src.utils.trading_calendar import CBOT_GRAIN_ROOTS, get_regular_close
+    root = (instrument or "").split(".")[0].upper()
+    if root in CBOT_GRAIN_ROOTS:
+        regular_close = get_regular_close(target_date, root)
+        grain_close = regular_close.astimezone(ET) if regular_close else None
+        grain_close_time = grain_close.time() if grain_close else None
+        if (
+            start_et.date() == target_date
+            and session.start_time >= dtime(9, 30)
+            and grain_close_time is not None
+            and session.start_time < grain_close_time
+        ):
+            # The grain RTH closes at 14:20 ET. Clamp the executor's standard
+            # 16:00 RTH expectation to this product close, while preserving any
+            # shorter configured session.
+            grain_reopen = ET.localize(datetime.combine(target_date, dtime(20, 0)))
+            if end_et > grain_reopen:
+                raise ValueError("grain audit session spans multiple market segments")
+            if end_et > grain_close:
+                end_et = grain_close
+            if end_et <= start_et:
+                raise ValueError("grain session has no open RTH segment")
+        elif (
+            start_et.date() == target_date
+            and session.start_time >= dtime(20, 0)
+            and end_date == target_date
+            and session.end_time > session.start_time
+        ):
+            # Same-day part of the overnight segment, e.g. 20:00-23:00 ET.
+            pass
+        elif (
+            start_et.date() == target_date
+            and session.start_time >= dtime(20, 0)
+            and end_date == target_date + timedelta(days=1)
+            and session.end_time <= dtime(8, 45)
+        ):
+            # A narrow overnight window contained in the continuous grain
+            # Globex segment is auditable. Any other overnight/custom window
+            # may cross the 08:45-09:30 or 14:20-20:00 closures and fails closed.
+            pass
+        else:
+            raise ValueError("grain audit session spans multiple or closed market segments")
     return pd.Timestamp(start_et.astimezone(pytz.utc)), pd.Timestamp(end_et.astimezone(pytz.utc))
 
 
@@ -871,7 +926,9 @@ def generate_signals_for_strategy(
     # row-aligned capture provenance; do not reclassify it with the legacy fixed
     # RTH-close freshness probe (which cannot represent custom sessions).
     freshness_status, freshness_reason = (
-        ("OK", None) if source_is_fresh_attested else _check_bar_freshness(df_1m, target_date)
+        ("OK", None) if source_is_fresh_attested else _check_bar_freshness(
+            df_1m, target_date, instrument_id
+        )
     )
     if freshness_status == "STALE":
         return None, f"BT_DATA_STALE: {freshness_reason}"
@@ -909,7 +966,9 @@ def generate_signals_for_strategy(
 
     from src.live.session import get_session_config  # lazy import: only --run-backtests
 
-    session = get_session_config(session_start, session_end, trading_days)
+    session = get_session_config(
+        session_start, session_end, trading_days, instrument=instrument_id
+    )
     session_start_dt, session_end_dt = _session_bounds_utc(target_date, session)
 
     if signals.index.tz is None:
@@ -6115,7 +6174,9 @@ def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[str, str]:
         # Treat as stale so HARD gate stays closed but the row surfaces
         # the explanation. (Prior behaviour also returned False here.)
         return "stale", "no_bars_loaded"
-    freshness_status, freshness_reason = _check_bar_freshness(df, target_date)
+    freshness_status, freshness_reason = _check_bar_freshness(
+        df, target_date, instr
+    )
     if freshness_status == "OK":
         return "fresh", "ok"
     return "stale", f"{freshness_status}:{freshness_reason or 'unknown'}"
