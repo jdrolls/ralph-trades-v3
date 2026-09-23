@@ -421,7 +421,7 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
       || profitTarget === null || !Number.isFinite(trail)) {
       return c.json({ error: 'Apex intraday equity/HWM evidence is unavailable or non-finite; high-water mark was not changed' }, 409);
     }
-    const lowerBound = accountSizeNumber - 4 * trail;
+    const lowerBound = accountSizeNumber - Math.min(10000, 4 * trail);
     const upperBound = accountSizeNumber + 2 * profitTarget;
     if ([currentBalanceNumber, Number(historicalPeak), equityNumber, storedHighWaterMarkNumber]
       .some((value) => value < lowerBound || value > upperBound)) {

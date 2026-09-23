@@ -3173,7 +3173,7 @@ class StrategyExecutor:
                 raise ValueError("invalid Apex intraday trail or target")
             # Bound broker telemetry against this evaluation's actual scale.
             # Higher-size evals can legitimately exceed the old flat $10K cap.
-            low = account_size - 4 * trail
+            low = account_size - min(10000.0, 4 * trail)
             high = account_size + 2 * target
             if any(value < low or value > high for value in (current_equity, observed_peak, stored_peak)):
                 log.error(

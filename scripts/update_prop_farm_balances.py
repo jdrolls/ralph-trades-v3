@@ -388,7 +388,7 @@ def balance_and_hwm_for_snapshot(
     target = to_decimal(config.profit_target)
     if not trail.is_finite() or trail <= 0 or not target.is_finite() or target <= 0:
         return None, None
-    low = size_value - 4 * trail
+    low = size_value - min(SANITY_FLOOR_DELTA, 4 * trail)
     high = size_value + 2 * target
     if any(not value.is_finite() or value < low or value > high for value in candidates):
         return None, None

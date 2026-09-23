@@ -105,6 +105,18 @@ def test_50k_eval_peak_beyond_target_scaled_bound_is_rejected():
     assert reason == "intraday_apex_equity_implausible"
 
 
+def test_150k_eval_downward_outlier_cannot_trigger_flatten():
+    executor = _executor()
+    now = datetime.utcnow()
+    strategy = _strategy()
+    strategy.real_account_size = 150000
+    strategy.real_hwm = 150000
+    executor._read_intraday_apex_equity = lambda *args: (139000.0, 150000.0, now)
+    state, reason = executor._intraday_apex_entry_state(strategy, now)
+    assert state is None
+    assert reason == "intraday_apex_equity_implausible"
+
+
 @pytest.mark.parametrize("snapshot", [None, (49735.84, 51985.84, datetime(2026, 9, 22))])
 def test_missing_or_stale_equity_blocks_entry(snapshot):
     executor = _executor()

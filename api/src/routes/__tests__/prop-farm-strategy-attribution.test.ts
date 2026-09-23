@@ -322,6 +322,19 @@ describe('Apex intraday balance snapshots', () => {
     expect(queries).toHaveLength(3);
   });
 
+  test('rejects a 150K downward outlier before changing balance or HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX150', firm: 'apex', status: 'eval', apex_trail_type: 'intraday', account_size: 150000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '150000' }],
+      [{ cash_value: '139000', net_liquidation: '139000', observed_at: new Date().toISOString() }],
+      [{ historical_net_liquidation_peak: '150000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/150/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(3);
+  });
+
   test('rejects non-finite manual Apex intraday balance before any write', async () => {
     responses = [[{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }]];
     const response = await router.request('/api/prop-farm/accounts/55/balance', {

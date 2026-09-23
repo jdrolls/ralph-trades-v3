@@ -347,6 +347,16 @@ def test_apex_intraday_150k_peak_above_old_fixed_cap(upfb):
     )
 
 
+def test_apex_intraday_150k_downward_outlier_cannot_mark_blown(upfb):
+    row = {
+        "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
+        "account_size": 150000, "high_water_mark": Decimal("150000"),
+        "snap_net_liquidation": Decimal("139000"),
+        "historical_net_liquidation_peak": Decimal("150000"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("139000")) == (None, None)
+
+
 def test_apex_intraday_pa_does_not_use_eval_only_equity_trail(upfb):
     row = {
         "firm": "apex", "status": "pa_active", "apex_trail_type": "intraday",
