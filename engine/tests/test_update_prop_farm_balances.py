@@ -260,6 +260,7 @@ def test_apex_intraday_uses_historical_equity_peak_and_current_equity(upfb, monk
     # ($49,532.30) remains the persisted current balance.
     row = {
         "firm": "Apex",
+        "status": "eval",
         "apex_trail_type": "intraday",
         "snap_net_liquidation": Decimal("49735.84"),
         "historical_net_liquidation_peak": Decimal("51985.84"),
@@ -277,7 +278,7 @@ def test_apex_intraday_uses_historical_equity_peak_and_current_equity(upfb, monk
 @pytest.mark.parametrize("missing", ["snap_net_liquidation", "historical_net_liquidation_peak"])
 def test_apex_intraday_missing_equity_evidence_defers_breach(upfb, missing):
     row = {
-        "firm": "apex", "apex_trail_type": "intraday",
+        "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
         "snap_net_liquidation": Decimal("47000"),
         "historical_net_liquidation_peak": Decimal("52000"),
     }
@@ -298,13 +299,24 @@ def test_apex_eod_keeps_cash_as_high_water_mark(upfb):
 
 def test_apex_intraday_hwm_preserves_persisted_peak_if_archive_is_incomplete(upfb):
     row = {
-        "firm": "apex", "apex_trail_type": "intraday",
+        "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
         "snap_net_liquidation": Decimal("51000"),
         "historical_net_liquidation_peak": Decimal("51985.84"),
         "high_water_mark": Decimal("52500"),
     }
     assert upfb.balance_and_hwm_for_snapshot(row, Decimal("50000")) == (
         Decimal("51000"), Decimal("52500"),
+    )
+
+
+def test_apex_intraday_pa_does_not_use_eval_only_equity_trail(upfb):
+    row = {
+        "firm": "apex", "status": "pa_active", "apex_trail_type": "intraday",
+        "snap_net_liquidation": Decimal("53000"),
+        "historical_net_liquidation_peak": Decimal("55000"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("52000")) == (
+        Decimal("52000"), Decimal("52000"),
     )
 
 

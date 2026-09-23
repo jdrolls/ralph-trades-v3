@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("ib_async")
 
 from src.live.executor import StrategyExecutor
+from src.live.risk import RiskManager
 
 
 ACCOUNT = "APEX2573690000065"
@@ -159,6 +160,7 @@ def test_deferred_dispatch_rechecks_intraday_floor_before_broker_order():
     strategy.has_real_prop_account = True
     strategy.follower_accounts = [ACCOUNT]
     strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
     strategy.real_apex_trail_type = "intraday"
     calls = []
     executor._intraday_apex_entry_state = lambda *_args: (
@@ -168,6 +170,27 @@ def test_deferred_dispatch_rechecks_intraday_floor_before_broker_order():
     assert calls == ["floor_checked"]
 
 
+def test_deferred_dispatch_blocks_inside_worst_case_loss_buffer():
+    executor = _executor()
+    strategy = _strategy()
+    strategy.has_real_prop_account = True
+    strategy.follower_accounts = [ACCOUNT]
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+    strategy.parameters = {"sl_ticks": 5}
+    strategy.tick_size = 0.005
+    strategy.point_value = 5000
+    strategy.contract_size = 2
+    executor.risk = RiskManager.__new__(RiskManager)
+    executor.risk._last_firm_floor_log = {}
+    # $50,250 equity is ABOVE the $49,985.84 floor, but just $264.16
+    # away: less than 2x the $250 worst-case loss for this entry.
+    executor._intraday_apex_entry_state = lambda *_args: ((50250.0, 51985.84), None)
+    asyncio.run(executor._send_order_now(strategy, {"action": "SELL"}, mode="next_bar_open"))
+    assert strategy.id in executor.risk._last_firm_floor_log
+
+
 def test_open_source_is_flattened_when_follower_equity_crosses_floor():
     executor = _executor()
     strategy = _strategy()
@@ -175,6 +198,7 @@ def test_open_source_is_flattened_when_follower_equity_crosses_floor():
     strategy.has_real_prop_account = True
     strategy.follower_accounts = [ACCOUNT]
     strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
     strategy.real_apex_trail_type = "intraday"
     strategy.live_instrument_id = "SI DEC26"
     strategy.instrument_id = "SI"
@@ -204,6 +228,7 @@ def test_missing_equity_does_not_force_flatten_open_source():
     strategy.has_real_prop_account = True
     strategy.follower_accounts = [ACCOUNT]
     strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
     strategy.real_apex_trail_type = "intraday"
     executor.strategies = [strategy]
     executor._flatten_pending = set()
@@ -214,4 +239,24 @@ def test_missing_equity_does_not_force_flatten_open_source():
 
     asyncio.run(executor._flatten_intraday_apex_breaches())
 
+    executor._flatten_with_verify.assert_not_awaited()
+
+
+def test_apex_intraday_pa_above_locked_floor_is_not_flattened():
+    executor = _executor()
+    strategy = _strategy()
+    strategy.current_position = -2
+    strategy.has_real_prop_account = True
+    strategy.follower_accounts = [ACCOUNT]
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "pa_active"
+    strategy.real_apex_trail_type = "intraday"
+    executor.strategies = [strategy]
+    executor._flatten_pending = set()
+    executor._intraday_apex_entry_state = Mock(side_effect=AssertionError("eval floor used for PA"))
+    executor._flatten_with_verify = AsyncMock()
+
+    asyncio.run(executor._flatten_intraday_apex_breaches())
+
+    executor._intraday_apex_entry_state.assert_not_called()
     executor._flatten_with_verify.assert_not_awaited()

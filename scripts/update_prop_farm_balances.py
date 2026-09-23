@@ -355,11 +355,13 @@ def balance_and_hwm_for_snapshot(
 ) -> tuple[Optional[Decimal], Optional[Decimal]]:
     """Return (breach balance, HWM) for a fresh account snapshot.
 
-    Only Apex intraday uses net liquidation. Missing equity or peak history
+    Only Apex intraday eval uses net liquidation. PA has a different locked
+    floor and keeps the existing cash path. Missing equity or peak history
     returns (None, None), requiring callers to defer breach handling.
     """
     if not (
         str(row.get("firm") or "").strip().lower() == "apex"
+        and str(row.get("status") or "").strip().lower() == "eval"
         and str(row.get("apex_trail_type") or "").strip().lower() == "intraday"
     ):
         return cash_balance, cash_balance
@@ -762,11 +764,12 @@ def main() -> int:
                     new_balance = to_decimal(row["snap_cash_value"])
                     apex_intraday = (
                         str(firm).strip().lower() == "apex"
+                        and str(row.get("status") or "").strip().lower() == "eval"
                         and str(row.get("apex_trail_type") or "").strip().lower() == "intraday"
                     )
                     breach_balance, new_high_water_mark = balance_and_hwm_for_snapshot(row, new_balance)
                     if apex_intraday:
-                        # Apex intraday trailing drawdown follows account equity,
+                        # Apex intraday eval trailing drawdown follows account equity,
                         # while the dashboard/current_balance remains cash.
                         # Require a fresh, populated equity sample before making
                         # any breach decision; never turn missing data into a blow.

@@ -284,7 +284,7 @@ router.put('/api/prop-farm/accounts/:id', async (c) => {
 //      dashboard prompt). Useful when NT is offline or the operator has
 //      a known-good number.
 //
-// Both modes stamp balance_updated_at. Apex intraday uses NT net_liquidation
+// Both modes stamp balance_updated_at. Apex intraday eval uses NT net_liquidation
 // history for high_water_mark while current_balance continues to store cash.
 // Mirrors scripts/update_prop_farm_balances.py — gotcha #79: keep these
 // two write paths in sync.
@@ -324,7 +324,7 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
     // Look up account_name first; nt_account_snapshots is keyed on account_name
     // (PA accounts without sim masters still get snapshots — gotcha #79 mirror).
     const acctRows = await sql`
-      SELECT account_name, firm, apex_trail_type, created_at, high_water_mark FROM prop_farm_accounts WHERE id = ${id}
+      SELECT account_name, firm, status, apex_trail_type, created_at, high_water_mark FROM prop_farm_accounts WHERE id = ${id}
     `;
     if (acctRows.length === 0) {
       return c.json({ error: 'Account not found' }, 404);
@@ -333,6 +333,7 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
     accountCreatedAt = acctRows[0].created_at;
     storedHighWaterMark = acctRows[0].high_water_mark;
     isApexIntraday = String(acctRows[0].firm ?? '').trim().toLowerCase() === 'apex'
+      && acctRows[0].status === 'eval'
       && acctRows[0].apex_trail_type === 'intraday';
     if (!accountName) {
       return c.json({ error: 'Account has no account_name; cannot match snapshot' }, 409);
@@ -377,13 +378,14 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
 
   if (!fromSnapshot) {
     const accountRows = await sql`
-      SELECT account_name, firm, apex_trail_type, created_at, high_water_mark FROM prop_farm_accounts WHERE id = ${id}
+      SELECT account_name, firm, status, apex_trail_type, created_at, high_water_mark FROM prop_farm_accounts WHERE id = ${id}
     `;
     if (accountRows.length === 0) return c.json({ error: 'Account not found' }, 404);
     accountName = accountRows[0].account_name;
     accountCreatedAt = accountRows[0].created_at;
     storedHighWaterMark = accountRows[0].high_water_mark;
     isApexIntraday = String(accountRows[0].firm ?? '').trim().toLowerCase() === 'apex'
+      && accountRows[0].status === 'eval'
       && accountRows[0].apex_trail_type === 'intraday';
   }
 
