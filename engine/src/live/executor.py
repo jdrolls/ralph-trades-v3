@@ -559,6 +559,7 @@ def _compute_real_balance_stale(
 # DEFAULT; the live value is read from
 # settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
 NT_SNAPSHOT_STALENESS_SECONDS = 900.0
+APEX_EVAL_EQUITY_SANITY_DELTA = 10000.0
 
 # #1437: how long an armed stale-tick entry gate may act on the last completed
 # detector evaluation. `_check_stale_ticks` runs once per recovery cycle (~60s in
@@ -624,6 +625,18 @@ def _derive_has_real_account(
     so the union never over-broadly soft-blocks a paper seat.
     """
     return bool(has_real_prop_account) or bool(follower_accounts)
+
+
+def _is_apex_intraday_eval(strategy: "LiveStrategy") -> bool:
+    """Only the Apex eval product has the uncapped intraday equity trail."""
+    return (
+        _derive_has_real_account(
+            strategy.has_real_prop_account, strategy.follower_accounts
+        )
+        and str(strategy.real_firm or "").strip().lower() == "apex"
+        and str(strategy.real_account_status or "").strip().lower() == "eval"
+        and str(strategy.real_apex_trail_type or "").strip().lower() == "intraday"
+    )
 
 
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
@@ -2067,7 +2080,6 @@ class StrategyExecutor:
         # stopped snapshot stream.
         self._snapshot_cache: dict[str, tuple[float, Optional[tuple]]] = {}
         self._snapshot_cache_ttl_s: float = 5.0
-        self._intraday_equity_cache: dict[tuple[str, datetime], tuple[float, Optional[tuple]]] = {}
 
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
@@ -3088,13 +3100,6 @@ class StrategyExecutor:
         if not account_name or account_created_at is None:
             return None
         key = (str(account_name), account_created_at)
-        now_mono = _time_mod.monotonic()
-        cache = getattr(self, "_intraday_equity_cache", None)
-        if cache is None:
-            cache = self._intraday_equity_cache = {}
-        cached = cache.get(key)
-        if cached is not None and now_mono - cached[0] < self._snapshot_cache_ttl_s:
-            return cached[1]
 
         from sqlalchemy import text
 
@@ -3128,7 +3133,6 @@ class StrategyExecutor:
                 "intraday_apex_equity_read_failed: account=%s error=%s — blocking new entries",
                 key[0], type(exc).__name__,
             )
-        cache[key] = (now_mono, result)
         return result
 
     def _intraday_apex_entry_state(
@@ -3147,17 +3151,33 @@ class StrategyExecutor:
             log.error("intraday_apex_equity_unavailable: strategy_id=%d error=%s",
                       strategy.id, type(exc).__name__)
             return None, "intraday_apex_equity_unavailable"
-        if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
+        try:
+            if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
+                return None, "intraday_apex_equity_unavailable"
+        except Exception as exc:
+            log.error("intraday_apex_freshness_error: strategy_id=%d error=%s",
+                      strategy.id, type(exc).__name__)
             return None, "intraday_apex_equity_unavailable"
         current_equity, observed_peak, _received = equity
         try:
             stored_peak = float(strategy.real_hwm or 0)
             if not all(math.isfinite(value) for value in (current_equity, observed_peak, stored_peak)):
                 raise ValueError("non-finite Apex intraday equity or peak")
-            peak = max(stored_peak, observed_peak)
+            account_size = float(strategy.real_account_size)
+            if not math.isfinite(account_size) or account_size <= 0:
+                raise ValueError("invalid Apex intraday account size")
+            low = account_size - APEX_EVAL_EQUITY_SANITY_DELTA
+            high = account_size + APEX_EVAL_EQUITY_SANITY_DELTA
+            if any(value < low or value > high for value in (current_equity, observed_peak, stored_peak)):
+                log.error(
+                    "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — blocking entries without flatten",
+                    strategy.id, current_equity, observed_peak, stored_peak, low, high,
+                )
+                return None, "intraday_apex_equity_implausible"
+            peak = max(stored_peak, observed_peak, current_equity)
             from src.core.firm_configs import get_firm_config
             trail = float(
-                get_firm_config("apex", int(strategy.real_account_size)).trailing_drawdown
+                get_firm_config("apex", int(account_size)).trailing_drawdown
             )
             if not math.isfinite(trail) or trail <= 0:
                 raise ValueError("invalid Apex intraday trail")
@@ -3212,14 +3232,7 @@ class StrategyExecutor:
         for strategy in list(self.strategies):
             if strategy.current_position == 0 or strategy.id in self._flatten_pending:
                 continue
-            if not (
-                _derive_has_real_account(
-                    strategy.has_real_prop_account, strategy.follower_accounts
-                )
-                and strategy.real_firm == "apex"
-                and strategy.real_account_status == "eval"
-                and strategy.real_apex_trail_type == "intraday"
-            ):
+            if not _is_apex_intraday_eval(strategy):
                 continue
             _equity, reason = self._intraday_apex_entry_state(
                 strategy, datetime.utcnow()
@@ -5547,14 +5560,7 @@ class StrategyExecutor:
         # A deferred next-bar entry bypasses the signal-loop risk check that
         # registered it. Recheck the real Apex intraday eval floor at the broker
         # dispatch chokepoint so a newly crossed floor cannot leak an order.
-        if (
-            _derive_has_real_account(
-                strategy.has_real_prop_account, strategy.follower_accounts
-            )
-            and strategy.real_firm == "apex"
-            and strategy.real_account_status == "eval"
-            and strategy.real_apex_trail_type == "intraday"
-        ):
+        if _is_apex_intraday_eval(strategy):
             _equity, _block = self._intraday_apex_entry_state(
                 strategy, datetime.utcnow()
             )
@@ -17402,12 +17408,7 @@ class StrategyExecutor:
                     # for every new entry, regardless of this seat's DLL. An
                     # unavailable/stale read blocks entries without touching
                     # exits or disabling a seat on uncertain evidence.
-                    if (
-                        _has_real_account
-                        and strategy.real_firm == "apex"
-                        and strategy.real_account_status == "eval"
-                        and strategy.real_apex_trail_type == "intraday"
-                    ):
+                    if _is_apex_intraday_eval(strategy):
                         _entry_equity, _intraday_block = self._intraday_apex_entry_state(
                             strategy, datetime.utcnow()
                         )

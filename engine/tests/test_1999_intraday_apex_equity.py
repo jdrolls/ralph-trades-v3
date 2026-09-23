@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("ib_async")
 
-from src.live.executor import StrategyExecutor
+from src.live.executor import StrategyExecutor, _is_apex_intraday_eval
 from src.live.risk import RiskManager
 
 
@@ -30,10 +30,17 @@ def _strategy():
 
 
 def _executor():
-    executor = StrategyExecutor.__new__(StrategyExecutor)
-    executor._intraday_equity_cache = {}
-    executor._snapshot_cache_ttl_s = 5.0
-    return executor
+    return StrategyExecutor.__new__(StrategyExecutor)
+
+
+def test_eval_product_match_normalizes_firm_status_and_trail_type():
+    strategy = _strategy()
+    strategy.has_real_prop_account = True
+    strategy.follower_accounts = [ACCOUNT]
+    strategy.real_firm = " Apex "
+    strategy.real_account_status = " EVAL "
+    strategy.real_apex_trail_type = " Intraday "
+    assert _is_apex_intraday_eval(strategy)
 
 
 def test_incident_equity_peak_blocks_next_source_entry():
@@ -56,6 +63,15 @@ def test_healthy_equity_uses_observed_peak_over_cash_hwm():
     assert state == (51385.84, 51985.84)
 
 
+def test_current_equity_new_high_immediately_ratchets_floor():
+    executor = _executor()
+    now = datetime.utcnow()
+    executor._read_intraday_apex_equity = lambda *args: (52500.0, 52000.0, now)
+    state, reason = executor._intraday_apex_entry_state(_strategy(), now)
+    assert reason is None
+    assert state == (52500.0, 52500.0)
+
+
 @pytest.mark.parametrize("snapshot", [None, (49735.84, 51985.84, datetime(2026, 9, 22))])
 def test_missing_or_stale_equity_blocks_entry(snapshot):
     executor = _executor()
@@ -72,6 +88,23 @@ def test_nonfinite_equity_cannot_pass_entry_floor():
     state, reason = executor._intraday_apex_entry_state(_strategy(), now)
     assert state is None
     assert reason == "intraday_apex_floor_unavailable"
+
+
+def test_implausible_peak_blocks_entry_without_market_flatten():
+    executor = _executor()
+    now = datetime.utcnow()
+    executor._read_intraday_apex_equity = lambda *args: (50000.0, 65000.0, now)
+    state, reason = executor._intraday_apex_entry_state(_strategy(), now)
+    assert state is None
+    assert reason == "intraday_apex_equity_implausible"
+
+
+def test_bad_snapshot_timestamp_blocks_only_this_entry():
+    executor = _executor()
+    executor._read_intraday_apex_equity = lambda *args: (50000.0, 52000.0, "bad")
+    state, reason = executor._intraday_apex_entry_state(_strategy(), datetime.utcnow())
+    assert state is None
+    assert reason == "intraday_apex_equity_unavailable"
 
 
 def test_intraday_snapshot_read_requires_lifetime_peak_and_current_equity():
@@ -104,6 +137,32 @@ def test_intraday_snapshot_read_requires_lifetime_peak_and_current_equity():
     assert "nt_account_snapshots_all" in observed["sql"]
     assert "MAX(history.net_liquidation)" in observed["sql"]
     assert observed["params"] == {"acct": ACCOUNT, "since": CREATED}
+
+
+def test_intraday_equity_read_observes_new_snapshot_without_healthy_cache():
+    executor = _executor()
+    now = datetime.now(timezone.utc)
+    rows = iter([
+        SimpleNamespace(net_liquidation=50385.84, peak_equity=51985.84,
+                        observed_at=now, received_at=now),
+        SimpleNamespace(net_liquidation=49735.84, peak_equity=51985.84,
+                        observed_at=now, received_at=now),
+    ])
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(fetchone=lambda: next(rows))
+
+    class Context:
+        def __enter__(self):
+            return DB()
+
+        def __exit__(self, *_):
+            return False
+
+    with patch("src.live.executor.get_db", return_value=Context()):
+        assert executor._read_intraday_apex_equity(ACCOUNT, CREATED)[0] == 50385.84
+        assert executor._read_intraday_apex_equity(ACCOUNT, CREATED)[0] == 49735.84
 
 
 def test_intraday_snapshot_read_fails_closed_without_peak():

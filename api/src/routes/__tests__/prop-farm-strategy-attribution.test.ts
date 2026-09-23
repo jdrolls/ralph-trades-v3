@@ -229,7 +229,7 @@ describe('Apex intraday balance snapshots', () => {
   test('persists cash as current_balance and historical NT equity peak as HWM', async () => {
     const observedAt = new Date().toISOString();
     responses = [
-      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', created_at: '2026-01-01T00:00:00Z' }],
+      [{ account_name: 'APEX55', firm: ' Apex ', status: ' EVAL ', apex_trail_type: ' INTRADAY ', account_size: 50000, created_at: '2026-01-01T00:00:00Z' }],
       [{ cash_value: '49532.30', net_liquidation: '49735.84', observed_at: observedAt }],
       [{ historical_net_liquidation_peak: '51985.84' }],
       [{ id: 55, firm: 'Apex', account_size: 50000, current_balance: '49532.30', high_water_mark: '51985.84' }],
@@ -247,7 +247,7 @@ describe('Apex intraday balance snapshots', () => {
 
   test('refuses a null latest equity sample without writing balance or HWM', async () => {
     responses = [
-      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday' }],
+      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000 }],
       [{ cash_value: '49532.30', net_liquidation: null, observed_at: new Date().toISOString() }],
     ];
     const response = await router.request('/api/prop-farm/accounts/55/balance', {
@@ -259,7 +259,7 @@ describe('Apex intraday balance snapshots', () => {
 
   test('refuses a null latest cash sample without writing balance or HWM', async () => {
     responses = [
-      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday' }],
+      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000 }],
       [{ cash_value: null, net_liquidation: '49735.84', observed_at: new Date().toISOString() }],
     ];
     const response = await router.request('/api/prop-farm/accounts/55/balance', {
@@ -271,7 +271,7 @@ describe('Apex intraday balance snapshots', () => {
 
   test('manual intraday cash override cannot manufacture an equity HWM', async () => {
     responses = [
-      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],
+      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],
       [{ historical_net_liquidation_peak: '52000' }],
       [{ id: 55, current_balance: '53000', high_water_mark: '52000' }],
     ];
@@ -282,8 +282,21 @@ describe('Apex intraday balance snapshots', () => {
     expect(queryValues[2]).toEqual(['53000', 52000, 55]);
   });
 
+  test('refuses an implausible equity peak before writing an eval HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],
+      [{ cash_value: '49532.30', net_liquidation: '49735.84', observed_at: new Date().toISOString() }],
+      [{ historical_net_liquidation_peak: '65000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(3);
+  });
+
   test('rejects non-finite manual Apex intraday balance before any write', async () => {
-    responses = [[{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }]];
+    responses = [[{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }]];
     const response = await router.request('/api/prop-farm/accounts/55/balance', {
       method: 'PATCH', headers: auth, body: { current_balance: 'NaN' },
     });

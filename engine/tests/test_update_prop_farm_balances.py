@@ -260,8 +260,9 @@ def test_apex_intraday_uses_historical_equity_peak_and_current_equity(upfb, monk
     # ($49,532.30) remains the persisted current balance.
     row = {
         "firm": "Apex",
-        "status": "eval",
-        "apex_trail_type": "intraday",
+        "status": " Eval ",
+        "apex_trail_type": " Intraday ",
+        "account_size": 50000,
         "snap_net_liquidation": Decimal("49735.84"),
         "historical_net_liquidation_peak": Decimal("51985.84"),
     }
@@ -279,6 +280,7 @@ def test_apex_intraday_uses_historical_equity_peak_and_current_equity(upfb, monk
 def test_apex_intraday_missing_equity_evidence_defers_breach(upfb, missing):
     row = {
         "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
+        "account_size": 50000,
         "snap_net_liquidation": Decimal("47000"),
         "historical_net_liquidation_peak": Decimal("52000"),
     }
@@ -300,6 +302,7 @@ def test_apex_eod_keeps_cash_as_high_water_mark(upfb):
 def test_apex_intraday_hwm_preserves_persisted_peak_if_archive_is_incomplete(upfb):
     row = {
         "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
+        "account_size": 50000,
         "snap_net_liquidation": Decimal("51000"),
         "historical_net_liquidation_peak": Decimal("51985.84"),
         "high_water_mark": Decimal("52500"),
@@ -307,6 +310,16 @@ def test_apex_intraday_hwm_preserves_persisted_peak_if_archive_is_incomplete(upf
     assert upfb.balance_and_hwm_for_snapshot(row, Decimal("50000")) == (
         Decimal("51000"), Decimal("52500"),
     )
+
+
+def test_apex_intraday_implausible_history_cannot_mark_account_blown(upfb):
+    row = {
+        "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
+        "account_size": 50000,
+        "snap_net_liquidation": Decimal("50000"),
+        "historical_net_liquidation_peak": Decimal("65000"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("50000")) == (None, None)
 
 
 def test_apex_intraday_pa_does_not_use_eval_only_equity_trail(upfb):

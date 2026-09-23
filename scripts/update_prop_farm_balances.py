@@ -368,12 +368,21 @@ def balance_and_hwm_for_snapshot(
     equity = row.get("snap_net_liquidation")
     peak = row.get("historical_net_liquidation_peak")
     stored_hwm = row.get("high_water_mark")
-    if equity is None or peak is None:
+    size = row.get("account_size")
+    if equity is None or peak is None or size is None:
         return None, None
     equity_value = to_decimal(equity)
-    candidates = [to_decimal(peak), equity_value]
+    peak_value = to_decimal(peak)
+    size_value = to_decimal(size)
+    candidates = [peak_value, equity_value]
     if stored_hwm is not None:
         candidates.append(to_decimal(stored_hwm))
+    if not size_value.is_finite() or size_value <= 0:
+        return None, None
+    low = size_value - SANITY_FLOOR_DELTA
+    high = size_value + SANITY_CEILING_DELTA
+    if any(not value.is_finite() or value < low or value > high for value in candidates):
+        return None, None
     return equity_value, max(candidates)
 
 
@@ -795,7 +804,17 @@ def main() -> int:
                                 args.no_telegram,
                             )
                             continue
-                        assert breach_balance is not None and new_high_water_mark is not None
+                        if breach_balance is None or new_high_water_mark is None:
+                            skipped += 1
+                            logger.error(
+                                "[SKIP-IMPLAUSIBLE-EQUITY] #%s %s (Apex intraday eval): equity or peak outside account sanity bounds; refusing balance update and blow",
+                                account_id, account_name,
+                            )
+                            send_telegram(
+                                f"🚨 Prop balance: skipping Apex intraday eval {account_name} — equity or peak outside account sanity bounds",
+                                args.no_telegram,
+                            )
+                            continue
 
                     # #839 (H5): if firm/size doesn't map to a trailing-DD floor,
                     # this account is EXEMPT from auto-blow. Alarm LOUD rather than
