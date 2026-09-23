@@ -257,6 +257,18 @@ describe('Apex intraday balance snapshots', () => {
     expect(queries).toHaveLength(2);
   });
 
+  test('refuses a null latest cash sample without writing balance or HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'Apex', apex_trail_type: 'intraday' }],
+      [{ cash_value: null, net_liquidation: '49735.84', observed_at: new Date().toISOString() }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(2);
+  });
+
   test('manual intraday cash override cannot manufacture an equity HWM', async () => {
     responses = [
       [{ account_name: 'APEX55', firm: 'Apex', apex_trail_type: 'intraday', created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -118,3 +119,67 @@ def test_intraday_snapshot_read_fails_closed_without_peak():
 
     with patch("src.live.executor.get_db", return_value=Context()):
         assert executor._read_intraday_apex_equity(ACCOUNT, CREATED) is None
+
+
+def test_deferred_dispatch_rechecks_intraday_floor_before_broker_order():
+    executor = _executor()
+    strategy = _strategy()
+    strategy.has_real_prop_account = True
+    strategy.follower_accounts = [ACCOUNT]
+    strategy.real_firm = "apex"
+    strategy.real_apex_trail_type = "intraday"
+    calls = []
+    executor._intraday_apex_entry_state = lambda *_args: (
+        calls.append("floor_checked") or (None, "intraday_apex_floor_breached")
+    )
+    asyncio.run(executor._send_order_now(strategy, {"action": "SELL"}, mode="next_bar_open"))
+    assert calls == ["floor_checked"]
+
+
+def test_open_source_is_flattened_when_follower_equity_crosses_floor():
+    executor = _executor()
+    strategy = _strategy()
+    strategy.current_position = -2
+    strategy.has_real_prop_account = True
+    strategy.follower_accounts = [ACCOUNT]
+    strategy.real_firm = "apex"
+    strategy.real_apex_trail_type = "intraday"
+    strategy.live_instrument_id = "SI DEC26"
+    strategy.instrument_id = "SI"
+    strategy._last_entry_bar_time = datetime.utcnow()
+    executor.strategies = [strategy]
+    executor._flatten_pending = set()
+    executor.broker = "crosstrade"
+    executor._intraday_apex_entry_state = lambda *_args: (
+        None, "intraday_apex_floor_breached"
+    )
+    executor._flatten_with_verify = AsyncMock(return_value=True)
+    executor.md_feed = SimpleNamespace(get_bars=Mock(return_value=SimpleNamespace(empty=True)))
+    executor._close_position = Mock(return_value=True)
+
+    asyncio.run(executor._flatten_intraday_apex_breaches())
+
+    executor._flatten_with_verify.assert_awaited_once_with(strategy, "SI DEC26")
+    executor._close_position.assert_called_once()
+    assert strategy._last_entry_bar_time is None
+    assert executor._flatten_pending == set()
+
+
+def test_missing_equity_does_not_force_flatten_open_source():
+    executor = _executor()
+    strategy = _strategy()
+    strategy.current_position = -2
+    strategy.has_real_prop_account = True
+    strategy.follower_accounts = [ACCOUNT]
+    strategy.real_firm = "apex"
+    strategy.real_apex_trail_type = "intraday"
+    executor.strategies = [strategy]
+    executor._flatten_pending = set()
+    executor._intraday_apex_entry_state = lambda *_args: (
+        None, "intraday_apex_equity_unavailable"
+    )
+    executor._flatten_with_verify = AsyncMock()
+
+    asyncio.run(executor._flatten_intraday_apex_breaches())
+
+    executor._flatten_with_verify.assert_not_awaited()

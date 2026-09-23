@@ -364,6 +364,9 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
     }
     newBalance = snap.cash_value;
     snapshotNetLiquidation = snap.net_liquidation ?? null;
+    if (isApexIntraday && (snap.cash_value === null || snap.cash_value === undefined)) {
+      return c.json({ error: 'Latest NT cash_value is unavailable; Apex intraday balance was not changed' }, 409);
+    }
     if (isApexIntraday && (snap.net_liquidation === null || snap.net_liquidation === undefined)) {
       return c.json({ error: 'Latest NT net_liquidation is unavailable; Apex intraday high-water mark was not changed' }, 409);
     }

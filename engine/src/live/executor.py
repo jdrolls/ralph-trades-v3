@@ -3165,6 +3165,61 @@ class StrategyExecutor:
             return None, "intraday_apex_floor_breached"
         return (current_equity, peak), None
 
+    async def _flatten_intraday_apex_breaches(self) -> None:
+        """Flatten an open source position when its Apex follower crosses the trail."""
+        for strategy in list(self.strategies):
+            if strategy.current_position == 0 or strategy.id in self._flatten_pending:
+                continue
+            if not (
+                _derive_has_real_account(
+                    strategy.has_real_prop_account, strategy.follower_accounts
+                )
+                and strategy.real_firm == "apex"
+                and strategy.real_apex_trail_type == "intraday"
+            ):
+                continue
+            _equity, reason = self._intraday_apex_entry_state(
+                strategy, datetime.utcnow()
+            )
+            # Missing telemetry blocks new entries, but cannot justify a
+            # market order to close an open position. Flatten only a measured
+            # breach; the existing bracket and session sweep remain in force.
+            if reason != "intraday_apex_floor_breached":
+                continue
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            log.critical(
+                "intraday_apex_open_position_breach: strategy_id=%d account=%s instrument=%s — flattening source",
+                strategy.id, strategy.real_account_name, instrument,
+            )
+            self._flatten_pending.add(strategy.id)
+            try:
+                if self.broker == "crosstrade":
+                    flattened = await self._flatten_with_verify(strategy, instrument)
+                else:
+                    await self.trader.flatten_position(
+                        strategy.tradovate_account_id, strategy.contract_id
+                    )
+                    flattened = True
+                if flattened:
+                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                        strategy._last_entry_bar_time = None
+                else:
+                    log.error(
+                        "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                        strategy.id, instrument,
+                    )
+                    self._quarantine_orphan(strategy, instrument)
+                    await self._notify_flatten_failure(strategy, instrument)
+            except Exception as exc:
+                log.error(
+                    "intraday_apex_flatten_error: strategy_id=%d error=%s",
+                    strategy.id, str(exc),
+                )
+            finally:
+                self._flatten_pending.discard(strategy.id)
+
     def _read_follower_accounts_from_db(self, ids: list[int]) -> dict[int, list[str]]:
         """Read current follower account names for loaded live strategies."""
         from sqlalchemy import text
@@ -5446,6 +5501,25 @@ class StrategyExecutor:
         the entry-bar is the bar AFTER the signal bar, so the overlap concept
         is undefined for that mode — the log block is gated off.
         """
+        # A deferred next-bar entry bypasses the signal-loop risk check that
+        # registered it. Recheck the real Apex intraday floor at the broker
+        # dispatch chokepoint so a newly crossed floor cannot leak an order.
+        if (
+            _derive_has_real_account(
+                strategy.has_real_prop_account, strategy.follower_accounts
+            )
+            and strategy.real_firm == "apex"
+            and strategy.real_apex_trail_type == "intraday"
+        ):
+            _equity, _block = self._intraday_apex_entry_state(
+                strategy, datetime.utcnow()
+            )
+            if _block:
+                log.error(
+                    "intraday_apex_dispatch_blocked: strategy_id=%d account=%s mode=%s reason=%s",
+                    strategy.id, strategy.real_account_name, mode, _block,
+                )
+                return
         # CME maintenance-halt suppression (#644, EPIC #595 P3-D) — session-INDEPENDENT
         # entry gate at the single broker-dispatch chokepoint. SessionConfig.can_enter()
         # already suppresses windowed sessions, but this is the only entry path that ALSO
@@ -17012,6 +17086,12 @@ class StrategyExecutor:
                             )
                         finally:
                             self._flatten_pending.discard(_s.id)
+
+                # #1999: the Apex follower's intraday equity peak can rise and
+                # fall while a source position is open. Close the source as soon
+                # as a fresh broker snapshot proves the follower hit its floor,
+                # before the next signal or deferred entry can be evaluated.
+                await self._flatten_intraday_apex_breaches()
 
                 # Heartbeat-safety per-trade TIME-EXIT. A heartbeat seat opens one
                 # deterministic clock-driven position per day (see
