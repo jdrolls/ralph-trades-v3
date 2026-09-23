@@ -117,7 +117,7 @@ def test_bucket_frozensets_are_pairwise_disjoint():
     assert f & n == frozenset()
 
 
-def test_category_roster_contract_lists_current_18_categories():
+def test_category_roster_contract_lists_current_20_categories():
     assert M.CATEGORY_ROSTER == (
         "A_MATCH",
         "B_COPY_TRADE_VARIANCE",
@@ -132,8 +132,10 @@ def test_category_roster_contract_lists_current_18_categories():
         "F_BUG_EXTRA_TRADES",
         "G_DATA_QUALITY",
         "G_DATA_QUALITY_DEGRADED",
+        "G_EXECUTION_OUTCOME_DEGRADED",
         "H_PARAMETER_RACE",
         "I_SUPPRESSION_DIVERGENCE",
+        "J_SEAT_NO_LIVE_ACCOUNT",
         "LIVE_NO_BT",
         "UNKNOWN",
         "ERROR",
