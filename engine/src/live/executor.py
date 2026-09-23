@@ -1901,6 +1901,10 @@ class StrategyExecutor:
         # Cleared per-tick by _process_pending_next_bar_entries when either
         # the next bar prints or the timeout elapses.
         self._pending_next_bar_entries: dict[int, dict] = {}
+        # Bounded INFO telemetry for entry gates. Keyed by strategy and aligned
+        # base-timeframe bucket so audit replay can correlate a blocked signal
+        # without turning a hot-loop gate into a log flood.
+        self._entry_gate_blocked_buckets: dict[tuple[int, str], int] = {}
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
@@ -4294,6 +4298,29 @@ class StrategyExecutor:
 
         return None
 
+    def _log_entry_gate_blocked(self, strategy: LiveStrategy, reason: str) -> None:
+        """Emit bounded evidence when an early entry gate blocks evaluation.
+
+        This is telemetry only. A bucket is aligned to the strategy's base
+        timeframe and keyed by strategy/reason, so repeated ticks cannot flood
+        the journal while each signal-close bucket remains observable.
+        """
+        base_tf = str(strategy.parameters.get("base_timeframe", "1m"))
+        bucket_seconds = int(_TF_MINUTES.get(base_tf, 1)) * 60
+        bucket = int(datetime.now(timezone.utc).timestamp()) // max(bucket_seconds, 60)
+        key = (int(strategy.id), reason)
+        buckets = getattr(self, "_entry_gate_blocked_buckets", None)
+        if buckets is None:
+            buckets = self._entry_gate_blocked_buckets = {}
+        if buckets.get(key) == bucket:
+            return
+        buckets[key] = bucket
+        log.info(
+            "entry_gate_blocked: strategy_id=%d reason=%s",
+            strategy.id,
+            reason,
+        )
+
     async def generate_signal(self, strategy: LiveStrategy) -> Optional[dict]:
         """Generate a trading signal for a strategy.
 
@@ -4362,6 +4389,7 @@ class StrategyExecutor:
                     strategy.warmup_entry_price = 0.0
 
             if strategy.warmup_position != 0:
+                self._log_entry_gate_blocked(strategy, "warmup_position")
                 return None  # Still in simulated position, suppress signals
 
         module = self._get_strategy_module(strategy.strategy_type_id)
@@ -17081,6 +17109,7 @@ class StrategyExecutor:
                     if strategy.orphan_quarantined_at is not None:
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = "orphan_quarantined"
+                        self._log_entry_gate_blocked(strategy, "orphan_quarantined")
                         continue
 
                     # #387: worst-case single-trade loss = sl_ticks x tick_value
@@ -17257,15 +17286,17 @@ class StrategyExecutor:
                     # divergent across N consecutive dedup-surviving alerts with no resolve, so
                     # stop opening NEW positions. Exits, reconcile and flatten are unaffected;
                     # the halt clears itself the moment the divergence resolves.
-                    _halt_reason = (
-                        self._copy_leg_halted.get(strategy.id)
-                        or self._copy_episode_entry_block_reason(
-                            strategy,
-                            self._copy_episode_canonical_contract(strategy),
-                        )
+                    _legacy_halt = self._copy_leg_halted.get(strategy.id)
+                    _halt_reason = _legacy_halt or self._copy_episode_entry_block_reason(
+                        strategy,
+                        self._copy_episode_canonical_contract(strategy),
                     )
                     if _halt_reason:
                         _dbg_copy_leg_halt_blocked += 1
+                        # Keep the marker's reason a stable parser contract;
+                        # detailed halt context remains in the existing logs.
+                        _gate_reason = "copy_leg_halted" if _legacy_halt else _halt_reason
+                        self._log_entry_gate_blocked(strategy, _gate_reason)
                         continue
 
                     # #511: LIVE-ONLY pre-entry gates — trade cooldown, max-entries-per-day,

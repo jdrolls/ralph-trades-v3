@@ -1106,7 +1106,22 @@ def load_live_data(db, target_date):
                    '(\\..*|[FGHJKMNQUVXZ][0-9]{1,2})$', '', 'i'
                )) AS instrument_base,
                lo.avg_fill_price,
-               lo.decision_fingerprint
+               lo.decision_fingerprint,
+               -- A rejected retry that later fills is not a terminal rejection.
+               -- Search siblings across day boundaries; the index on
+               -- (live_strategy_id, decision_fingerprint) scopes this probe.
+               CASE WHEN LOWER(BTRIM(lo.status)) IN ('reject', 'rejected')
+                         AND lo.decision_fingerprint IS NOT NULL
+                         AND NOT EXISTS (
+                             SELECT 1 FROM live_orders sibling
+                             WHERE sibling.live_strategy_id = lo.live_strategy_id
+                               AND sibling.decision_fingerprint = lo.decision_fingerprint
+                               AND (
+                                   COALESCE(LOWER(BTRIM(sibling.status)), '') NOT IN ('reject', 'rejected')
+                                   OR (sibling.created_at, sibling.id) > (lo.created_at, lo.id)
+                               )
+                         )
+                    THEN TRUE ELSE FALSE END AS terminal_rejection
         FROM live_orders lo
         LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
         LEFT JOIN winners w ON ls.winner_id = w.id
@@ -2798,6 +2813,11 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # executing_signal, which both echo the same signal dict and so can
         # never disagree (a vacuous self-comparison; #694 cross-vendor catch).
         "signal_emit_events_by_strategy": defaultdict(list),
+        # Entry gates run before signal_emit. Keep exact strategy/bar receipts
+        # so a backtest-only signal can be attributed without a daily count
+        # masking a different missed signal (#2004).
+        "signal_emit_bar_events_by_strategy": defaultdict(set),
+        "entry_gate_block_markers_by_strategy": defaultdict(list),
         # Issue #581 — per-strategy risk-gate SOFT-BLOCK capture. The
         # unloaded-balance gate (risk.py `max_drawdown_real_balance_unloaded`)
         # refuses entries WITHOUT disabling the seat. When it covers the session
@@ -3159,6 +3179,31 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                             patterns["signal_emit_events_by_strategy"][sid].append(
                                 (ts, am.group(1))
                             )
+                    bm = re.search(r"bar_time=(\d{4}-\d{2}-\d{2}T?\s?\d{2}:\d{2}:\d{2})", line)
+                    if bm and am:
+                        try:
+                            bar_ts = _ts_naive(bm.group(1)).to_pydatetime()
+                            patterns["signal_emit_bar_events_by_strategy"][sid].add(
+                                (bar_ts, am.group(1))
+                            )
+                        except (TypeError, ValueError):
+                            pass
+            elif "entry_gate_blocked:" in line:
+                sid_match = re.search(r"strategy_id=(\d+)", line)
+                reason_match = re.search(r"reason=([a-z_]+)", line)
+                tm = _LOG_TIMESTAMP_RE.match(line)
+                if sid_match and reason_match and tm:
+                    try:
+                        ts = datetime.strptime(
+                            f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S"
+                        )
+                    except ValueError:
+                        pass
+                    else:
+                        reason = reason_match.group(1)
+                        patterns["entry_gate_block_markers_by_strategy"][
+                            int(sid_match.group(1))
+                        ].append((ts, reason))
             # Issue #312 — per-strategy suppression-marker counts. Each gate
             # below intercepts a signal-shaped event between emission and
             # execution. When emitted > executed for a strategy, the gate
@@ -3251,6 +3296,95 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     patterns["_risk_reasons_aggregate"] = dict(risk_reasons)
 
     return patterns
+
+
+def merge_persisted_order_rejections(log_info: dict, orders) -> dict:
+    """Merge persisted rejected ``live_orders`` into broker rejection evidence.
+
+    The executor journal and ``live_orders`` are two receipts for the same
+    rejection. Only a terminal fingerprint receipt can be credited: a rejected
+    attempt followed by a retry must not explain another signal's missing
+    execution. Use the per-strategy maximum instead of adding the journal and
+    persisted counts for the same terminal rejection.
+    This evidence only feeds emitted-gap broker attribution; expected-gap
+    calculations remain counterfactual and are intentionally unchanged.
+    """
+    if log_info is None:
+        return log_info
+
+    persisted_counts = defaultdict(int)
+    persisted_reasons = defaultdict(list)
+    for order in orders or []:
+        if len(order) <= 10 or not order[10]:
+            continue
+        status = str(order[1] or "").strip().lower()
+        if status not in {"reject", "rejected"}:
+            continue
+        try:
+            sid = int(order[0])
+        except (TypeError, ValueError):
+            continue
+        persisted_counts[sid] += 1
+        reason = str(order[2] or "").strip()
+        if reason and reason not in persisted_reasons[sid]:
+            persisted_reasons[sid].append(reason[:200])
+
+    journal_counts = log_info.setdefault("order_rejected_by_strategy", defaultdict(int))
+    journal_reasons = log_info.setdefault(
+        "order_rejected_reasons_by_strategy", defaultdict(list)
+    )
+    for sid, persisted_count in persisted_counts.items():
+        journal_count = int(journal_counts.get(sid, 0) or 0)
+        journal_counts[sid] = max(journal_count, persisted_count)
+        existing = journal_reasons.setdefault(sid, [])
+        for reason in persisted_reasons[sid]:
+            if reason not in existing:
+                existing.append(reason)
+    return log_info
+
+
+ENTRY_GATE_EXPLAINABLE_REASONS = frozenset({
+    "orphan_quarantined", "warmup_position", "copy_episode_route_halted",
+    "copy_episode_episode_pending", "copy_leg_halted",
+})
+
+
+def _entry_gate_expected_misses(
+    entries, emitted_bar_events, markers, base_tf: str,
+) -> Counter:
+    """Count only backtest bars blocked by a same-seat live entry gate.
+
+    The executor emits the marker once per base bucket while the gate is
+    active. A marker shortly after that bucket's close proves the entry gate
+    was active when the signal became actionable. Match the exact backtest
+    bar against emitted bars first; a broker rejection or direction mismatch
+    belongs to the emitted gap and must never receive expected-gap credit here.
+    """
+    misses = Counter()
+    if not entries or not markers:
+        return misses
+    bucket = timedelta(minutes=TF_MINUTES.get(base_tf, 1))
+    grace = min(timedelta(minutes=2), bucket)
+    emitted_labels = {
+        _ts_naive(bar_time).to_pydatetime()
+        for bar_time, _action in emitted_bar_events
+    }
+    for entry in entries:
+        try:
+            label = _ts_naive(entry["time"]).to_pydatetime()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if label in emitted_labels:
+            continue
+        close = label + bucket
+        covering = [
+            (marker_ts, reason) for marker_ts, reason in markers
+            if reason in ENTRY_GATE_EXPLAINABLE_REASONS
+            and close <= marker_ts < close + grace
+        ]
+        if covering:
+            misses[min(covering)[1]] += 1
+    return misses
 
 
 def _ceil_ratio_count(total: int, ratio: float) -> int:
@@ -6716,6 +6850,43 @@ def compute_signal_parity(
         position_cap_applied = min(position_cap_declines, expected_after_marker_evidence)
         expected_but_not_emitted = expected_after_marker_evidence - position_cap_applied
 
+        # #2004 — pre-emission safety gates are not downstream suppression
+        # markers. Credit only exact backtest bars with a same-seat gate marker
+        # shortly after their actionable close, and only when every emitted
+        # signal's bar identity parsed successfully. Existing EXPECTED-MISS
+        # deductions may overlap this evidence; leave those mixed cases loud
+        # rather than double-subtracting an unrelated unexplained miss.
+        emitted_bar_events = (
+            log_info.get("signal_emit_bar_events_by_strategy", {}).get(sid, set())
+            if log_info else set()
+        )
+        entry_gate_markers = (
+            log_info.get("entry_gate_block_markers_by_strategy", {}).get(sid, [])
+            if log_info else []
+        )
+        entry_gate_applied = Counter()
+        has_loud_config_gate = any(
+            int(gate_counts.get(sid, {}).get(name, 0)) > 0
+            for name in FIRM_FLOOR_LOUD_CONFIG_GATES
+        )
+        if (
+            expected_but_not_emitted > 0
+            and len(emitted_bar_events) == emitted
+            and not (late_bucket_skips or stale_move_rejects or position_cap_applied)
+            and not has_loud_config_gate
+        ):
+            candidates = _entry_gate_expected_misses(
+                (bt_entry_map or {}).get(sid), emitted_bar_events,
+                entry_gate_markers, _base_timeframe_of_strategy(s),
+            )
+            remaining = expected_but_not_emitted
+            for reason, count in sorted(candidates.items()):
+                applied = min(count, remaining)
+                if applied:
+                    entry_gate_applied[reason] = applied
+                    remaining -= applied
+            expected_but_not_emitted = remaining
+
         gates_raw = gate_counts.get(sid, {}) if gate_counts else {}
         gates = {k: int(v) for k, v in gates_raw.items() if int(v) > 0}
 
@@ -6875,6 +7046,7 @@ def compute_signal_parity(
             # position_cap_applied = reported).
             "position_cap_declines": position_cap_declines,
             "position_cap_applied": position_cap_applied,
+            "entry_gate_expected_misses": dict(entry_gate_applied),
             "broker_rejections": broker_rejections,
             "broker_rejection_reasons": broker_rejection_reasons,
             "emitted_gap_broker_rejected": emitted_gap_broker_rejected,
@@ -6952,6 +7124,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         # #837: same visibility guarantee for a row fully explained by a
         # stale-signal move-reject EXPECTED-MISS subtraction.
         or r.get("stale_move_rejects", 0) > 0
+        or r.get("entry_gate_expected_misses")
         or r.get("broker_rejections", 0) > 0
         # #1503: a row whose emit gap was fully attributed to an UNKNOWN-outcome
         # order must stay visible too, else the attribution is un-auditable.
@@ -7029,6 +7202,23 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 f"→{r['expected_but_not_emitted']}; "
                 f"{r.get('position_cap_declines', 0)} position-cap decline(s) observed)"
                 for r in sorted(poscap_rows, key=lambda x: x["strategy_id"])
+            )
+        )
+
+    entry_gate_rows = [
+        r for r in non_bench if r.get("entry_gate_expected_misses")
+    ]
+    if entry_gate_rows:
+        lines.append(
+            "  ℹ #2004 pre-emission entry gates: "
+            + "; ".join(
+                f"id={r['strategy_id']}("
+                + ", ".join(
+                    f"{reason}={count}"
+                    for reason, count in sorted(r["entry_gate_expected_misses"].items())
+                )
+                + f"; residual expected gap={r['expected_but_not_emitted']})"
+                for r in sorted(entry_gate_rows, key=lambda row: row["strategy_id"])
             )
         )
 
@@ -8325,6 +8515,10 @@ def main() -> int:
     # filter engages. Without it, signals emitted 21:00-23:59 MT (UTC-stamped
     # NEXT day) are silently missed by the legacy date-substring grep.
     log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
+    # Persisted operator-reconciled rejections may have no matching journal
+    # line. Merge them as broker evidence, deduplicating by strategy against
+    # the journal count; expected-gap arithmetic is deliberately unaffected.
+    merge_persisted_order_rejections(log_info, orders)
 
     # #1195: a max-drawdown disable can predate this audit day's journal while
     # remaining latched in RiskManager across a strategy hot reload. Hydrate the
