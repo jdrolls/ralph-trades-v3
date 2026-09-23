@@ -5794,6 +5794,76 @@ def build_copy_trade_parity_records(
                     )
                 group["kind"] = "F_COPY_TRADE_PNL_DIVERGENCE"
             records.append(group)
+            if (
+                group.get("kind") == "G_DATA_QUALITY_DEGRADED"
+                and group.get("degraded_cause") == "mirror_entry_execution_missing"
+                and group.get("verified_complete_position_count", 0) > 0
+                and group.get("verified_complete_gross_diff", 0.0) > pnl_tolerance
+            ):
+                # Keep the telemetry gap as its own G record, and report the
+                # fully attested siblings separately as benign-but-visible B
+                # variance context. Never mix the missing-entry position's
+                # unverified mirror P&L into this record.
+                variance_record = dict(group)
+                complete_positions = []
+                for position in verified_positions:
+                    source_value = float(
+                        position.get("source_fill_pnl")
+                        if position.get("source_fill_pnl") is not None
+                        else position.get("source_pnl") or 0.0
+                    )
+                    mirror_value = float(position.get("mirror_pnl") or 0.0)
+                    complete_positions.append({
+                        **position,
+                        "source_pnl": source_value,
+                        "diff": source_value - mirror_value,
+                        "source_vs_mirror_slippage": (
+                            float(position["source_fill_pnl"]) - mirror_value
+                            if position.get("source_fill_pnl") is not None else None
+                        ),
+                        "copy_slippage_pnl": (
+                            float(position["source_fill_pnl"]) - mirror_value
+                            if position.get("source_fill_pnl") is not None else None
+                        ),
+                    })
+                verified_source_fill_values = [
+                    float(p["source_fill_pnl"])
+                    for p in complete_positions
+                    if p.get("source_fill_pnl") is not None
+                ]
+                has_complete_source_fills = len(verified_source_fill_values) == len(complete_positions)
+                variance_record.update({
+                    "kind": "B_COPY_TRADE_VARIANCE",
+                    "degraded_cause": None,
+                    "degraded_reason": None,
+                    "positions": complete_positions,
+                    "source_pnl": group["verified_complete_source_pnl"],
+                    "source_fill_pnl": (
+                        sum(verified_source_fill_values) if has_complete_source_fills else None
+                    ),
+                    "mirror_pnl": group["verified_complete_mirror_pnl"],
+                    "diff": group["verified_complete_diff"],
+                    "gross_diff": group["verified_complete_gross_diff"],
+                    "source_vs_mirror_slippage": (
+                        group["verified_complete_source_pnl"]
+                        - group["verified_complete_mirror_pnl"]
+                        if has_complete_source_fills else None
+                    ),
+                    "copy_slippage_pnl": (
+                        group["verified_complete_source_pnl"]
+                        - group["verified_complete_mirror_pnl"]
+                        if has_complete_source_fills else None
+                    ),
+                    "unmirrored_position_ids": [],
+                    "telemetry_incomplete_position_ids": [],
+                    "entry_suspect_count": sum(
+                        1 for p in complete_positions if p.get("entry_suspect")
+                    ),
+                    "mirror_rejection_count": sum(
+                        len(p.get("mirror_rejections") or []) for p in complete_positions
+                    ),
+                })
+                records.append(variance_record)
         elif has_variance:
             group["kind"] = "B_COPY_TRADE_VARIANCE"
             records.append(group)

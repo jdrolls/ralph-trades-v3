@@ -1202,7 +1202,7 @@ def test_telemetry_gap_keeps_complete_sibling_variance_visible(capsys):
     opened2 = _utc(2026, 9, 22, 15, 0)
     closed2 = _utc(2026, 9, 22, 15, 1)
     first = {**_position(20328, opened1, closed1, 50.0), "quantity": -1}
-    second = {**_position(20328, opened2, closed2, 50.0), "quantity": -1}
+    second = {**_position(20329, opened2, closed2, 50.0), "quantity": -1}
     orders, missing_entry_exit = _issue_1998_copied_evidence(opened1, closed1)
     source_fills = [
         _fill("Short", 62.0, opened1, account=SOURCE, classification="matched_order"),
@@ -1219,12 +1219,28 @@ def test_telemetry_gap_keeps_complete_sibling_variance_visible(capsys):
         [first, second], [missing_entry_exit, *complete_sibling_fills],
         source_fills, copied_filled_orders=orders,
     )
-    assert records[0]["kind"] == "G_DATA_QUALITY_DEGRADED"
-    assert records[0]["verified_complete_position_count"] == 1
-    assert abs(records[0]["verified_complete_diff"]) > audit.COPY_TRADE_PNL_TOLERANCE_DOLLARS
+    telemetry_record = next(record for record in records if record["kind"] == "G_DATA_QUALITY_DEGRADED")
+    variance_record = next(record for record in records if record["kind"] == "B_COPY_TRADE_VARIANCE")
+    assert telemetry_record["verified_complete_position_count"] == 1
+    assert telemetry_record["positions"][0]["position_id"] == first["position_id"]
+    assert len(variance_record["positions"]) == 1
+    assert variance_record["positions"][0]["position_id"] == second["position_id"]
+    assert round(variance_record["source_pnl"], 2) == -50.0
+    assert round(variance_record["source_fill_pnl"], 2) == -50.0
+    assert round(variance_record["mirror_pnl"], 2) == -140.0
+    assert round(variance_record["diff"], 2) == 90.0
+    assert round(variance_record["gross_diff"], 2) == 90.0
+    assert round(variance_record["positions"][0]["source_pnl"], 2) == -50.0
+    assert round(variance_record["positions"][0]["mirror_pnl"], 2) == -140.0
+    assert round(variance_record["positions"][0]["diff"], 2) == 90.0
+    assert round(variance_record["source_vs_mirror_slippage"], 2) == 90.0
+    assert round(variance_record["copy_slippage_pnl"], 2) == 90.0
+    assert abs(variance_record["diff"]) > audit.COPY_TRADE_PNL_TOLERANCE_DOLLARS
 
     audit.print_copy_trade_parity(records)
     out = capsys.readouterr().out
+    assert "[G_DATA_QUALITY_DEGRADED]" in out
+    assert "[B_COPY_TRADE_VARIANCE]" in out
     assert "complete_positions=1" in out
     assert "verified_gross_diff=$" in out
 
