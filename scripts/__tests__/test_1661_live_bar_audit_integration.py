@@ -42,6 +42,17 @@ def _live_rows(*, close_bump: float = 0.0, count: int = 3, instrument="NQ.v.0"):
     ]
 
 
+def _grain_live_rows(*, count: int = 290):
+    """ZS RTH bars: 09:30 through 14:19 ET (the 14:20 product close)."""
+    start = datetime(2026, 9, 1, 13, 30, tzinfo=UTC)
+    return [
+        ("ZS.v.0", "1m", start + timedelta(minutes=i), 100.0 + i,
+         101.0 + i, 99.0 + i, 100.5 + i, 10 + i,
+         start + timedelta(minutes=i, seconds=61), "executor-test")
+        for i in range(count)
+    ]
+
+
 class _Result:
     def __init__(self, rows): self.rows = rows
     def fetchall(self): return self.rows
@@ -108,6 +119,138 @@ def test_bare_winner_id_reads_the_exact_canonical_executor_feed_key(monkeypatch)
     assert metadata["instrument_id"] == "ZS"
     assert metadata["live_instrument_id"] == "ZS.v.0"
     assert metadata["live_attestation"]["status"] == "selected"
+
+
+def test_zs_rth_live_bars_are_attested_through_the_grain_close(monkeypatch):
+    """A complete 290-bar ZS session ends at 14:19 ET, one bar before 14:20 close."""
+    strategy = list(STRATEGY)
+    strategy[2] = "ZS"
+    strategy[9] = time(16, 0)
+    monkeypatch.setattr(
+        pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame())
+    )
+    start = datetime(2026, 9, 1, 13, 30, tzinfo=UTC)
+    db = _DB(_grain_live_rows())
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        db, tuple(strategy), TARGET, as_of_utc=start + timedelta(hours=6)
+    )
+
+    assert error is None
+    assert metadata["live_attestation"]["status"] == "selected"
+    assert metadata["live_attestation"]["capture_provenance"]["bar_count"] == 290
+    assert metadata["live_attestation"]["capture_provenance"]["last_bar_start_utc"] == str(
+        start + timedelta(minutes=289)
+    )
+    assert frame is not None and len(frame) == 290
+    _statement, query = db.calls[0]
+    assert query["session_start_utc"] == start
+    assert query["session_end_utc"] == start + timedelta(minutes=290)
+
+
+def test_zs_missing_rth_minute_remains_unattested(monkeypatch):
+    strategy = list(STRATEGY)
+    strategy[2] = "ZS"
+    strategy[9] = time(16, 0)
+    monkeypatch.setattr(
+        pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame())
+    )
+    rows = _grain_live_rows()
+    del rows[137]
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB(rows), tuple(strategy), TARGET,
+        as_of_utc=datetime(2026, 9, 1, 19, 30, tzinfo=UTC),
+    )
+
+    assert frame is None
+    assert error is not None
+    assert metadata["live_attestation"]["reason"] == "noncontiguous_1m_coverage"
+    assert metadata["live_bar_source_degraded"] is True
+
+
+def test_zs_missing_final_rth_minute_is_incomplete_not_complete(monkeypatch):
+    strategy = list(STRATEGY)
+    strategy[2] = "ZS"
+    strategy[9] = time(16, 0)
+    monkeypatch.setattr(
+        pma, "_load_cache_and_daily_frames", lambda *_: (pd.DataFrame(), pd.DataFrame())
+    )
+    rows = _grain_live_rows()
+    del rows[-1]  # 289 contiguous bars end at 14:18 ET; 14:19 is missing.
+    assert len(rows) == 289
+
+    frame, metadata, error = pma.prepare_audit_bar_source(
+        _DB(rows), tuple(strategy), TARGET,
+        as_of_utc=datetime(2026, 9, 1, 19, 30, tzinfo=UTC),
+    )
+
+    assert frame is None
+    assert error is not None
+    assert metadata["live_attestation"]["reason"] == "session_coverage_incomplete"
+    assert metadata["live_attestation"]["capture_provenance"]["bar_count"] == 0
+    assert metadata["live_bar_source_degraded"] is True
+
+
+def test_grain_multi_segment_audit_session_fails_closed():
+    from src.live.session import get_session_config
+
+    extended_rth = get_session_config(
+        time(9, 30), time(19, 0), instrument="ZS.v.0"
+    )
+    assert pma._session_bounds_utc(TARGET, extended_rth)[1] == pd.Timestamp(
+        datetime(2026, 9, 1, 18, 20, tzinfo=UTC)
+    )
+
+    for grain_session in (
+        get_session_config(
+            time(18, 0), time(17, 0), "Sun,Mon,Tue,Wed,Thu", instrument="ZS.v.0"
+        ),
+        get_session_config(time(9, 30), time(21, 0), instrument="ZS.v.0"),
+    ):
+        try:
+            pma._session_bounds_utc(TARGET, grain_session)
+        except ValueError as exc:
+            assert "multiple" in str(exc) or "closed market segments" in str(exc)
+        else:
+            raise AssertionError("multi-segment grain session was treated as contiguous")
+
+
+def test_grain_freshness_uses_regular_close_for_daily_cache_sources(monkeypatch):
+    complete = _frame(datetime(2026, 9, 1, 13, 30, tzinfo=UTC), 290)
+    stale = _frame(datetime(2026, 8, 31, 13, 30, tzinfo=UTC), 280)
+
+    assert pma._check_bar_freshness(complete, TARGET, "ZS.v.0") == ("OK", None)
+    stale_status, stale_reason = pma._check_bar_freshness(stale, TARGET, "ZS.v.0")
+    assert stale_status == "STALE"
+    assert "session close" in stale_reason
+
+    strategy = list(STRATEGY)
+    strategy[2] = "ZS.v.0"
+    monkeypatch.setattr(pma, "load_combined_data", lambda *_: complete)
+    assert pma._is_data_fresh_for_strategy(tuple(strategy), TARGET) == ("fresh", "ok")
+    monkeypatch.setattr(pma, "load_combined_data", lambda *_: stale)
+    status, reason = pma._is_data_fresh_for_strategy(tuple(strategy), TARGET)
+    assert status == "stale"
+    assert "session close" in reason
+
+
+def test_signal_session_receives_grain_instrument_for_executor_parity():
+    from src.live.session import get_session_config
+
+    grain = get_session_config(time(9, 30), time(16, 0), instrument="ZS.v.0")
+    signal_at_1413_et = datetime(2026, 9, 1, 18, 13, tzinfo=UTC)
+    signal_at_1414_et = datetime(2026, 9, 1, 18, 14, tzinfo=UTC)
+    assert pma._session_bounds_utc(TARGET, grain)[1] == pd.Timestamp(
+        datetime(2026, 9, 1, 18, 20, tzinfo=UTC)
+    )
+    # Signal timestamps are left-labelled bar starts; a 14:13 bar is known at
+    # 14:14 and remains entryable. A 14:14 bar is known at the 14:15 cutoff.
+    assert pma._signal_is_live_entryable(signal_at_1413_et, grain, "1m")
+    assert not pma._signal_is_live_entryable(signal_at_1414_et, grain, "1m")
+    # The executor's actual evaluation-time gate has the exact requested boundary.
+    assert grain.can_enter(datetime(2026, 9, 1, 14, 14))
+    assert not grain.can_enter(datetime(2026, 9, 1, 14, 15))
 
 
 def test_20260901_four_parquet_fresh_live_bars_fixture_selects_live_fallback(monkeypatch):
