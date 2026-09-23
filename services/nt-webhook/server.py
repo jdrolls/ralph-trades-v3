@@ -34,6 +34,8 @@ import os
 import socket
 import sys
 import threading
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -319,6 +321,36 @@ ON CONFLICT (execution_id) DO NOTHING
 RETURNING id
 """
 
+# issue #2001: old rows contain no native ExecutionId, so an exact physical
+# match across ID formats is ambiguous. The HTTP handler checks the opposite
+# format under the fill-identity advisory lock and returns 409 for operator
+# review; same-format native siblings remain unique by execution_id.
+LEGACY_FORMAT_PHYSICAL_MATCH_SQL = """
+SELECT 1 FROM nt_executions
+ WHERE execution_id NOT LIKE 'nt:%%'
+   AND account    = %s
+   AND instrument = %s
+   AND side       = %s
+   AND quantity   = %s
+   AND price      = %s::numeric
+   AND nt_time    = %s::timestamptz
+ LIMIT 1
+"""
+
+NATIVE_FORMAT_PHYSICAL_MATCH_SQL = """
+SELECT 1 FROM nt_executions
+ WHERE execution_id LIKE 'nt:%%'
+   AND account    = %s
+   AND instrument = %s
+   AND side       = %s
+   AND quantity   = %s
+   AND price      = %s::numeric
+   AND nt_time    = %s::timestamptz
+ LIMIT 1
+"""
+
+FILL_IDENTITY_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)"
+
 
 def fill_order_id(payload) -> str:
     """Normalized order_id for a /fills payload — "" when unresolvable.
@@ -329,14 +361,78 @@ def fill_order_id(payload) -> str:
     return str(payload.get("order_id") or "").strip()
 
 
+def _native_execution_id(payload):
+    """Validate the `nt:{account-length}:{account}:{execution-id}` namespace."""
+    execution_id = str(payload.get("execution_id") or "")
+    if not execution_id.startswith("nt:"):
+        return False
+    try:
+        length_text, remainder = execution_id[3:].split(":", 1)
+        if not length_text.isdigit():
+            return False
+        account_len = int(length_text)
+        account_part, native_id = remainder[:account_len], remainder[account_len:]
+        if not native_id.startswith(":"):
+            return False
+        native_id = native_id[1:]
+        account = str(payload.get("account") or "")
+        if account_len != len(account) or account_part != account or not native_id.strip():
+            return False
+        timestamp = str(payload.get("timestamp") or "")
+        if not timestamp.endswith("Z"):
+            return False
+        event_time = datetime.fromisoformat(timestamp[:-1] + "+00:00")
+        if event_time.utcoffset() != timezone.utc.utcoffset(event_time):
+            return False
+        legacy_time = event_time.strftime("%Y%m%d%H%M%S%f")[:17]
+        order_id = str(payload.get("order_id") or "").strip()
+        expected_legacy_id = f"{account}_{order_id}_{legacy_time}"
+        return str(payload.get("legacy_execution_id") or "") == expected_legacy_id
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _fill_identity_lock_key(payload):
+    """Shared serialization key across legacy and native forms of one fill."""
+    try:
+        price = format(Decimal(str(payload["price"])).normalize(), "f")
+    except (InvalidOperation, ValueError):
+        price = str(payload["price"])
+    try:
+        timestamp = str(payload["timestamp"])
+        event_time = datetime.fromisoformat(
+            timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+        )
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=timezone.utc)
+        timestamp = event_time.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    except (ValueError, TypeError, OverflowError):
+        timestamp = str(payload["timestamp"])
+    return json.dumps([
+        payload["account"], payload["instrument"], payload["side"],
+        payload["quantity"], price, timestamp,
+    ], separators=(",", ":"), ensure_ascii=True)
+
+
 def fill_insert_plan(payload):
     """Return (sql, params, guarded) for a /fills insert — issue #1354.
 
     Pure and side-effect free so the routing decision is unit-testable without a
-    database: the empty-order_id payload MUST take the fill-identity guard, and
-    the normal path MUST keep the unchanged 9-parameter INSERT_SQL.
+    database: legacy IDs with empty order_id take the physical-identity guard;
+    native IDs use the stable unique execution_id even when order_id is empty.
+    The HTTP handler checks for exact cross-format ambiguity under a shared
+    transaction advisory lock before running this plan.
     """
     order_id = fill_order_id(payload)
+    # Validate native key and its legacy alias before the handler queries the
+    # exact physical tuple for a cross-format ambiguity.
+    native_id = _native_execution_id(payload)
+    if str(payload.get("execution_id") or "").startswith("nt:") and not native_id:
+        raise ValueError("malformed native execution identity or legacy alias")
+    identity = (
+        payload["account"], payload["instrument"], payload["side"],
+        payload["quantity"], payload["price"], payload["timestamp"],
+    )
     core = (
         payload["execution_id"],
         order_id,
@@ -348,17 +444,23 @@ def fill_insert_plan(payload):
         payload["timestamp"],
         Json(payload),
     )
-    if order_id:
+    if native_id or order_id:
         return INSERT_SQL, core, False
-    identity = (
-        payload["account"],
-        payload["instrument"],
-        payload["side"],
-        payload["quantity"],
-        payload["price"],
-        payload["timestamp"],
-    )
     return FILL_IDENTITY_INSERT_SQL, core + identity, True
+
+
+def fill_cross_format_plan(payload):
+    """Return (sql, params) to detect exact physical matches in the other ID format."""
+    native_id = _native_execution_id(payload)
+    execution_id = str(payload.get("execution_id") or "")
+    if execution_id.startswith("nt:") and not native_id:
+        raise ValueError("malformed native execution identity or legacy alias")
+    sql = LEGACY_FORMAT_PHYSICAL_MATCH_SQL if native_id else NATIVE_FORMAT_PHYSICAL_MATCH_SQL
+    params = (
+        payload["account"], payload["instrument"], payload["side"],
+        payload["quantity"], payload["price"], payload["timestamp"],
+    )
+    return sql, params
 
 # /account_snapshot — issue #201. Inserts into nt_account_snapshots; the
 # update_prop_farm_balances.py LATERAL-joins on the latest row per
@@ -593,25 +695,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": f"missing fields: {missing}"})
             return
 
-        sql, params, guarded = fill_insert_plan(payload)
+        try:
+            sql, params, guarded = fill_insert_plan(payload)
+            cross_format_sql, cross_format_params = fill_cross_format_plan(payload)
+        except ValueError as exc:
+            log.warning("fill_rejected reason=invalid_native_identity account=%s", payload.get("account"))
+            self._send(400, {"error": str(exc)})
+            return
         if guarded:
-            # Loud, not silent: an unresolvable order_id means execution_id is NOT
-            # collision-stable for this fill (issue #1354), so the operator needs to
-            # see it whether or not the identity guard ends up suppressing the row.
+            # Loud, not silent: detached legacy IDs are not collision-stable,
+            # so the operator needs to see every use of the physical guard.
             log.warning(
                 "fill_order_id_unresolved: execution_id=%s account=%s instrument=%s "
-                "side=%s qty=%s px=%s nt_time=%s — ex.Order detached (NT reconnect "
-                "replay?); falling back to the fill-identity dedupe guard (#1354)",
-                payload["execution_id"],
-                payload["account"],
-                payload["instrument"],
-                payload["side"],
-                payload["quantity"],
-                payload["price"],
-                payload["timestamp"],
+                "side=%s qty=%s px=%s nt_time=%s — ex.Order detached; using the "
+                "fill-identity dedupe guard (#1354)",
+                payload["execution_id"], payload["account"], payload["instrument"],
+                payload["side"], payload["quantity"], payload["price"], payload["timestamp"],
             )
 
         conn = None
+        ambiguous_cutover_identity = False
+        incoming_format = "native" if _native_execution_id(payload) else "legacy"
         try:
             try:
                 conn = acquire_conn(self.server)
@@ -620,9 +724,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, {"status": "backlogged", "reason": "db_capacity"})
                 return
             with conn.cursor() as cur:
-                cur.execute(sql, params)
-                row = cur.fetchone()
-            conn.commit()
+                # Serialize format checks and inserts for one physical fill.
+                cur.execute(FILL_IDENTITY_LOCK_SQL, (_fill_identity_lock_key(payload),))
+                cur.execute(cross_format_sql, cross_format_params)
+                ambiguous_cutover_identity = cur.fetchone() is not None
+                if not ambiguous_cutover_identity:
+                    cur.execute(sql, params)
+                    row = cur.fetchone()
+            if ambiguous_cutover_identity:
+                conn.rollback()
+            else:
+                conn.commit()
         except Exception:
             log.exception("db_insert_failed")
             if not getattr(self, "_response_sent", False):
@@ -631,13 +743,24 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             release_conn(conn, self.server)
 
-        if row is None and guarded:
-            # The guard matched an existing physical fill — this POST is a replay of
-            # a fill already stored under its real order_id. Dropping it is the fix.
+        if ambiguous_cutover_identity:
+            log.warning(
+                "fill_rejected status=409 reason=ambiguous_cutover_identity "
+                "incoming_format=%s account=%s instrument=%s side=%s qty=%s px=%s nt_time=%s — "
+                "matching physical fill exists in the other execution_id format; operator review required",
+                incoming_format, payload["account"], payload["instrument"], payload["side"],
+                payload["quantity"], payload["price"], payload["timestamp"],
+            )
+            self._send(409, {"error": "ambiguous_cutover_identity"})
+            return
+
+        if row is None and (guarded or _native_execution_id(payload)):
+            # The legacy physical guard or native execution unique key matched
+            # an already stored same-format fill.
             log.warning(
                 "fill_replay_suppressed: execution_id=%s account=%s instrument=%s "
-                "side=%s qty=%s px=%s nt_time=%s — empty order_id duplicates an "
-                "already-stored fill identity (#1354)",
+                "side=%s qty=%s px=%s nt_time=%s — existing legacy/native fill "
+                "identity matched (#1354/#2001)",
                 payload["execution_id"],
                 payload["account"],
                 payload["instrument"],

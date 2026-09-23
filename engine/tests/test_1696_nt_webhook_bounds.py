@@ -52,13 +52,21 @@ HEARTBEAT = {
 class FakeCursor:
     def __init__(self, conn):
         self.conn = conn
+        self.last_sql = None
 
-    def execute(self, *_args, **_kwargs):
+    def execute(self, sql, *_args, **_kwargs):
+        self.last_sql = sql
         hold = self.conn.pool.hold_execute
         if hold is not None:
             hold.wait(timeout=5)
 
     def fetchone(self):
+        # The fake starts with no rows in the opposite execution-ID format.
+        if self.last_sql in (
+            _server.LEGACY_FORMAT_PHYSICAL_MATCH_SQL,
+            _server.NATIVE_FORMAT_PHYSICAL_MATCH_SQL,
+        ):
+            return None
         return self.conn.pool.fetchone_row
 
     def fetchall(self):

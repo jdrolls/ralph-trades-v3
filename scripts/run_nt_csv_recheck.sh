@@ -37,6 +37,10 @@ fi
 AUDIT_DATE="${1:-$(date -u +%Y-%m-%d)}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+has_persistence_degraded_marker() {
+    grep -Eq '^AUDIT_NT_PERSISTENCE_DEGRADED=true count=[0-9]+([[:space:]]|$)' <<< "$1"
+}
+
 if [[ "$RECOVER_MODE" == true ]]; then
     if [[ ! "$AUDIT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
         echo "ERROR: date must be YYYY-MM-DD" >&2
@@ -144,6 +148,14 @@ exec bash "$HOME/$rel" "$2"' | "$SSH" "$DEST_HOST" bash -s -- "$remote_recheck_r
     fi
     initial_absent_verdict="$RECHECK_VERDICT"
     print_recheck_diagnostics "$recheck_output"
+
+    # The CSV reached the consumer. A bridge fetch cannot repair missing NT
+    # persistence and must not file a misleading delivery issue.
+    if has_persistence_degraded_marker "$recheck_output"; then
+        echo 'NT_CSV_PULL=skipped_persistence_degraded'
+        printf '%s\n' "$initial_absent_verdict"
+        exit 0
+    fi
 
     if ! hop_json="$(bash "$HOP_STATUS_BIN" "$AUDIT_DATE")"; then
         echo "ERROR: NT CSV hop probe failed" >&2
@@ -338,6 +350,16 @@ recheck_output="$(run_python_recheck)" || {
 
 if printf '%s\n' "$recheck_output" | grep -q '^AUDIT_CSV_RECHECK=present'; then
     printf '%s\n' "$recheck_output"
+    exit 0
+fi
+
+# Persistence degradation means the audit could not establish a trustworthy
+# classification. Pulling the CSV cannot repair that condition, so keep the
+# classifier's fail-closed absent verdict and its diagnostics without starting
+# Path A or running the audit a second time.
+if has_persistence_degraded_marker "$recheck_output"; then
+    printf '%s\n' "$recheck_output"
+    echo 'NT_CSV_PULL=skipped_persistence_degraded'
     exit 0
 fi
 
