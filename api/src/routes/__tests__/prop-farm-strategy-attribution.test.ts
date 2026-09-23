@@ -45,9 +45,9 @@ class TestHono {
 
   post(_path: string, _handler: (c: any) => Promise<Response>) {}
   put(_path: string, _handler: (c: any) => Promise<Response>) {}
-  patch(_path: string, _handler: (c: any) => Promise<Response>) {}
+  patch(path: string, handler: (c: any) => Promise<Response>) { this.routes.set(path, handler); }
 
-  async request(path: string, options: { headers?: Record<string, string> } = {}) {
+  async request(path: string, options: { headers?: Record<string, string>; method?: string; body?: unknown } = {}) {
     const url = new URL(path, 'http://test');
     let params: Record<string, string> = {};
     let handler = this.routes.get(url.pathname);
@@ -65,11 +65,12 @@ class TestHono {
     const headers = new Headers(options.headers);
     const c = {
       req: {
-        method: 'GET',
+        method: options.method ?? 'GET',
         url: url.toString(),
         param: (key: string) => params[key],
         query: (key: string) => url.searchParams.get(key) ?? undefined,
         header: (key: string) => headers.get(key) ?? undefined,
+        json: async () => options.body,
       },
       json: (body: unknown, status = 200) => Response.json(body, { status }),
     };
@@ -221,5 +222,139 @@ describe('prop-farm account strategy attribution', () => {
       expect(query).not.toContain('AS strategy_type');
       expect(query).not.toContain('AS instrument');
     }
+  });
+});
+
+describe('Apex intraday balance snapshots', () => {
+  test('persists cash as current_balance and historical NT equity peak as HWM', async () => {
+    const observedAt = new Date().toISOString();
+    responses = [
+      [{ account_name: 'APEX55', firm: ' Apex ', status: ' EVAL ', apex_trail_type: ' INTRADAY ', account_size: 50000, created_at: '2026-01-01T00:00:00Z' }],
+      [{ cash_value: '49532.30', net_liquidation: '49735.84', observed_at: observedAt }],
+      [{ historical_net_liquidation_peak: '51985.84' }],
+      [{ id: 55, firm: 'Apex', account_size: 50000, current_balance: '49532.30', high_water_mark: '51985.84' }],
+    ];
+
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(200);
+    expect(queries).toHaveLength(4);
+    expect(queries[2]).toContain('MAX(net_liquidation)');
+    expect(queryValues[2]).toEqual(['APEX55', '2026-01-01T00:00:00Z']);
+    expect(queryValues[3]).toEqual(['49532.30', 51985.84, 55]);
+  });
+
+  test('refuses a null latest equity sample without writing balance or HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000 }],
+      [{ cash_value: '49532.30', net_liquidation: null, observed_at: new Date().toISOString() }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(2);
+  });
+
+  test('refuses a null latest cash sample without writing balance or HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000 }],
+      [{ cash_value: null, net_liquidation: '49735.84', observed_at: new Date().toISOString() }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(2);
+  });
+
+  test('manual intraday cash override cannot manufacture an equity HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],
+      [{ historical_net_liquidation_peak: '52000' }],
+      [{ id: 55, current_balance: '53000', high_water_mark: '52000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { current_balance: '53000' },
+    });
+    expect(response.status).toBe(200);
+    expect(queryValues[2]).toEqual(['53000', 52000, 55]);
+  });
+
+  test('refuses an implausible equity peak before writing an eval HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],
+      [{ cash_value: '49532.30', net_liquidation: '49735.84', observed_at: new Date().toISOString() }],
+      [{ historical_net_liquidation_peak: '65000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(3);
+  });
+
+  test('allows a 150K eval peak above the old fixed cap and seeds a zero HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX150', firm: 'apex', status: 'eval', apex_trail_type: 'intraday', account_size: 150000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '0' }],
+      [{ cash_value: '160500', net_liquidation: '161000', observed_at: new Date().toISOString() }],
+      [{ historical_net_liquidation_peak: '161000' }],
+      [{ id: 150, current_balance: '160500', high_water_mark: '161000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/150/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(200);
+    expect(queryValues[3]).toEqual(['160500', 161000, 150]);
+  });
+
+  test('rejects a 50K peak beyond its target-scaled sanity bound', async () => {
+    responses = [
+      [{ account_name: 'APEX55', firm: 'apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }],
+      [{ cash_value: '50000', net_liquidation: '50000', observed_at: new Date().toISOString() }],
+      [{ historical_net_liquidation_peak: '57000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(3);
+  });
+
+  test('rejects a 150K downward outlier before changing balance or HWM', async () => {
+    responses = [
+      [{ account_name: 'APEX150', firm: 'apex', status: 'eval', apex_trail_type: 'intraday', account_size: 150000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '150000' }],
+      [{ cash_value: '139000', net_liquidation: '139000', observed_at: new Date().toISOString() }],
+      [{ historical_net_liquidation_peak: '150000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/150/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(409);
+    expect(queries).toHaveLength(3);
+  });
+
+  test('rejects non-finite manual Apex intraday balance before any write', async () => {
+    responses = [[{ account_name: 'APEX55', firm: 'Apex', status: 'eval', apex_trail_type: 'intraday', account_size: 50000, created_at: '2026-01-01T00:00:00Z', high_water_mark: '50000' }]];
+    const response = await router.request('/api/prop-farm/accounts/55/balance', {
+      method: 'PATCH', headers: auth, body: { current_balance: 'NaN' },
+    });
+    expect(response.status).toBe(400);
+    expect(queries).toHaveLength(1);
+  });
+
+  test('Apex intraday PA does not use eval-only equity HWM math', async () => {
+    responses = [
+      [{ account_name: 'APEX-PA', firm: 'apex', status: 'pa_active', apex_trail_type: 'intraday' }],
+      [{ cash_value: '53000', net_liquidation: '53000', observed_at: new Date().toISOString() }],
+      [{ id: 77, current_balance: '53000' }],
+    ];
+    const response = await router.request('/api/prop-farm/accounts/77/balance', {
+      method: 'PATCH', headers: auth, body: { from_snapshot: true },
+    });
+    expect(response.status).toBe(200);
+    expect(queries).toHaveLength(3);
+    expect(queryValues[2]).toEqual(['53000', '53000', 77]);
   });
 });

@@ -7,7 +7,7 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
-import { computeDrawdownRemaining, getProfitTargetAmount } from '../lib/firm-rules';
+import { computeDrawdownRemaining, FIRM_TRAILING_DRAWDOWN, getProfitTargetAmount } from '../lib/firm-rules';
 import { decoratePayoutSnapshots } from '../lib/payout-snapshot-freshness';
 import { DEFAULT_OFFSET_MAX, DEFAULT_PAGE, MODES, parseBoundedInt, parseEnum } from '../lib/query-params';
 
@@ -284,7 +284,8 @@ router.put('/api/prop-farm/accounts/:id', async (c) => {
 //      dashboard prompt). Useful when NT is offline or the operator has
 //      a known-good number.
 //
-// Both modes auto-bump high_water_mark and stamp balance_updated_at = NOW().
+// Both modes stamp balance_updated_at. Apex intraday eval uses NT net_liquidation
+// history for high_water_mark while current_balance continues to store cash.
 // Mirrors scripts/update_prop_farm_balances.py — gotcha #79: keep these
 // two write paths in sync.
 //
@@ -313,23 +314,35 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
 
   let newBalance: number | string;
   let snapshotMeta: { observed_at: string; age_seconds: number } | null = null;
+  let accountName: string | null = null;
+  let accountCreatedAt: string | Date | null = null;
+  let accountSize: number | string | null = null;
+  let isApexIntraday = false;
+  let snapshotNetLiquidation: number | string | null = null;
+  let storedHighWaterMark: number | string | null = null;
 
   if (fromSnapshot) {
     // Look up account_name first; nt_account_snapshots is keyed on account_name
     // (PA accounts without sim masters still get snapshots — gotcha #79 mirror).
     const acctRows = await sql`
-      SELECT account_name FROM prop_farm_accounts WHERE id = ${id}
+      SELECT account_name, firm, status, apex_trail_type, account_size, created_at, high_water_mark FROM prop_farm_accounts WHERE id = ${id}
     `;
     if (acctRows.length === 0) {
       return c.json({ error: 'Account not found' }, 404);
     }
-    const accountName = acctRows[0].account_name;
+    accountName = acctRows[0].account_name;
+    accountCreatedAt = acctRows[0].created_at;
+    accountSize = acctRows[0].account_size;
+    storedHighWaterMark = acctRows[0].high_water_mark;
+    isApexIntraday = String(acctRows[0].firm ?? '').trim().toLowerCase() === 'apex'
+      && String(acctRows[0].status ?? '').trim().toLowerCase() === 'eval'
+      && String(acctRows[0].apex_trail_type ?? '').trim().toLowerCase() === 'intraday';
     if (!accountName) {
       return c.json({ error: 'Account has no account_name; cannot match snapshot' }, 409);
     }
 
     const snapRows = await sql`
-      SELECT cash_value, observed_at
+      SELECT cash_value, net_liquidation, observed_at
         FROM nt_latest_account_snapshots
        WHERE account_name = ${accountName}
     `;
@@ -353,16 +366,77 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
       );
     }
     newBalance = snap.cash_value;
+    snapshotNetLiquidation = snap.net_liquidation ?? null;
+    if (isApexIntraday && (snap.cash_value === null || snap.cash_value === undefined)) {
+      return c.json({ error: 'Latest NT cash_value is unavailable; Apex intraday balance was not changed' }, 409);
+    }
+    if (isApexIntraday && (snap.net_liquidation === null || snap.net_liquidation === undefined)) {
+      return c.json({ error: 'Latest NT net_liquidation is unavailable; Apex intraday high-water mark was not changed' }, 409);
+    }
     snapshotMeta = { observed_at: observedAt.toISOString(), age_seconds: ageSeconds };
   } else {
     newBalance = explicitBalance;
+  }
+
+  if (!fromSnapshot) {
+    const accountRows = await sql`
+      SELECT account_name, firm, status, apex_trail_type, account_size, created_at, high_water_mark FROM prop_farm_accounts WHERE id = ${id}
+    `;
+    if (accountRows.length === 0) return c.json({ error: 'Account not found' }, 404);
+    accountName = accountRows[0].account_name;
+    accountCreatedAt = accountRows[0].created_at;
+    accountSize = accountRows[0].account_size;
+    storedHighWaterMark = accountRows[0].high_water_mark;
+    isApexIntraday = String(accountRows[0].firm ?? '').trim().toLowerCase() === 'apex'
+      && String(accountRows[0].status ?? '').trim().toLowerCase() === 'eval'
+      && String(accountRows[0].apex_trail_type ?? '').trim().toLowerCase() === 'intraday';
+  }
+
+  let highWaterMark = newBalance;
+  if (isApexIntraday) {
+    const currentBalanceNumber = Number(newBalance);
+    if (!Number.isFinite(currentBalanceNumber)) {
+      return c.json({ error: 'Apex intraday balance must be finite to update its high-water mark' }, 400);
+    }
+    const peakRows = await sql`
+      SELECT MAX(net_liquidation) AS historical_net_liquidation_peak
+        FROM nt_account_snapshots_all
+       WHERE account_name = ${accountName}
+         AND observed_at >= ${accountCreatedAt}
+    `;
+    const historicalPeak = peakRows[0]?.historical_net_liquidation_peak;
+    if (historicalPeak === null || historicalPeak === undefined || !Number.isFinite(Number(historicalPeak))) {
+      return c.json({ error: 'Historical NT net_liquidation peak is unavailable; Apex intraday high-water mark was not changed' }, 409);
+    }
+    const equityNumber = snapshotNetLiquidation === null
+      ? Number(historicalPeak)
+      : Number(snapshotNetLiquidation);
+    const accountSizeNumber = Number(accountSize);
+    const storedHighWaterMarkNumber = storedHighWaterMark === null || storedHighWaterMark === undefined || Number(storedHighWaterMark) === 0
+      ? accountSizeNumber : Number(storedHighWaterMark);
+    const profitTarget = getProfitTargetAmount('apex', accountSizeNumber);
+    const trail = FIRM_TRAILING_DRAWDOWN.apex?.[accountSizeNumber];
+    if (!Number.isFinite(equityNumber) || !Number.isFinite(storedHighWaterMarkNumber)
+      || !Number.isFinite(accountSizeNumber) || accountSizeNumber <= 0
+      || profitTarget === null || !Number.isFinite(trail)) {
+      return c.json({ error: 'Apex intraday equity/HWM evidence is unavailable or non-finite; high-water mark was not changed' }, 409);
+    }
+    const lowerBound = accountSizeNumber - Math.min(10000, 4 * trail);
+    const upperBound = accountSizeNumber + 2 * profitTarget;
+    if ([currentBalanceNumber, Number(historicalPeak), equityNumber, storedHighWaterMarkNumber]
+      .some((value) => value < lowerBound || value > upperBound)) {
+      return c.json({ error: 'Apex intraday balance/equity peak is outside account sanity bounds; high-water mark was not changed' }, 409);
+    }
+    // A manual cash correction is not broker equity evidence. Only NT's
+    // observed net-liquidation peak may ratchet an intraday trailing floor.
+    highWaterMark = Math.max(Number(historicalPeak), storedHighWaterMarkNumber, equityNumber);
   }
 
   const result = await sql`
     UPDATE prop_farm_accounts
     SET current_balance = ${newBalance},
         balance_updated_at = NOW(),
-        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), ${newBalance}),
+        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), ${highWaterMark}),
         updated_at = NOW()
     WHERE id = ${id}
     RETURNING *

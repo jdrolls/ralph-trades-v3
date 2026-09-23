@@ -626,6 +626,18 @@ def _derive_has_real_account(
     return bool(has_real_prop_account) or bool(follower_accounts)
 
 
+def _is_apex_intraday_eval(strategy: "LiveStrategy") -> bool:
+    """Only the Apex eval product has the uncapped intraday equity trail."""
+    return (
+        _derive_has_real_account(
+            strategy.has_real_prop_account, strategy.follower_accounts
+        )
+        and str(strategy.real_firm or "").strip().lower() == "apex"
+        and str(strategy.real_account_status or "").strip().lower() == "eval"
+        and str(strategy.real_apex_trail_type or "").strip().lower() == "intraday"
+    )
+
+
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     """Return True if Telegram alerts on this strategy should fire.
 
@@ -1349,6 +1361,9 @@ class LiveStrategy:
     real_account_size: Optional[float] = None
     real_firm: Optional[str] = None
     real_drawdown_type: Optional[str] = None
+    real_account_status: Optional[str] = None
+    real_apex_trail_type: Optional[str] = None
+    real_account_created_at: Optional[datetime] = None
     # #829: NT account_name of the most-at-risk prop_farm_accounts row (the SAME
     # row that supplies real_hwm / real_firm above). This is the join key into
     # nt_account_snapshots (keyed on account_name) for the fail-closed firm-floor
@@ -2235,6 +2250,9 @@ class StrategyExecutor:
                            real_bal.account_size AS real_account_size,
                            real_bal.firm AS real_firm,
                            real_bal.drawdown_type AS real_drawdown_type,
+                           real_bal.status AS real_account_status,
+                           real_bal.apex_trail_type AS real_apex_trail_type,
+                           real_bal.created_at AS real_account_created_at,
                            real_bal.balance_updated_at AS real_balance_updated_at,
                            -- #829: NT account_name of the most-at-risk prop row —
                            -- the join key into nt_account_snapshots for the
@@ -2302,6 +2320,7 @@ class StrategyExecutor:
                         -- always preferred when one exists.
                         SELECT pfa.id, pfa.current_balance, pfa.high_water_mark,
                                pfa.account_size, pfa.firm, pfa.drawdown_type,
+                               pfa.apex_trail_type, pfa.created_at,
                                pfa.balance_updated_at, pfa.profit_target_amount,
                                pfa.status, pfa.account_name
                         FROM prop_farm_accounts pfa
@@ -2479,6 +2498,9 @@ class StrategyExecutor:
                 ),
                 real_firm=row.real_firm,
                 real_drawdown_type=row.real_drawdown_type,
+                real_account_status=row.real_account_status,
+                real_apex_trail_type=row.real_apex_trail_type,
+                real_account_created_at=row.real_account_created_at,
                 real_balance_updated_at=row.real_balance_updated_at,
                 # #829: NT account_name join key into nt_account_snapshots.
                 real_account_name=row.real_account_name,
@@ -3063,6 +3085,197 @@ class StrategyExecutor:
 
         self._snapshot_cache[key] = (now_mono, result)
         return result
+
+    def _read_intraday_apex_equity(
+        self, account_name: Optional[str], account_created_at: Optional[datetime]
+    ) -> Optional[tuple[float, float, datetime]]:
+        """Read current equity and its lifetime peak for an Apex intraday eval.
+
+        Cash-only high-water marks miss unrealized peaks.  The archived snapshot
+        view is required because a peak can leave the hot telemetry partition.
+        Missing or degraded evidence blocks the entry caller; it cannot turn
+        into the stale cash-balance fallback.
+        """
+        if not account_name or account_created_at is None:
+            return None
+        key = (str(account_name), account_created_at)
+
+        from sqlalchemy import text
+
+        result = None
+        try:
+            with get_db() as db:
+                row = db.execute(text("""
+                    SELECT latest.net_liquidation, latest.received_at,
+                           latest.observed_at,
+                           (SELECT MAX(history.net_liquidation)
+                              FROM nt_account_snapshots_all history
+                             WHERE history.account_name = :acct
+                               AND history.observed_at >= :since) AS peak_equity
+                      FROM nt_latest_account_snapshots latest
+                     WHERE latest.account_name = :acct
+                       AND latest.observed_at >= :since
+                """), {"acct": key[0], "since": account_created_at}).fetchone()
+            if (
+                row is not None
+                and row.net_liquidation is not None
+                and row.peak_equity is not None
+                and row.received_at is not None
+                and row.observed_at is not None
+            ):
+                current = float(row.net_liquidation)
+                peak = float(row.peak_equity)
+                if math.isfinite(current) and math.isfinite(peak):
+                    result = (current, peak, row.received_at)
+        except Exception as exc:  # noqa: BLE001 — None blocks the caller
+            log.error(
+                "intraday_apex_equity_read_failed: account=%s error=%s — blocking new entries",
+                key[0], type(exc).__name__,
+            )
+        return result
+
+    def _intraday_apex_entry_state(
+        self, strategy: LiveStrategy, now: datetime
+    ) -> tuple[Optional[tuple[float, float]], Optional[str]]:
+        """Return verified equity/peak or a reason that blocks new entries."""
+        try:
+            equity = self._read_intraday_apex_equity(
+                strategy.real_account_name, strategy.real_account_created_at
+            )
+            from src.config import get_settings
+            max_age = float(get_settings().ralph_firm_floor_snapshot_max_age_seconds)
+            if not math.isfinite(max_age) or max_age <= 0:
+                raise ValueError("invalid Apex intraday snapshot max age")
+        except Exception as exc:
+            log.error("intraday_apex_equity_unavailable: strategy_id=%d error=%s",
+                      strategy.id, type(exc).__name__)
+            return None, "intraday_apex_equity_unavailable"
+        try:
+            if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
+                return None, "intraday_apex_equity_unavailable"
+        except Exception as exc:
+            log.error("intraday_apex_freshness_error: strategy_id=%d error=%s",
+                      strategy.id, type(exc).__name__)
+            return None, "intraday_apex_equity_unavailable"
+        current_equity, observed_peak, _received = equity
+        try:
+            account_size = float(strategy.real_account_size)
+            stored_peak = float(strategy.real_hwm or account_size)
+            if not all(math.isfinite(value) for value in (current_equity, observed_peak, stored_peak)):
+                raise ValueError("non-finite Apex intraday equity or peak")
+            if not math.isfinite(account_size) or account_size <= 0:
+                raise ValueError("invalid Apex intraday account size")
+            from src.core.firm_configs import get_firm_config
+            config = get_firm_config("apex", int(account_size))
+            trail = float(config.trailing_drawdown)
+            target = float(config.profit_target)
+            if not all(math.isfinite(value) and value > 0 for value in (trail, target)):
+                raise ValueError("invalid Apex intraday trail or target")
+            # Bound broker telemetry against this evaluation's actual scale.
+            # Higher-size evals can legitimately exceed the old flat $10K cap.
+            low = account_size - min(10000.0, 4 * trail)
+            high = account_size + 2 * target
+            if any(value < low or value > high for value in (current_equity, observed_peak, stored_peak)):
+                log.error(
+                    "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — blocking entries without flatten",
+                    strategy.id, current_equity, observed_peak, stored_peak, low, high,
+                )
+                return None, "intraday_apex_equity_implausible"
+            peak = max(stored_peak, observed_peak, current_equity)
+        except Exception as exc:
+            log.error("intraday_apex_floor_unavailable: strategy_id=%d error=%s",
+                      strategy.id, type(exc).__name__)
+            return None, "intraday_apex_floor_unavailable"
+        if current_equity <= peak - trail:
+            log.critical(
+                "intraday_apex_floor_breached: strategy_id=%d account=%s equity=%.2f peak=%.2f floor=%.2f — blocking new entry",
+                strategy.id, strategy.real_account_name,
+                current_equity, peak, peak - trail,
+            )
+            return None, "intraday_apex_floor_breached"
+        return (current_equity, peak), None
+
+    def _intraday_apex_dispatch_buffer_reason(
+        self, strategy: LiveStrategy, equity: float, peak: float
+    ) -> Optional[str]:
+        """Reapply the existing firm-floor loss cushion at deferred dispatch."""
+        try:
+            worst_case = None
+            try:
+                sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
+                if sl_ticks > 0:
+                    worst_case = (
+                        sl_ticks * strategy.tick_size * strategy.point_value
+                        * strategy.contract_size
+                    )
+            except (TypeError, ValueError, AttributeError):
+                pass  # RiskManager uses its fixed $500 fallback when unsized.
+            return self.risk._firm_floor_snapshot_decision(
+                strategy_id=strategy.id,
+                daily_loss_limit=0,  # Apex intraday eval has no DLL.
+                snapshot_balance=equity,
+                snapshot_stale=False,
+                high_water_mark=peak,
+                firm="apex",
+                account_size=strategy.real_account_size,
+                contract_worst_case_loss=worst_case,
+                real_balance_safety_buffer=2.0,
+            ) or None
+        except Exception as exc:
+            log.error(
+                "intraday_apex_dispatch_buffer_error: strategy_id=%d error=%s — blocking entry",
+                strategy.id, type(exc).__name__,
+            )
+            return "intraday_apex_dispatch_buffer_unavailable"
+
+    async def _flatten_intraday_apex_breaches(self) -> None:
+        """Flatten an open source position when its Apex follower crosses the trail."""
+        for strategy in list(self.strategies):
+            if strategy.current_position == 0 or strategy.id in self._flatten_pending:
+                continue
+            if not _is_apex_intraday_eval(strategy):
+                continue
+            _equity, reason = self._intraday_apex_entry_state(
+                strategy, datetime.utcnow()
+            )
+            # Missing telemetry blocks new entries, but cannot justify a
+            # market order to close an open position. Flatten only a measured
+            # breach; the existing bracket and session sweep remain in force.
+            if reason != "intraday_apex_floor_breached":
+                continue
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            log.critical(
+                "intraday_apex_open_position_breach: strategy_id=%d account=%s instrument=%s — flattening source",
+                strategy.id, strategy.real_account_name, instrument,
+            )
+            self._flatten_pending.add(strategy.id)
+            try:
+                if self.broker == "crosstrade":
+                    flattened = await self._flatten_with_verify(strategy, instrument)
+                else:
+                    await self.trader.flatten_position(
+                        strategy.tradovate_account_id, strategy.contract_id
+                    )
+                    flattened = True
+                if flattened:
+                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                        strategy._last_entry_bar_time = None
+                else:
+                    log.error(
+                        "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                        strategy.id, instrument,
+                    )
+                    self._quarantine_orphan(strategy, instrument)
+                    await self._notify_flatten_failure(strategy, instrument)
+            except Exception as exc:
+                log.error(
+                    "intraday_apex_flatten_error: strategy_id=%d error=%s",
+                    strategy.id, str(exc),
+                )
+            finally:
+                self._flatten_pending.discard(strategy.id)
 
     def _read_follower_accounts_from_db(self, ids: list[int]) -> dict[int, list[str]]:
         """Read current follower account names for loaded live strategies."""
@@ -5345,6 +5558,23 @@ class StrategyExecutor:
         the entry-bar is the bar AFTER the signal bar, so the overlap concept
         is undefined for that mode — the log block is gated off.
         """
+        # A deferred next-bar entry bypasses the signal-loop risk check that
+        # registered it. Recheck the real Apex intraday eval floor at the broker
+        # dispatch chokepoint so a newly crossed floor cannot leak an order.
+        if _is_apex_intraday_eval(strategy):
+            _equity, _block = self._intraday_apex_entry_state(
+                strategy, datetime.utcnow()
+            )
+            if not _block:
+                _block = self._intraday_apex_dispatch_buffer_reason(
+                    strategy, _equity[0], _equity[1]
+                )
+            if _block:
+                log.error(
+                    "intraday_apex_dispatch_blocked: strategy_id=%d account=%s mode=%s reason=%s",
+                    strategy.id, strategy.real_account_name, mode, _block,
+                )
+                return
         # CME maintenance-halt suppression (#644, EPIC #595 P3-D) — session-INDEPENDENT
         # entry gate at the single broker-dispatch chokepoint. SessionConfig.can_enter()
         # already suppresses windowed sessions, but this is the only entry path that ALSO
@@ -16912,6 +17142,12 @@ class StrategyExecutor:
                         finally:
                             self._flatten_pending.discard(_s.id)
 
+                # #1999: the Apex follower's intraday equity peak can rise and
+                # fall while a source position is open. Close the source as soon
+                # as a fresh broker snapshot proves the follower hit its floor,
+                # before the next signal or deferred entry can be evaluated.
+                await self._flatten_intraday_apex_breaches()
+
                 # Heartbeat-safety per-trade TIME-EXIT. A heartbeat seat opens one
                 # deterministic clock-driven position per day (see
                 # strategies/heartbeat_safety.py) and must force-flatten it once it
@@ -17164,6 +17400,29 @@ class StrategyExecutor:
                     )
                     _snapshot_balance = None
                     _snapshot_stale = None
+                    _entry_real_balance = strategy.real_balance
+                    _entry_real_hwm = strategy.real_hwm
+                    # #1999: Apex intraday eval trailing drawdown follows the peak
+                    # *equity*, including unrealized gains. The twice-daily
+                    # cash updater cannot keep that peak current at entry time.
+                    # Read the account's full snapshot peak and current equity
+                    # for every new entry, regardless of this seat's DLL. An
+                    # unavailable/stale read blocks entries without touching
+                    # exits or disabling a seat on uncertain evidence.
+                    if _is_apex_intraday_eval(strategy):
+                        _entry_equity, _intraday_block = self._intraday_apex_entry_state(
+                            strategy, datetime.utcnow()
+                        )
+                        if _intraday_block:
+                            log.error(
+                                "intraday_apex_entry_blocked: strategy_id=%d account=%s reason=%s",
+                                strategy.id, strategy.real_account_name, _intraday_block,
+                            )
+                            _dbg_risk_blocked += 1
+                            _dbg_risk_reasons[strategy.id] = _intraday_block
+                            continue
+                        _entry_real_balance, _entry_real_hwm = _entry_equity
+                        _real_balance_stale = False
                     if self.risk.firm_floor_breaker_enabled and _has_real_account:
                         _dll_inert = (
                             strategy.daily_loss_limit is None
@@ -17212,8 +17471,8 @@ class StrategyExecutor:
                         # #388: carry-forward cumulative P&L into the breaker.
                         historical_pnl=strategy.historical_pnl,
                         # #387: real-balance drawdown gate inputs (None → no-op).
-                        current_balance=strategy.real_balance,
-                        high_water_mark=strategy.real_hwm,
+                        current_balance=_entry_real_balance,
+                        high_water_mark=_entry_real_hwm,
                         account_size=strategy.real_account_size,
                         firm=strategy.real_firm,
                         drawdown_type=strategy.real_drawdown_type,
