@@ -4875,8 +4875,8 @@ def build_copy_trade_parity_records(
                     else:
                         notes.append(
                             f"exit leg matched {max_exit_delta:.0f}s before source close "
-                            f"(beyond the strict {window_padding_secs}s window) — likely "
-                            "source-side close reconciliation lag, not a delayed mirror lifecycle"
+                            f"(beyond the strict {window_padding_secs}s window) — "
+                            "compare source execution time before attributing this to reconciliation lag"
                         )
                 elif max_exit_delta > window_padding_secs:
                     if _leg_qty(selected_exit) >= needed_qty:
@@ -5130,6 +5130,29 @@ def build_copy_trade_parity_records(
             source_missing_diagnostics
             or (source_reconstructed is not None and (len(source_diag_fills) < 2 or bool(source_warnings)))
         )
+        # A delayed live_positions.closed_at alone does not prove the follower
+        # exited early (#964). Complete native source and mirror exit legs do:
+        # #2000's follower flattened 59 minutes before the source's actual NT
+        # exit, while the old window note called that source reconciliation lag.
+        early_mirror_lifecycle = False
+        if not missing_or_bad_source_fills and not missing_or_bad_mirror_fills:
+            exit_side = "short" if float(pos.get("quantity") or 0) > 0 else "long"
+            source_exits = [
+                _ts_naive(fill.get("nt_time")) for fill in source_diag_fills
+                if str(fill.get("side") or "").strip().lower() == exit_side
+            ]
+            mirror_exits = [
+                _ts_naive(fill.get("nt_time")) for fill in fills
+                if str(fill.get("side") or "").strip().lower() == exit_side
+            ]
+            if source_exits and mirror_exits:
+                exit_lead_secs = (max(source_exits) - max(mirror_exits)).total_seconds()
+                early_mirror_lifecycle = exit_lead_secs > extended_window_padding_secs
+                if early_mirror_lifecycle:
+                    fill_window_notes.append(
+                        f"mirror exit preceded actual source execution by {exit_lead_secs:.0f}s "
+                        "— confirmed follower early exit"
+                    )
         source_sign_pnl = (
             source_fill_pnl
             if source_fill_pnl is not None and not missing_or_bad_source_fills
@@ -5146,6 +5169,7 @@ def build_copy_trade_parity_records(
             or missing_or_bad_source_fills
             or missing_or_bad_mirror_fills
             or delayed_mirror_lifecycle
+            or early_mirror_lifecycle
             or price_frame["diverged"]
         )
         actionable_beyond_mirror_fills = (
@@ -5153,6 +5177,7 @@ def build_copy_trade_parity_records(
             or sign_mismatch
             or missing_or_bad_source_fills
             or delayed_mirror_lifecycle
+            or early_mirror_lifecycle
             or price_frame["diverged"]
             or confirmed_mirror_rejection
         )
@@ -5236,6 +5261,7 @@ def build_copy_trade_parity_records(
             "price_frame_pairs": price_frame["pairs"],
             "fill_window_notes": [*fill_window_notes, *source_window_notes],
             "delayed_mirror_lifecycle": delayed_mirror_lifecycle,
+            "early_mirror_lifecycle": early_mirror_lifecycle,
             "source_missing_diagnostics": source_missing_diagnostics,
             "actionable": actionable,
             "variance": variance,

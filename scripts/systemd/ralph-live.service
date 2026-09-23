@@ -42,6 +42,11 @@ Environment=PYTHONUNBUFFERED=1
 Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
+# #2000: contain proven CL follower early exits on the exact Bulenox-3 route.
+# The existing #1663 Bulenox-1 pilot remains armed. CopyEpisodeTracker still
+# keys each halt by source, follower, and canonical contract; this allowlist
+# only enables its normal-entry gate for these two source accounts.
+Environment=RALPH_COPY_EPISODE_ROUTE_HALT_SOURCE_ALLOWLIST=SimCT-Bulenox-1,SimCT-Bulenox-3
 
 ExecStart=/home/ubuntu/live/ralph-trades-v3/engine/.venv/bin/python -m src.live
 
