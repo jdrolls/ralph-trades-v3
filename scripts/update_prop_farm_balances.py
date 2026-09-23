@@ -374,13 +374,22 @@ def balance_and_hwm_for_snapshot(
     equity_value = to_decimal(equity)
     peak_value = to_decimal(peak)
     size_value = to_decimal(size)
-    candidates = [peak_value, equity_value]
-    if stored_hwm is not None:
-        candidates.append(to_decimal(stored_hwm))
+    # Zero/NULL is an uninitialized HWM, not a broker observation.
+    stored_value = to_decimal(stored_hwm) if stored_hwm is not None else size_value
+    if stored_value == 0:
+        stored_value = size_value
+    candidates = [peak_value, equity_value, stored_value]
     if not size_value.is_finite() or size_value <= 0:
         return None, None
-    low = size_value - SANITY_FLOOR_DELTA
-    high = size_value + SANITY_CEILING_DELTA
+    config = _get_account_config("apex", int(size_value))
+    if config is None:
+        return None, None
+    trail = to_decimal(config.trailing_drawdown)
+    target = to_decimal(config.profit_target)
+    if not trail.is_finite() or trail <= 0 or not target.is_finite() or target <= 0:
+        return None, None
+    low = size_value - 4 * trail
+    high = size_value + 2 * target
     if any(not value.is_finite() or value < low or value > high for value in candidates):
         return None, None
     return equity_value, max(candidates)

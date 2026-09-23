@@ -322,6 +322,31 @@ def test_apex_intraday_implausible_history_cannot_mark_account_blown(upfb):
     assert upfb.balance_and_hwm_for_snapshot(row, Decimal("50000")) == (None, None)
 
 
+@pytest.mark.parametrize("stored_hwm", [None, Decimal("0")])
+def test_apex_intraday_uninitialized_hwm_does_not_hide_breach(upfb, stored_hwm):
+    row = {
+        "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
+        "account_size": 50000, "high_water_mark": stored_hwm,
+        "snap_net_liquidation": Decimal("49735.84"),
+        "historical_net_liquidation_peak": Decimal("51985.84"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("49532.30")) == (
+        Decimal("49735.84"), Decimal("51985.84"),
+    )
+
+
+def test_apex_intraday_150k_peak_above_old_fixed_cap(upfb):
+    row = {
+        "firm": "apex", "status": "eval", "apex_trail_type": "intraday",
+        "account_size": 150000, "high_water_mark": Decimal("150000"),
+        "snap_net_liquidation": Decimal("161000"),
+        "historical_net_liquidation_peak": Decimal("161000"),
+    }
+    assert upfb.balance_and_hwm_for_snapshot(row, Decimal("160500")) == (
+        Decimal("161000"), Decimal("161000"),
+    )
+
+
 def test_apex_intraday_pa_does_not_use_eval_only_equity_trail(upfb):
     row = {
         "firm": "apex", "status": "pa_active", "apex_trail_type": "intraday",

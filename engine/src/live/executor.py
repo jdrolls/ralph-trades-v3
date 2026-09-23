@@ -559,7 +559,6 @@ def _compute_real_balance_stale(
 # DEFAULT; the live value is read from
 # settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
 NT_SNAPSHOT_STALENESS_SECONDS = 900.0
-APEX_EVAL_EQUITY_SANITY_DELTA = 10000.0
 
 # #1437: how long an armed stale-tick entry gate may act on the last completed
 # detector evaluation. `_check_stale_ticks` runs once per recovery cycle (~60s in
@@ -3160,14 +3159,22 @@ class StrategyExecutor:
             return None, "intraday_apex_equity_unavailable"
         current_equity, observed_peak, _received = equity
         try:
-            stored_peak = float(strategy.real_hwm or 0)
+            account_size = float(strategy.real_account_size)
+            stored_peak = float(strategy.real_hwm or account_size)
             if not all(math.isfinite(value) for value in (current_equity, observed_peak, stored_peak)):
                 raise ValueError("non-finite Apex intraday equity or peak")
-            account_size = float(strategy.real_account_size)
             if not math.isfinite(account_size) or account_size <= 0:
                 raise ValueError("invalid Apex intraday account size")
-            low = account_size - APEX_EVAL_EQUITY_SANITY_DELTA
-            high = account_size + APEX_EVAL_EQUITY_SANITY_DELTA
+            from src.core.firm_configs import get_firm_config
+            config = get_firm_config("apex", int(account_size))
+            trail = float(config.trailing_drawdown)
+            target = float(config.profit_target)
+            if not all(math.isfinite(value) and value > 0 for value in (trail, target)):
+                raise ValueError("invalid Apex intraday trail or target")
+            # Bound broker telemetry against this evaluation's actual scale.
+            # Higher-size evals can legitimately exceed the old flat $10K cap.
+            low = account_size - 4 * trail
+            high = account_size + 2 * target
             if any(value < low or value > high for value in (current_equity, observed_peak, stored_peak)):
                 log.error(
                     "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — blocking entries without flatten",
@@ -3175,12 +3182,6 @@ class StrategyExecutor:
                 )
                 return None, "intraday_apex_equity_implausible"
             peak = max(stored_peak, observed_peak, current_equity)
-            from src.core.firm_configs import get_firm_config
-            trail = float(
-                get_firm_config("apex", int(account_size)).trailing_drawdown
-            )
-            if not math.isfinite(trail) or trail <= 0:
-                raise ValueError("invalid Apex intraday trail")
         except Exception as exc:
             log.error("intraday_apex_floor_unavailable: strategy_id=%d error=%s",
                       strategy.id, type(exc).__name__)

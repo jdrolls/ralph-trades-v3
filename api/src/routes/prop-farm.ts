@@ -7,7 +7,7 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
-import { computeDrawdownRemaining, getProfitTargetAmount } from '../lib/firm-rules';
+import { computeDrawdownRemaining, FIRM_TRAILING_DRAWDOWN, getProfitTargetAmount } from '../lib/firm-rules';
 import { decoratePayoutSnapshots } from '../lib/payout-snapshot-freshness';
 import { DEFAULT_OFFSET_MAX, DEFAULT_PAGE, MODES, parseBoundedInt, parseEnum } from '../lib/query-params';
 
@@ -412,14 +412,17 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
       ? Number(historicalPeak)
       : Number(snapshotNetLiquidation);
     const accountSizeNumber = Number(accountSize);
-    const storedHighWaterMarkNumber = storedHighWaterMark === null || storedHighWaterMark === undefined
+    const storedHighWaterMarkNumber = storedHighWaterMark === null || storedHighWaterMark === undefined || Number(storedHighWaterMark) === 0
       ? accountSizeNumber : Number(storedHighWaterMark);
+    const profitTarget = getProfitTargetAmount('apex', accountSizeNumber);
+    const trail = FIRM_TRAILING_DRAWDOWN.apex?.[accountSizeNumber];
     if (!Number.isFinite(equityNumber) || !Number.isFinite(storedHighWaterMarkNumber)
-      || !Number.isFinite(accountSizeNumber) || accountSizeNumber <= 0) {
+      || !Number.isFinite(accountSizeNumber) || accountSizeNumber <= 0
+      || profitTarget === null || !Number.isFinite(trail)) {
       return c.json({ error: 'Apex intraday equity/HWM evidence is unavailable or non-finite; high-water mark was not changed' }, 409);
     }
-    const lowerBound = accountSizeNumber - 10000;
-    const upperBound = accountSizeNumber + 10000;
+    const lowerBound = accountSizeNumber - 4 * trail;
+    const upperBound = accountSizeNumber + 2 * profitTarget;
     if ([currentBalanceNumber, Number(historicalPeak), equityNumber, storedHighWaterMarkNumber]
       .some((value) => value < lowerBound || value > upperBound)) {
       return c.json({ error: 'Apex intraday balance/equity peak is outside account sanity bounds; high-water mark was not changed' }, 409);

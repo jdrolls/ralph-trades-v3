@@ -72,6 +72,39 @@ def test_current_equity_new_high_immediately_ratchets_floor():
     assert state == (52500.0, 52500.0)
 
 
+@pytest.mark.parametrize("stored_hwm", [None, 0])
+def test_uninitialized_stored_hwm_uses_account_size(stored_hwm):
+    executor = _executor()
+    now = datetime.utcnow()
+    strategy = _strategy()
+    strategy.real_hwm = stored_hwm
+    executor._read_intraday_apex_equity = lambda *args: (49735.84, 51985.84, now)
+    state, reason = executor._intraday_apex_entry_state(strategy, now)
+    assert state is None
+    assert reason == "intraday_apex_floor_breached"
+
+
+def test_150k_eval_peak_above_10k_remains_measurable():
+    executor = _executor()
+    now = datetime.utcnow()
+    strategy = _strategy()
+    strategy.real_account_size = 150000
+    strategy.real_hwm = 150000
+    executor._read_intraday_apex_equity = lambda *args: (161000.0, 161000.0, now)
+    state, reason = executor._intraday_apex_entry_state(strategy, now)
+    assert reason is None
+    assert state == (161000.0, 161000.0)
+
+
+def test_50k_eval_peak_beyond_target_scaled_bound_is_rejected():
+    executor = _executor()
+    now = datetime.utcnow()
+    executor._read_intraday_apex_equity = lambda *args: (50000.0, 57000.0, now)
+    state, reason = executor._intraday_apex_entry_state(_strategy(), now)
+    assert state is None
+    assert reason == "intraday_apex_equity_implausible"
+
+
 @pytest.mark.parametrize("snapshot", [None, (49735.84, 51985.84, datetime(2026, 9, 22))])
 def test_missing_or_stale_equity_blocks_entry(snapshot):
     executor = _executor()
