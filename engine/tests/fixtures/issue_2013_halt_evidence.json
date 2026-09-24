@@ -34,7 +34,7 @@
       "expected_residual": 3
     },
     "legacy_1311": {
-      "strategy": [1311, "trend", "ZS.v.0", "{\"base_timeframe\":\"1m\"}", "SimCT-Bulenox-3"],
+      "strategy": [1311, "trend", "ZS.v.0", "{\"base_timeframe\":\"1m\"}", "SimCT-Bulenox-4"],
       "entries": [
         {"time": "2026-09-23T13:33:00Z", "action": "Sell"},
         {"time": "2026-09-23T14:33:00Z", "action": "Buy"},

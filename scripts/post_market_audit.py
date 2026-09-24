@@ -3415,8 +3415,27 @@ def _audit_cutoff_timestamp(value):
     return timestamp.tz_convert("UTC")
 
 
+def _validated_emitted_bar_labels(emitted_bar_events) -> tuple[set[datetime], bool]:
+    """Return emitted labels only when every emitted event has a usable identity.
+
+    Count parity alone cannot tell which backtest bar emitted.  A malformed
+    event therefore invalidates the whole label set rather than allowing a
+    different bar to receive entry-gate credit.
+    """
+    labels = set()
+    for event in emitted_bar_events or []:
+        if not isinstance(event, (tuple, list)) or len(event) != 2:
+            return set(), False
+        try:
+            labels.add(_audit_timestamp(event[0]).to_pydatetime())
+        except (TypeError, ValueError):
+            return set(), False
+    return labels, True
+
+
 def _entry_gate_bar_attributions(
     entries, emitted_bar_events, markers, base_tf: str, halt_observation=None,
+    marker_receipts=None,
 ) -> list[dict]:
     """Build auditable exact-marker and unresolved-close receipts per BT bar.
 
@@ -3426,12 +3445,9 @@ def _entry_gate_bar_attributions(
     """
     bucket = timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     grace = min(timedelta(minutes=2), bucket)
-    emitted_labels = set()
-    for event in emitted_bar_events or []:
-        try:
-            emitted_labels.add(_audit_timestamp(event[0]).to_pydatetime())
-        except (IndexError, TypeError, ValueError):
-            continue
+    emitted_labels, _emitted_identity_complete = _validated_emitted_bar_labels(
+        emitted_bar_events
+    )
 
     normalized_markers = []
     for marker in markers or []:
@@ -3441,6 +3457,33 @@ def _entry_gate_bar_attributions(
         except (IndexError, TypeError, ValueError):
             continue
     normalized_markers.sort(key=lambda item: item[0])
+
+    # Join structured journal identity only by this strategy's supplied marker
+    # timestamp *and* reason.  Never correlate an identity merely by nearest
+    # time: concurrent strategy/route markers can share a timestamp.
+    marker_receipts_by_identity = defaultdict(list)
+    for raw_receipt in marker_receipts or []:
+        if not isinstance(raw_receipt, Mapping):
+            continue
+        try:
+            marker_ts = _audit_timestamp(raw_receipt["marker_at"])
+            reason = str(raw_receipt["reason"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        raw_identity = raw_receipt.get("journal_identity")
+        marker_receipts_by_identity[(marker_ts, reason)].append({
+            "marker_at": marker_ts.isoformat(),
+            "reason": reason,
+            # Text-only legacy journal records intentionally carry an empty
+            # identity; this remains diagnostic metadata, never continuity proof.
+            "journal_identity": dict(raw_identity) if isinstance(raw_identity, Mapping) else {},
+        })
+
+    def _marker_receipts_for(marker):
+        if marker is None:
+            return []
+        marker_ts, reason = marker
+        return list(marker_receipts_by_identity.get((marker_ts, reason), []))
 
     receipts = []
     seen_labels = set()
@@ -3455,6 +3498,9 @@ def _entry_gate_bar_attributions(
                 "action": action, "bar_label": None, "actionable_close": None,
                 "reason": None, "proof_kind": None, "proof_bounds": None,
                 "candidate": False, "applied": False,
+                "entry_gate_marker_receipts": {
+                    "exact": [], "nearest": {"before": [], "after": []},
+                },
                 "withholding_reason": "malformed_bar_timestamp",
             })
             continue
@@ -3465,6 +3511,8 @@ def _entry_gate_bar_attributions(
         close = label + pd.Timedelta(bucket)
         before = [item for item in normalized_markers if item[0] < close]
         after = [item for item in normalized_markers if item[0] >= close]
+        before_marker = before[-1] if before else None
+        after_marker = after[0] if after else None
         receipt = {
             "action": action, "bar_label": label.isoformat(),
             "actionable_close": close.isoformat(), "reason": None,
@@ -3473,8 +3521,15 @@ def _entry_gate_bar_attributions(
             # Neighboring markers diagnose why exact half-open coverage failed;
             # they are explicitly not interval proof.
             "nearest_gate_markers": {
-                "before": before[-1][0].isoformat() if before else None,
-                "after": after[0][0].isoformat() if after else None,
+                "before": before_marker[0].isoformat() if before_marker else None,
+                "after": after_marker[0].isoformat() if after_marker else None,
+            },
+            "entry_gate_marker_receipts": {
+                "exact": [],
+                "nearest": {
+                    "before": _marker_receipts_for(before_marker),
+                    "after": _marker_receipts_for(after_marker),
+                },
             },
         }
         if label_key in emitted_labels:
@@ -3488,6 +3543,11 @@ def _entry_gate_bar_attributions(
             and close <= marker_ts < close + pd.Timedelta(grace)
         ]
         if exact:
+            receipt["entry_gate_marker_receipts"]["exact"] = [
+                structured_receipt
+                for marker in exact
+                for structured_receipt in _marker_receipts_for(marker)
+            ]
             marker_ts, reason = exact[0]
             receipt.update({
                 "candidate": True, "reason": reason, "proof_kind": "exact_marker",
@@ -3638,10 +3698,11 @@ def _entry_gate_expected_misses(
         return misses
     bucket = timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     grace = min(timedelta(minutes=2), bucket)
-    emitted_labels = {
-        _ts_naive(bar_time).to_pydatetime()
-        for bar_time, _action in emitted_bar_events
-    }
+    emitted_labels, emitted_identity_complete = _validated_emitted_bar_labels(
+        emitted_bar_events
+    )
+    if not emitted_identity_complete:
+        return misses
     for entry in entries:
         try:
             label = _ts_naive(entry["time"]).to_pydatetime()
@@ -7621,6 +7682,13 @@ def compute_signal_parity(
             log_info.get("entry_gate_block_markers_by_strategy", {}).get(sid, [])
             if log_info else []
         )
+        entry_gate_marker_receipts = (
+            log_info.get("entry_gate_marker_receipts_by_strategy", {}).get(sid, [])
+            if log_info else []
+        )
+        emitted_identity_complete = _validated_emitted_bar_labels(
+            emitted_bar_events
+        )[1]
         entry_gate_applied = Counter()
         halt_observation = (halt_interval_evidence_by_strategy or {}).get(sid) or {
             "intervals": [], "audit_cutoff": None, "observed": None,
@@ -7629,6 +7697,7 @@ def compute_signal_parity(
         entry_gate_receipts = _entry_gate_bar_attributions(
             (bt_entry_map or {}).get(sid), emitted_bar_events, entry_gate_markers,
             _base_timeframe_of_strategy(s), halt_observation,
+            entry_gate_marker_receipts,
         )
         entry_gate_candidate_counts = Counter(
             receipt.get("reason") for receipt in entry_gate_receipts
@@ -7640,6 +7709,7 @@ def compute_signal_parity(
         )
         can_apply_entry_gate = (
             expected_but_not_emitted > 0
+            and emitted_identity_complete
             and len(emitted_bar_events) == emitted
             and not (late_bucket_skips or stale_move_rejects or position_cap_applied)
             and not has_loud_config_gate
@@ -7659,7 +7729,7 @@ def compute_signal_parity(
                     receipt["withholding_reason"] = "residual_gap_exhausted"
             expected_but_not_emitted = remaining
         else:
-            if len(emitted_bar_events) != emitted:
+            if not emitted_identity_complete or len(emitted_bar_events) != emitted:
                 withholding_reason = "incomplete_emitted_identity"
             elif late_bucket_skips or stale_move_rejects or position_cap_applied:
                 withholding_reason = "mixed_deduction_exclusion"

@@ -2953,6 +2953,138 @@ def test_2013_exact_marker_differential_and_evidence_gap_rendering(tmp_path, mon
     assert persisted["entry_gate_attribution_receipts"][1]["observed_halt"]["proof_status"] == "observed_candidate_not_applied"
 
 
+@pytest.mark.parametrize("emitted_event", [
+    (pd.NaT, "Buy"),
+    ("not-a-timestamp", "Buy"),
+    ("2026-09-23T10:00:00Z",),
+])
+def test_2013_invalid_emitted_identity_withholds_all_entry_gate_credit(emitted_event):
+    """An emitted count without every parsable bar identity cannot pick a BT bar."""
+    mod = load_post_market_audit_module()
+    sid = 2013
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:05:00Z", "action": "Buy"},
+    ]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "CL.v.0")], {},
+            {
+                "signal_emit_by_strategy": {sid: 1},
+                "signal_emit_bar_events_by_strategy": {sid: [emitted_event]},
+                "entry_gate_block_markers_by_strategy": {sid: [
+                    (datetime(2026, 9, 23, 10, 1, 10), "copy_episode_route_halted"),
+                ]},
+            },
+            set(), date(2026, 9, 23), True, {sid: 2}, {sid: entries},
+        )[0]
+
+    assert record["expected_but_not_emitted_raw"] == 1
+    assert record["expected_but_not_emitted"] == 1
+    assert record["entry_gate_expected_misses"] == {}
+    assert any(
+        receipt.get("withholding_reason") == "incomplete_emitted_identity"
+        for receipt in record["entry_gate_attribution_receipts"]
+    )
+
+
+def test_2013_valid_emitted_identity_excludes_its_bar_and_allows_exact_other_bar_credit():
+    mod = load_post_market_audit_module()
+    sid = 2014
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:05:00Z", "action": "Buy"},
+    ]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "CL.v.0")], {},
+            {
+                "signal_emit_by_strategy": {sid: 1},
+                # Label exclusion is action-agnostic: an opposite emitted action
+                # still proves this BT bar was emitted, not gate-suppressed.
+                "signal_emit_bar_events_by_strategy": {
+                    sid: {(datetime(2026, 9, 23, 10, 0), "Sell")}
+                },
+                "entry_gate_block_markers_by_strategy": {sid: [
+                    (datetime(2026, 9, 23, 10, 1, 10), "copy_episode_route_halted"),
+                    (datetime(2026, 9, 23, 10, 6, 10), "copy_episode_route_halted"),
+                ]},
+            },
+            set(), date(2026, 9, 23), True, {sid: 2}, {sid: entries},
+        )[0]
+
+    assert record["expected_but_not_emitted_raw"] == 1
+    assert record["expected_but_not_emitted"] == 0
+    assert record["entry_gate_expected_misses"] == {"copy_episode_route_halted": 1}
+    assert record["entry_gate_attribution_receipts"][0]["withholding_reason"] == "emitted_bar_excluded"
+
+
+def test_2013_structured_marker_identity_survives_parse_compute_and_jsonl(tmp_path, monkeypatch):
+    mod = load_post_market_audit_module()
+    sid = 2015
+    realtime = int(datetime(2026, 9, 23, 10, 6, 10, tzinfo=timezone.utc).timestamp() * 1_000_000)
+    journal_line = json.dumps({
+        "MESSAGE": (
+            "INFO entry_gate_blocked: strategy_id=2015 "
+            "reason=copy_episode_route_halted"
+        ),
+        "__REALTIME_TIMESTAMP": str(realtime),
+        "_BOOT_ID": "boot-2015", "_PID": "2015", "_SYSTEMD_INVOCATION_ID": "invoke-2015",
+    })
+    other_strategy_line = json.dumps({
+        "MESSAGE": (
+            "INFO entry_gate_blocked: strategy_id=2016 "
+            "reason=copy_episode_route_halted"
+        ),
+        "__REALTIME_TIMESTAMP": str(realtime),
+        "_BOOT_ID": "boot-2016", "_PID": "2016", "_SYSTEMD_INVOCATION_ID": "invoke-2016",
+    })
+
+    def _fake_run(*_args, **_kwargs):
+        class _Result:
+            returncode = 0
+            stdout = journal_line + "\n" + other_strategy_line + "\n"
+            stderr = ""
+        return _Result()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    parsed = mod.parse_executor_logs("2026-09-23", target_date=date(2026, 9, 23))
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:05:00Z", "action": "Buy"},
+    ]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "CL.v.0")], {},
+            {
+                **parsed,
+                "signal_emit_by_strategy": {sid: 1},
+                "signal_emit_bar_events_by_strategy": {
+                    sid: {(datetime(2026, 9, 23, 10, 0), "Buy")}
+                },
+            },
+            set(), date(2026, 9, 23), True, {sid: 2}, {sid: entries},
+        )[0]
+    assert record["expected_but_not_emitted"] == 0
+
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    assert mod.write_signal_parity_jsonl([record], [], date(2026, 9, 23))
+    persisted = json.loads(path.read_text().strip())["signal_parity"][0]
+    receipt = next(
+        item for item in persisted["entry_gate_attribution_receipts"]
+        if item["bar_label"] == "2026-09-23T10:05:00"
+    )
+    assert receipt["entry_gate_marker_receipts"]["exact"] == [{
+        "marker_at": "2026-09-23T10:06:10",
+        "reason": "copy_episode_route_halted",
+        "journal_identity": {
+            "boot_id": "boot-2015", "pid": "2015", "invocation_id": "invoke-2015",
+        },
+    }]
+    assert persisted["expected_but_not_emitted"] == 0
+    assert persisted["expected_but_not_emitted_raw"] == 1
+
+
 @pytest.mark.parametrize("cutoff", ["2026-09-23T21:05:07", pd.NaT, 123])
 def test_2013_reader_rejects_naive_nat_and_wrong_type_cutoff(cutoff):
     mod = load_post_market_audit_module()
