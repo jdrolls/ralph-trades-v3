@@ -236,12 +236,30 @@ test('receipt latency rejects invalid supplied values while preserving observed 
   expect(receiptRecord(reservation, unavailable, undefined, .9, false)).toMatchObject({ latency_ms: 0, latency_observed: false });
 });
 
+test('receipt reasons are validated before serialization and retain the unavailable fallback', () => {
+  const data = load(); const cases = validateDataset(data, hashes()); const reservation = reservationRecord(header(data), cases[0]!, 'reason');
+  for (const reason of ['', ' ', 'HTTP 429', 'bad-reason', 'bad\nreason']) {
+    expect(() => receiptRecord(reservation, { disposition: 'unavailable', reason }, undefined, 0)).toThrow('receipt_reason_invalid');
+  }
+  expect(receiptRecord(reservation, { disposition: 'unavailable' }, undefined, 0).outcome).toEqual({ disposition: 'unavailable', reason: 'unavailable' });
+  expect(receiptRecord(reservation, { disposition: 'unavailable', reason: 'http_429' }, undefined, 0).outcome).toEqual({ disposition: 'unavailable', reason: 'http_429' });
+  const valid = validateResponse(data.mocks.responses.c01);
+  expect(receiptRecord(reservation, { ...disposition(valid, .7), reason: 'model_unknown' }, valid, 0).outcome).toMatchObject({ reason: 'model_unknown' });
+});
+
 test('replay rejects re-hashed semantic corruption and preserves orphan reservations in totals', () => {
   const data = load(); const cases = validateDataset(data, hashes()); const h = header(data);
   const reserve = seal(reservationRecord(h, cases[0]!, 'a1'), 1);
   expect(replayJournal(`${JSON.stringify(reserve)}\n`, h, cases).orphanAttempts).toEqual(new Set(['a1']));
   const receipt = seal(receiptRecord(reserve, disposition(validateResponse(data.mocks.responses.c01), .7), validateResponse(data.mocks.responses.c01), 1), 2, reserve.hash);
   expect(replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(receipt)}\n`, h, cases).completed.size).toBe(1);
+  // Positive simulated estimates with zero observed provider cost remain honest dry-run receipts.
+  expect(receipt.estimated_cost_micro_usd).toBeGreaterThan(0);
+  expect(receipt.observed_provider_cost_micro_usd).toBe(0);
+  const forgedObserved = structuredClone(receipt); forgedObserved.observed_provider_cost_micro_usd = forgedObserved.estimated_cost_micro_usd; forgedObserved.hash = journalHash(forgedObserved);
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(forgedObserved)}\n`, h, cases)).toThrow('observed_cost_unverified');
+  const unverifiedLive = { ...h, mode: 'live' as const };
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(forgedObserved)}\n`, unverifiedLive, cases)).toThrow('observed_cost_unverified');
   const invalid = structuredClone(receipt); invalid.outcome.disposition = 'abstain'; invalid.hash = journalHash(invalid);
   expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(invalid)}\n`, h, cases)).toThrow('ledger_semantics_invalid');
   const over = structuredClone(receipt); over.usage.input_tokens = RESERVED_INPUT_TOKENS + 1; over.estimated_cost_micro_usd = Math.ceil(over.usage.input_tokens * 42 / 1000); over.hash = journalHash(over);
@@ -337,6 +355,10 @@ test('baseline prompt provenance is independent but case-state matching is exact
   const baseline = { version: 1 as const, model: 'frontier-2026-01', prompt_hash: sha256('independent frontier reviewer prompt'), receipts };
   expect(baseline.prompt_hash).not.toBe(h.question_hash);
   expect(ingestBaseline(baseline, h, cases).status).toBe('MATCHED');
+  const pinned = { ...h, baseline: { file_hash: sha256('baseline bytes'), model: baseline.model, prompt_hash: baseline.prompt_hash } };
+  expect(ingestBaseline(baseline, pinned, cases).status).toBe('MATCHED');
+  expect(() => ingestBaseline({ ...baseline, model: 'frontier-2026-02' }, pinned, cases)).toThrow('baseline_provenance_mismatch');
+  expect(() => ingestBaseline({ ...baseline, prompt_hash: sha256('different prompt') }, pinned, cases)).toThrow('baseline_provenance_mismatch');
   expect(ingestBaseline(baseline, h, cases).provenance).toEqual({ model: 'frontier-2026-01', prompt_hash: baseline.prompt_hash });
   expect(() => ingestBaseline({ ...baseline, prompt_hash: 'invalid' }, h, cases)).toThrow('baseline_shape_invalid');
   expect(() => ingestBaseline({ ...baseline, model: '   ' }, h, cases)).toThrow('baseline_shape_invalid');
@@ -355,6 +377,12 @@ test('CLI binds independent baseline file, model, and prompt hashes in its immut
     const result = Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), '--dataset', fixture, '--out', out, '--baseline', baselinePath], { cwd: ROOT });
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(readFileSync(join(out, 'campaign-header.json'), 'utf8')).baseline).toEqual({ file_hash: sha256(bytes), model: baseline.model, prompt_hash: baseline.prompt_hash });
+    const journal = readFileSync(join(out, 'campaign.journal.jsonl'), 'utf8');
+    // Same parsed provenance but different source bytes cannot replace a pinned baseline on resume.
+    writeFileSync(baselinePath, `${bytes}\n`);
+    const resumed = Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), '--dataset', fixture, '--out', out, '--baseline', baselinePath], { cwd: ROOT });
+    expect(resumed.exitCode).not.toBe(0); expect(resumed.stderr.toString()).toContain('campaign_header_mismatch');
+    expect(readFileSync(join(out, 'campaign.journal.jsonl'), 'utf8')).toBe(journal);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -373,6 +401,23 @@ test('comparison pairs critical cases by IDs so disjoint errors cannot cancel, b
     const inconsistent = structuredClone(baseline); mutate(inconsistent[1]);
     expect(comparison(candidate, inconsistent)).toEqual({ status: 'BLOCKED_MISSING_OR_UNEQUAL_INFORMATION' });
   }
+});
+
+test('CLI parses positive fixed-point USD caps exactly without floating-point rounding', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-decimal-'));
+  const run = (out: string, cap: string) => Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), '--dataset', fixture, '--out', out, '--max-cost-usd', cap], { cwd: ROOT });
+  try {
+    const exact = join(root, 'exact'); expect(run(exact, '.002688').exitCode).not.toBe(0);
+    expect(JSON.parse(readFileSync(join(exact, 'campaign-header.json'), 'utf8')).limits.max_cost_micro_usd).toBe(2688);
+    const million = join(root, 'million'); expect(run(million, '1.000001').exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(join(million, 'campaign-header.json'), 'utf8')).limits.max_cost_micro_usd).toBe(1_000_001);
+    const tiny = join(root, 'tiny'); expect(run(tiny, '0.000123').exitCode).not.toBe(0);
+    expect(JSON.parse(readFileSync(join(tiny, 'campaign-header.json'), 'utf8')).limits.max_cost_micro_usd).toBe(123);
+    for (const cap of ['1.0000001', '1e-6', '0', '-1', '9007199254.740992']) {
+      const out = join(root, `invalid-${cap.replace(/[^a-z0-9]/gi, '_')}`);
+      expect(run(out, cap).exitCode).not.toBe(0); expect(existsSync(out)).toBe(false);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('CLI refuses sentinel directories, aliases, symlinks and source collisions without modifying sources', () => {
@@ -474,6 +519,40 @@ test('CLI resumes owned partial journals, preserves orphan reserves, and rejects
       expect(run(['--dataset', fixture, '--out', out]).exitCode).not.toBe(0);
       expect(readFileSync(join(out, artifact), 'utf8')).toBe(original);
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('CLI recovers only verified interrupted report-pointer writes under the campaign lock', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-pointer-'));
+  const run = (out: string) => Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), '--dataset', fixture, '--out', out], { cwd: ROOT });
+  try {
+    const recovered = join(root, 'recovered'); expect(run(recovered).exitCode).toBe(0);
+    const journal = readFileSync(join(recovered, 'campaign.journal.jsonl'), 'utf8');
+    const header = readFileSync(join(recovered, 'campaign-header.json'), 'utf8');
+    const digest = readFileSync(join(recovered, 'report.latest'), 'utf8').trim();
+    const report = JSON.parse(readFileSync(join(recovered, 'reports', `${digest}.json`), 'utf8'));
+    const temporary = join(recovered, '.report.latest.12345'); writeFileSync(temporary, readFileSync(join(recovered, 'report.latest'), 'utf8'));
+    // Simulate the first pointer publication failing after the temporary fsync.
+    rmSync(join(recovered, 'report.latest'));
+    expect(run(recovered).exitCode).toBe(0);
+    expect(existsSync(temporary)).toBe(false);
+    expect(readFileSync(join(recovered, 'campaign.journal.jsonl'), 'utf8')).toBe(journal);
+    expect(readFileSync(join(recovered, 'campaign-header.json'), 'utf8')).toBe(header);
+    expect(readFileSync(join(recovered, 'report.latest'), 'utf8').trim()).toBe(digest);
+    expect(JSON.parse(readFileSync(join(recovered, 'reports', `${digest}.json`), 'utf8')).source_hashes).toEqual(report.source_hashes);
+
+    const rejected = (name: string, write: (out: string) => void) => {
+      const out = join(root, name); expect(run(out).exitCode).toBe(0); write(out);
+      expect(run(out).exitCode).not.toBe(0); return out;
+    };
+    const malformed = rejected('malformed', (out) => writeFileSync(join(out, '.report.latest.12346'), 'not-a-digest\n'));
+    expect(existsSync(join(malformed, '.report.latest.12346'))).toBe(true);
+    const unmatched = rejected('unmatched', (out) => writeFileSync(join(out, '.report.latest.12347'), `${'a'.repeat(64)}\n`));
+    expect(existsSync(join(unmatched, '.report.latest.12347'))).toBe(true);
+    const linked = rejected('symlink', (out) => symlinkSync('report.latest', join(out, '.report.latest.12348')));
+    expect(existsSync(join(linked, '.report.latest.12348'))).toBe(true);
+    const arbitrary = rejected('arbitrary', (out) => writeFileSync(join(out, '.report.latest.not-a-pid'), 'unrelated'));
+    expect(readFileSync(join(arbitrary, '.report.latest.not-a-pid'), 'utf8')).toBe('unrelated');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

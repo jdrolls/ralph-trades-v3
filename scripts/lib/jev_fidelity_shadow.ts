@@ -438,15 +438,18 @@ export function journalHash(record: Omit<JournalRecord, 'hash'> | JournalRecord)
 function estimatedCost(inputTokens: number): number {
   return Math.ceil(inputTokens * 42 / 1_000);
 }
+function safeReason(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9_]+$/.test(value);
+}
 function validOutcome(outcome: Record<string, unknown>, receipt: Record<string, unknown>, header: CampaignHeader | undefined): boolean {
   const dispositionValue = outcome.disposition;
   if (!['classified', 'unknown', 'abstain', 'unavailable'].includes(dispositionValue as string)) return false;
-  if (dispositionValue === 'unavailable') return exactKeys(outcome, ['disposition', 'reason']) && typeof outcome.reason === 'string' && /^[a-z0-9_]+$/.test(outcome.reason) && receipt.model_returned === null && receipt.usage === null;
+  if (dispositionValue === 'unavailable') return exactKeys(outcome, ['disposition', 'reason']) && safeReason(outcome.reason) && receipt.model_returned === null && receipt.usage === null;
   if (!isBoundary(outcome.raw_choice) || !record(outcome.probabilities) || !exactKeys(outcome.probabilities, BOUNDARIES) || typeof outcome.confidence !== 'number' || !Number.isFinite(outcome.confidence) || outcome.confidence < 0 || outcome.confidence > 1 || receipt.model_returned !== MODEL || !record(receipt.usage)) return false;
   const values = BOUNDARIES.map((boundary) => outcome.probabilities[boundary]);
   if (values.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) || Math.abs(values.reduce((sum, value) => sum + value, 0) - 1) > 1e-6 || outcome.probabilities[outcome.raw_choice] !== Math.max(...values)) return false;
   if (Object.keys(outcome).some((key) => !['disposition', 'raw_choice', 'probabilities', 'confidence', 'reason'].includes(key))) return false;
-  if (outcome.reason !== undefined && (typeof outcome.reason !== 'string' || !/^[a-z0-9_]+$/.test(outcome.reason))) return false;
+  if (outcome.reason !== undefined && !safeReason(outcome.reason)) return false;
   if (header) {
     if (dispositionValue === 'classified' && (outcome.raw_choice === 'unknown' || outcome.confidence < header.threshold)) return false;
     if (dispositionValue === 'unknown' && outcome.raw_choice !== 'unknown') return false;
@@ -466,6 +469,7 @@ function ledgerRecord(raw: unknown, index: number, previous: string, header?: Ca
     if (raw.model_requested !== MODEL || !record(raw.outcome) || !safeInteger(raw.estimated_cost_micro_usd) || raw.estimated_cost_micro_usd < 0 || !safeInteger(raw.observed_provider_cost_micro_usd) || raw.observed_provider_cost_micro_usd < 0 || !safeInteger(raw.latency_ms) || raw.latency_ms < 0 || typeof raw.latency_observed !== 'boolean' || !validOutcome(raw.outcome, raw, header)) throw new Error('ledger_semantics_invalid');
     if (raw.usage !== null && (!exactKeys(raw.usage, ['input_tokens', 'output_tokens']) || !safeInteger(raw.usage.input_tokens) || raw.usage.input_tokens < 0 || !safeInteger(raw.usage.output_tokens) || raw.usage.output_tokens < 0 || raw.estimated_cost_micro_usd !== estimatedCost(raw.usage.input_tokens))) throw new Error('ledger_semantics_invalid');
     if (raw.usage === null && raw.estimated_cost_micro_usd !== 0) throw new Error('ledger_semantics_invalid');
+    if (raw.observed_provider_cost_micro_usd !== 0 && (header?.mode === 'synthetic-dry-run' || header?.pricing.billing_contract_verified === false)) throw new Error('observed_cost_unverified');
     if (raw.observed_provider_cost_micro_usd !== 0 && raw.observed_provider_cost_micro_usd !== raw.estimated_cost_micro_usd) throw new Error('observed_cost_not_usage_derived');
   }
   return raw as JournalRecord;
@@ -524,9 +528,11 @@ export function reservationRecord(header: CampaignHeader, item: Case, attemptId:
 }
 export function receiptRecord(attempt: Reservation, prediction: ParsedPrediction, response: ChoiceResponse | undefined, latencyMs: number, latencyObserved = false): Omit<Receipt, 'seq' | 'previous_hash'> {
   if (!Number.isFinite(latencyMs) || latencyMs < 0) throw new Error('latency_invalid');
+  const reason = prediction.disposition === 'unavailable' ? prediction.reason ?? 'unavailable' : prediction.reason;
+  if (reason !== undefined && !safeReason(reason)) throw new Error('receipt_reason_invalid');
   const outcome: ReceiptOutcome = prediction.disposition === 'unavailable'
-    ? { disposition: 'unavailable', reason: prediction.reason ?? 'unavailable' }
-    : { disposition: prediction.disposition, raw_choice: prediction.rawChoice!, probabilities: prediction.probabilities!, confidence: prediction.confidence!, ...(prediction.reason === undefined ? {} : { reason: prediction.reason }) };
+    ? { disposition: 'unavailable', reason: reason! }
+    : { disposition: prediction.disposition, raw_choice: prediction.rawChoice!, probabilities: prediction.probabilities!, confidence: prediction.confidence!, ...(reason === undefined ? {} : { reason }) };
   const inputTokens = response?.usage.input_tokens ?? 0;
   return { kind: 'receipt', attempt_id: attempt.attempt_id, case_ref: attempt.case_ref, group: attempt.group, split: attempt.split, input_state_hash: attempt.input_state_hash, dataset_hash: attempt.dataset_hash, dataset_version: attempt.dataset_version, question_hash: attempt.question_hash, question_version: attempt.question_version, threshold: attempt.threshold, model_requested: attempt.model, outcome, model_returned: response?.model ?? null, usage: response?.usage ?? null, estimated_cost_micro_usd: estimatedCost(inputTokens), observed_provider_cost_micro_usd: 0, latency_ms: Math.max(0, Math.trunc(latencyMs)), latency_observed: latencyObserved };
 }
@@ -652,6 +658,7 @@ function validateBaselineReceipt(item: Record<string, unknown>): item is Baselin
 }
 export function ingestBaseline(raw: unknown, header: CampaignHeader, cases: Case[]): { status: string; receipts: BaselineReceipt[]; provenance?: { model: string; prompt_hash: string } } {
   if (!record(raw) || !exactKeys(raw, ['version', 'model', 'prompt_hash', 'receipts']) || raw.version !== 1 || !nonBlank(raw.model) || !hash(raw.prompt_hash) || !Array.isArray(raw.receipts)) throw new Error('baseline_shape_invalid');
+  if (header.baseline && (raw.model !== header.baseline.model || raw.prompt_hash !== header.baseline.prompt_hash)) throw new Error('baseline_provenance_mismatch');
   // A frontier baseline has independent prompt provenance. Exact projected states, not
   // an identical prompt, establish the matched-input comparison contract.
   const expected = new Map(cases.map((item) => [item.ref, sha256(canonical(projectObservation(item.evidence)))]));

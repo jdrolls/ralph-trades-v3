@@ -16,10 +16,20 @@ Usage: bun scripts/jev_fidelity_shadow.ts --dataset PATH --out DIRECTORY [--dry-
 Dry-run reads only local mock-responses.json. --baseline PATH is a local receipt file.
 Live inference is intentionally blocked before credential or network use. No endpoint/model override exists.
 `;
-type Args = { dataset?: string; out?: string; baseline?: string; dry: boolean; live: boolean; approval?: string; model: string; maxCost: number; maxRequests: number; maxInputTokens: number; help: boolean };
+type Args = { dataset?: string; out?: string; baseline?: string; dry: boolean; live: boolean; approval?: string; model: string; maxCostMicroUsd: number; maxRequests: number; maxInputTokens: number; help: boolean };
 function fail(message: string): never { throw new Error(message); }
+/** Positive fixed-point USD, with up to six fractional digits and no exponent syntax. */
+function parseMicroUsd(value: string): number {
+  const match = value.match(/^(?:(0|[1-9]\d*)(?:\.(\d{1,6}))?|\.(\d{1,6}))$/);
+  if (!match) fail('--max-cost-usd must be positive with at most six decimals');
+  const whole = match[1] ?? '0';
+  const fractional = (match[2] ?? match[3] ?? '').padEnd(6, '0');
+  const micro = BigInt(whole) * 1_000_000n + BigInt(fractional);
+  if (micro <= 0n || micro > BigInt(Number.MAX_SAFE_INTEGER)) fail('--max-cost-usd must be positive with at most six decimals');
+  return Number(micro);
+}
 function parseArgs(argv: string[]): Args {
-  const parsed: Args = { dry: true, live: false, model: MODEL, maxCost: 1, maxRequests: 200, maxInputTokens: 200 * RESERVED_INPUT_TOKENS, help: false };
+  const parsed: Args = { dry: true, live: false, model: MODEL, maxCostMicroUsd: 1_000_000, maxRequests: 200, maxInputTokens: 200 * RESERVED_INPUT_TOKENS, help: false };
   const values = new Set(['--dataset', '--out', '--baseline', '--approval-id', '--model', '--max-cost-usd', '--max-requests', '--max-input-tokens']);
   const seen = new Set<string>();
   for (let index = 0; index < argv.length; index++) {
@@ -37,22 +47,25 @@ function parseArgs(argv: string[]): Args {
     else if (flag === '--baseline') parsed.baseline = value;
     else if (flag === '--approval-id') parsed.approval = value;
     else if (flag === '--model') parsed.model = value;
-    else if (flag === '--max-cost-usd') parsed.maxCost = Number(value);
+    else if (flag === '--max-cost-usd') parsed.maxCostMicroUsd = parseMicroUsd(value);
     else if (flag === '--max-requests') parsed.maxRequests = Number(value);
     else parsed.maxInputTokens = Number(value);
   }
   if (parsed.help) return parsed;
   if (!parsed.dataset || !parsed.out) fail('--dataset and --out are required');
   if (parsed.model !== MODEL) fail(`--model must be ${MODEL}`);
-  if (!Number.isFinite(parsed.maxCost) || parsed.maxCost <= 0 || !Number.isSafeInteger(parsed.maxCost * 1_000_000)) fail('--max-cost-usd must be positive with at most six decimals');
+  if (!Number.isSafeInteger(parsed.maxCostMicroUsd) || parsed.maxCostMicroUsd < 1) fail('--max-cost-usd must be positive with at most six decimals');
   if (!Number.isSafeInteger(parsed.maxRequests) || parsed.maxRequests < 1) fail('--max-requests must be a positive safe integer');
   if (!Number.isSafeInteger(parsed.maxInputTokens) || parsed.maxInputTokens < RESERVED_INPUT_TOKENS) fail(`--max-input-tokens must be a safe integer >= ${RESERVED_INPUT_TOKENS}`);
   if (parsed.live && !parsed.approval) fail('--allow-live requires --approval-id');
   return parsed;
 }
+function parseJson(bytes: string | Uint8Array, name: string): unknown {
+  try { return JSON.parse(typeof bytes === 'string' ? bytes : new TextDecoder().decode(bytes)); }
+  catch { fail(`invalid_json:${name}`); }
+}
 function readJson(path: string): unknown {
-  try { return JSON.parse(readFileSync(path, 'utf8')); }
-  catch { fail(`invalid_json:${basename(path)}`); }
+  return parseJson(readFileSync(path, 'utf8'), basename(path));
 }
 function assertNoSymlink(path: string, required = false): void {
   if (!existsSync(path)) { if (required) fail(`missing_path:${basename(path)}`); return; }
@@ -131,7 +144,7 @@ function headerFor(args: Args, dataset: string, baseline?: { fileHash: string; m
     threshold: THRESHOLD,
     mode: 'synthetic-dry-run',
     pricing: { per_attempt_micro_usd: PRICE_MICRO_USD, source: 'documented_conservative_64000_input_tokens', billing_contract_verified: false },
-    limits: { max_cost_micro_usd: args.maxCost * 1_000_000, max_requests: args.maxRequests, max_input_tokens: args.maxInputTokens, reserved_input_tokens_per_attempt: RESERVED_INPUT_TOKENS },
+    limits: { max_cost_micro_usd: args.maxCostMicroUsd, max_requests: args.maxRequests, max_input_tokens: args.maxInputTokens, reserved_input_tokens_per_attempt: RESERVED_INPUT_TOKENS },
     ...(baseline ? { baseline: { file_hash: baseline.fileHash, model: baseline.model, prompt_hash: baseline.promptHash } } : {}),
   };
 }
@@ -139,11 +152,16 @@ function recordWithChain(record: Omit<JournalRecord, 'seq' | 'previous_hash'>, s
   const base = { ...record, seq: sequence, previous_hash: previousHash } as JournalRecord;
   return { ...base, hash: journalHash(base) } as JournalRecord;
 }
+function temporaryReportPointerName(entry: string): boolean {
+  return /^\.report\.latest\.[1-9]\d*$/.test(entry);
+}
 function assertExistingCampaignOwnership(output: string): boolean {
   const entries = readdirSync(output);
   if (entries.length === 0) return false;
   const permitted = new Set(['campaign-header.json', 'campaign.journal.jsonl', 'reports', 'report.latest']);
-  if (entries.some((entry) => !permitted.has(entry))) fail('output_not_empty_or_owned_campaign');
+  // Temporary pointers are not trusted here: they can only be recovered after the
+  // campaign header and journal have been validated while the campaign lock is held.
+  if (entries.some((entry) => !permitted.has(entry) && !temporaryReportPointerName(entry))) fail('output_not_empty_or_owned_campaign');
   const header = join(output, 'campaign-header.json');
   const journal = join(output, 'campaign.journal.jsonl');
   const reports = join(output, 'reports');
@@ -172,6 +190,28 @@ function assertExistingCampaignOwnership(output: string): boolean {
     if (!/^[a-f0-9]{64}$/.test(digest) || !existsSync(join(reports, `${digest}.json`))) fail('report_pointer_ownership_invalid');
   }
   return true;
+}
+/** Remove only a complete, verifiable pointer left between its fsync and rename. */
+function recoverTemporaryReportPointers(output: string): void {
+  const temporary = readdirSync(output).filter(temporaryReportPointerName).map((entry) => join(output, entry));
+  if (temporary.length === 0) return;
+  const reports = join(output, 'reports');
+  if (!existsSync(reports)) fail('report_temporary_pointer_ownership_invalid');
+  assertNoSymlink(reports, true);
+  if (!lstatSync(reports).isDirectory()) fail('report_temporary_pointer_ownership_invalid');
+  for (const pointer of temporary) {
+    assertNoSymlink(pointer, true);
+    if (!lstatSync(pointer).isFile()) fail('report_temporary_pointer_ownership_invalid');
+    const payload = readFileSync(pointer, 'utf8');
+    if (!/^[a-f0-9]{64}\n$/.test(payload)) fail('report_temporary_pointer_ownership_invalid');
+    const digest = payload.slice(0, -1);
+    const snapshot = join(reports, `${digest}.json`);
+    if (!existsSync(snapshot)) fail('report_temporary_pointer_ownership_invalid');
+    assertNoSymlink(snapshot, true);
+    if (!lstatSync(snapshot).isFile() || sha256(readFileSync(snapshot, 'utf8')) !== digest) fail('report_temporary_pointer_ownership_invalid');
+  }
+  for (const pointer of temporary) rmSync(pointer);
+  fsyncDirectory(output);
 }
 function ensureHeader(path: string, header: CampaignHeader, output: string, existing: boolean): void {
   const expected = `${canonical(header)}\n`;
@@ -247,7 +287,7 @@ function main(): void {
     assertNoSymlink(path, true);
     if (nested(output, path) || nested(path, output)) fail('baseline_output_path_collision');
     const bytes = readFileSync(path);
-    baselineRaw = readJson(path);
+    baselineRaw = parseJson(bytes, basename(path));
     if (!baselineRaw || typeof baselineRaw !== 'object' || Array.isArray(baselineRaw) || typeof (baselineRaw as Record<string, unknown>).model !== 'string' || typeof (baselineRaw as Record<string, unknown>).prompt_hash !== 'string') fail('baseline_shape_invalid');
     baselineInput = { fileHash: sha256(bytes), model: (baselineRaw as Record<string, string>).model, promptHash: (baselineRaw as Record<string, string>).prompt_hash };
   }
@@ -264,6 +304,8 @@ function main(): void {
     ensureHeader(headerPath, header, output, existing);
     if (!existsSync(journalPath)) { writeFsync(journalPath, ''); fsyncDirectory(output); }
     let replay = replayJournal(readFileSync(journalPath, 'utf8'), header, cases);
+    // Header identity and durable journal semantics are now proven under the lock.
+    recoverTemporaryReportPointers(output);
     let sequence = replay.records.length;
     let previousHash = sequence ? (replay.records.at(-1)! as Record<string, string>).hash : 'GENESIS';
     const orphanCaseRefs = new Set(replay.records
