@@ -245,6 +245,12 @@ test('receipt reasons are validated before serialization and retain the unavaila
   expect(receiptRecord(reservation, { disposition: 'unavailable', reason: 'http_429' }, undefined, 0).outcome).toEqual({ disposition: 'unavailable', reason: 'http_429' });
   const valid = validateResponse(data.mocks.responses.c01);
   expect(receiptRecord(reservation, { ...disposition(valid, .7), reason: 'model_unknown' }, valid, 0).outcome).toMatchObject({ reason: 'model_unknown' });
+  expect(() => receiptRecord(reservation, { disposition: 'unavailable', reason: 'transport_unavailable' }, valid, 0)).toThrow('receipt_prediction_response_mismatch');
+  expect(() => receiptRecord(reservation, disposition(valid, .7), undefined, 0)).toThrow('receipt_prediction_response_mismatch');
+  const unavailable = receiptRecord(reservation, { disposition: 'unavailable', reason: 'transport_unavailable' }, undefined, 0);
+  const classified = receiptRecord(reservation, disposition(valid, .7), valid, 0);
+  expect(unavailable).toMatchObject({ model_returned: null, usage: null });
+  expect(classified).toMatchObject({ model_returned: MODEL, usage: valid.usage });
 });
 
 test('replay rejects re-hashed semantic corruption and preserves orphan reservations in totals', () => {
@@ -260,6 +266,14 @@ test('replay rejects re-hashed semantic corruption and preserves orphan reservat
   expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(forgedObserved)}\n`, h, cases)).toThrow('observed_cost_unverified');
   const unverifiedLive = { ...h, mode: 'live' as const };
   expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(forgedObserved)}\n`, unverifiedLive, cases)).toThrow('observed_cost_unverified');
+  const verifiedLive = { ...unverifiedLive, pricing: { ...h.pricing, billing_contract_verified: true } };
+  expect(replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(forgedObserved)}\n`, verifiedLive, cases).observedProviderCostMicroUsd).toBe(forgedObserved.observed_provider_cost_micro_usd);
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(forgedObserved)}\n`)).toThrow('observed_cost_unverified');
+  const pendingAgain = seal(reservationRecord(h, cases[0]!, 'a2'), 2, reserve.hash);
+  const terminalAfterTwo = seal(receiptRecord(reserve, disposition(validateResponse(data.mocks.responses.c01), .7), validateResponse(data.mocks.responses.c01), 1), 3, pendingAgain.hash);
+  expect(replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(pendingAgain)}\n${JSON.stringify(terminalAfterTwo)}\n`).requests).toBe(2);
+  const afterTerminal = seal(reservationRecord(h, cases[0]!, 'a3'), 3, receipt.hash);
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(receipt)}\n${JSON.stringify(afterTerminal)}\n`)).toThrow('reservation_after_case_completion');
   const invalid = structuredClone(receipt); invalid.outcome.disposition = 'abstain'; invalid.hash = journalHash(invalid);
   expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(invalid)}\n`, h, cases)).toThrow('ledger_semantics_invalid');
   const over = structuredClone(receipt); over.usage.input_tokens = RESERVED_INPUT_TOKENS + 1; over.estimated_cost_micro_usd = Math.ceil(over.usage.input_tokens * 42 / 1000); over.hash = journalHash(over);
@@ -272,7 +286,7 @@ test('replay rejects re-hashed semantic corruption and preserves orphan reservat
   expect(() => replayJournal(`${JSON.stringify(reserve)}\n`, overBudget, cases)).toThrow('ledger_totals_exceed_header_limits');
 });
 
-test('metrics count abstain/unavailable as primary misses and expose exact distributions and absent macro classes', () => {
+test('metrics separate raw-choice calibration from threshold-policy outcomes', () => {
   const p = { no_counterfactual_signal: .5, signal_not_emitted: .5, expected_gate_block: 0, order_not_sent: 0, broker_not_filled: 0, fill_not_reconciled: 0, fidelity_failed: 0, unknown: 0 } as const;
   const result = metrics([
     row('no_counterfactual_signal', 'no_counterfactual_signal', 'classified', { probabilities: p, confidence: .5 }),
@@ -283,8 +297,25 @@ test('metrics count abstain/unavailable as primary misses and expose exact distr
   expect(result.topk).toEqual({ k: 3, denominator: 3, correct: 1, accuracy: 1 / 3 });
   expect(result.critical_paired_misses).toEqual({ denominator: 1, misses: 1 });
   expect(result.distributions.brier).toBe(1);
-  expect(result.distributions.calibration[5]).toMatchObject({ count: 2, accuracy: .5, confidence: .5 });
+  expect(result.distributions.calibration[5]).toMatchObject({ count: 2, accuracy: 1, operational_accuracy: .5, confidence: .5 });
   expect(result.recall.broker_not_filled).toBeNull();
+
+  const abstainedCorrect = metrics([row('order_not_sent', 'order_not_sent', 'abstain', { confidence: .4 })]);
+  expect(abstainedCorrect.top1).toEqual({ denominator: 1, correct: 0, accuracy: 0 });
+  expect(abstainedCorrect.topk).toEqual({ k: 3, denominator: 1, correct: 0, accuracy: 0 });
+  expect(abstainedCorrect.coverage).toBe(0);
+  expect(abstainedCorrect.distributions.calibration[4]).toMatchObject({ count: 1, accuracy: 1, operational_accuracy: 0, confidence: .4 });
+
+  const abstainedWrong = metrics([row('order_not_sent', 'broker_not_filled', 'abstain', { confidence: .4 })]);
+  expect(abstainedWrong.distributions.calibration[4]).toMatchObject({ count: 1, accuracy: 0, operational_accuracy: 0, confidence: .4 });
+
+  // Baseline classification remains independent of the candidate threshold: the same
+  // raw prediction calibrates identically but only the candidate abstention is a miss.
+  const classifiedBaseline = metrics([row('order_not_sent', 'order_not_sent', 'classified', { confidence: .4 })]);
+  expect(classifiedBaseline.distributions.calibration[4]).toMatchObject({ accuracy: 1, operational_accuracy: 1 });
+  expect(classifiedBaseline.distributions.calibration[4].accuracy).toBe(abstainedCorrect.distributions.calibration[4].accuracy);
+  expect(classifiedBaseline.end_to_end_accuracy).toBe(1);
+  expect(abstainedCorrect.end_to_end_accuracy).toBe(0);
 });
 
 test('metrics rank top-3 independently from top-1, preserve operational misses, and disclose missing distributions', () => {
@@ -316,6 +347,16 @@ test('metrics use committed categorical choices and exact tied top-k ranking', (
   expect(result.topk).toEqual({ k: 3, denominator: 4, correct: 2, accuracy: .5 });
   expect(result.conditional.valid_distribution_top3).toEqual({ denominator: 2, correct: 1, accuracy: .5 });
   expect(result.distributions).toMatchObject({ valid: 2, missing: 2 });
+
+  const categoricalCalibration = metrics([
+    row('order_not_sent', 'order_not_sent', 'classified', { confidence: 0 }),
+    row('order_not_sent', 'broker_not_filled', 'classified', { confidence: .95 }),
+    row('order_not_sent', undefined, 'unavailable', { confidence: .5 }),
+    row('order_not_sent', 'order_not_sent', 'classified'),
+  ]);
+  expect(categoricalCalibration.distributions).toMatchObject({ valid: 0, missing: 4, brier: null, confidence_calibration_denominator: 2, missing_confidence: 1, unscorable_confidence: 1 });
+  expect(categoricalCalibration.distributions.calibration[0]).toMatchObject({ count: 1, accuracy: 1, confidence: 0 });
+  expect(categoricalCalibration.distributions.calibration[9]).toMatchObject({ count: 1, accuracy: 0, confidence: .95 });
 });
 
 test('metrics retain distributions for Brier but exclude omitted confidence from calibration', () => {
@@ -336,6 +377,9 @@ test('metrics retain distributions for Brier but exclude omitted confidence from
   expect(result.distributions.missing_confidence).toBe(1);
   expect(result.distributions.calibration[0]).toMatchObject({ count: 1, confidence: 0 });
   expect(result.distributions.calibration[8]).toMatchObject({ count: 1, confidence: .8 });
+  const mixed = metrics([...baselineMetricRows(baseline.receipts, cases), row('order_not_sent', 'order_not_sent', 'classified', { confidence: .6 })]);
+  expect(mixed.distributions).toMatchObject({ valid: 3, missing: 1, brier: 0, confidence_calibration_denominator: 3, missing_confidence: 1, unscorable_confidence: 0 });
+  expect(mixed.distributions.calibration[6]).toMatchObject({ count: 1, accuracy: 1, confidence: .6 });
 });
 
 test('metrics sum retries per row and never label case latency as attempt latency', () => {
@@ -420,13 +464,55 @@ test('CLI parses positive fixed-point USD caps exactly without floating-point ro
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('CLI refuses sentinel directories, aliases, symlinks and source collisions without modifying sources', () => {
+test('CLI rejects unsafe dataset leaves before reading any dataset evidence', () => {
   const root = mkdtempSync(join(tmpdir(), 'jev-shadow-path-')); const run = (args: string[]) => Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), ...args], { cwd: ROOT });
+  const sourceBytes = Object.fromEntries(['manifest.json', ...files].map((leaf) => [leaf, readFileSync(join(fixture, leaf), 'utf8')]));
+  const readSpy = join(root, 'dataset-read-spy.ts');
+  const runWithReadSpy = (args: string[], dataset: string) => {
+    const protectedLeaves = ['manifest.json', ...files].map((leaf) => resolve(dataset, leaf));
+    writeFileSync(readSpy, `
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+const require = createRequire(import.meta.url); const fs = require('node:fs');
+const protectedLeaves = new Set(${JSON.stringify(protectedLeaves)});
+const original = fs.readFileSync.bind(fs);
+fs.readFileSync = (path: unknown, ...rest: unknown[]) => {
+  if (protectedLeaves.has(String(path))) throw new Error('forbidden_dataset_read');
+  return original(path, ...rest);
+};
+syncBuiltinESMExports();
+`);
+    return Bun.spawnSync(['bun', '--preload', readSpy, join(ROOT, 'scripts/jev_fidelity_shadow.ts'), ...args], { cwd: ROOT });
+  };
   try {
     const sentinel = join(root, 'sentinel'); mkdirSync(sentinel); writeFileSync(join(sentinel, 'keep'), 'unchanged');
     expect(run(['--dataset', fixture, '--out', sentinel]).exitCode).not.toBe(0); expect(readFileSync(join(sentinel, 'keep'), 'utf8')).toBe('unchanged');
     expect(run(['--dataset', fixture, '--out', fixture]).exitCode).not.toBe(0);
     const linked = join(root, 'linked'); symlinkSync(root, linked); expect(run(['--dataset', fixture, '--out', join(linked, 'out')]).exitCode).not.toBe(0);
+
+    // The spy protects every leaf in each invalid copy. A validation order that reads
+    // manifest/evidence before lstat rejection fails with forbidden_dataset_read.
+    const safeTarget = join(root, 'safe-sentinel.json'); writeFileSync(safeTarget, '{"must_not_be_read":true}');
+    for (const leaf of ['manifest.json', ...files]) {
+      const dataset = join(root, `symlink-${leaf}`); cpSync(fixture, dataset, { recursive: true });
+      rmSync(join(dataset, leaf)); symlinkSync(safeTarget, join(dataset, leaf));
+      const out = join(root, `out-${leaf}`);
+      const result = runWithReadSpy(['--dataset', dataset, '--out', out], dataset);
+      expect(result.exitCode).not.toBe(0); expect(result.stderr.toString()).toContain(`symlink_path_rejected:${leaf}`); expect(result.stderr.toString()).not.toContain('forbidden_dataset_read'); expect(existsSync(out)).toBe(false);
+      if (leaf === 'manifest.json') {
+        const explicitOut = join(root, 'out-explicit-manifest');
+        const explicit = runWithReadSpy(['--dataset', join(dataset, leaf), '--out', explicitOut], dataset);
+        expect(explicit.exitCode).not.toBe(0); expect(explicit.stderr.toString()).toContain('symlink_path_rejected:manifest.json'); expect(explicit.stderr.toString()).not.toContain('forbidden_dataset_read'); expect(existsSync(explicitOut)).toBe(false);
+      }
+    }
+    const dangling = join(root, 'dangling-dataset'); cpSync(fixture, dangling, { recursive: true });
+    rmSync(join(dangling, 'mock-responses.json')); symlinkSync(join(root, 'missing-target'), join(dangling, 'mock-responses.json'));
+    const danglingOut = join(root, 'out-dangling'); const danglingResult = runWithReadSpy(['--dataset', dangling, '--out', danglingOut], dangling);
+    expect(danglingResult.exitCode).not.toBe(0); expect(danglingResult.stderr.toString()).toContain('symlink_path_rejected:mock-responses.json'); expect(danglingResult.stderr.toString()).not.toContain('forbidden_dataset_read'); expect(existsSync(danglingOut)).toBe(false);
+    const nonregular = join(root, 'nonregular-dataset'); cpSync(fixture, nonregular, { recursive: true });
+    rmSync(join(nonregular, 'evidence.json')); mkdirSync(join(nonregular, 'evidence.json'));
+    const nonregularOut = join(root, 'out-nonregular'); const nonregularResult = runWithReadSpy(['--dataset', nonregular, '--out', nonregularOut], nonregular);
+    expect(nonregularResult.exitCode).not.toBe(0); expect(nonregularResult.stderr.toString()).toContain('dataset_input_not_regular:evidence.json'); expect(nonregularResult.stderr.toString()).not.toContain('forbidden_dataset_read'); expect(existsSync(nonregularOut)).toBe(false);
+    for (const [leaf, bytes] of Object.entries(sourceBytes)) expect(readFileSync(join(fixture, leaf), 'utf8')).toBe(bytes);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -519,6 +605,44 @@ test('CLI resumes owned partial journals, preserves orphan reserves, and rejects
       expect(run(['--dataset', fixture, '--out', out]).exitCode).not.toBe(0);
       expect(readFileSync(join(out, artifact), 'utf8')).toBe(original);
     }
+
+    // Delay B immediately before lock acquisition while A creates a one-request
+    // campaign. Capture A's bytes before B acquires the lock; final artifacts must
+    // equal that independent before-snapshot, not merely a later reread.
+    const raceOut = join(root, 'ownership-race'); const preload = join(root, 'race-preload.ts'); const raceProof = join(root, 'ownership-race-proof.json');
+    writeFileSync(preload, `
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+const require = createRequire(import.meta.url); const fs = require('node:fs');
+const original = fs.openSync.bind(fs); let injected = false;
+fs.openSync = (path: string, flags: string, ...rest: unknown[]) => {
+  if (!injected && String(path).endsWith('.campaign.lock') && flags === 'wx') {
+    injected = true;
+    const child = Bun.spawnSync(['bun', ${JSON.stringify(join(ROOT, 'scripts/jev_fidelity_shadow.ts'))}, '--dataset', ${JSON.stringify(fixture)}, '--out', ${JSON.stringify(raceOut)}, '--max-requests', '1'], { cwd: ${JSON.stringify(ROOT)} });
+    if (child.exitCode === 0) throw new Error('race_child_unexpected_success');
+    fs.writeFileSync(${JSON.stringify(raceProof)}, JSON.stringify({
+      header: fs.readFileSync(${JSON.stringify(join(raceOut, 'campaign-header.json'))}, 'utf8'),
+      journal: fs.readFileSync(${JSON.stringify(join(raceOut, 'campaign.journal.jsonl'))}, 'utf8'),
+    }));
+  }
+  return original(path, flags, ...rest);
+};
+syncBuiltinESMExports();
+`);
+    const raced = Bun.spawnSync(['bun', '--preload', preload, join(ROOT, 'scripts/jev_fidelity_shadow.ts'), '--dataset', fixture, '--out', raceOut], { cwd: ROOT });
+    const raceBefore = JSON.parse(readFileSync(raceProof, 'utf8'));
+    const raceHeader = readFileSync(join(raceOut, 'campaign-header.json'), 'utf8');
+    const raceJournal = readFileSync(join(raceOut, 'campaign.journal.jsonl'), 'utf8');
+    const originalReplay = replayJournal(raceBefore.journal, JSON.parse(raceBefore.header), cases);
+    const finalReplay = replayJournal(raceJournal, JSON.parse(raceHeader), cases);
+    expect(raced.exitCode).not.toBe(0); expect(raced.stderr.toString()).toContain('campaign_header_mismatch');
+    expect(JSON.parse(raceBefore.header).limits.max_requests).toBe(1);
+    expect(originalReplay.records.filter((record) => record.kind === 'reservation')).toHaveLength(1);
+    expect(originalReplay.records.filter((record) => record.kind === 'receipt')).toHaveLength(1);
+    expect(originalReplay.completed.size).toBe(1);
+    expect(raceHeader).toBe(raceBefore.header);
+    expect(raceJournal).toBe(raceBefore.journal);
+    expect(finalReplay.records.filter((record) => record.kind === 'reservation')).toHaveLength(1);
+    expect(finalReplay.records.filter((record) => record.kind === 'receipt')).toHaveLength(1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

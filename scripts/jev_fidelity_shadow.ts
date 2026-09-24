@@ -64,12 +64,13 @@ function parseJson(bytes: string | Uint8Array, name: string): unknown {
   try { return JSON.parse(typeof bytes === 'string' ? bytes : new TextDecoder().decode(bytes)); }
   catch { fail(`invalid_json:${name}`); }
 }
-function readJson(path: string): unknown {
-  return parseJson(readFileSync(path, 'utf8'), basename(path));
-}
 function assertNoSymlink(path: string, required = false): void {
-  if (!existsSync(path)) { if (required) fail(`missing_path:${basename(path)}`); return; }
-  if (lstatSync(path).isSymbolicLink()) fail(`symlink_path_rejected:${basename(path)}`);
+  try {
+    if (lstatSync(path).isSymbolicLink()) fail(`symlink_path_rejected:${basename(path)}`);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('symlink_path_rejected:')) throw error;
+    if (required) fail(`missing_path:${basename(path)}`);
+  }
 }
 /** Reject every existing component: resolve() alone does not protect parent symlink traversal. */
 function assertNoSymlinkAncestors(path: string): void {
@@ -78,10 +79,10 @@ function assertNoSymlinkAncestors(path: string): void {
   let current = root;
   for (const part of relative(root, resolved).split('/').filter(Boolean)) {
     current = join(current, part);
-    if (existsSync(current) && lstatSync(current).isSymbolicLink()) fail(`symlink_path_rejected:${basename(current)}`);
+    assertNoSymlink(current);
   }
 }
-function writeFsync(path: string, content: string, mode: 'w' | 'a' = 'w'): void {
+function writeFsync(path: string, content: string, mode: 'w' | 'a' | 'wx' = 'w'): void {
   assertNoSymlinkAncestors(dirname(path));
   assertNoSymlink(path);
   const descriptor = openSync(path, mode);
@@ -120,23 +121,31 @@ function datasetDirectory(value: string): string {
   if (!lstatSync(directory).isDirectory()) fail('dataset_not_directory');
   return realpathSync(directory);
 }
-function hashes(directory: string): Record<string, string> {
-  return Object.fromEntries(['evidence.json', 'labels.json', 'mock-responses.json'].map((file) => {
-    const path = join(directory, file);
+const DATASET_FILES = ['manifest.json', 'evidence.json', 'labels.json', 'mock-responses.json'] as const;
+type DatasetFile = typeof DATASET_FILES[number];
+type DatasetSnapshot = Record<DatasetFile, Uint8Array>;
+/** Validate every leaf with lstat before reading any dataset content. */
+function readDatasetSnapshot(directory: string): DatasetSnapshot {
+  const paths = DATASET_FILES.map((file) => [file, join(directory, file)] as const);
+  for (const [file, path] of paths) {
     assertNoSymlink(path, true);
-    return [file, sha256(readFileSync(path))];
-  }));
+    if (!lstatSync(path).isFile()) fail(`dataset_input_not_regular:${file}`);
+  }
+  return Object.fromEntries(paths.map(([file, path]) => [file, readFileSync(path)])) as DatasetSnapshot;
+}
+function sourceHashes(snapshot: DatasetSnapshot): Record<string, string> {
+  return Object.fromEntries(['evidence.json', 'labels.json', 'mock-responses.json'].map((file) => [file, sha256(snapshot[file])]));
 }
 function nested(parent: string, child: string): boolean {
   const rel = relative(parent, child);
   // Only path segments escape: literal names such as "..out" are children.
   return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
 }
-function headerFor(args: Args, dataset: string, baseline?: { fileHash: string; model: string; promptHash: string }): CampaignHeader {
+function headerFor(args: Args, manifestBytes: Uint8Array, baseline?: { fileHash: string; model: string; promptHash: string }): CampaignHeader {
   return {
     version: 3,
     campaign_id: sha256(resolve(args.out!)),
-    dataset_hash: sha256(readFileSync(join(dataset, 'manifest.json'))),
+    dataset_hash: sha256(manifestBytes),
     dataset_version: DATASET_VERSION,
     question_hash: questionHash(),
     question_version: 'jev-fidelity-boundary/v1',
@@ -155,10 +164,13 @@ function recordWithChain(record: Omit<JournalRecord, 'seq' | 'previous_hash'>, s
 function temporaryReportPointerName(entry: string): boolean {
   return /^\.report\.latest\.[1-9]\d*$/.test(entry);
 }
-function assertExistingCampaignOwnership(output: string): boolean {
+function assertExistingCampaignOwnership(output: string, holdingCampaignLock = false): boolean {
   const entries = readdirSync(output);
-  if (entries.length === 0) return false;
   const permitted = new Set(['campaign-header.json', 'campaign.journal.jsonl', 'reports', 'report.latest']);
+  // This is called only after successful exclusive acquisition; no foreign lock can
+  // occupy this name, so the one lock entry is necessarily ours.
+  if (holdingCampaignLock) permitted.add('.campaign.lock');
+  if (entries.length === (holdingCampaignLock ? 1 : 0) && (!holdingCampaignLock || entries[0] === '.campaign.lock')) return false;
   // Temporary pointers are not trusted here: they can only be recovered after the
   // campaign header and journal have been validated while the campaign lock is held.
   if (entries.some((entry) => !permitted.has(entry) && !temporaryReportPointerName(entry))) fail('output_not_empty_or_owned_campaign');
@@ -219,7 +231,7 @@ function ensureHeader(path: string, header: CampaignHeader, output: string, exis
     if (readFileSync(path, 'utf8') !== expected) fail('campaign_header_mismatch');
     return;
   }
-  writeFsync(path, expected);
+  writeFsync(path, expected, 'wx');
   fsyncDirectory(output);
 }
 function rowsFromReplay(cases: Case[], replay: ReturnType<typeof replayJournal>) {
@@ -276,8 +288,15 @@ function main(): void {
   const output = resolve(args.out!);
   assertNoSymlinkAncestors(output);
   if (nested(dataset, output) || nested(output, dataset)) fail('dataset_output_path_collision');
-  const raw = { manifest: readJson(join(dataset, 'manifest.json')), evidence: readJson(join(dataset, 'evidence.json')), labels: readJson(join(dataset, 'labels.json')), mocks: readJson(join(dataset, 'mock-responses.json')) } as Dataset;
-  const cases = validateDataset(raw, hashes(dataset));
+  const datasetSnapshot = readDatasetSnapshot(dataset);
+  const raw = {
+    manifest: parseJson(datasetSnapshot['manifest.json'], 'manifest.json'),
+    evidence: parseJson(datasetSnapshot['evidence.json'], 'evidence.json'),
+    labels: parseJson(datasetSnapshot['labels.json'], 'labels.json'),
+    mocks: parseJson(datasetSnapshot['mock-responses.json'], 'mock-responses.json'),
+  } as Dataset;
+  const datasetSourceHashes = sourceHashes(datasetSnapshot);
+  const cases = validateDataset(raw, datasetSourceHashes);
   if (!raw.manifest.approval.synthetic) fail('dry_run_requires_synthetic_dataset');
   let baselineRaw: unknown;
   let baselineInput: { fileHash: string; model: string; promptHash: string } | undefined;
@@ -292,17 +311,19 @@ function main(): void {
     baselineInput = { fileHash: sha256(bytes), model: (baselineRaw as Record<string, string>).model, promptHash: (baselineRaw as Record<string, string>).prompt_hash };
   }
   // Validate the optional external baseline before creating any campaign artifact.
-  const preparedHeader = headerFor(args, dataset, baselineInput);
+  const preparedHeader = headerFor(args, datasetSnapshot['manifest.json'], baselineInput);
   const preparedBaseline = args.baseline ? ingestBaseline(baselineRaw, preparedHeader, cases) : undefined;
   createEmptyOutput(output);
-  const existing = assertExistingCampaignOwnership(output);
   const release = acquireLock(output);
   try {
+    // Ownership and the creation/resume decision must be derived after acquiring the
+    // campaign lock; a pre-lock directory listing is only a stale observation.
+    const existing = assertExistingCampaignOwnership(output, true);
     const header = preparedHeader;
     const headerPath = join(output, 'campaign-header.json');
     const journalPath = join(output, 'campaign.journal.jsonl');
     ensureHeader(headerPath, header, output, existing);
-    if (!existsSync(journalPath)) { writeFsync(journalPath, ''); fsyncDirectory(output); }
+    if (!existsSync(journalPath)) { writeFsync(journalPath, '', 'wx'); fsyncDirectory(output); }
     let replay = replayJournal(readFileSync(journalPath, 'utf8'), header, cases);
     // Header identity and durable journal semantics are now proven under the lock.
     recoverTemporaryReportPointers(output);
@@ -339,7 +360,7 @@ function main(): void {
       synthetic: true,
       decision: 'BLOCKED_SYNTHETIC_FEASIBILITY_ONLY',
       dataset: raw.manifest.approval,
-      source_hashes: hashes(dataset),
+      source_hashes: datasetSourceHashes,
       canonical_projection_hashes: Object.fromEntries(cases.map((item) => [item.ref, sha256(canonical(projectObservation(item.evidence)))])),
       metrics: { overall_descriptive: candidateMetrics, by_split: splitMetrics(rows), feasibility_claim: 'BLOCKED_SYNTHETIC_VALIDATION_AND_HOLDOUT' },
       baseline: { status: baseline.status, receipts: baseline.receipts.length, provenance: baseline.provenance ?? null, metrics: baseline.status === 'MATCHED' ? metrics(baselineRows) : null, comparison: baseline.status === 'MATCHED' ? comparison(rows, baselineRows) : { status: 'BLOCKED_MISSING_OR_UNEQUAL_INFORMATION' } },

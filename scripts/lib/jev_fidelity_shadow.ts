@@ -469,7 +469,7 @@ function ledgerRecord(raw: unknown, index: number, previous: string, header?: Ca
     if (raw.model_requested !== MODEL || !record(raw.outcome) || !safeInteger(raw.estimated_cost_micro_usd) || raw.estimated_cost_micro_usd < 0 || !safeInteger(raw.observed_provider_cost_micro_usd) || raw.observed_provider_cost_micro_usd < 0 || !safeInteger(raw.latency_ms) || raw.latency_ms < 0 || typeof raw.latency_observed !== 'boolean' || !validOutcome(raw.outcome, raw, header)) throw new Error('ledger_semantics_invalid');
     if (raw.usage !== null && (!exactKeys(raw.usage, ['input_tokens', 'output_tokens']) || !safeInteger(raw.usage.input_tokens) || raw.usage.input_tokens < 0 || !safeInteger(raw.usage.output_tokens) || raw.usage.output_tokens < 0 || raw.estimated_cost_micro_usd !== estimatedCost(raw.usage.input_tokens))) throw new Error('ledger_semantics_invalid');
     if (raw.usage === null && raw.estimated_cost_micro_usd !== 0) throw new Error('ledger_semantics_invalid');
-    if (raw.observed_provider_cost_micro_usd !== 0 && (header?.mode === 'synthetic-dry-run' || header?.pricing.billing_contract_verified === false)) throw new Error('observed_cost_unverified');
+    if (raw.observed_provider_cost_micro_usd !== 0 && (header?.mode !== 'live' || header.pricing.billing_contract_verified !== true)) throw new Error('observed_cost_unverified');
     if (raw.observed_provider_cost_micro_usd !== 0 && raw.observed_provider_cost_micro_usd !== raw.estimated_cost_micro_usd) throw new Error('observed_cost_not_usage_derived');
   }
   return raw as JournalRecord;
@@ -497,7 +497,9 @@ export function replayJournal(text: string, header?: CampaignHeader, cases?: Cas
     if (item.kind === 'reservation') {
       if (reservations.has(item.attempt_id)) throw new Error('duplicate_attempt_reservation');
       const expected = header ? caseByRef.get(item.case_ref) : undefined;
-      if (header && (!expected || expected.group !== item.group || expected.split !== item.split || item.dataset_hash !== header.dataset_hash || item.dataset_version !== header.dataset_version || item.question_hash !== header.question_hash || item.question_version !== header.question_version || item.threshold !== header.threshold || item.model !== header.model || item.reserve_micro_usd !== header.pricing.per_attempt_micro_usd || item.request_tokens !== header.limits.reserved_input_tokens_per_attempt || item.input_state_hash !== sha256(canonical(projectObservation(expected.evidence))) || completed.has(item.case_ref))) throw new Error('ledger_header_or_case_mismatch');
+      if (header && (!expected || expected.group !== item.group || expected.split !== item.split || item.dataset_hash !== header.dataset_hash || item.dataset_version !== header.dataset_version || item.question_hash !== header.question_hash || item.question_version !== header.question_version || item.threshold !== header.threshold || item.model !== header.model || item.reserve_micro_usd !== header.pricing.per_attempt_micro_usd || item.request_tokens !== header.limits.reserved_input_tokens_per_attempt || item.input_state_hash !== sha256(canonical(projectObservation(expected.evidence))))) throw new Error('ledger_header_or_case_mismatch');
+      // Headerless replay remains conservative: a case terminal receipt closes it.
+      if (completed.has(item.case_ref)) throw new Error('reservation_after_case_completion');
       reserved = checkedAdd(reserved, item.reserve_micro_usd);
       requests = checkedAdd(requests, 1);
       reservedTokens = checkedAdd(reservedTokens, item.request_tokens);
@@ -528,6 +530,7 @@ export function reservationRecord(header: CampaignHeader, item: Case, attemptId:
 }
 export function receiptRecord(attempt: Reservation, prediction: ParsedPrediction, response: ChoiceResponse | undefined, latencyMs: number, latencyObserved = false): Omit<Receipt, 'seq' | 'previous_hash'> {
   if (!Number.isFinite(latencyMs) || latencyMs < 0) throw new Error('latency_invalid');
+  if ((prediction.disposition === 'unavailable') !== (response === undefined)) throw new Error('receipt_prediction_response_mismatch');
   const reason = prediction.disposition === 'unavailable' ? prediction.reason ?? 'unavailable' : prediction.reason;
   if (reason !== undefined && !safeReason(reason)) throw new Error('receipt_reason_invalid');
   const outcome: ReceiptOutcome = prediction.disposition === 'unavailable'
@@ -582,14 +585,20 @@ export function metrics(rows: MetricRow[]) {
   // unranked choice remains a miss, while abstain/unavailable remain operational misses.
   const topKCorrect = labeled.filter((row) => committedCategoricalHit(row) || ((row.disposition === 'classified' || row.disposition === 'unknown') && row.probabilities !== undefined && topChoices(row).includes(row.actual!))).length;
   const validTopK = distributions.filter((row) => topChoices(row).includes(row.actual!)).length;
-  const confidenceRows = distributions.filter((row) => row.confidence !== undefined);
-  const bins = Array.from({ length: 10 }, (_, index) => ({ lower: index / 10, upper: (index + 1) / 10, count: 0, accuracySum: 0, confidenceSum: 0 }));
+  // Calibration attaches confidence to the provider's raw choice, independently of
+  // threshold policy. Operational accuracy remains separately visible for abstentions.
+  const hasConfidence = (row: MetricRow) => typeof row.confidence === 'number' && Number.isFinite(row.confidence) && row.confidence >= 0 && row.confidence <= 1;
+  const confidencePresent = labeled.filter(hasConfidence);
+  const confidenceRows = confidencePresent.filter((row) => isBoundary(row.rawChoice));
+  const unscorableConfidence = confidencePresent.length - confidenceRows.length;
+  const bins = Array.from({ length: 10 }, (_, index) => ({ lower: index / 10, upper: (index + 1) / 10, count: 0, rawAccuracySum: 0, operationalAccuracySum: 0, confidenceSum: 0 }));
   for (const row of confidenceRows) {
     const confidence = row.confidence!;
     const bin = bins[Math.min(9, Math.floor(confidence * 10))]!;
     bin.count++;
     bin.confidenceSum += confidence;
-    bin.accuracySum += operationalSuccess(row) ? 1 : 0;
+    bin.rawAccuracySum += row.rawChoice === row.actual ? 1 : 0;
+    bin.operationalAccuracySum += operationalSuccess(row) ? 1 : 0;
   }
   const macroValues = Object.values(recall).filter((value): value is number => value !== null);
   const observedLatencies = rows.filter((row) => row.latencyObserved && row.latencyMs !== undefined).map((row) => row.latencyMs!);
@@ -632,8 +641,9 @@ export function metrics(rows: MetricRow[]) {
       missing: labeled.length - distributions.length,
       brier: brierValues.length ? brierValues.reduce((sum, value) => sum + value, 0) / brierValues.length : null,
       confidence_calibration_denominator: confidenceRows.length,
-      missing_confidence: distributions.length - confidenceRows.length,
-      calibration: bins.map((bin) => ({ range: [bin.lower, bin.upper], count: bin.count, accuracy: bin.count ? bin.accuracySum / bin.count : null, confidence: bin.count ? bin.confidenceSum / bin.count : null })),
+      missing_confidence: labeled.length - confidencePresent.length,
+      unscorable_confidence: unscorableConfidence,
+      calibration: bins.map((bin) => ({ range: [bin.lower, bin.upper], count: bin.count, accuracy: bin.count ? bin.rawAccuracySum / bin.count : null, operational_accuracy: bin.count ? bin.operationalAccuracySum / bin.count : null, confidence: bin.count ? bin.confidenceSum / bin.count : null })),
     },
     grouped_paired_bootstrap: { status: 'unavailable_without_matched_baseline', seed: 2012 },
   };
