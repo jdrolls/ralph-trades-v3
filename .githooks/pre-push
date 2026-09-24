@@ -1,0 +1,167 @@
+#!/usr/bin/env bun
+
+const OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const WORKFLOW_PATH_PATTERN = /^\.github\/workflows\/.+\.ya?ml$/;
+
+class HookFailure extends Error {}
+
+function commandLabel(args: string[]): string {
+  return `git ${args.join(" ")}`;
+}
+
+function runGit(args: string[]): string {
+  let result: ReturnType<typeof Bun.spawnSync>;
+
+  try {
+    result = Bun.spawnSync(["git", ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (error) {
+    throw new HookFailure(
+      `${commandLabel(args)} could not start: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const stdout = new TextDecoder().decode(result.stdout).trimEnd();
+  const stderr = new TextDecoder().decode(result.stderr).trim();
+  if (result.exitCode !== 0) {
+    throw new HookFailure(
+      `${commandLabel(args)} failed${result.exitCode === null ? "" : ` with exit ${result.exitCode}`}: ${stderr || stdout || "no error output"}`,
+    );
+  }
+
+  return stdout;
+}
+
+function validateRef(ref: string, label: string): void {
+  if (!ref.startsWith("refs/")) {
+    throw new HookFailure(`${label} must be a full refname, received ${JSON.stringify(ref)}.`);
+  }
+  runGit(["check-ref-format", ref]);
+}
+
+function validateOid(oid: string, label: string): void {
+  if (!OID_PATTERN.test(oid)) {
+    throw new HookFailure(`${label} must be a 40- or 64-character object ID, received ${JSON.stringify(oid)}.`);
+  }
+}
+
+function isZeroOid(oid: string): boolean {
+  return /^0+$/.test(oid);
+}
+
+function resolveCommit(revision: string, label: string): string {
+  let commit: string;
+  try {
+    commit = runGit(["rev-parse", "--verify", `${revision}^{commit}`]).trim();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new HookFailure(`${label} does not resolve to an available commit: ${detail}`);
+  }
+
+  validateOid(commit, `${label} resolved commit`);
+  return commit;
+}
+
+function mergeBase(localCommit: string): string {
+  const mainCommit = resolveCommit("origin/main", "origin/main");
+  let base: string;
+  try {
+    base = runGit(["merge-base", localCommit, mainCommit]).trim();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new HookFailure(
+      `could not find a merge-base between ${localCommit} and origin/main for a new remote branch: ${detail}`,
+    );
+  }
+
+  validateOid(base, "merge-base");
+  return base;
+}
+
+function rejectWorkflowFiles(localCommit: string, localRef: string): void {
+  const treePaths = runGit(["ls-tree", "-r", "-z", "--name-only", localCommit, "--", ".github/workflows"]);
+  const workflowPaths = treePaths
+    .split("\0")
+    .filter((path) => WORKFLOW_PATH_PATTERN.test(path));
+
+  if (workflowPaths.length > 0) {
+    throw new HookFailure(
+      `${localRef} (${localCommit}) contains forbidden GitHub Actions workflow file(s): ${workflowPaths.join(", ")}.`,
+    );
+  }
+}
+
+function rejectWhitespaceErrors(baseCommit: string, localCommit: string, localRef: string): void {
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync(["git", "diff", "--check", baseCommit, localCommit], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (error) {
+    throw new HookFailure(
+      `git diff --check could not start: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const stdout = new TextDecoder().decode(result.stdout).trim();
+  const stderr = new TextDecoder().decode(result.stderr).trim();
+  if (result.exitCode === 0 && stdout.length === 0 && stderr.length === 0) {
+    return;
+  }
+  if (result.exitCode === 2) {
+    throw new HookFailure(
+      `whitespace errors in ${localRef} from ${baseCommit} to ${localCommit}:\n${stdout || stderr || "git diff --check reported whitespace errors without details"}`,
+    );
+  }
+
+  throw new HookFailure(
+    `git diff --check failed for ${localRef} from ${baseCommit} to ${localCommit}${result.exitCode === null ? "" : ` with exit ${result.exitCode}`}: ${stderr || stdout || "no error output"}`,
+  );
+}
+
+function checkUpdate(line: string, lineNumber: number): void {
+  const fields = line.trim().split(/\s+/);
+  if (fields.length !== 4) {
+    throw new HookFailure(
+      `stdin line ${lineNumber} must contain local-ref, local-sha, remote-ref, and remote-sha; received ${JSON.stringify(line)}.`,
+    );
+  }
+
+  const [localRef, localOid, remoteRef, remoteOid] = fields;
+  validateOid(localOid, `stdin line ${lineNumber} local SHA`);
+  if (isZeroOid(localOid)) {
+    return;
+  }
+
+  validateRef(localRef, `stdin line ${lineNumber} local ref`);
+  validateRef(remoteRef, `stdin line ${lineNumber} remote ref`);
+  validateOid(remoteOid, `stdin line ${lineNumber} remote SHA`);
+
+  const localCommit = resolveCommit(localOid, `stdin line ${lineNumber} local SHA`);
+  rejectWorkflowFiles(localCommit, localRef);
+
+  const baseCommit = isZeroOid(remoteOid)
+    ? mergeBase(localCommit)
+    : resolveCommit(remoteOid, `stdin line ${lineNumber} remote SHA`);
+  rejectWhitespaceErrors(baseCommit, localCommit, localRef);
+}
+
+async function main(): Promise<void> {
+  const input = await Bun.stdin.text();
+  const lines = input.split(/\r?\n/).filter((line) => line.trim().length > 0);
+
+  for (const [index, line] of lines.entries()) {
+    checkUpdate(line, index + 1);
+  }
+}
+
+try {
+  await main();
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`pre-push guard blocked the push: ${message}`);
+  process.exit(1);
+}
