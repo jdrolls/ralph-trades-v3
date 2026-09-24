@@ -1,39 +1,27 @@
 # Remote deploy promotion
 
-## Architecture
+## Current deployment posture
 
-`phone -> workflow_dispatch -> production-deploy approval -> annotated deploy tag -> Mac launchd poller -> scripts/autodeploy.sh`
+GitHub Actions is disabled for this repository. The former `promote-deploy.yml` workflow has been removed, so Actions cannot create deploy tags or initiate a deployment, and there is no Actions environment approval.
 
-The workflow has one capability: it creates an annotated `deploy/queue/<run_id>` tag on `main`. It has no SSH key, tailnet credential, or box hostname in GitHub secrets. GitHub never connects to a Ralph box; the Mac pulls the tag using its existing GitHub access and hands the approved SHA to the existing deploy rails.
+No tag-triggered Mac deployment service is installed or supplied by this repository. The private-repository ruleset request returned HTTP 403, so this document does not assert that a tag ruleset exists.
 
-The workflow is `workflow_dispatch` only. It is protected twice: GitHub's `production-deploy` environment approval and an actor allowlist for `jdrolls`.
+The `com.ralph.deploy-poller` LaunchAgent was checked on the Mac and was already absent from both the user launchd domain and `~/Library/LaunchAgents/`. If another Mac or a restored backup still has the old agent, unload it before using that checkout: `launchctl bootout gui/$(id -u)/com.ralph.deploy-poller`. Remove its installed `~/Library/LaunchAgents/com.ralph.deploy-poller.plist` only after confirming it is unloaded. Any queued `deploy/queue/*` tags or prior retry state under `~/.ralph/deploy-poller/` are historical and must not be treated as deployment approval; inspect them manually before deciding whether to deploy with the operator scripts.
 
-## One-time operator setup
+Manual deployment rails remain, including `scripts/autodeploy.sh` and the other existing manual deploy scripts. They are operator-invoked; Actions and tags do not trigger them.
 
-1. In GitHub, open **Settings -> Environments -> New environment**, name it `production-deploy`, and configure required reviewer `jdrolls`.
-2. Open **Settings -> Rules -> New tag ruleset**. Use pattern `deploy/**` and restrict tag creation to the workflow/admins.
-3. On the Mac, from a current checkout, install the launch agent:
+`scripts/autodeploy.sh` still fails closed on its CrossTrade/orders flat-probes. A requested restart can remain gated with exit `42` until those probes are wired; operators must inspect that result rather than treating it as a completed deployment.
 
-   ```bash
-   cp scripts/com.ralph.deploy-poller.plist ~/Library/LaunchAgents/
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ralph.deploy-poller.plist
-   ```
+Removing the workflows also removes hosted CI, the scheduled dependency audit, and the campaign and canary checks. Under the Algorithm, choose and run the acceptance checks relevant to the change before pushing; no check below runs automatically or through a new pre-push hook.
 
-   To uninstall it:
+## Local verification guidance
 
-   ```bash
-   launchctl bootout gui/$(id -u)/com.ralph.deploy-poller
-   ```
+- **Engine lock/import/contracts:** run `python3 scripts/check_engine_lock.py` and `python3 scripts/check_engine_lock.py --dev`; after installing the locked environment, run `python3 scripts/check_engine_imports.py` and the focused `engine` contract tests affected by the change.
+- **API:** `cd api && bun test`.
+- **Dashboard:** `cd dashboard && bun run typecheck && bun test`.
+- **Dependency changes:** after frozen-lockfile installs, run `bun scripts/ci/dependency-audit.ts bun --cwd api` and/or `bun scripts/ci/dependency-audit.ts bun --cwd dashboard` for the affected package.
 
-## Operation and safety behavior
-
-Use **Actions -> Promote deploy tag -> Run workflow**, choose whether a restart is requested, provide a note, then approve the environment deployment. The workflow tags the then-current `main` HEAD. The Mac poller runs every five minutes and processes only the oldest eligible tag.
-
-The poller uses an atomic `mkdir` lock because macOS has no `flock`; a live holder makes an overlapping launchd fire a no-op and a dead PID holder is reclaimed. Its state is deliberately outside the Git checkout at `~/.ralph/deploy-poller/state.json`, with atomic temporary-file-and-rename writes.
-
-Tags that are malformed, not ancestors of the just-fetched `origin/main`, or more than 30 commits behind HEAD are quarantined. An `autodeploy.sh` exit of `0` is consumed as success; `1` is consumed as rolled back; restart-gated `42` retries for twelve polls and then quarantines so newer tags can proceed. Alerts include the tag, SHA, commit subject, staleness, and result.
-
-`autodeploy.sh` remains the only deploy implementation. Its CrossTrade/orders flat-probes fail closed by default, so requested restarts stay gated with exit `42` until those probes are wired; ordinary hot-reload deploys can still complete safely.
+These are area-specific checks, not a blanket suite. On-box deploy verification remains an operator responsibility for manual deployments.
 
 ## Codex cloud environment
 
