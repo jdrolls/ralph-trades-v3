@@ -96,8 +96,10 @@ function configuredHooksPath(): string | undefined {
 
 function effectiveHooksDirectory(repoRoot: string): string {
   const configuredPath = configuredHooksPath();
-  const hooksPath = configuredPath ?? requireGit(["rev-parse", "--git-path", "hooks"]);
-  const directory = resolve(repoRoot, hooksPath);
+  const directory =
+    configuredPath === undefined
+      ? resolve(process.cwd(), requireGit(["rev-parse", "--git-path", "hooks"]))
+      : resolve(repoRoot, configuredPath);
   assertDirectory(directory, configuredPath === undefined ? "Git hooks directory" : "configured core.hooksPath directory");
   return directory;
 }
