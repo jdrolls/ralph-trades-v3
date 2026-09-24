@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +95,84 @@ async def test_malformed_payload_is_lost_not_raised_and_rate_logs_are_bounded(ca
         assert audit.record("copy_episode_observed", "observed", policy_snapshot={"halt_enabled": "yes"}) == 2
     assert audit.health()["losses"] == {"malformed": 2}
     assert caplog.text.count("containment_audit_loss") == 1
+
+
+@pytest.mark.asyncio
+async def test_actual_writer_preserves_allowlisted_unknown_route_marker():
+    audit = ContainmentAudit()
+    writes = []
+
+    class Result:
+        def scalar_one_or_none(self):
+            return "inserted"
+
+    class DB:
+        async def execute(self, _statement, params):
+            writes.append(dict(params))
+            return Result()
+
+    @asynccontextmanager
+    async def database():
+        yield DB()
+
+    with patch("src.database.connection.get_async_db", database):
+        audit.record(
+            "legacy_copy_leg_halt", "divergence_resolved",
+            before={"halted": True, "route": "unknown"},
+            after={"halted": False, "route": "unknown"},
+        )
+        await asyncio.sleep(0)
+
+    assert audit.health()["losses"] == {}
+    assert json.loads(writes[0]["before_state"]) == {"halted": True, "route": "unknown"}
+    assert json.loads(writes[0]["after_state"]) == {"halted": False, "route": "unknown"}
+
+
+@pytest.mark.asyncio
+async def test_later_completion_does_not_hide_prior_sequence_gap_loss():
+    audit = ContainmentAudit()
+
+    class Result:
+        def scalar_one_or_none(self):
+            return "inserted"
+
+    class DB:
+        async def execute(self, *_args, **_kwargs):
+            return Result()
+
+    @asynccontextmanager
+    async def database():
+        yield DB()
+
+    with patch("src.database.connection.get_async_db", database):
+        assert audit.record("copy_episode_observed", "observed", before=["malformed"]) == 1
+        assert audit.record("copy_episode_observed", "observed") == 2
+        for _ in range(10):
+            if not audit.health()["pending"]:
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("containment audit writer did not drain")
+
+    assert audit.health() == {
+        "epoch": audit.epoch,
+        "next_sequence": 2,
+        "last_completed_sequence": 2,
+        "pending": 0,
+        "losses": {"malformed": 1},
+    }
+
+
+def test_maximum_binding_snapshot_rejected_when_joint_byte_bound_is_exceeded():
+    audit = ContainmentAudit()
+    bindings = [{"binding_id": f"{index:03d}-" + "a" * 252} for index in range(64)]
+
+    assert audit.record(
+        "copy_episode_observed", "observed",
+        policy_snapshot={"bindings": bindings},
+    ) == 1
+    assert audit.health()["losses"] == {"malformed": 1}
+    assert audit.health()["pending"] == 0
 
 
 @pytest.mark.asyncio

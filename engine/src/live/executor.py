@@ -38,6 +38,8 @@ from src.live.signal_evidence import (
     source_bars_from_dataframe,
 )
 from src.live.execution_ledger import ShadowExecutionLedger
+from src.live._containment_audit import ContainmentAudit
+from src.live._loop_timing import LoopTiming
 from src.live.copy_episode import (
     CopyEpisode,
     CopyEpisodeTracker,
@@ -1404,6 +1406,174 @@ class LiveStrategy:
 class StrategyExecutor:
     """Live strategy executor."""
 
+    def _containment_audit_state(self) -> ContainmentAudit:
+        """Lazily build observation-only evidence for full and logic-only executors."""
+        audit = getattr(self, "_containment_audit", None)
+        if audit is None:
+            audit = ContainmentAudit()
+            self._containment_audit = audit
+        return audit
+
+    def _containment_policy_snapshot(
+        self, strategy=None, *, follower: str | None = None, halt_enabled: bool | None = None,
+    ) -> dict:
+        """Return bounded, allowlisted identity and only known effective policy facts."""
+        if strategy is None:
+            return {}
+        raw_followers = getattr(strategy, "follower_accounts", None)
+        followers = (
+            sorted({item for item in raw_followers if isinstance(item, str) and item.strip()})
+            if isinstance(raw_followers, (list, tuple)) else []
+        )
+        # The audit writer bounds identities at 64. Preserve total cardinality so
+        # an oversized topology remains observable without dropping its receipt.
+        bounded_followers = followers[:64]
+        source = getattr(strategy, "broker_account_name", None)
+        contract = self._copy_episode_canonical_contract(strategy)
+        bindings = [
+            {
+                "source_account": source,
+                "follower_account": account,
+                "canonical_contract": contract,
+                "enabled": True,
+            }
+            for account in bounded_followers
+            if isinstance(source, str) and source.strip() and contract
+        ]
+        snapshot = {
+            "binding": self._copy_episode_route_is_exact(strategy, follower)
+            if follower is not None else False,
+            "follower_count": len(followers),
+            "follower_accounts": bounded_followers,
+            "bindings": bindings,
+        }
+        strategy_type = getattr(strategy, "strategy_type_id", None)
+        if isinstance(strategy_type, str) and strategy_type:
+            snapshot["strategy_type"] = strategy_type
+        elif isinstance(strategy_type, int) and not isinstance(strategy_type, bool):
+            # The audit writer accepts normalized text policy identities only.
+            snapshot["strategy_type"] = str(strategy_type)
+        if halt_enabled is not None:
+            # Callers pass this only after the effective policy was evaluated at
+            # the observation boundary; do not infer True from a route callback.
+            snapshot["halt_enabled"] = halt_enabled
+        return snapshot
+
+    def _containment_policy_snapshot_best_effort(
+        self, strategy=None, *, follower: str | None = None, halt_enabled: bool | None = None,
+    ) -> dict:
+        """Build observation-only policy evidence without affecting operations."""
+        try:
+            return self._containment_policy_snapshot(
+                strategy, follower=follower, halt_enabled=halt_enabled,
+            )
+        except Exception as exc:
+            # Keep the error evidence bounded: the ledger accepts an unknown
+            # policy as {}, while this fixed-shape log identifies instrumentation
+            # failure without retaining strategy/configuration payloads.
+            log.warning("containment_policy_snapshot_failed: error=%s", type(exc).__name__)
+            return {}
+
+    def _record_containment(
+        self, event_kind: str, outcome: str, *, strategy=None, follower: str | None = None,
+        before: dict | None = None, after: dict | None = None,
+        halt_enabled: bool | None = None, policy_snapshot: dict | None = None,
+        source_account: str | None = None, canonical_contract: str | None = None,
+    ) -> None:
+        """Best-effort lifecycle receipt; no audit failure may alter execution."""
+        try:
+            source = source_account if source_account is not None else (
+                getattr(strategy, "broker_account_name", None) if strategy is not None else None
+            )
+            contract = canonical_contract if canonical_contract is not None else (
+                self._copy_episode_canonical_contract(strategy) if strategy is not None else None
+            )
+            snapshot = policy_snapshot if policy_snapshot is not None else self._containment_policy_snapshot_best_effort(
+                strategy, follower=follower, halt_enabled=halt_enabled,
+            )
+            self._containment_audit_state().record(
+                event_kind, outcome, strategy_id=getattr(strategy, "id", None),
+                source_account=source, follower_account=follower, canonical_contract=contract,
+                before=before, after=after, policy_snapshot=snapshot,
+            )
+        except Exception as exc:
+            log.warning("containment_audit_record_failed: event=%s error=%s", event_kind, type(exc).__name__)
+
+    def _record_copy_episode_containment(
+        self, event_kind: str, outcome: str, route: CopyRoute, before: dict, after: dict,
+    ) -> None:
+        """Adapter passed to CopyEpisodeTracker without giving it DB access."""
+        try:
+            contexts = getattr(self, "_copy_episode_policy_context", {})
+            context = contexts.get(route.halt_key, {})
+            strategy_id = context.get("strategy_id") if isinstance(context, dict) else None
+            snapshot = context.get("policy_snapshot", {}) if isinstance(context, dict) else {}
+            # Tracker callbacks can also occur during startup hydration/rearm,
+            # when no live strategy observation supplied an identity. Keep that
+            # unknown rather than attributing the route to a guessed strategy.
+            if not isinstance(strategy_id, int) or isinstance(strategy_id, bool):
+                strategy_id = None
+            self._containment_audit_state().record(
+                event_kind, outcome, strategy_id=strategy_id,
+                source_account=route.source_account, follower_account=route.follower_account,
+                canonical_contract=route.canonical_contract, before=before, after=after,
+                policy_snapshot=snapshot,
+            )
+        except Exception as exc:
+            log.warning("copy_episode_containment_schedule_failed: %s", type(exc).__name__)
+
+    def _timing_begin_pass(self) -> None:
+        try:
+            timing = getattr(self, "_loop_timing", None)
+            if timing is not None:
+                timing.begin_pass()
+        except Exception as exc:
+            log.debug("executor_timing_begin_failed: error=%s", type(exc).__name__)
+
+    def _timing_start(self, phase: str, *, context: str | int | None = None) -> bool:
+        """Best-effort timing boundary; return whether this call opened a frame."""
+        try:
+            timing = getattr(self, "_loop_timing", None)
+            if timing is None:
+                return False
+            timing.start(phase, context=context)
+            return True
+        except Exception as exc:
+            log.debug("executor_timing_start_failed: phase=%s error=%s", phase, type(exc).__name__)
+            return False
+
+    def _timing_finish(self, outcome: str = "success") -> None:
+        try:
+            timing = getattr(self, "_loop_timing", None)
+            if timing is not None:
+                timing.finish_active(outcome)
+        except Exception as exc:
+            log.debug("executor_timing_finish_failed: error=%s", type(exc).__name__)
+
+    def _timing_finish_pass(self, outcome: str) -> None:
+        """Finish a pass and expose a bounded slow-pass receipt without I/O."""
+        try:
+            timing = getattr(self, "_loop_timing", None)
+            result = timing.finish_pass(outcome) if timing is not None else None
+            if result is None or not result["slow"]:
+                return
+            now = _time_mod.monotonic()
+            last_log = getattr(self, "_last_slow_timing_log", 0.0)
+            if now - last_log < 30.0:
+                return
+            self._last_slow_timing_log = now
+            log.warning(
+                "executor_slow_pass: elapsed_seconds=%.3f outcome=%s slowest_phase=%s "
+                "slowest_phase_seconds=%.3f slowest_strategy=%s position_read_count=%d "
+                "position_read_seconds=%.3f sample_overflow=%d",
+                result["elapsed_seconds"], result["outcome"], result["slowest_phase"],
+                result["slowest_phase_seconds"], result["slowest_strategy"],
+                result["position_read_count"], result["position_read_seconds"],
+                result["sample_overflow"],
+            )
+        except Exception as exc:
+            log.debug("executor_timing_pass_failed: error=%s", type(exc).__name__)
+
     def _copy_episode_state(self) -> CopyEpisodeTracker:
         """Return the #1659 tracker, including for logic-only ``__new__`` tests.
 
@@ -1424,6 +1594,7 @@ class StrategyExecutor:
                 exit_debounce=timedelta(seconds=max(0.0, exit_debounce_seconds)),
                 persist=lambda episode: persist_copy_episode(get_db, episode, logger=log),
                 persist_halt=lambda route, episode: persist_copy_route_halt(get_db, route, episode, logger=log),
+                record_containment=self._record_copy_episode_containment,
             )
             self._copy_episode_tracker = tracker
             self._copy_episode_halts_hydrated = False
@@ -1445,10 +1616,36 @@ class StrategyExecutor:
             tracker.restore_episodes(load_open_copy_episodes(get_db, logger=log, strict=True))
         except Exception as exc:
             self._copy_episode_halt_load_failed = True
+            self._record_containment("containment_hydration", "failed", before={}, after={"error": type(exc).__name__})
             log.error("copy_episode_halt_hydration_failed: %s", type(exc).__name__)
             return False
         self._copy_episode_halts_hydrated = True
         self._copy_episode_halt_load_failed = False
+        halted_routes = sorted(
+            tracker.halted_routes,
+            key=lambda route: (route.source_account, route.follower_account, route.canonical_contract),
+        )
+        # One bounded receipt per restored route keeps identity evidence intact
+        # even when an account has more than the audit's 64-binding batch cap.
+        if not halted_routes:
+            self._record_containment(
+                "containment_hydration", "baseline_observed", before={},
+                after={"halted_routes": 0},
+            )
+        for route in halted_routes:
+            self._record_containment(
+                "containment_hydration", "halted_route_observed", follower=route.follower_account,
+                source_account=route.source_account, canonical_contract=route.canonical_contract,
+                before={}, after={"halted": True, "halted_routes": len(halted_routes)},
+                # `enabled` is the observed restored route state. Do not claim
+                # that the current effective halt policy is enabled.
+                policy_snapshot={"bindings": [{
+                    "source_account": route.source_account,
+                    "follower_account": route.follower_account,
+                    "canonical_contract": route.canonical_contract,
+                    "enabled": True,
+                }]},
+            )
         return True
 
     @staticmethod
@@ -1704,11 +1901,31 @@ class StrategyExecutor:
             tracker = self._copy_episode_state()
             was_missed = (tracker.episode(route) is not None and tracker.episode(route).state in ("follower_missed_roundtrip", "follower_early_exit"))
             halt_enabled = self._copy_episode_halts_enabled(strategy)
-            episode = tracker.observe(
-                route, source_position=source_position, follower_position=follower_position,
-                observed_at=observed_at, source_order_id=source_order_id,
-                follower_order_id=follower_order_id, halt_enabled=halt_enabled,
-            )
+            # Tracker callbacks are synchronous. Keep context only for this exact
+            # observation so repeated route identities cannot grow a stale cache.
+            # Snapshot construction is observability-only: it must never prevent
+            # the operational tracker.observe call.
+            try:
+                strategy_id = getattr(strategy, "id", None)
+                self._copy_episode_policy_context = {
+                    route.halt_key: {
+                        "strategy_id": strategy_id if isinstance(strategy_id, int) and not isinstance(strategy_id, bool) else None,
+                        "policy_snapshot": self._containment_policy_snapshot_best_effort(
+                            strategy, follower=follower_account, halt_enabled=halt_enabled,
+                        ),
+                    },
+                }
+            except Exception as context_exc:
+                log.debug("copy_episode_policy_context_unavailable: %s", type(context_exc).__name__)
+                self._copy_episode_policy_context = {}
+            try:
+                episode = tracker.observe(
+                    route, source_position=source_position, follower_position=follower_position,
+                    observed_at=observed_at, source_order_id=source_order_id,
+                    follower_order_id=follower_order_id, halt_enabled=halt_enabled,
+                )
+            finally:
+                self._copy_episode_policy_context = {}
             if (
                 halt_enabled
                 and not was_missed
@@ -1876,6 +2093,9 @@ class StrategyExecutor:
         # restart loop where the executor killed itself every 5 min before
         # bars finished loading. 1200s gives headroom past full warm-up.
         self._last_loop_iteration: float = _time_mod.monotonic()
+        # Observation only: synchronous monotonic timing never schedules work or
+        # moves the watchdog stamp, which intentionally remains after _check_fills.
+        self._loop_timing = LoopTiming(clock=_time_mod.monotonic)
         WATCHDOG_STALL_SECONDS = 1200  # 20 minutes
         self._watchdog_stall_limit = WATCHDOG_STALL_SECONDS
 
@@ -3339,7 +3559,22 @@ class StrategyExecutor:
                 "follower_accounts_refreshed: strategy_id=%d old=%s new=%s",
                 strat.id, old_followers, new_followers,
             )
+            before_policy = self._containment_policy_snapshot_best_effort(strat)
             strat.follower_accounts = new_followers
+            after_policy = self._containment_policy_snapshot_best_effort(strat)
+            # Frozen state remains scalar-only; policy snapshots retain the exact
+            # allowlisted topology. This keeps refresh receipts schema-valid while
+            # distinguishing same-cardinality binding replacements.
+            self._record_containment(
+                "follower_binding", "before_refresh", strategy=strat,
+                before={"followers": len(old_followers)}, after={"followers": len(old_followers)},
+                policy_snapshot=before_policy,
+            )
+            self._record_containment(
+                "follower_binding", "after_refresh", strategy=strat,
+                before={"followers": len(old_followers)}, after={"followers": len(new_followers)},
+                policy_snapshot=after_policy,
+            )
             changed = True
 
         if changed:
@@ -3626,6 +3861,7 @@ class StrategyExecutor:
         saved_follower_divergence_streak_ts = dict(self._follower_divergence_streak_ts)
         saved_copy_leg_halted = dict(self._copy_leg_halted)
         saved_copy_leg_halt_last_divergence = dict(self._copy_leg_halt_last_divergence)
+        old_strategy_map = {s.id: s for s in self.strategies}
         old_instruments = {s.instrument_id for s in self.strategies}
 
         # Rebuild strategy list from DB
@@ -3695,6 +3931,28 @@ class StrategyExecutor:
             for sid, timestamp in self._copy_leg_halt_last_divergence.items()
             if sid in new_strategy_map
         }
+        # Observe the saved halt only after the original live-map prune. A removed
+        # seat is now actually absent, while a concurrent arm during the reload
+        # await remains intact. The removed seat retains its pre-reload identity.
+        for sid, reason in saved_copy_leg_halted.items():
+            current = new_strategy_map.get(sid)
+            if current is None:
+                self._record_containment(
+                    "strategy_reload", "removed_seat_pruned", strategy=old_strategy_map.get(sid),
+                    before={"strategy_id": sid, "halted": True, "reason": reason},
+                    after={"strategy_id": sid, "halted": False},
+                )
+            else:
+                self._record_containment(
+                    "strategy_reload", "retained_binding", strategy=current,
+                    before={"halted": True, "reason": reason}, after={"halted": True},
+                )
+        for sid, reason in self._copy_leg_halted.items():
+            if sid not in saved_copy_leg_halted:
+                self._record_containment(
+                    "strategy_reload", "halt_armed_during_reload", strategy=new_strategy_map[sid],
+                    before={"halted": False}, after={"halted": True, "reason": reason},
+                )
 
         # Update IBKR instrument subscriptions
         new_instruments = {s.instrument_id for s in self.strategies}
@@ -7835,6 +8093,20 @@ class StrategyExecutor:
             """Return (sim_master_net, {follower_account: net_pos}) from ONE
             unfiltered fetch, or None on a CT read failure (distinct from the
             all-flat case, which is a populated dict of zeros)."""
+            timing = getattr(self, "_loop_timing", None)
+            try:
+                timing_follower_read = (
+                    asyncio.current_task() is getattr(self, "_timing_reconcile_follower_task", None)
+                    and bool(timing and timing.is_active("reconciliation.follower_sweep"))
+                )
+            except Exception:
+                timing_follower_read = False
+            timing_follower_read = (
+                self._timing_start("reconciliation.follower_position_read", context=strategy.id)
+                if timing_follower_read
+                else False
+            )
+            timing_outcome = "success"
             try:
                 # Single unfiltered fetch — caller filters per-account client-side.
                 # raise_on_degraded=True (#677): a malformed/204/error-envelope CT
@@ -7844,12 +8116,19 @@ class StrategyExecutor:
                 # would otherwise introduce by dropping the DB backstop). On a
                 # degraded read we raise → return None → report NO divergence.
                 positions = await self.ct_trader.get_positions(raise_on_degraded=True)
+            except asyncio.CancelledError:
+                timing_outcome = "cancelled"
+                raise
             except Exception as e:
+                timing_outcome = "error"
                 log.warning(
                     "follower_check_error: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
                 return None
+            finally:
+                if timing_follower_read:
+                    self._timing_finish(timing_outcome)
 
             sim_net = 0
             by_follower: dict[str, int] = {acct: 0 for acct in strategy.follower_accounts}
@@ -8002,6 +8281,12 @@ class StrategyExecutor:
             ):
                 self._copy_leg_halted[strategy.id] = (
                     f"follower={follower} streak={streak} instrument={instrument}"
+                )
+                self._record_containment(
+                    "legacy_copy_leg_halt", "activated", strategy=strategy, follower=follower,
+                    before={"halted": False, "streak": streak - 1},
+                    after={"halted": True, "streak": streak, "cause": "consecutive_unresolved_divergence"},
+                    halt_enabled=self._copy_episode_halts_enabled(strategy),
                 )
                 log.error(
                     "copy_leg_halt_activated: strategy_id=%d sim=%s follower=%s "
@@ -14336,8 +14621,14 @@ class StrategyExecutor:
                 for key, timestamp in self._follower_divergence_streak_ts.items()
                 if key[0] != strategy.id
             }
-            self._copy_leg_halted.pop(strategy.id, None)
+            prior_halt = self._copy_leg_halted.pop(strategy.id, None)
             self._copy_leg_halt_last_divergence.pop(strategy.id, None)
+            if prior_halt is not None:
+                self._record_containment(
+                    "legacy_copy_leg_halt", "follower_removed_pruned", strategy=strategy,
+                    before={"halted": True, "reason": prior_halt}, after={"halted": False},
+                    halt_enabled=self._copy_episode_halts_enabled(strategy),
+                )
             return
 
         divergences = await self._check_follower_divergence(strategy)
@@ -14375,6 +14666,18 @@ class StrategyExecutor:
                 if informative:
                     self._follower_divergence_streak.pop((strategy.id, follower), None)
                     self._follower_divergence_streak_ts.pop((strategy.id, follower), None)
+                # Classify topology removal only at this original
+                # divergent-to-clear transition. It is not a pre-read prune and
+                # does not claim that the broker copy leg recovered.
+                outcome = (
+                    "follower_removed_pruned"
+                    if follower not in strategy.follower_accounts
+                    else "divergence_resolved"
+                )
+                self._record_containment(
+                    "follower_divergence", outcome, strategy=strategy,
+                    follower=follower, before={"active": True}, after={"active": False},
+                )
 
         # Issue #1432: an unread/failed CT poll must not disarm the halt; the
         # next successful, informative poll will clear it if the divergence is
@@ -14428,8 +14731,44 @@ class StrategyExecutor:
 
         if clear_reason is not None:
             reason = self._copy_leg_halted.pop(strategy.id)
+            # This legacy notification predates exact-route receipts and expects
+            # a display subject. Keep its compatibility value separate from the
+            # receipt identity: a comma-joined list (or a reason) is not an exact
+            # follower account and must never be stored as one.
             resolved_follower_accounts = ",".join(sorted(resolved_followers)) or reason
+            configured_followers = set(strategy.follower_accounts)
+            resolved_configured_followers = resolved_followers & configured_followers
+            removed_followers = resolved_followers - configured_followers
             instrument = strategy.live_instrument_id or strategy.instrument_id
+            halt_enabled = self._copy_episode_halts_enabled(strategy)
+            # A halt is strategy-scoped, but any route evidence must name an
+            # actual account. Emit bounded per-route facts for resolved configured
+            # legs and topology-pruned legs separately; the aggregate transition
+            # intentionally carries no follower because its route is unknown.
+            for follower in sorted(resolved_configured_followers):
+                self._record_containment(
+                    "legacy_copy_leg_halt", "configured_follower_resolved", strategy=strategy,
+                    follower=follower, before={"halted": True, "reason": reason},
+                    after={"halted": False}, halt_enabled=halt_enabled,
+                )
+            for follower in sorted(removed_followers):
+                self._record_containment(
+                    "legacy_copy_leg_halt", "follower_removed_pruned", strategy=strategy,
+                    follower=follower, before={"halted": True, "reason": reason},
+                    after={"halted": False}, halt_enabled=halt_enabled,
+                )
+            receipt_outcome = (
+                "cleared_after_follower_removal"
+                if resolved_followers and not resolved_configured_followers
+                else clear_reason
+            )
+            self._record_containment(
+                "legacy_copy_leg_halt", receipt_outcome, strategy=strategy,
+                follower=None,
+                before={"halted": True, "reason": reason, "route": "unknown"},
+                after={"halted": False, "route": "unknown"},
+                halt_enabled=halt_enabled,
+            )
             log.warning(
                 "copy_leg_halt_cleared: strategy_id=%d instrument=%s prior=%s reason=%s "
                 "— new entries re-enabled",
@@ -16371,10 +16710,20 @@ class StrategyExecutor:
         DB's current_position with what CrossTrade reports. Resolves mismatches
         by trusting NinjaTrader as the source of truth.
         """
+        def mark_parent_partial() -> None:
+            """Finish only the enclosing reconciliation timing frame as partial."""
+            try:
+                timing = getattr(self, "_loop_timing", None)
+                if timing is not None and timing.active_name == "reconciliation":
+                    self._timing_finish("partial")
+            except Exception as exc:
+                log.debug("reconciliation_partial_timing_failed: error=%s", type(exc).__name__)
+
         if self.broker != "crosstrade":
             return
         if not getattr(self, "running", True):
             log.info("position_reconciliation_shutdown_interrupted: phase=before_start")
+            mark_parent_partial()
             return
 
         from sqlalchemy import text
@@ -16416,10 +16765,22 @@ class StrategyExecutor:
         for strategy in self.strategies:
             if not getattr(self, "running", True):
                 log.info("position_reconciliation_shutdown_interrupted: phase=before_next_strategy")
+                mark_parent_partial()
                 return
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
 
+            timing = getattr(self, "_loop_timing", None)
+            try:
+                timing_source_read = bool(timing and timing.is_active("reconciliation"))
+            except Exception:
+                timing_source_read = False
+            timing_source_read = (
+                self._timing_start("reconciliation.source_position_read", context=strategy.id)
+                if timing_source_read
+                else False
+            )
+            timing_outcome = "success"
             try:
                 # #832 (H1): raise_on_degraded so a malformed/empty body raises
                 # (→ warn + continue, position preserved) rather than reading as
@@ -16429,15 +16790,25 @@ class StrategyExecutor:
                     strategy.broker_account_name, raise_on_degraded=True,
                 )
                 if not getattr(self, "running", True):
+                    timing_outcome = "partial"
                     log.info(
                         "position_reconciliation_shutdown_interrupted: "
                         "phase=after_position_read strategy_id=%d",
                         strategy.id,
                     )
                     return
+            except asyncio.CancelledError:
+                timing_outcome = "cancelled"
+                raise
             except Exception as e:
+                timing_outcome = "error"
                 log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
                 continue
+            finally:
+                if timing_source_read:
+                    self._timing_finish(timing_outcome)
+                if timing_outcome == "partial":
+                    mark_parent_partial()
 
             # Find matching position on NinjaTrader
             nt_pos = 0
@@ -16595,7 +16966,14 @@ class StrategyExecutor:
                         "phase=before_flat_reconfirm strategy_id=%d",
                         strategy.id,
                     )
+                    mark_parent_partial()
                     return
+                timing_source_reconfirm = (
+                    self._timing_start("reconciliation.source_position_reconfirm", context=strategy.id)
+                    if timing_source_read
+                    else False
+                )
+                timing_outcome = "success"
                 try:
                     # #832 (H1): degraded confirm read must preserve the position,
                     # not fall through to the phantom close. raise_on_degraded so
@@ -16605,18 +16983,28 @@ class StrategyExecutor:
                         strategy.broker_account_name, raise_on_degraded=True,
                     )
                     if not getattr(self, "running", True):
+                        timing_outcome = "partial"
                         log.info(
                             "position_reconciliation_shutdown_interrupted: "
                             "phase=after_flat_reconfirm strategy_id=%d",
                             strategy.id,
                         )
                         return
+                except asyncio.CancelledError:
+                    timing_outcome = "cancelled"
+                    raise
                 except Exception as _e:
+                    timing_outcome = "error"
                     log.warning(
                         "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
                         strategy.id, str(_e),
                     )
                     continue
+                finally:
+                    if timing_source_reconfirm:
+                        self._timing_finish(timing_outcome)
+                    if timing_outcome == "partial":
+                        mark_parent_partial()
                 reconfirm_nt_pos = 0
                 for _pos in ct_reconfirm:
                     _pos_inst = _pos.instrument.replace(" ", "").split(" ")[0]
@@ -16704,19 +17092,44 @@ class StrategyExecutor:
         # ack the dedup row and the next unrelated divergence on the same
         # (strategy, follower) inside the 30-min window is not silently
         # suppressed.
-        for strategy in self.strategies:
-            if not getattr(self, "running", True):
-                log.info("position_reconciliation_shutdown_interrupted: phase=before_follower_strategy")
-                return
-            if not strategy.follower_accounts:
-                continue
-            try:
-                await self._check_and_track_follower_divergences(strategy)
-            except Exception as e:
-                log.warning(
-                    "follower_reconcile_error: strategy_id=%d error=%s",
-                    strategy.id, str(e),
-                )
+        timing = getattr(self, "_loop_timing", None)
+        try:
+            timing_follower_sweep = bool(timing and timing.is_active("reconciliation"))
+        except Exception:
+            timing_follower_sweep = False
+        timing_follower_sweep = (
+            self._timing_start("reconciliation.follower_sweep")
+            if timing_follower_sweep
+            else False
+        )
+        timing_outcome = "success"
+        try:
+            for strategy in self.strategies:
+                if not getattr(self, "running", True):
+                    timing_outcome = "partial"
+                    log.info("position_reconciliation_shutdown_interrupted: phase=before_follower_strategy")
+                    return
+                if not strategy.follower_accounts:
+                    continue
+                try:
+                    self._timing_reconcile_follower_task = asyncio.current_task()
+                    await self._check_and_track_follower_divergences(strategy)
+                except asyncio.CancelledError:
+                    timing_outcome = "cancelled"
+                    raise
+                except Exception as e:
+                    timing_outcome = "partial"
+                    log.warning(
+                        "follower_reconcile_error: strategy_id=%d error=%s",
+                        strategy.id, str(e),
+                    )
+                finally:
+                    self._timing_reconcile_follower_task = None
+        finally:
+            if timing_follower_sweep:
+                self._timing_finish(timing_outcome)
+            if timing_outcome == "partial":
+                mark_parent_partial()
 
         log.info("position_reconciliation_complete")
 
@@ -16916,6 +17329,16 @@ class StrategyExecutor:
 
         await self.load_strategies()
 
+        # Emit bounded, exact startup binding evidence before the first tick.
+        # Effective halt policy is included only after this synchronous policy
+        # evaluation; no broker call or await is introduced on this path.
+        for strategy in self.strategies:
+            self._record_containment(
+                "containment_startup", "binding_baseline", strategy=strategy,
+                after={"active": True, "followers": len(getattr(strategy, "follower_accounts", []) or [])},
+                halt_enabled=self._copy_episode_halts_enabled(strategy),
+            )
+
         if not self.strategies:
             log.warning("no_live_strategies_enabled")
             return
@@ -17002,6 +17425,8 @@ class StrategyExecutor:
 
         log.info("executor_entering_main_loop")
         while self.running:
+            self._timing_begin_pass()
+            _loop_timing_outcome = "success"
             try:
                 # Daily reset check
                 today = datetime.now(ET).date()
@@ -17027,7 +17452,17 @@ class StrategyExecutor:
                 self.risk.update_global_state(total_pos, total_pnl)
 
                 # V4.0.5: Check for fills and update positions/P&L
-                await self._check_fills()
+                self._timing_start("fills")
+                try:
+                    await self._check_fills()
+                except asyncio.CancelledError:
+                    self._timing_finish("cancelled")
+                    raise
+                except Exception:
+                    self._timing_finish("error")
+                    raise
+                else:
+                    self._timing_finish()
 
                 # V4.1.4: Update watchdog timestamp — proves main loop is alive.
                 # Heartbeat moved to independent _heartbeat_loop task.
@@ -17037,10 +17472,17 @@ class StrategyExecutor:
                 now = _time_mod.monotonic()
                 if now - self._last_reload_check > self._reload_interval:
                     self._last_reload_check = now
+                    self._timing_start("reload")
                     try:
                         await self._maybe_reload_strategies()
+                    except asyncio.CancelledError:
+                        self._timing_finish("cancelled")
+                        raise
                     except Exception as e:
+                        self._timing_finish("error")
                         log.error("strategy_reload_error: %s", str(e))
+                    else:
+                        self._timing_finish()
 
                 # V4.1.18 (issue #102): Periodic position reconciliation during session hours.
                 # Runs every 5 min only while at least one strategy is in session — detects
@@ -17052,10 +17494,17 @@ class StrategyExecutor:
                     and any(s.session and s.session.is_active() for s in self.strategies)
                 ):
                     self._last_reconcile_check = now
+                    self._timing_start("reconciliation")
                     try:
                         await self._reconcile_positions()
+                    except asyncio.CancelledError:
+                        self._timing_finish("cancelled")
+                        raise
                     except Exception as e:
+                        self._timing_finish("error")
                         log.error("periodic_reconcile_error: %s", str(e))
+                    else:
+                        self._timing_finish()
 
                 # V4.1.5: Debug counters for signal pipeline diagnosis
                 _dbg_session_blocked = 0
@@ -17090,6 +17539,7 @@ class StrategyExecutor:
                         sorted(_strategies_to_flatten),
                     )
 
+                self._timing_start("protective_flatten")
                 # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
                 # breaches daily_loss_limit. Without this, an open position accumulates
                 # unrealized losses all session without triggering the limit, since
@@ -17230,6 +17680,8 @@ class StrategyExecutor:
                     finally:
                         self._flatten_pending.discard(_hb.id)
 
+                self._timing_finish()
+
                 # V4.1.44 (issue #313): Tick handler for deferred-entry dispatch.
                 # Fires BEFORE the signal-evaluation loop so the next bar's
                 # presence is checked promptly: a deferred entry registered on
@@ -17239,12 +17691,19 @@ class StrategyExecutor:
                 # close. Calls _send_order_now internally; errors there are
                 # logged but do not break the surrounding tick — the legacy
                 # signal-evaluation loop below still runs for every strategy.
+                self._timing_start("deferred_entries")
                 try:
                     await self._process_pending_next_bar_entries()
+                except asyncio.CancelledError:
+                    self._timing_finish("cancelled")
+                    raise
                 except Exception as _e:
+                    self._timing_finish("error")
                     log.error(
                         "process_pending_next_bar_entries_error: error=%s", str(_e),
                     )
+                else:
+                    self._timing_finish()
 
                 # #407: collect (strategy, signal) pairs that pass all gates this
                 # tick, then dispatch them together after the loop. Gating below
@@ -17260,6 +17719,7 @@ class StrategyExecutor:
 
                 # #1695: same-tick feature cache. Cross-tick skip is the watermark.
                 self._signal_feature_cache = {}
+                self._timing_start("strategy_evaluation")
                 for strategy in self.strategies:
                     # #516/#1580: realtime protective take. A fresh buffered
                     # net-liq may flatten the open position, but it never graduates
@@ -17587,7 +18047,17 @@ class StrategyExecutor:
                     # `signal.SIGKILL` reference inside run() as an unbound
                     # local (UnboundLocalError on startup). Use trade_signal
                     # instead. Bug found during V4.1.10 deploy on 2026-04-10.
-                    trade_signal = await self.generate_signal(strategy)
+                    self._timing_start("strategy_evaluation.signal", context=strategy.id)
+                    try:
+                        trade_signal = await self.generate_signal(strategy)
+                    except asyncio.CancelledError:
+                        self._timing_finish("cancelled")
+                        raise
+                    except Exception:
+                        self._timing_finish("error")
+                        raise
+                    else:
+                        self._timing_finish()
                     _dbg_signal_checked += 1
                     if trade_signal:
                         _stale_tick_block = self._stale_tick_entry_block(strategy)
@@ -17603,10 +18073,24 @@ class StrategyExecutor:
                     else:
                         _dbg_signal_none += 1
 
+                # Evaluation excludes broker dispatch and final sweeping. On an
+                # escaping error it remains active for finish_pass(error) to mark.
+                self._timing_finish()
+
                 # #407: dispatch this tick's signals — concurrently (gather) when
                 # self.concurrent_dispatch, else serially. All gating already ran
                 # above; this is the only place the broker is hit for entries.
-                await self._dispatch_collected(to_dispatch)
+                self._timing_start("dispatch")
+                try:
+                    await self._dispatch_collected(to_dispatch)
+                except asyncio.CancelledError:
+                    self._timing_finish("cancelled")
+                    raise
+                except Exception:
+                    self._timing_finish("error")
+                    raise
+                else:
+                    self._timing_finish()
 
                 # #1142: diagnostic gate evidence is recorded AFTER dispatch so its
                 # throttled DB write can never sit in front of an order send (#409).
@@ -17659,6 +18143,7 @@ class StrategyExecutor:
                                 -self.risk.global_limits.global_daily_loss_limit,
                             )
 
+                self._timing_start("final_sweep_export")
                 # V4.1.6: Post-session sweep — catch any positions that should have
                 # been flattened but were missed (e.g., entered during flatten loop,
                 # or clock raced past window). Runs every tick — cheap when nothing to do.
@@ -17766,10 +18251,18 @@ class StrategyExecutor:
                     self._bar_export_task = asyncio.create_task(
                         self._export_daily_bars_per_instrument(_today_str)
                     )
+                self._timing_finish()
 
+            except asyncio.CancelledError:
+                _loop_timing_outcome = "cancelled"
+                raise
             except Exception as e:
+                _loop_timing_outcome = "error"
                 log.error("executor_loop_error: error=%s", str(e))
+            finally:
+                self._timing_finish_pass(_loop_timing_outcome)
 
+            # Deliberate cadence sleep is outside the measured work pass.
             await asyncio.sleep(self.tick_interval)
 
     def _export_daily_bars(self) -> None:
@@ -18216,9 +18709,34 @@ class StrategyExecutor:
                     except Exception:
                         pass
                 stall_seconds = _time_mod.monotonic() - self._last_loop_iteration
+                try:
+                    timing = getattr(self, "_loop_timing", None)
+                    timing_fields = timing.heartbeat_fields() if timing is not None else {
+                        "active_phase": None, "active_phase_age_seconds": 0.0,
+                    }
+                except Exception:
+                    timing_fields = {"active_phase": None, "active_phase_age_seconds": 0.0}
+                try:
+                    audit = getattr(self, "_containment_audit", None)
+                    audit_health = audit.health() if audit is not None else {
+                        "pending": 0, "next_sequence": 0, "losses": {},
+                    }
+                except Exception:
+                    audit_health = {"pending": 0, "next_sequence": 0, "losses": {}}
                 log.info(
-                    "executor_heartbeat: strategies=%d loop_age=%.0fs event_loop_lag_ms=%.1f",
+                    "executor_heartbeat: strategies=%d loop_age=%.0fs event_loop_lag_ms=%.1f "
+                    "active_phase=%s active_phase_age=%.1fs timing_completed=%d timing_slow_retained=%d "
+                    "position_read_count=%d position_read_seconds=%.3f slowest_phase=%s "
+                    "slowest_strategy=%s timing_overflow=%s containment_epoch=%s containment_sequence=%d "
+                    "containment_last_completed_sequence=%d containment_pending=%d containment_losses=%s",
                     len(self.strategies), stall_seconds, self._event_loop_lag_ms,
+                    timing_fields["active_phase"], timing_fields["active_phase_age_seconds"],
+                    timing_fields.get("completed_passes", 0), timing_fields.get("slow_passes_retained", 0),
+                    timing_fields.get("position_read_count", 0), timing_fields.get("position_read_seconds", 0.0),
+                    timing_fields.get("slowest_phase"), timing_fields.get("slowest_strategy"),
+                    timing_fields.get("timing_overflow", {}), audit_health.get("epoch"),
+                    audit_health.get("next_sequence", 0), audit_health.get("last_completed_sequence", 0),
+                    audit_health.get("pending", 0), audit_health.get("losses", {}),
                 )
 
                 # PR #623: surface a feed-recovery loop that has itself hung. It

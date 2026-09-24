@@ -22,6 +22,10 @@ MAX_PENDING = 128
 WRITE_TIMEOUT_SECONDS = 2.0
 MAX_JSON_BYTES = 8_192
 MAX_TEXT_LENGTH = 256
+# These are joint constraints, not a fit guarantee: a snapshot with 64 valid
+# items can still exceed MAX_JSON_BYTES. Oversize snapshots are rejected as a
+# visible malformed loss; receipts are never silently truncated to imply complete
+# evidence.
 MAX_FOLLOWER_ACCOUNTS = 64
 MAX_BINDINGS = 64
 
@@ -32,11 +36,11 @@ _ALLOWED_STATE_KEYS = frozenset({
     "active", "binding_changed", "cause", "error", "follower_entry_id",
     "follower_exit_id", "follower_position", "followers", "halted",
     "halted_routes", "reason", "source_entry_id", "source_exit_id",
-    "source_position", "state", "strategy_id", "streak",
+    "route", "source_position", "state", "strategy_id", "streak",
 })
 _STRING_STATE_KEYS = frozenset({
     "cause", "error", "follower_entry_id", "follower_exit_id", "reason",
-    "source_entry_id", "source_exit_id", "state",
+    "route", "source_entry_id", "source_exit_id", "state",
 })
 _BOOL_STATE_KEYS = frozenset({"active", "binding_changed", "halted"})
 _INT_STATE_KEYS = frozenset({
@@ -211,7 +215,13 @@ class ContainmentAudit:
         self._last_completed_sequence = 0
 
     def health(self) -> dict[str, Any]:
-        """Return external queue/loss state without interacting with the DB queue."""
+        """Return external queue/loss state without interacting with the DB queue.
+
+        ``last_completed_sequence`` is the greatest successfully completed
+        sequence, not a contiguous durability watermark. Consumers must combine
+        it with this writer epoch, pending count, recorded losses, and DB
+        sequence gaps to assess receipt evidence.
+        """
         return {
             "epoch": self.epoch,
             "next_sequence": self._next_sequence,
