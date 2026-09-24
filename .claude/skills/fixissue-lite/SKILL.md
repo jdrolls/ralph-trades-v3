@@ -60,13 +60,14 @@ _Source: `CLAUDE.md` ("PR Review Routing" — independent audit and separate sec
 
 - **No deploys.** Code reaches the VPS boxes only via `git pull` after merge — a cloud session
   cannot and must not deploy. Deploy is a separate, already-merged-`main` operation.
-- **No VPS SSH, no production DB access, no tailnet hostnames.** GitHub never connects to a
-  Ralph box; the deploy path is Mac-mediated (`workflow_dispatch → approval → tag → Mac poller`).
+- **No VPS SSH, no production DB access, no tailnet hostnames.** GitHub Actions is disabled
+  for this repository and cannot initiate deploys. Existing manual deploy rails remain separate
+  from cloud sessions.
 - If a fix genuinely **needs on-box verification** (live executor, real DB state, market data),
   do NOT fake it — add a **`## Needs on-box verification`** heading to the PR body describing
   exactly what an operator must run on the box after merge.
 
-_Source: `ralph-trades-v3:deploy` skill (deploys already-merged `main`, git-only) + `docs/REMOTE_DEV.md` (phone → workflow_dispatch → approval → tag → Mac launchd poller; GitHub holds no SSH key / tailnet credential / box hostname)._
+_Source: `ralph-trades-v3:deploy` skill (deploys already-merged `main`, git-only) + `docs/REMOTE_DEV.md` (GitHub Actions is disabled; manual deploy rails remain separate from cloud sessions)._
 
 ---
 
