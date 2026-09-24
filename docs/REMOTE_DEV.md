@@ -12,7 +12,9 @@ Manual deployment rails remain, including `scripts/autodeploy.sh` and the other 
 
 `scripts/autodeploy.sh` still fails closed on its CrossTrade/orders flat-probes. A requested restart can remain gated with exit `42` until those probes are wired; operators must inspect that result rather than treating it as a completed deployment.
 
-Removing the workflows also removes hosted CI, the scheduled dependency audit, and the campaign and canary checks. Under the Algorithm, choose and run the acceptance checks relevant to the change before pushing; no check below runs automatically or through a new pre-push hook.
+Removing the workflows also removes hosted CI, the scheduled dependency audit, and the campaign and canary checks. Install the tracked local guard with `bun scripts/install-git-hooks.ts`. The installer atomically places a stable, executable managed copy directly at `pre-push` in the effective Git hooks directory, so it remains valid if a linked worktree is deleted. It preserves `core.hooksPath` and other hooks, and refuses to replace an unrelated `pre-push` hook. Its pre-push hook checks only for whitespace errors in the outgoing diff and for forbidden `.github/workflows/*.yml` or `.yaml` files; it does not run tests, installs, or deploy commands. New remote branches fail closed when local `origin/main` is unavailable for the merge-base check; fetch `origin/main` before pushing if it is missing. Under the PAI Algorithm, choose and run the task-specific acceptance commands relevant to the change manually before pushing.
+
+Rerun `bun scripts/install-git-hooks.ts` in each clone after updating the tracked guard so the installed managed copy stays current.
 
 ## Local verification guidance
 
