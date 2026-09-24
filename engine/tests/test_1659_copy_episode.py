@@ -492,3 +492,69 @@ def test_halt_persistence_fails_closed_on_unknown_rowcount():
     assert episode is not None
     assert not persist_copy_route_halt(lambda: Session(), APEX_NQ, episode)
     assert calls == ["rollback"]
+
+
+def test_containment_callback_distinguishes_observation_persistence_and_verified_rearm():
+    events = []
+    calls = []
+
+    def record(event, outcome, route, before, after):
+        events.append((event, outcome, route, before, after))
+
+    def persist(episode):
+        calls.append(("episode", episode.state))
+        return episode.state != "follower_missed_roundtrip"
+
+    def persist_halt(route, episode):
+        calls.append(("halt", episode.state))
+        return True
+
+    tracker = CopyEpisodeTracker(
+        exit_debounce=timedelta(0), persist=persist, persist_halt=persist_halt,
+        record_containment=record,
+    )
+    tracker.observe(APEX_NQ, source_position=1, follower_position=0, observed_at=T0)
+    terminal = tracker.observe(
+        APEX_NQ, source_position=0, follower_position=0,
+        observed_at=T0 + timedelta(seconds=1), halt_enabled=True,
+    )
+    assert terminal and terminal.state == "follower_missed_roundtrip"
+    assert tracker.is_halted(APEX_NQ)
+    assert tracker.halt_persistence_failed_for(APEX_NQ)
+    assert calls == [("episode", "open"), ("episode", "follower_missed_roundtrip"), ("halt", "follower_missed_roundtrip")]
+    assert ("copy_episode_observed", "observed") in {(event, outcome) for event, outcome, *_ in events}
+    assert ("copy_episode_persist", "failed") in {(event, outcome) for event, outcome, *_ in events}
+    assert ("copy_route_halt_persist", "succeeded") in {(event, outcome) for event, outcome, *_ in events}
+
+    assert tracker.rearm(
+        APEX_NQ, verified_by="ops", verification_evidence="ticket",
+        persist_rearm=lambda *_: True,
+    )
+    assert not tracker.is_halted(APEX_NQ)
+    assert ("copy_route_rearm", "verified") in {(event, outcome) for event, outcome, *_ in events}
+
+
+def test_telemetry_exception_does_not_change_tracker_persistence_or_fail_closed_order():
+    calls = []
+
+    def persist(episode):
+        calls.append(("episode", episode.state))
+        return True
+
+    def persist_halt(route, episode):
+        calls.append(("halt", episode.state))
+        return False
+
+    tracker = CopyEpisodeTracker(
+        exit_debounce=timedelta(0), persist=persist, persist_halt=persist_halt,
+        record_containment=lambda *_: (_ for _ in ()).throw(RuntimeError("audit unavailable")),
+    )
+    tracker.observe(APEX_NQ, source_position=1, follower_position=0, observed_at=T0)
+    terminal = tracker.observe(
+        APEX_NQ, source_position=0, follower_position=0,
+        observed_at=T0 + timedelta(seconds=1), halt_enabled=True,
+    )
+    assert terminal and terminal.state == "follower_missed_roundtrip"
+    assert calls == [("episode", "open"), ("episode", "follower_missed_roundtrip"), ("halt", "follower_missed_roundtrip")]
+    assert tracker.is_halted(APEX_NQ)
+    assert tracker.halt_persistence_failed_for(APEX_NQ)
