@@ -14,6 +14,8 @@ Manual deployment rails remain, including `scripts/autodeploy.sh` and the other 
 
 Removing the workflows also removes hosted CI, the scheduled dependency audit, and the campaign and canary checks. Install the tracked local guard with `bun scripts/install-git-hooks.ts`. The installer copies the tracked guard to `ralph-pre-push.ts` in the effective Git hooks directory and symlinks `pre-push` to that managed copy, so linked-worktree removal cannot leave the hook dangling. Its pre-push hook checks only for whitespace errors in the outgoing diff and for forbidden `.github/workflows/*.yml` or `.yaml` files; it does not run tests, installs, or deploy commands. New remote branches fail closed when local `origin/main` is unavailable for the merge-base check; fetch `origin/main` before pushing if it is missing. Under the PAI Algorithm, choose and run the task-specific acceptance commands relevant to the change manually before pushing.
 
+Rerun `bun scripts/install-git-hooks.ts` in each clone after updating the tracked guard so its managed copy stays current.
+
 ## Local verification guidance
 
 - **Engine lock/import/contracts:** run `python3 scripts/check_engine_lock.py` and `python3 scripts/check_engine_lock.py --dev`; after installing the locked environment, run `python3 scripts/check_engine_imports.py` and the focused `engine` contract tests affected by the change.
