@@ -1,0 +1,62 @@
+{
+  "audit_cutoff": "2026-09-23T21:05:07Z",
+  "cases": {
+    "route_1308_baseline": {
+      "strategy": [1308, "bb_squeeze", "CL.v.0", "{\"base_timeframe\":\"1m\"}", "SimCT-Bulenox-3"],
+      "entries": [
+        {"time": "2026-09-23T14:53:00Z", "action": "Sell"},
+        {"time": "2026-09-23T15:14:00Z", "action": "Buy"},
+        {"time": "2026-09-23T17:16:00Z", "action": "Sell"},
+        {"time": "2026-09-23T18:30:00Z", "action": "Buy"}
+      ],
+      "markers": [
+        ["2026-09-23T14:53:06Z", "copy_episode_route_halted"],
+        ["2026-09-23T14:55:54Z", "copy_episode_route_halted"],
+        ["2026-09-23T15:14:15Z", "copy_episode_route_halted"],
+        ["2026-09-23T15:17:15Z", "copy_episode_route_halted"],
+        ["2026-09-23T17:16:53Z", "copy_episode_route_halted"],
+        ["2026-09-23T17:17:41Z", "copy_episode_route_halted"],
+        ["2026-09-23T18:30:20Z", "copy_episode_route_halted"],
+        ["2026-09-23T18:33:03Z", "copy_episode_route_halted"]
+      ],
+      "expected_exact_credit": 1,
+      "expected_residual": 3
+    },
+    "route_1308_durable_interval": {
+      "db_row": [
+        "SimCT-Bulenox-3", "BX103090-09", "CL.v.0", "source-trade-1308",
+        "2026-09-22T19:00:00Z", "2026-09-23T03:49:38.118298Z", null,
+        "follower_exited_while_source_open", "SimCT-Bulenox-3", "BX103090-09",
+        "CL.v.0", "source-trade-1308", "2026-09-22T19:00:00Z",
+        "follower_early_exit", "follower_exited_while_source_open"
+      ],
+      "expected_interval_credit": 0,
+      "expected_residual": 3
+    },
+    "legacy_1311": {
+      "strategy": [1311, "trend", "ZS.v.0", "{\"base_timeframe\":\"1m\"}", "SimCT-Bulenox-3"],
+      "entries": [
+        {"time": "2026-09-23T13:33:00Z", "action": "Sell"},
+        {"time": "2026-09-23T14:33:00Z", "action": "Buy"},
+        {"time": "2026-09-23T14:55:00Z", "action": "Sell"},
+        {"time": "2026-09-23T15:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T15:28:00Z", "action": "Sell"},
+        {"time": "2026-09-23T16:31:00Z", "action": "Buy"},
+        {"time": "2026-09-23T16:55:00Z", "action": "Sell"},
+        {"time": "2026-09-23T17:03:00Z", "action": "Buy"}
+      ],
+      "markers": [
+        ["2026-09-23T13:34:04Z", "copy_leg_halted"],
+        ["2026-09-23T14:34:59Z", "copy_leg_halted"],
+        ["2026-09-23T14:56:27Z", "copy_leg_halted"],
+        ["2026-09-23T15:01:34Z", "copy_leg_halted"],
+        ["2026-09-23T15:29:27Z", "copy_leg_halted"],
+        ["2026-09-23T16:34:26Z", "copy_leg_halted"],
+        ["2026-09-23T16:56:40Z", "copy_leg_halted"],
+        ["2026-09-23T17:06:19Z", "copy_leg_halted"]
+      ],
+      "expected_exact_credit": 6,
+      "expected_residual": 2
+    }
+  }
+}
