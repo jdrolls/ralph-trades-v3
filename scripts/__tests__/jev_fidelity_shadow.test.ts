@@ -229,6 +229,18 @@ test('retry accounting separates durable reservations, actual HTTP starts, deadl
   expect(after429).toMatchObject({ attempts: 1, reservationAttempts: 1, result: { reason: 'http_429', status: 429, latencyMs: 4 }, lastAttempt: { reason: 'http_429', status: 429, latencyMs: 4 }, stopReason: 'timeout_or_cancelled', phase: 'retry_sleep', elapsedMs: 4 });
 });
 
+test('retry sleep failure is distinct from cancellation and preserves the completed overload response', async () => {
+  const failedSleep = await postWithRetries((async () => response({}, 429, ENDPOINT, '0')) as any, {}, {
+    timeoutMs: 100, maxAttempts: 2, deadlineMs: 1_000, clock: () => 0, sleep: async () => { throw new Error('synthetic_sleep_failure'); }, beforeAttempt: () => {},
+  });
+  expect(failedSleep).toMatchObject({ attempts: 1, reservationAttempts: 1, result: { reason: 'http_429', status: 429, latencyMs: 0 }, lastAttempt: { reason: 'http_429', status: 429, latencyMs: 0 }, stopReason: 'retry_sleep_failed', phase: 'retry_sleep' });
+
+  const syncFailure = await postWithRetries((async () => response({}, 429, ENDPOINT, '0')) as any, {}, {
+    timeoutMs: 100, maxAttempts: 2, deadlineMs: 1_000, clock: () => 0, sleep: (() => { throw new Error('synthetic_sync_sleep_failure'); }) as any, beforeAttempt: () => {},
+  });
+  expect(syncFailure.stopReason).toBe('retry_sleep_failed');
+});
+
 test('post parsing labels invalid payloads without retrying them and keeps timeout/cancellation distinct', async () => {
   const good = load().mocks.responses.c01;
   const invalidProbability = structuredClone(good) as any;
@@ -253,6 +265,27 @@ test('post parsing labels invalid payloads without retrying them and keeps timeo
   const aborted = postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start() {} }) })) as any, {}, { timeoutMs: 100, clock: Date.now, signal: controller.signal });
   controller.abort();
   expect((await aborted).reason).toBe('timeout_or_cancelled');
+});
+
+test('postOnce reports invalid duration-clock samples as unavailable without discarding responses', async () => {
+  const good = load().mocks.responses.c01;
+  let now = 1_000;
+  const backwardStatus = await postOnce((async () => { now = 900; return response({}, 500); }) as any, {}, { timeoutMs: 20, clock: () => now });
+  expect(backwardStatus).toMatchObject({ reason: 'http_500', status: 500, latencyMs: null });
+
+  now = 1_000;
+  const backwardSuccess = await postOnce((async () => { now = 900; return response(good); }) as any, {}, { timeoutMs: 20, clock: () => now });
+  expect(backwardSuccess).toMatchObject({ response: good, latencyMs: null });
+
+  now = 1_000;
+  const zero = await postOnce((async () => response({}, 500)) as any, {}, { timeoutMs: 20, clock: () => now });
+  expect(zero.latencyMs).toBe(0);
+  const positive = await postOnce((async () => { now = 1_025; return response({}, 500); }) as any, {}, { timeoutMs: 20, clock: () => now });
+  expect(positive.latencyMs).toBe(25);
+
+  now = 1_000;
+  const nonfinite = await postOnce((async () => { now = Infinity; return response({}, 500); }) as any, {}, { timeoutMs: 20, clock: () => now });
+  expect(nonfinite).toMatchObject({ reason: 'http_500', status: 500, latencyMs: null });
 });
 
 test('post body failures are sanitized and rejected-response cleanup cannot outlive timeout', async () => {

@@ -284,7 +284,8 @@ async function boundedBody(body: ReadableStream<Uint8Array> | null | undefined, 
   return new TextDecoder().decode(bytes);
 }
 export type PostOptions = { timeoutMs: number; clock: Clock; signal?: AbortSignal; maxResponseBytes?: number; bearerToken?: string };
-export async function postOnce(http: Http, state: Observation | unknown, options: PostOptions): Promise<{ response?: ChoiceResponse; reason?: string; status?: number; retryAfter?: string | null; latencyMs: number }> {
+export type PostResult = { response?: ChoiceResponse; reason?: string; status?: number; retryAfter?: string | null; /** Null when the duration-clock sample is invalid. */ latencyMs: number | null };
+export async function postOnce(http: Http, state: Observation | unknown, options: PostOptions): Promise<PostResult> {
   if (!nativeTimerDelay(options.timeoutMs)) throw new Error('timeout_invalid');
   const maxBytes = options.maxResponseBytes ?? 1_000_000;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('max_response_bytes_invalid');
@@ -292,32 +293,38 @@ export async function postOnce(http: Http, state: Observation | unknown, options
   return postOnceProjected(http, projectObservation(state), options, maxBytes);
 }
 /** State has been projected before any caller-visible admission effects. */
-async function postOnceProjected(http: Http, state: Observation, options: PostOptions, maxBytes: number): Promise<{ response?: ChoiceResponse; reason?: string; status?: number; retryAfter?: string | null; latencyMs: number }> {
+async function postOnceProjected(http: Http, state: Observation, options: PostOptions, maxBytes: number): Promise<PostResult> {
   const request = canonical(makeProjectedRequest(state));
   const started = options.clock();
+  // Duration clocks should be monotonic. Invalid injected/host samples are unavailable,
+  // rather than being coerced into a fabricated zero-duration observation.
+  const elapsedSample = (): number | null => {
+    const duration = options.clock() - started;
+    return Number.isFinite(duration) && duration >= 0 ? duration : null;
+  };
   const linked = linkedSignal(options.signal, options.timeoutMs);
   try {
-    if (linked.signal.aborted) return { reason: 'timeout_or_cancelled', latencyMs: 0 };
+    if (linked.signal.aborted) return { reason: 'timeout_or_cancelled', latencyMs: elapsedSample() };
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (options.bearerToken !== undefined) headers.authorization = `Bearer ${options.bearerToken}`;
     const response = await Promise.race([http(ENDPOINT, { method: 'POST', redirect: 'error', signal: linked.signal, headers, body: request }), abortPromise(linked.signal)]);
     if (response.url !== ENDPOINT) {
       closeResponse(response);
-      return { reason: 'unexpected_endpoint', latencyMs: options.clock() - started };
+      return { reason: 'unexpected_endpoint', latencyMs: elapsedSample() };
     }
     if (response.status !== 200) {
       const retryAfter = response.headers.get('retry-after');
       closeResponse(response);
-      return { reason: `http_${response.status}`, status: response.status, retryAfter, latencyMs: options.clock() - started };
+      return { reason: `http_${response.status}`, status: response.status, retryAfter, latencyMs: elapsedSample() };
     }
     try {
       const text = await boundedBody(response.body, linked.signal, maxBytes);
       let parsed: unknown;
       try { parsed = JSON.parse(text); }
-      catch { return { reason: 'invalid_json', latencyMs: options.clock() - started }; }
-      if (!record(parsed) || parsed.model !== MODEL) return { reason: 'response_model_invalid', latencyMs: options.clock() - started };
-      try { return { response: validateResponse(parsed), latencyMs: options.clock() - started }; }
-      catch { return { reason: 'response_schema_invalid', latencyMs: options.clock() - started }; }
+      catch { return { reason: 'invalid_json', latencyMs: elapsedSample() }; }
+      if (!record(parsed) || parsed.model !== MODEL) return { reason: 'response_model_invalid', latencyMs: elapsedSample() };
+      try { return { response: validateResponse(parsed), latencyMs: elapsedSample() }; }
+      catch { return { reason: 'response_schema_invalid', latencyMs: elapsedSample() }; }
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       const reason = message === 'response_too_large'
@@ -327,10 +334,10 @@ async function postOnceProjected(http: Http, state: Observation, options: PostOp
           : linked.signal.aborted
             ? 'timeout_or_cancelled'
             : 'body_read_failed';
-      return { reason, latencyMs: options.clock() - started };
+      return { reason, latencyMs: elapsedSample() };
     }
   } catch {
-    return { reason: linked.signal.aborted ? 'timeout_or_cancelled' : 'transport_unavailable', latencyMs: options.clock() - started };
+    return { reason: linked.signal.aborted ? 'timeout_or_cancelled' : 'transport_unavailable', latencyMs: elapsedSample() };
   } finally {
     linked.close();
   }
@@ -419,7 +426,7 @@ export async function postWithRetries(http: Http, state: Observation | unknown, 
       const wait = parsed.kind === 'valid' ? parsed.milliseconds : Math.min(1_000 * 2 ** (ordinal - 1), 10_000);
       if (elapsed() + wait >= options.deadlineMs) return finish('retry_deadline_exhausted', 'attempt', { ...lastAttempt, reason: 'retry_deadline_exhausted' });
       try { await abortableSleep(options.sleep, wait, total.signal); }
-      catch { return finish('timeout_or_cancelled', 'retry_sleep'); }
+      catch { return finish(total.signal.aborted ? 'timeout_or_cancelled' : 'retry_sleep_failed', 'retry_sleep'); }
     }
     return finish('max_attempts_exhausted', 'attempt');
   } finally {
