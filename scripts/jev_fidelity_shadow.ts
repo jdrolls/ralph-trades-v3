@@ -182,11 +182,25 @@ function ensureHeader(path: string, header: CampaignHeader, output: string, exis
   fsyncDirectory(output);
 }
 function rowsFromReplay(cases: Case[], replay: ReturnType<typeof replayJournal>) {
-  const byRef = new Map(cases.map((item) => [item.ref, item]));
   const attempts = new Map<string, number>();
-  for (const record of replay.records) if (record.kind === 'reservation') attempts.set(record.case_ref, (attempts.get(record.case_ref) ?? 0) + 1);
-  return [...replay.completed.values()].map((receipt) => {
-    const item = byRef.get(receipt.case_ref)!;
+  const orphanCaseRefs = new Set<string>();
+  for (const record of replay.records) {
+    if (record.kind !== 'reservation') continue;
+    attempts.set(record.case_ref, (attempts.get(record.case_ref) ?? 0) + 1);
+    if (replay.orphanAttempts.has(record.attempt_id)) orphanCaseRefs.add(record.case_ref);
+  }
+  // The manifest, rather than terminal receipts, defines the scored population.
+  // A durable reservation without a receipt is charged but has no model output to copy.
+  return cases.map((item) => {
+    const receipt = replay.completed.get(item.ref);
+    if (!receipt) {
+      return {
+        ref: item.ref, group: item.group, split: item.split, actual: item.label.boundary,
+        critical: item.label.critical, disposition: 'unavailable' as const,
+        attempts: attempts.get(item.ref) ?? 0,
+        reason: orphanCaseRefs.has(item.ref) ? 'orphaned_attempt' : 'unresolved_case',
+      };
+    }
     const outcome = receipt.outcome;
     return { ref: item.ref, group: item.group, split: item.split, actual: item.label.boundary, critical: item.label.critical, rawChoice: outcome.raw_choice, probabilities: outcome.probabilities, confidence: outcome.confidence, disposition: outcome.disposition, latencyMs: receipt.latency_ms, latencyObserved: receipt.latency_observed, attempts: attempts.get(item.ref) ?? 0, ...(outcome.reason === undefined ? {} : { reason: outcome.reason }) };
   });

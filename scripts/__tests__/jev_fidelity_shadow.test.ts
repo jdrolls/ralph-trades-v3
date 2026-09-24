@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   BOUNDARIES, ENDPOINT, MODEL, PRICE_MICRO_USD, QUESTION_CONTRACT, RESERVED_INPUT_TOKENS, canonical,
-  comparison, disposition, groupedPairedBootstrap, ingestBaseline, journalHash, makeRequest,
+  baselineMetricRows, comparison, disposition, groupedPairedBootstrap, ingestBaseline, journalHash, makeRequest,
   metrics, parseRetryAfter, postOnce, postWithRetries, projectObservation, questionHash,
   receiptRecord, replayJournal, reservationRecord, sha256, validateDataset, validateResponse,
   type CampaignHeader, type Dataset,
@@ -151,6 +151,32 @@ test('retry only retries overloads, distinguishes invalid/excessive Retry-After,
   signal.abort(); expect((await retry).result.reason).toBe('timeout_or_cancelled');
 });
 
+test('post parsing labels invalid payloads without retrying them and keeps timeout/cancellation distinct', async () => {
+  const good = load().mocks.responses.c01;
+  const invalidProbability = structuredClone(good) as any;
+  invalidProbability.answers.boundary.probabilities.unknown = .5;
+  const badPayloads: [unknown, string][] = [
+    ['not-json', 'invalid_json'],
+    [{ ...good, model: 'other-model' }, 'response_model_invalid'],
+    [invalidProbability, 'response_schema_invalid'],
+  ];
+  for (const [body, reason] of badPayloads) {
+    const once = await postOnce((async () => response(body)) as any, {}, { timeoutMs: 20, clock: Date.now });
+    expect(once.reason).toBe(reason);
+    let calls = 0;
+    const retried = await postWithRetries((async () => { calls++; return response(body); }) as any, {}, {
+      timeoutMs: 20, maxAttempts: 3, deadlineMs: 100, clock: Date.now, sleep: async () => {}, beforeAttempt: () => {},
+    });
+    expect(retried.attempts).toBe(1); expect(calls).toBe(1); expect(retried.result.reason).toBe(reason);
+  }
+  const bodyTimeout = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start() {} }) })) as any, {}, { timeoutMs: 5, clock: Date.now });
+  expect(bodyTimeout.reason).toBe('timeout_or_cancelled');
+  const controller = new AbortController();
+  const aborted = postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start() {} }) })) as any, {}, { timeoutMs: 100, clock: Date.now, signal: controller.signal });
+  controller.abort();
+  expect((await aborted).reason).toBe('timeout_or_cancelled');
+});
+
 test('replay rejects re-hashed semantic corruption and preserves orphan reservations in totals', () => {
   const data = load(); const cases = validateDataset(data, hashes()); const h = header(data);
   const reserve = seal(reservationRecord(h, cases[0]!, 'a1'), 1);
@@ -182,6 +208,54 @@ test('metrics count abstain/unavailable as primary misses and expose exact distr
   expect(result.distributions.brier).toBe(1);
   expect(result.distributions.calibration[5]).toMatchObject({ count: 2, accuracy: .5, confidence: .5 });
   expect(result.recall.broker_not_filled).toBeNull();
+});
+
+test('metrics rank top-3 independently from top-1, preserve operational misses, and disclose missing distributions', () => {
+  const ranked = (entries: [string, number][]) => Object.fromEntries(BOUNDARIES.map((boundary) => [boundary, entries.find(([name]) => name === boundary)?.[1] ?? 0])) as Record<typeof BOUNDARIES[number], number>;
+  const result = metrics([
+    row('signal_not_emitted', 'no_counterfactual_signal', 'classified', { probabilities: ranked([['no_counterfactual_signal', .4], ['signal_not_emitted', .3], ['expected_gate_block', .2], ['order_not_sent', .1]]) }),
+    row('expected_gate_block', 'no_counterfactual_signal', 'classified', { probabilities: ranked([['no_counterfactual_signal', .4], ['signal_not_emitted', .3], ['expected_gate_block', .2], ['order_not_sent', .1]]) }),
+    row('order_not_sent', 'no_counterfactual_signal', 'classified', { probabilities: ranked([['no_counterfactual_signal', .4], ['signal_not_emitted', .3], ['expected_gate_block', .2], ['order_not_sent', .1]]) }),
+    row('unknown', 'unknown', 'unknown', { probabilities: ranked([['no_counterfactual_signal', .4], ['unknown', .3], ['signal_not_emitted', .2], ['expected_gate_block', .1]]) }),
+    row('signal_not_emitted', 'no_counterfactual_signal', 'abstain', { probabilities: ranked([['no_counterfactual_signal', .4], ['signal_not_emitted', .3], ['expected_gate_block', .2], ['order_not_sent', .1]]) }),
+    row('broker_not_filled', undefined, 'unavailable'),
+    row('fidelity_failed', 'fidelity_failed', 'classified'),
+  ]);
+  expect(result.top1).toEqual({ denominator: 7, correct: 2, accuracy: 2 / 7 });
+  expect(result.topk).toEqual({ k: 3, denominator: 7, correct: 3, accuracy: 3 / 7 });
+  expect(result.conditional.valid_distribution_top3).toEqual({ denominator: 5, correct: 4, accuracy: .8 });
+  expect(result.distributions.missing).toBe(2);
+});
+
+test('metrics retain distributions for Brier but exclude omitted confidence from calibration', () => {
+  const data = load(); const cases = validateDataset(data, hashes()); const h = header(data);
+  const probabilityFor = (choice: typeof BOUNDARIES[number]) => Object.fromEntries(BOUNDARIES.map((boundary) => [boundary, boundary === choice ? 1 : 0])) as Record<typeof BOUNDARIES[number], number>;
+  const receipts = cases.slice(0, 3).map((item, index) => ({
+    case_ref: item.ref,
+    input_state_hash: sha256(canonical(projectObservation(item.evidence))),
+    raw_choice: item.label.boundary,
+    probabilities: probabilityFor(item.label.boundary),
+    ...(index === 0 ? { confidence: 0 } : index === 1 ? { confidence: .8 } : {}),
+  }));
+  const baseline = ingestBaseline({ version: 1, model: 'frontier-2026-01', prompt_hash: sha256('independent prompt'), receipts }, h, cases);
+  const result = metrics(baselineMetricRows(baseline.receipts, cases));
+  expect(result.distributions.brier).toBe(0);
+  expect(result.distributions.valid).toBe(3);
+  expect(result.distributions.confidence_calibration_denominator).toBe(2);
+  expect(result.distributions.missing_confidence).toBe(1);
+  expect(result.distributions.calibration[0]).toMatchObject({ count: 1, confidence: 0 });
+  expect(result.distributions.calibration[8]).toMatchObject({ count: 1, confidence: .8 });
+});
+
+test('metrics sum retries per row and never label case latency as attempt latency', () => {
+  const result = metrics([
+    row('no_counterfactual_signal', 'no_counterfactual_signal', 'classified', { attempts: 3, latencyObserved: true, latencyMs: 100 }),
+    row('signal_not_emitted', undefined, 'unavailable', { attempts: 0 }),
+  ]);
+  expect(result.retries).toMatchObject({ attempts: 3, retries: 2 });
+  expect(metrics([row('no_counterfactual_signal', 'no_counterfactual_signal', 'classified', { attempts: 1 }), row('signal_not_emitted', 'signal_not_emitted', 'classified', { attempts: 1 })]).retries.retries).toBe(0);
+  expect(metrics([row('no_counterfactual_signal', undefined, 'unavailable', { attempts: 0 })]).retries.retries).toBe(0);
+  expect(result.latency_ms).toMatchObject({ case_denominator: 1, case_p50: 100, attempt_status: 'unavailable_no_per_attempt_samples', attempt_denominator: 0, attempt_p50: null, attempt_p95: null });
 });
 
 test('baseline prompt provenance is independent but case-state matching is exact', () => {
@@ -249,19 +323,44 @@ test('CLI resumes owned partial journals, preserves orphan reserves, and rejects
 
     const orphanOut = join(root, 'orphan'); mkdirSync(orphanOut);
     const data = load(); const cases = validateDataset(data, hashes());
+    const baselinePath = join(root, 'orphan-baseline.json');
+    const orphanBaseline = { version: 1, model: 'frontier-2026-01', prompt_hash: sha256('orphan comparison prompt'), receipts: cases.map((item) => ({ case_ref: item.ref, input_state_hash: sha256(canonical(projectObservation(item.evidence))), raw_choice: item.label.boundary })) };
+    const baselineBytes = JSON.stringify(orphanBaseline); writeFileSync(baselinePath, baselineBytes);
     const orphanHeader: CampaignHeader = {
       ...header(data),
       campaign_id: sha256(resolve(orphanOut)),
       pricing: { per_attempt_micro_usd: PRICE_MICRO_USD, source: 'documented_conservative_64000_input_tokens', billing_contract_verified: false },
       limits: { max_cost_micro_usd: 1_000_000, max_requests: 10, max_input_tokens: 200 * RESERVED_INPUT_TOKENS, reserved_input_tokens_per_attempt: RESERVED_INPUT_TOKENS },
+      baseline: { file_hash: sha256(baselineBytes), model: orphanBaseline.model, prompt_hash: orphanBaseline.prompt_hash },
     };
     writeFileSync(join(orphanOut, 'campaign-header.json'), `${canonical(orphanHeader)}\n`);
-    writeFileSync(join(orphanOut, 'campaign.journal.jsonl'), `${canonical(seal(reservationRecord(orphanHeader, cases[0]!, 'attempt-1'), 1))}\n`);
-    expect(run(['--dataset', fixture, '--out', orphanOut, '--max-requests', '10']).exitCode).toBe(0);
+    const criticalC05 = cases.find((item) => item.ref === 'c05')!;
+    writeFileSync(join(orphanOut, 'campaign.journal.jsonl'), `${canonical(seal(reservationRecord(orphanHeader, criticalC05, 'attempt-1'), 1))}\n`);
+    const orphanArgs = ['--dataset', fixture, '--out', orphanOut, '--max-requests', '10', '--baseline', baselinePath];
+    expect(run(orphanArgs).exitCode).toBe(0);
     const orphanReplay = replayJournal(readFileSync(join(orphanOut, 'campaign.journal.jsonl'), 'utf8'), orphanHeader, cases);
     expect(orphanReplay.orphanAttempts).toEqual(new Set(['attempt-1']));
     expect(orphanReplay.requests).toBe(10);
     expect(orphanReplay.completed.size).toBe(9);
+    const reportHash = readFileSync(join(orphanOut, 'report.latest'), 'utf8').trim();
+    const report = JSON.parse(readFileSync(join(orphanOut, 'reports', `${reportHash}.json`), 'utf8'));
+    expect(report.ledger).toMatchObject({ requests: 10, reservations_micro_usd: 10 * PRICE_MICRO_USD, orphan_reservations: 1 });
+    expect(report.rows).toHaveLength(10);
+    const c05Row = report.rows.find((item: any) => item.ref === 'c05');
+    expect(c05Row).toEqual(expect.objectContaining({ disposition: 'unavailable', reason: 'orphaned_attempt', attempts: 1 }));
+    expect(c05Row).not.toHaveProperty('rawChoice'); expect(c05Row).not.toHaveProperty('probabilities'); expect(c05Row).not.toHaveProperty('confidence');
+    expect(report.metrics.overall_descriptive.top1).toMatchObject({ denominator: 10, correct: 9 });
+    expect(report.metrics.overall_descriptive.topk).toMatchObject({ denominator: 10, correct: 9 });
+    expect(report.metrics.overall_descriptive.critical_paired_misses).toEqual({ denominator: 3, misses: 1 });
+    expect(report.metrics.overall_descriptive.unavailable).toBe(1);
+    expect(report.metrics.overall_descriptive.unavailable_critical).toBe(1);
+    expect(report.metrics.by_split[c05Row.split]).toMatchObject({ unavailable: 1, unavailable_critical: 1 });
+    expect(report.baseline.comparison).toMatchObject({ status: 'DESCRIPTIVE_ONLY_SYNTHETIC_BLOCKED', critical_additional_misses: 1 });
+    const journal = readFileSync(join(orphanOut, 'campaign.journal.jsonl'), 'utf8');
+    expect(run(orphanArgs).exitCode).toBe(0);
+    expect(readFileSync(join(orphanOut, 'campaign.journal.jsonl'), 'utf8')).toBe(journal);
+    const resumedHash = readFileSync(join(orphanOut, 'report.latest'), 'utf8').trim();
+    expect(JSON.parse(readFileSync(join(orphanOut, 'reports', `${resumedHash}.json`), 'utf8')).source_hashes).toEqual(report.source_hashes);
 
     for (const name of ['header-only', 'journal-only']) {
       const out = join(root, name); mkdirSync(out);

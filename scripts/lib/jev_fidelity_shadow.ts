@@ -298,7 +298,12 @@ export async function postOnce(http: Http, state: Observation | unknown, options
     }
     try {
       const text = await boundedBody(response.body, linked.signal, maxBytes);
-      return { response: validateResponse(JSON.parse(text)), latencyMs: options.clock() - started };
+      let parsed: unknown;
+      try { parsed = JSON.parse(text); }
+      catch { return { reason: 'invalid_json', latencyMs: options.clock() - started }; }
+      if (!record(parsed) || parsed.model !== MODEL) return { reason: 'response_model_invalid', latencyMs: options.clock() - started };
+      try { return { response: validateResponse(parsed), latencyMs: options.clock() - started }; }
+      catch { return { reason: 'response_schema_invalid', latencyMs: options.clock() - started }; }
     } catch (error) {
       return { reason: (error as Error).message === 'response_too_large' ? 'response_too_large' : 'timeout_or_cancelled', latencyMs: options.clock() - started };
     }
@@ -510,18 +515,15 @@ export function metrics(rows: MetricRow[]) {
   })) as Record<Boundary, number | null>;
   const distributions = labeled.filter((row) => row.probabilities !== undefined);
   const brierValues = distributions.map((row) => BOUNDARIES.reduce((sum, boundary) => sum + (row.probabilities![boundary] - (row.actual === boundary ? 1 : 0)) ** 2, 0));
-  const topKCorrect = distributions.filter((row) => {
-    if (!operationalSuccess(row)) return false;
-    const choices = [...BOUNDARIES].sort((left, right) => row.probabilities![right] - row.probabilities![left]).slice(0, 3);
-    return choices.includes(row.actual!);
-  }).length;
-  const validTopK = distributions.filter((row) => {
-    const choices = [...BOUNDARIES].sort((left, right) => row.probabilities![right] - row.probabilities![left]).slice(0, 3);
-    return choices.includes(row.actual!);
-  }).length;
+  const topChoices = (row: MetricRow) => [...BOUNDARIES].sort((left, right) => row.probabilities![right] - row.probabilities![left]).slice(0, 3);
+  // Primary top-3 remains operational: abstained and unavailable cases are misses,
+  // but a valid ranked distribution need not have its top choice equal the label.
+  const topKCorrect = distributions.filter((row) => (row.disposition === 'classified' || row.disposition === 'unknown') && topChoices(row).includes(row.actual!)).length;
+  const validTopK = distributions.filter((row) => topChoices(row).includes(row.actual!)).length;
+  const confidenceRows = distributions.filter((row) => row.confidence !== undefined);
   const bins = Array.from({ length: 10 }, (_, index) => ({ lower: index / 10, upper: (index + 1) / 10, count: 0, accuracySum: 0, confidenceSum: 0 }));
-  for (const row of distributions) {
-    const confidence = row.confidence ?? 0;
+  for (const row of confidenceRows) {
+    const confidence = row.confidence!;
     const bin = bins[Math.min(9, Math.floor(confidence * 10))]!;
     bin.count++;
     bin.confidenceSum += confidence;
@@ -538,6 +540,7 @@ export function metrics(rows: MetricRow[]) {
     unknown: rows.filter((row) => row.disposition === 'unknown').length,
     abstain: rows.filter((row) => row.disposition === 'abstain').length,
     unavailable: rows.filter((row) => row.disposition === 'unavailable').length,
+    unavailable_critical: rows.filter((row) => row.critical && row.disposition === 'unavailable').length,
     support,
     defined_class_support: Object.fromEntries(BOUNDARIES.filter((boundary) => support[boundary] > 0).map((boundary) => [boundary, support[boundary]])),
     absent_class_macro_handling: 'excluded_from_macro_recall',
@@ -551,9 +554,25 @@ export function metrics(rows: MetricRow[]) {
     coverage: labeled.length ? scored.length / labeled.length : null,
     end_to_end_accuracy: labeled.length ? correct / labeled.length : null,
     critical_paired_misses: { denominator: labeled.filter((row) => row.critical).length, misses: labeled.filter((row) => row.critical && !operationalSuccess(row)).length },
-    latency_ms: { status: observedLatencies.length ? 'observed_provider' : 'unavailable_not_observed', attempt_p50: percentile(observedLatencies, 0.5), attempt_p95: percentile(observedLatencies, 0.95), case_p50: percentile(observedLatencies, 0.5), case_p95: percentile(observedLatencies, 0.95) },
-    retries: { attempts, retries: Math.max(0, attempts - rows.length), error_rate: labeled.length ? labeled.filter((row) => row.disposition === 'unavailable').length / labeled.length : null },
-    distributions: { valid: distributions.length, missing: labeled.length - distributions.length, brier: brierValues.length ? brierValues.reduce((sum, value) => sum + value, 0) / brierValues.length : null, calibration: bins.map((bin) => ({ range: [bin.lower, bin.upper], count: bin.count, accuracy: bin.count ? bin.accuracySum / bin.count : null, confidence: bin.count ? bin.confidenceSum / bin.count : null })) },
+    latency_ms: {
+      status: observedLatencies.length ? 'observed_provider' : 'unavailable_not_observed',
+      case_denominator: observedLatencies.length,
+      case_p50: percentile(observedLatencies, 0.5),
+      case_p95: percentile(observedLatencies, 0.95),
+      attempt_status: 'unavailable_no_per_attempt_samples',
+      attempt_denominator: 0,
+      attempt_p50: null,
+      attempt_p95: null,
+    },
+    retries: { attempts, retries: rows.reduce((total, row) => total + Math.max(0, row.attempts - 1), 0), error_rate: labeled.length ? labeled.filter((row) => row.disposition === 'unavailable').length / labeled.length : null },
+    distributions: {
+      valid: distributions.length,
+      missing: labeled.length - distributions.length,
+      brier: brierValues.length ? brierValues.reduce((sum, value) => sum + value, 0) / brierValues.length : null,
+      confidence_calibration_denominator: confidenceRows.length,
+      missing_confidence: distributions.length - confidenceRows.length,
+      calibration: bins.map((bin) => ({ range: [bin.lower, bin.upper], count: bin.count, accuracy: bin.count ? bin.accuracySum / bin.count : null, confidence: bin.count ? bin.confidenceSum / bin.count : null })),
+    },
     grouped_paired_bootstrap: { status: 'unavailable_without_matched_baseline', seed: 2012 },
   };
 }
