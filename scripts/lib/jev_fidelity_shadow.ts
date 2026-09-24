@@ -133,8 +133,9 @@ export function projectObservation(evidence: unknown): Observation {
   ] as const;
   for (const key of booleanKeys) {
     if (!Object.hasOwn(evidence, key)) continue;
-    if (typeof evidence[key] !== 'boolean') throw new Error(`invalid_observation:${key}`);
-    projected[key] = evidence[key] as never;
+    const value = evidence[key];
+    if (typeof value !== 'boolean') throw new Error(`invalid_observation:${key}`);
+    projected[key] = value;
   }
   if (Object.hasOwn(evidence, 'relative_delay')) {
     const delay = evidence.relative_delay;

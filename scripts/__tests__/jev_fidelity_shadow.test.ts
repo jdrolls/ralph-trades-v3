@@ -80,6 +80,22 @@ test('projection copies only own allowlisted observations without invoking inher
     counterfactual_signal: false, signal_emitted: true, gate_blocked: false, order_sent: true,
     broker_filled: false, fill_reconciled: true, fidelity_checks_passed: false, relative_delay: 'none',
   });
+  const booleanValues = {
+    counterfactual_signal: false, signal_emitted: true, gate_blocked: false, order_sent: true,
+    broker_filled: false, fill_reconciled: true, fidelity_checks_passed: false,
+  } as const;
+  const changingOwnGetters = (reads: Record<string, number>) => Object.defineProperties({}, Object.fromEntries(
+    Object.entries(booleanValues).map(([key, value]) => [key, {
+      enumerable: true,
+      get: () => { reads[key] = (reads[key] ?? 0) + 1; return reads[key] === 1 ? value : 'synthetic_untrusted_text'; },
+    }]),
+  ));
+  const projectionReads: Record<string, number> = {};
+  expect(projectObservation(changingOwnGetters(projectionReads))).toEqual(booleanValues);
+  expect(projectionReads).toEqual(Object.fromEntries(Object.keys(booleanValues).map((key) => [key, 1])));
+  const wireReads: Record<string, number> = {};
+  expect((makeRequest(changingOwnGetters(wireReads)) as any).state).toEqual(booleanValues);
+  expect(wireReads).toEqual(Object.fromEntries(Object.keys(booleanValues).map((key) => [key, 1])));
 });
 
 test('question hash freezes local metadata while the wire request exactly matches the Jev schema', () => {
@@ -144,6 +160,16 @@ test('transport validates local inputs and native timer bounds before effects, s
   }));
   expect(rejectedInputs).toEqual([['invalid_observation:relative_delay', 0, 0], ['evidence_not_object', 0, 0]]);
 
+  let invalidGetterReads = 0; let invalidGetterHooks = 0; let invalidGetterRequests = 0;
+  const invalidFirstGetter = Object.defineProperty({}, 'order_sent', {
+    enumerable: true,
+    get: () => { invalidGetterReads++; return 'synthetic_untrusted_text'; },
+  });
+  await expect(postWithRetries((async () => { invalidGetterRequests++; return response({}); }) as any, invalidFirstGetter, {
+    timeoutMs: 1, maxAttempts: 1, deadlineMs: 10, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { invalidGetterHooks++; },
+  })).rejects.toThrow('invalid_observation:order_sent');
+  expect([invalidGetterReads, invalidGetterHooks, invalidGetterRequests]).toEqual([1, 0, 0]);
+
   const overflow = async (kind: 'once' | 'timeout' | 'deadline') => {
     let hooks = 0; let requests = 0;
     try {
@@ -164,6 +190,25 @@ test('transport validates local inputs and native timer bounds before effects, s
     timeoutMs: 10, maxAttempts: 1, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { reservations++; callerState.relative_delay = 'bogus'; callerState.ignored = 'after admission'; },
   });
   expect([snapshotResult.attempts, snapshotResult.reservationAttempts, reservations, JSON.parse(retryBody).state]).toEqual([1, 1, 1, { counterfactual_signal: true }]);
+
+  let changingGetterReads = 0; let changingGetterReservations = 0; const retryBodies: string[] = [];
+  const changingGetterState: Record<string, unknown> = {};
+  Object.defineProperty(changingGetterState, 'order_sent', {
+    configurable: true,
+    enumerable: true,
+    get: () => { changingGetterReads++; return changingGetterReads === 1 ? true : 'synthetic_untrusted_text'; },
+  });
+  const changingGetterResult = await postWithRetries((async (_url: string, init: RequestInit) => {
+    retryBodies.push(String(init.body));
+    return retryBodies.length === 1 ? response({}, 429, ENDPOINT, '0') : response(load().mocks.responses.c01);
+  }) as any, changingGetterState, {
+    timeoutMs: 10, maxAttempts: 2, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => {
+      changingGetterReservations++; delete changingGetterState.order_sent;
+      changingGetterState.order_sent = 'hook_mutated_untrusted_text'; changingGetterState.injected = 'never sent';
+    },
+  });
+  expect([changingGetterResult.attempts, changingGetterReservations, changingGetterReads]).toEqual([2, 2, 1]);
+  expect(retryBodies.map((body) => JSON.parse(body).state)).toEqual([{ order_sent: true }, { order_sent: true }]);
 
   const originalSetTimeout = globalThis.setTimeout; const originalClearTimeout = globalThis.clearTimeout; const outstanding = new Set<unknown>();
   (globalThis as any).setTimeout = ((handler: any, milliseconds: number, ...args: any[]) => { const timer = originalSetTimeout(handler, milliseconds, ...args); outstanding.add(timer); return timer; }) as typeof setTimeout;
