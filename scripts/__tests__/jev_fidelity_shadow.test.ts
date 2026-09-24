@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symli
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  BOUNDARIES, ENDPOINT, MODEL, PRICE_MICRO_USD, QUESTION_CONTRACT, RESERVED_INPUT_TOKENS, canonical,
+  BOUNDARIES, ENDPOINT, MAX_NATIVE_TIMER_DELAY_MS, MODEL, PRICE_MICRO_USD, QUESTION_CONTRACT, RESERVED_INPUT_TOKENS, canonical,
   baselineMetricRows, comparison, disposition, groupedPairedBootstrap, ingestBaseline, journalHash, makeRequest,
   metrics, parseRetryAfter, postOnce, postWithRetries, projectObservation, questionHash,
   receiptRecord, replayJournal, reservationRecord, sha256, validateDataset, validateResponse,
@@ -104,14 +104,54 @@ test('response validator rejects malformed model/question/probability cases incl
   expect(validateResponse(tie).answers.boundary.choice).toBe('signal_not_emitted');
 });
 
-test('transport does not transmit on preabort, validates options before transport, closes rejected responses, and bounds headers/body', async () => {
+test('transport validates local inputs and native timer bounds before effects, snapshots safe requests, and bounds responses', async () => {
   const controller = new AbortController(); controller.abort(); let called = 0;
-  expect((await postOnce((async () => { called++; throw new Error('network'); }) as any, {}, { timeoutMs: 5, clock: () => 0, signal: controller.signal })).reason).toBe('timeout_or_cancelled');
-  expect(called).toBe(0);
+  expect([(await postOnce((async () => { called++; throw new Error('network'); }) as any, {}, { timeoutMs: 5, clock: () => 0, signal: controller.signal })).reason, called]).toEqual(['timeout_or_cancelled', 0]);
   await expect(postOnce((async () => { called++; return response({}); }) as any, {}, { timeoutMs: 1, maxResponseBytes: NaN, clock: () => 0 })).rejects.toThrow('max_response_bytes_invalid');
+
+  const rejectedInputs = await Promise.all([{ relative_delay: 'bogus' }, null].map(async (state) => {
+    let hooks = 0; let requests = 0;
+    try {
+      await postWithRetries((async () => { requests++; return response({}); }) as any, state, { timeoutMs: 1, maxAttempts: 1, deadlineMs: 10, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { hooks++; } });
+      return ['accepted', hooks, requests];
+    } catch (error) { return [error instanceof Error ? error.message : 'unknown', hooks, requests]; }
+  }));
+  expect(rejectedInputs).toEqual([['invalid_observation:relative_delay', 0, 0], ['evidence_not_object', 0, 0]]);
+
+  const overflow = async (kind: 'once' | 'timeout' | 'deadline') => {
+    let hooks = 0; let requests = 0;
+    try {
+      if (kind === 'once') await postOnce((async () => { requests++; return response({}); }) as any, {}, { timeoutMs: MAX_NATIVE_TIMER_DELAY_MS + 1, clock: () => 0 });
+      else await postWithRetries((async () => { requests++; return response({}); }) as any, {}, { timeoutMs: kind === 'timeout' ? MAX_NATIVE_TIMER_DELAY_MS + 1 : 1, maxAttempts: 1, deadlineMs: kind === 'deadline' ? MAX_NATIVE_TIMER_DELAY_MS + 1 : 1, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { hooks++; } });
+      return ['accepted', hooks, requests];
+    } catch (error) { return [error instanceof Error ? error.message : 'unknown', hooks, requests]; }
+  };
+  expect(await Promise.all(['once', 'timeout', 'deadline'].map((kind) => overflow(kind as 'once' | 'timeout' | 'deadline')))).toEqual([
+    ['timeout_invalid', 0, 0], ['retry_options_invalid', 0, 0], ['retry_options_invalid', 0, 0],
+  ]);
+
+  let requestBody = ''; const valid = await postOnce((async (_url: string, init: RequestInit) => { requestBody = String(init.body); return response(load().mocks.responses.c01); }) as any, { counterfactual_signal: true, ignored: 'never sent' } as any, { timeoutMs: 10, clock: () => 0 });
+  expect([valid.response?.model, JSON.parse(requestBody).state]).toEqual([MODEL, { counterfactual_signal: true }]);
+
+  const callerState: any = { counterfactual_signal: true, ignored: 'before admission' }; let retryBody = ''; let reservations = 0;
+  const snapshotResult = await postWithRetries((async (_url: string, init: RequestInit) => { retryBody = String(init.body); return response(load().mocks.responses.c01); }) as any, callerState, {
+    timeoutMs: 10, maxAttempts: 1, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { reservations++; callerState.relative_delay = 'bogus'; callerState.ignored = 'after admission'; },
+  });
+  expect([snapshotResult.attempts, snapshotResult.reservationAttempts, reservations, JSON.parse(retryBody).state]).toEqual([1, 1, 1, { counterfactual_signal: true }]);
+
+  const originalSetTimeout = globalThis.setTimeout; const originalClearTimeout = globalThis.clearTimeout; const outstanding = new Set<unknown>();
+  (globalThis as any).setTimeout = ((handler: any, milliseconds: number, ...args: any[]) => { const timer = originalSetTimeout(handler, milliseconds, ...args); outstanding.add(timer); return timer; }) as typeof setTimeout;
+  (globalThis as any).clearTimeout = ((timer: unknown) => { outstanding.delete(timer); return originalClearTimeout(timer as any); }) as typeof clearTimeout;
+  try {
+    const boundary = await postOnce((async () => response(load().mocks.responses.c01)) as any, {}, { timeoutMs: MAX_NATIVE_TIMER_DELAY_MS, clock: () => 0 });
+    expect([boundary.response?.model, outstanding.size]).toEqual([MODEL, 0]);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout; globalThis.clearTimeout = originalClearTimeout;
+  }
+
   let cancelled = false;
   const rejected = await postOnce((async () => ({ status: 401, url: ENDPOINT, headers: new Headers(), body: new ReadableStream({ cancel() { cancelled = true; } }) })) as any, {}, { timeoutMs: 10, clock: () => 1 });
-  expect(rejected.reason).toBe('http_401'); expect(cancelled).toBe(true);
+  expect([rejected.reason, cancelled]).toEqual(['http_401', true]);
   const hanging = await postOnce((() => new Promise(() => {})) as any, {}, { timeoutMs: 5, clock: Date.now });
   expect(hanging.reason).toBe('timeout_or_cancelled');
   const bodyTimeout = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start() {} }) })) as any, {}, { timeoutMs: 5, clock: Date.now });
@@ -127,7 +167,7 @@ test('retry only retries overloads, distinguishes invalid/excessive Retry-After,
   for (const status of [401, 422]) {
     let calls = 0;
     const result = await postWithRetries((async () => response({}, status)) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 100, clock: () => 0, sleep: async () => { calls++; }, beforeAttempt: () => { calls++; } });
-    expect(result.attempts).toBe(1); expect(calls).toBe(1);
+    expect([result.attempts, calls]).toEqual([1, 1]);
   }
   let calls = 0;
   const exhausted = await postWithRetries((async () => { calls++; return response({}, 529, ENDPOINT, '90'); }) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => {} });
@@ -149,8 +189,7 @@ test('retry only retries overloads, distinguishes invalid/excessive Retry-After,
   const signal = new AbortController(); let cancelledCalls = 0;
   const retry = postWithRetries((async () => { cancelledCalls++; return response({}, 529, ENDPOINT, '1'); }) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 10_000, clock: Date.now, sleep: () => new Promise(() => {}), beforeAttempt: () => {}, signal: signal.signal });
   signal.abort(); const cancelled = await retry;
-  expect(cancelledCalls).toBe(0);
-  expect(cancelled).toMatchObject({ result: { reason: 'timeout_or_cancelled' }, attempts: 0, reservationAttempts: 1, stopReason: 'timeout_or_cancelled', phase: 'post_reservation' });
+  expect({ cancelledCalls, ...cancelled }).toMatchObject({ cancelledCalls: 0, result: { reason: 'timeout_or_cancelled' }, attempts: 0, reservationAttempts: 1, stopReason: 'timeout_or_cancelled', phase: 'post_reservation' });
 });
 
 test('retry accounting separates durable reservations, actual HTTP starts, deadline, and cancellation phases', async () => {

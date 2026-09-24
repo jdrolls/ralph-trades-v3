@@ -147,10 +147,10 @@ export function questionHash(): string {
   return sha256(canonical(QUESTION_CONTRACT));
 }
 /** Serialize only the researched Jev wire schema; local contract metadata is hash-only. */
-export function makeRequest(untrustedState: Observation | unknown): Json {
+function makeProjectedRequest(state: Observation): Json {
   const boundary = QUESTION_CONTRACT.questions.boundary;
   return {
-    state: projectObservation(untrustedState),
+    state,
     model: MODEL,
     questions: {
       boundary: {
@@ -160,6 +160,9 @@ export function makeRequest(untrustedState: Observation | unknown): Json {
       },
     },
   };
+}
+export function makeRequest(untrustedState: Observation | unknown): Json {
+  return makeProjectedRequest(projectObservation(untrustedState));
 }
 
 export function validateResponse(raw: unknown): ChoiceResponse {
@@ -234,6 +237,11 @@ export function validateDataset(data: Dataset, sourceHashes: Record<string, stri
 export type HttpResponse = { status: number; url: string; headers: { get(name: string): string | null }; body?: ReadableStream<Uint8Array> | null };
 export type Http = (url: string, init: RequestInit & { signal: AbortSignal }) => Promise<HttpResponse>;
 export type Clock = () => number;
+/** Largest delay accepted by Node/Bun native timers without overflow clamping. */
+export const MAX_NATIVE_TIMER_DELAY_MS = 2_147_483_647;
+function nativeTimerDelay(value: unknown): value is number {
+  return safeInteger(value) && value >= 1 && value <= MAX_NATIVE_TIMER_DELAY_MS;
+}
 function abortPromise(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => {
     if (signal.aborted) reject(new Error('aborted'));
@@ -277,11 +285,15 @@ async function boundedBody(body: ReadableStream<Uint8Array> | null | undefined, 
 }
 export type PostOptions = { timeoutMs: number; clock: Clock; signal?: AbortSignal; maxResponseBytes?: number; bearerToken?: string };
 export async function postOnce(http: Http, state: Observation | unknown, options: PostOptions): Promise<{ response?: ChoiceResponse; reason?: string; status?: number; retryAfter?: string | null; latencyMs: number }> {
-  if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) throw new Error('timeout_invalid');
+  if (!nativeTimerDelay(options.timeoutMs)) throw new Error('timeout_invalid');
   const maxBytes = options.maxResponseBytes ?? 1_000_000;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('max_response_bytes_invalid');
   if (options.signal?.aborted) return { reason: 'timeout_or_cancelled', latencyMs: 0 };
-  const request = canonical(makeRequest(state));
+  return postOnceProjected(http, projectObservation(state), options, maxBytes);
+}
+/** State has been projected before any caller-visible admission effects. */
+async function postOnceProjected(http: Http, state: Observation, options: PostOptions, maxBytes: number): Promise<{ response?: ChoiceResponse; reason?: string; status?: number; retryAfter?: string | null; latencyMs: number }> {
+  const request = canonical(makeProjectedRequest(state));
   const started = options.clock();
   const linked = linkedSignal(options.signal, options.timeoutMs);
   try {
@@ -359,9 +371,13 @@ export type RetryResult = {
   phase: 'preflight' | 'reservation' | 'post_reservation' | 'attempt' | 'retry_sleep' | 'deadline';
 };
 export async function postWithRetries(http: Http, state: Observation | unknown, options: RetryOptions): Promise<RetryResult> {
-  if (!safeInteger(options.timeoutMs) || options.timeoutMs < 1 || !safeInteger(options.maxAttempts) || options.maxAttempts < 1 || !safeInteger(options.deadlineMs) || options.deadlineMs < 1) throw new Error('retry_options_invalid');
+  if (!nativeTimerDelay(options.timeoutMs) || !safeInteger(options.maxAttempts) || options.maxAttempts < 1 || !nativeTimerDelay(options.deadlineMs)) throw new Error('retry_options_invalid');
   if (options.maxResponseBytes !== undefined && (!safeInteger(options.maxResponseBytes) || options.maxResponseBytes < 1)) throw new Error('max_response_bytes_invalid');
   if (options.signal?.aborted) return { result: { reason: 'timeout_or_cancelled', latencyMs: 0 }, attempts: 0, reservationAttempts: 0, stopReason: 'timeout_or_cancelled', elapsedMs: 0, phase: 'preflight' };
+  // Projection copies every allowed scalar before durable admission begins. Later hooks
+  // cannot mutate the caller-owned object into a different wire payload.
+  const stateSnapshot = projectObservation(state);
+  const maxBytes = options.maxResponseBytes ?? 1_000_000;
   const began = options.clock();
   const total = linkedSignal(options.signal, options.deadlineMs);
   let attempts = 0;
@@ -396,7 +412,7 @@ export async function postWithRetries(http: Http, state: Observation | unknown, 
       const attemptTimeout = Math.min(options.timeoutMs, Math.floor(remaining));
       if (attemptTimeout < 1) return finish('deadline_exhausted', 'post_reservation');
       attempts++;
-      lastAttempt = await postOnce(http, state, { timeoutMs: attemptTimeout, clock: options.clock, signal: total.signal, bearerToken: options.bearerToken, maxResponseBytes: options.maxResponseBytes });
+      lastAttempt = await postOnceProjected(http, stateSnapshot, { timeoutMs: attemptTimeout, clock: options.clock, signal: total.signal, bearerToken: options.bearerToken, maxResponseBytes: options.maxResponseBytes }, maxBytes);
       if ((lastAttempt.status !== 429 && lastAttempt.status !== 529) || ordinal === options.maxAttempts) return finish('completed', 'attempt');
       const parsed = parseRetryAfter(lastAttempt.retryAfter ?? null, (options.wallClock ?? Date.now)());
       if (parsed.kind === 'invalid' || parsed.kind === 'excessive') return finish(`retry_after_${parsed.kind}`, 'attempt', { ...lastAttempt, reason: `retry_after_${parsed.kind}` });
