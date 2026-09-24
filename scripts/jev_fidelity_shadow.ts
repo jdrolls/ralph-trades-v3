@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /** Opt-in CLI. Live inference remains deliberately blocked. */
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, parse, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import {
   DATASET_VERSION, MODEL, PRICE_MICRO_USD, RESERVED_INPUT_TOKENS, THRESHOLD,
   baselineMetricRows, canonical, comparison, disposition, ingestBaseline, journalHash,
@@ -116,7 +116,8 @@ function hashes(directory: string): Record<string, string> {
 }
 function nested(parent: string, child: string): boolean {
   const rel = relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !rel.includes('/..'));
+  // Only path segments escape: literal names such as "..out" are children.
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
 }
 function headerFor(args: Args, dataset: string, baseline?: { fileHash: string; model: string; promptHash: string }): CampaignHeader {
   return {

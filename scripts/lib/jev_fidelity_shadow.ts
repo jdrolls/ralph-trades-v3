@@ -248,8 +248,10 @@ function linkedSignal(external: AbortSignal | undefined, timeoutMs: number): { s
   const timer = setTimeout(abort, timeoutMs);
   return { signal: controller.signal, close: () => { clearTimeout(timer); external?.removeEventListener('abort', abort); } };
 }
-async function closeResponse(response: HttpResponse): Promise<void> {
-  try { await response.body?.cancel(); } catch { /* cancellation is best effort after rejection */ }
+/** Rejection cleanup must never outlive the operation deadline. */
+function closeResponse(response: HttpResponse): void {
+  try { void Promise.resolve(response.body?.cancel()).catch(() => undefined); }
+  catch { /* cancellation is best effort after rejection */ }
 }
 async function boundedBody(body: ReadableStream<Uint8Array> | null | undefined, signal: AbortSignal, maxBytes: number): Promise<string> {
   if (!body) throw new Error('missing_body');
@@ -288,12 +290,12 @@ export async function postOnce(http: Http, state: Observation | unknown, options
     if (options.bearerToken !== undefined) headers.authorization = `Bearer ${options.bearerToken}`;
     const response = await Promise.race([http(ENDPOINT, { method: 'POST', redirect: 'error', signal: linked.signal, headers, body: request }), abortPromise(linked.signal)]);
     if (response.url !== ENDPOINT) {
-      await closeResponse(response);
+      closeResponse(response);
       return { reason: 'unexpected_endpoint', latencyMs: options.clock() - started };
     }
     if (response.status !== 200) {
       const retryAfter = response.headers.get('retry-after');
-      await closeResponse(response);
+      closeResponse(response);
       return { reason: `http_${response.status}`, status: response.status, retryAfter, latencyMs: options.clock() - started };
     }
     try {
@@ -305,7 +307,15 @@ export async function postOnce(http: Http, state: Observation | unknown, options
       try { return { response: validateResponse(parsed), latencyMs: options.clock() - started }; }
       catch { return { reason: 'response_schema_invalid', latencyMs: options.clock() - started }; }
     } catch (error) {
-      return { reason: (error as Error).message === 'response_too_large' ? 'response_too_large' : 'timeout_or_cancelled', latencyMs: options.clock() - started };
+      const message = error instanceof Error ? error.message : '';
+      const reason = message === 'response_too_large'
+        ? 'response_too_large'
+        : message === 'missing_body'
+          ? 'missing_body'
+          : linked.signal.aborted
+            ? 'timeout_or_cancelled'
+            : 'body_read_failed';
+      return { reason, latencyMs: options.clock() - started };
     }
   } catch {
     return { reason: linked.signal.aborted ? 'timeout_or_cancelled' : 'transport_unavailable', latencyMs: options.clock() - started };
@@ -329,38 +339,73 @@ export function retryAfterMs(value: string | null, now: number): number | null {
 }
 async function abortableSleep(sleep: (ms: number) => Promise<void>, milliseconds: number, signal: AbortSignal): Promise<void> {
   await Promise.race([sleep(milliseconds), abortPromise(signal)]);
+  // A synchronous sleep callback can abort before abortPromise is constructed; do not
+  // let its resolved promise mask that cancellation and start another reservation.
+  if (signal.aborted) throw new Error('aborted');
 }
 export type RetryOptions = { timeoutMs: number; maxAttempts: number; deadlineMs: number; clock: Clock; wallClock?: Clock; sleep: (ms: number) => Promise<void>; beforeAttempt: () => void | Promise<void>; signal?: AbortSignal; bearerToken?: string; maxResponseBytes?: number };
-export async function postWithRetries(http: Http, state: Observation | unknown, options: RetryOptions): Promise<{ result: Awaited<ReturnType<typeof postOnce>>; attempts: number }> {
+type PostAttempt = Awaited<ReturnType<typeof postOnce>>;
+export type RetryResult = {
+  /** The last started HTTP attempt, or the operation stop result when none started. */
+  result: PostAttempt;
+  /** HTTP requests actually started; reservations are deliberately counted separately. */
+  attempts: number;
+  /** Reservation-hook invocations, including an admission cancelled immediately after fsync. */
+  reservationAttempts: number;
+  lastAttempt?: PostAttempt;
+  stopReason?: string;
+  /** Whole-operation duration, distinct from lastAttempt.latencyMs. */
+  elapsedMs: number;
+  phase: 'preflight' | 'reservation' | 'post_reservation' | 'attempt' | 'retry_sleep' | 'deadline';
+};
+export async function postWithRetries(http: Http, state: Observation | unknown, options: RetryOptions): Promise<RetryResult> {
   if (!safeInteger(options.timeoutMs) || options.timeoutMs < 1 || !safeInteger(options.maxAttempts) || options.maxAttempts < 1 || !safeInteger(options.deadlineMs) || options.deadlineMs < 1) throw new Error('retry_options_invalid');
   if (options.maxResponseBytes !== undefined && (!safeInteger(options.maxResponseBytes) || options.maxResponseBytes < 1)) throw new Error('max_response_bytes_invalid');
-  if (options.signal?.aborted) return { result: { reason: 'timeout_or_cancelled', latencyMs: 0 }, attempts: 0 };
+  if (options.signal?.aborted) return { result: { reason: 'timeout_or_cancelled', latencyMs: 0 }, attempts: 0, reservationAttempts: 0, stopReason: 'timeout_or_cancelled', elapsedMs: 0, phase: 'preflight' };
   const began = options.clock();
   const total = linkedSignal(options.signal, options.deadlineMs);
   let attempts = 0;
-  let last: Awaited<ReturnType<typeof postOnce>> = { reason: 'deadline_exhausted', latencyMs: 0 };
+  let reservationAttempts = 0;
+  let lastAttempt: PostAttempt | undefined;
+  const elapsed = () => Math.max(0, options.clock() - began);
+  const finish = (stopReason: string, phase: RetryResult['phase'], resultOverride?: PostAttempt): RetryResult => ({
+    result: resultOverride ?? lastAttempt ?? { reason: stopReason, latencyMs: 0 },
+    attempts,
+    reservationAttempts,
+    ...(lastAttempt === undefined ? {} : { lastAttempt }),
+    stopReason,
+    elapsedMs: elapsed(),
+    phase,
+  });
   try {
     for (let ordinal = 1; ordinal <= options.maxAttempts; ordinal++) {
-      if (total.signal.aborted || options.clock() - began >= options.deadlineMs) break;
+      if (total.signal.aborted) return finish('timeout_or_cancelled', 'deadline');
+      if (elapsed() >= options.deadlineMs) return finish('deadline_exhausted', 'deadline');
+      reservationAttempts++;
       try {
         await Promise.race([Promise.resolve(options.beforeAttempt()), abortPromise(total.signal)]);
       } catch (error) {
-        if (total.signal.aborted) return { result: { reason: 'timeout_or_cancelled', latencyMs: options.clock() - began }, attempts };
+        if (total.signal.aborted) return finish('timeout_or_cancelled', 'reservation');
         throw error;
       }
-      if (total.signal.aborted) return { result: { reason: 'timeout_or_cancelled', latencyMs: options.clock() - began }, attempts };
+      // A reservation may consume time or synchronously abort the external signal.
+      // Recheck both conditions before counting or starting a request.
+      if (total.signal.aborted) return finish('timeout_or_cancelled', 'post_reservation');
+      const remaining = options.deadlineMs - elapsed();
+      if (remaining < 1) return finish('deadline_exhausted', 'post_reservation');
+      const attemptTimeout = Math.min(options.timeoutMs, Math.floor(remaining));
+      if (attemptTimeout < 1) return finish('deadline_exhausted', 'post_reservation');
       attempts++;
-      const remaining = options.deadlineMs - (options.clock() - began);
-      last = await postOnce(http, state, { timeoutMs: Math.max(1, Math.min(options.timeoutMs, remaining)), clock: options.clock, signal: total.signal, bearerToken: options.bearerToken, maxResponseBytes: options.maxResponseBytes });
-      if (last.status !== 429 && last.status !== 529 || ordinal === options.maxAttempts) return { result: last, attempts };
-      const parsed = parseRetryAfter(last.retryAfter ?? null, (options.wallClock ?? Date.now)());
-      if (parsed.kind === 'invalid' || parsed.kind === 'excessive') return { result: { ...last, reason: `retry_after_${parsed.kind}` }, attempts };
+      lastAttempt = await postOnce(http, state, { timeoutMs: attemptTimeout, clock: options.clock, signal: total.signal, bearerToken: options.bearerToken, maxResponseBytes: options.maxResponseBytes });
+      if ((lastAttempt.status !== 429 && lastAttempt.status !== 529) || ordinal === options.maxAttempts) return finish('completed', 'attempt');
+      const parsed = parseRetryAfter(lastAttempt.retryAfter ?? null, (options.wallClock ?? Date.now)());
+      if (parsed.kind === 'invalid' || parsed.kind === 'excessive') return finish(`retry_after_${parsed.kind}`, 'attempt', { ...lastAttempt, reason: `retry_after_${parsed.kind}` });
       const wait = parsed.kind === 'valid' ? parsed.milliseconds : Math.min(1_000 * 2 ** (ordinal - 1), 10_000);
-      if (options.clock() - began + wait >= options.deadlineMs) return { result: { ...last, reason: 'retry_deadline_exhausted' }, attempts };
+      if (elapsed() + wait >= options.deadlineMs) return finish('retry_deadline_exhausted', 'attempt', { ...lastAttempt, reason: 'retry_deadline_exhausted' });
       try { await abortableSleep(options.sleep, wait, total.signal); }
-      catch { return { result: { reason: 'timeout_or_cancelled', latencyMs: options.clock() - began }, attempts }; }
+      catch { return finish('timeout_or_cancelled', 'retry_sleep'); }
     }
-    return { result: last, attempts };
+    return finish('max_attempts_exhausted', 'attempt');
   } finally {
     total.close();
   }
@@ -478,6 +523,7 @@ export function reservationRecord(header: CampaignHeader, item: Case, attemptId:
   return { seq: 0, previous_hash: '', kind: 'reservation', attempt_id: attemptId, case_ref: item.ref, group: item.group, split: item.split, input_state_hash: sha256(canonical(projectObservation(item.evidence))), dataset_hash: header.dataset_hash, dataset_version: header.dataset_version, question_hash: header.question_hash, question_version: header.question_version, threshold: header.threshold, model: MODEL, reserve_micro_usd: header.pricing.per_attempt_micro_usd, request_tokens: header.limits.reserved_input_tokens_per_attempt };
 }
 export function receiptRecord(attempt: Reservation, prediction: ParsedPrediction, response: ChoiceResponse | undefined, latencyMs: number, latencyObserved = false): Omit<Receipt, 'seq' | 'previous_hash'> {
+  if (!Number.isFinite(latencyMs) || latencyMs < 0) throw new Error('latency_invalid');
   const outcome: ReceiptOutcome = prediction.disposition === 'unavailable'
     ? { disposition: 'unavailable', reason: prediction.reason ?? 'unavailable' }
     : { disposition: prediction.disposition, raw_choice: prediction.rawChoice!, probabilities: prediction.probabilities!, confidence: prediction.confidence!, ...(prediction.reason === undefined ? {} : { reason: prediction.reason }) };
@@ -515,10 +561,20 @@ export function metrics(rows: MetricRow[]) {
   })) as Record<Boundary, number | null>;
   const distributions = labeled.filter((row) => row.probabilities !== undefined);
   const brierValues = distributions.map((row) => BOUNDARIES.reduce((sum, boundary) => sum + (row.probabilities![boundary] - (row.actual === boundary ? 1 : 0)) ** 2, 0));
-  const topChoices = (row: MetricRow) => [...BOUNDARIES].sort((left, right) => row.probabilities![right] - row.probabilities![left]).slice(0, 3);
-  // Primary top-3 remains operational: abstained and unavailable cases are misses,
-  // but a valid ranked distribution need not have its top choice equal the label.
-  const topKCorrect = distributions.filter((row) => (row.disposition === 'classified' || row.disposition === 'unknown') && topChoices(row).includes(row.actual!)).length;
+  // Exact-k ranking: ties first prefer the provider's committed choice, then frozen enum order.
+  // This keeps a top-3 set at three labels rather than expanding it to every tied label.
+  const topChoices = (row: MetricRow) => [...BOUNDARIES].sort((left, right) => {
+    const probabilityDifference = row.probabilities![right] - row.probabilities![left];
+    if (probabilityDifference !== 0) return probabilityDifference;
+    if (row.rawChoice === left) return -1;
+    if (row.rawChoice === right) return 1;
+    return BOUNDARIES.indexOf(left) - BOUNDARIES.indexOf(right);
+  }).slice(0, 3);
+  const committedCategoricalHit = (row: MetricRow) => (row.disposition === 'classified' || row.disposition === 'unknown') && row.actual === row.rawChoice;
+  // Primary top-3 retains every labeled case. A committed correct categorical choice is
+  // rank-1 (and therefore top-3) even when no distribution was recorded; an incorrect
+  // unranked choice remains a miss, while abstain/unavailable remain operational misses.
+  const topKCorrect = labeled.filter((row) => committedCategoricalHit(row) || ((row.disposition === 'classified' || row.disposition === 'unknown') && row.probabilities !== undefined && topChoices(row).includes(row.actual!))).length;
   const validTopK = distributions.filter((row) => topChoices(row).includes(row.actual!)).length;
   const confidenceRows = distributions.filter((row) => row.confidence !== undefined);
   const bins = Array.from({ length: 10 }, (_, index) => ({ lower: index / 10, upper: (index + 1) / 10, count: 0, accuracySum: 0, confidenceSum: 0 }));
@@ -619,7 +675,15 @@ export function baselineMetricRows(receipts: BaselineReceipt[], cases: Case[]): 
 export function comparison(candidate: MetricRow[], baseline: MetricRow[]) {
   const candidateByRef = new Map(candidate.filter((row) => row.ref).map((row) => [row.ref!, row]));
   const baselineByRef = new Map(baseline.filter((row) => row.ref).map((row) => [row.ref!, row]));
-  if (candidateByRef.size !== candidate.length || baselineByRef.size !== baseline.length || candidateByRef.size !== baselineByRef.size || [...candidateByRef.keys()].some((ref) => !baselineByRef.has(ref))) return { status: 'BLOCKED_MISSING_OR_UNEQUAL_INFORMATION' as const };
+  if (candidateByRef.size !== candidate.length || baselineByRef.size !== baseline.length || candidateByRef.size !== baselineByRef.size || [...candidateByRef.keys()].some((ref) => {
+    const candidateRow = candidateByRef.get(ref)!;
+    const baselineRow = baselineByRef.get(ref);
+    return !baselineRow
+      || candidateRow.actual !== baselineRow.actual
+      || candidateRow.group !== baselineRow.group
+      || candidateRow.critical !== baselineRow.critical
+      || ((candidateRow.split !== undefined || baselineRow.split !== undefined) && candidateRow.split !== baselineRow.split);
+  })) return { status: 'BLOCKED_MISSING_OR_UNEQUAL_INFORMATION' as const };
   const candidateMetrics = metrics(candidate);
   const baselineMetrics = metrics(baseline);
   let criticalAdditionalMisses = 0;

@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -146,9 +146,48 @@ test('retry only retries overloads, distinguishes invalid/excessive Retry-After,
     timeoutMs: 10, maxAttempts: 2, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { throw new Error('fsync_failed'); },
   })).rejects.toThrow('fsync_failed');
   expect(transmitted).toBe(0);
-  const signal = new AbortController();
-  const retry = postWithRetries((async () => response({}, 529, ENDPOINT, '1')) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 10_000, clock: Date.now, sleep: () => new Promise(() => {}), beforeAttempt: () => {}, signal: signal.signal });
-  signal.abort(); expect((await retry).result.reason).toBe('timeout_or_cancelled');
+  const signal = new AbortController(); let cancelledCalls = 0;
+  const retry = postWithRetries((async () => { cancelledCalls++; return response({}, 529, ENDPOINT, '1'); }) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 10_000, clock: Date.now, sleep: () => new Promise(() => {}), beforeAttempt: () => {}, signal: signal.signal });
+  signal.abort(); const cancelled = await retry;
+  expect(cancelledCalls).toBe(0);
+  expect(cancelled).toMatchObject({ result: { reason: 'timeout_or_cancelled' }, attempts: 0, reservationAttempts: 1, stopReason: 'timeout_or_cancelled', phase: 'post_reservation' });
+});
+
+test('retry accounting separates durable reservations, actual HTTP starts, deadline, and cancellation phases', async () => {
+  const good = load().mocks.responses.c01;
+  let now = 0; let calls = 0;
+  const elapsedBeforePost = await postWithRetries((async () => { calls++; return response(good); }) as any, {}, {
+    timeoutMs: 5_000, maxAttempts: 1, deadlineMs: 100, clock: () => now, sleep: async () => {}, beforeAttempt: () => { now = 1_000; },
+  });
+  expect(calls).toBe(0);
+  expect(elapsedBeforePost).toMatchObject({ attempts: 0, reservationAttempts: 1, stopReason: 'deadline_exhausted', phase: 'post_reservation' });
+
+  now = 0; let fractionalCalls = 0;
+  const fractional = await postWithRetries((async () => { fractionalCalls++; return response(good); }) as any, {}, {
+    timeoutMs: 1_000, maxAttempts: 1, deadlineMs: 1_000, clock: () => now, sleep: async () => {}, beforeAttempt: () => { now = .5; },
+  });
+  expect(fractionalCalls).toBe(1);
+  expect(fractional).toMatchObject({ attempts: 1, reservationAttempts: 1, phase: 'attempt' });
+
+  const preaborted = new AbortController(); preaborted.abort();
+  const preabort = await postWithRetries((async () => response(good)) as any, {}, {
+    timeoutMs: 100, maxAttempts: 1, deadlineMs: 1_000, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { throw new Error('must_not_reserve'); }, signal: preaborted.signal,
+  });
+  expect(preabort).toMatchObject({ attempts: 0, reservationAttempts: 0, result: { reason: 'timeout_or_cancelled' }, phase: 'preflight' });
+
+  const aborted = new AbortController(); calls = 0;
+  const afterReservationAbort = await postWithRetries((async () => { calls++; return response(good); }) as any, {}, {
+    timeoutMs: 100, maxAttempts: 1, deadlineMs: 1_000, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { aborted.abort(); }, signal: aborted.signal,
+  });
+  expect(calls).toBe(0);
+  expect(afterReservationAbort).toMatchObject({ attempts: 0, reservationAttempts: 1, result: { reason: 'timeout_or_cancelled' }, stopReason: 'timeout_or_cancelled', phase: 'post_reservation' });
+
+  now = 0; calls = 0; const duringSleep = new AbortController();
+  const after429 = await postWithRetries((async () => { calls++; now = 4; return response({}, 429, ENDPOINT, '0'); }) as any, {}, {
+    timeoutMs: 100, maxAttempts: 2, deadlineMs: 1_000, clock: () => now, sleep: async () => { duringSleep.abort(); }, beforeAttempt: () => {}, signal: duringSleep.signal,
+  });
+  expect(calls).toBe(1);
+  expect(after429).toMatchObject({ attempts: 1, reservationAttempts: 1, result: { reason: 'http_429', status: 429, latencyMs: 4 }, lastAttempt: { reason: 'http_429', status: 429, latencyMs: 4 }, stopReason: 'timeout_or_cancelled', phase: 'retry_sleep', elapsedMs: 4 });
 });
 
 test('post parsing labels invalid payloads without retrying them and keeps timeout/cancellation distinct', async () => {
@@ -175,6 +214,26 @@ test('post parsing labels invalid payloads without retrying them and keeps timeo
   const aborted = postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start() {} }) })) as any, {}, { timeoutMs: 100, clock: Date.now, signal: controller.signal });
   controller.abort();
   expect((await aborted).reason).toBe('timeout_or_cancelled');
+});
+
+test('post body failures are sanitized and rejected-response cleanup cannot outlive timeout', async () => {
+  const missing = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: null })) as any, {}, { timeoutMs: 20, clock: Date.now });
+  expect(missing.reason).toBe('missing_body');
+  const failed = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('private body detail')); } }) })) as any, {}, { timeoutMs: 20, clock: Date.now });
+  expect(failed.reason).toBe('body_read_failed');
+  const bounded = await Promise.race([
+    postOnce((async () => ({ status: 429, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ cancel: () => new Promise<void>(() => {}) }) })) as any, {}, { timeoutMs: 10, clock: Date.now }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('cleanup_unbounded')), 80)),
+  ]);
+  expect(bounded).toMatchObject({ reason: 'http_429', status: 429 });
+});
+
+test('receipt latency rejects invalid supplied values while preserving observed and synthetic zero', () => {
+  const data = load(); const cases = validateDataset(data, hashes()); const reservation = reservationRecord(header(data), cases[0]!, 'latency');
+  const unavailable = { disposition: 'unavailable' as const, reason: 'transport_unavailable' };
+  for (const value of [-50, NaN, Infinity]) expect(() => receiptRecord(reservation, unavailable, undefined, value, true)).toThrow('latency_invalid');
+  expect(receiptRecord(reservation, unavailable, undefined, 0, true)).toMatchObject({ latency_ms: 0, latency_observed: true });
+  expect(receiptRecord(reservation, unavailable, undefined, .9, false)).toMatchObject({ latency_ms: 0, latency_observed: false });
 });
 
 test('replay rejects re-hashed semantic corruption and preserves orphan reservations in totals', () => {
@@ -222,9 +281,23 @@ test('metrics rank top-3 independently from top-1, preserve operational misses, 
     row('fidelity_failed', 'fidelity_failed', 'classified'),
   ]);
   expect(result.top1).toEqual({ denominator: 7, correct: 2, accuracy: 2 / 7 });
-  expect(result.topk).toEqual({ k: 3, denominator: 7, correct: 3, accuracy: 3 / 7 });
+  expect(result.topk).toEqual({ k: 3, denominator: 7, correct: 4, accuracy: 4 / 7 });
   expect(result.conditional.valid_distribution_top3).toEqual({ denominator: 5, correct: 4, accuracy: .8 });
   expect(result.distributions.missing).toBe(2);
+});
+
+test('metrics use committed categorical choices and exact tied top-k ranking', () => {
+  const uniform = Object.fromEntries(BOUNDARIES.map((boundary) => [boundary, .125])) as Record<typeof BOUNDARIES[number], number>;
+  const result = metrics([
+    row('fidelity_failed', 'fidelity_failed', 'classified'),
+    row('fidelity_failed', 'unknown', 'classified'),
+    row('unknown', 'unknown', 'unknown', { probabilities: uniform }),
+    row('fidelity_failed', 'unknown', 'unknown', { probabilities: uniform }),
+  ]);
+  // The committed categorical success has no invented distribution; the wrong one is unresolved.
+  expect(result.topk).toEqual({ k: 3, denominator: 4, correct: 2, accuracy: .5 });
+  expect(result.conditional.valid_distribution_top3).toEqual({ denominator: 2, correct: 1, accuracy: .5 });
+  expect(result.distributions).toMatchObject({ valid: 2, missing: 2 });
 });
 
 test('metrics retain distributions for Brier but exclude omitted confidence from calibration', () => {
@@ -291,6 +364,15 @@ test('comparison pairs critical cases by IDs so disjoint errors cannot cancel, b
   expect(comparison(candidate, baseline).critical_additional_misses).toBe(1);
   expect(groupedPairedBootstrap(candidate, baseline).status).toBe('available');
   expect(groupedPairedBootstrap([candidate[0]!], [baseline[1]!]).status).toBe('unavailable_insufficient_groups');
+  for (const mutate of [
+    (item: any) => { item.actual = 'unknown'; },
+    (item: any) => { item.group = 'other-group'; },
+    (item: any) => { item.critical = false; },
+    (item: any) => { item.split = 'holdout'; },
+  ]) {
+    const inconsistent = structuredClone(baseline); mutate(inconsistent[1]);
+    expect(comparison(candidate, inconsistent)).toEqual({ status: 'BLOCKED_MISSING_OR_UNEQUAL_INFORMATION' });
+  }
 });
 
 test('CLI refuses sentinel directories, aliases, symlinks and source collisions without modifying sources', () => {
@@ -300,6 +382,28 @@ test('CLI refuses sentinel directories, aliases, symlinks and source collisions 
     expect(run(['--dataset', fixture, '--out', sentinel]).exitCode).not.toBe(0); expect(readFileSync(join(sentinel, 'keep'), 'utf8')).toBe('unchanged');
     expect(run(['--dataset', fixture, '--out', fixture]).exitCode).not.toBe(0);
     const linked = join(root, 'linked'); symlinkSync(root, linked); expect(run(['--dataset', fixture, '--out', join(linked, 'out')]).exitCode).not.toBe(0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('CLI containment rejects only true parent segments, not literal dot-dot names', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-dotdot-'));
+  const run = (args: string[]) => Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), ...args], { cwd: ROOT });
+  try {
+    const dataset = join(root, 'dataset'); cpSync(fixture, dataset, { recursive: true });
+    const sourceBytes = Object.fromEntries(['manifest.json', ...files].map((file) => [file, readFileSync(join(dataset, file), 'utf8')]));
+    for (const path of [join(dataset, '..out'), join(dataset, 'sub', '..out')]) {
+      expect(run(['--dataset', dataset, '--out', path]).exitCode).not.toBe(0);
+      expect(existsSync(path)).toBe(false);
+    }
+    const sibling = join(root, 'ordinary-sibling');
+    expect(run(['--dataset', dataset, '--out', sibling]).exitCode).toBe(0);
+    expect(existsSync(join(sibling, 'campaign-header.json'))).toBe(true);
+
+    const baselineOutput = join(root, 'baseline-output'); mkdirSync(baselineOutput);
+    const baselineInsideOutput = join(baselineOutput, '..base.json'); writeFileSync(baselineInsideOutput, '{}');
+    expect(run(['--dataset', dataset, '--out', baselineOutput, '--baseline', baselineInsideOutput]).exitCode).not.toBe(0);
+    expect(existsSync(join(baselineOutput, 'campaign-header.json'))).toBe(false);
+    for (const [file, bytes] of Object.entries(sourceBytes)) expect(readFileSync(join(dataset, file), 'utf8')).toBe(bytes);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
