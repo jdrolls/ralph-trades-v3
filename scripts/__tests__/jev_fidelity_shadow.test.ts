@@ -1,0 +1,331 @@
+import { test, expect } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  BOUNDARIES, ENDPOINT, MODEL, PRICE_MICRO_USD, QUESTION_CONTRACT, RESERVED_INPUT_TOKENS, canonical,
+  comparison, disposition, groupedPairedBootstrap, ingestBaseline, journalHash, makeRequest,
+  metrics, parseRetryAfter, postOnce, postWithRetries, projectObservation, questionHash,
+  receiptRecord, replayJournal, reservationRecord, sha256, validateDataset, validateResponse,
+  type CampaignHeader, type Dataset,
+} from '../lib/jev_fidelity_shadow.ts';
+
+const ROOT = resolve(import.meta.dir, '../..');
+const fixture = join(import.meta.dir, '../__fixtures__/jev_fidelity_boundary');
+const files = ['evidence.json', 'labels.json', 'mock-responses.json'];
+const load = (): Dataset => ({
+  manifest: JSON.parse(readFileSync(join(fixture, 'manifest.json'), 'utf8')),
+  evidence: JSON.parse(readFileSync(join(fixture, 'evidence.json'), 'utf8')),
+  labels: JSON.parse(readFileSync(join(fixture, 'labels.json'), 'utf8')),
+  mocks: JSON.parse(readFileSync(join(fixture, 'mock-responses.json'), 'utf8')),
+});
+const hashes = () => Object.fromEntries(files.map((name) => [name, sha256(readFileSync(join(fixture, name)))]));
+function header(data: Dataset): CampaignHeader {
+  return { version: 3, campaign_id: 'campaign', dataset_hash: sha256(readFileSync(join(fixture, 'manifest.json'))), dataset_version: 1, question_hash: questionHash(), question_version: 'jev-fidelity-boundary/v1', model: MODEL, threshold: .7, mode: 'synthetic-dry-run', pricing: { per_attempt_micro_usd: PRICE_MICRO_USD, source: 'test', billing_contract_verified: false }, limits: { max_cost_micro_usd: 100_000, max_requests: 10, max_input_tokens: 640_000, reserved_input_tokens_per_attempt: RESERVED_INPUT_TOKENS } };
+}
+function seal(record: any, seq: number, previous = 'GENESIS'): any {
+  const base = { ...record, seq, previous_hash: previous };
+  return { ...base, hash: journalHash(base) };
+}
+function stream(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(text)); controller.close(); } });
+}
+function response(body: unknown, status = 200, url = ENDPOINT, retryAfter?: string) {
+  return { status, url, headers: new Headers(retryAfter ? { 'retry-after': retryAfter } : {}), body: stream(typeof body === 'string' ? body : JSON.stringify(body)) };
+}
+
+function row(actual: any, rawChoice: any, dispositionValue: any, extras: object = {}) {
+  return { ref: `${actual}-${rawChoice}-${dispositionValue}`, group: `${actual}`, actual, critical: actual === 'fidelity_failed', rawChoice, disposition: dispositionValue, attempts: 1, ...extras };
+}
+
+test('dataset rejects empty/whitespace IDs, invalid labels, missing mocks, malformed observations, and unsafe adjudication', () => {
+  const data = load();
+  expect(validateDataset(data, hashes())).toHaveLength(10);
+  for (const mutate of [
+    (value: any) => value.manifest.cases = [],
+    (value: any) => value.manifest.cases[0].ref = ' ',
+    (value: any) => value.manifest.cases[0].group = '\t',
+    (value: any) => delete value.labels.labels.c01,
+    (value: any) => delete value.mocks.responses.c01,
+    (value: any) => value.evidence.cases.c01.counterfactual_signal = 'false',
+  ]) {
+    const bad = structuredClone(data); mutate(bad); expect(() => validateDataset(bad, hashes())).toThrow();
+  }
+  const nonsynthetic = structuredClone(data); nonsynthetic.manifest.approval.synthetic = false;
+  expect(() => validateDataset(nonsynthetic, hashes())).toThrow('synthetic_label_requires_synthetic_approval');
+  expect(projectObservation(JSON.parse(readFileSync(join(fixture, 'evidence.json'), 'utf8')).cases.c01)).not.toHaveProperty('observed_stage_count');
+});
+
+test('question hash freezes local metadata while the wire request exactly matches the Jev schema', () => {
+  const request = makeRequest({ counterfactual_signal: false, injection: 'never upload' } as any) as any;
+  expect(Object.keys(request).sort()).toEqual(['model', 'questions', 'state']);
+  expect(Object.keys(request.state)).toEqual(['counterfactual_signal']);
+  expect(Object.keys(request.questions)).toEqual(['boundary']);
+  expect(Object.keys(request.questions.boundary).sort()).toEqual(['criteria', 'instructions', 'type']);
+  expect(request.questions.boundary).toEqual({
+    type: 'choice',
+    instructions: QUESTION_CONTRACT.questions.boundary.instructions,
+    criteria: QUESTION_CONTRACT.questions.boundary.criteria,
+  });
+  expect(canonical(request)).not.toContain('injection');
+  expect(canonical(request)).not.toContain('question_version');
+  expect(canonical(request)).not.toContain('projection_schema');
+  expect(canonical(request)).not.toContain('choices');
+  expect(questionHash()).toBe(sha256(canonical(QUESTION_CONTRACT)));
+  expect(questionHash()).toMatch(/^[a-f0-9]{64}$/);
+  expect(questionHash()).not.toBe(sha256(canonical({ ...QUESTION_CONTRACT, projection_schema: 'changed' })));
+  expect(questionHash()).not.toBe(sha256(canonical({ ...QUESTION_CONTRACT, question_version: 'changed' })));
+  const changedChoices = structuredClone(QUESTION_CONTRACT) as any;
+  changedChoices.questions.boundary.choices = ['unknown'];
+  expect(questionHash()).not.toBe(sha256(canonical(changedChoices)));
+});
+
+test('boundary enum exactly matches the existing Python evaluator source without importing it', () => {
+  const source = readFileSync(join(ROOT, 'scripts/fidelity_evaluator.py'), 'utf8');
+  const declaration = source.match(/ALLOWED_BOUNDARIES\s*=\s*frozenset\(\{([\s\S]*?)\}\)/);
+  expect(declaration).not.toBeNull();
+  const pythonBoundaries = [...declaration![1]!.matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
+  expect(pythonBoundaries).toEqual([...BOUNDARIES]);
+});
+
+test('response validator rejects malformed model/question/probability cases including Infinity, ties remain valid', () => {
+  const valid: any = structuredClone(load().mocks.responses.c01);
+  expect(validateResponse(valid)).toEqual(valid);
+  for (const mutate of [
+    (value: any) => value.model = 'wrong',
+    (value: any) => delete value.answers.boundary,
+    (value: any) => value.answers.boundary.choice = 'not-an-enum',
+    (value: any) => value.answers.boundary.probabilities.unknown = Infinity,
+    (value: any) => value.answers.boundary.probabilities.unknown = -.1,
+    (value: any) => value.answers.boundary.probabilities.unknown = 2,
+    (value: any) => { value.answers.boundary.probabilities.unknown = .5; },
+  ]) { const bad = structuredClone(valid); mutate(bad); expect(() => validateResponse(bad)).toThrow(); }
+  const tie = structuredClone(valid); tie.answers.boundary.probabilities.no_counterfactual_signal = .5; tie.answers.boundary.probabilities.signal_not_emitted = .5; tie.answers.boundary.choice = 'signal_not_emitted';
+  expect(validateResponse(tie).answers.boundary.choice).toBe('signal_not_emitted');
+});
+
+test('transport does not transmit on preabort, validates options before transport, closes rejected responses, and bounds headers/body', async () => {
+  const controller = new AbortController(); controller.abort(); let called = 0;
+  expect((await postOnce((async () => { called++; throw new Error('network'); }) as any, {}, { timeoutMs: 5, clock: () => 0, signal: controller.signal })).reason).toBe('timeout_or_cancelled');
+  expect(called).toBe(0);
+  await expect(postOnce((async () => { called++; return response({}); }) as any, {}, { timeoutMs: 1, maxResponseBytes: NaN, clock: () => 0 })).rejects.toThrow('max_response_bytes_invalid');
+  let cancelled = false;
+  const rejected = await postOnce((async () => ({ status: 401, url: ENDPOINT, headers: new Headers(), body: new ReadableStream({ cancel() { cancelled = true; } }) })) as any, {}, { timeoutMs: 10, clock: () => 1 });
+  expect(rejected.reason).toBe('http_401'); expect(cancelled).toBe(true);
+  const hanging = await postOnce((() => new Promise(() => {})) as any, {}, { timeoutMs: 5, clock: Date.now });
+  expect(hanging.reason).toBe('timeout_or_cancelled');
+  const bodyTimeout = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: new ReadableStream<Uint8Array>({ start() {} }) })) as any, {}, { timeoutMs: 5, clock: Date.now });
+  expect(bodyTimeout.reason).toBe('timeout_or_cancelled');
+  const oversize = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: stream('1234') })) as any, {}, { timeoutMs: 10, maxResponseBytes: 3, clock: Date.now });
+  expect(oversize.reason).toBe('response_too_large');
+});
+
+test('retry only retries overloads, distinguishes invalid/excessive Retry-After, uses wall clock, and stops on cancellation', async () => {
+  expect(parseRetryAfter('Wed, 01 Jan 2025 00:00:01 GMT', Date.parse('Wed, 01 Jan 2025 00:00:00 GMT'))).toEqual({ kind: 'valid', milliseconds: 1000 });
+  expect(parseRetryAfter('garbage', 0).kind).toBe('invalid');
+  expect(parseRetryAfter('61', 0).kind).toBe('excessive');
+  for (const status of [401, 422]) {
+    let calls = 0;
+    const result = await postWithRetries((async () => response({}, status)) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 100, clock: () => 0, sleep: async () => { calls++; }, beforeAttempt: () => { calls++; } });
+    expect(result.attempts).toBe(1); expect(calls).toBe(1);
+  }
+  let calls = 0;
+  const exhausted = await postWithRetries((async () => { calls++; return response({}, 529, ENDPOINT, '90'); }) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => {} });
+  expect(exhausted.attempts).toBe(1); expect(exhausted.result.reason).toBe('retry_after_excessive');
+  const good = load().mocks.responses.c01;
+  for (const status of [429, 529]) {
+    let httpCalls = 0; let sleeps = 0;
+    const result = await postWithRetries((async () => {
+      httpCalls++;
+      return httpCalls === 1 ? response({}, status, ENDPOINT, '0') : response(good);
+    }) as any, {}, { timeoutMs: 10, maxAttempts: 2, deadlineMs: 100, clock: () => 0, sleep: async () => { sleeps++; }, beforeAttempt: () => {} });
+    expect(result.attempts).toBe(2); expect(httpCalls).toBe(2); expect(sleeps).toBe(1); expect(result.result.response).toEqual(good);
+  }
+  let transmitted = 0;
+  await expect(postWithRetries((async () => { transmitted++; return response(good); }) as any, {}, {
+    timeoutMs: 10, maxAttempts: 2, deadlineMs: 100, clock: () => 0, sleep: async () => {}, beforeAttempt: () => { throw new Error('fsync_failed'); },
+  })).rejects.toThrow('fsync_failed');
+  expect(transmitted).toBe(0);
+  const signal = new AbortController();
+  const retry = postWithRetries((async () => response({}, 529, ENDPOINT, '1')) as any, {}, { timeoutMs: 10, maxAttempts: 3, deadlineMs: 10_000, clock: Date.now, sleep: () => new Promise(() => {}), beforeAttempt: () => {}, signal: signal.signal });
+  signal.abort(); expect((await retry).result.reason).toBe('timeout_or_cancelled');
+});
+
+test('replay rejects re-hashed semantic corruption and preserves orphan reservations in totals', () => {
+  const data = load(); const cases = validateDataset(data, hashes()); const h = header(data);
+  const reserve = seal(reservationRecord(h, cases[0]!, 'a1'), 1);
+  expect(replayJournal(`${JSON.stringify(reserve)}\n`, h, cases).orphanAttempts).toEqual(new Set(['a1']));
+  const receipt = seal(receiptRecord(reserve, disposition(validateResponse(data.mocks.responses.c01), .7), validateResponse(data.mocks.responses.c01), 1), 2, reserve.hash);
+  expect(replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(receipt)}\n`, h, cases).completed.size).toBe(1);
+  const invalid = structuredClone(receipt); invalid.outcome.disposition = 'abstain'; invalid.hash = journalHash(invalid);
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(invalid)}\n`, h, cases)).toThrow('ledger_semantics_invalid');
+  const over = structuredClone(receipt); over.usage.input_tokens = RESERVED_INPUT_TOKENS + 1; over.estimated_cost_micro_usd = Math.ceil(over.usage.input_tokens * 42 / 1000); over.hash = journalHash(over);
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(over)}\n`, h, cases)).toThrow('receipt_usage_exceeds_reservation');
+  const duplicate = seal(receiptRecord(reserve, disposition(validateResponse(data.mocks.responses.c01), .7), validateResponse(data.mocks.responses.c01), 1), 3, receipt.hash);
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n${JSON.stringify(receipt)}\n${JSON.stringify(duplicate)}\n`, h, cases)).toThrow('duplicate_case_completion');
+  const unattached = seal({ ...receipt, attempt_id: 'missing' }, 1);
+  expect(() => replayJournal(`${JSON.stringify(unattached)}\n`, h, cases)).toThrow('receipt_without_matching_reservation');
+  const overBudget = { ...h, limits: { ...h.limits, max_requests: 0 } } as any;
+  expect(() => replayJournal(`${JSON.stringify(reserve)}\n`, overBudget, cases)).toThrow('ledger_totals_exceed_header_limits');
+});
+
+test('metrics count abstain/unavailable as primary misses and expose exact distributions and absent macro classes', () => {
+  const p = { no_counterfactual_signal: .5, signal_not_emitted: .5, expected_gate_block: 0, order_not_sent: 0, broker_not_filled: 0, fill_not_reconciled: 0, fidelity_failed: 0, unknown: 0 } as const;
+  const result = metrics([
+    row('no_counterfactual_signal', 'no_counterfactual_signal', 'classified', { probabilities: p, confidence: .5 }),
+    row('fidelity_failed', 'fidelity_failed', 'abstain', { probabilities: p, confidence: .5 }),
+    row('signal_not_emitted', undefined, 'unavailable'),
+  ]);
+  expect(result.top1).toEqual({ denominator: 3, correct: 1, accuracy: 1 / 3 });
+  expect(result.topk).toEqual({ k: 3, denominator: 3, correct: 1, accuracy: 1 / 3 });
+  expect(result.critical_paired_misses).toEqual({ denominator: 1, misses: 1 });
+  expect(result.distributions.brier).toBe(1);
+  expect(result.distributions.calibration[5]).toMatchObject({ count: 2, accuracy: .5, confidence: .5 });
+  expect(result.recall.broker_not_filled).toBeNull();
+});
+
+test('baseline prompt provenance is independent but case-state matching is exact', () => {
+  const data = load(); const cases = validateDataset(data, hashes()); const h = header(data);
+  const receipts = cases.map((item) => ({ case_ref: item.ref, input_state_hash: sha256(canonical(projectObservation(item.evidence))), raw_choice: item.label.boundary }));
+  const baseline = { version: 1 as const, model: 'frontier-2026-01', prompt_hash: sha256('independent frontier reviewer prompt'), receipts };
+  expect(baseline.prompt_hash).not.toBe(h.question_hash);
+  expect(ingestBaseline(baseline, h, cases).status).toBe('MATCHED');
+  expect(ingestBaseline(baseline, h, cases).provenance).toEqual({ model: 'frontier-2026-01', prompt_hash: baseline.prompt_hash });
+  expect(() => ingestBaseline({ ...baseline, prompt_hash: 'invalid' }, h, cases)).toThrow('baseline_shape_invalid');
+  expect(() => ingestBaseline({ ...baseline, model: '   ' }, h, cases)).toThrow('baseline_shape_invalid');
+  expect(() => ingestBaseline({ ...baseline, receipts: [{ ...receipts[0], input_state_hash: sha256('wrong-state') }] }, h, cases)).toThrow('baseline_unmatched_input');
+  const probabilities = { ...load().mocks.responses.c01.answers.boundary.probabilities, unknown: Infinity };
+  expect(() => ingestBaseline({ ...baseline, receipts: [{ ...receipts[0], probabilities }] }, h, cases)).toThrow('baseline_unmatched_input');
+});
+
+test('CLI binds independent baseline file, model, and prompt hashes in its immutable header', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-baseline-')); const out = join(root, 'out'); const baselinePath = join(root, 'baseline.json');
+  try {
+    const data = load(); const cases = validateDataset(data, hashes());
+    const baseline = { version: 1, model: 'frontier-2026-01', prompt_hash: sha256('a distinct reviewer prompt'), receipts: cases.map((item) => ({ case_ref: item.ref, input_state_hash: sha256(canonical(projectObservation(item.evidence))), raw_choice: item.label.boundary })) };
+    const bytes = JSON.stringify(baseline);
+    writeFileSync(baselinePath, bytes);
+    const result = Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), '--dataset', fixture, '--out', out, '--baseline', baselinePath], { cwd: ROOT });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(join(out, 'campaign-header.json'), 'utf8')).baseline).toEqual({ file_hash: sha256(bytes), model: baseline.model, prompt_hash: baseline.prompt_hash });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('comparison pairs critical cases by IDs so disjoint errors cannot cancel, bootstrap accepts reordered refs', () => {
+  const candidate = [row('fidelity_failed', 'unknown', 'classified', { ref: 'A', group: 'g1' }), row('broker_not_filled', 'unknown', 'classified', { ref: 'B', group: 'g2' })];
+  const baseline = [row('broker_not_filled', 'unknown', 'classified', { ref: 'B', group: 'g2' }), row('fidelity_failed', 'fidelity_failed', 'classified', { ref: 'A', group: 'g1' })];
+  expect(comparison(candidate, baseline).critical_additional_misses).toBe(1);
+  expect(groupedPairedBootstrap(candidate, baseline).status).toBe('available');
+  expect(groupedPairedBootstrap([candidate[0]!], [baseline[1]!]).status).toBe('unavailable_insufficient_groups');
+});
+
+test('CLI refuses sentinel directories, aliases, symlinks and source collisions without modifying sources', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-path-')); const run = (args: string[]) => Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), ...args], { cwd: ROOT });
+  try {
+    const sentinel = join(root, 'sentinel'); mkdirSync(sentinel); writeFileSync(join(sentinel, 'keep'), 'unchanged');
+    expect(run(['--dataset', fixture, '--out', sentinel]).exitCode).not.toBe(0); expect(readFileSync(join(sentinel, 'keep'), 'utf8')).toBe('unchanged');
+    expect(run(['--dataset', fixture, '--out', fixture]).exitCode).not.toBe(0);
+    const linked = join(root, 'linked'); symlinkSync(root, linked); expect(run(['--dataset', fixture, '--out', join(linked, 'out')]).exitCode).not.toBe(0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('CLI resumes owned partial journals, preserves orphan reserves, and rejects incomplete crash artifacts', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-resume-'));
+  const run = (args: string[]) => Bun.spawnSync(['bun', join(ROOT, 'scripts/jev_fidelity_shadow.ts'), ...args], { cwd: ROOT });
+  try {
+    const partial = join(root, 'partial');
+    const args = ['--dataset', fixture, '--out', partial, '--max-requests', '1'];
+    expect(run(args).exitCode).not.toBe(0);
+    const partialJournal = join(partial, 'campaign.journal.jsonl');
+    const before = readFileSync(partialJournal, 'utf8');
+    const resumed = run(args);
+    expect(resumed.exitCode).not.toBe(0);
+    expect(resumed.stderr.toString()).toContain('request_limit_exhausted');
+    expect(readFileSync(partialJournal, 'utf8')).toBe(before);
+    const changedCeiling = run(['--dataset', fixture, '--out', partial, '--max-requests', '2']);
+    expect(changedCeiling.exitCode).not.toBe(0);
+    expect(changedCeiling.stderr.toString()).toContain('campaign_header_mismatch');
+    expect(readFileSync(partialJournal, 'utf8')).toBe(before);
+
+    const orphanOut = join(root, 'orphan'); mkdirSync(orphanOut);
+    const data = load(); const cases = validateDataset(data, hashes());
+    const orphanHeader: CampaignHeader = {
+      ...header(data),
+      campaign_id: sha256(resolve(orphanOut)),
+      pricing: { per_attempt_micro_usd: PRICE_MICRO_USD, source: 'documented_conservative_64000_input_tokens', billing_contract_verified: false },
+      limits: { max_cost_micro_usd: 1_000_000, max_requests: 10, max_input_tokens: 200 * RESERVED_INPUT_TOKENS, reserved_input_tokens_per_attempt: RESERVED_INPUT_TOKENS },
+    };
+    writeFileSync(join(orphanOut, 'campaign-header.json'), `${canonical(orphanHeader)}\n`);
+    writeFileSync(join(orphanOut, 'campaign.journal.jsonl'), `${canonical(seal(reservationRecord(orphanHeader, cases[0]!, 'attempt-1'), 1))}\n`);
+    expect(run(['--dataset', fixture, '--out', orphanOut, '--max-requests', '10']).exitCode).toBe(0);
+    const orphanReplay = replayJournal(readFileSync(join(orphanOut, 'campaign.journal.jsonl'), 'utf8'), orphanHeader, cases);
+    expect(orphanReplay.orphanAttempts).toEqual(new Set(['attempt-1']));
+    expect(orphanReplay.requests).toBe(10);
+    expect(orphanReplay.completed.size).toBe(9);
+
+    for (const name of ['header-only', 'journal-only']) {
+      const out = join(root, name); mkdirSync(out);
+      const artifact = name === 'header-only' ? 'campaign-header.json' : 'campaign.journal.jsonl';
+      const original = name === 'header-only' ? `${canonical(orphanHeader)}\n` : '';
+      writeFileSync(join(out, artifact), original);
+      expect(run(['--dataset', fixture, '--out', out]).exitCode).not.toBe(0);
+      expect(readFileSync(join(out, artifact), 'utf8')).toBe(original);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('CLI import/help/dryrun/resume operate under complete network/process safety preloads', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jev-shadow-cli-')); const out = join(root, 'out'); const trap = join(root, 'trap.ts');
+  writeFileSync(trap, `
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+const require = createRequire(import.meta.url);
+const net = require('node:net'); const tls = require('node:tls'); const http = require('node:http'); const https = require('node:https'); const dns = require('node:dns'); const child = require('node:child_process');
+const trap=(name:string):never=>{throw new Error('TRAP:'+name)};
+const patch=(target:Record<string, unknown>, key:string, name:string)=>{
+  if (typeof target[key] !== 'function') throw new Error('TRAP_INSTALL_FAILED:'+name);
+  target[key]=()=>trap(name);
+};
+(globalThis as Record<string, unknown>).fetch=()=>trap('fetch');
+(globalThis as Record<string, unknown>).WebSocket=function(){return trap('WebSocket')} as unknown;
+patch(net as unknown as Record<string, unknown>, 'connect', 'net.connect'); patch(net as unknown as Record<string, unknown>, 'createConnection', 'net.createConnection'); patch((net as any).Socket.prototype, 'connect', 'net.Socket.connect');
+patch(tls as unknown as Record<string, unknown>, 'connect', 'tls.connect');
+for (const [target, key, name] of [[http, 'request', 'http.request'], [http, 'get', 'http.get'], [https, 'request', 'https.request'], [https, 'get', 'https.get']] as const) patch(target as unknown as Record<string, unknown>, key, name);
+for (const key of ['lookup', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse', 'lookupService']) patch(dns as unknown as Record<string, unknown>, key, 'dns.'+key);
+for (const key of ['lookup', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse', 'lookupService']) patch((dns as any).promises, key, 'dns.promises.'+key);
+for (const key of ['exec', 'execSync', 'execFile', 'execFileSync', 'fork', 'spawn', 'spawnSync']) patch(child as unknown as Record<string, unknown>, key, 'child_process.'+key);
+for (const key of ['connect', 'listen', 'serve', 'spawn', 'spawnSync']) patch(Bun as unknown as Record<string, unknown>, key, 'Bun.'+key);
+syncBuiltinESMExports();
+`);
+  const env = { ...process.env, DATABASE_URL: 'sentinel', FIDELITY_EVAL_API_KEY: 'sentinel' };
+  const run = (args: string[]) => Bun.spawnSync(['bun', '--preload', trap, join(ROOT, 'scripts/jev_fidelity_shadow.ts'), ...args], { cwd: ROOT, env });
+  try {
+    const control = (code: string, expected: string) => {
+      const result = Bun.spawnSync(['bun', '--preload', trap, '-e', code], { cwd: ROOT, env });
+      expect(result.exitCode).not.toBe(0); expect(result.stderr.toString()).toContain(expected);
+    };
+    // Some high-level Node APIs delegate to Socket.connect; each invocation must
+    // nevertheless fail in the preload before it can reach the host.
+    control('fetch("https://example.test")', 'TRAP:fetch');
+    control('new WebSocket("ws://example.test")', 'TRAP:WebSocket');
+    control('import * as n from "node:net"; n.connect(1)', 'TRAP:');
+    control('import { Socket } from "node:net"; new Socket().connect(1)', 'TRAP:net.Socket.connect');
+    control('import * as t from "node:tls"; t.connect(1)', 'TRAP:');
+    control('import * as h from "node:http"; h.request("http://example.test")', 'TRAP:');
+    control('import * as h from "node:https"; h.get("https://example.test")', 'TRAP:');
+    control('import * as d from "node:dns"; d.lookup("example.test", ()=>{})', 'TRAP:');
+    control('import cp from "node:child_process"; cp.exec("true")', 'TRAP:');
+    control('import cp from "node:child_process"; cp.execSync("true")', 'TRAP:');
+    control('import cp from "node:child_process"; cp.execFile("true")', 'TRAP:');
+    control('import cp from "node:child_process"; cp.execFileSync("true")', 'TRAP:');
+    control('import cp from "node:child_process"; cp.fork("x")', 'TRAP:');
+    control('import cp from "node:child_process"; cp.spawn("true")', 'TRAP:');
+    control('import cp from "node:child_process"; cp.spawnSync("true")', 'TRAP:');
+    control('Bun.connect({})', 'TRAP:Bun.connect'); control('Bun.listen({})', 'TRAP:Bun.listen'); control('Bun.serve({})', 'TRAP:Bun.serve'); control('Bun.spawn(["true"])', 'TRAP:Bun.spawn'); control('Bun.spawnSync(["true"])', 'TRAP:Bun.spawnSync');
+    expect(run(['--help']).exitCode).toBe(0);
+    expect(Bun.spawnSync(['bun', '--preload', trap, '-e', `import(${JSON.stringify(join(ROOT, 'scripts/jev_fidelity_shadow.ts'))})`], { cwd: ROOT, env }).exitCode).toBe(0);
+    const first = run(['--dataset', fixture, '--out', out]); expect(first.exitCode).toBe(0);
+    const journal = readFileSync(join(out, 'campaign.journal.jsonl'), 'utf8');
+    expect(run(['--dataset', fixture, '--out', out]).exitCode).toBe(0);
+    expect(readFileSync(join(out, 'campaign.journal.jsonl'), 'utf8')).toBe(journal);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
