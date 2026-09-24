@@ -56,6 +56,32 @@ test('dataset rejects empty/whitespace IDs, invalid labels, missing mocks, malfo
   expect(projectObservation(JSON.parse(readFileSync(join(fixture, 'evidence.json'), 'utf8')).cases.c01)).not.toHaveProperty('observed_stage_count');
 });
 
+test('projection copies only own allowlisted observations without invoking inherited getters', () => {
+  const inheritedValid = Object.create({ gate_blocked: false, relative_delay: 'long' });
+  expect(projectObservation(inheritedValid)).toEqual({});
+  const inheritedInvalid = Object.create({ gate_blocked: 'false', relative_delay: 'invalid' });
+  expect(projectObservation(inheritedInvalid)).toEqual({});
+  let getterCalls = 0;
+  const getterPrototype = {};
+  Object.defineProperties(getterPrototype, {
+    gate_blocked: { enumerable: true, get: () => { getterCalls++; throw new Error('inherited getter read'); } },
+    relative_delay: { enumerable: true, get: () => { getterCalls++; throw new Error('inherited getter read'); } },
+  });
+  expect(projectObservation(Object.create(getterPrototype))).toEqual({});
+  expect(getterCalls).toBe(0);
+  const inheritedWithOwn = Object.create({ gate_blocked: false, relative_delay: 'long' });
+  inheritedWithOwn.gate_blocked = true; inheritedWithOwn.relative_delay = 'short';
+  expect(projectObservation(inheritedWithOwn)).toEqual({ gate_blocked: true, relative_delay: 'short' });
+  const nullPrototype = Object.assign(Object.create(null), {
+    counterfactual_signal: false, signal_emitted: true, gate_blocked: false, order_sent: true,
+    broker_filled: false, fill_reconciled: true, fidelity_checks_passed: false, relative_delay: 'none',
+  });
+  expect(projectObservation(nullPrototype)).toEqual({
+    counterfactual_signal: false, signal_emitted: true, gate_blocked: false, order_sent: true,
+    broker_filled: false, fill_reconciled: true, fidelity_checks_passed: false, relative_delay: 'none',
+  });
+});
+
 test('question hash freezes local metadata while the wire request exactly matches the Jev schema', () => {
   const request = makeRequest({ counterfactual_signal: false, injection: 'never upload' } as any) as any;
   expect(Object.keys(request).sort()).toEqual(['model', 'questions', 'state']);
@@ -288,6 +314,45 @@ test('postOnce reports invalid duration-clock samples as unavailable without dis
   expect(nonfinite).toMatchObject({ reason: 'http_500', status: 500, latencyMs: null });
 });
 
+test('retry admission fails closed on invalid or regressing operation clocks without replacing completed responses', async () => {
+  let now = 10_000; let hooks = 0; let requests = 0;
+  const backwardAfter429 = await postWithRetries((async () => { requests++; now = 0; return response({}, 429, ENDPOINT, '0'); }) as any, {}, {
+    timeoutMs: 100, maxAttempts: 3, deadlineMs: 5_000, clock: () => now, sleep: async () => {}, beforeAttempt: () => { hooks++; },
+  });
+  expect({ hooks, requests, ...backwardAfter429 }).toMatchObject({
+    hooks: 1, requests: 1, attempts: 1, reservationAttempts: 1,
+    result: { reason: 'http_429', status: 429, latencyMs: null }, lastAttempt: { reason: 'http_429', status: 429, latencyMs: null },
+    stopReason: 'invalid_clock', elapsedMs: null, phase: 'attempt',
+  });
+
+  now = 0; hooks = 0; requests = 0;
+  const invalidAfterReservation = await postWithRetries((async () => { requests++; return response(load().mocks.responses.c01); }) as any, {}, {
+    timeoutMs: 100, maxAttempts: 1, deadlineMs: 1_000, clock: () => now, sleep: async () => {}, beforeAttempt: () => { hooks++; now = -1; },
+  });
+  expect({ hooks, requests, ...invalidAfterReservation }).toMatchObject({
+    hooks: 1, requests: 0, attempts: 0, reservationAttempts: 1,
+    result: { reason: 'invalid_clock', latencyMs: null }, stopReason: 'invalid_clock', elapsedMs: null, phase: 'post_reservation',
+  });
+
+  hooks = 0; requests = 0;
+  const invalidInitially = await postWithRetries((async () => { requests++; return response(load().mocks.responses.c01); }) as any, {}, {
+    timeoutMs: 100, maxAttempts: 1, deadlineMs: 1_000, clock: () => Infinity, sleep: async () => {}, beforeAttempt: () => { hooks++; },
+  });
+  expect({ hooks, requests, ...invalidInitially }).toMatchObject({
+    hooks: 0, requests: 0, attempts: 0, reservationAttempts: 0,
+    result: { reason: 'invalid_clock', latencyMs: null }, stopReason: 'invalid_clock', elapsedMs: null, phase: 'preflight',
+  });
+
+  const samples = [100, 100, 110, 105, 105]; hooks = 0; requests = 0;
+  const regressing = await postWithRetries((async () => { requests++; return response({}, 429, ENDPOINT, '0'); }) as any, {}, {
+    timeoutMs: 100, maxAttempts: 2, deadlineMs: 1_000, clock: () => samples.shift() ?? 105, sleep: async () => {}, beforeAttempt: () => { hooks++; },
+  });
+  expect({ hooks, requests, ...regressing }).toMatchObject({
+    hooks: 1, requests: 1, attempts: 1, reservationAttempts: 1,
+    result: { reason: 'http_429', status: 429, latencyMs: 0 }, stopReason: 'invalid_clock', elapsedMs: null, phase: 'attempt',
+  });
+});
+
 test('post body failures are sanitized and rejected-response cleanup cannot outlive timeout', async () => {
   const missing = await postOnce((async () => ({ status: 200, url: ENDPOINT, headers: new Headers(), body: null })) as any, {}, { timeoutMs: 20, clock: Date.now });
   expect(missing.reason).toBe('missing_body');
@@ -303,7 +368,7 @@ test('post body failures are sanitized and rejected-response cleanup cannot outl
 test('receipt latency rejects invalid supplied values while preserving observed and synthetic zero', () => {
   const data = load(); const cases = validateDataset(data, hashes()); const reservation = reservationRecord(header(data), cases[0]!, 'latency');
   const unavailable = { disposition: 'unavailable' as const, reason: 'transport_unavailable' };
-  for (const value of [-50, NaN, Infinity]) expect(() => receiptRecord(reservation, unavailable, undefined, value, true)).toThrow('latency_invalid');
+  for (const value of [-50, NaN, Infinity, null]) expect(() => receiptRecord(reservation, unavailable, undefined, value as any, true)).toThrow('latency_invalid');
   expect(receiptRecord(reservation, unavailable, undefined, 0, true)).toMatchObject({ latency_ms: 0, latency_observed: true });
   expect(receiptRecord(reservation, unavailable, undefined, .9, false)).toMatchObject({ latency_ms: 0, latency_observed: false });
 });

@@ -132,11 +132,11 @@ export function projectObservation(evidence: unknown): Observation {
     'broker_filled', 'fill_reconciled', 'fidelity_checks_passed',
   ] as const;
   for (const key of booleanKeys) {
-    if (!(key in evidence)) continue;
+    if (!Object.hasOwn(evidence, key)) continue;
     if (typeof evidence[key] !== 'boolean') throw new Error(`invalid_observation:${key}`);
     projected[key] = evidence[key] as never;
   }
-  if ('relative_delay' in evidence) {
+  if (Object.hasOwn(evidence, 'relative_delay')) {
     const delay = evidence.relative_delay;
     if (delay !== 'none' && delay !== 'short' && delay !== 'long') throw new Error('invalid_observation:relative_delay');
     projected.relative_delay = delay;
@@ -373,8 +373,8 @@ export type RetryResult = {
   reservationAttempts: number;
   lastAttempt?: PostAttempt;
   stopReason?: string;
-  /** Whole-operation duration, distinct from lastAttempt.latencyMs. */
-  elapsedMs: number;
+  /** Whole-operation duration, or null when the duration clock becomes invalid. */
+  elapsedMs: number | null;
   phase: 'preflight' | 'reservation' | 'post_reservation' | 'attempt' | 'retry_sleep' | 'deadline';
 };
 export async function postWithRetries(http: Http, state: Observation | unknown, options: RetryOptions): Promise<RetryResult> {
@@ -386,24 +386,43 @@ export async function postWithRetries(http: Http, state: Observation | unknown, 
   const stateSnapshot = projectObservation(state);
   const maxBytes = options.maxResponseBytes ?? 1_000_000;
   const began = options.clock();
-  const total = linkedSignal(options.signal, options.deadlineMs);
+  let clockInvalid = !Number.isFinite(began);
+  let lastElapsed = 0;
+  /** A duration clock is an admission control, not a best-effort display value. */
+  const elapsedSample = (): number | null => {
+    if (clockInvalid) return null;
+    const value = options.clock() - began;
+    if (!Number.isFinite(value) || value < 0 || value < lastElapsed) {
+      clockInvalid = true;
+      return null;
+    }
+    lastElapsed = value;
+    return value;
+  };
   let attempts = 0;
   let reservationAttempts = 0;
   let lastAttempt: PostAttempt | undefined;
-  const elapsed = () => Math.max(0, options.clock() - began);
-  const finish = (stopReason: string, phase: RetryResult['phase'], resultOverride?: PostAttempt): RetryResult => ({
-    result: resultOverride ?? lastAttempt ?? { reason: stopReason, latencyMs: 0 },
-    attempts,
-    reservationAttempts,
-    ...(lastAttempt === undefined ? {} : { lastAttempt }),
-    stopReason,
-    elapsedMs: elapsed(),
-    phase,
-  });
+  const finish = (stopReason: string, phase: RetryResult['phase'], resultOverride?: PostAttempt): RetryResult => {
+    const elapsedMs = elapsedSample();
+    const finalStopReason = elapsedMs === null ? 'invalid_clock' : stopReason;
+    return {
+      result: resultOverride ?? lastAttempt ?? { reason: finalStopReason, latencyMs: elapsedMs === null ? null : 0 },
+      attempts,
+      reservationAttempts,
+      ...(lastAttempt === undefined ? {} : { lastAttempt }),
+      stopReason: finalStopReason,
+      elapsedMs,
+      phase,
+    };
+  };
+  if (clockInvalid) return finish('invalid_clock', 'preflight');
+  const total = linkedSignal(options.signal, options.deadlineMs);
   try {
     for (let ordinal = 1; ordinal <= options.maxAttempts; ordinal++) {
       if (total.signal.aborted) return finish('timeout_or_cancelled', 'deadline');
-      if (elapsed() >= options.deadlineMs) return finish('deadline_exhausted', 'deadline');
+      const atAdmission = elapsedSample();
+      if (atAdmission === null) return finish('invalid_clock', 'deadline');
+      if (atAdmission >= options.deadlineMs) return finish('deadline_exhausted', 'deadline');
       reservationAttempts++;
       try {
         await Promise.race([Promise.resolve(options.beforeAttempt()), abortPromise(total.signal)]);
@@ -414,17 +433,22 @@ export async function postWithRetries(http: Http, state: Observation | unknown, 
       // A reservation may consume time or synchronously abort the external signal.
       // Recheck both conditions before counting or starting a request.
       if (total.signal.aborted) return finish('timeout_or_cancelled', 'post_reservation');
-      const remaining = options.deadlineMs - elapsed();
+      const afterReservation = elapsedSample();
+      if (afterReservation === null) return finish('invalid_clock', 'post_reservation');
+      const remaining = options.deadlineMs - afterReservation;
       if (remaining < 1) return finish('deadline_exhausted', 'post_reservation');
       const attemptTimeout = Math.min(options.timeoutMs, Math.floor(remaining));
       if (attemptTimeout < 1) return finish('deadline_exhausted', 'post_reservation');
       attempts++;
       lastAttempt = await postOnceProjected(http, stateSnapshot, { timeoutMs: attemptTimeout, clock: options.clock, signal: total.signal, bearerToken: options.bearerToken, maxResponseBytes: options.maxResponseBytes }, maxBytes);
+      // Never replace a completed response when its following time sample is invalid.
+      const beforeBackoff = elapsedSample();
+      if (beforeBackoff === null) return finish('invalid_clock', 'attempt');
       if ((lastAttempt.status !== 429 && lastAttempt.status !== 529) || ordinal === options.maxAttempts) return finish('completed', 'attempt');
       const parsed = parseRetryAfter(lastAttempt.retryAfter ?? null, (options.wallClock ?? Date.now)());
       if (parsed.kind === 'invalid' || parsed.kind === 'excessive') return finish(`retry_after_${parsed.kind}`, 'attempt', { ...lastAttempt, reason: `retry_after_${parsed.kind}` });
       const wait = parsed.kind === 'valid' ? parsed.milliseconds : Math.min(1_000 * 2 ** (ordinal - 1), 10_000);
-      if (elapsed() + wait >= options.deadlineMs) return finish('retry_deadline_exhausted', 'attempt', { ...lastAttempt, reason: 'retry_deadline_exhausted' });
+      if (beforeBackoff + wait >= options.deadlineMs) return finish('retry_deadline_exhausted', 'attempt', { ...lastAttempt, reason: 'retry_deadline_exhausted' });
       try { await abortableSleep(options.sleep, wait, total.signal); }
       catch { return finish(total.signal.aborted ? 'timeout_or_cancelled' : 'retry_sleep_failed', 'retry_sleep'); }
     }
