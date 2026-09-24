@@ -6,7 +6,6 @@ import {
   readlinkSync,
   renameSync,
   statSync,
-  symlinkSync,
   unlinkSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -14,7 +13,9 @@ import { basename, resolve } from "node:path";
 
 const EXPECTED_HOOKS_PATH = ".githooks";
 const PRE_PUSH_HOOK = "pre-push";
-const MANAGED_PRE_PUSH_HOOK = "ralph-pre-push.ts";
+const LEGACY_MANAGED_PRE_PUSH_HOOK = "ralph-pre-push.ts";
+const OWNERSHIP_MARKER = "ownership marker: ralph-pre-push-managed-v1";
+const HOOK_MODE = 0o755;
 
 type GitResult = {
   exitCode: number | null;
@@ -22,7 +23,7 @@ type GitResult = {
   stdout: string;
 };
 
-type PrePushState = "legacy" | "managed" | "missing";
+type PrePushState = "missing" | "current" | "replaceable";
 
 function runGit(args: string[]): GitResult {
   let result: ReturnType<typeof Bun.spawnSync>;
@@ -74,7 +75,7 @@ function assertDirectory(path: string, label: string): void {
   }
 }
 
-function assertExecutableHook(repoRoot: string): string {
+function assertTrackedHook(repoRoot: string): string {
   const hookPath = resolve(repoRoot, EXPECTED_HOOKS_PATH, PRE_PUSH_HOOK);
   let hookStat: ReturnType<typeof statSync>;
   try {
@@ -88,8 +89,8 @@ function assertExecutableHook(repoRoot: string): string {
   if (!hookStat.isFile()) {
     throw new Error(`tracked hook is not a regular file: ${hookPath}`);
   }
-  if ((hookStat.mode & 0o111) === 0) {
-    throw new Error(`tracked hook is not executable: ${hookPath}. Restore its executable bit before installing.`);
+  if (!readFileSync(hookPath).includes(OWNERSHIP_MARKER)) {
+    throw new Error(`tracked hook does not contain the required ownership marker: ${hookPath}`);
   }
 
   return hookPath;
@@ -122,15 +123,30 @@ function effectiveHooksDirectory(repoRoot: string): string {
   return directory;
 }
 
-function prePushPaths(hooksDirectory: string): { installedHook: string; managedHook: string } {
-  return {
-    installedHook: resolve(hooksDirectory, PRE_PUSH_HOOK),
-    managedHook: resolve(hooksDirectory, MANAGED_PRE_PUSH_HOOK),
-  };
+function existingRegularHookIsOwned(installedHook: string, trackedContents: Buffer): boolean {
+  const existingContents = readFileSync(installedHook);
+  return existingContents.equals(trackedContents) || existingContents.includes(OWNERSHIP_MARKER);
+}
+
+function isPreviousInstallerSymlink(hooksDirectory: string, installedHook: string, trackedHook: string): boolean {
+  let linkTarget: string;
+  try {
+    linkTarget = readlinkSync(installedHook);
+  } catch (error) {
+    throw new Error(
+      `cannot read existing pre-push symlink at ${installedHook}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const resolvedTarget = resolve(hooksDirectory, linkTarget);
+  return (
+    resolvedTarget === resolve(trackedHook) ||
+    resolvedTarget === resolve(hooksDirectory, LEGACY_MANAGED_PRE_PUSH_HOOK)
+  );
 }
 
 function inspectPrePush(hooksDirectory: string, trackedHook: string): PrePushState {
-  const { installedHook, managedHook } = prePushPaths(hooksDirectory);
+  const installedHook = resolve(hooksDirectory, PRE_PUSH_HOOK);
   let installedStat: ReturnType<typeof lstatSync>;
   try {
     installedStat = lstatSync(installedHook);
@@ -143,138 +159,89 @@ function inspectPrePush(hooksDirectory: string, trackedHook: string): PrePushSta
     );
   }
 
-  if (!installedStat.isSymbolicLink()) {
-    const kind = installedStat.isDirectory() ? "directory" : installedStat.isFile() ? "file" : "non-symlink entry";
+  if (installedStat.isSymbolicLink()) {
+    if (isPreviousInstallerSymlink(hooksDirectory, installedHook, trackedHook)) {
+      return "replaceable";
+    }
+    throw new Error(`refusing to overwrite unrelated pre-push symlink at ${installedHook}`);
+  }
+
+  if (!installedStat.isFile()) {
+    const kind = installedStat.isDirectory() ? "directory" : "non-regular entry";
     throw new Error(`refusing to overwrite existing pre-push ${kind}: ${installedHook}`);
   }
 
-  let linkTarget: string;
-  try {
-    linkTarget = readlinkSync(installedHook);
-  } catch (error) {
-    throw new Error(
-      `cannot read existing pre-push symlink at ${installedHook}: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  const trackedContents = readFileSync(trackedHook);
+  if (!existingRegularHookIsOwned(installedHook, trackedContents)) {
+    throw new Error(`refusing to overwrite existing unowned pre-push file: ${installedHook}`);
   }
 
-  const resolvedTarget = resolve(hooksDirectory, linkTarget);
-  if (resolvedTarget === resolve(managedHook)) {
-    return "managed";
-  }
-  if (resolvedTarget === resolve(trackedHook)) {
-    return "legacy";
-  }
-
-  throw new Error(
-    `refusing to overwrite pre-push symlink at ${installedHook}; it points to ${JSON.stringify(linkTarget)}, not this installer's managed hook or the tracked hook ${trackedHook}.`,
-  );
-}
-
-function assertManagedPathIsSafe(hooksDirectory: string, prePushState: PrePushState): void {
-  const { managedHook } = prePushPaths(hooksDirectory);
-  let managedStat: ReturnType<typeof lstatSync>;
-  try {
-    managedStat = lstatSync(managedHook);
-  } catch (error) {
-    if (isMissingError(error)) {
-      if (prePushState === "managed") {
-        throw new Error(`managed pre-push symlink points to a missing file: ${managedHook}`);
-      }
-      return;
-    }
-    throw new Error(
-      `cannot inspect managed pre-push hook at ${managedHook}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  if (prePushState !== "managed") {
-    throw new Error(`refusing to overwrite existing unmanaged file at managed hook path: ${managedHook}`);
-  }
-  if (!managedStat.isFile() || managedStat.isSymbolicLink()) {
-    const kind = managedStat.isDirectory() ? "directory" : managedStat.isSymbolicLink() ? "symlink" : "non-regular entry";
-    throw new Error(`managed pre-push hook is not a regular file (${kind}): ${managedHook}`);
-  }
+  const existingMode = installedStat.mode & 0o777;
+  return readFileSync(installedHook).equals(trackedContents) && existingMode === HOOK_MODE
+    ? "current"
+    : "replaceable";
 }
 
 function temporaryPath(directory: string, destination: string): string {
   return resolve(directory, `.${basename(destination)}.${process.pid}.${randomUUID()}.tmp`);
 }
 
-function atomicallyReplaceManagedCopy(hooksDirectory: string, trackedHook: string): void {
-  const { managedHook } = prePushPaths(hooksDirectory);
-  const temporaryHook = temporaryPath(hooksDirectory, managedHook);
-  const trackedMode = statSync(trackedHook).mode & 0o777;
+function atomicallyInstallHook(hooksDirectory: string, trackedHook: string): void {
+  const installedHook = resolve(hooksDirectory, PRE_PUSH_HOOK);
+  const temporaryHook = temporaryPath(hooksDirectory, installedHook);
 
   try {
     copyFileSync(trackedHook, temporaryHook);
-    chmodSync(temporaryHook, trackedMode);
-    renameSync(temporaryHook, managedHook);
+    chmodSync(temporaryHook, HOOK_MODE);
+    renameSync(temporaryHook, installedHook);
   } catch (error) {
     try {
       unlinkSync(temporaryHook);
     } catch (cleanupError) {
       if (!isMissingError(cleanupError)) {
         throw new Error(
-          `could not update managed pre-push hook at ${managedHook}: ${error instanceof Error ? error.message : String(error)}; could not remove temporary file ${temporaryHook}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+          `could not install pre-push hook at ${installedHook}: ${error instanceof Error ? error.message : String(error)}; could not remove temporary file ${temporaryHook}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
         );
       }
     }
     throw new Error(
-      `could not update managed pre-push hook at ${managedHook}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-function atomicallyInstallManagedLink(hooksDirectory: string): void {
-  const { installedHook, managedHook } = prePushPaths(hooksDirectory);
-  const temporaryLink = temporaryPath(hooksDirectory, installedHook);
-
-  try {
-    symlinkSync(basename(managedHook), temporaryLink);
-    renameSync(temporaryLink, installedHook);
-  } catch (error) {
-    try {
-      unlinkSync(temporaryLink);
-    } catch (cleanupError) {
-      if (!isMissingError(cleanupError)) {
-        throw new Error(
-          `could not install managed pre-push symlink at ${installedHook}: ${error instanceof Error ? error.message : String(error)}; could not remove temporary link ${temporaryLink}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-        );
-      }
-    }
-    throw new Error(
-      `could not install managed pre-push symlink at ${installedHook}: ${error instanceof Error ? error.message : String(error)}`,
+      `could not install pre-push hook at ${installedHook}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
 
 function assertInstalledHook(hooksDirectory: string, trackedHook: string): void {
-  const { installedHook, managedHook } = prePushPaths(hooksDirectory);
-  const state = inspectPrePush(hooksDirectory, trackedHook);
-  if (state !== "managed") {
-    throw new Error(`pre-push symlink was not created at ${installedHook}`);
+  const installedHook = resolve(hooksDirectory, PRE_PUSH_HOOK);
+  let installedStat: ReturnType<typeof lstatSync>;
+  try {
+    installedStat = lstatSync(installedHook);
+  } catch (error) {
+    throw new Error(
+      `installed pre-push hook is missing or cannot be inspected: ${installedHook}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 
-  const managedStat = statSync(managedHook);
-  if (!managedStat.isFile() || (managedStat.mode & 0o111) === 0) {
-    throw new Error(`managed pre-push hook is not an executable regular file: ${managedHook}`);
+  if (!installedStat.isFile() || installedStat.isSymbolicLink()) {
+    throw new Error(`installed pre-push hook is not a regular file: ${installedHook}`);
   }
-  if (!readFileSync(managedHook).equals(readFileSync(trackedHook))) {
-    throw new Error(`managed pre-push hook content does not match tracked hook: ${managedHook}`);
+  if ((installedStat.mode & 0o111) === 0) {
+    throw new Error(`installed pre-push hook is not executable: ${installedHook}`);
+  }
+  if ((installedStat.mode & 0o777) !== HOOK_MODE) {
+    throw new Error(`installed pre-push hook mode is not ${HOOK_MODE.toString(8)}: ${installedHook}`);
+  }
+  if (!readFileSync(installedHook).equals(readFileSync(trackedHook))) {
+    throw new Error(`installed pre-push hook content does not match tracked hook: ${installedHook}`);
   }
 }
 
-function installPrePushHook(hooksDirectory: string, trackedHook: string): boolean {
-  const prePushState = inspectPrePush(hooksDirectory, trackedHook);
-  assertManagedPathIsSafe(hooksDirectory, prePushState);
-  atomicallyReplaceManagedCopy(hooksDirectory, trackedHook);
-
-  if (prePushState !== "managed") {
-    atomicallyInstallManagedLink(hooksDirectory);
+function installPrePushHook(hooksDirectory: string, trackedHook: string): PrePushState {
+  const previousState = inspectPrePush(hooksDirectory, trackedHook);
+  if (previousState !== "current") {
+    atomicallyInstallHook(hooksDirectory, trackedHook);
   }
-
   assertInstalledHook(hooksDirectory, trackedHook);
-  return prePushState !== "managed";
+  return previousState;
 }
 
 function main(): void {
@@ -286,15 +253,17 @@ function main(): void {
     );
   }
 
-  const trackedHook = assertExecutableHook(repoRoot);
+  const trackedHook = assertTrackedHook(repoRoot);
   const hooksDirectory = effectiveHooksDirectory(repoRoot);
-  const installed = installPrePushHook(hooksDirectory, trackedHook);
+  const previousState = installPrePushHook(hooksDirectory, trackedHook);
 
-  console.log(
-    installed
-      ? `Installed managed pre-push hook in ${hooksDirectory}.`
-      : `Managed pre-push hook in ${hooksDirectory} is up to date.`,
-  );
+  const message =
+    previousState === "missing"
+      ? "Installed"
+      : previousState === "current"
+        ? "Already current"
+        : "Updated";
+  console.log(`${message} managed pre-push hook in ${hooksDirectory}.`);
 }
 
 try {

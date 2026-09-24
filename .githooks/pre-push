@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+// Ralph managed pre-push hook; ownership marker: ralph-pre-push-managed-v1
 
 const OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const WORKFLOW_PATH_PATTERN = /^\.github\/workflows\/.+\.ya?ml$/;
