@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +18,18 @@ pytest.importorskip("ib_async")
 from src.live.copy_episode import CopyEpisode, CopyEpisodeTracker, CopyRoute, CopyRouteKey
 from src.live.executor import StrategyExecutor
 from src.live.feature_router import FeatureRouter
+
+_CANARY_TEST_SPEC = importlib.util.spec_from_file_location(
+    "test_copy_path_canary", Path(__file__).with_name("test_copy_path_canary.py"),
+)
+assert _CANARY_TEST_SPEC is not None and _CANARY_TEST_SPEC.loader is not None
+_CANARY_TESTS = importlib.util.module_from_spec(_CANARY_TEST_SPEC)
+sys.modules[_CANARY_TEST_SPEC.name] = _CANARY_TESTS
+_CANARY_TEST_SPEC.loader.exec_module(_CANARY_TESTS)
+ExecutionTests = _CANARY_TESTS.ExecutionTests
+FakeTrader = _CANARY_TESTS.FakeTrader
+FillDb = _CANARY_TESTS.FillDb
+canary = _CANARY_TESTS.canary
 
 T0 = datetime(2026, 9, 1, 14, 0, tzinfo=timezone.utc)
 
@@ -99,14 +113,35 @@ async def test_successful_canary_signal_dispatches_with_historical_unrearmed_rou
     key = CopyRouteKey(source, follower, contract)
     executor._copy_episode_tracker.restore_halts({key})
     executor._copy_leg_halted[strategy_id] = "legacy historical incident"
-    executor.feature_router = FeatureRouter({"canary_selfcheck": "canary"})
+    pair = canary.Pair(source, follower, "bulenox", strategy_id, "CL" if strategy_id == 1308 else "MYM", 5.0, 1.25, 2.0)
+    symbol = "CL" if strategy_id == 1308 else "MYM"
+    instrument_id = "CL.v.0" if symbol == "CL" else "MYM.v.0"
+    trader = FakeTrader()
+    db = FillDb(1, 1, leader_account=source, follower_account=follower)
+    outcome = await ExecutionTests()._execute_async(
+        db, trader, pair=pair, instrument_id=instrument_id, symbol=symbol,
+    )
+    assert outcome.verdict == canary.VERDICT_PASS
+    assert outcome.flat_verified
+    # The canary submits the source order; the fake FillDb supplies its mirrored follower fill.
+    assert trader.orders == [(source, instrument_id)]
+    assert db.leader_fills == db.mirror_fills == 1
+    assert trader.flattens == [(source, instrument_id)]
+
+    executor.feature_router = FeatureRouter({})
     executor._send_order_now = AsyncMock()
+    rearm = MagicMock(return_value=False)
+    executor.rearm_copy_episode_route = rearm
+    historical_halts = executor._copy_episode_tracker.halted_routes
 
     with patch("src.live.executor.exercised_signal_context", return_value=None):
         await executor.execute_signal(strategy, {"action": "Buy", "_bar_time": "bar-1"})
 
     executor._send_order_now.assert_awaited_once()
     assert executor._send_order_now.await_args.args[0] is strategy
+    assert executor._send_order_now.await_args.args[1]["action"] == "Buy"
+    rearm.assert_not_called()
+    assert executor._copy_episode_tracker.halted_routes == historical_halts
     assert executor._copy_episode_tracker.is_halted(key)
     assert executor._copy_episode_entry_permitted(strategy, contract) == (True, None)
 
