@@ -1838,11 +1838,12 @@ class StrategyExecutor:
         of equality only when that read succeeded; otherwise this method does
         nothing rather than manufacturing a follower fill/pass.
         """
-        # Hydration restores read-only history and open episode continuity. It
-        # is best-effort and can never authorize or veto an entry; a later
-        # observation retries after a transient DB read failure.
+        # Hydration restores read-only history and open episode continuity. If
+        # it fails, this observation cannot safely attribute an ongoing trade;
+        # entry permission remains independent and a later observation retries.
         if not getattr(self, "_copy_episode_halts_hydrated", False):
-            self._hydrate_copy_episode_halts()
+            if not self._hydrate_copy_episode_halts():
+                return
         if getattr(self, "_last_follower_check_ok", False) is not True:
             return
         source_position = getattr(self, "_last_follower_check_sim_net", None)

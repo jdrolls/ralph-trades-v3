@@ -245,14 +245,39 @@ async def test_hydration_read_failure_does_not_block_entry_and_retries():
     executor, strategy = _executor(), _strategy()
     module = __import__(StrategyExecutor.__module__, fromlist=["load_active_copy_route_halts"])
     executor._copy_episode_halts_hydrated = False
+    executor._last_follower_check_sim_net = 1
+    executor._observe_copy_episode = AsyncMock()
+    route = CopyRoute(
+        strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "restored-intent",
+    )
+    episode = CopyEpisode(route=route, source_entry_at=datetime.now(timezone.utc), state="open")
     with patch.object(module, "load_active_copy_route_halts", side_effect=[RuntimeError("db"), set()]) as loader, patch.object(
-        module, "load_open_copy_episodes", return_value=[]
+        module, "load_open_copy_episodes", return_value=[episode]
     ):
         await executor._observe_copy_episodes_from_divergences(strategy, [])
+        executor._observe_copy_episode.assert_not_awaited()
         assert executor._copy_episode_entry_permitted(strategy, "NQ SEP26") == (True, None)
         await executor._observe_copy_episodes_from_divergences(strategy, [])
     assert loader.call_count == 2
     assert executor._copy_episode_halts_hydrated is True
+    executor._observe_copy_episode.assert_awaited_once()
+    assert executor._observe_copy_episode.await_args.kwargs["source_trade_id"] == "restored-intent"
+
+
+@pytest.mark.asyncio
+async def test_divergence_handler_runs_when_episode_observation_hydration_fails():
+    executor, strategy = _executor(), _strategy()
+    executor.broker = "crosstrade"
+    executor._copy_episode_halts_hydrated = False
+    module = __import__(StrategyExecutor.__module__, fromlist=["load_active_copy_route_halts"])
+    divergence = (strategy.follower_accounts[0], 1, 0)
+    executor._check_follower_divergence = AsyncMock(return_value=[divergence])
+    executor._handle_follower_divergences = AsyncMock()
+    executor._observe_copy_episode = AsyncMock()
+    with patch.object(module, "load_active_copy_route_halts", side_effect=RuntimeError("db")):
+        await executor._check_and_track_follower_divergences(strategy)
+    executor._observe_copy_episode.assert_not_awaited()
+    executor._handle_follower_divergences.assert_awaited_once_with(strategy, [divergence])
 
 
 @pytest.mark.asyncio
