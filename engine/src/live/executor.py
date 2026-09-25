@@ -9590,7 +9590,7 @@ class StrategyExecutor:
             f"Source trade: {escaped_trade_id}\n"
             f"Source entry: {episode.source_entry_at.isoformat()}\n"
             f"Source exit: {episode.source_exit_at.isoformat() if episode.source_exit_at else 'unobserved'}\n\n"
-            "This divergence is historical incident evidence; source entries remain enabled under normal risk controls. "
+            "This copy episode is recorded as incident evidence; source entries remain enabled under normal risk controls. "
             "Investigate copier connectivity, route configuration, and execution evidence."
         )
         delivered = False
@@ -17733,8 +17733,8 @@ class StrategyExecutor:
         # alert-dedup transition behavior independent from current entry policy.
         # The pre-existing acknowledge(...) dedup-reset path above has the same
         # blind spot, but changing it alters #783/#252 dedup behavior and is
-        # deliberately out of scope here. A multi-follower seat remains halted
-        # until ALL followers are clear.
+        # deliberately out of scope here. Historical multi-follower incident
+        # metadata clears only when all followers are clear; entries are unaffected.
         clear_reason: Optional[str] = None
         if (
             not now_divergent_followers
