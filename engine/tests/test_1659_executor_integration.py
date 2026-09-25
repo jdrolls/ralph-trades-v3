@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -464,3 +466,497 @@ def test_normal_entry_gate_is_between_existing_recovery_and_live_entry_checks_on
 def test_complete_observation_bridge_precedes_existing_divergence_handler():
     source = __import__("inspect").getsource(StrategyExecutor._check_and_track_follower_divergences)
     assert source.rindex("_observe_copy_episodes_from_divergences") < source.rindex("_handle_follower_divergences")
+
+
+async def _drain_audit(audit) -> None:
+    """Wait only for the bounded audit queue used by these hermetic tests."""
+    for _ in range(20):
+        if not audit.health()["pending"]:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("containment audit writer did not drain")
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_receipts_freeze_exact_route_and_actual_follower_set_in_fake_db():
+    """The executor adapter must not reduce a binding to a follower count."""
+    from src.live._containment_audit import ContainmentAudit
+
+    executor = _executor()
+    strategy = _strategy(followers=("FOLLOWER-A", "FOLLOWER-B"))
+    strategy.strategy_type_id = 17
+    audit = ContainmentAudit(epoch="00000000-0000-0000-0000-000000001659")
+    executor._containment_audit = audit
+    writes = []
+
+    class Result:
+        def scalar_one_or_none(self):
+            return "inserted"
+
+    class DB:
+        async def execute(self, _statement, params):
+            writes.append(dict(params))
+            return Result()
+
+    @asynccontextmanager
+    async def database():
+        yield DB()
+
+    first_before = {"halted": False, "followers": 2}
+    first_after = {"halted": True, "followers": 2}
+    with patch("src.database.connection.get_async_db", database):
+        executor._record_containment(
+            "follower_binding", "refreshed", strategy=strategy,
+            follower="FOLLOWER-A", before=first_before, after=first_after,
+            halt_enabled=False,
+        )
+        # Freeze occurs before scheduling; caller mutation must not rewrite history.
+        first_before["halted"] = True
+        strategy.follower_accounts[:] = ["FOLLOWER-A", "FOLLOWER-C"]
+        executor._record_containment(
+            "follower_binding", "refreshed", strategy=strategy,
+            follower="FOLLOWER-A", before={"halted": True, "followers": 2},
+            after={"halted": True, "followers": 2}, halt_enabled=True,
+        )
+        await _drain_audit(audit)
+
+    assert len(writes) == 2
+    first, second = writes
+    assert first["process_epoch"] == second["process_epoch"] == audit.epoch
+    assert first["strategy_id"] == second["strategy_id"] == strategy.id
+    assert first["source_account"] == second["source_account"] == strategy.broker_account_name
+    assert first["follower_account"] == second["follower_account"] == "FOLLOWER-A"
+    assert first["canonical_contract"] == second["canonical_contract"] == "NQ SEP26"
+    assert json.loads(first["before_state"]) == {"followers": 2, "halted": False}
+    first_policy, second_policy = map(lambda row: json.loads(row["policy_snapshot"]), writes)
+    assert first_policy["halt_enabled"] is False
+    assert second_policy["halt_enabled"] is True
+    assert first_policy["strategy_type"] == second_policy["strategy_type"] == "17"
+    # Same cardinality is not the same route topology. The receipt must retain
+    # actual allowlisted identities so an audit can distinguish this replacement.
+    assert first_policy["follower_accounts"] == ["FOLLOWER-A", "FOLLOWER-B"]
+    assert second_policy["follower_accounts"] == ["FOLLOWER-A", "FOLLOWER-C"]
+
+
+def test_policy_snapshot_does_not_invent_unknown_effective_halt_state():
+    executor, strategy = _executor(), _strategy()
+    unknown = executor._containment_policy_snapshot(strategy, follower=strategy.follower_accounts[0])
+    disabled = executor._containment_policy_snapshot(
+        strategy, follower=strategy.follower_accounts[0], halt_enabled=False,
+    )
+
+    assert "halt_enabled" not in unknown
+    assert disabled["halt_enabled"] is False
+    assert unknown["follower_accounts"] == strategy.follower_accounts
+
+
+@pytest.mark.asyncio
+async def test_hydration_baseline_receipt_carries_epoch_and_actual_halted_routes():
+    """Startup baseline must identify, not merely count, restored route halts."""
+    from src.live._containment_audit import ContainmentAudit
+
+    executor = _executor()
+    executor._copy_episode_halts_hydrated = False
+    audit = ContainmentAudit(epoch="00000000-0000-0000-0000-000000001660")
+    executor._containment_audit = audit
+    restored = {
+        CopyRouteKey("SimCT-Apex-1", "FOLLOWER-A", "NQ SEP26"),
+        CopyRouteKey("SimCT-Apex-2", "FOLLOWER-B", "ES SEP26"),
+    }
+    writes = []
+
+    class Result:
+        def scalar_one_or_none(self):
+            return "inserted"
+
+    class DB:
+        async def execute(self, _statement, params):
+            writes.append(dict(params))
+            return Result()
+
+    @asynccontextmanager
+    async def database():
+        yield DB()
+
+    module = __import__(StrategyExecutor.__module__, fromlist=["load_active_copy_route_halts"])
+    with (
+        patch.object(module, "load_active_copy_route_halts", return_value=restored),
+        patch.object(module, "load_open_copy_episodes", return_value=[]),
+        patch("src.database.connection.get_async_db", database),
+    ):
+        assert executor._hydrate_copy_episode_halts()
+        await _drain_audit(audit)
+
+    assert all(row["process_epoch"] == audit.epoch for row in writes)
+    # Each active restored route is independently bounded. `enabled` means the
+    # observed restored binding state; it does not invent current policy truth.
+    assert sorted(
+        [json.loads(row["policy_snapshot"])["bindings"] for row in writes],
+        key=lambda bindings: bindings[0]["canonical_contract"],
+    ) == [
+        [{"canonical_contract": "ES SEP26", "enabled": True, "follower_account": "FOLLOWER-B", "source_account": "SimCT-Apex-2"}],
+        [{"canonical_contract": "NQ SEP26", "enabled": True, "follower_account": "FOLLOWER-A", "source_account": "SimCT-Apex-1"}],
+    ]
+
+
+def test_hydration_failure_preserves_existing_halt_and_fails_closed():
+    executor, strategy = _executor(), _strategy()
+    key = CopyRouteKey(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26")
+    executor._copy_episode_tracker.restore_halts({key})
+    executor._copy_episode_halts_hydrated = False
+    module = __import__(StrategyExecutor.__module__, fromlist=["load_active_copy_route_halts"])
+
+    with patch.object(module, "load_active_copy_route_halts", side_effect=RuntimeError("DB unavailable")):
+        assert not executor._hydrate_copy_episode_halts()
+        assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_halt_state_unavailable"
+
+    assert executor._copy_episode_tracker.is_halted(key)
+
+
+@pytest.mark.asyncio
+async def test_containment_callback_exception_cannot_change_halt_or_entry_decision():
+    executor, strategy = _executor(), _strategy()
+    executor._copy_episode_tracker = CopyEpisodeTracker(
+        exit_debounce=timedelta(0), record_containment=executor._record_copy_episode_containment,
+    )
+    executor._containment_audit = SimpleNamespace(record=MagicMock(side_effect=RuntimeError("audit down")))
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "intent-1659")
+
+    with patch("src.live._alert_dedup.should_fire", AsyncMock(return_value=False)):
+        await executor._observe_copy_episode(
+            strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+            source_position=1, follower_position=0, observed_at=T0, source_trade_id=route.source_trade_id,
+            complete=True,
+        )
+        await executor._observe_copy_episode(
+            strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+            source_position=0, follower_position=0, observed_at=T0 + timedelta(seconds=1), source_trade_id=route.source_trade_id,
+            complete=True,
+        )
+
+    assert executor._copy_episode_tracker.is_halted(route)
+    assert executor._copy_episode_entry_block_reason(strategy, route.canonical_contract) == "copy_episode_route_halted"
+
+
+@pytest.mark.asyncio
+async def test_copy_episode_writer_adapter_freezes_observed_strategy_identity_only_in_context():
+    """Observation callbacks carry the live strategy; rearm/startup callbacks do not guess it."""
+    from src.live._containment_audit import ContainmentAudit
+
+    executor, strategy = _executor(), _strategy()
+    audit = ContainmentAudit(epoch="00000000-0000-0000-0000-000000001661")
+    executor._containment_audit = audit
+    executor._copy_episode_tracker = CopyEpisodeTracker(
+        exit_debounce=timedelta(0), record_containment=executor._record_copy_episode_containment,
+    )
+    route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "identity-1659")
+    writes = []
+
+    class Result:
+        def scalar_one_or_none(self):
+            return "inserted"
+
+    class DB:
+        async def execute(self, _statement, params):
+            writes.append(dict(params))
+            return Result()
+
+    @asynccontextmanager
+    async def database():
+        yield DB()
+
+    with patch("src.database.connection.get_async_db", database):
+        await executor._observe_copy_episode(
+            strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+            source_position=1, follower_position=0, observed_at=T0, source_trade_id=route.source_trade_id,
+            complete=True,
+        )
+        # This is the same writer adapter after its bounded observation context
+        # has been released, as it is for startup restore/rearm callbacks.
+        executor._record_copy_episode_containment(
+            "copy_route_rearm", "verified", route, {"halted": True}, {"halted": False},
+        )
+        await _drain_audit(audit)
+
+    assert writes[-1]["strategy_id"] is None
+    assert any(row["strategy_id"] == strategy.id for row in writes[:-1])
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+async def _timing_phases_after_active_frames(timing) -> tuple[dict, ...]:
+    while timing.active_name is not None:
+        timing.finish_active()
+    result = timing.finish_pass()
+    assert result is not None
+    return result["phases"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("running", "expected_outcome"),
+    [(False, "partial"), (True, "success")],
+)
+async def test_reconciliation_parent_timing_is_partial_only_when_shutdown_interrupts(
+    running, expected_outcome,
+):
+    from src.live._loop_timing import LoopTiming
+
+    executor = _executor()
+    executor.broker = "crosstrade"
+    executor.running = running
+    executor.strategies = []
+    timing = LoopTiming()
+    timing.begin_pass()
+    timing.start("reconciliation")
+    executor._loop_timing = timing
+
+    await executor._reconcile_positions()
+
+    phases = await _timing_phases_after_active_frames(timing)
+    assert {phase["name"]: phase["outcome"] for phase in phases}["reconciliation"] == expected_outcome
+
+
+@pytest.mark.asyncio
+async def test_follower_position_read_records_error_after_real_await_with_fake_clock():
+    from src.live._loop_timing import LoopTiming
+
+    clock = _FakeClock()
+    executor, strategy = _executor(), _strategy()
+    executor.broker = "crosstrade"
+    executor.running = True
+    timing = LoopTiming(clock=clock)
+    timing.begin_pass()
+    timing.start("reconciliation")
+    timing.start("reconciliation.follower_sweep")
+    executor._loop_timing = timing
+    executor._timing_reconcile_follower_task = asyncio.current_task()
+
+    async def failed_read(*_args, **_kwargs):
+        await asyncio.sleep(0)
+        clock.value += 1.0
+        raise RuntimeError("CT unavailable")
+
+    executor.ct_trader = SimpleNamespace(get_positions=failed_read)
+
+    assert await executor._check_follower_divergence(strategy) == []
+    phases = await _timing_phases_after_active_frames(timing)
+    follower_read = [phase for phase in phases if phase["name"] == "reconciliation.follower_position_read"]
+    assert follower_read == [{
+        "name": "reconciliation.follower_position_read",
+        "elapsed_seconds": 1.0,
+        "outcome": "error",
+        "context": str(strategy.id),
+    }]
+
+
+@pytest.mark.asyncio
+async def test_source_reconfirm_records_error_after_real_await_with_fake_clock():
+    from src.live._loop_timing import LoopTiming
+
+    clock = _FakeClock()
+    executor, strategy = _executor(), _strategy(followers=())
+    executor.broker = "crosstrade"
+    executor.running = True
+    executor.strategies = [strategy]
+    executor._last_mismatch_alert_sent = {}
+    strategy.current_position = 1
+    timing = LoopTiming(clock=clock)
+    timing.begin_pass()
+    timing.start("reconciliation")
+    executor._loop_timing = timing
+
+    async def positions_then_error(*_args, **_kwargs):
+        await asyncio.sleep(0)
+        clock.value += 1.0
+        if clock.value == 1.0:
+            return []
+        raise RuntimeError("CT reconfirm unavailable")
+
+    executor.ct_trader = SimpleNamespace(get_positions=positions_then_error)
+    with (
+        patch.object(executor, "_had_recent_broker_fill", return_value=False),
+        patch.object(executor, "_notify_reconcile_mismatch", AsyncMock()),
+    ):
+        await executor._reconcile_positions()
+
+    phases = await _timing_phases_after_active_frames(timing)
+    outcomes = {phase["name"]: phase["outcome"] for phase in phases}
+    assert outcomes["reconciliation.source_position_read"] == "success"
+    assert outcomes["reconciliation.source_position_reconfirm"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_follower_sweep_and_nested_read_record_cancelled_after_real_await_with_fake_clock():
+    from src.live._loop_timing import LoopTiming
+
+    clock = _FakeClock()
+    executor, strategy = _executor(), _strategy()
+    executor.broker = "crosstrade"
+    executor.running = True
+    executor.strategies = [strategy]
+    strategy.current_position = 0
+    executor._loop_timing = LoopTiming(clock=clock)
+    executor._loop_timing.begin_pass()
+    executor._loop_timing.start("reconciliation")
+
+    async def positions_or_cancel(*args, **_kwargs):
+        await asyncio.sleep(0)
+        clock.value += 1.0
+        if args:
+            return []  # The source read completes; cancellation interrupts the follower sweep.
+        raise asyncio.CancelledError()
+
+    executor.ct_trader = SimpleNamespace(get_positions=positions_or_cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        await executor._reconcile_positions()
+
+    phases = await _timing_phases_after_active_frames(executor._loop_timing)
+    outcomes = {phase["name"]: phase["outcome"] for phase in phases}
+    assert outcomes["reconciliation.source_position_read"] == "success"
+    assert outcomes["reconciliation.follower_position_read"] == "cancelled"
+    assert outcomes["reconciliation.follower_sweep"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_followers", "new_followers"),
+    [
+        ((), ("FOLLOWER-A",)),
+        (("FOLLOWER-A",), ()),
+        ((), ()),
+        (("FOLLOWER-A",), ("FOLLOWER-B",)),
+    ],
+)
+async def test_follower_refresh_receipts_are_truthful_topology_snapshots(
+    old_followers, new_followers,
+):
+    executor, strategy = _executor(), _strategy(followers=old_followers)
+    executor.broker = "crosstrade"
+    executor.strategies = [strategy]
+    executor._read_follower_accounts_from_db = MagicMock(return_value={strategy.id: list(new_followers)})
+    executor._validate_follower_accounts_against_broker = AsyncMock()
+    events = []
+    executor._record_containment = MagicMock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
+
+    await executor._maybe_refresh_follower_accounts()
+
+    if set(old_followers) == set(new_followers):
+        assert events == []
+        return
+    assert [event[0] for event in events] == [
+        ("follower_binding", "before_refresh"),
+        ("follower_binding", "after_refresh"),
+    ]
+    assert events[0][1]["before"] == events[0][1]["after"] == {"followers": len(old_followers)}
+    assert events[1][1]["before"] == {"followers": len(old_followers)}
+    assert events[1][1]["after"] == {"followers": len(new_followers)}
+    assert events[0][1]["policy_snapshot"]["follower_accounts"] == list(old_followers)
+    assert events[1][1]["policy_snapshot"]["follower_accounts"] == list(new_followers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_followers", "new_followers"),
+    [
+        (("FOLLOWER-A",), ()),
+        (("FOLLOWER-A",), ("FOLLOWER-B",)),
+    ],
+)
+async def test_follower_refresh_freezes_scalar_state_and_exact_policy_in_fake_db(
+    old_followers, new_followers,
+):
+    """Real audit freezing must retain topology without malformed state loss."""
+    from src.live._containment_audit import ContainmentAudit
+
+    executor, strategy = _executor(), _strategy(followers=old_followers)
+    executor.broker = "crosstrade"
+    executor.strategies = [strategy]
+    executor._containment_audit = ContainmentAudit(
+        epoch="00000000-0000-0000-0000-000000001662",
+    )
+    executor._read_follower_accounts_from_db = MagicMock(
+        return_value={strategy.id: list(new_followers)},
+    )
+    executor._validate_follower_accounts_against_broker = AsyncMock()
+    writes = []
+
+    class Result:
+        def scalar_one_or_none(self):
+            return "inserted"
+
+    class DB:
+        async def execute(self, _statement, params):
+            writes.append(dict(params))
+            return Result()
+
+    @asynccontextmanager
+    async def database():
+        yield DB()
+
+    with patch("src.database.connection.get_async_db", database):
+        await executor._maybe_refresh_follower_accounts()
+        await _drain_audit(executor._containment_audit)
+
+    assert executor._containment_audit.health()["losses"] == {}
+    assert [json.loads(row["before_state"]) for row in writes] == [
+        {"followers": len(old_followers)},
+        {"followers": len(old_followers)},
+    ]
+    assert [json.loads(row["after_state"]) for row in writes] == [
+        {"followers": len(old_followers)},
+        {"followers": len(new_followers)},
+    ]
+    assert [json.loads(row["policy_snapshot"])["follower_accounts"] for row in writes] == [
+        list(old_followers), list(new_followers),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_follower_refresh_policy_snapshot_failure_preserves_update_and_validation():
+    executor, strategy = _executor(), _strategy(followers=("FOLLOWER-A",))
+    executor.broker = "crosstrade"
+    executor.strategies = [strategy]
+    executor._read_follower_accounts_from_db = MagicMock(
+        return_value={strategy.id: ["FOLLOWER-B"]},
+    )
+    executor._validate_follower_accounts_against_broker = AsyncMock()
+    executor._record_containment = MagicMock()
+
+    with patch.object(
+        executor, "_containment_policy_snapshot", side_effect=RuntimeError("telemetry unavailable"),
+    ) as snapshot:
+        await executor._maybe_refresh_follower_accounts()
+
+    assert strategy.follower_accounts == ["FOLLOWER-B"]
+    executor._read_follower_accounts_from_db.assert_called_once_with([strategy.id])
+    executor._validate_follower_accounts_against_broker.assert_awaited_once()
+    assert snapshot.call_count == 2
+    assert [call.kwargs["policy_snapshot"] for call in executor._record_containment.call_args_list] == [{}, {}]
+
+
+@pytest.mark.asyncio
+async def test_policy_snapshot_failure_does_not_prevent_tracker_observation():
+    executor, strategy = _executor(), _strategy()
+    route = CopyRoute(
+        strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "snapshot-failure",
+    )
+
+    with patch.object(
+        executor, "_containment_policy_snapshot", side_effect=RuntimeError("telemetry unavailable"),
+    ) as snapshot:
+        await executor._observe_copy_episode(
+            strategy, follower_account=route.follower_account, canonical_contract=route.canonical_contract,
+            source_position=1, follower_position=0, observed_at=T0, source_trade_id=route.source_trade_id,
+            complete=True,
+        )
+
+    assert snapshot.call_count == 1
+    assert executor._copy_episode_tracker.episode(route) is not None

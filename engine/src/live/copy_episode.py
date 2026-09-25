@@ -151,12 +151,14 @@ class CopyEpisodeTracker:
         exit_debounce: timedelta = timedelta(seconds=5),
         persist: Callable[[CopyEpisode], bool] | None = None,
         persist_halt: Callable[[CopyRoute, CopyEpisode], bool] | None = None,
+        record_containment: Callable[[str, str, CopyRoute, dict[str, Any], dict[str, Any]], Any] | None = None,
     ) -> None:
         if exit_debounce.total_seconds() < 0:
             raise ValueError("exit_debounce must be non-negative")
         self.exit_debounce = exit_debounce
         self._persist = persist or (lambda _episode: True)
         self._persist_halt = persist_halt or (lambda _route, _episode: True)
+        self._record_containment = record_containment
         self._episodes: dict[CopyRoute, CopyEpisode] = {}
         self._halted_routes: set[CopyRouteKey] = set()
         # A terminal incident is allowed to halt locally before its bounded DB
@@ -195,6 +197,21 @@ class CopyEpisodeTracker:
     def is_halted(self, route: CopyRoute | CopyRouteKey) -> bool:
         return (route.halt_key if isinstance(route, CopyRoute) else route) in self._halted_routes
 
+    def _audit(self, event_kind: str, outcome: str, route: CopyRoute, before: dict[str, Any], after: dict[str, Any]) -> None:
+        """Emit bounded observations; telemetry failures never affect containment.
+
+        ``outcome`` deliberately distinguishes an observed broker state from a
+        durable persistence result and a verified rearm.  In particular, an
+        observation is never reported as a successful receipt merely because a
+        later best-effort writer happened to be scheduled.
+        """
+        if self._record_containment is None:
+            return
+        try:
+            self._record_containment(event_kind, outcome, route, before, after)
+        except Exception as exc:
+            log.warning("copy_episode_containment_audit_failed: %s", type(exc).__name__)
+
     def rearm(
         self,
         route: CopyRoute | CopyRouteKey,
@@ -211,10 +228,16 @@ class CopyEpisodeTracker:
             raise ValueError("verification_evidence is required for route-halt rearm")
         if key not in self._halted_routes:
             return False
+        route_for_audit = route if isinstance(route, CopyRoute) else CopyRoute(
+            key.source_account, key.follower_account, key.canonical_contract, "rearm"
+        )
+        before = {"halted": True}
         if not _call_writer(persist_rearm, key, verified_by, verification_evidence):
+            self._audit("copy_route_rearm", "persistence_failed", route_for_audit, before, {"halted": True})
             return False
         self._halted_routes.discard(key)
         self._halt_persistence_failed_routes.discard(key)
+        self._audit("copy_route_rearm", "verified", route_for_audit, before, {"halted": False})
         return True
 
     def episode(self, route: CopyRoute) -> CopyEpisode | None:
@@ -269,6 +292,10 @@ class CopyEpisodeTracker:
             )
             self._episodes[route] = episode
             self._record(episode, at, source_position, follower_position)
+            self._audit(
+                "copy_episode_observed", "observed", route, {},
+                {"state": episode.state, "source_position": source_position, "follower_position": follower_position},
+            )
             if follower_position != 0 and follower_position * source_position > 0:
                 episode.follower_entry_at = at
                 episode.follower_entry_id = follower_order_id
@@ -281,7 +308,12 @@ class CopyEpisodeTracker:
         if episode.state in ("follower_missed_roundtrip", "follower_early_exit", "copy_pass"):
             return episode
 
+        prior_state = episode.state
         self._record(episode, at, source_position, follower_position)
+        self._audit(
+            "copy_episode_observed", "observed", route, {"state": prior_state},
+            {"state": episode.state, "source_position": source_position, "follower_position": follower_position},
+        )
         if source_position != 0:
             # A source reopen disproves an unterminalized flat read.  Do not
             # retain its provisional exit evidence: the next real source exit
@@ -445,7 +477,13 @@ class CopyEpisodeTracker:
                     route.follower_account,
                     route.canonical_contract,
                 )
-            if not _call_writer(self._persist_halt, route, episode):
+            halt_persisted = _call_writer(self._persist_halt, route, episode)
+            self._audit(
+                "copy_route_halt_persist",
+                "succeeded" if halt_persisted else "failed",
+                route, {"halted": True}, {"halted": True, "state": episode.state},
+            )
+            if not halt_persisted:
                 self._halt_persistence_failed_routes.add(route.halt_key)
         return episode
 
@@ -457,7 +495,13 @@ class CopyEpisodeTracker:
         if halt_enabled:
             if not episode_persisted:
                 self._halt_persistence_failed_routes.add(route.halt_key)
-            if not _call_writer(self._persist_halt, route, episode):
+            halt_persisted = _call_writer(self._persist_halt, route, episode)
+            self._audit(
+                "copy_route_halt_persist",
+                "succeeded" if halt_persisted else "failed",
+                route, {"halted": True}, {"halted": True, "state": episode.state},
+            )
+            if not halt_persisted:
                 self._halt_persistence_failed_routes.add(route.halt_key)
 
     @staticmethod
@@ -470,7 +514,15 @@ class CopyEpisodeTracker:
 
     def _save(self, episode: CopyEpisode) -> bool:
         """Return whether this episode snapshot reached durable storage."""
-        return _call_writer(self._persist, episode)
+        persisted = _call_writer(self._persist, episode)
+        self._audit(
+            "copy_episode_persist",
+            "succeeded" if persisted else "failed",
+            episode.route,
+            {"state": episode.state},
+            {"state": episode.state, "halted": self.is_halted(episode.route)},
+        )
+        return persisted
 
 
 async def notify_missed_roundtrip(
