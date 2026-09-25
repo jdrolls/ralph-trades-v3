@@ -15,6 +15,7 @@ pytest.importorskip("ib_async")
 
 from src.live.copy_episode import CopyEpisode, CopyEpisodeTracker, CopyRoute, CopyRouteKey
 from src.live.executor import StrategyExecutor
+from src.live.feature_router import FeatureRouter
 
 T0 = datetime(2026, 9, 1, 14, 0, tzinfo=timezone.utc)
 
@@ -51,13 +52,67 @@ def _executor() -> StrategyExecutor:
     executor._copy_leg_halt_last_divergence = {}
     executor._last_follower_check_ok = True
     executor._last_follower_check_sim_net = 0
+    # Keep the restored episode open relative to the observation clock so
+    # this test exercises identity recovery, not exit-debounce terminalization.
+    from unittest.mock import patch as mock_patch
     executor._copy_episode_halt_enabled = True
     executor._copy_entry_reject_recovery_enabled = False
     return executor
 
 
+@pytest.mark.parametrize("strategy_id,source,follower,contract", [
+    (1308, "SimCT-Bulenox-3", "BX103090-09", "CL NOV26"),
+    (803, "SimCT-Bulenox-1", "BX-M103090070163", "MYM SEP26"),
+])
+def test_historical_route_and_legacy_halts_never_require_rearm(
+    strategy_id, source, follower, contract,
+):
+    executor = _executor()
+    strategy = _strategy(
+        strategy_id=strategy_id, source=source, followers=(follower,), contract=contract,
+    )
+    route_key = CopyRouteKey(source, follower, contract)
+    executor._copy_episode_tracker.restore_halts({route_key})
+    executor._copy_episode_halts_hydrated = False
+    executor._copy_leg_halted[strategy_id] = "legacy persisted in-memory state"
+    executor._hydrate_copy_episode_halts = MagicMock(return_value=False)
+
+    assert executor._copy_episode_entry_permitted(strategy, contract) == (True, None)
+    executor._hydrate_copy_episode_halts.assert_not_called()
+
+
 @pytest.mark.asyncio
-async def test_apex_20260901_source_only_roundtrip_halts_normal_source_route():
+@pytest.mark.parametrize("strategy_id,source,follower,contract", [
+    (1308, "SimCT-Bulenox-3", "BX103090-09", "CL NOV26"),
+    (803, "SimCT-Bulenox-1", "BX-M103090070163", "MYM SEP26"),
+])
+async def test_successful_canary_signal_dispatches_with_historical_unrearmed_route(
+    strategy_id, source, follower, contract,
+):
+    executor = _executor()
+    strategy = _strategy(strategy_id=strategy_id, source=source, followers=(follower,), contract=contract)
+    strategy.role = "bench"
+    strategy.executor_revision = "canary"
+    strategy.entry_timing_mode = "signal_close"
+    strategy._last_entry_bar_time = None
+    strategy.current_position = 0
+    key = CopyRouteKey(source, follower, contract)
+    executor._copy_episode_tracker.restore_halts({key})
+    executor._copy_leg_halted[strategy_id] = "legacy historical incident"
+    executor.feature_router = FeatureRouter({"canary_selfcheck": "canary"})
+    executor._send_order_now = AsyncMock()
+
+    with patch("src.live.executor.exercised_signal_context", return_value=None):
+        await executor.execute_signal(strategy, {"action": "Buy", "_bar_time": "bar-1"})
+
+    executor._send_order_now.assert_awaited_once()
+    assert executor._send_order_now.await_args.args[0] is strategy
+    assert executor._copy_episode_tracker.is_halted(key)
+    assert executor._copy_episode_entry_permitted(strategy, contract) == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_apex_20260901_source_only_roundtrip_records_evidence_without_entry_lock():
     """Regression: Apex NQ source entry/exit and zero follower executions."""
     executor, strategy = _executor(), _strategy()
     route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "local-apex")
@@ -77,9 +132,9 @@ async def test_apex_20260901_source_only_roundtrip_halts_normal_source_route():
         )
 
     assert executor._copy_episode_tracker.episode(route).state == "follower_missed_roundtrip"
-    assert executor._copy_episode_tracker.is_halted(route)
+    assert not executor._copy_episode_tracker.is_halted(route)
     allowed, reason = executor._copy_episode_entry_permitted(strategy, "NQ SEP26")
-    assert not allowed and reason == "copy_episode_route_halted"
+    assert allowed and reason is None
     notifier.assert_awaited_once()
 
 
@@ -110,7 +165,7 @@ async def test_bulenox_mym_copy_pass_and_expected_lag_do_not_halt():
 
 
 @pytest.mark.asyncio
-async def test_later_flat_never_acknowledges_halt_and_restart_hydration_holds_it():
+async def test_later_flat_preserves_historical_halt_without_entry_veto():
     executor, strategy = _executor(), _strategy()
     key = CopyRouteKey(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26")
     executor._copy_episode_tracker.restore_halts({key})
@@ -121,24 +176,48 @@ async def test_later_flat_never_acknowledges_halt_and_restart_hydration_holds_it
     restarted = _executor()
     restarted._copy_episode_tracker.restore_halts({key})
     allowed, reason = restarted._copy_episode_entry_permitted(strategy, "NQ SEP26")
-    assert not allowed and reason == "copy_episode_route_halted"
+    assert allowed and reason is None
 
 
 @pytest.mark.asyncio
 async def test_rehydrated_open_episode_recovers_identity_on_source_flat_read():
     executor, strategy = _executor(), _strategy()
+    executor._copy_episode_tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
     route = CopyRoute(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26", "restored-intent")
-    restored_tracker = CopyEpisodeTracker(exit_debounce=timedelta(seconds=5))
-    restored_tracker.observe(route, source_position=1, follower_position=0, observed_at=T0)
-    executor._copy_episode_tracker = restored_tracker
+    # Anchor the restored open episode to this observation window so the test
+    # covers identity recovery without elapsed exit-debounce terminalization.
+    episode = CopyEpisode(route=route, source_entry_at=datetime.now(timezone.utc), state="open")
+    module = __import__(StrategyExecutor.__module__, fromlist=["load_open_copy_episodes"])
+    executor._copy_episode_halts_hydrated = False
     executor._copy_episode_source_identities = {}
     executor._last_follower_check_ok = True
     executor._last_follower_check_sim_net = 0
 
-    await executor._observe_copy_episodes_from_divergences(strategy, [])
+    with patch.object(module, "load_active_copy_route_halts", return_value={route.halt_key}), patch.object(
+        module, "load_open_copy_episodes", return_value=[episode]
+    ), patch("src.live._alert_dedup.should_fire", AsyncMock(return_value=False)):
+        await executor._observe_copy_episodes_from_divergences(strategy, [])
 
     assert executor._copy_episode_source_identities[(strategy.id, route.source_account, route.follower_account, route.canonical_contract)] == route.source_trade_id
-    assert restored_tracker.episode(route).pending_source_exit_at is not None
+    assert executor._copy_episode_tracker.episode(route).route.source_trade_id == route.source_trade_id
+    assert executor._copy_episode_tracker.is_halted(route.halt_key)
+    assert executor._copy_episode_entry_permitted(strategy, route.canonical_contract) == (True, None)
+    assert executor._copy_episode_halts_hydrated is True
+
+
+@pytest.mark.asyncio
+async def test_hydration_read_failure_does_not_block_entry_and_retries():
+    executor, strategy = _executor(), _strategy()
+    module = __import__(StrategyExecutor.__module__, fromlist=["load_active_copy_route_halts"])
+    executor._copy_episode_halts_hydrated = False
+    with patch.object(module, "load_active_copy_route_halts", side_effect=[RuntimeError("db"), set()]) as loader, patch.object(
+        module, "load_open_copy_episodes", return_value=[]
+    ):
+        await executor._observe_copy_episodes_from_divergences(strategy, [])
+        assert executor._copy_episode_entry_permitted(strategy, "NQ SEP26") == (True, None)
+        await executor._observe_copy_episodes_from_divergences(strategy, [])
+    assert loader.call_count == 2
+    assert executor._copy_episode_halts_hydrated is True
 
 
 @pytest.mark.asyncio
@@ -167,16 +246,16 @@ def test_pending_source_exit_blocks_exact_route_normal_entry():
     executor._copy_episode_tracker.observe(route, source_position=0, follower_position=0,
                                            observed_at=T0 + timedelta(seconds=1))
 
-    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_episode_pending"
+    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") is None
     unrelated = _strategy(source="SimCT-Apex-2")
     assert executor._copy_episode_entry_block_reason(unrelated, "NQ SEP26") is None
 
 
-def test_fanout_fails_closed_before_normal_entry_dispatch_and_rearm():
+def test_fanout_topology_does_not_gate_entry_or_rearm():
     executor = _executor()
     strategy = _strategy(followers=("APEX-A", "APEX-B"))
     allowed, reason = executor._copy_episode_entry_permitted(strategy, "NQ SEP26")
-    assert not allowed and reason == "copy_episode_topology_not_one_to_one: fanout=2"
+    assert allowed and reason is None
     assert not executor.rearm_copy_episode_route(
         strategy, follower_account="APEX-A", canonical_contract="NQ SEP26",
         verified_by="ops", verification_evidence="ticket", observation_complete=True,
@@ -232,7 +311,7 @@ def test_canonical_contract_resolver_precedence_and_entry_halt_match():
     assert executor._copy_episode_canonical_contract(strategy) == "NQ SEP26"
     assert executor._copy_episode_entry_block_reason(
         strategy, executor._copy_episode_canonical_contract(strategy),
-    ) == "copy_episode_route_halted"
+    ) is None
     assert StrategyExecutor._copy_episode_canonical_contract(SimpleNamespace(
         canonical_contract="", live_instrument_id="NQ 09-26", instrument_id="NQ",
     )) == "NQ 09-26"
@@ -528,10 +607,10 @@ def test_failed_armed_halt_write_blocks_only_its_exact_route_after_hydration():
     executor._copy_episode_tracker = tracker
     executor._hydrate_copy_episode_halts = MagicMock(return_value=True)
 
-    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_halt_persistence_unavailable"
+    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") is None
     unrelated = _strategy(source="SimCT-Apex-2")
     assert executor._copy_episode_entry_block_reason(unrelated, "NQ SEP26") is None
-    assert executor._hydrate_copy_episode_halts.call_args.kwargs == {"force": True}
+    executor._hydrate_copy_episode_halts.assert_not_called()
 
 
 def test_failed_terminal_episode_write_blocks_only_its_exact_route_after_hydration():
@@ -547,9 +626,9 @@ def test_failed_terminal_episode_write_blocks_only_its_exact_route_after_hydrati
     executor._copy_episode_tracker = tracker
     executor._hydrate_copy_episode_halts = MagicMock(return_value=True)
 
-    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_halt_persistence_unavailable"
+    assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") is None
     assert executor._copy_episode_entry_block_reason(_strategy(source="SimCT-Apex-2"), "NQ SEP26") is None
-    assert executor._hydrate_copy_episode_halts.call_args.kwargs == {"force": True}
+    executor._hydrate_copy_episode_halts.assert_not_called()
 
 
 
@@ -564,8 +643,8 @@ def test_failed_halt_write_blocks_all_routes_when_strict_durable_reload_is_unava
 
     assert executor._copy_episode_entry_block_reason(
         _strategy(source="SimCT-Apex-2"), "NQ SEP26",
-    ) == "copy_episode_halt_state_unavailable"
-    executor._hydrate_copy_episode_halts.assert_called_once_with()
+    ) is None
+    executor._hydrate_copy_episode_halts.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -635,6 +714,8 @@ async def test_missed_roundtrip_notifier_escapes_html_controlled_identifiers():
     assert "Follower&gt;&amp;" in captured["text"]
     assert "NQ&lt;&amp; SEP26" in captured["text"]
     assert "intent&lt;&amp;" in captured["text"]
+    assert "entries remain enabled" in captured["text"]
+    assert "verified rearm" not in captured["text"]
 
 
 @pytest.mark.asyncio
@@ -691,12 +772,12 @@ async def test_missed_roundtrip_notifier_records_audited_drop_without_arity_erro
     assert record_fire.call_args.args[:2] == ("follower_missed_roundtrip", route.alert_subject)
 
 
-def test_normal_entry_gate_is_between_existing_recovery_and_live_entry_checks_only():
+def test_copy_episode_entry_state_is_not_a_gate():
     source = __import__("inspect").getsource(StrategyExecutor.run)
-    assert source.index("self._failure_recovery_until.get(") < source.index("_copy_episode_entry_block_reason(")
-    assert source.index("_copy_episode_entry_block_reason(") < source.index("self._live_only_entry_block(")
-    assert "self._copy_episode_canonical_contract(strategy)" in source
+    assert "_copy_episode_entry_block_reason(" not in source
     assert "_copy_episode_entry_block_reason(" not in __import__("inspect").getsource(StrategyExecutor._close_position)
+    assert "_live_only_entry_block(" in source
+    assert "_copy_leg_halted.get(strategy.id)" not in source
 
 
 def test_complete_observation_bridge_precedes_existing_divergence_handler():
@@ -824,18 +905,21 @@ async def test_hydration_baseline_receipt_carries_epoch_and_actual_halted_routes
         await _drain_audit(audit)
 
     assert all(row["process_epoch"] == audit.epoch for row in writes)
-    # Each active restored route is independently bounded. `enabled` means the
-    # observed restored binding state; it does not invent current policy truth.
+    # Persist only supported policy keys; historical evidence is in after_state.
+    snapshots = [json.loads(row["policy_snapshot"]) for row in writes]
+    after_states = [json.loads(row["after_state"]) for row in writes]
+    assert all(snapshot["halt_enabled"] is False for snapshot in snapshots)
+    assert all(state["halted"] is True for state in after_states)
     assert sorted(
-        [json.loads(row["policy_snapshot"])["bindings"] for row in writes],
+        [snapshot["bindings"] for snapshot in snapshots],
         key=lambda bindings: bindings[0]["canonical_contract"],
     ) == [
-        [{"canonical_contract": "ES SEP26", "enabled": True, "follower_account": "FOLLOWER-B", "source_account": "SimCT-Apex-2"}],
-        [{"canonical_contract": "NQ SEP26", "enabled": True, "follower_account": "FOLLOWER-A", "source_account": "SimCT-Apex-1"}],
+        [{"canonical_contract": "ES SEP26", "enabled": False, "follower_account": "FOLLOWER-B", "source_account": "SimCT-Apex-2"}],
+        [{"canonical_contract": "NQ SEP26", "enabled": False, "follower_account": "FOLLOWER-A", "source_account": "SimCT-Apex-1"}],
     ]
 
 
-def test_hydration_failure_preserves_existing_halt_and_fails_closed():
+def test_hydration_failure_preserves_history_and_does_not_fail_closed_entry():
     executor, strategy = _executor(), _strategy()
     key = CopyRouteKey(strategy.broker_account_name, strategy.follower_accounts[0], "NQ SEP26")
     executor._copy_episode_tracker.restore_halts({key})
@@ -844,7 +928,7 @@ def test_hydration_failure_preserves_existing_halt_and_fails_closed():
 
     with patch.object(module, "load_active_copy_route_halts", side_effect=RuntimeError("DB unavailable")):
         assert not executor._hydrate_copy_episode_halts()
-        assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") == "copy_episode_halt_state_unavailable"
+        assert executor._copy_episode_entry_block_reason(strategy, "NQ SEP26") is None
 
     assert executor._copy_episode_tracker.is_halted(key)
 
@@ -870,8 +954,8 @@ async def test_containment_callback_exception_cannot_change_halt_or_entry_decisi
             complete=True,
         )
 
-    assert executor._copy_episode_tracker.is_halted(route)
-    assert executor._copy_episode_entry_block_reason(strategy, route.canonical_contract) == "copy_episode_route_halted"
+    assert not executor._copy_episode_tracker.is_halted(route)
+    assert executor._copy_episode_entry_block_reason(strategy, route.canonical_contract) is None
 
 
 @pytest.mark.asyncio

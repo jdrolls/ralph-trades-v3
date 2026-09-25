@@ -28,46 +28,26 @@ sim master fills normally, and the follower's `nt_account_snapshots` keep arrivi
 If the follower side is *empty* rather than *different*, stop reading this doc and check the NT
 Copier's per-account instrument list first (gotcha #103).
 
-## Escalation: the copy-leg halt (issue #1432)
+## Entry behavior (issue #2023)
 
-The executor arms a strategy-level copy-leg halt after **N consecutive fired
-follower-divergence alerts** on the same `(strategy, follower)` pair with no
-intervening resolve. Fired matters: each alert is behind the 30-minute dedup
-window, so the default of `3` means roughly 90 minutes of continuously
-unresolved divergence rather than three poll ticks.
+Follower divergence remains observable through episode evidence, warnings, alerts,
+position reconciliation, and the existing guarded emergency-flatten path. It does
+not autonomously disable an activated strategy. Historical legacy and exact-route
+halt records are incident evidence only: hydration, reload, pending episodes, and
+read/write failures never gate a new source entry. Normal strategy,
+graduation/payout, daily-loss, explicit-disable, and broker position controls
+continue to govern entries and positions.
 
-While armed, the halt blocks **NEW entries on the source seat only**. Exits,
-reconciliation, orphan remediation, session flattening, and every flatten path
-remain unaffected; the halt never flattens a position. Set
-`RALPH_FOLLOWER_DIVERGENCE_HALT_STREAK=0` to disable it and restore alert-only
-behavior.
+For historical diagnosis, old executor journals may contain
+`copy_leg_halt_activated` and `copy_leg_halt_cleared`; new divergence does not
+emit halt transitions. Existing `nt_rejection_events.event_type='follower_divergence_halt'`
+rows are historical evidence, not current permission state.
 
-An equal broker-net comparison is a resolve only when it is informative: a
-clean read with a non-zero sim-master net and no divergent followers proves that
-the live copy leg replicated an open position. A clean all-flat comparison is
-non-informative; it proves neither leg can currently be observed, not that the
-mirror is alive. On 2026-08-06, strategy 803's flat gaps reset the old counter
-after each alert, requiring 7 alerts over 173 minutes to arm instead of about 3
-alerts / 90 minutes; its halt then cleared after 25 minutes on a flat read.
-
-The retained streak expires after
-`RALPH_FOLLOWER_DIVERGENCE_STREAK_TTL_MINUTES` (default `180`; `0` disables
-expiry). An armed halt clears immediately on an informative resolve. The
-`RALPH_FOLLOWER_DIVERGENCE_HALT_CLEAR_MINUTES` default is `0`, so an all-flat
-read cannot release it without positive copy-leg proof (apart from
-strategy/follower removal or executor restart). A non-zero override restores the
-legacy timed release after that many quiet minutes; those releases record
-`reason='divergence_quiet_dwell'`, while positively proven resolves retain
-`reason='divergence_resolved'`.
-
-For diagnosis, grep the executor journal for `copy_leg_halt_activated` and
-`copy_leg_halt_cleared`; the durable audit rows use
-`nt_rejection_events.event_type='follower_divergence_halt'`. The reference case
-is 2026-08-04: disconnected Bulenox follower `BX-M103090070163` generated 10
-unresolved alerts from 09:49 through 14:35 MT, leaving roughly five hours of
-unmirrored source trading. Cause D above — an instrument omitted from the Apex
-Copier's per-follower list — creates the same never-resolving follower-empty
-signature and is the other failure this halt catches.
+Historical examples remain useful for diagnosis: strategy 803's flat gaps on
+2026-08-06 reset its old counter between alerts, and the disconnected Bulenox
+follower `BX-M103090070163` generated 10 unresolved alerts on 2026-08-04 from
+09:49 through 14:35 MT. Those dates describe the former behavior; no new halt
+marker is emitted under the current policy.
 
 ## Why CRITICAL — Follower Has No Stop is misleading
 
