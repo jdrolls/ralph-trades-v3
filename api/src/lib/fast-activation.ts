@@ -3,7 +3,7 @@ import type { SQL } from '../db';
 import { canonicalRequestDigest, classifyIdempotency, type FastActivationRequest, type IdempotencyClassification } from './fast-activation-contract';
 import { verifyServerCopierRoute, type CopierCoverage } from './copier-coverage';
 import { classifyDirectGates } from './operator-activation-policy';
-import { deriveConservativeSeatLimits, getProfitTargetAmount, type SeatFollower } from './firm-rules';
+import { getProfitTargetAmount, type SeatFollower } from './firm-rules';
 import { validateContractSize } from './live-strategy-config';
 
 export type ActivationOutcome = 'loaded' | 'waiting_for_executor' | 'ack_timeout' | 'blocked' | 'conflict' | 'invalid';
@@ -41,10 +41,6 @@ function bool(value: unknown): boolean { return value === true; }
 function positive(value: unknown): number | null { const n = Number(value); return Number.isSafeInteger(n) && n > 0 ? n : null; }
 function gateCodes(value: unknown): string[] { return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []; }
 function statusEligible(status: unknown): boolean { return ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received'].includes(String(status)); }
-function positiveFinite(value: unknown): number | null {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : null;
-}
 function textOrNull(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
 }
@@ -61,14 +57,30 @@ function eventIdentity(row: Row | null): { actor: string; payload?: unknown } | 
 }
 
 export type RiskLimitResolution =
-  | { ok: true; dailyLossLimit: number; maxDrawdown: number; source: 'derived' | 'internal_breaker' | 'mixed' }
-  | { ok: false; code: 'apex_trail_type_required' | 'daily_loss_limit_internal_breaker_required' | 'max_drawdown_internal_breaker_required'; detail: string };
+  | {
+    ok: true;
+    dailyLossLimit: number | null;
+    maxDrawdown: number | null;
+    source: 'requested' | 'existing' | 'absent';
+  }
+  | {
+    ok: false;
+    code: 'apex_trail_type_required';
+    detail: string;
+  };
+
+function finiteOrNull(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
 
 /**
- * Resolves a target master's final breakers from every nonterminal follower.
- * A modeled limit is a ceiling, never a suggestion: callers and already
- * persisted internal breakers can only tighten it. Missing firm modeling is
- * never replaced by a made-up value and needs an explicit positive breaker.
+ * Selects only explicitly configured limits. Firm-model outputs are telemetry,
+ * not activation authority: they must never resize or tighten a strategy. A
+ * requested positive DLL wins unchanged; otherwise the persisted literal is
+ * retained (including 0), and absence is stored as NULL. MDD is likewise
+ * preserved/optional rather than inferred.
  */
 export function resolveFastActivationRiskLimits(args: {
   followers: SeatFollower[];
@@ -77,54 +89,24 @@ export function resolveFastActivationRiskLimits(args: {
   existingDailyLossLimit?: unknown;
   existingMaxDrawdown?: unknown;
 }): RiskLimitResolution {
-  if (args.followers.some((f) => f.firm?.trim().toLowerCase() === 'apex' && !['eod', 'intraday'].includes(f.apexTrailType ?? ''))) {
-    return { ok: false, code: 'apex_trail_type_required', detail: 'every Apex follower needs an explicit eod or intraday trail type before activation' };
+  // Apex trail type remains structural account metadata. It is unrelated to
+  // whether a model-derived limit should veto this activation.
+  if (args.followers.some((follower) => follower.firm?.trim().toLowerCase() === 'apex'
+      && !['eod', 'intraday'].includes(follower.apexTrailType?.trim().toLowerCase() ?? ''))) {
+    return {
+      ok: false,
+      code: 'apex_trail_type_required',
+      detail: 'every Apex follower needs an explicit eod or intraday trail type before activation',
+    };
   }
-  const derived = deriveConservativeSeatLimits(args.followers);
-  const minPositive = (...values: Array<number | null | undefined>): number | null => {
-    const positives = values.filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
-    return positives.length ? Math.min(...positives) : null;
+  const requested = args.requestedDailyLossLimit !== undefined || args.requestedMaxDrawdown !== undefined;
+  const existing = args.existingDailyLossLimit !== undefined || args.existingMaxDrawdown !== undefined;
+  return {
+    ok: true,
+    dailyLossLimit: args.requestedDailyLossLimit ?? finiteOrNull(args.existingDailyLossLimit),
+    maxDrawdown: args.requestedMaxDrawdown ?? finiteOrNull(args.existingMaxDrawdown),
+    source: requested ? 'requested' : existing ? 'existing' : 'absent',
   };
-  const existingDaily = positiveFinite(args.existingDailyLossLimit);
-  const existingMax = positiveFinite(args.existingMaxDrawdown);
-  const internalDaily = minPositive(args.requestedDailyLossLimit, existingDaily);
-  // A null derivation means the firm's Python model does not define a daily
-  // breaker. Another follower's modeled number cannot silently stand in for it.
-  if (derived.perFollower.some((follower) => follower.dailyLossLimit === null) && internalDaily === null) {
-    return {
-      ok: false,
-      code: 'daily_loss_limit_internal_breaker_required',
-      detail: 'at least one follower has no modeled daily loss limit; supply or retain a positive internal daily_loss_limit',
-    };
-  }
-  const dailyLossLimit = minPositive(derived.dailyLossLimit, internalDaily);
-  if (dailyLossLimit === null) {
-    return {
-      ok: false,
-      code: 'daily_loss_limit_internal_breaker_required',
-      detail: 'no positive daily_loss_limit is available for this real seat',
-    };
-  }
-  const internalMax = minPositive(args.requestedMaxDrawdown, existingMax);
-  if (derived.anyMaxDrawdownNull && internalMax === null) {
-    return {
-      ok: false,
-      code: 'max_drawdown_internal_breaker_required',
-      detail: 'at least one follower has no modeled max drawdown; supply or retain a positive internal max_drawdown',
-    };
-  }
-  const maxDrawdown = minPositive(derived.maxDrawdown, internalMax);
-  if (maxDrawdown === null) {
-    return {
-      ok: false,
-      code: 'max_drawdown_internal_breaker_required',
-      detail: 'no positive max_drawdown is available for this real seat',
-    };
-  }
-  const usedDerived = derived.dailyLossLimit !== null || derived.maxDrawdown !== null;
-  const usedInternal = args.requestedDailyLossLimit !== undefined || args.requestedMaxDrawdown !== undefined
-    || existingDaily !== null || existingMax !== null;
-  return { ok: true, dailyLossLimit, maxDrawdown, source: usedDerived && usedInternal ? 'mixed' : usedDerived ? 'derived' : 'internal_breaker' };
 }
 
 export function directForbiddenGates(gates: string[], taxonomy: Row[]): string[] {
@@ -324,6 +306,8 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
 
       let assignment = first(await db`SELECT * FROM live_strategies WHERE winner_id=${request.winner_id} AND sim_account_id=${request.sim_account_id} FOR UPDATE`);
       if (assignment?.is_enabled === true) throw new ActivationError('conflict', 'assignment_enabled_conflict', 'matching assignment is already enabled; it was not replaced');
+      // Do not derive risk limits from these rows. They are read solely to
+      // retain the independent Apex trail-type structural validation.
       const followerRows = rows(await db`SELECT lower(firm) AS firm, account_size, apex_trail_type
         FROM prop_farm_accounts
         WHERE sim_account_id=${request.sim_account_id}
@@ -332,7 +316,7 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
       const risk = resolveFastActivationRiskLimits({
         followers: followerRows.map((follower) => ({
           firm: typeof follower.firm === 'string' ? follower.firm : null,
-          accountSize: positiveFinite(follower.account_size),
+          accountSize: finiteOrNull(follower.account_size),
           apexTrailType: typeof follower.apex_trail_type === 'string' ? follower.apex_trail_type : null,
         })),
         requestedDailyLossLimit: request.config.daily_loss_limit,
@@ -359,17 +343,11 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
           live_strategy_configuration_snapshot(ls.id) AS snapshot,
           live_strategy_configuration_fingerprint(ls.id) AS fingerprint,
           EXISTS (SELECT 1 FROM live_strategies x JOIN winners wx ON wx.id=x.winner_id WHERE x.sim_account_id=ls.sim_account_id AND x.is_enabled=TRUE AND x.id<>ls.id AND wx.instrument_id=w.instrument_id) AS slot_collision,
-          EXISTS (SELECT 1 FROM live_positions p WHERE p.live_strategy_id=ls.id AND p.closed_at IS NULL) OR EXISTS (SELECT 1 FROM live_orders o WHERE o.live_strategy_id=ls.id AND o.status IN ('Sent','Pending','PartiallyFilled','Unknown','Uncertain')) AS exposure,
-          (SELECT min_sl_ticks FROM instrument_sl_floor WHERE instrument_id=w.instrument_id) AS min_sl_ticks,
-          CASE WHEN jsonb_typeof(w.parameters->'sl_ticks')='number' THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks
+          EXISTS (SELECT 1 FROM live_positions p WHERE p.live_strategy_id=ls.id AND p.closed_at IS NULL) OR EXISTS (SELECT 1 FROM live_orders o WHERE o.live_strategy_id=ls.id AND o.status IN ('Sent','Pending','PartiallyFilled','Unknown','Uncertain')) AS exposure
         FROM live_strategies ls JOIN winners w ON w.id=ls.winner_id WHERE ls.id=${assignmentId} FOR UPDATE
       `);
       if (!safety || bool(safety.slot_collision)) throw new ActivationError('conflict', 'slot_collision', 'another enabled assignment owns this master/instrument slot');
       if (bool(safety.exposure)) throw new ActivationError('blocked', 'open_exposure', 'assignment has open exposure');
-      if (statusEligible(pfa.status) && (positiveFinite(assignment.daily_loss_limit) === null || positiveFinite(assignment.max_drawdown) === null)) {
-        throw new ActivationError('blocked', 'risk_limits_blocked', 'real prop-farm seats require positive persisted daily_loss_limit and max_drawdown');
-      }
-      if (safety.min_sl_ticks == null || safety.sl_ticks == null || Number(safety.sl_ticks) < Number(safety.min_sl_ticks)) throw new ActivationError('blocked', 'stop_floor_blocked', 'stop-loss floor is missing or below the instrument floor');
       const fingerprint = String(safety.fingerprint ?? '');
       if (!/^sha256:[0-9a-f]{64}$/.test(fingerprint)) throw new ActivationError('blocked', 'fingerprint_missing', 'configuration fingerprint is unavailable');
       const gates = gateCodes(safety.gate_codes).filter((gate) => !['assignment_disabled', 'role_not_live'].includes(gate));

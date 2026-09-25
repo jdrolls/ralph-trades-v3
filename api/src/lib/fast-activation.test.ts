@@ -7,33 +7,42 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(directForbiddenGates(['stop_floor', 'unknown'], [{ gate_code: 'stop_floor', gate_class: 'operational', operator_direct_allowed: false }])).toEqual(['stop_floor', 'unknown']);
   });
 
-  test('persists the tightest modeled follower limit and permits only tighter internal breakers', () => {
-    const followers = [
-      { firm: 'apex', accountSize: 100000, apexTrailType: 'eod' },
-      { firm: 'apex', accountSize: 50000, apexTrailType: 'eod' },
-    ];
-    expect(resolveFastActivationRiskLimits({ followers, requestedDailyLossLimit: 1500, requestedMaxDrawdown: 5000 })).toEqual({
-      ok: true, dailyLossLimit: 1000, maxDrawdown: 2000, source: 'mixed',
-    });
-    expect(resolveFastActivationRiskLimits({ followers, requestedDailyLossLimit: 500, requestedMaxDrawdown: 1500 })).toEqual({
-      ok: true, dailyLossLimit: 500, maxDrawdown: 1500, source: 'mixed',
-    });
-  });
-
-  test('requires an internal daily breaker when a follower has no modeled daily limit', () => {
-    const followers = [{ firm: 'tradeify', accountSize: 50000, apexTrailType: null }];
-    expect(resolveFastActivationRiskLimits({ followers, requestedMaxDrawdown: 2000 })).toEqual({
-      ok: false,
-      code: 'daily_loss_limit_internal_breaker_required',
-      detail: 'at least one follower has no modeled daily loss limit; supply or retain a positive internal daily_loss_limit',
-    });
-    expect(resolveFastActivationRiskLimits({ followers, requestedDailyLossLimit: 400, requestedMaxDrawdown: 3000 })).toEqual({
-      ok: true, dailyLossLimit: 400, maxDrawdown: 2000, source: 'mixed',
+  test('reproduces the old missing-DLL hard-refusal input, then permits the configured no-limit policy', () => {
+    // Before #2022 this Tradeify follower with no requested/existing DLL
+    // returned daily_loss_limit_internal_breaker_required. It must now be an
+    // explicit absent limit, not a modeled or discretionary replacement.
+    expect(resolveFastActivationRiskLimits({
+      followers: [{ firm: 'tradeify', accountSize: 50000, apexTrailType: null }],
+      requestedMaxDrawdown: 2000,
+    })).toEqual({
+      ok: true, dailyLossLimit: null, maxDrawdown: 2000, source: 'requested',
     });
   });
 
-  test('unknown Apex trail type fails closed even with explicit breakers', () => {
-    expect(resolveFastActivationRiskLimits({ followers: [{ firm: 'apex', accountSize: 50000, apexTrailType: null }], requestedDailyLossLimit: 5000, requestedMaxDrawdown: 5000 })).toMatchObject({ ok: false, code: 'apex_trail_type_required' });
+  test('preserves requested configured limits without tightening them to firm models', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [{ firm: 'apex', accountSize: 50000, apexTrailType: 'eod' }],
+      requestedDailyLossLimit: 1500,
+      requestedMaxDrawdown: 5000,
+    })).toEqual({
+      ok: true, dailyLossLimit: 1500, maxDrawdown: 5000, source: 'requested',
+    });
+  });
+
+  test('preserves existing literal 0 and leaves absent MDD null', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      existingDailyLossLimit: 0,
+      existingMaxDrawdown: null,
+    })).toEqual({
+      ok: true, dailyLossLimit: 0, maxDrawdown: null, source: 'existing',
+    });
+  });
+
+  test('retains Apex trail-type metadata validation without deriving its limits', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [{ firm: 'apex', accountSize: 50000, apexTrailType: null }],
+    })).toMatchObject({ ok: false, code: 'apex_trail_type_required' });
   });
 
   test('does not call an enabled assignment loaded without an exact executor receipt', () => {

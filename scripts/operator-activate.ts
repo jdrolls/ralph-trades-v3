@@ -626,15 +626,23 @@ async function activateOperatorLegacy(options: OperatorOptions, db: DbClient): P
       const currentGates = asArray(refreshed.gate_codes).filter((gate) => !['role_not_live', 'assignment_disabled'].includes(gate));
       result.warnings.push(...evidenceStatusWarnings(refreshed.edge_status, refreshed.execution_status));
       const realSeat = ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received'].includes(String(follower.status));
-      if (realSeat && (refreshed.daily_loss_limit == null || Number(refreshed.daily_loss_limit) <= 0)) result.operationalState.push('risk_limit:daily_loss_limit_non_positive');
-      if (realSeat && (refreshed.max_drawdown == null || Number(refreshed.max_drawdown) <= 0)) result.operationalState.push('risk_limit:max_drawdown_non_positive');
+      if (realSeat && (refreshed.daily_loss_limit == null || Number(refreshed.daily_loss_limit) <= 0)) {
+        result.warnings.push('configured_daily_loss_limit_absent:no_internal_daily_limit_enforcement');
+      }
+      if (realSeat && (refreshed.max_drawdown == null || Number(refreshed.max_drawdown) <= 0)) {
+        result.warnings.push('max_drawdown_absent:not_an_activation_blocker');
+      }
       if (await tableExists(tx, 'instrument_sl_floor')) {
         const floor = await queryOne(tx, `SELECT min_sl_ticks FROM instrument_sl_floor WHERE instrument_id=$1`, [instrument]);
         const params = typeof winner.parameters === 'object' && winner.parameters ? winner.parameters : {};
         const slTicks = safeNumber(params.sl_ticks ?? params.stop_loss_ticks);
         const minTicks = safeNumber(floor?.min_sl_ticks);
-        if (minTicks == null || slTicks == null || slTicks < minTicks) result.operationalState.push('stop_floor:missing_or_below_instrument_floor');
-      } else result.operationalState.push('stop_floor:floor_table_unavailable');
+        if (minTicks == null || slTicks == null || slTicks < minTicks) {
+          result.warnings.push('stop_floor_proxy:missing_or_below_instrument_floor;broker_rejection_risk');
+        }
+      } else {
+        result.warnings.push('stop_floor_proxy:floor_table_unavailable;broker_rejection_risk');
+      }
       const contract = String(verifiedRoute.resolved_contract);
       result.route.instrument = contract;
 

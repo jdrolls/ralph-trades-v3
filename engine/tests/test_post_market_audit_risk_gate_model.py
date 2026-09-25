@@ -67,20 +67,138 @@ class _RiskEvidenceDb:
 
 
 # ── #1195 persisted cross-day max-drawdown evidence ─────────────────────────
-def test_persisted_prior_day_breach_filters_next_day_entries():
+def test_persisted_prior_day_breach_is_forensic_not_a_current_day_veto():
     db = _RiskEvidenceDb([(278, datetime(2026, 6, 21, 13, 47, 27))])
-    log = {
-        "emergency_disabled_strategy_ids": set(),
-        "risk_gate_cutoff_ts_by_strategy": {},
-    }
+    log = {"risk_gate_cutoff_ts_by_strategy": {}}
 
     added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 278, log)
+    category, explanation = M.classify_divergence(
+        (278, "mr", "ES.v.0"), [], [], [], 1, log
+    )
+    category, _ = M._apply_historical_policy_veto_context(
+        category,
+        explanation,
+        log["deprecated_policy_blocks_by_strategy"].get(278, {}),
+        live_count=0,
+    )
 
     assert added == 1
-    assert log["emergency_disabled_strategy_ids"] == {278}
-    assert out == []
-    assert "emergency_disable" in note
+    assert log["historical_max_drawdown_strategy_ids"] == {278}
+    assert log["deprecated_policy_block_timestamps_by_strategy"][278] == [
+        datetime(2026, 6, 21, 13, 47, 27)
+    ]
+    assert log["deprecated_policy_blocks_by_strategy"].get(278, {}) == {}
+    assert category == "A_MATCH"  # quiet prior-day carry-forward remains quiet
+    assert out is ENTRIES and note is None
+
+
+def test_persisted_prior_day_breach_preserves_configured_dll_risk_gate():
+    db = _RiskEvidenceDb([(278, datetime(2026, 6, 21, 13, 47, 27))])
+    log = {
+        "daily_loss_limit_strategy_ids": {278},
+        "risk_gate_cutoff_ts_by_strategy": {278: _dt("14:30")},
+    }
+
+    M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+    category, detail = M.classify_strategy_log_based(
+        278, "mr", "ES.v.0", [], [], log
+    )
+
+    assert category == "D_RISK_GATE"
+    assert "daily_loss_limit hit" in detail
+    assert "HISTORICAL POLICY VETO" not in detail
+
+
+def test_persisted_only_same_day_breaker_adds_one_marker_but_never_filters_bt():
+    # 05:59:59 UTC on June 23 is 23:59:59 MDT on the June 22 MT audit day.
+    db = _RiskEvidenceDb([(278, datetime(2026, 6, 23, 5, 59, 59))])
+    log = {"risk_gate_cutoff_ts_by_strategy": {}}
+
+    M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+    out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 278, log)
+    category, detail = M._apply_historical_policy_veto_context(
+        "A_MATCH",
+        "No trades in BT or live (ok)",
+        log["deprecated_policy_blocks_by_strategy"][278],
+        live_count=0,
+    )
+
+    assert log["deprecated_policy_blocks_by_strategy"][278] == {
+        "max_drawdown_circuit_breaker": 1
+    }
+    assert out is ENTRIES and note is None
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "markers=1, not trades or submissions" in detail
+
+
+def test_same_day_journal_and_persisted_breaker_remain_one_marker():
+    sid = 278
+    journal_timestamp = datetime(2026, 6, 22, 14, 0, 0)
+    db = _RiskEvidenceDb([(sid, journal_timestamp)])
+    log = {
+        "deprecated_policy_blocks_by_strategy": {
+            sid: {"max_drawdown_circuit_breaker": 1},
+        },
+        "deprecated_policy_block_timestamps_by_strategy": {sid: [journal_timestamp]},
+        "journal_deprecated_policy_block_timestamps_by_strategy_reason": {
+            sid: {"max_drawdown_circuit_breaker": [journal_timestamp]},
+        },
+    }
+
+    M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+
+    # The persisted row is retained as timestamp evidence, but it cannot add a
+    # second marker for the same strategy/reason already seen in the journal.
+    assert log["deprecated_policy_blocks_by_strategy"][sid] == {
+        "max_drawdown_circuit_breaker": 1,
+    }
+    assert log["deprecated_policy_block_timestamps_by_strategy"][sid] == [
+        journal_timestamp,
+        journal_timestamp,
+    ]
+
+
+def test_persisted_breaker_does_not_collapse_journal_marker_multiplicity():
+    sid = 278
+    journal_timestamps = [
+        datetime(2026, 6, 22, 14, 0, 0),
+        datetime(2026, 6, 22, 14, 5, 0),
+    ]
+    db = _RiskEvidenceDb([(sid, journal_timestamps[0])])
+    log = {
+        "deprecated_policy_blocks_by_strategy": {
+            sid: {"max_drawdown_circuit_breaker": 2},
+        },
+        "deprecated_policy_block_timestamps_by_strategy": {sid: journal_timestamps.copy()},
+        "journal_deprecated_policy_block_timestamps_by_strategy_reason": {
+            sid: {"max_drawdown_circuit_breaker": journal_timestamps.copy()},
+        },
+    }
+
+    M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+
+    assert log["deprecated_policy_blocks_by_strategy"][sid] == {
+        "max_drawdown_circuit_breaker": 2,
+    }
+
+
+def test_audit_day_persisted_breaker_does_not_override_configured_dll_risk_gate():
+    db = _RiskEvidenceDb([(278, datetime(2026, 6, 22, 14, 0, 0))])
+    log = {
+        "daily_loss_limit_strategy_ids": {278},
+        "risk_gate_cutoff_ts_by_strategy": {278: _dt("14:30")},
+    }
+
+    M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+    category, detail = M.classify_strategy_log_based(
+        278, "mr", "ES.v.0", [], [], log
+    )
+
+    assert category == "D_RISK_GATE"
+    assert "daily_loss_limit hit" in detail
+    assert "[HISTORICAL POLICY VETO]" in detail
+    assert "markers=1, not trades or submissions" in detail
 
 
 def test_persisted_query_requires_current_breach_and_excludes_future_events():
@@ -101,6 +219,7 @@ def test_persisted_query_requires_current_breach_and_excludes_future_events():
     assert "COALESCE(ls.total_pnl, 0) + COALESCE(ls.historical_pnl, 0)" in db.statement
     assert "<= -ls.max_drawdown" in db.statement
     assert "be.occurred_at <= :audit_end" in db.statement
+    assert "'max_drawdown_hit_disabling_real'" in db.statement
     assert db.params["audit_end"].date() == date(2026, 6, 23)
 
 
@@ -113,9 +232,13 @@ def test_persisted_evidence_preserves_earlier_live_log_cutoff():
     }
 
     added = M.hydrate_persisted_max_drawdown_evidence(db, date(2026, 6, 22), log)
+    out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 278, log)
 
-    assert added == 0
+    # The historical distinct maxDD ID is retained for forensics, but must not
+    # move the earlier permissible cutoff or suppress the counterfactual.
+    assert added == 1
     assert log["risk_gate_cutoff_ts_by_strategy"][278] == earlier
+    assert out is ENTRIES and note is None
 
 
 def test_latch_run_start_survives_duplicate_restart_breaker_event():
@@ -123,7 +246,7 @@ def test_latch_run_start_survives_duplicate_restart_breaker_event():
     # advance the cutoff beyond an earlier same-session BT entry.
     db = _RiskEvidenceDb([(278, datetime(2026, 7, 21, 13, 47, 27))])
     log = {
-        "emergency_disabled_strategy_ids": {278},
+        "historical_max_drawdown_strategy_ids": {278},
         "risk_gate_cutoff_ts_by_strategy": {278: datetime(2026, 7, 23, 13, 31, 11)},
     }
     entries = [
@@ -137,9 +260,9 @@ def test_latch_run_start_survives_duplicate_restart_breaker_event():
     assert "MIN(be.occurred_at)" in db.statement
     assert "be.occurred_at > (le.last_entry_at AT TIME ZONE 'UTC')" in db.statement
     assert "occurred_at DESC" not in db.statement
-    assert log["risk_gate_cutoff_ts_by_strategy"][278] == datetime(2026, 7, 21, 13, 47, 27)
-    assert out == []
-    assert "emergency_disable" in note
+    # A historic breaker may be retained, but it cannot suppress this replay.
+    assert log["risk_gate_cutoff_ts_by_strategy"][278] == datetime(2026, 7, 23, 13, 31, 11)
+    assert out is entries and note is None
 
 
 def test_breaker_event_before_a_later_live_entry_is_not_hydrated():
@@ -232,30 +355,27 @@ def test_daily_loss_limit_in_set_but_no_timestamp_does_not_suppress():
 
 
 # ── emergency_disable ────────────────────────────────────────────────────────
-def test_emergency_disable_with_timestamp_suppresses_after():
+def test_explicit_operator_disable_with_timestamp_suppresses_after():
     log = {
-        "emergency_disabled_strategy_ids": {5},
-        "daily_loss_limit_strategy_ids": set(),
+        "operator_disabled_strategy_ids": {5},
         "risk_gate_cutoff_ts_by_strategy": {5: _dt("14:30")},
-        "risk_gate_softblock_span_by_strategy": {},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
     assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00"]
-    assert "emergency_disable" in note
+    assert "operator_disable" in note
 
 
-def test_emergency_disable_without_timestamp_drops_all_session_wide():
+def test_explicit_operator_disable_without_timestamp_drops_all_session_wide():
     log = {
-        "emergency_disabled_strategy_ids": {5},
-        "risk_gate_cutoff_ts_by_strategy": {},  # disabled, no parseable ts
-        "risk_gate_softblock_span_by_strategy": {},
+        "operator_disabled_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy": {},  # positively logged disable, no timestamp
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
     assert out == [] and "session-wide" in note
 
 
 # ── soft-block span (#581) ───────────────────────────────────────────────────
-def test_softblock_span_suppresses_from_first_marker():
+def test_deprecated_softblock_span_never_suppresses_counterfactual_entries():
     log = {
         "emergency_disabled_strategy_ids": set(),
         "daily_loss_limit_strategy_ids": set(),
@@ -263,11 +383,11 @@ def test_softblock_span_suppresses_from_first_marker():
         "risk_gate_softblock_span_by_strategy": {5: [_dt("15:00"), _dt("16:00")]},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
-    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00", "15:00:00"]
-    assert "soft-block" in note
+    # maxDD unloaded-balance markers remain forensic telemetry, not a veto.
+    assert out is ENTRIES and note is None
 
 
-def test_softblock_is_bounded_post_span_entry_is_kept_not_masked():
+def test_deprecated_softblock_span_cannot_explain_any_missing_entry():
     # A #581 soft-block is a BOUNDED window [first_ts, last_ts]. Live resumes trading AFTER
     # last_ts, so a missed BT signal past the span END must be KEPT (not suppressed) — else
     # it would collapse into a false A_MATCH (Forge re-verify CRITICAL).
@@ -278,9 +398,7 @@ def test_softblock_is_bounded_post_span_entry_is_kept_not_masked():
         "risk_gate_softblock_span_by_strategy": {5: [_dt("14:30"), _dt("15:00")]},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
-    # window (14:30, 15:00]: only 15:00 suppressed. 14:00/14:30 before; 15:30/16:00 AFTER span end -> kept.
-    assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00", "15:30:00", "16:00:00"]
-    assert "in 14:30:00-15:00:00Z" in note
+    assert out is ENTRIES and note is None
 
 
 def test_softblock_post_span_missed_signal_is_not_masked_into_a_match():

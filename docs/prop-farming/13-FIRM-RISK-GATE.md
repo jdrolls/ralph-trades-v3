@@ -1,3 +1,5 @@
+> **Historical / superseded:** This is an unimplemented 2026-05 design record. Issue #2022 supersedes it for activation behavior: its internal firm-floor, freshness, and auto-disable vetoes are diagnostics rather than independent order rejection. Preserve this document's historical reasoning; do not treat it as current implementation or live behavior.
+
 # Firm Risk Gate — Design Doc (REAL MONEY GATE)
 
 > **Related (#599):** non-RTH funded deployment adds per-firm overnight-legality

@@ -3434,9 +3434,9 @@ class StrategyExecutor:
         entries are flat-gated) and ``received_at`` is the DB-side confirmed
         snapshot arrival timestamp used for the NOW − received_at freshness
         computation. Returns ``None`` on a missing account_name, no snapshot row,
-        NULL received_at, no usable balance, or ANY error — the caller treats None
-        as "no fresh broker truth" → BLOCK (fail-closed), so a DB hiccup can never
-        silently open the gate.
+        NULL received_at, no usable balance, or ANY error. The caller preserves
+        that absence as an explicit telemetry observation; it never fabricates a
+        fresh balance or converts this read into entry authority.
 
         A ~5s in-process cache (keyed on account_name) keeps this event-driven per
         entry attempt without a per-tick DB round-trip; the cached value still
@@ -3477,10 +3477,10 @@ class StrategyExecutor:
                 candidates = [v for v in (cash, netliq) if v is not None]
                 if candidates:
                     result = (min(candidates), row.received_at)
-        except Exception as exc:  # noqa: BLE001 — fail-closed: None → caller BLOCKS
+        except Exception as exc:  # noqa: BLE001 — retain unavailable telemetry
             log.warning(
-                "firm_floor_snapshot_read_failed: account=%s err=%s — treating as "
-                "no snapshot (breaker will BLOCK, fail-closed)",
+                "firm_floor_snapshot_telemetry_read_failed: account=%s err=%s — "
+                "snapshot telemetry unavailable; configured entry continues",
                 key, exc,
             )
             result = None
@@ -3495,8 +3495,8 @@ class StrategyExecutor:
 
         Cash-only high-water marks miss unrealized peaks.  The archived snapshot
         view is required because a peak can leave the hot telemetry partition.
-        Missing or degraded evidence blocks the entry caller; it cannot turn
-        into the stale cash-balance fallback.
+        Missing or degraded evidence is reported as a distinct diagnostic; it
+        cannot turn into the stale cash-balance fallback or fake equity.
         """
         if not account_name or account_created_at is None:
             return None
@@ -3529,9 +3529,9 @@ class StrategyExecutor:
                 peak = float(row.peak_equity)
                 if math.isfinite(current) and math.isfinite(peak):
                     result = (current, peak, row.received_at)
-        except Exception as exc:  # noqa: BLE001 — None blocks the caller
+        except Exception as exc:  # noqa: BLE001 — preserve diagnostic distinction
             log.error(
-                "intraday_apex_equity_read_failed: account=%s error=%s — blocking new entries",
+                "intraday_apex_equity_read_failed: account=%s error=%s — telemetry unavailable",
                 key[0], type(exc).__name__,
             )
         return result
@@ -3539,7 +3539,12 @@ class StrategyExecutor:
     def _intraday_apex_entry_state(
         self, strategy: LiveStrategy, now: datetime
     ) -> tuple[Optional[tuple[float, float]], Optional[str]]:
-        """Return verified equity/peak or a reason that blocks new entries."""
+        """Return Apex intraday telemetry or its distinct diagnostic reason.
+
+        This read is observational under the core activation policy.  Callers
+        must report a non-empty reason but must not use it to resize, veto, or
+        flatten a configured source strategy.
+        """
         try:
             equity = self._read_intraday_apex_equity(
                 strategy.real_account_name, strategy.real_account_created_at
@@ -3579,7 +3584,7 @@ class StrategyExecutor:
             high = account_size + 2 * target
             if any(value < low or value > high for value in (current_equity, observed_peak, stored_peak)):
                 log.error(
-                    "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — blocking entries without flatten",
+                    "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — telemetry diagnostic only",
                     strategy.id, current_equity, observed_peak, stored_peak, low, high,
                 )
                 return None, "intraday_apex_equity_implausible"
@@ -3590,94 +3595,56 @@ class StrategyExecutor:
             return None, "intraday_apex_floor_unavailable"
         if current_equity <= peak - trail:
             log.critical(
-                "intraday_apex_floor_breached: strategy_id=%d account=%s equity=%.2f peak=%.2f floor=%.2f — blocking new entry",
+                "intraday_apex_floor_breached: strategy_id=%d account=%s equity=%.2f peak=%.2f floor=%.2f — measured telemetry diagnostic only",
                 strategy.id, strategy.real_account_name,
                 current_equity, peak, peak - trail,
             )
-            return None, "intraday_apex_floor_breached"
+            # This is fresh, plausible measured evidence. Preserve it for the
+            # risk observation path even though the breached floor remains a
+            # diagnostic-only reason under #2022.
+            return (current_equity, peak), "intraday_apex_floor_breached"
         return (current_equity, peak), None
 
-    def _intraday_apex_dispatch_buffer_reason(
-        self, strategy: LiveStrategy, equity: float, peak: float
-    ) -> Optional[str]:
-        """Reapply the existing firm-floor loss cushion at deferred dispatch."""
-        try:
-            worst_case = None
-            try:
-                sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
-                if sl_ticks > 0:
-                    worst_case = (
-                        sl_ticks * strategy.tick_size * strategy.point_value
-                        * strategy.contract_size
-                    )
-            except (TypeError, ValueError, AttributeError):
-                pass  # RiskManager uses its fixed $500 fallback when unsized.
-            return self.risk._firm_floor_snapshot_decision(
-                strategy_id=strategy.id,
-                daily_loss_limit=0,  # Apex intraday eval has no DLL.
-                snapshot_balance=equity,
-                snapshot_stale=False,
-                high_water_mark=peak,
-                firm="apex",
-                account_size=strategy.real_account_size,
-                contract_worst_case_loss=worst_case,
-                real_balance_safety_buffer=2.0,
-            ) or None
-        except Exception as exc:
-            log.error(
-                "intraday_apex_dispatch_buffer_error: strategy_id=%d error=%s — blocking entry",
-                strategy.id, type(exc).__name__,
+    def _report_intraday_apex_telemetry(
+        self, strategy: LiveStrategy, now: datetime, *, source: str
+    ) -> tuple[Optional[tuple[float, float]], Optional[str]]:
+        """Emit and return Apex telemetry without changing entry or exit authority."""
+        state, reason = self._intraday_apex_entry_state(strategy, now)
+        if reason:
+            log.warning(
+                "intraday_apex_telemetry_diagnostic: strategy_id=%d account=%s "
+                "source=%s reason=%s — configured execution continues",
+                strategy.id, strategy.real_account_name, source, reason,
             )
-            return "intraday_apex_dispatch_buffer_unavailable"
+        return state, reason
 
-    async def _flatten_intraday_apex_breaches(self) -> None:
-        """Flatten an open source position when its Apex follower crosses the trail."""
-        for strategy in list(self.strategies):
-            if strategy.current_position == 0 or strategy.id in self._flatten_pending:
+    def _observe_open_intraday_apex_positions(
+        self, now: datetime
+    ) -> dict[int, tuple[Optional[tuple[float, float]], Optional[str]]]:
+        """Sample open Apex intraday positions once per tick, for diagnostics only.
+
+        This deliberately runs before entry gates: configured DLL, capacity, and
+        operator-disable returns in ``RiskManager.can_trade`` must not hide a
+        fresh floor breach or unavailable equity snapshot while a source position
+        remains open.  The returned per-tick values let the entry path reuse the
+        same DB observation instead of increasing its established read cadence.
+        """
+        observations: dict[int, tuple[Optional[tuple[float, float]], Optional[str]]] = {}
+        for strategy in self.strategies:
+            if strategy.current_position == 0 or not _is_apex_intraday_eval(strategy):
                 continue
-            if not _is_apex_intraday_eval(strategy):
-                continue
-            _equity, reason = self._intraday_apex_entry_state(
-                strategy, datetime.utcnow()
-            )
-            # Missing telemetry blocks new entries, but cannot justify a
-            # market order to close an open position. Flatten only a measured
-            # breach; the existing bracket and session sweep remain in force.
-            if reason != "intraday_apex_floor_breached":
-                continue
-            instrument = strategy.live_instrument_id or strategy.instrument_id
-            log.critical(
-                "intraday_apex_open_position_breach: strategy_id=%d account=%s instrument=%s — flattening source",
-                strategy.id, strategy.real_account_name, instrument,
-            )
-            self._flatten_pending.add(strategy.id)
             try:
-                if self.broker == "crosstrade":
-                    flattened = await self._flatten_with_verify(strategy, instrument)
-                else:
-                    await self.trader.flatten_position(
-                        strategy.tradovate_account_id, strategy.contract_id
-                    )
-                    flattened = True
-                if flattened:
-                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
-                        strategy._last_entry_bar_time = None
-                else:
-                    log.error(
-                        "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
-                        strategy.id, instrument,
-                    )
-                    self._quarantine_orphan(strategy, instrument)
-                    await self._notify_flatten_failure(strategy, instrument)
-            except Exception as exc:
-                log.error(
-                    "intraday_apex_flatten_error: strategy_id=%d error=%s",
-                    strategy.id, str(exc),
+                observations[strategy.id] = self._report_intraday_apex_telemetry(
+                    strategy, now, source="open_position"
                 )
-            finally:
-                self._flatten_pending.discard(strategy.id)
+            except Exception as exc:  # noqa: BLE001 — diagnostics must fail open
+                log.error(
+                    "intraday_apex_open_position_telemetry_failed: strategy_id=%d "
+                    "account=%s source=open_position error=%s — configured position management continues",
+                    strategy.id, getattr(strategy, "real_account_name", None), type(exc).__name__,
+                )
+                observations[strategy.id] = (None, "intraday_apex_equity_unavailable")
+        return observations
 
     def _read_follower_accounts_from_db(self, ids: list[int]) -> dict[int, list[str]]:
         """Read current follower account names for loaded live strategies."""
@@ -5998,23 +5965,13 @@ class StrategyExecutor:
         the entry-bar is the bar AFTER the signal bar, so the overlap concept
         is undefined for that mode — the log block is gated off.
         """
-        # A deferred next-bar entry bypasses the signal-loop risk check that
-        # registered it. Recheck the real Apex intraday eval floor at the broker
-        # dispatch chokepoint so a newly crossed floor cannot leak an order.
+        # Deferred dispatch still samples Apex intraday telemetry at the broker
+        # chokepoint, but telemetry is diagnostic only.  It cannot resize or veto
+        # the configured order, and it cannot authorize a source flatten.
         if _is_apex_intraday_eval(strategy):
-            _equity, _block = self._intraday_apex_entry_state(
-                strategy, datetime.utcnow()
+            self._report_intraday_apex_telemetry(
+                strategy, datetime.utcnow(), source=f"dispatch:{mode}"
             )
-            if not _block:
-                _block = self._intraday_apex_dispatch_buffer_reason(
-                    strategy, _equity[0], _equity[1]
-                )
-            if _block:
-                log.error(
-                    "intraday_apex_dispatch_blocked: strategy_id=%d account=%s mode=%s reason=%s",
-                    strategy.id, strategy.real_account_name, mode, _block,
-                )
-                return
         # CME maintenance-halt suppression (#644, EPIC #595 P3-D) — session-INDEPENDENT
         # entry gate at the single broker-dispatch chokepoint. SessionConfig.can_enter()
         # already suppresses windowed sessions, but this is the only entry path that ALSO
@@ -11232,30 +11189,12 @@ class StrategyExecutor:
         return net_liq >= target_balance
 
     async def _maybe_record_blowout_event(self, strategy: LiveStrategy) -> None:
-        """#624: append a durable, immutable blowout_events row IFF this tick's
-        gate evaluation just emergency-disabled the seat on the max_drawdown
-        breaker. Producer for the FindStrategy recent-blowout filter (dora-cc#211).
+        """Persist a historical maxDD cliff stamp if a legacy producer supplied one.
 
-        Self-gating: drives off `risk._last_cliff_detail`, which RiskManager stamps
-        ATOMICALLY with disable_strategy() at the two maxDD breaker sites. Present
-        ⟺ a maxDD disable happened on this tick; absent ⟹ a plain soft-block (an
-        earlier gate fired, or the seat was already disabled) → cheap no-op. This
-        is why we drive off the stamp and NOT off can_trade's returned reason
-        string: an earlier-firing gate (daily_loss_limit / max_positions) returns
-        its own reason and would mask a reason match, but the maxDD disable still
-        only happens — and only stamps — on the tick the breaker branch runs.
-
-        The detail (reason / cliff_pnl / max_drawdown_threshold) is consumed ONCE
-        here via pop; the row context (winner_id, sim_account_id, firm) comes from
-        the loaded LiveStrategy. winner_id and firm are DENORMALIZED into the row
-        (not FK) so it survives a later live_strategies.winner_id re-point and a
-        prop_farm_accounts purge — the immutability this table exists to provide.
-
-        Fail-LOUD-but-never-crash: this is a money-path AUDIT write feeding a
-        safety filter, so a DB failure must be operator-visible (greppable 🚨
-        token) but must NOT halt the trading loop — the offending entry is already
-        blocked by can_trade, so a missed row only degrades the downstream
-        FindStrategy filter, it does not risk the live book.
+        Under #2022 RiskManager no longer stamps automatic maxDD disables, so
+        ordinary configured entries take the no-op path. The append-only writer
+        remains for compatibility with previously recorded cliff events. A
+        persistence failure is logged but never interrupts the trading loop.
         """
         # consume-once: pop so a stale entry can never be re-written on a later tick.
         detail = self.risk._last_cliff_detail.pop(strategy.id, None)
@@ -17839,6 +17778,13 @@ class StrategyExecutor:
                 else:
                     self._timing_finish()
 
+                # #2022: retain the Apex intraday equity/peak sampler for OPEN
+                # positions even when entry gates will short-circuit below. This is
+                # observation only: it cannot flatten, send an order, or modify DLL.
+                _open_intraday_apex_observations = (
+                    self._observe_open_intraday_apex_positions(datetime.utcnow())
+                )
+
                 # V4.1.4: Update watchdog timestamp — proves main loop is alive.
                 # Heartbeat moved to independent _heartbeat_loop task.
                 self._last_loop_iteration = _time_mod.monotonic()
@@ -17966,12 +17912,6 @@ class StrategyExecutor:
                             )
                         finally:
                             self._flatten_pending.discard(_s.id)
-
-                # #1999: the Apex follower's intraday equity peak can rise and
-                # fall while a source position is open. Close the source as soon
-                # as a fresh broker snapshot proves the follower hit its floor,
-                # before the next signal or deferred entry can be evaluated.
-                await self._flatten_intraday_apex_breaches()
 
                 # Heartbeat-safety per-trade TIME-EXIT. A heartbeat seat opens one
                 # deterministic clock-driven position per day (see
@@ -18184,10 +18124,8 @@ class StrategyExecutor:
                         continue
 
                     # #387: worst-case single-trade loss = sl_ticks x tick_value
-                    # x contract_size. tick_value (dollar value per tick) is
-                    # reconstructed as tick_size x point_value. Best-effort: any
-                    # failure leaves it None and the gate falls back to
-                    # daily_loss_limit (the gate itself is fail-open).
+                    # x contract_size. This is retained as an observation input;
+                    # telemetry cannot resize or veto the configured order.
                     _contract_worst_case_loss = None
                     try:
                         _sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
@@ -18196,39 +18134,26 @@ class StrategyExecutor:
                             _contract_worst_case_loss = (
                                 _sl_ticks * _tick_value * strategy.contract_size
                             )
-                    except Exception:  # noqa: BLE001 — best-effort sizing only
+                    except Exception:  # noqa: BLE001 — best-effort telemetry only
                         _contract_worst_case_loss = None
 
-                    # Check risk
-                    # #476: compute real-balance staleness for the max_drawdown breaker.
-                    # Only meaningful for a real (funded) account; bench rows leave it
-                    # None (unused, since use_real is False in risk.can_trade). On a
-                    # money-path breaker we NEVER silently trust un-checkable freshness:
-                    # a compute failure degrades to STALE (stricter fallback) and logs
-                    # loudly, rather than the old silent None→fresh-trust behavior.
+                    # Preserve the real-balance freshness observation for every
+                    # real value. A computation failure is explicitly stale, not
+                    # silently treated as fresh.
                     _real_balance_stale = None
                     if strategy.real_balance is not None:
                         try:
                             _real_balance_stale = _compute_real_balance_stale(
                                 strategy.real_balance_updated_at, datetime.utcnow()
                             )
-                        except Exception as _stale_exc:  # noqa: BLE001 — fail SAFE (stale), never silent
+                        except Exception as _stale_exc:  # noqa: BLE001
                             log.error(
-                                "real_balance_staleness_compute_failed: strategy_id=%d ts=%r err=%s — treating as STALE",
+                                "real_balance_staleness_compute_failed: strategy_id=%d "
+                                "ts=%r err=%s — telemetry marked stale",
                                 strategy.id, strategy.real_balance_updated_at, _stale_exc,
                             )
                             _real_balance_stale = True
 
-                    # #829: firm-floor snapshot breaker inputs. Read the FRESH 60s
-                    # nt_account_snapshots broker truth ONLY for a real seat whose
-                    # per-seat DLL is inert (NULL/0) and only when the breaker is
-                    # armed — every other seat skips the read entirely (byte-identical).
-                    # The read is event-driven here (per entry attempt, ≪60s cadence);
-                    # freshness is computed as NOW − received_at, the last confirmed
-                    # snapshot arrival. Idle accounts may have old observed_at while
-                    # still receiving snapshots; missing snapshot / unresolved
-                    # account_name → snapshot_balance None + snapshot_stale True →
-                    # can_trade BLOCKS (fail-closed).
                     _has_real_account = _derive_has_real_account(
                         strategy.has_real_prop_account,
                         strategy.follower_accounts,
@@ -18237,27 +18162,47 @@ class StrategyExecutor:
                     _snapshot_stale = None
                     _entry_real_balance = strategy.real_balance
                     _entry_real_hwm = strategy.real_hwm
-                    # #1999: Apex intraday eval trailing drawdown follows the peak
-                    # *equity*, including unrealized gains. The twice-daily
-                    # cash updater cannot keep that peak current at entry time.
-                    # Read the account's full snapshot peak and current equity
-                    # for every new entry, regardless of this seat's DLL. An
-                    # unavailable/stale read blocks entries without touching
-                    # exits or disabling a seat on uncertain evidence.
+
+                    # Apex intraday evaluation telemetry includes the live equity
+                    # peak. Fresh observed values enrich the diagnostic inputs. An
+                    # open position reuses the sample taken above so it remains one
+                    # DB read per tick; flat seats take their normal entry sample.
+                    # An unavailable equity snapshot is NOT evidence that the stored
+                    # cash balance is stale, so preserve _real_balance_stale exactly
+                    # as _compute_real_balance_stale established it.
                     if _is_apex_intraday_eval(strategy):
-                        _entry_equity, _intraday_block = self._intraday_apex_entry_state(
-                            strategy, datetime.utcnow()
+                        _used_open_position_observation = (
+                            strategy.id in _open_intraday_apex_observations
                         )
-                        if _intraday_block:
-                            log.error(
-                                "intraday_apex_entry_blocked: strategy_id=%d account=%s reason=%s",
-                                strategy.id, strategy.real_account_name, _intraday_block,
+                        if _used_open_position_observation:
+                            _entry_equity, _intraday_reason = (
+                                _open_intraday_apex_observations[strategy.id]
                             )
-                            _dbg_risk_blocked += 1
-                            _dbg_risk_reasons[strategy.id] = _intraday_block
-                            continue
-                        _entry_real_balance, _entry_real_hwm = _entry_equity
-                        _real_balance_stale = False
+                        else:
+                            _entry_equity, _intraday_reason = self._intraday_apex_entry_state(
+                                strategy, datetime.utcnow()
+                            )
+                        if _entry_equity is not None:
+                            _entry_real_balance, _entry_real_hwm = _entry_equity
+                            _real_balance_stale = False
+                            if _intraday_reason and not _used_open_position_observation:
+                                log.warning(
+                                    "intraday_apex_telemetry_diagnostic: strategy_id=%d "
+                                    "account=%s source=signal reason=%s — measured equity/hwm "
+                                    "used for observation; configured execution continues",
+                                    strategy.id, strategy.real_account_name, _intraday_reason,
+                                )
+                        elif not _used_open_position_observation:
+                            log.warning(
+                                "intraday_apex_telemetry_diagnostic: strategy_id=%d "
+                                "account=%s source=signal reason=%s — stored balance/hwm "
+                                "retained; intraday equity telemetry unavailable; configured "
+                                "execution continues",
+                                strategy.id, strategy.real_account_name, _intraday_reason,
+                            )
+
+                    # Retain the bounded broker snapshot read and its freshness
+                    # derivation. RiskManager records this as non-blocking telemetry.
                     if self.risk.firm_floor_breaker_enabled and _has_real_account:
                         _dll_inert = (
                             strategy.daily_loss_limit is None
@@ -18268,9 +18213,11 @@ class StrategyExecutor:
                                 _snap = self._read_latest_account_snapshot(
                                     strategy.real_account_name
                                 )
-                            except Exception as _snap_exc:  # noqa: BLE001 — fail-closed
+                            except Exception as _snap_exc:  # noqa: BLE001
                                 log.warning(
-                                    "firm_floor_snapshot_lookup_failed: strategy_id=%d err=%s — BLOCK (fail-closed)",
+                                    "firm_floor_snapshot_telemetry_lookup_failed: "
+                                    "strategy_id=%d err=%s — snapshot telemetry unavailable; "
+                                    "configured entry continues",
                                     strategy.id, _snap_exc,
                                 )
                                 _snap = None
@@ -18285,14 +18232,13 @@ class StrategyExecutor:
                                             NT_SNAPSHOT_STALENESS_SECONDS,
                                         )
                                     )
-                                except Exception:  # noqa: BLE001 — safe default
+                                except Exception:  # noqa: BLE001 — conservative observation
                                     _max_age = NT_SNAPSHOT_STALENESS_SECONDS
                                 _snapshot_stale = _compute_snapshot_stale(
                                     _snap[1], datetime.utcnow(), _max_age
                                 )
                             else:
-                                # No snapshot / unresolved account_name → fail closed.
-                                _snapshot_balance = None
+                                # Missing telemetry stays visible to RiskManager.
                                 _snapshot_stale = True
 
                     can_trade, reason = self.risk.can_trade(
@@ -18303,9 +18249,7 @@ class StrategyExecutor:
                         max_positions=strategy.max_positions,
                         daily_loss_limit=strategy.daily_loss_limit,
                         max_drawdown=strategy.max_drawdown,
-                        # #388: carry-forward cumulative P&L into the breaker.
                         historical_pnl=strategy.historical_pnl,
-                        # #387: real-balance drawdown gate inputs (None → no-op).
                         current_balance=_entry_real_balance,
                         high_water_mark=_entry_real_hwm,
                         account_size=strategy.real_account_size,
@@ -18313,34 +18257,7 @@ class StrategyExecutor:
                         drawdown_type=strategy.real_drawdown_type,
                         real_balance_stale=_real_balance_stale,
                         contract_worst_case_loss=_contract_worst_case_loss,
-                        # #550/#553: signal that this seat is backed by at least one
-                        # live prop-firm account. Stays True during the session-open
-                        # gap where strategy.real_balance is still None, letting the
-                        # breaker soft-block instead of phantom-disabling a real
-                        # account whose balance is not yet loaded.
-                        # UNION of two balance-INDEPENDENT signals over the SAME 6
-                        # non-terminal statuses:
-                        #   • has_real_prop_account (#553) — EXISTS of any prop row,
-                        #     account_name-INDEPENDENT, recomputed each load/reload.
-                        #     Covers a funded row with a NULL account_name (the #553
-                        #     gap; follower_accounts misses it because its join is
-                        #     account_name-gated).
-                        #   • follower_accounts (#550) — account_name-gated, but
-                        #     runtime-refreshed by _maybe_refresh_follower_accounts
-                        #     between full reloads, so it flips True faster for a row
-                        #     that gains an account_name mid-session.
-                        # Both are real-account-only (a bench/SimRalph seat has no
-                        # prop row → both False → phantom-path behavior unchanged), so
-                        # the union never over-broadly soft-blocks a paper seat. The
-                        # derivation lives in the pure _derive_has_real_account helper
-                        # so tests pin THIS expression, not a re-implementation.
-                        has_real_account=_derive_has_real_account(
-                            strategy.has_real_prop_account,
-                            strategy.follower_accounts,
-                        ),
-                        # #829: fresh broker-truth firm-floor snapshot breaker inputs.
-                        # None/None when the breaker is disarmed or the seat is not a
-                        # real NULL-DLL seat → the gate is a no-op for that seat.
+                        has_real_account=_has_real_account,
                         snapshot_balance=_snapshot_balance,
                         snapshot_stale=_snapshot_stale,
                     )
@@ -18348,18 +18265,10 @@ class StrategyExecutor:
                     if not can_trade:
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = reason
-                        # #624: if THIS tick's gate evaluation just emergency-disabled
-                        # the seat on the max_drawdown breaker, it stamped
-                        # risk._last_cliff_detail ATOMICALLY at the disable site. Write
-                        # a durable, immutable blowout_events row driven off that stamp
-                        # — NOT off `reason` — because an earlier-firing gate
-                        # (daily_loss_limit / max_positions) returns its own reason and
-                        # would mask a reason-string match (Forge #624). The stamp is
-                        # the authoritative cliff signal and is present only on the
-                        # disabling tick. _maybe_record_blowout_event self-gates: it is
-                        # a cheap no-op when no stamp is present. The full LiveStrategy
-                        # context (winner_id, sim_account_id, real_firm) is in scope
-                        # here for the consumer (FindStrategy recent-blowout, dora-cc#211).
+                        # #624 legacy writer: consume a historical cliff stamp if
+                        # present. Under #2022 the risk manager never auto-disables
+                        # or stamps maxDD cliffs, so configured DLL/position/operator
+                        # stops take the writer's no-op path.
                         await self._maybe_record_blowout_event(strategy)
                         continue
 

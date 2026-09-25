@@ -133,8 +133,8 @@ async function main(): Promise<void> {
   assert(await count('live_strategies') === 1 && await count('live_strategy_execution_authorizations') === 1 && await count('live_strategy_operator_events') === 1, 'assignment, authorization, and event commit atomically');
   const pfa = await db`SELECT current_balance, high_water_mark, profit_target_amount FROM prop_farm_accounts WHERE account_name='PA-new'`;
   assert(Number(pfa[0]?.current_balance) === 50000 && Number(pfa[0]?.high_water_mark) === 50000 && Number(pfa[0]?.profit_target_amount) === 3000, 'new PFA retains balance/HWM seeding and canonical profit target');
-  const strategy = await db`SELECT contract_size, daily_loss_limit, max_drawdown FROM live_strategies`;
-  assert(Number(strategy[0]?.contract_size) === 0.5 && Number(strategy[0]?.daily_loss_limit) === 500 && Number(strategy[0]?.max_drawdown) === 1500, 'fractional mini and tighter internal limits persist');
+  const strategy = await db`SELECT contract_size, daily_loss_limit::text, max_drawdown::text FROM live_strategies`;
+  assert(Number(strategy[0]?.contract_size) === 0.5 && strategy[0]?.daily_loss_limit === '500' && strategy[0]?.max_drawdown === '1500', 'fractional mini and configured positive DLL/MDD literals persist unchanged');
 
   const duplicatePurchase = request({
     ...direct,
@@ -197,7 +197,7 @@ async function main(): Promise<void> {
   assert(eodResult.committed, `EOD activation commits: ${JSON.stringify(eodResult)}`);
   const eodPfa = (await db`SELECT apex_trail_type FROM prop_farm_accounts`)[0];
   const eodLimits = (await db`SELECT daily_loss_limit, max_drawdown FROM live_strategies`)[0];
-  assert(eodPfa.apex_trail_type === 'eod' && Number(eodLimits.daily_loss_limit) === 1000 && Number(eodLimits.max_drawdown) === 2000, 'EOD trail type persists and caps requested breakers');
+  assert(eodPfa.apex_trail_type === 'eod' && Number(eodLimits.daily_loss_limit) === 5000 && Number(eodLimits.max_drawdown) === 5000, 'EOD trail type persists while configured positive DLL/MDD values remain unchanged');
 
   const insertAck = async (revision: number, observed: string, fingerprint = eodResult.configuration_fingerprint!) => {
     await db`INSERT INTO live_strategy_runtime_acknowledgements(live_strategy_id, configuration_fingerprint, authorization_revision, state, observed_at)
@@ -242,6 +242,37 @@ async function main(): Promise<void> {
   const sibling = await activatePropFarm(direct, 'operator-a', db as never, { preflight, ...timeoutDependencies() });
   assert(!sibling.committed && sibling.detail?.startsWith('pfa_cached_attribution_conflict'), 'new follower cannot change an enabled sibling seat');
   assert(await count('prop_farm_accounts') === 0, 'sibling rejection rolls back the purchase');
+
+  await setup();
+  // #2022: the internal stop-floor proxy is not broker authority. A real new
+  // seat remains authorizable with no DLL/MDD even when its winner SL is below
+  // the configured internal instrument floor.
+  await db`UPDATE winners SET parameters='{"sl_ticks":1}'::jsonb WHERE id=${winnerId}`;
+  const stopFloor = (await db`SELECT w.parameters->>'sl_ticks' AS winner_sl_ticks, f.min_sl_ticks
+    FROM winners w JOIN instrument_sl_floor f ON f.instrument_id=w.instrument_id WHERE w.id=${winnerId}`)[0];
+  assert(stopFloor?.winner_sl_ticks === '1' && Number(stopFloor.min_sl_ticks) === 5, 'fixture has winner SL below the internal instrument floor');
+  const noLimits = request({
+    ...direct,
+    idempotency_key: '2022-no-limits-below-stop-floor',
+    account: { kind: 'new', firm: 'Tradeify', account_name: 'PA-no-limits', account_size: 50000, drawdown_type: 'eod', status: 'eval' },
+    config: { contract_size: 0.5, max_positions: 1 },
+  });
+  const noLimitsRoutes: Array<{ master: string; instrument: string; follower: string; firm: string }> = [];
+  const noLimitsResult = await activatePropFarm(noLimits, 'operator-a', db as never, {
+    preflight: async (route) => {
+      noLimitsRoutes.push(route);
+      return preflight(route);
+    },
+    ...timeoutDependencies(),
+  });
+  const noLimitsRoute = noLimitsRoutes[0];
+  assert(noLimitsRoute !== undefined, 'broker route preflight receives a route');
+  assert(noLimitsRoute.master === 'SimCT-1' && noLimitsRoute.instrument === 'CL.v.0'
+    && noLimitsRoute.follower === 'PA-no-limits' && noLimitsRoute.firm === 'tradeify', 'broker route preflight receives the new seat route without placing an order');
+  assert(noLimitsResult.committed && noLimitsResult.enabled === true && noLimitsResult.authorization_revision === 1, `authorized missing-limit/below-stop-floor activation commits enabled: ${JSON.stringify(noLimitsResult)}`);
+  const absentLimits = (await db`SELECT is_enabled, daily_loss_limit, max_drawdown FROM live_strategies WHERE id=${noLimitsResult.assignment_id}`)[0];
+  assert(absentLimits?.is_enabled === true && absentLimits.daily_loss_limit === null && absentLimits.max_drawdown === null, 'new enabled real seat retains absent DLL/MDD without a derived replacement');
+  assert(await count('live_strategy_execution_authorizations') === 1, 'new enabled real seat receives its direct authorization');
 
   await setup();
   const unavailableDb = new Proxy(db, {

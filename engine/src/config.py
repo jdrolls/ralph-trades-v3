@@ -376,22 +376,12 @@ class Settings(BaseSettings):
     ralph_data_refresh_time: str = Field(default="18:00")
     ralph_data_backfill_days: int = Field(default=365)
 
-    # #829: firm-floor snapshot breaker. When True, the live RiskManager gates
-    # NEW entries on real seats whose per-seat daily_loss_limit is NULL/0 against
-    # the FRESH 60s nt_account_snapshots broker truth (PR#209), failing CLOSED
-    # (missing/stale snapshot BLOCKS). Closes the composite-critical gap where
-    # such seats have no effective intraday account-floor protection in
-    # backtest-faithful mode (#247 unbuilt, #387 skipped in faithful, #476 on
-    # ~daily balances). Default OFF → byte-identical until explicitly armed, after
-    # live snapshot resolution is confirmed for every real NULL-DLL seat.
+    # #2022: retained for startup/reload and broker-snapshot telemetry compatibility.
+    # This former breaker arm is deprecated: it enables observed would-block
+    # diagnostics only and cannot veto a configured entry.
     ralph_firm_floor_snapshot_breaker_enabled: bool = Field(default=False)
-    # #829/#929: a broker snapshot arrival older than this (NOW − received_at,
-    # seconds) is treated as STALE by the firm-floor breaker → BLOCK (fail-closed).
-    # Empirically, real-account RTH gaps run p90 300-420s / max 600-1260s; 900s
-    # clears normal cadence while still catching genuine multi-hour outages. Far
-    # tighter than any firm daily-reset boundary, so a cross-day-stale snapshot is
-    # always blocked (the #472/#629 boundary is owned by the EOD HWM ratchet in
-    # the daily balance pipeline, not by this intraday gate).
+    # Snapshot telemetry freshness threshold. Keep 900s: changing it would alter
+    # the existing operator alarm threshold, not merely retire entry vetoes.
     ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=900.0)
 
     # V4.0: Performance Monitoring

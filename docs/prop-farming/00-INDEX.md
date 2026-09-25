@@ -14,6 +14,7 @@ All documents for the Ralph Trades prop farming strategy.
 | [08-FLYWHEEL-POLICY.md](08-FLYWHEEL-POLICY.md)   | Per-firm withdrawal policy (Apex/Tradeify/MFFU/Lucid) — 2026-04-23 |
 | [09-FIRM-VERIFICATION-GATE.md](09-FIRM-VERIFICATION-GATE.md) | Binary criterion for trusting a firm with scaled capital — 2026-04-23 |
 | [10-FIRM-EXPANSION-RESEARCH.md](10-FIRM-EXPANSION-RESEARCH.md) | Browser-verified research on 12 candidate firms — 2026-04-23 |
+| [19-ACTIVATION-CONTRACT.md](19-ACTIVATION-CONTRACT.md) | Owner-directed activation doctrine (#2022): configured execution, diagnostic-only internal vetoes, and rollout proof requirements |
 | [16-INSTRUMENT-AVAILABILITY-MATRIX.md](16-INSTRUMENT-AVAILABILITY-MATRIX.md) | Per-firm tradable/payout instrument matrix (#698) — generated from `engine/src/core/firm_instrument_matrix.py`, drift-tested — 2026-06-20 |
 
 ## Evidence-velocity shadow gate (#1099)

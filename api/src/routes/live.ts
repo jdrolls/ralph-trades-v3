@@ -16,15 +16,12 @@ import {
 import {
   computeDrawdownRemaining,
   computeDrawdownConsumedPct,
-  deriveConservativeSeatLimits,
 } from '../lib/firm-rules';
 import {
-  assertRealSeatLimits,
   isWinnerUuid,
   parseEnableBody,
   parsePatchBody,
   pgCheckViolationMessage,
-  resolveLandingLimit,
   validateContractSize,
   type ParseErr,
 } from '../lib/live-strategy-config';
@@ -56,8 +53,8 @@ async function readJsonBody(c: Context): Promise<{ ok: true; value: unknown } | 
 
 function toNumOrNull(value: unknown): number | null {
   if (value == null) return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
 }
 
 function parsePositiveId(raw: string, name: string): number | ParseErr {
@@ -104,12 +101,6 @@ async function loadGateTaxonomy(q: typeof sql, gateCodes: string[]) {
     description?: string | null;
   }>;
 }
-
-type SeatFirmLimitsRow = {
-  firm: string | null;
-  account_size: number | null;
-  apex_trail_type: string | null;
-};
 
 router.get('/api/live/status', async (c) => {
   const strategies = await sql`
@@ -604,35 +595,20 @@ async function activateAssignment(c: Context) {
       if (['exec_failed', 'quarantined'].includes(String(row.execution_status))) {
         throw Object.assign(new Error(`execution status ${row.execution_status} cannot be waived`), { code: 'terminal_execution_blocked' });
       }
-      const safety = await q`
-        SELECT w.instrument_id,
-               CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
-                    THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
-               f.min_sl_ticks,
-               ls.daily_loss_limit, ls.max_drawdown,
-               EXISTS (SELECT 1 FROM prop_farm_accounts pfa
-                       WHERE pfa.sim_account_id = ls.sim_account_id
-                         AND pfa.status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')) AS has_real_account
+      const instrumentRows = await q`
+        SELECT w.instrument_id
         FROM live_strategies ls JOIN winners w ON w.id = ls.winner_id
-        LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
         WHERE ls.id = ${parsedId}
       `;
-      const safetyRow: any = safety[0];
-      if (!safetyRow || safetyRow.min_sl_ticks == null || safetyRow.sl_ticks == null
-          || Number(safetyRow.sl_ticks) < Number(safetyRow.min_sl_ticks)) {
-        throw Object.assign(new Error('stop-loss floor is missing or below the instrument safety floor'), { code: 'stop_floor_blocked' });
-      }
+      const instrumentRow: any = instrumentRows[0];
+      if (!instrumentRow) throw Object.assign(new Error('assignment instrument is unavailable'), { code: 'stale_state' });
       const sameInstrument = await q`
         SELECT ls.id FROM live_strategies ls JOIN winners w ON w.id = ls.winner_id
         WHERE ls.sim_account_id = ${row.sim_account_id} AND ls.is_enabled = TRUE
-          AND w.instrument_id = ${safetyRow.instrument_id} AND ls.id <> ${parsedId}
+          AND w.instrument_id = ${instrumentRow.instrument_id} AND ls.id <> ${parsedId}
         FOR UPDATE
       `;
       if (sameInstrument.length > 0) throw Object.assign(new Error('another enabled assignment already trades this instrument on the account'), { code: 'instrument_conflict' });
-      if (safetyRow.has_real_account && (safetyRow.daily_loss_limit == null || Number(safetyRow.daily_loss_limit) <= 0
-          || safetyRow.max_drawdown == null || Number(safetyRow.max_drawdown) <= 0)) {
-        throw Object.assign(new Error('real account assignments require positive daily_loss_limit and max_drawdown'), { code: 'risk_limits_blocked' });
-      }
       if (mutation.expected_updated_at && new Date(row.updated_at).getTime() !== Date.parse(mutation.expected_updated_at)) {
         throw Object.assign(new Error('assignment changed since preview'), { code: 'stale_state' });
       }
@@ -725,8 +701,7 @@ async function activateAssignment(c: Context) {
     if (err?.code === 'instrument_conflict') return assignmentError(c, 409, err.message, err.code);
     if (String(err?.code) === '23505') return assignmentError(c, 409, 'idempotency key was already used', 'idempotency_conflict');
     if (err?.code === 'eligibility_blocked' || err?.code === 'gate_confirmation_required' || err?.code === 'gate_confirmation_mismatch' || err?.code === 'unsupported_gate' || err?.code === 'unclassified_gate'
-        || err?.code === 'terminal_execution_blocked' || err?.code === 'stop_floor_blocked'
-        || err?.code === 'risk_limits_blocked') return assignmentError(c, 422, err.message, err.code);
+        || err?.code === 'terminal_execution_blocked') return assignmentError(c, 422, err.message, err.code);
     const message = pgCheckViolationMessage(err);
     if (message) return c.json({ error: message, code: 'check_violation' }, 422);
     console.error('assignment_activate_failed', err);
@@ -974,31 +949,50 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
 
   const instrumentId = winner[0].instrument_id as string;
 
-  // Issue #653 — per-instrument minimum stop-loss floor (fail-closed). This route
-  // enables a winner onto a (sim/live) seat directly, bypassing refresh_bench. A
-  // sub-floor stop on a fast instrument gets rejected by the broker as
-  // stop-through-market, leaving a naked position (#574), so block it here too.
-  // Fail-CLOSED: missing floor (instrument absent / pess NULL), a non-number sl_ticks,
-  // or sl_ticks < floor all refuse the enable. The CASE guards the numeric cast.
-  const floorRows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
-    SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
-                 THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END) AS sl_ticks,
+  const sized = validateContractSize(instrumentId, contract_size);
+  if (!sized.ok) return configError(c, sized);
+
+  // Keep the historical alarm-grade signal: a master without a non-terminal
+  // follower is a paper-seat configuration. It is observational only; limits
+  // are no longer fabricated from firm models.
+  const followerPresence = await sql<{ has_prop_farm_account: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM prop_farm_accounts
+      WHERE sim_account_id = ${sim_account_id}
+        AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
+    ) AS has_prop_farm_account
+  `;
+  if (followerPresence[0]?.has_prop_farm_account !== true) {
+    console.error('🚨 seat_enable_no_prop_farm_account', {
+      winnerId,
+      sim_account_id,
+      note: 'no non-terminal PFA row for this sim — limits remain explicitly absent (paper-seat semantics)',
+    });
+  }
+
+  // The model stop floor is an internal proxy, not a broker-validity veto.
+  // Preserve a greppable warning so a potential broker stop rejection remains
+  // visible while permitting the configured activation unchanged.
+  const stopFloorRows = await sql<{ sl_ticks: number | string | null; floor: number | string | null }[]>`
+    SELECT CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
            f.min_sl_ticks AS floor
     FROM winners w
     LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
     WHERE w.id = ${winnerId}
   `;
-  const slTicks = floorRows[0]?.sl_ticks == null ? null : Number(floorRows[0].sl_ticks);
-  const slFloor = floorRows[0]?.floor == null ? null : Number(floorRows[0].floor);
+  const slTicks = stopFloorRows[0]?.sl_ticks == null ? null : Number(stopFloorRows[0].sl_ticks);
+  const slFloor = stopFloorRows[0]?.floor == null ? null : Number(stopFloorRows[0].floor);
   if (slFloor === null || slTicks === null || slTicks < slFloor) {
-    const reason = slFloor === null ? 'unknown floor' : slTicks === null ? 'unknown sl_ticks' : 'below floor';
-    return c.json({
-      error: `Refused (#653): ${instrumentId} stop-loss ${slTicks ?? 'NULL'} ticks is sub-floor (${reason}; instrument floor ${slFloor ?? 'UNKNOWN'} ticks). A sub-floor stop risks broker stop-through-market rejection -> naked position. Re-parametrize the stop to >= the floor.`,
-    }, 422);
+    console.error('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk', {
+      winnerId,
+      sim_account_id,
+      instrumentId,
+      sl_ticks: slTicks,
+      instrument_floor_ticks: slFloor,
+      note: 'model stop floor is observational; broker rejection remains visible and activation is not widened',
+    });
   }
-
-  const sized = validateContractSize(instrumentId, contract_size);
-  if (!sized.ok) return configError(c, sized);
 
   const conflict = await sql`
     SELECT ls.id, w.name as winner_name
@@ -1016,81 +1010,13 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }, 409);
   }
 
-  let resolvedDailyLossLimit = bodyHasDailyLossLimit ? parsed.value.daily_loss_limit : null;
-  let resolvedMaxDrawdown = bodyHasMaxDrawdown ? parsed.value.max_drawdown : null;
+  // Limits are only persisted when explicitly configured. Omitted fields stay
+  // NULL on a new row; on a re-enable the existing literal is preserved. Never
+  // derive/tighten a seat limit from firm models during activation.
+  const resolvedDailyLossLimit = bodyHasDailyLossLimit ? parsed.value.daily_loss_limit : null;
+  const resolvedMaxDrawdown = bodyHasMaxDrawdown ? parsed.value.max_drawdown : null;
 
-  // Always load non-terminal followers: omit-path derives conservative limits
-  // (#565/#839); the same row set is the #1226 real-seat discriminant.
-  const followerRows = await sql<SeatFirmLimitsRow[]>`
-    SELECT lower(firm) AS firm, account_size, apex_trail_type
-    FROM prop_farm_accounts
-    WHERE sim_account_id = ${sim_account_id}
-      AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
-    ORDER BY (status NOT IN ('eval','blown','closed')) DESC,
-             (status = 'eval') DESC,
-             id DESC
-  `;
-  const isRealSeat = followerRows.length > 0;
-
-  if (!bodyHasDailyLossLimit || !bodyHasMaxDrawdown) {
-    // #839 (H6) — per-follower risk enforcement. A sim master can fan out
-    // (CrossTrade → NT Copier) to MULTIPLE funded followers; the pre-#839 path
-    // derived limits from a SINGLE funded-first row (LIMIT 1), so a second,
-    // tighter follower was invisible to the breaker. We now read EVERY
-    // non-terminal follower on this master (the SAME status set the runtime
-    // real-balance breaker uses in executor.py's real_bal LATERAL — funded/eval
-    // tiers, excluding terminal blown/closed) and derive the MOST CONSERVATIVE
-    // (tightest) limit across all of them. This can only ever TIGHTEN the seat
-    // vs. the old single-row choice (fail-closed); a single-follower master is
-    // byte-identical to the prior behavior. Firm is lowercased to match the
-    // engine convention (#565 review / Forge C2 + M11).
-    const followers = followerRows.map((r) => ({
-      firm: r.firm,
-      accountSize: r.account_size,
-      apexTrailType: r.apex_trail_type,
-    }));
-    const derivedLimits = deriveConservativeSeatLimits(followers);
-
-    if (!bodyHasDailyLossLimit) {
-      resolvedDailyLossLimit = derivedLimits.dailyLossLimit;
-    }
-    if (!bodyHasMaxDrawdown) {
-      resolvedMaxDrawdown = derivedLimits.maxDrawdown;
-    }
-
-    // #565/#839 review (silent-failure H2): never let a derivation dead-end pass
-    // silently. Alarm-grade greppable tokens — PostMarketCheck / Gate 9b are
-    // the standing backstops, this is the at-enable signal.
-    if (followers.length === 0) {
-      console.error('🚨 seat_enable_no_prop_farm_account', {
-        winnerId, sim_account_id,
-        note: 'no non-terminal PFA row for this sim — limits land NULL (paper seat semantics)',
-      });
-    } else {
-      // #839 (H6): alarm if the CHOSEN (conservative) maxDD is null OR if ANY
-      // funded follower on this master derived a NULL maxDD — that follower's
-      // real-account breaker would be DISARMED even though another follower may
-      // have armed the seat. The tightest limit is stored; the disarmed
-      // follower still needs an operator to set its limit.
-      if (!bodyHasMaxDrawdown && derivedLimits.maxDrawdown === null) {
-        console.error('🚨 seat_enabled_without_max_drawdown', {
-          winnerId, sim_account_id,
-          followers: derivedLimits.perFollower,
-          note: 'conservative derivation produced NULL maxDD across all followers — breaker disarmed',
-        });
-      } else if (derivedLimits.anyMaxDrawdownNull) {
-        console.error('🚨 seat_follower_without_max_drawdown', {
-          winnerId, sim_account_id,
-          chosenMaxDrawdown: derivedLimits.maxDrawdown,
-          followers: derivedLimits.perFollower,
-          note: 'a funded follower on this master derived NULL maxDD — its real-account breaker is DISARMED; set a max_drawdown for that follower',
-        });
-      }
-    }
-  }
-
-  // ON CONFLICT preserves omitted limits from the existing row (#565 M3).
-  // Assert the values that will actually land, not the unused derivation.
+  // ON CONFLICT preserves omitted literal limits from the existing row.
   const existingLimits = await sql<{
     daily_loss_limit: number | string | null;
     max_drawdown: number | string | null;
@@ -1122,34 +1048,8 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
       }
     }
   }
-  const landingDll = resolveLandingLimit({
-    bodyHasField: bodyHasDailyLossLimit,
-    bodyValue: parsed.value.daily_loss_limit,
-    hasExistingRow,
-    existingValue: hasExistingRow ? toNumOrNull(existingLimits[0].daily_loss_limit) : null,
-    derivedValue: resolvedDailyLossLimit,
-  });
-  const landingMdd = resolveLandingLimit({
-    bodyHasField: bodyHasMaxDrawdown,
-    bodyValue: parsed.value.max_drawdown,
-    hasExistingRow,
-    existingValue: hasExistingRow ? toNumOrNull(existingLimits[0].max_drawdown) : null,
-    derivedValue: resolvedMaxDrawdown,
-  });
-
-  const seatLimits = assertRealSeatLimits({
-    isRealSeat,
-    isEnabled: true,
-    dailyLossLimit: landingDll,
-    maxDrawdown: landingMdd,
-  });
-  if (!seatLimits.ok) return configError(c, seatLimits);
-
-  // Create or update live_strategy.
-  // #565 review (silent-failure M3): on RE-enable with limits omitted, PRESERVE
-  // the existing row's operator-tuned values (e.g. a room-based tightened DLL)
-  // instead of overwriting with firm-generic derivation. Explicit body values
-  // still always win.
+  // Create or update live_strategy. On re-enable, omitted limits preserve the
+  // existing literal value; explicit configured values always win.
   try {
     const result = await sql.begin(async (tx) => {
       const q = tx as unknown as typeof sql;
@@ -1442,16 +1342,10 @@ router.patch('/api/live/strategies/:id', async (c) => {
     max_drawdown: number | string | null;
     updated_at: Date | string | null;
     instrument_id: string;
-    is_real_seat: boolean;
     open_position_count: number | string;
   }[]>`
     SELECT ls.*,
            w.instrument_id,
-           EXISTS (
-             SELECT 1 FROM prop_farm_accounts pfa
-             WHERE pfa.sim_account_id = ls.sim_account_id
-               AND pfa.status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
-           ) AS is_real_seat,
            (SELECT COUNT(*) FROM live_positions lp
             WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL) AS open_position_count
     FROM live_strategies ls
@@ -1475,21 +1369,6 @@ router.patch('/api/live/strategies/:id', async (c) => {
     const sized = validateContractSize(row.instrument_id, parsed.value.contract_size as number);
     if (!sized.ok) return configError(c, sized);
   }
-
-  const resolvedDailyLossLimit = parsed.value.hasDailyLossLimit
-    ? parsed.value.daily_loss_limit ?? null
-    : toNumOrNull(row.daily_loss_limit);
-  const resolvedMaxDrawdown = parsed.value.hasMaxDrawdown
-    ? parsed.value.max_drawdown ?? null
-    : toNumOrNull(row.max_drawdown);
-
-  const seatLimits = assertRealSeatLimits({
-    isRealSeat: Boolean(row.is_real_seat),
-    isEnabled: Boolean(row.is_enabled),
-    dailyLossLimit: resolvedDailyLossLimit,
-    maxDrawdown: resolvedMaxDrawdown,
-  });
-  if (!seatLimits.ok) return configError(c, seatLimits);
 
   const updates: Record<string, unknown> = {};
   if (parsed.value.hasContractSize) updates.contract_size = parsed.value.contract_size;
