@@ -403,7 +403,8 @@ class RiskManager:
             elif has_real_account and real_balance_stale is False:
                 self._stale_no_dll_floor_warned.discard(strategy_id)
 
-            if mdd_enabled and real_dd <= -max_drawdown:
+            real_dd_breached = mdd_enabled and real_dd <= -max_drawdown
+            if real_dd_breached:
                 self._throttled_real_balance_observation(
                     strategy_id, "max_drawdown_hit_observed_real",
                     "max_drawdown_hit_observed_real: strategy_id=%d real_dd=%.2f "
@@ -415,6 +416,31 @@ class RiskManager:
             else:
                 self._clear_real_balance_observation(
                     strategy_id, "max_drawdown_hit_observed_real"
+                )
+
+            # A loaded balance remains the authoritative drawdown observation for
+            # real seats. Bench and backtest-faithful seats also retain the carried
+            # PnL diagnostic when that balance is above its drawdown threshold.
+            # Do not emit it alongside a breached real drawdown: the real-balance
+            # observation already explains that condition.
+            if (
+                mdd_enabled
+                and (not has_real_account or self._backtest_faithful)
+                and not real_dd_breached
+                and effective_total <= -max_drawdown
+            ):
+                self._throttled_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed_effective_total",
+                    "max_drawdown_hit_observed_effective_total: strategy_id=%d "
+                    "total_pnl=%s historical_pnl=%s effective_total=%s real_dd=%.2f "
+                    "max_drawdown=%s — diagnostic only; not disabling configured entry "
+                    "(#2022)",
+                    strategy_id, total_pnl, historical_pnl, effective_total, real_dd,
+                    -max_drawdown,
+                )
+            else:
+                self._clear_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed_effective_total"
                 )
         elif mdd_enabled:
             effective_total = total_pnl + historical_pnl
@@ -470,9 +496,16 @@ class RiskManager:
                     strategy_id, "real_account_near_drawdown_floor_observed"
                 )
         except Exception as exc:  # observation remains fail-open
-            log.warning(
+            self._throttled_log(
+                self._last_real_balance_observation_log,
+                (strategy_id, "real_balance_gate_error"),
+                log.warning,
                 "real_balance_gate_error: strategy_id=%d firm=%s — observation failed: %s",
                 strategy_id, firm, exc,
+            )
+        else:
+            self._clear_real_balance_observation(
+                strategy_id, "real_balance_gate_error"
             )
 
     def _firm_floor_snapshot_decision(

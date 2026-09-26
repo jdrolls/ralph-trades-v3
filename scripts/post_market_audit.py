@@ -3096,12 +3096,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         "signal_emit_bar_events_by_strategy": defaultdict(set),
         "entry_gate_block_markers_by_strategy": defaultdict(list),
         # Issue #581 — per-strategy risk-gate SOFT-BLOCK capture. The
-        # unloaded-balance gate (risk.py `max_drawdown_real_balance_unloaded`)
-        # refuses entries WITHOUT disabling the seat. When it covers the session
-        # a seat shows 0 fills + backtest signals and was mis-classified
-        # Category I ("feed gap / strategy-eval drift"). These per-strategy
-        # markers let the signal-parity demote that to D_RISK_GATE — same
-        # dissolution #565 applied for the 2026-06-10 audit (#576 ask 4).
+        # unloaded-balance marker is retained as historical forensic telemetry.
+        # Under #2022 it cannot explain a missing submission or demote Category
+        # I; its count and span preserve the evidence without inventing a stop.
         #   - by_strategy[sid][reason] -> count of soft-block markers
         #   - persistent_strategy_ids   -> seats that hit the one-shot
         #       `_persistent` escalation (risk.py: ≥15min unmeasurable = the
@@ -6981,13 +6978,12 @@ FIRM_FLOOR_LOUD_CONFIG_GATES = frozenset({
     "firm_floor_config_error",
 })
 
-# #969 — the three PROTECTIVE firm-floor reasons (snapshot-freshness
-# protection). A chronic run (span >= RISK_GATE_SESSION_COVERAGE_SECONDS)
-# stays routed to D_RISK_GATE but earns a distinct lower-urgency
-# operator-visible warning. config_missing / config_error are EXCLUDED
-# (kept loud Category I per #965). Alphabetically-sorted tuple for
-# deterministic iteration in compute_signal_parity → firm_floor_blocks →
-# daily summary / JSONL.
+# #969 — the three historical PROTECTIVE firm-floor reasons
+# (snapshot-freshness protection). Their parsed counts and spans remain
+# forensic telemetry; under #2022 they do not explain missing submissions or
+# demote Category I to D_RISK_GATE. config_missing / config_error are likewise
+# excluded from permissible stops. Alphabetically-sorted tuple for deterministic
+# iteration in compute_signal_parity → firm_floor_blocks → daily summary / JSONL.
 FIRM_FLOOR_PROTECTIVE_GATES = (
     "firm_floor_no_snapshot",
     "firm_floor_snapshot_breaker",
@@ -7021,7 +7017,6 @@ def _loud_firm_floor_config_detail(
     loud_config_gate: str,
     gates: dict,
     record_top_gate: str | None,
-    demotion_label: str,
 ) -> str:
     loud_count = int(gates.get(loud_config_gate, 0))
     return (
@@ -7029,7 +7024,20 @@ def _loud_firm_floor_config_detail(
         f"was observed count={loud_count}; finding.top_gate "
         f"uses this dominant loud attribution while the record "
         f"top_gate remains `{record_top_gate or 'unknown'}`. "
-        f"This config failure intentionally prevented {demotion_label}."
+        "This remains a Category I finding; firm-floor markers are not "
+        "permitted entry stops."
+    )
+
+
+def _startup_no_daily_loss_limit_forensic_detail(gates: Mapping[str, int]) -> str:
+    """Retain the parsed startup diagnostic without treating it as a stop."""
+    count = int(gates.get("startup_no_daily_loss_limit", 0))
+    if count <= 0:
+        return ""
+    return (
+        " [FORENSIC STARTUP MARKER] "
+        f"startup_no_daily_loss_limit={count}; configuration diagnostic only, "
+        "not a permitted entry stop."
     )
 
 # Issue #384 — execution cross-check tolerance for the `expected_but_not_emitted`
@@ -7049,13 +7057,11 @@ def _loud_firm_floor_config_detail(
 # the emission counter NOR the broker fills account for them.
 EXPECTED_NOT_EMITTED_EXEC_DRIFT_TOLERANCE = 2
 
-# Issue #581 — a risk-gate soft-block is treated as "covering the session" (and
-# so demotes a would-be Category I finding to D_RISK_GATE) when the seat hit the
-# one-shot `_persistent` escalation (risk.py: ≥15min unmeasurable) OR the span
-# between its first and last soft-block marker is at least this many seconds.
-# 30 min is a conservative floor — well beyond a transient startup-window block
-# (a single throttled warning) but comfortably inside any real session-eating
-# gate, so a brief block can never mask a genuine feed/eval divergence.
+# Issue #581 — a risk-gate soft-block spans the session when the first and last
+# markers are at least this far apart. The max-drawdown unloaded-balance marker
+# remains historical forensic telemetry under #2022 and cannot demote Category
+# I. The threshold is retained solely to characterize bounded evidence without
+# treating a brief startup marker as session coverage.
 RISK_GATE_SESSION_COVERAGE_SECONDS = 1800
 
 
@@ -7536,8 +7542,8 @@ def compute_signal_parity(
       - explainable                (True iff every suppressed signal maps
                                     to an EXPLAINABLE_GATES marker hit)
       - risk_gate_softblock        (#581 — {reason, count, persistent,
-                                    span_secs, session_covering}; drives the
-                                    Category I → D_RISK_GATE demotion)
+                                    span_secs, session_covering}; forensic
+                                    telemetry, never a #2022 stop)
 
     Loud-on-empty: every numeric field is an `int`, never `None` masked to
     0; consumers can rely on `>= 1` semantics without `${VAR:-0}` fallback
@@ -7549,8 +7555,8 @@ def compute_signal_parity(
     gate_counts = log_info.get("suppression_gates_by_strategy", {}) if log_info else {}
     bt_counts = bt_entry_counts or {}
     # Issue #581 — per-strategy risk-gate soft-block evidence (see
-    # parse_executor_logs). Used by render_signal_parity to demote a
-    # session-covering soft-block from Category I to D_RISK_GATE.
+    # parse_executor_logs). It remains forensic telemetry; #2022 does not
+    # permit the historical max-drawdown marker to demote Category I.
     sb_counts = log_info.get("risk_gate_softblock_by_strategy", {}) if log_info else {}
     sb_persistent = (
         log_info.get("risk_gate_softblock_persistent_strategy_ids", set())
@@ -7585,8 +7591,8 @@ def compute_signal_parity(
     )
     # #969 — (sid, reason) firm-floor first/last timestamps captured at
     # parse time. A protective reason's span clearing the 1800s session
-    # coverage threshold elevates an explainable count-demoted finding to
-    # a chronic (lower-urgency) operator-visible warning.
+    # coverage threshold is chronic forensic telemetry for the summary and
+    # JSONL; #2022 keeps the associated missing submission in Category I.
     ff_span_map = (
         log_info.get("firm_floor_span_by_strategy_reason", {}) if log_info else {}
     )
@@ -7785,10 +7791,10 @@ def compute_signal_parity(
         )
         explainable = emitted_gap_explainable or expected_gap_explainable
 
-        # Issue #581 — summarise this seat's risk-gate soft-block run. A gate
-        # that soft-blocks entries (without disabling the seat) across the
-        # session explains 0 fills + backtest signals; render_signal_parity
-        # demotes that from Category I to D_RISK_GATE.
+        # Issue #581 — summarise this seat's risk-gate soft-block run as
+        # forensic telemetry. The currently parsed unloaded-balance reason is
+        # deprecated under #2022 and cannot explain missing submissions or
+        # demote Category I.
         #
         # `session_covering` is SPAN-based: the first→last soft-block marker span
         # must clear RISK_GATE_SESSION_COVERAGE_SECONDS. We deliberately do NOT
@@ -8162,7 +8168,6 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     loud_config_gate=loud_config_gate,
                     gates=hard_gates,
                     record_top_gate=r.get("top_gate"),
-                    demotion_label="protective-count explainable demotion",
                 )
                 if loud_config_gate else ""
             )
@@ -8349,14 +8354,10 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         ),
                     })
                     continue
-                # Issue #581 — risk-gate dissolution. A seat that executed
-                # NOTHING (executed == 0) AND was risk-gate soft-blocked across
-                # the session is D_RISK_GATE, not a feed/eval divergence: the
-                # gate ate the trading window. Demote — suppresses the false
-                # HARD Category I alert (same dissolution #565 applied for the
-                # 2026-06-10 audit). We require executed == 0: if the seat DID
-                # execute, the soft-block did NOT cover the window, so a real
-                # partial divergence must still raise Category I (anti-mask).
+                # Issue #581 — historical soft-block evidence remains Category
+                # I under #2022. The executed==0 guard below is retained only
+                # for any future permissible stop evidence; it cannot promote
+                # the deprecated unloaded-balance marker into D_RISK_GATE.
                 sb = r.get("risk_gate_softblock") or {}
                 if (
                     executed == 0
@@ -8404,9 +8405,11 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             loud_config_gate=loud_config_gate,
                             gates=hard_gates,
                             record_top_gate=r.get("top_gate"),
-                            demotion_label="protective-count D_RISK_GATE demotion",
                         )
                         if loud_config_gate else ""
+                    )
+                    startup_forensic_detail = _startup_no_daily_loss_limit_forensic_detail(
+                        r["suppression_gates_fired"]
                     )
                     findings.append({
                         "kind": "I_SUPPRESSION_DIVERGENCE",
@@ -8421,7 +8424,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             f"and executed only {executed}. "
                             f"Bars are fresh ({r['data_fresh_reason']}) — possible "
                             f"market-data feed gap, bar-export issue, or strategy-eval drift."
-                            f"{loud_config_detail}"
+                            f"{loud_config_detail}{startup_forensic_detail}"
                         ),
                     })
 
@@ -8626,12 +8629,13 @@ def _post_telegram_loud(
     chat_id: str,
     text_body: str,
     caller_label: str,
-    transport=None,
+    transport: object | None = None,
 ) -> bool:
     """Dispatch through shared notify() with loud delivery-failure handling.
 
-    Returns True only when notify() confirms delivery. The shared notifier owns
-    Telegram transport behavior and its response handling.
+    ``transport`` is a deprecated compatibility argument and is intentionally
+    ignored: the shared notifier owns Telegram transport selection and response
+    handling. Returns True only when notify() confirms delivery.
     """
     alert_type = (
         "post_market_audit_daily_signal_parity_summary"
@@ -8653,9 +8657,9 @@ def _post_telegram_loud(
         )
         if delivered:
             return True
-        status, body = "delivery failure", ""
         print(
-            f"{caller_label}: Telegram returned HTTP {status}: {body[:200]}",
+            f"{caller_label}: notifier delivery failed while dispatching "
+            f"{alert_type} via shared notify()",
             file=sys.stderr,
         )
         return False

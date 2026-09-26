@@ -432,6 +432,8 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
     const code = typeof error === 'object' && error && 'code' in error ? String((error as { code?: unknown }).code) : '';
     return { outcome: code === '23505' ? 'conflict' : 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: code === '23505' ? 'unique_conflict' : 'database_policy_blocked' };
   }
-  await warnStopFloorProxyRisk(q, committed.assignment_id!, 'fast_activation');
+  if (!committed.replayed && committed.assignment_id) {
+    await warnStopFloorProxyRisk(q, committed.assignment_id, 'fast_activation');
+  }
   return withCurrentAck(q, committed, request.idempotency_key, dependencies);
 }

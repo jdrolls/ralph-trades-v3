@@ -707,7 +707,9 @@ def test_send_hard_telegram_alert_dispatches_through_notify(monkeypatch):
     findings = [{"subkind": "expected_but_not_emitted", "strategy_id": 1,
                  "count": 1, "detail": "x"}]
 
-    assert mod.send_hard_telegram_alert(findings, date(2026, 5, 19)) is True
+    assert mod.send_hard_telegram_alert(
+        findings, date(2026, 5, 19), transport=object()
+    ) is True
     assert calls == [(
         "post_market_audit_signal_parity_hard", "2026-05-19", "CRITICAL",
         "⚠️ HARD — POST-MARKET AUDIT — 2026-05-19\n"
@@ -716,7 +718,7 @@ def test_send_hard_telegram_alert_dispatches_through_notify(monkeypatch):
     )]
 
 
-def test_send_hard_telegram_alert_returns_false_and_logs_notify_failure(monkeypatch, capsys):
+def test_send_hard_telegram_alert_returns_false_and_logs_generic_notify_failure(monkeypatch, capsys):
     mod = load_post_market_audit_module()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
@@ -727,7 +729,11 @@ def test_send_hard_telegram_alert_returns_false_and_logs_notify_failure(monkeypa
 
     assert mod.send_hard_telegram_alert(findings, date(2026, 5, 19)) is False
     assert len(calls) == 1
-    assert "Telegram returned HTTP delivery failure" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "notifier delivery failed" in error
+    assert "post_market_audit_signal_parity_hard" in error
+    assert "shared notify()" in error
+    assert "HTTP" not in error
 
 
 def test_send_hard_telegram_alert_returns_false_and_logs_notify_exception(monkeypatch, capsys):
@@ -904,7 +910,7 @@ def _expected_gap_record(strategy_id: int, gates: dict, top_gate: str | None):
     }
 
 
-def test_render_signal_parity_startup_no_dll_marker_remains_category_i():
+def test_render_signal_parity_startup_no_dll_marker_remains_category_i_with_forensics():
     """A missing-DLL diagnostic cannot explain a missing submission."""
     mod = load_post_market_audit_module()
     rec = _expected_gap_record(
@@ -923,6 +929,8 @@ def test_render_signal_parity_startup_no_dll_marker_remains_category_i():
     assert len(hard) == 1
     assert hard[0]["strategy_id"] == 353
     assert hard[0]["top_gate"] is None
+    assert "[FORENSIC STARTUP MARKER] startup_no_daily_loss_limit=3" in hard[0]["detail"]
+    assert "not a permitted entry stop" in hard[0]["detail"]
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
     assert not any("#949 demoted Category I" in line for line in lines)
 
@@ -972,7 +980,7 @@ def test_compute_signal_parity_startup_no_dll_marker_does_not_explain_gap():
     assert records[0]["top_gate"] == "startup_no_daily_loss_limit"
 
 
-def test_compute_signal_parity_marks_firm_floor_expected_gap_explainable_by_gate_counts():
+def test_compute_signal_parity_keeps_firm_floor_expected_gap_unexplained():
     mod = load_post_market_audit_module()
     log_info = {
         "signal_emit_by_strategy": {364: 0},
@@ -1301,11 +1309,10 @@ def test_parse_executor_logs_captures_risk_gate_softblock(monkeypatch):
 
 
 # ────────────────────────────────────────────────────────────────────────
-# Issue #969: chronic firm-floor demotion. A count-covered gap whose
-# protective firm-floor reason has a same-reason span ≥ 1800s earns a
-# distinct subkind + lower-urgency operator warning + chronic metadata;
-# transient (< 1800s) demotions keep the pre-#969 "demoted_to_risk_gate"
-# shape. config_missing / config_error stay loud Category I (#965).
+# Issue #969 / #2022: chronic firm-floor telemetry. A protective firm-floor
+# reason with a same-reason span ≥ 1800s earns chronic forensic metadata and
+# an operator-visible summary suffix, but never explains a missing submission
+# or demotes Category I. Config markers remain loud Category I too.
 # ────────────────────────────────────────────────────────────────────────
 
 
@@ -1471,14 +1478,14 @@ def test_969_record_firm_floor_span_ignores_timeless_input():
 
 
 @pytest.mark.parametrize(
-    "span_secs, expected_subkind, expected_chronic",
+    "span_secs, expected_chronic",
     [
-        (1799.9, "demoted_to_risk_gate", False),  # just under floor
-        (1800.0, "chronic_firm_floor_gate", True),  # exact floor
-        (3600.0, "chronic_firm_floor_gate", True),  # well above floor
+        (1799.9, False),  # just under floor
+        (1800.0, True),  # exact floor
+        (3600.0, True),  # well above floor
     ],
 )
-def test_969_threshold_boundary_via_compute(span_secs, expected_subkind, expected_chronic):
+def test_2022_firm_floor_chronic_threshold_via_compute(span_secs, expected_chronic):
     """#969 — pin the 1800s threshold via compute_signal_parity. A
     firm_floor span at 1799.9s is transient; ≥ 1800s is chronic. Driving
     through compute_signal_parity (not hand-built ff_blocks) ensures the
@@ -1527,7 +1534,7 @@ def test_969_threshold_boundary_via_compute(span_secs, expected_subkind, expecte
         "firm_floor_stale_snapshot",
     ],
 )
-def test_974_all_protective_firm_floor_reasons_can_drive_chronic_demotion(reason):
+def test_2022_all_protective_firm_floor_reasons_remain_category_i_with_chronic_forensics(reason):
     mod = load_post_market_audit_module()
     sid = 974
     log_info = {
@@ -1561,10 +1568,8 @@ def test_974_all_protective_firm_floor_reasons_can_drive_chronic_demotion(reason
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
 
 
-def test_969_chronic_render_warns_without_hard_category_i():
-    """#969 — chronic demotion: distinct subkind, operator warning
-    naming strategy/reason/duration, chronic metadata on the finding,
-    NEVER a hard I_SUPPRESSION_DIVERGENCE."""
+def test_2022_chronic_firm_floor_render_warns_with_category_i():
+    """Chronic firm-floor evidence remains forensic and Category I."""
     mod = load_post_market_audit_module()
     rec = _record(
         364,
@@ -1588,22 +1593,20 @@ def test_969_chronic_render_warns_without_hard_category_i():
 
 
 @pytest.mark.parametrize(
-    "gates, chronic_reason, dominant_gate",
+    "gates, chronic_reason",
     [
         (
             {"firm_floor_snapshot_breaker": 1, "firm_floor_stale_snapshot": 3},
-            "firm_floor_stale_snapshot",
             "firm_floor_stale_snapshot",
         ),
         (
             {"daily_loss_limit": 1, "firm_floor_stale_snapshot": 2},
             "firm_floor_stale_snapshot",
-            "firm_floor_stale_snapshot",
         ),
     ],
 )
-def test_974_mixed_explainable_gates_preserve_chronic_metadata(
-    gates, chronic_reason, dominant_gate
+def test_2022_mixed_permissible_and_forensic_gates_preserve_chronic_metadata(
+    gates, chronic_reason
 ):
     mod = load_post_market_audit_module()
     rec = _record(
@@ -1633,7 +1636,7 @@ def test_974_mixed_explainable_gates_preserve_chronic_metadata(
     assert not any("#949 demoted Category I" in line for line in lines)
 
 
-def test_969_mixed_unrelated_dominant_gate_keeps_demoted_subkind_with_chronic_metadata():
+def test_2022_mixed_unrelated_gate_keeps_category_i_with_chronic_metadata():
     mod = load_post_market_audit_module()
     rec = _record(
         969,
@@ -1657,9 +1660,8 @@ def test_969_mixed_unrelated_dominant_gate_keeps_demoted_subkind_with_chronic_me
     assert not any("#949 demoted Category I" in line for line in lines)
 
 
-def test_969_transient_render_keeps_pre_969_shape():
-    """#969 — sub-threshold span demotes via the pre-#969 subkind, with
-    no chronic warning, no chronic metadata, and no hard Cat I."""
+def test_2022_transient_firm_floor_render_stays_category_i():
+    """A sub-threshold span remains Category I without chronic metadata."""
     mod = load_post_market_audit_module()
     rec = _record(
         364,
@@ -1817,7 +1819,7 @@ def test_969_emitted_gap_mixed_protective_and_loud_config_attribution():
     assert "Top gate: firm_floor_config_error." in hard[0]["detail"]
     assert "Loud firm-floor config failure `firm_floor_config_error`" in hard[0]["detail"]
     assert "record top_gate remains `firm_floor_stale_snapshot`" in hard[0]["detail"]
-    assert "prevented protective-count explainable demotion" in hard[0]["detail"]
+    assert "firm-floor markers are not permitted entry stops" in hard[0]["detail"]
 
 
 @pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
@@ -1887,7 +1889,7 @@ def test_969_config_loud_mixed_with_protective_counts_stays_category_i(config_ga
     }
     assert f"Loud firm-floor config failure `{config_gate}`" in hard[0]["detail"]
     assert "record top_gate remains `firm_floor_stale_snapshot`" in hard[0]["detail"]
-    assert "intentionally prevented protective-count D_RISK_GATE demotion" in hard[0]["detail"]
+    assert "firm-floor markers are not permitted entry stops" in hard[0]["detail"]
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
 
@@ -1920,11 +1922,8 @@ def test_969_render_legacy_mixed_config_record_stays_category_i(config_gate):
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
 
 
-def test_969_route_demoted_risk_gate_dedupes_and_enriches():
-    """#969 — chronic and transient demoted findings share kind=
-    I_DEMOTED_RISK_GATE so route_demoted_risk_gate dedupes them into one
-    D_RISK_GATE row (no double-count, no split cohort), and enriches
-    the existing row with the firm-floor gate reason."""
+def test_route_legacy_demoted_risk_gate_dedupes_and_enriches():
+    """The generic legacy demotion router still deduplicates its input."""
     from collections import defaultdict
     mod = load_post_market_audit_module()
     categories = defaultdict(list)
@@ -1953,7 +1952,7 @@ def test_969_route_demoted_risk_gate_dedupes_and_enriches():
     assert "no trades" in rows[0]["explanation"]
 
 
-def test_969_route_demoted_risk_gate_preserves_chronic_contributor_context():
+def test_route_legacy_demoted_risk_gate_preserves_chronic_contributor_context():
     from collections import defaultdict
     mod = load_post_market_audit_module()
     categories = defaultdict(list)
@@ -1978,10 +1977,8 @@ def test_969_route_demoted_risk_gate_preserves_chronic_contributor_context():
     assert "#581" not in explanation
 
 
-def test_969_jsonl_preserves_chronic_metadata(tmp_path, monkeypatch):
-    """#969 — write_signal_parity_jsonl preserves chronic subkind +
-    metadata on the demoted_to_risk_gate payload. Redirects the sidecar
-    dir to a per-test tmp location so the test is hermetic."""
+def test_jsonl_preserves_legacy_demoted_chronic_metadata(tmp_path, monkeypatch):
+    """The sidecar preserves legacy demotion metadata without invoking it."""
     mod = load_post_market_audit_module()
     expected_jsonl = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
     records = [{
@@ -2171,7 +2168,7 @@ def test_969_fixture_loud_config_parse_compute_render_jsonl_telegram(
     }
     assert f"Loud firm-floor config failure `{config_gate}`" in hard["detail"]
     assert "record top_gate remains `firm_floor_stale_snapshot`" in hard["detail"]
-    assert "intentionally prevented protective-count D_RISK_GATE demotion" in hard["detail"]
+    assert "firm-floor markers are not permitted entry stops" in hard["detail"]
     assert demoted == []
     assert any("CATEGORY I" in ln for ln in lines)
     assert not any("chronic firm-floor" in ln for ln in lines)
@@ -2203,7 +2200,7 @@ def test_969_fixture_loud_config_parse_compute_render_jsonl_telegram(
     assert f"Strategy {sid}: live engine missed 3 signal(s)" in text
     assert f"Loud firm-floor config failure `{config_gate}`" in text
     assert "record top_gate remains `firm_floor_stale_snapshot`" in text
-    assert "intentionally prevented protective-count D_RISK_GATE demotion" in text
+    assert "firm-floor markers are not permitted entry stops" in text
 
 
 def _compute_1308_record(mod, emitted, executed, rejections=1, gates=None):

@@ -899,3 +899,84 @@ class TestAccountRiskObservationThrottling:
             ) == (True, "")
             assert _call(rm, **breached) == (True, "")
         assert caplog.text.count("real_account_near_drawdown_floor_observed") == 3
+
+    @pytest.mark.parametrize(
+        ("has_real_account", "backtest_faithful"),
+        [(False, False), (True, True)],
+        ids=["loaded_bench", "backtest_faithful_real_seat"],
+    )
+    def test_loaded_carried_loss_observes_effective_total_and_rearms(
+        self, monkeypatch, caplog, has_real_account, backtest_faithful
+    ):
+        """Loaded non-real and faithful seats retain carried-loss diagnostics."""
+        clock = {"now": 1_000.0}
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
+        caplog.set_level(logging.ERROR)
+        rm = RiskManager()
+        rm._backtest_faithful = backtest_faithful
+        carried_loss = dict(
+            total_pnl=-1_500.0, historical_pnl=-501.0,
+            current_balance=49_000.0, high_water_mark=50_000.0,
+            max_drawdown=2_000.0, has_real_account=has_real_account,
+        )
+
+        for _ in range(3):
+            assert _call(rm, **carried_loss) == (True, "")
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == 1
+        assert "effective_total=-2001.0 real_dd=-1000.00" in caplog.text
+
+        clock["now"] += 299.0
+        assert _call(rm, **carried_loss) == (True, "")
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == 1
+
+        assert _call(rm, **{**carried_loss, "historical_pnl": -499.0}) == (True, "")
+        assert _call(rm, **carried_loss) == (True, "")
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == 2
+
+    def test_loaded_real_drawdown_does_not_duplicate_effective_total_observation(
+        self, caplog
+    ):
+        caplog.set_level(logging.ERROR)
+        rm = RiskManager()
+        assert _call(
+            rm, total_pnl=-1_500.0, historical_pnl=-501.0,
+            current_balance=47_000.0, high_water_mark=50_000.0,
+            max_drawdown=2_000.0, has_real_account=False,
+        ) == (True, "")
+        assert "max_drawdown_hit_observed_real" in caplog.text
+        assert "max_drawdown_hit_observed_effective_total" not in caplog.text
+
+    def test_near_floor_config_error_throttles_and_rearms_after_lookup_recovery(
+        self, monkeypatch, caplog
+    ):
+        clock = {"now": 1_000.0}
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
+        caplog.set_level(logging.WARNING)
+        rm = RiskManager()
+        failing = {"value": True}
+        module = ModuleType("src.core.firm_configs")
+
+        def get_firm_config(_firm, _size):
+            if failing["value"]:
+                raise RuntimeError("firm configuration unavailable")
+            return SimpleNamespace(trailing_drawdown=2_500.0, lock_drawdown_after=0.0)
+
+        module.get_firm_config = get_firm_config
+        lookup = dict(
+            current_balance=49_000.0, high_water_mark=50_000.0,
+            account_size=50_000.0, firm="apex", max_drawdown=None,
+        )
+        with patch.dict(sys.modules, {"src.core.firm_configs": module}):
+            for _ in range(3):
+                assert _call(rm, **lookup) == (True, "")
+            assert caplog.text.count("real_balance_gate_error") == 1
+
+            clock["now"] += 300.0
+            assert _call(rm, **lookup) == (True, "")
+            assert caplog.text.count("real_balance_gate_error") == 2
+
+            failing["value"] = False
+            assert _call(rm, **lookup) == (True, "")
+            failing["value"] = True
+            assert _call(rm, **lookup) == (True, "")
+        assert caplog.text.count("real_balance_gate_error") == 3
