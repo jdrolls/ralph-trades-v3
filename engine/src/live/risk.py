@@ -28,6 +28,15 @@ log = logging.getLogger(__name__)
 # does not return this value and never writes a max-drawdown cliff stamp.
 MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON = "max_drawdown_circuit_breaker"
 FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS = 500.0
+OBSERVATION_THROTTLE_SECONDS = 300.0
+
+
+@dataclass
+class _ObservationThrottleState:
+    """Per-condition emission and continuous-recovery timestamps."""
+
+    last_emitted_at: float
+    healthy_since: float | None = None
 
 
 def _post_unloaded_persistent_telegram(
@@ -131,7 +140,9 @@ class RiskManager:
 
         # Preserve the monitoring and helper interfaces used by operations/tests.
         self._last_unloaded_balance_log: dict[int, float] = {}
-        self._last_real_balance_observation_log: dict[tuple[int, str], float] = {}
+        self._last_real_balance_observation_log: dict[
+            tuple[int, str], _ObservationThrottleState
+        ] = {}
         self._last_observation_failure_log: dict[tuple[int, str], float] = {}
         self._first_unloaded_balance_seen: dict[int, float] = {}
         self._unloaded_balance_escalated: set[int] = set()
@@ -141,11 +152,12 @@ class RiskManager:
         # Kept empty under #2022. Executor consumers can continue to pop this
         # interface safely; diagnostics are not historical blowout events.
         self._last_cliff_detail: dict[int, dict] = {}
-        # Snapshot failures are independent telemetry conditions. Keeping their
-        # ledgers distinct lets a transition (for example stale -> near-floor)
-        # warn immediately instead of inheriting an unrelated five-minute quiet
-        # period.
-        self._last_firm_floor_log: dict[tuple[int, str], float] = {}
+        # Snapshot failures are independently throttled per reason. Each state
+        # retains its emission time through brief recoveries or reason changes,
+        # then expires only after a continuous healthy interval.
+        self._last_firm_floor_log: dict[
+            tuple[int, str], _ObservationThrottleState
+        ] = {}
 
         from src.config import get_settings
 
@@ -285,11 +297,63 @@ class RiskManager:
             exc,
         )
 
+    @staticmethod
+    def _throttled_observation_log(
+        ledger: dict[tuple[int, str], _ObservationThrottleState],
+        key: tuple[int, str],
+        level_fn,
+        message: str,
+        *args,
+    ) -> None:
+        """Log a diagnostic once per condition, preserving brief-recovery throttle.
+
+        A condition's timestamp is deliberately retained while it is healthy.
+        Only 300 seconds of continuously observed health re-arms a new episode.
+        This prevents alternating observations from bypassing the page-safe
+        diagnostic throttle while retaining a bounded per-condition ledger.
+        """
+        now = time.time()
+        state = ledger.get(key)
+        if state is None:
+            level_fn(message, *args)
+            ledger[key] = _ObservationThrottleState(last_emitted_at=now)
+            return
+
+        if (
+            state.healthy_since is not None
+            and now - state.healthy_since >= OBSERVATION_THROTTLE_SECONDS
+        ):
+            level_fn(message, *args)
+            ledger[key] = _ObservationThrottleState(last_emitted_at=now)
+            return
+
+        if now - state.last_emitted_at >= OBSERVATION_THROTTLE_SECONDS:
+            level_fn(message, *args)
+            state.last_emitted_at = now
+        # An active condition ends any candidate recovery, even when this
+        # invocation is throttled.
+        state.healthy_since = None
+
+    @staticmethod
+    def _mark_observation_healthy(
+        ledger: dict[tuple[int, str], _ObservationThrottleState],
+        key: tuple[int, str],
+    ) -> None:
+        """Expire a condition only after continuously observed healthy telemetry."""
+        state = ledger.get(key)
+        if state is None:
+            return
+        now = time.time()
+        if state.healthy_since is None:
+            state.healthy_since = now
+        elif now - state.healthy_since >= OBSERVATION_THROTTLE_SECONDS:
+            ledger.pop(key, None)
+
     def _throttled_real_balance_observation(
         self, strategy_id: int, condition: str, message: str, *args
     ) -> None:
         """Emit one account-risk observation per strategy/condition every five minutes."""
-        self._throttled_log(
+        self._throttled_observation_log(
             self._last_real_balance_observation_log,
             (strategy_id, condition),
             log.error,
@@ -298,8 +362,10 @@ class RiskManager:
         )
 
     def _clear_real_balance_observation(self, strategy_id: int, condition: str) -> None:
-        """Re-arm a condition after a measured recovery."""
-        self._last_real_balance_observation_log.pop((strategy_id, condition), None)
+        """Mark a condition healthy; sustained health re-arms its next episode."""
+        self._mark_observation_healthy(
+            self._last_real_balance_observation_log, (strategy_id, condition)
+        )
 
     def _observe_global_limits(self) -> None:
         """Alarm on crossed fleet limits without changing entry authority."""
@@ -383,7 +449,7 @@ class RiskManager:
                     self._clear_real_balance_observation(
                         strategy_id, "stale_using_strict_fallback"
                     )
-                    self._throttled_log(
+                    self._throttled_observation_log(
                         self._last_real_balance_observation_log,
                         (strategy_id, "stale_real_account_trusting_real_dd"), log.warning,
                         "real_balance_stale_real_account_trusting_real_dd: strategy_id=%d "
@@ -396,7 +462,7 @@ class RiskManager:
                         strategy_id, "stale_real_account_trusting_real_dd"
                     )
                     if effective_total < real_dd:
-                        self._throttled_log(
+                        self._throttled_observation_log(
                             self._last_real_balance_observation_log,
                             (strategy_id, "stale_using_strict_fallback"), log.warning,
                             "real_balance_stale_using_strict_fallback: strategy_id=%d "
@@ -522,7 +588,7 @@ class RiskManager:
                     strategy_id, "real_account_near_drawdown_floor_observed"
                 )
         except Exception as exc:  # observation remains fail-open
-            self._throttled_log(
+            self._throttled_observation_log(
                 self._last_real_balance_observation_log,
                 (strategy_id, "real_balance_gate_error"),
                 log.warning,
@@ -627,18 +693,20 @@ class RiskManager:
     def _record_firm_floor_observation(
         self, strategy_id: int, reason: str, message: str, *args
     ) -> None:
-        """Log a firm-floor condition and re-arm every condition it replaced."""
+        """Log a firm-floor condition without letting reason changes bypass throttle."""
         key = (strategy_id, reason)
         for existing_key in tuple(self._last_firm_floor_log):
             if existing_key[0] == strategy_id and existing_key != key:
-                self._last_firm_floor_log.pop(existing_key, None)
-        self._throttled_log(self._last_firm_floor_log, key, log.error, message, *args)
+                self._mark_observation_healthy(self._last_firm_floor_log, existing_key)
+        self._throttled_observation_log(
+            self._last_firm_floor_log, key, log.error, message, *args
+        )
 
     def _clear_firm_floor_observations(self, strategy_id: int) -> None:
-        """Re-arm snapshot condition warnings after a healthy measurement."""
+        """Mark snapshot conditions healthy; sustained recovery re-arms them."""
         for key in tuple(self._last_firm_floor_log):
             if key[0] == strategy_id:
-                self._last_firm_floor_log.pop(key, None)
+                self._mark_observation_healthy(self._last_firm_floor_log, key)
 
     def _clear_unloaded_tracking(self, strategy_id: int) -> None:
         """Re-arm unloaded-balance monitoring after a loaded balance observation."""

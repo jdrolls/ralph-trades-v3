@@ -525,7 +525,41 @@ class TestSnapshotObservationCompatibility:
         assert caplog.text.count("firm_floor_telemetry_stale") == 1
         assert caplog.text.count("firm_floor_distance_observed") == 1
 
-    def test_healthy_snapshot_rearms_a_later_breach(self, caplog):
+    def test_alternating_snapshot_reasons_keep_each_throttle_timestamp(
+        self, monkeypatch, caplog
+    ):
+        clock = {"now": 1_000.0}
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
+            stale = dict(
+                strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=53_000.0,
+                snapshot_stale=True, high_water_mark=52_000.0, firm="tradeify",
+                account_size=50_000.0, contract_worst_case_loss=500.0,
+                real_balance_safety_buffer=2.0,
+            )
+            breach = {**stale, "snapshot_balance": 49_000.0, "snapshot_stale": False}
+            safe = {**stale, "snapshot_stale": False}
+
+            for decision in (stale, breach, stale, breach):
+                assert rm._firm_floor_snapshot_decision(**decision)
+                clock["now"] += 1.0
+            assert caplog.text.count("firm_floor_telemetry_stale") == 1
+            assert caplog.text.count("firm_floor_distance_observed") == 1
+
+            # A continuously healthy snapshot expires both recorded conditions.
+            assert rm._firm_floor_snapshot_decision(**safe) == ""
+            clock["now"] += 300.0
+            assert rm._firm_floor_snapshot_decision(**safe) == ""
+            assert rm._firm_floor_snapshot_decision(**stale) == "firm_floor_stale_snapshot"
+            assert rm._firm_floor_snapshot_decision(**breach) == "firm_floor_snapshot_breaker"
+        assert caplog.text.count("firm_floor_telemetry_stale") == 2
+        assert caplog.text.count("firm_floor_distance_observed") == 2
+
+    def test_healthy_snapshot_rearms_a_later_breach(self, monkeypatch, caplog):
+        clock = {"now": 1_000.0}
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
         caplog.set_level(logging.ERROR)
         rm = self._rm()
         with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
@@ -535,10 +569,16 @@ class TestSnapshotObservationCompatibility:
                 account_size=50_000.0, contract_worst_case_loss=500.0,
                 real_balance_safety_buffer=2.0,
             )
+            safe = {**breach, "snapshot_balance": 53_000.0}
             assert rm._firm_floor_snapshot_decision(**breach) == "firm_floor_snapshot_breaker"
-            assert rm._firm_floor_snapshot_decision(
-                **{**breach, "snapshot_balance": 53_000.0}
-            ) == ""
+            assert rm._firm_floor_snapshot_decision(**safe) == ""
+            # A one-tick healthy result cannot create a fresh error episode.
+            assert rm._firm_floor_snapshot_decision(**breach) == "firm_floor_snapshot_breaker"
+            assert caplog.text.count("firm_floor_distance_observed") == 1
+
+            assert rm._firm_floor_snapshot_decision(**safe) == ""
+            clock["now"] += 300.0
+            assert rm._firm_floor_snapshot_decision(**safe) == ""
             assert rm._firm_floor_snapshot_decision(**breach) == "firm_floor_snapshot_breaker"
         assert caplog.text.count("firm_floor_distance_observed") == 2
 
@@ -896,6 +936,15 @@ class TestAccountRiskObservationThrottling:
         assert _call(rm, real_balance_stale=True, **balance_kwargs) == (True, "")
         assert caplog.text.count(message) == 2
 
+        # A brief fresh tick cannot clear the prior emission timestamp.
+        assert _call(rm, real_balance_stale=False, **balance_kwargs) == (True, "")
+        assert _call(rm, real_balance_stale=True, **balance_kwargs) == (True, "")
+        assert caplog.text.count(message) == 2
+
+        # Continuously healthy telemetry for a full throttle window re-arms a
+        # later stale episode.
+        assert _call(rm, real_balance_stale=False, **balance_kwargs) == (True, "")
+        clock["now"] += 300.0
         assert _call(rm, real_balance_stale=False, **balance_kwargs) == (True, "")
         assert _call(rm, real_balance_stale=True, **balance_kwargs) == (True, "")
         assert caplog.text.count(message) == 3
@@ -920,10 +969,18 @@ class TestAccountRiskObservationThrottling:
         assert _call(rm, **breached) == (True, "")
         assert caplog.text.count("max_drawdown_hit_observed_real") == 2
 
-        assert _call(
-            rm, current_balance=49_000.0, high_water_mark=50_000.0,
+        # A one-tick recovery cannot reset the drawdown diagnostic throttle.
+        recovered = dict(
+            current_balance=49_000.0, high_water_mark=50_000.0,
             max_drawdown=2_000.0, has_real_account=True,
-        ) == (True, "")
+        )
+        assert _call(rm, **recovered) == (True, "")
+        assert _call(rm, **breached) == (True, "")
+        assert caplog.text.count("max_drawdown_hit_observed_real") == 2
+
+        assert _call(rm, **recovered) == (True, "")
+        clock["now"] += 300.0
+        assert _call(rm, **recovered) == (True, "")
         assert _call(rm, **breached) == (True, "")
         assert caplog.text.count("max_drawdown_hit_observed_real") == 3
 
@@ -968,11 +1025,18 @@ class TestAccountRiskObservationThrottling:
             assert _call(rm, **breached) == (True, "")
             assert caplog.text.count("real_account_near_drawdown_floor_observed") == 2
 
-            assert _call(
-                rm, max_drawdown=None, current_balance=49_000.0,
+            recovered = dict(
+                max_drawdown=None, current_balance=49_000.0,
                 high_water_mark=50_000.0, account_size=50_000.0, firm="apex",
                 contract_worst_case_loss=500.0,
-            ) == (True, "")
+            )
+            assert _call(rm, **recovered) == (True, "")
+            assert _call(rm, **breached) == (True, "")
+            assert caplog.text.count("real_account_near_drawdown_floor_observed") == 2
+
+            assert _call(rm, **recovered) == (True, "")
+            clock["now"] += 300.0
+            assert _call(rm, **recovered) == (True, "")
             assert _call(rm, **breached) == (True, "")
         assert caplog.text.count("real_account_near_drawdown_floor_observed") == 3
 
@@ -1012,6 +1076,12 @@ class TestAccountRiskObservationThrottling:
         assert _call(rm, **carried_loss) == (True, "")
         assert caplog.text.count("max_drawdown_hit_observed_effective_total") == expected_count
 
+        assert _call(rm, **{**carried_loss, "historical_pnl": -499.0}) == (True, "")
+        assert _call(rm, **carried_loss) == (True, "")
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == expected_count
+
+        assert _call(rm, **{**carried_loss, "historical_pnl": -499.0}) == (True, "")
+        clock["now"] += 300.0
         assert _call(rm, **{**carried_loss, "historical_pnl": -499.0}) == (True, "")
         assert _call(rm, **carried_loss) == (True, "")
         assert caplog.text.count("max_drawdown_hit_observed_effective_total") == (
@@ -1061,6 +1131,14 @@ class TestAccountRiskObservationThrottling:
             assert caplog.text.count("real_balance_gate_error") == 2
 
             failing["value"] = False
+            assert _call(rm, **lookup) == (True, "")
+            failing["value"] = True
+            assert _call(rm, **lookup) == (True, "")
+            assert caplog.text.count("real_balance_gate_error") == 2
+
+            failing["value"] = False
+            assert _call(rm, **lookup) == (True, "")
+            clock["now"] += 300.0
             assert _call(rm, **lookup) == (True, "")
             failing["value"] = True
             assert _call(rm, **lookup) == (True, "")
