@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -286,20 +286,54 @@ async def test_copy_aware_reconcile_closed_market_preserves_funded_follower_stat
 
 
 @pytest.mark.asyncio
-async def test_copy_aware_reconcile_preserves_funded_follower_after_early_close(monkeypatch):
-    """An authoritative NQ early close must guard funded follower closeposition."""
+async def test_copy_aware_reconcile_preserves_funded_follower_after_midweek_early_close(monkeypatch):
+    """An authoritative Thanksgiving early close cannot imply an 18:00 reopen."""
     from src.utils import trading_calendar
 
     executor = _follower_executor()
-    early_close = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)  # 13:00 ET
-    after_close = datetime(2026, 11, 27, 13, 0, tzinfo=ET)
+    thanksgiving = datetime(2026, 11, 26, 18, 0, tzinfo=timezone.utc)
+    after_close = datetime(2026, 11, 26, 18, 0, tzinfo=ET)
     monkeypatch.setattr(
         trading_calendar,
         "get_early_close",
-        lambda d, root: early_close if d == after_close.date() and root == "NQ" else None,
+        lambda d, root: thanksgiving if d == after_close.date() and root == "NQ" else None,
     )
     executor._is_cme_market_open = lambda **kwargs: instrument_market_open(
         kwargs.get("instrument"), after_close,
+    )
+    executor._notify_flatten_deadline_missed = AsyncMock()
+    strategy = SimpleNamespace(
+        id=1379,
+        broker_account_name="SimCT-Apex-1",
+        follower_accounts=["APEX2573690000058"],
+    )
+    executor._check_follower_divergence = AsyncMock(
+        return_value=[("APEX2573690000058", 0, -1)]
+    )
+    executor.ct_trader = SimpleNamespace(
+        flatten_position=AsyncMock(return_value=True),
+        get_positions=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
+    monkeypatch.setattr(executor_module.asyncio, "sleep", AsyncMock())
+
+    await executor._reconcile_followers_after_master_flatten(strategy, "NQ SEP26", "test")
+
+    executor.ct_trader.flatten_position.assert_not_awaited()
+    assert executor._record_rejection_event.call_args.kwargs["action_taken"] == "market_closed_preserved_oco"
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_copy_aware_reconcile_preserves_funded_follower_before_full_monday_closure(monkeypatch):
+    """A calendar-confirmed Monday closure blocks Sunday's apparent 18:00 reopen."""
+    from src.utils.trading_calendar import is_trading_day
+
+    executor = _follower_executor()
+    sunday_reopen = datetime(2028, 12, 24, 18, 0, tzinfo=ET)
+    assert is_trading_day(date(2028, 12, 25)) is False
+    executor._is_cme_market_open = lambda **kwargs: instrument_market_open(
+        kwargs.get("instrument"), sunday_reopen,
     )
     executor._notify_flatten_deadline_missed = AsyncMock()
     strategy = SimpleNamespace(

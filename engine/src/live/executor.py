@@ -11210,28 +11210,73 @@ class StrategyExecutor:
         now = self._session_flatten_now(session)
         return session.is_active(now) and session.should_flatten(now)
 
-    def _session_flatten_deadline_passed(self, strategy: LiveStrategy) -> bool:
-        """Return whether today's configured session close has passed.
+    def _session_flatten_missed_close(
+        self, strategy: LiveStrategy,
+    ) -> Optional[datetime]:
+        """Return the overdue close owned by ``strategy``, if any.
 
-        This is deliberately calendar-aware, so a Saturday or Sunday never
-        manufactures a missed-Friday page. Overnight sessions use the session
-        start-day when evaluating their post-midnight close.
+        Once a configured session is inactive, locate its latest *completed*
+        close rather than treating the current weekday as its close date. This
+        keeps a Friday day-session close owned by Friday throughout the weekend
+        and a Friday-started overnight session's close owned by Saturday, giving
+        the monitor a stable dedup key in either intersession gap.
         """
         session = getattr(strategy, "session", None)
         if session is None or getattr(strategy, "current_position", 0) == 0:
-            return False
+            return None
         now = self._session_flatten_now(session)
-        day_name = now.strftime("%a")
+        # The configured window is the first authority: never call an active
+        # position a missed deadline merely because an overnight wall clock is
+        # numerically past its morning end time.
+        if session.is_active(now):
+            return None
         if session.start_time < session.end_time:
-            return day_name in session.trading_days and now.time() >= session.end_time
-        prior_day_name = (now - timedelta(days=1)).strftime("%a")
-        return (
-            (day_name in session.trading_days and now.time() >= session.end_time)
-            or (
-                prior_day_name in session.trading_days
-                and session.end_time <= now.time() < session.start_time
+            # A day session owns the close on its configured trading date. If
+            # the monitor begins on Saturday or Sunday, the current date is not
+            # a trading day but a Friday position is still an overdue safety
+            # condition. Walk the same bounded week as overnight sessions to
+            # find its actual completed close.
+            for days_ago in range(8):
+                session_date = now.date() - timedelta(days=days_ago)
+                if session_date.strftime("%a") not in session.trading_days:
+                    continue
+                close = datetime.combine(
+                    session_date, session.end_time, tzinfo=now.tzinfo,
+                )
+                if close <= now:
+                    return close
+            return None
+
+        # Check both portions of an overnight session against its actual start
+        # date. SessionConfig.is_active intentionally retains its historical
+        # wall-clock day semantics for entry filtering; deadline ownership must
+        # instead follow the close that a started session actually reaches.
+        for start_date in (now.date(), now.date() - timedelta(days=1)):
+            if start_date.strftime("%a") not in session.trading_days:
+                continue
+            start = datetime.combine(start_date, session.start_time, tzinfo=now.tzinfo)
+            close = datetime.combine(
+                start_date + timedelta(days=1), session.end_time, tzinfo=now.tzinfo,
             )
-        )
+            if start <= now < close:
+                return None
+
+        # We are in an intersession gap. Walk no further than one complete week
+        # to find the latest configured start whose close has actually passed.
+        for days_ago in range(8):
+            start_date = now.date() - timedelta(days=days_ago)
+            if start_date.strftime("%a") not in session.trading_days:
+                continue
+            close = datetime.combine(
+                start_date + timedelta(days=1), session.end_time, tzinfo=now.tzinfo,
+            )
+            if close <= now:
+                return close
+        return None
+
+    def _session_flatten_deadline_passed(self, strategy: LiveStrategy) -> bool:
+        """Return whether a configured session close is overdue and unflattened."""
+        return self._session_flatten_missed_close(strategy) is not None
 
     def _snapshot_session_flatten_candidates(self) -> set[int]:
         """Take a time-independent pre-close ownership snapshot."""
@@ -11356,14 +11401,18 @@ class StrategyExecutor:
                     await self._flatten_session_snapshot(due)
                 else:
                     for strategy in tuple(self.strategies):
-                        if not self._session_flatten_deadline_passed(strategy):
+                        missed_close = self._session_flatten_missed_close(strategy)
+                        if missed_close is None:
                             continue
-                        session = strategy.session
                         missed_dates = getattr(self, "_session_flatten_missed_dates", None)
                         if missed_dates is None:
                             missed_dates = {}
                             self._session_flatten_missed_dates = missed_dates
-                        session_date = self._session_flatten_now(session).date()
+                        # Deduplicate by the actual session close, not the
+                        # monitor's calendar date. A Friday-started overnight
+                        # session closes Saturday and remains one miss through
+                        # the weekend gap.
+                        session_date = missed_close.date()
                         if missed_dates.get(strategy.id) == session_date:
                             continue
                         missed_dates[strategy.id] = session_date

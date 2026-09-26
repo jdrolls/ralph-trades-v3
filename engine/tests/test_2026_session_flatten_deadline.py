@@ -170,6 +170,120 @@ def test_exit_market_weekly_boundaries(instant: datetime, expected: bool) -> Non
 
 
 @pytest.mark.asyncio
+async def test_overnight_deadline_uses_the_completed_friday_session_once(monkeypatch) -> None:
+    """An active Monday start is never a false miss; its prior close is Saturday."""
+    clock = FakeClock(datetime(2026, 9, 28, 19, 0, tzinfo=ET))  # Monday
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+    strategy.session = SessionConfig(
+        start_time=time(18), end_time=time(9, 30),
+        trading_days=["Mon", "Tue", "Wed", "Thu", "Fri"],
+    )
+
+    # The old same-day >= end check paged this legitimate active position.
+    assert strategy.session.is_active(clock.now) is True
+    assert executor._session_flatten_deadline_passed(strategy) is False
+
+    async def stop_after_one_pass(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_one_pass)
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_not_awaited()
+
+    # Monday morning is the intersession gap after Friday's session really
+    # closed Saturday at 09:30, not a synthetic Monday close.
+    clock.now = datetime(2026, 9, 28, 10, 0, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == datetime(
+        2026, 9, 26, 9, 30, tzinfo=ET,
+    )
+
+    executor.running = True
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._session_flatten_missed_dates[strategy.id].isoformat() == "2026-09-26"
+
+    # The same Friday/Saturday closure cannot page again later in the gap.
+    executor.running = True
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+
+def test_day_session_missed_close_uses_latest_completed_trading_date() -> None:
+    """A Friday day-session close remains the owned deadline over the weekend."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    friday_close = datetime(2026, 9, 25, 17, 0, tzinfo=ET)
+
+    assert strategy.session.is_active(clock.now) is True
+    assert executor._session_flatten_missed_close(strategy) is None
+
+    clock.now = datetime(2026, 9, 25, 17, 1, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == friday_close
+
+    clock.now = datetime(2026, 9, 26, 12, 0, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == friday_close
+
+    clock.now = datetime(2026, 9, 27, 17, 59, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == friday_close
+
+    strategy.current_position = 0
+    assert executor._session_flatten_missed_close(strategy) is None
+
+    # A legitimate new Monday position belongs to its active session, not the
+    # prior Friday deadline.
+    strategy.current_position = 1
+    clock.now = datetime(2026, 9, 28, 10, 0, tzinfo=ET)
+    assert strategy.session.is_active(clock.now) is True
+    assert executor._session_flatten_missed_close(strategy) is None
+
+
+@pytest.mark.asyncio
+async def test_day_session_weekend_miss_pages_once_from_a_saturday_restart(monkeypatch) -> None:
+    """A restarted weekend monitor pages Friday's open risk once, never sends."""
+    clock = FakeClock(datetime(2026, 9, 26, 12, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+
+    async def stop_after_one_pass(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_one_pass)
+
+    # This executor starts Saturday with no in-memory dedup state, modeling a
+    # restart after Friday's deadline. It must page against Friday's close and
+    # must not send a market-closed closeposition.
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._session_flatten_missed_dates[strategy.id] == datetime(
+        2026, 9, 25, 17, 0, tzinfo=ET,
+    ).date()
+    assert broker.send_times == []
+
+    # The same completed close remains deduplicated through Sunday pre-open.
+    clock.now = datetime(2026, 9, 27, 17, 59, tzinfo=ET)
+    executor.running = True
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+    # A genuinely flat position stops the stale alert rather than paging forever,
+    # including after volatile in-memory dedup state has been lost.
+    strategy.current_position = 0
+    executor._session_flatten_missed_dates.clear()
+    executor.running = True
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+    # A new Monday position in an active session cannot inherit Friday's alert,
+    # even with no retained prior-close dedup entry.
+    strategy.current_position = 1
+    clock.now = datetime(2026, 9, 28, 10, 0, tzinfo=ET)
+    executor.running = True
+    await executor._session_flatten_deadline_monitor()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_deadline_monitor_beats_112_878_second_await_bound_reconcile(monkeypatch) -> None:
     """The real monitor sends+strictly verifies before Friday close while a real
     await-bound reconciliation consumes 112.878 seconds across the deadline."""

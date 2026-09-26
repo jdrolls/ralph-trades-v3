@@ -81,17 +81,26 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
     an emergency ``closeposition`` at 16:59 must not be blocked by that buffer.
 
     Unlike entry/feed suppression, a ``closeposition`` can cancel protective
-    OCO legs even when its market order cannot trade. Therefore this guard also
-    rejects only *authoritative* calendar closures: full CME closures and a
-    mapped product's early close. Unknown roots and unavailable calendar data
-    retain the regular-hours behavior rather than guessing a holiday.
+    OCO legs even when its market order cannot trade. Therefore this guard
+    fails closed for authoritative calendar closures. In particular, an
+    early-close calendar proves that the product closed, but does not prove an
+    18:00 reopen; a closeposition is unsafe until a product schedule can prove
+    otherwise. Unknown roots and unavailable calendar data retain the regular-
+    hours behavior rather than guessing a holiday.
     """
+    from src.utils.trading_calendar import get_early_close, is_trading_day
+
     wd = et.weekday()  # Mon=0 .. Sat=5, Sun=6
     wall = et.time()
+    root = (instrument or "").split(".")[0].split(" ")[0].upper()
     if wd == 5:  # Saturday
         return False
     if wd == 6:  # Sunday
-        return wall >= time(18, 0)
+        # Sunday 18:00 normally begins Monday's session. A known full Monday
+        # closure is authoritative evidence that it does not; do not cancel an
+        # OCO on an assumed reopen. Early-close Mondays retain the ordinary
+        # reopen because the calendar still proves a tradeable session exists.
+        return wall >= time(18, 0) and is_trading_day(et.date() + timedelta(days=1))
     if wd == 4 and wall >= time(17, 0):  # Friday weekly close
         return False
     # The actual Mon–Thu maintenance halt is 17:00–18:00. The wider
@@ -99,18 +108,16 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
     if wd < 4 and time(17, 0) <= wall < time(18, 0):
         return False
 
-    # Calendar dates describe the session that ends before the 18:00 ET
-    # reopen. At/after that reopen this is the following session, so do not
-    # carry a same-date closure into it. Friday cannot reach this branch after
-    # 17:00 because its weekly close above remains in force.
-    if wall < time(18, 0):
-        from src.utils.trading_calendar import get_early_close, is_trading_day
-
-        if not is_trading_day(et.date()):
+    if not is_trading_day(et.date()):
+        return False
+    early_close = get_early_close(et.date(), root)
+    if early_close is not None:
+        # An authoritative same-date early close does not establish that the
+        # product reopens at 18:00. Refuse the exit after that boundary rather
+        # than speculatively canceling protective OCO legs.
+        if wall >= time(18, 0):
             return False
-        root = (instrument or "").split(".")[0].split(" ")[0].upper()
-        early_close = get_early_close(et.date(), root)
-        if early_close is not None and et >= early_close.astimezone(ET):
+        if et >= early_close.astimezone(ET):
             return False
     return True
 

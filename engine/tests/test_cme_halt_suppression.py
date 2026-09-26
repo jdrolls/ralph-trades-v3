@@ -16,7 +16,7 @@ ET-anchored and DST-correct, not a fixed UTC band.
 from __future__ import annotations
 
 import sys
-from datetime import datetime, time
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 
@@ -147,6 +147,40 @@ def test_exit_market_rejects_authoritative_full_cme_closure():
     # The full-closure calendar applies to every product, unlike the
     # product-mapped early-close calendar. Christmas 2026 is in its seed.
     assert instrument_market_open("NQ SEP26", _et(2026, 12, 25, 12, 0)) is False
+
+
+def test_exit_market_fails_closed_after_an_authoritative_midweek_early_close(monkeypatch):
+    """Thanksgiving Thursday is an early-close date, not proof of an 18:00 reopen."""
+    from src.utils import trading_calendar
+
+    thanksgiving = date(2026, 11, 26)
+    early_close = datetime(2026, 11, 26, 18, 0, tzinfo=timezone.utc)  # NQ 13:00 ET
+    monkeypatch.setattr(
+        trading_calendar,
+        "get_early_close",
+        lambda d, root: early_close if d == thanksgiving and root == "NQ" else None,
+    )
+    after_reopen_boundary = _et(2026, 11, 26, 18, 0)
+
+    assert cme_exit_market_open(after_reopen_boundary, "NQ SEP26") is False
+    assert instrument_market_open("NQ SEP26", after_reopen_boundary) is False
+    assert cme_exit_send_safe("NQ SEP26", after_reopen_boundary) is False
+
+
+def test_exit_market_rejects_sunday_before_calendar_confirmed_full_monday_closure():
+    """The 2028 Christmas Monday closure means Sunday 18:00 has no session to open."""
+    from src.utils.trading_calendar import is_trading_day
+
+    sunday_reopen = _et(2028, 12, 24, 18, 0)
+    assert is_trading_day(date(2028, 12, 25)) is False  # canonical calendar fact
+    assert cme_exit_market_open(sunday_reopen, "NQ SEP26") is False
+    assert instrument_market_open("NQ SEP26", sunday_reopen) is False
+    assert cme_exit_send_safe("NQ SEP26", sunday_reopen) is False
+
+    ordinary_sunday_reopen = _et(2026, 9, 27, 18, 0)
+    assert cme_exit_market_open(ordinary_sunday_reopen, "NQ SEP26") is True
+    assert instrument_market_open("NQ SEP26", ordinary_sunday_reopen) is True
+    assert cme_exit_send_safe("NQ SEP26", ordinary_sunday_reopen) is True
 
 
 def test_globex_open_envelope_covers_weekend_and_daily_halt():
