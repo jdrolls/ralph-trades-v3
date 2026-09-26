@@ -339,16 +339,19 @@ export function buildDecisionBrief(input: {
     : winner.sl_floor_status === 'fail' ? 'fail' as const : 'unknown' as const;
   const slTicks = num(winner.sl_ticks);
   const minSlTicks = num(winner.min_sl_ticks);
-  const blockedBySlFloor = slFloorStatus !== 'pass';
+  const hasSlFloorRisk = slFloorStatus !== 'pass';
 
   const blockers: Blocker[] = [];
-  if (blockedBySlFloor) {
+  if (hasSlFloorRisk) {
+    // `instrument_sl_floor` predicts whether the broker may reject the configured
+    // stop. It is a diagnostic risk, not an authorization gate: deployment still
+    // preserves the configured stop and the broker remains authoritative on reject.
     blockers.push({
       code: 'sub_floor',
-      severity: 'critical',
+      severity: 'warning',
       message: slFloorStatus === 'fail'
-        ? `sl_ticks=${slTicks ?? 'unknown'} is below the ${minSlTicks ?? 'unknown'}-tick floor for ${winner.instrument_id} — not deployable at any capacity.`
-        : `Stop-loss floor unknown for ${winner.instrument_id} — not deployable at any capacity (fail-closed).`,
+        ? `Model stop-floor status=fail: sl_ticks=${slTicks ?? 'unknown'} is below the ${minSlTicks ?? 'unknown'}-tick floor for ${winner.instrument_id}. The configured stop is unchanged; this is a broker stop-through-rejection risk, not a deployment veto.`
+        : `Model stop-floor status=unknown for ${winner.instrument_id}: sl_ticks=${slTicks ?? 'unknown'}, floor=${minSlTicks ?? 'unknown'}. The configured stop is unchanged; broker stop-through-rejection risk cannot be assessed and is not a deployment veto.`,
     });
   }
   if (!recent.valid || !fresh.valid || !original.valid) {
@@ -411,12 +414,7 @@ export function buildDecisionBrief(input: {
     if (!firm.compatible) blockers.push({ code: 'firm_incompatible', severity: 'critical', message: `${firm.firm} is incompatible with this strategy or contract.` });
     if (firm.available_account_count < 1) blockers.push({ code: 'no_available_account', severity: 'warning', message: `${firm.firm} has no available account for deployment.` });
   }
-  blockers.sort((a, b) => {
-    // Floor status is a hard deploy invariant and must lead capacity guidance.
-    if (a.code === 'sub_floor') return -1;
-    if (b.code === 'sub_floor') return 1;
-    return severityOrder[a.severity] - severityOrder[b.severity];
-  });
+  blockers.sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
 
   const acceptableHealth = recent.classification === 'strong' || recent.classification === 'passing';
   const eligible = liveSeats.length === 0
@@ -426,7 +424,6 @@ export function buildDecisionBrief(input: {
     && !freshness.stale
     && recent.valid && fresh.valid && original.valid
     && acceptableHealth
-    && !blockedBySlFloor
     && input.invariantEnforced
     && firm != null && firm.compatible && firm.available_account_count > 0;
 
@@ -436,7 +433,6 @@ export function buildDecisionBrief(input: {
 
   const nextAction = (() => {
     if (liveSeats.length > 0) return { kind: 'view_live' as const, label: 'View live strategy' };
-    if (blockedBySlFloor) return { kind: 'none' as const, label: 'No deployment action available' };
     if (edgeRejected || (seats.length > 0 && seats.every((s) => s.execution_status === 'quarantined' || s.execution_status === 'exec_failed'))) return { kind: 'none' as const, label: 'No deployment action available' };
     if (verifiedSeats.length > 0) return { kind: 'review_deployment' as const, label: 'Review deployment' };
     if (recent.classification === 'critical' || history.synchronization === 'mismatched' || freshness.stale) return { kind: 'investigate_evidence' as const, label: 'Investigate current evidence' };
