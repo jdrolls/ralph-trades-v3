@@ -485,23 +485,24 @@ def send_telegram(message: str, no_telegram: bool) -> None:
 
 def alarm_unmeasurable_account(row: dict, skip_reason: str, args: argparse.Namespace) -> None:
     """#576 backstop: a non-terminal account with NULL current_balance that this
-    run cannot populate is UNMEASURABLE — the #550b real-account breaker
-    (engine/src/live/risk.py) soft-blocks every entry on its live seats until a
-    balance loads. Seat 278 (APEX2573690000057, created with NULL balance and
-    zero nt_account_snapshots rows) sat out its entire first session, 2026-06-11.
+    run cannot populate is UNMEASURABLE. Under #2022, RiskManager.can_trade
+    records missing real-balance telemetry observationally; configured entry can
+    continue unless a positive per-seat DLL, capacity, or operator gate stops it.
+    Seat 278 (APEX2573690000057, created with NULL balance and zero
+    nt_account_snapshots rows) sat out its entire first session, 2026-06-11.
 
     This is deliberately ALARM-ONLY — it does NOT write a balance (Forge
     cross-vendor HIGH-1): "no snapshot + NULL balance" on an arbitrary-age row
     does NOT imply "freshly created at account_size". The account could be
     dead/blown firm-side — exactly the case where NT stops publishing AND
     auto-blow can never fire (mark_account_blown requires a fresh snapshot).
-    Seeding it would flip the SAFE soft-block into trading at real_dd=0.
     account_size is only ground truth AT CREATION, which the BEFORE INSERT
     trigger (scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql) owns.
 
-    So: 🚨 ERROR log + 🚨 Telegram, every run, until an operator either fixes
-    the NT AccountItem feed or seeds/closes the row manually. The message is
-    DISTINCT from the routine ⚠️ [SKIP-STALE] noise.
+    So: 🚨 ERROR log + 🚨 Telegram, every run, until an operator verifies firm
+    status and restores the NT AccountItem feed or operator-manages a close/seed
+    after that verification. The message is DISTINCT from the routine
+    ⚠️ [SKIP-STALE] noise.
     """
     account_id = row["id"]
     account_name = row["account_name"]
@@ -509,16 +510,18 @@ def alarm_unmeasurable_account(row: dict, skip_reason: str, args: argparse.Names
 
     logger.error(
         "🚨 [NULL-BALANCE-UNMEASURABLE] #%s %s (%s): current_balance is NULL and %s — "
-        "account is unmeasurable; its live seats are soft-blocked by the risk gate "
-        "(#576). NOT auto-seeding (account may be dead/blown firm-side).",
+        "balance unavailable; configured entry can continue unless a positive per-seat "
+        "DLL, capacity, or operator gate stops it. NOT auto-seeding (account may be "
+        "dead/blown firm-side).",
         account_id, account_name, firm, skip_reason,
     )
     send_telegram(
         f"🚨 Prop balance: {account_name} ({firm}) has NULL balance and "
-        f"{skip_reason} — account is UNMEASURABLE and its live seats are "
-        f"soft-blocked by the risk gate (#576). NOT auto-seeded (a feedless "
-        f"account may be dead/blown). Fix NT AccountItem publishing for this "
-        f"account, or verify it at the firm and seed/close the row manually.",
+        f"{skip_reason} — account is UNMEASURABLE (#576): balance unavailable; configured "
+        f"entry can continue unless a positive per-seat DLL, capacity, or operator gate "
+        f"stops it. NOT auto-seeded (a feedless account may be dead/blown). Verify firm "
+        f"status and restore NT AccountItem publishing for this account, or "
+        f"operator-manage close/seed only after firm verification.",
         args.no_telegram,
     )
 
@@ -751,9 +754,9 @@ def main() -> int:
                                 f"(observed_at={obs_iso})"
                             )
                         if row["current_balance"] is None:
-                            # #576: NULL balance + no usable snapshot = the seat is
-                            # unmeasurable and soft-blocked all day. Escalate LOUD
-                            # — deliberately no auto-seed (see docstring).
+                            # #576: NULL balance + no usable snapshot leaves balance
+                            # telemetry unmeasurable. Escalate LOUD — deliberately no
+                            # auto-seed (see docstring).
                             alarm_unmeasurable_account(row, reason, args)
                             unmeasurable += 1
                             continue

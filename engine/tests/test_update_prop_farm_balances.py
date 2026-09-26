@@ -659,8 +659,8 @@ def _null_balance_row(**overrides) -> dict:
 def test_alarm_unmeasurable_never_writes(upfb, monkeypatch):
     # Forge HIGH-1: a feedless NULL-balance account may be dead/blown firm-side
     # (auto-blow needs a fresh snapshot, so it can never fire for it) — writing
-    # account_size would flip the safe soft-block into trading at real_dd=0.
-    # The backstop must be ALARM-ONLY.
+    # account_size would invent balance telemetry. The backstop must be
+    # ALARM-ONLY.
     updates: list = []
     telegrams: list[str] = []
     monkeypatch.setattr(
@@ -681,6 +681,8 @@ def test_alarm_unmeasurable_never_writes(upfb, monkeypatch):
     assert "APEX2573690000057" in telegrams[0]
     assert "no NT snapshot found" in telegrams[0]
     assert "NOT auto-seeded" in telegrams[0]
+    assert "configured entry can continue" in telegrams[0]
+    assert "soft-block" not in telegrams[0]
 
 
 def test_alarm_unmeasurable_logs_error_level(upfb, monkeypatch, caplog):
