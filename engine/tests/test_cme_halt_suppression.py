@@ -38,7 +38,10 @@ from src.live.session import (  # noqa: E402
     RTH,
     SESSION_GRID_NAMES,
     SessionConfig,
+    cme_exit_market_open,
+    cme_exit_send_safe,
     cme_globex_open,
+    instrument_market_open,
     in_cme_maintenance_halt,
     session_name_to_config,
 )
@@ -96,6 +99,54 @@ def test_dst_anchored_not_utc_band():
     assert est.utctimetuple().tm_hour == 22
     assert in_cme_maintenance_halt(edt) is True
     assert in_cme_maintenance_halt(est) is True
+
+
+def test_exit_market_closes_during_the_actual_mon_thu_maintenance_halt():
+    # Exit policy is intentionally narrower than cme_globex_open's 16:55–18:05
+    # entry/feed buffer, but it must never permit a closeposition in 17:00–18:00.
+    for day in ((2026, 7, 13), (2026, 7, 14), (2026, 7, 15), (2026, 7, 16)):
+        assert cme_exit_market_open(_et(*day, 16, 59, 59)) is True
+        assert cme_exit_market_open(_et(*day, 17, 0)) is False
+        assert cme_exit_market_open(_et(*day, 17, 59, 59)) is False
+        assert cme_exit_market_open(_et(*day, 18, 0)) is True
+
+
+def test_exit_send_cutoff_uses_a_known_product_early_close(monkeypatch):
+    # Only an explicit product-calendar result advances the regular 17:00
+    # deadline; an NQ early close at 13:00 ET receives the same 20-second guard.
+    from src.utils import trading_calendar
+
+    monkeypatch.setattr(
+        trading_calendar,
+        "get_early_close",
+        lambda _date, root: datetime(2026, 7, 15, 17, 0, tzinfo=ZoneInfo("UTC"))
+        if root == "NQ" else None,
+    )
+    assert cme_exit_send_safe("NQ SEP26", _et(2026, 7, 15, 12, 59, 39)) is True
+    assert cme_exit_send_safe("NQ SEP26", _et(2026, 7, 15, 12, 59, 40)) is False
+
+
+def test_exit_market_rejects_nq_after_authoritative_black_friday_early_close(monkeypatch):
+    """All closeposition guards share this product-specific early-close gate."""
+    from src.utils import trading_calendar
+
+    black_friday = datetime(2026, 11, 27, 18, 0, tzinfo=ZoneInfo("UTC"))
+    monkeypatch.setattr(
+        trading_calendar,
+        "get_early_close",
+        lambda d, root: black_friday if d == black_friday.date() and root == "NQ" else None,
+    )
+
+    assert instrument_market_open("NQ SEP26", _et(2026, 11, 27, 12, 59, 59)) is True
+    assert instrument_market_open("NQ SEP26", _et(2026, 11, 27, 13, 0)) is False
+    assert instrument_market_open("NQ SEP26", _et(2026, 11, 27, 14, 0)) is False
+    assert cme_exit_send_safe("NQ SEP26", _et(2026, 11, 27, 13, 0)) is False
+
+
+def test_exit_market_rejects_authoritative_full_cme_closure():
+    # The full-closure calendar applies to every product, unlike the
+    # product-mapped early-close calendar. Christmas 2026 is in its seed.
+    assert instrument_market_open("NQ SEP26", _et(2026, 12, 25, 12, 0)) is False
 
 
 def test_globex_open_envelope_covers_weekend_and_daily_halt():

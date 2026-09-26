@@ -66,24 +66,35 @@ STRATEGY_ID = 913
 
 
 class Position:
-    def __init__(self, instrument, net_pos, avg_price=3400.0):
+    def __init__(self, instrument, net_pos, avg_price=3400.0, account_name=None):
+        self.account_name = account_name or ACCOUNT
         self.instrument = instrument
         self.net_pos = net_pos
         self.avg_price = avg_price
 
 
 class Trader:
-    """Broker holds +1 GC — the canary's synthetic position."""
+    """Broker holds +1 GC until a modeled closeposition fill makes it flat."""
 
     def __init__(self):
         self.flattens = []
+        self.open = True
+        self.position_reads = []
 
-    async def get_positions(self, account_name, raise_on_degraded=False):
-        assert raise_on_degraded, "reconcile must fail closed on a degraded read"
-        return [Position("GC DEC26", 1)]
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
+        # The first reconcile read is a strict full snapshot. A flatten verify
+        # is a separate strict account-scoped confirmation, not an ACK proxy.
+        if not self.position_reads:
+            assert account_name is None, "reconcile must request the full snapshot"
+        else:
+            assert account_name == ACCOUNT, "verification must scope to the affected account"
+        assert raise_on_degraded, "all safety reads must fail closed"
+        self.position_reads.append((account_name, raise_on_degraded))
+        return [Position("GC DEC26", 1)] if self.open else []
 
     async def flatten_position(self, account_name, instrument_id):
         self.flattens.append((account_name, instrument_id))
+        self.open = False
         return True
 
 
@@ -111,6 +122,15 @@ def build(lease_row, *, lease_raises=False):
     ex._notify_reconcile_mismatch = notify
     ex._flatten_cross_close_risk = lambda account, instrument: False
     ex._schedule_follower_reconcile_after_master_flatten = lambda *a, **k: None
+    # Bind the real exit-hours decision to the incident's Monday open clock;
+    # this is a deterministic clock, not a production-gate bypass.
+    ex._is_cme_market_open = lambda now=None, instrument=None: StrategyExecutor._is_cme_market_open(
+        ex, now=NOW, instrument=instrument,
+    )
+
+    async def deadline_alert(*_args, **_kwargs):
+        raise AssertionError("an open-market canary reconcile must not page a missed deadline")
+    ex._notify_flatten_deadline_missed = deadline_alert
 
     class Row:
         def __init__(self, mapping):
@@ -202,6 +222,8 @@ log = sweep(ex)
 assert ex.ct_trader.flattens == [], (
     "the canary position was flattened despite a valid lease: %r" % (ex.ct_trader.flattens,)
 )
+assert ex.ct_trader.open is True, "deferred canary position must remain genuinely open"
+assert ex.ct_trader.position_reads == [(None, True)], ex.ct_trader.position_reads
 assert ex.notified == [], (
     "a strategy-attributed Ralph Position Mismatch was raised for a canary hold: %r"
     % (ex.notified,)
@@ -221,6 +243,8 @@ ex = build(None)
 log = sweep(ex)
 
 assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], ex.ct_trader.flattens
+assert ex.ct_trader.open is False, "only a modeled fill may make the broker flat"
+assert ex.ct_trader.position_reads == [(None, True), (ACCOUNT, True)], ex.ct_trader.position_reads
 assert len(ex.notified) == 1, ex.notified
 assert "reconcile_flattening_orphan:" in log, log
 assert "reconcile_canary_lease_deferred:" not in log, log

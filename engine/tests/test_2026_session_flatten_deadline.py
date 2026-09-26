@@ -1,0 +1,375 @@
+"""Async acceptance coverage for #2026 session-close deadline ownership.
+
+These tests execute the production deadline monitor, bounded dispatcher and strict
+send+verify flow. They intentionally do not inspect source or call a copied helper:
+a slow reconciliation and the monitor run concurrently against one fake clock.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, time, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+pytest.importorskip("ib_async")
+
+from src.live import executor as ex_mod
+from src.live.executor import StrategyExecutor
+from src.live.session import ET, SessionConfig, cme_exit_market_open, cme_globex_open
+
+
+class FakeClock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+class StrictBroker:
+    """A strict full-snapshot broker whose fill changes the actual position."""
+
+    def __init__(self, clock: FakeClock, *, fill_on_send: bool) -> None:
+        self.clock = clock
+        self.fill_on_send = fill_on_send
+        self.open = True
+        self.send_times: list[datetime] = []
+        self.reads: list[tuple[str | None, bool]] = []
+
+    async def flatten_position(self, account_name: str, instrument: str) -> bool:
+        self.send_times.append(self.clock.now)
+        if self.fill_on_send:
+            self.open = False
+        return True  # webhook ACK; verification below remains authoritative
+
+    async def get_positions(
+        self, account_name: str | None = None, raise_on_degraded: bool = False,
+    ) -> list[SimpleNamespace]:
+        self.reads.append((account_name, raise_on_degraded))
+        assert raise_on_degraded, "all flatten verification reads must be strict"
+        if not self.open:
+            return []
+        return [SimpleNamespace(
+            account_name="SimRalph-4", instrument="NQ SEP26", net_pos=1,
+            avg_price=21000.0,
+        )]
+
+
+def _session() -> SessionConfig:
+    # The incident's Friday 16:59–17:00 ET / 14:59–15:00 MDT window.
+    return SessionConfig(
+        start_time=time(9, 30), end_time=time(17),
+        trading_days=["Mon", "Tue", "Wed", "Thu", "Fri"],
+        flatten_minutes_before_close=1,
+    )
+
+
+def _executor(clock: FakeClock, broker: StrictBroker) -> tuple[StrategyExecutor, SimpleNamespace]:
+    strategy = SimpleNamespace(
+        id=841,
+        current_position=1,
+        session=_session(),
+        broker_account_name="SimRalph-4",
+        live_instrument_id="NQ.v.0",
+        instrument_id="NQ.v.0",
+    )
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor.running = True
+    executor.broker = "crosstrade"
+    executor.strategies = [strategy]
+    executor.ct_trader = broker
+    executor._flatten_pending = set()
+    executor._session_flatten_attempted_dates = {}
+    executor._session_flatten_missed_dates = {}
+    executor._session_flatten_now = lambda _session: clock.now
+    # Drive the real exit-hours policy with the deterministic session clock;
+    # do not make the test pass with an unconditional open market stub.
+    executor._is_cme_market_open = lambda **_kwargs: cme_exit_market_open(clock.now)
+    executor._flatten_cross_close_risk = lambda *_args: False
+
+    def close_position(strategy: SimpleNamespace, *_args: object) -> bool:
+        strategy.current_position = 0
+        return True
+
+    executor._close_position = MagicMock(side_effect=close_position)
+    executor.md_feed = MagicMock()
+    bars = MagicMock()
+    bars.empty = True
+    executor.md_feed.get_bars.return_value = bars
+    executor._quarantine_orphan = MagicMock()
+    executor._notify_flatten_failure = AsyncMock()
+    executor._notify_flatten_cross_close_blocked = AsyncMock()
+    executor._notify_flatten_deadline_missed = AsyncMock()
+    return executor, strategy
+
+
+def test_friday_1659_session_flatten_uses_actual_exit_hours_without_a_market_gate_mock() -> None:
+    """#841's 07:00–17:00 seat may send its final Friday exit at 16:59 ET.
+
+    This couples the real SessionConfig window to the real executor exit-hours
+    seam. cme_globex_open intentionally remains false here for entry/feed work.
+    """
+    friday = datetime(2026, 9, 25, 16, 59, tzinfo=ET)
+    session = _session()
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+
+    assert session.is_active(friday)
+    assert session.should_flatten(friday)
+    assert cme_globex_open(friday) is False
+    assert executor._is_cme_market_open(friday, "NQ.v.0") is True
+
+
+@pytest.mark.asyncio
+async def test_session_flatten_refuses_cross_trade_send_inside_closeposition_timeout_buffer() -> None:
+    """A 15-second webhook ACK window must not cancel an OCO into Friday close."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, 45, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    reason = executor._notify_flatten_deadline_missed.await_args.args[2]
+    assert "exit-send cutoff" in reason
+
+
+@pytest.mark.asyncio
+async def test_session_flatten_does_not_resend_an_ack_with_unknown_broker_outcome(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert len(broker.send_times) == 1
+    assert broker.open is True
+    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+
+
+@pytest.mark.parametrize(
+    ("instant", "expected"),
+    [
+        (datetime(2026, 9, 25, 0, 0, tzinfo=ET), True),   # Friday midnight
+        (datetime(2026, 9, 25, 16, 59, tzinfo=ET), True), # final tradable minute
+        (datetime(2026, 9, 25, 17, 0, tzinfo=ET), False), # Friday weekly close
+        (datetime(2026, 9, 26, 12, 0, tzinfo=ET), False), # Saturday
+        (datetime(2026, 9, 27, 17, 59, tzinfo=ET), False),# Sunday pre-open
+        (datetime(2026, 9, 27, 18, 0, tzinfo=ET), True),  # Sunday reopen
+    ],
+)
+def test_exit_market_weekly_boundaries(instant: datetime, expected: bool) -> None:
+    assert cme_exit_market_open(instant) is expected
+
+
+@pytest.mark.asyncio
+async def test_deadline_monitor_beats_112_878_second_await_bound_reconcile(monkeypatch) -> None:
+    """The real monitor sends+strictly verifies before Friday close while a real
+    await-bound reconciliation consumes 112.878 seconds across the deadline."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 35, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+    native_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds: float) -> None:
+        clock.advance(seconds)
+        await native_sleep(0)
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", fake_sleep)
+
+    async def slow_reconciliation() -> None:
+        # This is deliberately real async work, not a direct scheduler helper.
+        deadline = clock.now + timedelta(seconds=112.878)
+        while clock.now < deadline:
+            await ex_mod.asyncio.sleep(0.25)
+
+    monitor = asyncio.create_task(executor._session_flatten_deadline_monitor())
+    await slow_reconciliation()
+    executor.running = False
+    await monitor
+
+    assert broker.send_times, "monitor must attempt close before reconciliation returns"
+    assert all(sent < datetime(2026, 9, 25, 17, 0, tzinfo=ET) for sent in broker.send_times)
+    assert len(broker.send_times) == 1, "per-seat claim prevents duplicate close webhooks"
+    assert broker.open is False, "ACK alone is insufficient: fake broker only became flat on fill"
+    assert strategy.current_position == 0
+    assert broker.reads == [("SimRalph-4", True)], "strict account-scoped verification remains required"
+    executor._notify_flatten_deadline_missed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_real_run_startup_reconcile_cannot_starve_deadline_monitor(monkeypatch) -> None:
+    """The production ``run()`` starts the monitor before an await-bound startup
+    reconciliation; a slow strict snapshot must not consume Friday 16:59."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 35, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+    native_sleep = asyncio.sleep
+    first_full_snapshot = True
+
+    async def slow_positions(account_name=None, raise_on_degraded=False):
+        nonlocal first_full_snapshot
+        if first_full_snapshot:
+            first_full_snapshot = False
+            assert account_name is None and raise_on_degraded
+            deadline = clock.now + timedelta(seconds=112.878)
+            while clock.now < deadline:
+                await ex_mod.asyncio.sleep(0.25)
+            executor.running = False
+        return await StrictBroker.get_positions(
+            broker, account_name, raise_on_degraded,
+        )
+
+    async def fake_sleep(seconds: float) -> None:
+        clock.advance(seconds)
+        await native_sleep(0)
+
+    broker.get_positions = slow_positions
+    executor._probe_alert_dedup_table = AsyncMock()
+    executor.load_strategies = AsyncMock()
+    executor._record_containment = lambda *_args, **_kwargs: None
+    executor._copy_episode_halts_enabled = lambda _strategy: False
+    executor._hydrate_recovery_tasks_on_startup = lambda: None
+    executor._hydrate_eval_settlement_tasks_on_startup = lambda: None
+    executor._validate_follower_accounts_against_broker = AsyncMock()
+    executor.md_feed.set_instruments = MagicMock()
+    executor.md_feed.connect = AsyncMock()
+    executor.tick_interval = 0
+    executor._on_critical_task_done = MagicMock()
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", fake_sleep)
+    await executor.run()
+    await executor._session_flatten_deadline_task
+
+    assert len(broker.send_times) == 1
+    assert datetime(2026, 9, 25, 16, 59, tzinfo=ET) <= broker.send_times[0] < datetime(
+        2026, 9, 25, 17, 0, tzinfo=ET,
+    )
+    assert broker.open is False
+    assert strategy.current_position == 0
+    assert broker.reads == [("SimRalph-4", True), (None, True)]
+
+
+@pytest.mark.asyncio
+async def test_deadline_monitor_pages_once_after_a_verified_open_position_misses_close(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, 55, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+    native_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds: float) -> None:
+        clock.advance(seconds)
+        await native_sleep(0)
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", fake_sleep)
+    monitor = asyncio.create_task(executor._session_flatten_deadline_monitor())
+    while clock.now < datetime(2026, 9, 25, 17, 0, 15, tzinfo=ET):
+        await native_sleep(0)
+    executor.running = False
+    await monitor
+
+    # The 20-second send cutoff correctly owns this case: no webhook may cancel
+    # the live OCO five seconds before the known Friday close. The broker and
+    # in-memory ledger both remain open; no phantom close is fabricated.
+    assert broker.send_times == []
+    assert broker.open is True
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert strategy.id in executor._session_flatten_missed_dates
+
+
+@pytest.mark.asyncio
+async def test_ack_without_fill_sends_once_then_pages_without_a_retry_after_cutoff(monkeypatch) -> None:
+    """An ACK without a fill stays open, alerts, and is never blindly resent."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert len(broker.send_times) == 1
+    assert broker.open is True
+    assert strategy.current_position == 1
+    assert broker.reads == [("SimRalph-4", True)]
+    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+
+    # The per-seat claim owns the unknown result on every later in-window pass.
+    await executor._flatten_session_strategy(strategy)
+    assert len(broker.send_times) == 1
+
+    # After the cutoff/close, the deadline monitor pages the unresolved risk but
+    # still never emits a second closeposition webhook.
+    clock.advance(75)
+
+    async def stop_monitor(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_monitor)
+    await executor._session_flatten_deadline_monitor()
+    assert len(broker.send_times) == 1
+    assert broker.open is True
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack", [True, False])
+async def test_saturday_ack_or_reject_never_sends_or_claims_oco_preserved(ack: bool) -> None:
+    """A closed-market ACK/reject path never reaches the broker webhook."""
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4")
+    executor._is_cme_market_open = lambda **_kwargs: False
+    executor._notify_flatten_deadline_missed = AsyncMock()
+    executor.ct_trader = SimpleNamespace(flatten_position=AsyncMock(return_value=ack))
+
+    assert await executor._flatten_with_verify(strategy, "NQ.v.0", retries=1, sleep_s=0) is False
+    executor.ct_trader.flatten_position.assert_not_awaited()
+    reason = executor._notify_flatten_deadline_missed.await_args.args[2]
+    assert reason == "market closed; no additional cancel attempted; verify broker order state independently"
+
+
+@pytest.mark.asyncio
+async def test_bench_deadline_miss_delivers_safety_alert(monkeypatch) -> None:
+    """Deadline misses bypass bench suppression and record actual delivery."""
+    from src.live import _alert_dedup
+
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor._send_telegram = AsyncMock(return_value=True)
+    strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4", role="bench")
+    recorded: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setattr(_alert_dedup, "should_fire", AsyncMock(return_value=True))
+    monkeypatch.setattr(ex_mod, "record_fire", lambda *args, **kwargs: recorded.append((args, kwargs)))
+
+    await executor._notify_flatten_deadline_missed(strategy, "NQ.v.0", "verified position remained open")
+
+    executor._send_telegram.assert_awaited_once()
+    assert recorded and recorded[0][1]["delivered"] is True
+
+
+@pytest.mark.asyncio
+async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4")
+    executor.ct_trader = broker
+    executor._is_cme_market_open = lambda **_kwargs: True
+    executor._notify_flatten_deadline_missed = AsyncMock()
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    assert await executor._flatten_with_verify(strategy, "NQ.v.0", retries=1, sleep_s=0) is True
+    assert len(broker.send_times) == 1
+    assert broker.open is False
+    assert broker.reads == [("SimRalph-4", True)]

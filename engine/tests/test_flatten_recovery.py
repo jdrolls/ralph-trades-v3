@@ -213,42 +213,49 @@ def test_exhausted_message_contains_clear_orphan_command():
 
 def test_log_flatten_attempt_writes_json_line(tmp_path, monkeypatch):
     """log_flatten_attempt appends a single JSON line per call."""
-    # Force the dedicated retry logger to a fresh path for this test by
-    # resetting the module-level cache.
     import src.live._flatten_recovery as fr
-    fr._RETRY_LOGGER = None
 
     log_path = tmp_path / "flatten_retry.log"
+    retry_logger = logging.getLogger("ralph.flatten_retry")
+    # Other tests can initialize this named logger at a different path. Isolate
+    # both its module cache and handlers, then let monkeypatch restore them.
+    monkeypatch.setattr(retry_logger, "handlers", [])
+    monkeypatch.setattr(fr, "_RETRY_LOGGER", None)
     monkeypatch.setenv("RALPH_FLATTEN_RETRY_LOG", str(log_path))
 
-    log_flatten_attempt(
-        strategy_id=56,
-        instrument="M2K.v.0",
-        method="closeposition",
-        attempt=1,
-        success=False,
-        elapsed_ms=3100,
-        send_error="webhook timeout",
-        still_open_after=True,
-    )
-    # flush handler
-    for h in fr._get_retry_logger().handlers:
-        try:
-            h.flush()
-        except Exception:
-            pass
+    try:
+        log_flatten_attempt(
+            strategy_id=56,
+            instrument="M2K.v.0",
+            method="closeposition",
+            attempt=1,
+            success=False,
+            elapsed_ms=3100,
+            send_error="webhook timeout",
+            still_open_after=True,
+        )
+        # Flush the test's dedicated handler before reading its file.
+        for h in fr._get_retry_logger().handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
 
-    content = log_path.read_text().strip().splitlines()
-    assert len(content) == 1
-    rec = json.loads(content[0])
-    assert rec["strategy_id"] == 56
-    assert rec["method"] == "closeposition"
-    assert rec["attempt"] == 1
-    assert rec["success"] is False
-    assert rec["send_error"] == "webhook timeout"
-    assert rec["still_open_after"] is True
-    # Reset cache so other tests get a fresh logger if needed.
-    fr._RETRY_LOGGER = None
+        content = log_path.read_text().strip().splitlines()
+        assert len(content) == 1
+        rec = json.loads(content[0])
+        assert rec["strategy_id"] == 56
+        assert rec["method"] == "closeposition"
+        assert rec["attempt"] == 1
+        assert rec["success"] is False
+        assert rec["send_error"] == "webhook timeout"
+        assert rec["still_open_after"] is True
+    finally:
+        # Close only the temporary handler; monkeypatch restores the prior cache
+        # and handler list for the rest of the suite.
+        for h in list(retry_logger.handlers):
+            retry_logger.removeHandler(h)
+            h.close()
 
 
 # ---------------------------------------------------------------------------

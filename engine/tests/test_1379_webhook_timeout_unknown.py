@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,6 +19,7 @@ from src.crosstrade.client import (
 )
 from src.crosstrade.trading import CrossTradeTrader
 from src.live.executor import StrategyExecutor
+from src.live.session import ET, instrument_market_open
 
 
 def _settings(**overrides):
@@ -90,6 +91,10 @@ def _unknown_executor():
     executor._resolve_crosstrade_order_format = MagicMock(return_value="atomic")
     executor._crosstrade_limit_eligible = MagicMock(return_value=True)
     executor._execute_crosstrade = AsyncMock()
+    # This outcome-reconciliation test is not a database durability test; it
+    # needs the pre-send gate to succeed so it can exercise the real dispatch
+    # and pending-order path without a live database.
+    executor._quarantine_unconfirmed_entry = MagicMock(return_value=True)
     executor._record_order = MagicMock(return_value=1379)
     executor._record_rejection_event = MagicMock()
     executor._save_strategy_state = MagicMock()
@@ -101,6 +106,11 @@ def _unknown_executor():
     executor._daily_rejections = {}
     executor._daily_rejection_date = None
     executor._sl_reject_tasks = set()
+    # A bracket dispatch starts the bounded async SL-rejection watcher; keep the
+    # real task-retention seam while isolating this timeout-reconciliation test
+    # from its separate nt_order_events polling behavior.
+    executor._async_sl_reject_watchers = set()
+    executor._watch_async_sl_reject = AsyncMock(return_value=None)
     executor._pending_orders = []
     return executor
 
@@ -120,6 +130,8 @@ def _strategy():
         entries_today=0,
         winner_name="webhook-timeout-test",
         follower_accounts=[],
+        has_real_prop_account=False,
+        orphan_quarantined_at=None,
     )
 
 
@@ -139,6 +151,7 @@ async def test_unknown_send_registers_pending_at_actual_send_time_without_retry(
     await executor._send_order_now(strategy, {"action": "Buy", "reason": "test"})
 
     assert executor._execute_crosstrade.await_count == 1, "Unknown must never be blindly resent"
+    executor._quarantine_unconfirmed_entry.assert_called_once_with(strategy, "NQ SEP26", 0)
     assert len(executor._pending_orders) == 1
     pending = executor._pending_orders[0]
     assert executor._consecutive_failures.get(strategy.id, 0) == 0
@@ -193,6 +206,10 @@ def _follower_executor():
 @pytest.mark.asyncio
 async def test_copy_aware_reconcile_flattens_only_naked_follower(monkeypatch):
     executor = _follower_executor()
+    open_market_clock = datetime(2026, 9, 28, 12, 0, tzinfo=ET)
+    executor._is_cme_market_open = lambda **kwargs: instrument_market_open(
+        kwargs.get("instrument"), open_market_clock,
+    )
     strategy = SimpleNamespace(
         id=1379,
         broker_account_name="SimCT-Apex-1",
@@ -227,6 +244,84 @@ async def test_copy_aware_reconcile_flattens_only_naked_follower(monkeypatch):
     executor._check_follower_divergence.return_value = [("APEX2573690000058", -1, -1)]
     await executor._reconcile_followers_after_master_flatten(strategy, "NQ SEP26", "test")
     executor._record_rejection_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_copy_aware_reconcile_closed_market_preserves_funded_follower_state(monkeypatch):
+    executor = _follower_executor()
+    closed_market_clock = datetime(2026, 9, 26, 12, 0, tzinfo=ET)  # Saturday
+    executor._is_cme_market_open = lambda **kwargs: instrument_market_open(
+        kwargs.get("instrument"), closed_market_clock,
+    )
+    executor._notify_flatten_deadline_missed = AsyncMock()
+    strategy = SimpleNamespace(
+        id=1379,
+        broker_account_name="SimCT-Apex-1",
+        follower_accounts=["APEX2573690000058"],
+    )
+    # Keep the source and funded follower as separate broker facts. A closed
+    # market must not manufacture a follower flatten or change either state.
+    broker_positions = {"SimCT-Apex-1": 0, "APEX2573690000058": -1}
+
+    async def flatten(account, _instrument):
+        broker_positions[account] = 0
+        return True
+
+    executor._check_follower_divergence = AsyncMock(
+        return_value=[("APEX2573690000058", 0, -1)]
+    )
+    executor.ct_trader = SimpleNamespace(
+        flatten_position=AsyncMock(side_effect=flatten),
+        get_positions=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
+    monkeypatch.setattr(executor_module.asyncio, "sleep", AsyncMock())
+
+    await executor._reconcile_followers_after_master_flatten(strategy, "NQ SEP26", "test")
+
+    executor.ct_trader.flatten_position.assert_not_awaited()
+    assert broker_positions == {"SimCT-Apex-1": 0, "APEX2573690000058": -1}
+    assert executor._record_rejection_event.call_args.kwargs["action_taken"] == "market_closed_preserved_oco"
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_copy_aware_reconcile_preserves_funded_follower_after_early_close(monkeypatch):
+    """An authoritative NQ early close must guard funded follower closeposition."""
+    from src.utils import trading_calendar
+
+    executor = _follower_executor()
+    early_close = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)  # 13:00 ET
+    after_close = datetime(2026, 11, 27, 13, 0, tzinfo=ET)
+    monkeypatch.setattr(
+        trading_calendar,
+        "get_early_close",
+        lambda d, root: early_close if d == after_close.date() and root == "NQ" else None,
+    )
+    executor._is_cme_market_open = lambda **kwargs: instrument_market_open(
+        kwargs.get("instrument"), after_close,
+    )
+    executor._notify_flatten_deadline_missed = AsyncMock()
+    strategy = SimpleNamespace(
+        id=1379,
+        broker_account_name="SimCT-Apex-1",
+        follower_accounts=["APEX2573690000058"],
+    )
+    executor._check_follower_divergence = AsyncMock(
+        return_value=[("APEX2573690000058", 0, -1)]
+    )
+    executor.ct_trader = SimpleNamespace(
+        flatten_position=AsyncMock(return_value=True),
+        get_positions=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
+    monkeypatch.setattr(executor_module.asyncio, "sleep", AsyncMock())
+
+    await executor._reconcile_followers_after_master_flatten(strategy, "NQ SEP26", "test")
+
+    executor.ct_trader.flatten_position.assert_not_awaited()
+    assert executor._record_rejection_event.call_args.kwargs["action_taken"] == "market_closed_preserved_oco"
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
 
 
 @pytest.mark.asyncio

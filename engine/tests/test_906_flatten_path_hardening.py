@@ -66,21 +66,25 @@ class _ScriptedCT:
         self.outcomes = list(outcomes)
         self.flatten_result = flatten_result
         self.flatten_raises = flatten_raises
-        # repeat=True re-serves the last outcome once exhausted (multi-tick tests).
+        # repeat=True re-serves the last broker state once exhausted (multi-tick tests).
         self.repeat = repeat
         self._last_out = [] if not outcomes else outcomes[-1]
         self.flatten_calls: list[tuple[str, str]] = []
 
     async def get_positions(self, account=None, raise_on_degraded=False):
+        assert raise_on_degraded, "flatten verification must use a strict position read"
         if self.outcomes:
             self._last_out = self.outcomes.pop(0)
-            return self._last_out
-        return self._last_out if self.repeat else []
+        return self._last_out if self.repeat or self.outcomes else self._last_out
 
     async def flatten_position(self, account, instrument):
         self.flatten_calls.append((account, instrument))
         if self.flatten_raises:
             raise RuntimeError("flatten webhook failed (test)")
+        if self.flatten_result:
+            # A webhook ACK is not itself a fill. This fake only becomes flat on
+            # the modeled successful broker fill, which the strict verify reads.
+            self._last_out = []
         return self.flatten_result
 
 
@@ -102,6 +106,10 @@ class _Strategy:
         self.instrument_id = instrument
         self.session = session
         self.follower_accounts = None
+
+
+async def _noop_async(*_args, **_kwargs):
+    return None
 
 
 class _PendingHarness:
@@ -128,6 +136,10 @@ class _PendingHarness:
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
             self, type(self)
         )
+        # The post-session path uses the production strict send+verify chokepoint.
+        self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
+        self._is_cme_market_open = lambda **_kwargs: True
+        self._notify_flatten_deadline_missed = _noop_async
 
     def _try_nt_execution_recovery(self, pending):
         return False
@@ -189,12 +201,12 @@ def test_post_session_flatten_false_keeps_pending(monkeypatch):
     """flatten_position returns False (failed flatten) → order stays PENDING for the
     next-tick retry, NOT silently resolved. This is the #906 P1 fix."""
     strategy = _Strategy(session=_Session(active=False))
-    ct = _ScriptedCT([[_Pos()]], flatten_result=False)
+    ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "flatten must be attempted"
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")] * 3, "three strict flatten attempts are required"
     assert pending in harness._pending_orders, (
         "a FAILED flatten (False) must keep the order pending, not resolve/discard it"
     )
@@ -204,12 +216,12 @@ def test_post_session_flatten_false_keeps_pending(monkeypatch):
 def test_post_session_flatten_raises_keeps_pending(monkeypatch):
     """flatten_position raises → treated as failure → order stays pending."""
     strategy = _Strategy(session=_Session(active=False))
-    ct = _ScriptedCT([[_Pos()]], flatten_raises=True)
+    ct = _ScriptedCT([[_Pos()]], flatten_raises=True, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")] * 3
     assert pending in harness._pending_orders, (
         "a raising flatten must keep the order pending, not resolve/discard it"
     )

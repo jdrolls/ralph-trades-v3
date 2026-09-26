@@ -18,6 +18,7 @@ test_follower_account_validation.py). Skipped without ib_async.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,6 +27,7 @@ import pytest
 pytest.importorskip("ib_async")
 
 from src.live.executor import StrategyExecutor  # noqa: E402
+from src.live.session import ET, instrument_market_open  # noqa: E402
 
 
 # --------------------------------------------------------------------------
@@ -36,6 +38,45 @@ from src.live.executor import StrategyExecutor  # noqa: E402
 def _pos(account: str, instrument: str, net: int) -> SimpleNamespace:
     """A CT /positions row-like (only the attrs the code reads)."""
     return SimpleNamespace(account_name=account, instrument=instrument, net_pos=net, avg_price=0.0)
+
+
+class StrictReconcileBroker:
+    """Full-snapshot fake whose flat state follows a modeled fill, never just an ACK."""
+
+    def __init__(self, positions: list[SimpleNamespace]) -> None:
+        self.positions = list(positions)
+        self.flatten_position = AsyncMock(side_effect=self._send_closeposition)
+        self.get_positions = AsyncMock(side_effect=self._get_positions)
+
+    async def _get_positions(
+        self, account_name: str | None = None, raise_on_degraded: bool = False,
+    ) -> list[SimpleNamespace]:
+        assert raise_on_degraded, "reconciliation reads must remain strict"
+        if account_name is None:
+            return list(self.positions)
+        return [position for position in self.positions if position.account_name == account_name]
+
+    async def _send_closeposition(self, account: str, instrument: str) -> bool:
+        base_symbol = instrument.replace(".v.0", "")
+        matching = [
+            position for position in self.positions
+            if position.account_name == account and position.instrument.startswith(base_symbol)
+        ]
+        if len(matching) != 1:
+            raise AssertionError(
+                f"closeposition must target exactly one open account/instrument position; got {matching!r}"
+            )
+        # The webhook ACK below is not evidence of flatness. Model the fill, then
+        # let _flatten_with_verify prove that account's strict snapshot is empty.
+        self.positions.remove(matching[0])
+        return True
+
+    def is_flat(self, account: str, instrument: str) -> bool:
+        base_symbol = instrument.replace(".v.0", "")
+        return not any(
+            position.account_name == account and position.instrument.startswith(base_symbol)
+            for position in self.positions
+        )
 
 
 def _strategy(
@@ -330,11 +371,21 @@ async def test_reconcile_orphan_always_pages():
     strat = _strategy(db_pos=0, followers=())
     positions = [_pos("SimCT-Apex-1", "YM SEP25", 1)]
     ex = _reconcile_executor(positions, recent_fill=True, strat=strat)
+    ex.ct_trader = StrictReconcileBroker(positions)
+    # Preserve the production exit-hours guard while making the test's market
+    # state deterministic rather than inheriting the Saturday wall clock.
+    open_market_time = datetime(2026, 9, 25, 12, 0, tzinfo=ET)
+    ex._is_cme_market_open = lambda _now=None, instrument=None: instrument_market_open(
+        instrument, open_market_time,
+    )
     with patch("src.live.executor.asyncio.sleep", AsyncMock()):
         await ex._reconcile_positions()
     ex._notify_reconcile_mismatch.assert_called_once()
     assert ex._notify_reconcile_mismatch.call_args.kwargs.get("suppress_telegram") in (None, False)
-    ex.ct_trader.flatten_position.assert_awaited_once()  # orphan gets flattened
+    ex.ct_trader.flatten_position.assert_awaited_once_with("SimCT-Apex-1", "YM.v.0")
+    assert ex.ct_trader.is_flat("SimCT-Apex-1", "YM.v.0")
+    assert ex.ct_trader.get_positions.await_args_list[-1].args == ("SimCT-Apex-1",)
+    assert ex.ct_trader.get_positions.await_args_list[-1].kwargs == {"raise_on_degraded": True}
 
 
 @pytest.mark.asyncio

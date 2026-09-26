@@ -69,6 +69,7 @@ from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
     cme_globex_open,
+    cme_exit_send_safe,
     grain_can_enter,
     get_session_config,
     instrument_market_open,
@@ -486,6 +487,17 @@ _ENSURE_SUB_ESCALATE_AFTER = 3
 # retry escalates to a Telegram page (a persistent broker/webhook outage leaving a
 # real position open outside RTH). 3 ticks ≈ 15s of the 5s pending loop.
 _POST_SESSION_FLATTEN_ALERT_AFTER = 3
+
+# #2026: A reconciliation started in the final two minutes can consume the
+# one-minute session-flatten window.  It is observational work, so defer it;
+# the next tick owns the risk-reducing flatten attempt.
+_SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
+# Emergency close webhooks are bounded so a large fleet is not serially delayed
+# past the session deadline while still avoiding an unbounded broker burst.
+_SESSION_FLATTEN_CONCURRENCY = 10
+# This task is deliberately independent of the main loop: a broker/DB await in
+# fills, reload, or reconciliation must not consume the final close minute.
+_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS = 0.25
 
 # PR #623: how long _feed_recovery_loop may go without completing a cycle before
 # _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
@@ -2256,6 +2268,13 @@ class StrategyExecutor:
         # recovery await (IB socket OR DB) can ever freeze it.
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._feed_recovery_task: Optional[asyncio.Task] = None
+        # #2026: independently scheduled session-close monitor. It owns the
+        # deadline while the main loop is awaiting observational I/O.
+        self._session_flatten_deadline_task: Optional[asyncio.Task] = None
+        # One bounded marker per loaded strategy prevents monitor/main-loop
+        # races and retry storms in one session-close window.
+        self._session_flatten_attempted_dates: dict[int, date] = {}
+        self._session_flatten_missed_dates: dict[int, date] = {}
         # Stamped at the top of every feed-recovery cycle; the heartbeat loop
         # surfaces (log only, non-fatal) a recovery loop that has itself hung,
         # since a stuck recovery loop no longer restarts the executor.
@@ -4162,8 +4181,12 @@ class StrategyExecutor:
             sorted(to_remove) if to_remove else "none",
         )
 
-        # Reconcile positions after reload
-        await self._reconcile_positions()
+        # Reload reconciliation is observational too; it must not consume the
+        # final pre-close guard and starve the next session-flatten snapshot.
+        if self._reconcile_deferred_for_session_flatten():
+            log.warning("reload_reconcile_deferred_for_session_flatten")
+        else:
+            await self._reconcile_positions()
 
     def _get_strategy_module(self, strategy_type_id: str):
         """Lazy-load a strategy module."""
@@ -5891,12 +5914,12 @@ class StrategyExecutor:
     def _is_cme_market_open(
         self, now: Optional[datetime] = None, instrument: Optional[str] = None,
     ) -> bool:
-        """Standard CME market-open seam for safety recovery paths (#1011).
+        """CME EXIT-market seam for every guarded ``closeposition`` path.
 
-        Uses product trading hours, not the strategy's entry window: an RTH
-        strategy can need an exit at the evening reopen. Grains close at
-        14:20 ET and reopen at 20:00 ET, outside the global Globex envelope.
-        Other products retain the existing weekend/maintenance semantics.
+        This uses actual product exit hours, not the conservative 16:55–18:05
+        ET entry/feed buffer: NQ is still tradable at Friday 16:59 ET. Grains
+        retain their product-specific hours; regular weekend cutoffs apply and
+        holidays are intentionally not inferred.
         """
         now = now or datetime.now(_SESSION_ET)
         if now.tzinfo is None:
@@ -8834,6 +8857,16 @@ class StrategyExecutor:
                 "follower_emergency_flatten: strategy_id=%d follower=%s instrument=%s follower_pos=%d",
                 strategy.id, follower, instrument, follower_pos,
             )
+            if not self._is_cme_market_open(instrument=instrument):
+                log.critical(
+                    "follower_emergency_flatten_market_closed_preserving_oco: strategy_id=%d follower=%s instrument=%s",
+                    strategy.id, follower, instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, instrument, f"market closed; funded follower {follower} closeposition suppressed",
+                )
+                record("market_closed_preserved_oco")
+                return
             action = "ct_closeposition_sent"
             try:
                 ok = await self.ct_trader.flatten_position(follower, instrument)
@@ -8970,7 +9003,16 @@ class StrategyExecutor:
                     return
 
                 action_taken = "copy_aware_flatten_disabled"
-                if getattr(settings, "ralph_copy_aware_emergency_flatten", True):
+                if not self._is_cme_market_open(instrument=instrument):
+                    action_taken = "market_closed_preserved_oco"
+                    log.critical(
+                        "follower_reconcile_market_closed_preserving_oco: strategy_id=%d follower=%s instrument=%s",
+                        strategy.id, follower, instrument,
+                    )
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument, f"market closed; funded follower {follower} closeposition suppressed",
+                    )
+                elif getattr(settings, "ralph_copy_aware_emergency_flatten", True):
                     try:
                         ok = await self.ct_trader.flatten_position(follower, instrument)
                         if not getattr(self, "running", True):
@@ -10923,6 +10965,37 @@ class StrategyExecutor:
             "bar_export_failed", root, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
 
+    async def _notify_flatten_deadline_missed(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Page a missed session deadline without risking a closed-market order.
+
+        ``record_fire`` is unconditional so the audit trail survives missing
+        Telegram credentials or a forward-test suppression decision.
+        """
+        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed"
+        msg = (
+            "🚨 <b>Ralph session flatten deadline missed</b>\n\n"
+            f"Strategy {getattr(strategy, 'id', 'unknown')} / "
+            f"{getattr(strategy, 'broker_account_name', 'unknown')} / {instrument}: {reason}.\n"
+            "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
+        )
+        # This is a safety-page exception to forward-test/bench alert suppression:
+        # a bench deadline miss is evidence that the mechanism protecting funded
+        # seats is degraded too. Dedup keeps it to one operator page per hour.
+        delivered = False
+        try:
+            from src.live._alert_dedup import should_fire
+            if await should_fire("session_flatten_deadline_missed", subject, window_minutes=60):
+                delivered = await self._send_telegram(msg)
+        except Exception as exc:  # noqa: BLE001 — alerting must not mask protection
+            log.warning("session_flatten_deadline_alert_failed: strategy_id=%s error=%s", strategy.id, exc)
+        record_fire(
+            "session_flatten_deadline_missed", subject,
+            severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
+            delivered=delivered, message=msg,
+        )
+
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
 
@@ -11107,6 +11180,207 @@ class StrategyExecutor:
         held = now_utc - opened_at_utc
         return held >= timedelta(minutes=max_hold_minutes)
 
+    def _reconcile_deferred_for_session_flatten(self) -> bool:
+        """Return whether an in-session reconcile would consume a close deadline.
+
+        Reconciliation is observational and retryable; a session flatten is a
+        time-bounded risk exit.  Never start the former when a held position is
+        in the final two-minute guard (``minutes_until_close() <= 1``).
+        """
+        for strategy in self.strategies:
+            session = getattr(strategy, "session", None)
+            if (
+                getattr(strategy, "current_position", 0) != 0
+                and session is not None
+                and session.is_active()
+                and session.minutes_until_close() <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES
+            ):
+                return True
+        return False
+
+    def _session_flatten_now(self, session: SessionConfig) -> datetime:
+        """Deadline-monitor clock seam; SessionConfig owns timezone conversion."""
+        return datetime.now(ZoneInfo(session.timezone))
+
+    def _session_flatten_due(self, strategy: LiveStrategy) -> bool:
+        """Return whether this seat is inside its active pre-close window."""
+        session = getattr(strategy, "session", None)
+        if session is None or getattr(strategy, "current_position", 0) == 0:
+            return False
+        now = self._session_flatten_now(session)
+        return session.is_active(now) and session.should_flatten(now)
+
+    def _session_flatten_deadline_passed(self, strategy: LiveStrategy) -> bool:
+        """Return whether today's configured session close has passed.
+
+        This is deliberately calendar-aware, so a Saturday or Sunday never
+        manufactures a missed-Friday page. Overnight sessions use the session
+        start-day when evaluating their post-midnight close.
+        """
+        session = getattr(strategy, "session", None)
+        if session is None or getattr(strategy, "current_position", 0) == 0:
+            return False
+        now = self._session_flatten_now(session)
+        day_name = now.strftime("%a")
+        if session.start_time < session.end_time:
+            return day_name in session.trading_days and now.time() >= session.end_time
+        prior_day_name = (now - timedelta(days=1)).strftime("%a")
+        return (
+            (day_name in session.trading_days and now.time() >= session.end_time)
+            or (
+                prior_day_name in session.trading_days
+                and session.end_time <= now.time() < session.start_time
+            )
+        )
+
+    def _snapshot_session_flatten_candidates(self) -> set[int]:
+        """Take a time-independent pre-close ownership snapshot."""
+        return {strategy.id for strategy in self.strategies if self._session_flatten_due(strategy)}
+
+    def _claim_session_flatten_attempt(self, strategy: LiveStrategy) -> bool:
+        """Atomically claim one strategy's close attempt for its local session day."""
+        session = getattr(strategy, "session", None)
+        if session is None or strategy.id in self._flatten_pending:
+            return False
+        session_date = self._session_flatten_now(session).date()
+        attempts = getattr(self, "_session_flatten_attempted_dates", None)
+        if attempts is None:
+            attempts = {}
+            self._session_flatten_attempted_dates = attempts
+        if attempts.get(strategy.id) == session_date:
+            return False
+        attempts[strategy.id] = session_date
+        self._flatten_pending.add(strategy.id)
+        return True
+
+    async def _flatten_session_strategy(self, strategy: LiveStrategy) -> None:
+        """Attempt one snapshotted session flatten without fabricating a close."""
+        if not self._claim_session_flatten_attempt(strategy):
+            return
+        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+        try:
+            # Re-check immediately before entering either broker path. A monitor
+            # can awaken precisely at the boundary; a close webhook after closure
+            # can remove an OCO before the broker rejects the market order.
+            if not self._is_cme_market_open(instrument=ct_instrument):
+                log.critical(
+                    "session_flatten_deadline_missed_market_closed: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument, "deadline monitor reached the market-closed boundary before send",
+                )
+                return
+            # CrossTrade may accept a closeposition's OCO cancellation but only
+            # reject its market close after the exchange boundary. Refuse this
+            # session-owned send with enough room for its 15s webhook timeout.
+            # Other emergency exit paths intentionally retain their own policy.
+            now = self._session_flatten_now(strategy.session)
+            if self.broker == "crosstrade" and not cme_exit_send_safe(ct_instrument, now):
+                log.critical(
+                    "session_flatten_exit_send_cutoff: strategy_id=%d account=%s instrument=%s now=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
+                )
+                # The monitor's post-close pass must not page this same missed
+                # deadline again. Record the page ownership before awaiting its
+                # delivery so one cutoff-suppressed seat emits one alert only.
+                missed_dates = getattr(self, "_session_flatten_missed_dates", None)
+                if missed_dates is None:
+                    missed_dates = {}
+                    self._session_flatten_missed_dates = missed_dates
+                missed_dates[strategy.id] = now.date()
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "within conservative exit-send cutoff before a known product close; closeposition suppressed",
+                )
+                return
+            if self.broker == "crosstrade":
+                if self._flatten_cross_close_risk(strategy.broker_account_name, ct_instrument):
+                    log.critical(
+                        "session_flatten_cross_close_blocked: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
+                    await self._notify_flatten_cross_close_blocked(strategy, ct_instrument, "session_close")
+                    return
+                # A closeposition ACK only proves webhook receipt. Do not send a
+                # second account-wide close when the broker-side outcome is still
+                # unknown; strict verification records the unresolved risk.
+                flatten_success = await self._flatten_with_verify(
+                    strategy, ct_instrument, retries=1,
+                )
+            else:
+                await self.trader.flatten_position(strategy.tradovate_account_id, strategy.contract_id)
+                flatten_success = True
+
+            if flatten_success:
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    strategy._last_entry_bar_time = None
+            else:
+                log.error(
+                    "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                    strategy.id, ct_instrument,
+                )
+                self._quarantine_orphan(strategy, ct_instrument)
+                await self._notify_flatten_failure(strategy, ct_instrument)
+        finally:
+            self._flatten_pending.discard(strategy.id)
+
+    async def _flatten_session_snapshot(self, strategy_ids: set[int]) -> None:
+        """Dispatch snapshotted close attempts with a bounded concurrency limit."""
+        if not strategy_ids:
+            return
+        by_id = {strategy.id: strategy for strategy in self.strategies}
+        semaphore = asyncio.Semaphore(_SESSION_FLATTEN_CONCURRENCY)
+
+        async def flatten_one(strategy: LiveStrategy) -> None:
+            async with semaphore:
+                await self._flatten_session_strategy(strategy)
+
+        await asyncio.gather(
+            *(flatten_one(by_id[strategy_id]) for strategy_id in strategy_ids if strategy_id in by_id),
+        )
+
+    async def _session_flatten_deadline_monitor(self) -> None:
+        """Independently own pre-close exits while the main loop awaits I/O.
+
+        It dispatches at most ``_SESSION_FLATTEN_CONCURRENCY`` verified close
+        flows and shares the per-seat claim with the main loop. Once a market is
+        closed it only pages; it never emits a late closeposition webhook.
+        """
+        while self.running:
+            try:
+                due = self._snapshot_session_flatten_candidates()
+                if due:
+                    await self._flatten_session_snapshot(due)
+                else:
+                    for strategy in tuple(self.strategies):
+                        if not self._session_flatten_deadline_passed(strategy):
+                            continue
+                        session = strategy.session
+                        missed_dates = getattr(self, "_session_flatten_missed_dates", None)
+                        if missed_dates is None:
+                            missed_dates = {}
+                            self._session_flatten_missed_dates = missed_dates
+                        session_date = self._session_flatten_now(session).date()
+                        if missed_dates.get(strategy.id) == session_date:
+                            continue
+                        missed_dates[strategy.id] = session_date
+                        instrument = strategy.live_instrument_id or strategy.instrument_id
+                        log.critical(
+                            "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, instrument,
+                        )
+                        await self._notify_flatten_deadline_missed(
+                            strategy, instrument, "position remained open after the configured session close",
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — one malformed seat cannot kill the timer
+                log.exception("session_flatten_deadline_monitor_error: error=%s", exc)
+            await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
+
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
     ) -> bool:
@@ -11122,6 +11396,19 @@ class StrategyExecutor:
         """
         base_symbol = ct_instrument.replace(".v.0", "")
         for attempt in range(retries):
+            # A closed-market closeposition can cancel the working OCO before the
+            # broker rejects the market order. Preserve protection and page rather
+            # than emitting an after-hours close command (including followers).
+            if not self._is_cme_market_open(instrument=ct_instrument):
+                log.critical(
+                    "flatten_market_closed_preserving_oco: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "market closed; no additional cancel attempted; verify broker order state independently",
+                )
+                return False
             t0 = _time_mod.monotonic()
             send_error: Optional[str] = None
             verify_error: Optional[str] = None
@@ -15574,7 +15861,7 @@ class StrategyExecutor:
                     )
                     flat_ok = False
                     try:
-                        flat_ok = await self.ct_trader.flatten_position(strategy.broker_account_name, ct_instrument)
+                        flat_ok = await self._flatten_with_verify(strategy, ct_instrument)
                     except Exception as e:
                         log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
                         flat_ok = False
@@ -17137,6 +17424,52 @@ class StrategyExecutor:
                 )
                 ledger_probe_failed = True
 
+        # CrossTrade's account query parameter is broken, and the account-aware
+        # trader already obtains the same unfiltered endpoint before filtering.
+        # Fetch it ONCE per reconcile cycle, then partition locally. This removes
+        # the 113 serial strict reads that consumed the Friday close window while
+        # retaining strict validation and independent account/instrument evidence.
+        timing = getattr(self, "_loop_timing", None)
+        try:
+            timing_source_read = bool(timing and timing.is_active("reconciliation"))
+        except Exception:
+            timing_source_read = False
+        timing_source_read = (
+            self._timing_start("reconciliation.source_position_read", context="all_accounts")
+            if timing_source_read else False
+        )
+        timing_outcome = "success"
+        try:
+            # Explicit ``account_name=None`` is the strict full-snapshot
+            # contract; never fall back to a per-seat, potentially incomplete read.
+            all_ct_positions = await self.ct_trader.get_positions(
+                account_name=None, raise_on_degraded=True,
+            )
+        except asyncio.CancelledError:
+            timing_outcome = "cancelled"
+            raise
+        except Exception as exc:
+            timing_outcome = "error"
+            log.critical(
+                "reconcile_unfiltered_positions_read_failed: error=%s — preserving every position this cycle",
+                str(exc),
+            )
+            return
+        finally:
+            if timing_source_read:
+                self._timing_finish(timing_outcome)
+
+        positions_by_account: dict[str, list[object]] = {}
+        for position in all_ct_positions:
+            account = getattr(position, "account_name", None)
+            if not isinstance(account, str) or not account.strip():
+                log.critical(
+                    "reconcile_full_snapshot_missing_account: position=%r — preserving every position this cycle",
+                    position,
+                )
+                return
+            positions_by_account.setdefault(account, []).append(position)
+
         for strategy in self.strategies:
             if not getattr(self, "running", True):
                 log.info("position_reconciliation_shutdown_interrupted: phase=before_next_strategy")
@@ -17144,53 +17477,15 @@ class StrategyExecutor:
                 return
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
-
-            timing = getattr(self, "_loop_timing", None)
-            try:
-                timing_source_read = bool(timing and timing.is_active("reconciliation"))
-            except Exception:
-                timing_source_read = False
-            timing_source_read = (
-                self._timing_start("reconciliation.source_position_read", context=strategy.id)
-                if timing_source_read
-                else False
-            )
-            timing_outcome = "success"
-            try:
-                # #832 (H1): raise_on_degraded so a malformed/empty body raises
-                # (→ warn + continue, position preserved) rather than reading as
-                # flat and driving the db_pos!=0 / nt_pos==0 phantom-close branch
-                # below on a degraded read. Fail-closed.
-                ct_positions = await self.ct_trader.get_positions(
-                    strategy.broker_account_name, raise_on_degraded=True,
-                )
-                if not getattr(self, "running", True):
-                    timing_outcome = "partial"
-                    log.info(
-                        "position_reconciliation_shutdown_interrupted: "
-                        "phase=after_position_read strategy_id=%d",
-                        strategy.id,
-                    )
-                    return
-            except asyncio.CancelledError:
-                timing_outcome = "cancelled"
-                raise
-            except Exception as e:
-                timing_outcome = "error"
-                log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
-                continue
-            finally:
-                if timing_source_read:
-                    self._timing_finish(timing_outcome)
-                if timing_outcome == "partial":
-                    mark_parent_partial()
+            # Missing account means this strict, validated full snapshot observed
+            # that account flat; do not confuse it with a failed/degraded read.
+            ct_positions = positions_by_account.get(strategy.broker_account_name, [])
 
             # Find matching position on NinjaTrader
             nt_pos = 0
             nt_price = 0.0
             for pos in ct_positions:
-                pos_inst = pos.instrument.replace(" ", "").split(" ")[0]
-                if pos_inst.startswith(base_symbol) or base_symbol.startswith(pos_inst):
+                if _ct_position_matches_symbol(pos, base_symbol):
                     nt_pos = pos.net_pos
                     nt_price = pos.avg_price
                     break
@@ -17382,8 +17677,7 @@ class StrategyExecutor:
                         mark_parent_partial()
                 reconfirm_nt_pos = 0
                 for _pos in ct_reconfirm:
-                    _pos_inst = _pos.instrument.replace(" ", "").split(" ")[0]
-                    if _pos_inst.startswith(base_symbol) or base_symbol.startswith(_pos_inst):
+                    if _ct_position_matches_symbol(_pos, base_symbol):
                         reconfirm_nt_pos = _pos.net_pos
                         break
                 if reconfirm_nt_pos != 0:
@@ -17439,13 +17733,22 @@ class StrategyExecutor:
                     "reconcile_flattening_orphan: strategy_id=%d account=%s nt_pos=%d",
                     strategy.id, strategy.broker_account_name, nt_pos,
                 )
+                flatten_ok = False
                 try:
-                    await self.ct_trader.flatten_position(strategy.broker_account_name, instrument)
+                    flatten_ok = await self._flatten_with_verify(strategy, instrument)
                 except Exception as e:
                     log.error("reconcile_flatten_failed: %s", str(e))
-                self._schedule_follower_reconcile_after_master_flatten(
-                    strategy, instrument, "reconcile_orphan",
-                )
+                if flatten_ok:
+                    self._schedule_follower_reconcile_after_master_flatten(
+                        strategy, instrument, "reconcile_orphan",
+                    )
+                else:
+                    # No phantom ledger mutation and no follower close attempt:
+                    # the source remains open or market-closed with its OCO intact.
+                    log.critical(
+                        "reconcile_orphan_flatten_unverified: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, instrument,
+                    )
 
             elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
                 # Both have positions but they disagree — trust NinjaTrader
@@ -17718,6 +18021,15 @@ class StrategyExecutor:
             log.warning("no_live_strategies_enabled")
             return
 
+        # #2026: start before any startup/reload/reconcile await. The dedicated
+        # monitor is the deadline owner when the main loop is await-bound.
+        self._session_flatten_deadline_task = asyncio.create_task(
+            self._session_flatten_deadline_monitor(),
+        )
+        self._session_flatten_deadline_task.add_done_callback(
+            lambda t: self._on_critical_task_done("session_flatten_deadline", t)
+        )
+
         # V4.1.37 hardening (PR #228 review, CRITICAL #1): restart hydration
         # for already-quarantined strategies. If the executor died/restarted
         # while a recovery loop was in flight, the asyncio.Task was killed
@@ -17859,15 +18171,26 @@ class StrategyExecutor:
                     else:
                         self._timing_finish()
 
+                # #2026: Snapshot and launch session flattens BEFORE optional
+                # reconciliation. Reconcile is retryable observation; a close
+                # deadline is not. The bounded helper makes all seats attempt a
+                # close without serially consuming the one-minute window.
+                _preclose_flatten_attempted = self._snapshot_session_flatten_candidates()
+                if _preclose_flatten_attempted:
+                    log.info("session_flatten_snapshot: strategies=%s", sorted(_preclose_flatten_attempted))
+                    await self._flatten_session_snapshot(_preclose_flatten_attempted)
+
                 # V4.1.18 (issue #102): Periodic position reconciliation during session hours.
-                # Runs every 5 min only while at least one strategy is in session — detects
-                # silent NT order rejections (entry or exit) that CrossTrade accepted at the
-                # webhook layer but NinjaTrader refused downstream.
-                if (
+                # Do not begin a potentially slow cycle in the final guard minute:
+                # the next tick owns the session flatten snapshot above.
+                _reconcile_due = (
                     self.broker == "crosstrade"
                     and now - self._last_reconcile_check > 300
                     and any(s.session and s.session.is_active() for s in self.strategies)
-                ):
+                )
+                if _reconcile_due and self._reconcile_deferred_for_session_flatten():
+                    log.warning("periodic_reconcile_deferred_for_session_flatten")
+                elif _reconcile_due:
                     self._last_reconcile_check = now
                     self._timing_start("reconciliation")
                     try:
@@ -17899,20 +18222,21 @@ class StrategyExecutor:
                 # with verification. With 14+ strategies, the loop can blow past 16:00,
                 # causing is_active()/should_flatten() to return False for later strategies.
                 # Snapshot once so the decision is time-independent.
-                _strategies_to_flatten = set()
-                for s in self.strategies:
-                    if (
-                        s.session
-                        and s.session.is_active()
-                        and s.session.should_flatten()
-                        and s.current_position != 0
-                    ):
-                        _strategies_to_flatten.add(s.id)
+                # Keep the legacy late-pass snapshot as a fallback for a close
+                # window entered during other tick work, but never re-send a
+                # closeposition already attempted by the pre-reconcile snapshot.
+                _strategies_to_flatten = (
+                    self._snapshot_session_flatten_candidates() - _preclose_flatten_attempted
+                )
                 if _strategies_to_flatten:
                     log.info(
                         "session_flatten_snapshot: strategies=%s",
                         sorted(_strategies_to_flatten),
                     )
+                    await self._flatten_session_snapshot(_strategies_to_flatten)
+                    # The shared dispatcher already completed/claimed these seats;
+                    # the legacy per-strategy loop below must not issue a second send.
+                    _strategies_to_flatten = set()
 
                 self._timing_start("protective_flatten")
                 # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
@@ -19284,6 +19608,8 @@ class StrategyExecutor:
             self._heartbeat_task.cancel()
         if self._feed_recovery_task:
             self._feed_recovery_task.cancel()
+        if self._session_flatten_deadline_task:
+            self._session_flatten_deadline_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
         for task in list(getattr(self, "_copy_reconcile_tasks", set())):

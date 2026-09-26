@@ -114,10 +114,17 @@ class _Ledger:
 class _Trader:
     def __init__(self, reads):
         self.reads = list(reads)
-        self.calls = []
+        self.calls: list[tuple[str | None, bool]] = []
 
-    async def get_positions(self, account, raise_on_degraded=False):
-        self.calls.append(raise_on_degraded)
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
+        # The cycle starts with one strict full snapshot, then a separate strict
+        # account read confirms a broker-flat mismatch before any durable close.
+        if not self.calls:
+            assert account_name is None
+        else:
+            assert account_name == "SimCT-test"
+        assert raise_on_degraded
+        self.calls.append((account_name, raise_on_degraded))
         return self.reads.pop(0)
 
 
@@ -168,6 +175,29 @@ def _run_reconcile(ex, monkeypatch, ledger):
     asyncio.run(ex._reconcile_positions())
 
 
+def test_reconcile_full_snapshot_keeps_accounts_isolated():
+    """One strict unfiltered read may contain many accounts, never cross-matched."""
+    left = _Strategy(position=2)
+    right = _Strategy(position=-3)
+    right.id = 8
+    right.broker_account_name = "SimCT-other"
+    trader = _Trader([[
+        SimpleNamespace(account_name="SimCT-test", instrument="MES SEP26", net_pos=2, avg_price=100.0),
+        SimpleNamespace(account_name="SimCT-other", instrument="MES SEP26", net_pos=-3, avg_price=101.0),
+    ]])
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex.broker = "crosstrade"
+    ex.strategies = [left, right]
+    ex.ct_trader = trader
+    ex._last_mismatch_alert_sent = {}
+
+    asyncio.run(ex._reconcile_positions())
+
+    assert left.current_position == 2
+    assert right.current_position == -3
+    assert trader.calls == [(None, True)]
+
+
 def test_reconcile_empty_bars_closes_only_from_matched_broker_fill(monkeypatch):
     strategy = _Strategy(position=2)
     ledger = _Ledger(rows=[_open_row()])
@@ -201,7 +231,9 @@ def test_reconcile_empty_bars_without_matched_fill_preserves_retry_state(monkeyp
 def test_runtime_flat_with_one_open_ledger_row_self_heals(monkeypatch):
     strategy = _Strategy(position=0)
     ledger = _Ledger(rows=[_open_row(quantity=2)])
-    ex = _executor(strategy, _Trader([[SimpleNamespace(instrument="MES SEP26", net_pos=2, avg_price=100.0)]]))
+    ex = _executor(strategy, _Trader([[SimpleNamespace(
+        account_name="SimCT-test", instrument="MES SEP26", net_pos=2, avg_price=100.0,
+    )]]))
 
     _run_reconcile(ex, monkeypatch, ledger)
 

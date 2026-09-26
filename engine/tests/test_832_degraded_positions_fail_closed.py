@@ -54,7 +54,7 @@ class _ScriptedCT:
         self.calls: list[bool] = []
         self.flatten_calls: list[tuple[str, str]] = []
 
-    async def get_positions(self, account=None, raise_on_degraded=False):
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
         self.calls.append(raise_on_degraded)
         out = self.outcomes.pop(0) if self.outcomes else []
         if out == _DEGRADED:
@@ -202,6 +202,11 @@ def test_position_still_open_first_read_no_exit(monkeypatch):
 class _FlattenHarness:
     def __init__(self, ct_trader):
         self.ct_trader = ct_trader
+        self._is_cme_market_open = lambda **_kwargs: True
+
+        async def _no_deadline_alert(*_args, **_kwargs):
+            return None
+        self._notify_flatten_deadline_missed = _no_deadline_alert
 
 
 def _run_flatten_verify(ct, monkeypatch, tmp_path):
