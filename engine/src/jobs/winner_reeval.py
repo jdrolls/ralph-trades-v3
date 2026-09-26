@@ -1135,9 +1135,13 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     sl_floor_enabled_seats = []
     sl_floor_alert_details = []
     if sl_floor_violators:
-        with _get_db() as db:
-            for wid, floor_min in sl_floor_violators:
-                try:
+        for wid, floor_min in sl_floor_violators:
+            try:
+                # Keep this optional observation in its own transaction. A failed
+                # PostgreSQL SELECT aborts its transaction; catching it only after
+                # the context exits prevents one violator from poisoning later
+                # lookups or the independent degradation/auto-disable paths.
+                with _get_db() as db:
                     seats = db.execute(
                         text(
                             "SELECT id FROM live_strategies"
@@ -1151,31 +1155,31 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
                         str(seat[0] if not hasattr(seat, "id") else seat.id)
                         for seat in seats
                     ]
-                except Exception as exc:  # noqa: BLE001
-                    # The alert still goes out when the optional seat lookup fails.
-                    seat_ids = None
-                    log.error(
-                        "winner_reeval_sl_floor_seat_lookup_failed: winner=%s err=%s",
-                        wid, exc,
-                    )
-
-                if seat_ids is None:
-                    seat_note = "enabled_seats=unavailable (lookup failed)"
-                elif seat_ids:
-                    seat_note = f"enabled_seats={', '.join(seat_ids)}"
-                    sl_floor_enabled_seats.extend((wid, sid) for sid in seat_ids)
-                else:
-                    seat_note = "enabled_seats=(none)"
-                log.warning(
-                    "winner_reeval_model_stop_floor_violation: winner=%s "
-                    "instrument_sl_floor=%s %s — operator action required; "
-                    "no strategy or winner was changed automatically (#2022)",
-                    wid, floor_min, seat_note,
+            except Exception as exc:  # noqa: BLE001
+                # The alert still goes out when the optional seat lookup fails.
+                seat_ids = None
+                log.error(
+                    "winner_reeval_sl_floor_seat_lookup_failed: winner=%s err=%s",
+                    wid, exc,
                 )
-                if len(sl_floor_alert_details) < STOP_FLOOR_ALERT_SAMPLE_CAP:
-                    sl_floor_alert_details.append(
-                        f"winner={wid}; instrument_sl_floor={floor_min} ticks; {seat_note}"
-                    )
+
+            if seat_ids is None:
+                seat_note = "enabled_seats=unavailable (lookup failed)"
+            elif seat_ids:
+                seat_note = f"enabled_seats={', '.join(seat_ids)}"
+                sl_floor_enabled_seats.extend((wid, sid) for sid in seat_ids)
+            else:
+                seat_note = "enabled_seats=(none)"
+            log.warning(
+                "winner_reeval_model_stop_floor_violation: winner=%s "
+                "instrument_sl_floor=%s %s — operator action required; "
+                "no strategy or winner was changed automatically (#2022)",
+                wid, floor_min, seat_note,
+            )
+            if len(sl_floor_alert_details) < STOP_FLOOR_ALERT_SAMPLE_CAP:
+                sl_floor_alert_details.append(
+                    f"winner={wid}; instrument_sl_floor={floor_min} ticks; {seat_note}"
+                )
 
         omitted_violators = len(sl_floor_violators) - len(sl_floor_alert_details)
         alert_lines = [

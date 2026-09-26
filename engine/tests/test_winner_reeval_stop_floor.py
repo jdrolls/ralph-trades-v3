@@ -90,6 +90,52 @@ class _FakeDB:
         return _Result()
 
 
+class _FailedSelectContext:
+    """Context that models PostgreSQL's failed-transaction exit behavior."""
+
+    def __init__(self, state):
+        self.state = state
+        self.transaction_failed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        if self.transaction_failed:
+            raise RuntimeError("commit failed: transaction is aborted")
+        return False
+
+    def execute(self, stmt, params=None):
+        sql = str(stmt).upper()
+        if "SELECT DISTINCT W.ID" in sql:
+            return _Result(rows=[_Row(wid) for wid in self.state["winner_ids"]])
+        if "SELECT ID FROM LIVE_STRATEGIES" in sql:
+            winner_id = params["wid"]
+            self.state["lookups"].append(winner_id)
+            if self.transaction_failed:
+                raise RuntimeError("current transaction is aborted")
+            if winner_id == self.state["failed_winner"]:
+                self.transaction_failed = True
+                raise RuntimeError("simulated enabled-seat SELECT failure")
+            return _Result(rows=[(sid,) for sid in self.state["seat_ids"][winner_id]])
+        return _Result()
+
+
+class _FailedSelectDBFactory:
+    """Returns a fresh context per ``_get_db`` call, as production does."""
+
+    def __init__(self, winner_ids, failed_winner, seat_ids):
+        self.state = {
+            "winner_ids": list(winner_ids),
+            "failed_winner": failed_winner,
+            "seat_ids": seat_ids,
+            "lookups": [],
+        }
+
+    def __call__(self):
+        return _FailedSelectContext(self.state)
+
+
 class _Settings:
     ralph_degradation_auto_disable = False
 
@@ -208,6 +254,46 @@ def test_daily_subfloor_alert_survives_enabled_seat_lookup_failure(monkeypatch, 
     assert len(alerts) == 1
     assert "enabled_seats=unavailable (lookup failed)" in alerts[0]
     assert "winner_reeval_sl_floor_seat_lookup_failed" in caplog.text
+
+
+def test_daily_subfloor_lookup_failure_isolated_from_later_alerts_and_transitions(monkeypatch):
+    """A failed SELECT/commit cannot poison later observations or alerts."""
+    db_factory = _FailedSelectDBFactory(
+        ["winner-first", "winner-second"],
+        failed_winner="winner-first",
+        seat_ids={"winner-second": ("seat-second",)},
+    )
+    monkeypatch.setattr(wr, "_get_db", db_factory)
+
+    async def fake_reeval(winner_id, settings=None):
+        result = _result(sl_floor_violation=True, floor=10)
+        if winner_id == "winner-second":
+            result["degradation"] = {
+                "is_degraded": True,
+                "reasons": ["independent degradation"],
+            }
+        return result
+
+    monkeypatch.setattr(wr, "reeval_winner", fake_reeval)
+    _install_feedback_stub(monkeypatch)
+    alerts = []
+    monkeypatch.setattr(wr, "send_telegram", lambda message, no_telegram: alerts.append(message))
+
+    summary = asyncio.run(wr.run_daily_reeval(settings=_Settings(), no_telegram=False))
+
+    assert db_factory.state["lookups"] == ["winner-first", "winner-second"]
+    assert summary["sl_floor_enabled_seat_ids"] == ["seat-second"]
+    assert len(alerts) == 2
+    assert (
+        "winner=winner-first; instrument_sl_floor=10 ticks; "
+        "enabled_seats=unavailable (lookup failed)"
+    ) in alerts[0]
+    assert (
+        "winner=winner-second; instrument_sl_floor=10 ticks; enabled_seats=seat-second"
+    ) in alerts[0]
+    assert summary["transitions"] == 1
+    assert "Ralph degradation flag SET" in alerts[1]
+    assert "winner=winner-second" in alerts[1]
 
 
 def test_daily_subfloor_open_position_seat_is_only_alerted(monkeypatch):
