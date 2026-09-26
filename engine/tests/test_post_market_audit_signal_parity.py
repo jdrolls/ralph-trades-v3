@@ -2793,3 +2793,92 @@ def test_1503_jsonl_sidecar_carries_the_attribution(tmp_path, monkeypatch):
     assert row["order_outcome_unknown_discarded"] == 2
     assert row["emitted_gap_outcome_unknown"] is True
     assert row["emitted_but_not_executed"] == 2
+
+
+# ────────────────────────────────────────────────────────────────────────
+# #2022: historical discretionary vetoes remain Category I forensic detail.
+# They cannot be spent as a current stop or broker-rejection explanation.
+# ────────────────────────────────────────────────────────────────────────
+
+
+def test_2022_same_day_historical_veto_reaches_emitted_and_expected_jsonl_telegram(
+    tmp_path, monkeypatch
+):
+    mod = load_post_market_audit_module()
+    sid = 20221
+    vetoes = {
+        "firm_floor_snapshot_breaker": 15,
+        "max_drawdown_circuit_breaker": 1,
+    }
+    log_info = {
+        "signal_emit_by_strategy": {sid: 2},
+        "suppression_gates_by_strategy": {sid: {}},
+        "deprecated_policy_blocks_by_strategy": {sid: vetoes},
+        "order_rejected_by_strategy": {sid: 1},
+        "order_rejected_reasons_by_strategy": {sid: ["broker receipt"]},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "NG.v.0")], _pos_map_with(sid, 1), log_info,
+            set(), date(2026, 10, 1), True, {sid: 5},
+        )[0]
+
+    assert record["emitted_but_not_executed"] == 1
+    assert record["expected_but_not_emitted"] == 3
+    assert record["historical_policy_vetoes"] == vetoes
+    lines, findings = mod.render_signal_parity([record])
+    hard = {finding["subkind"]: finding for finding in findings}
+    assert set(hard) == {"emitted_but_not_executed", "expected_but_not_emitted"}
+    for finding in hard.values():
+        assert finding["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        assert "firm_floor_snapshot_breaker=15" in finding["detail"]
+        assert "max_drawdown_circuit_breaker=1" in finding["detail"]
+        assert "historical Ralph policy-veto" in finding["detail"]
+        assert "not proof of broker rejection" in finding["detail"]
+    assert "Broker rejected 1 order(s): broker receipt." in hard["emitted_but_not_executed"]["detail"]
+    assert any("CATEGORY I" in line for line in lines)
+
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    mod.write_signal_parity_jsonl([record], list(hard.values()), date(2026, 10, 1))
+    payload = json.loads(path.read_text().strip())
+    assert payload["signal_parity"][0]["historical_policy_vetoes"] == vetoes
+    assert payload["category_i_findings"] == list(hard.values())
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
+    assert mod.send_hard_telegram_alert(list(hard.values()), date(2026, 10, 1)) is True
+    assert "historical Ralph policy-veto" in calls[0][3]
+    assert "not proof of broker rejection" in calls[0][3]
+
+
+def test_2022_prior_day_historical_maxdd_id_does_not_create_current_parity_detail():
+    mod = load_post_market_audit_module()
+    sid = 20222
+    # A retained historical ID alone represents a prior persisted row. Only the
+    # same-day deprecated-policy counter is eligible for current audit detail.
+    log_info = {
+        "signal_emit_by_strategy": {sid: 0},
+        "suppression_gates_by_strategy": {sid: {}},
+        "historical_max_drawdown_strategy_ids": {sid},
+        "deprecated_policy_blocks_by_strategy": {},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "NG.v.0")], {}, log_info, set(),
+            date(2026, 10, 2), True, {sid: 2},
+        )[0]
+    _lines, findings = mod.render_signal_parity([record])
+    assert record["historical_policy_vetoes"] == {}
+    assert len(findings) == 1
+    assert "HISTORICAL RALPH POLICY VETO" not in findings[0]["detail"]
+
+
+def test_2022_historical_maxdd_operator_label_is_not_live_disable_claim():
+    mod = load_post_market_audit_module()
+    line = mod._format_historical_maxdd_policy_marker_strategies({9, 3})
+    assert line.startswith("Historical maxDD policy-marker strategies: [3, 9]")
+    assert "diagnostic-only" in line
+    assert "not a live disable" in line
+    assert "Emergency-disabled" not in line

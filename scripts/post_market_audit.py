@@ -2621,6 +2621,51 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
     return "UNKNOWN", f"BT={bt_count} Live={live_count} uncategorized"
 
 
+def _historical_policy_veto_counts(
+    deprecated_blocks: Mapping[str, int] | None,
+) -> dict[str, int]:
+    """Return positive same-audit-day retired-veto marker counts only.
+
+    ``parse_executor_logs`` is MT-day bounded and persisted maxDD hydration adds
+    a count only for an event inside that same window.  Keep this normalization
+    at the display boundary too: a carried ``historical_max_drawdown_*`` ID or
+    prior-day persisted row must never manufacture current-day parity detail.
+    """
+    return {
+        str(reason): int(count)
+        for reason, count in (deprecated_blocks or {}).items()
+        if int(count) > 0
+    }
+
+
+def _historical_policy_veto_forensic_note(
+    deprecated_blocks: Mapping[str, int] | None,
+) -> str:
+    """Render retired policy markers as forensic context, never outcome proof."""
+    counts = _historical_policy_veto_counts(deprecated_blocks)
+    if not counts:
+        return ""
+    reasons = ", ".join(
+        f"{reason}={count}" for reason, count in sorted(counts.items())
+    )
+    marker_count = sum(counts.values())
+    return (
+        " [HISTORICAL RALPH POLICY VETO] same-day historical Ralph policy-veto "
+        f"marker(s): {reasons} (markers={marker_count}, not trades or submissions). "
+        "This is not proof of broker rejection and cannot explain missing submissions."
+    )
+
+
+def _format_historical_maxdd_policy_marker_strategies(strategy_ids) -> str:
+    """Render compatibility-key maxDD IDs without claiming a live disable."""
+    ids = sorted(int(strategy_id) for strategy_id in strategy_ids)
+    return (
+        f"Historical maxDD policy-marker strategies: {ids} "
+        "(historical Ralph veto telemetry only; maxDD is diagnostic-only, "
+        "not a live disable)"
+    )
+
+
 def _apply_historical_policy_veto_context(
     category: str,
     explanation: str,
@@ -2641,24 +2686,20 @@ def _apply_historical_policy_veto_context(
     if not deprecated_blocks:
         return category, explanation
 
-    marker_items = sorted(
-        (str(reason), int(count))
-        for reason, count in deprecated_blocks.items()
-        if int(count) > 0
-    )
-    if not marker_items:
+    counts = _historical_policy_veto_counts(deprecated_blocks)
+    if not counts:
         return category, explanation
-    marker_count = sum(count for _, count in marker_items)
-    reasons = ", ".join(f"{reason}={count}" for reason, count in marker_items)
+    # Retain the established wording for existing log consumers, while the
+    # shared note explicitly states that this is historical Ralph telemetry,
+    # not broker-rejection evidence.
     broker_note = (
         f" Broker rejection evidence remains separate: {broker_rejection_count} order(s)."
         if broker_rejection_count > 0 else ""
     )
     note = (
-        f"[HISTORICAL POLICY VETO] historical discretionary policy-veto marker(s): "
-        f"{reasons} (markers={marker_count}, not trades or submissions). "
-        f"These markers cannot explain missing submissions under the activation contract."
-        f"{broker_note}"
+        "[HISTORICAL POLICY VETO] historical discretionary policy-veto marker(s)."
+        + _historical_policy_veto_forensic_note(counts)
+        + broker_note
     )
     if note not in explanation:
         explanation = f"{explanation} {note}".strip()
@@ -3019,7 +3060,8 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     """Parse today's executor logs for gate/dedup/rejection events.
 
     This runs on the VPS where the script is executed, so the journal is local.
-    Also extracts per-strategy IDs for emergency_disabled and daily_loss_limit events.
+    Also extracts per-strategy IDs for historical maxDD policy markers (under
+    the compatibility ``emergency_disabled_strategy_ids`` key) and daily-loss-limit events.
 
     Issue #322 MEDIUM 1 — UTC log-grep drift:
       Pre-fix, this function matched only `ssh_date_str`, matching
@@ -7588,6 +7630,12 @@ def compute_signal_parity(
     )
     rejection_counts = log_info.get("order_rejected_by_strategy", {}) if log_info else {}
     rejection_reasons = log_info.get("order_rejected_reasons_by_strategy", {}) if log_info else {}
+    # Retired discretionary vetoes are scoped to this audit's MT day by the
+    # parser/hydrator. Preserve their reason/count as forensic display context,
+    # but do not feed either gap arithmetic or explainability.
+    deprecated_policy_blocks = (
+        log_info.get("deprecated_policy_blocks_by_strategy", {}) if log_info else {}
+    )
     # #1503 — per-strategy #1379 UNKNOWN-outcome orders and the ct_fill_discarded
     # events that resolved them. Paired (not counted) below.
     unknown_outcome_events = (
@@ -7616,6 +7664,9 @@ def compute_signal_parity(
         stale_move_rejects = int(stale_move_reject_counts.get(sid, 0))
         broker_rejections = int(rejection_counts.get(sid, 0))
         broker_rejection_reasons = list(rejection_reasons.get(sid, []) or [])
+        historical_policy_vetoes = _historical_policy_veto_counts(
+            deprecated_policy_blocks.get(sid, {})
+        )
         # #1503 — orders whose webhook outcome was UNKNOWN (#1379) AND whose
         # reconciliation ladder then PROVED no broker fill exists.
         unknown_outcome_evs = list(unknown_outcome_events.get(sid, []) or [])
@@ -7867,6 +7918,10 @@ def compute_signal_parity(
             "entry_gate_expected_misses": dict(entry_gate_applied),
             "broker_rejections": broker_rejections,
             "broker_rejection_reasons": broker_rejection_reasons,
+            # Same-day historical Ralph policy-veto telemetry. It is strictly
+            # display/forensic evidence, never a gap subtraction or broker
+            # outcome attribution.
+            "historical_policy_vetoes": historical_policy_vetoes,
             "emitted_gap_broker_rejected": emitted_gap_broker_rejected,
             # #1503 — transport attribution observability. `_unknown` is what
             # was OBSERVED (#1379 markers), `_discarded` is how many of those
@@ -8191,6 +8246,9 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"{r.get('order_outcome_unknown_discarded', 0)} proven fill-less "
                     f"by the reconciliation ladder."
                 )
+            historical_veto_detail = _historical_policy_veto_forensic_note(
+                r.get("historical_policy_vetoes")
+            )
             findings.append({
                 "kind": "I_SUPPRESSION_DIVERGENCE",
                 "strategy_id": r["strategy_id"],
@@ -8204,6 +8262,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"{hard_top_gate or 'unknown'}."
                     f"{broker_rejection_detail}"
                     f"{unknown_outcome_detail}"
+                    f"{historical_veto_detail}"
                     f"{loud_config_detail}"
                 ),
             })
@@ -8412,6 +8471,9 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     startup_forensic_detail = _startup_no_daily_loss_limit_forensic_detail(
                         r["suppression_gates_fired"]
                     )
+                    historical_veto_detail = _historical_policy_veto_forensic_note(
+                        r.get("historical_policy_vetoes")
+                    )
                     findings.append({
                         "kind": "I_SUPPRESSION_DIVERGENCE",
                         "strategy_id": r["strategy_id"],
@@ -8425,7 +8487,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             f"and executed only {executed}. "
                             f"Bars are fresh ({r['data_fresh_reason']}) — possible "
                             f"market-data feed gap, bar-export issue, or strategy-eval drift."
-                            f"{loud_config_detail}{startup_forensic_detail}"
+                            f"{historical_veto_detail}{loud_config_detail}{startup_forensic_detail}"
                         ),
                     })
 
@@ -8567,6 +8629,7 @@ def write_signal_parity_jsonl(
                 "signals_emitted_today": r["signals_emitted_today"],
                 "signals_executed_today": r["signals_executed_today"],
                 "backtest_signals_today": r["backtest_signals_today"],
+                "historical_policy_vetoes": r.get("historical_policy_vetoes") or {},
                 # #315 BLOCKER 4: tri-state freshness — surfaces 'unknown'
                 # so operators see parquet-probe failures rather than
                 # silently inheriting "stale → HARD gate closed".
@@ -9386,7 +9449,9 @@ def main() -> int:
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
-        print(f"  Emergency-disabled strategies: {ids}")
+        # Compatibility key retains the historical parser contract, but #2022
+        # maxDD is diagnostic-only: this is not a live disabled-seat state.
+        print(f"  {_format_historical_maxdd_policy_marker_strategies(ids)}")
     if log_info.get("daily_loss_limit_strategy_ids"):
         ids = sorted(log_info["daily_loss_limit_strategy_ids"])
         print(f"  Daily-loss-limit-hit strategies: {ids}")
@@ -10431,7 +10496,11 @@ def main() -> int:
             )
 
     for sid in sorted(log_info.get("emergency_disabled_strategy_ids", set())):
-        recs.append(f"OPS: Strategy {sid} is emergency-disabled (max_drawdown exceeded) — will re-disable on restart. Consider replacing winner.")
+        recs.append(
+            f"FORENSICS: Strategy {sid} has a historical maxDD policy marker — "
+            "maxDD is diagnostic-only under #2022, not a live disable or current "
+            "restart breaker. Inspect the historical receipt; do not infer broker rejection."
+        )
 
     # Issue #312 — Category I roll-up recommendation. Surface unexplained
     # suppression divergence so the operator opens an investigation row
