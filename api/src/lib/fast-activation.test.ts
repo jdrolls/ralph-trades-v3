@@ -169,17 +169,18 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(routeQueries.some(({ query }) => query.includes('FROM prop_farm_accounts'))).toBe(false);
   });
 
-  test('direct enable returns its committed response after a bounded stuck follower diagnostic', async () => {
+  test('direct enable returns its committed response after a bounded stuck follower diagnostic without cancelling it', async () => {
     routeScenario.pfaStuck = true;
     const startedAt = Date.now();
     const calls = await capturedErrors(async () => {
       const response = await directEnable();
       expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ id: 42, winner_id: winnerId, sim_account_id: 7 });
     });
     const elapsedMs = Date.now() - startedAt;
     expect(elapsedMs).toBeGreaterThanOrEqual(1_000);
     expect(elapsedMs).toBeLessThan(2_500);
-    expect(routeTelemetryCancelCalls).toBe(1);
+    expect(routeTelemetryCancelCalls).toBe(0);
     expect(calls).toEqual([['seat_enable_no_prop_farm_account_telemetry_timeout', {
       winnerId,
       sim_account_id: 7,
@@ -300,7 +301,7 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(validCalls).toHaveLength(0);
   });
 
-  test('bounds a stuck floor query, cancels it when supported, and absorbs a late rejection', async () => {
+  test('bounds a stuck floor query without cancelling it and absorbs a late rejection', async () => {
     let rejectLate!: (reason?: unknown) => void;
     const pending = new Promise<Record<string, unknown>[]>((_, reject) => { rejectLate = reject; }) as Promise<Record<string, unknown>[]> & { cancel: () => void };
     let cancelCalls = 0;
@@ -317,7 +318,7 @@ describe('fast activation gate and acknowledgement classification', () => {
       const startedAt = Date.now();
       const calls = await capturedErrors(() => warnStopFloorProxyRisk(q, 45, 'fast_activation', 20));
       expect(Date.now() - startedAt).toBeLessThan(250);
-      expect(cancelCalls).toBe(1);
+      expect(cancelCalls).toBe(0);
       expect(calls).toEqual([['seat_enable_stop_floor_proxy_telemetry_timeout', {
         live_strategy_id: 45,
         activation_path: 'fast_activation',

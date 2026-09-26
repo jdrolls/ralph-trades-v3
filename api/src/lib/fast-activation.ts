@@ -132,7 +132,6 @@ export function stopFloorProxyRisk(slTicks: unknown, floorTicks: unknown): boole
 
 export const POST_COMMIT_TELEMETRY_TIMEOUT_MS = 1_500;
 
-type CancellableQuery<T> = PromiseLike<T> & { cancel?: () => void };
 export type OptionalTelemetryResult<T> =
   | { status: 'success'; value: T }
   | { status: 'timeout' }
@@ -140,11 +139,14 @@ export type OptionalTelemetryResult<T> =
 
 /**
  * Await optional post-commit telemetry only for its finite response budget.
- * The rejection handler remains attached after timeout, so a cancelled or late
- * database rejection cannot become an unhandled rejection.
+ * Never cancel a query from the shared API pool: PostgreSQL CancelRequest is
+ * asynchronous, so a backend reused after this optional query completes could
+ * have an unrelated request or transaction cancelled. The database's statement
+ * timeout bounds the physical query; the rejection handler remains attached
+ * after this response deadline so late failures cannot become unhandled.
  */
 export function awaitOptionalTelemetry<T>(
-  query: CancellableQuery<T>,
+  query: PromiseLike<T>,
   timeoutMs = POST_COMMIT_TELEMETRY_TIMEOUT_MS,
 ): Promise<OptionalTelemetryResult<T>> {
   const deadlineMs = Number.isFinite(timeoutMs)
@@ -160,13 +162,6 @@ export function awaitOptionalTelemetry<T>(
     };
     const timer = setTimeout(() => {
       if (settled) return;
-      // postgres PendingQuery supports cancel(); other query implementations
-      // may not, so cancellation is deliberately best-effort.
-      try {
-        query.cancel?.();
-      } catch {
-        // The deadline, rather than cancellation support, protects the response.
-      }
       finish({ status: 'timeout' });
     }, deadlineMs);
     Promise.resolve(query).then(
