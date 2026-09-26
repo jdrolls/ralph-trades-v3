@@ -140,7 +140,11 @@ class RiskManager:
         # Kept empty under #2022. Executor consumers can continue to pop this
         # interface safely; diagnostics are not historical blowout events.
         self._last_cliff_detail: dict[int, dict] = {}
-        self._last_firm_floor_log: dict[int, float] = {}
+        # Snapshot failures are independent telemetry conditions. Keeping their
+        # ledgers distinct lets a transition (for example stale -> near-floor)
+        # warn immediately instead of inheriting an unrelated five-minute quiet
+        # period.
+        self._last_firm_floor_log: dict[tuple[int, str], float] = {}
 
         from src.config import get_settings
 
@@ -201,17 +205,10 @@ class RiskManager:
         if strategy_id in self._disabled_strategies:
             return False, "emergency_disabled"
 
-        if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
-            self._throttled_log(
-                self._last_limit_log, strategy_id, log.warning,
-                "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
-                strategy_id, daily_pnl, -daily_loss_limit,
-            )
-            return False, "daily_loss_limit"
-
-        if max_positions is not None and abs(current_position) >= max_positions:
-            return False, "max_positions"
-
+        # Account evidence is observational under #2022, including when a
+        # configured gate will reject this signal. Keep it after the explicit
+        # operator-disable return above: disabled strategies intentionally do no
+        # additional signal-tick work.
         self._observe_real_balance(
             strategy_id=strategy_id,
             total_pnl=total_pnl,
@@ -239,6 +236,17 @@ class RiskManager:
                 contract_worst_case_loss=contract_worst_case_loss,
                 real_balance_safety_buffer=real_balance_safety_buffer,
             )
+
+        if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
+            self._throttled_log(
+                self._last_limit_log, strategy_id, log.warning,
+                "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
+                strategy_id, daily_pnl, -daily_loss_limit,
+            )
+            return False, "daily_loss_limit"
+
+        if max_positions is not None and abs(current_position) >= max_positions:
+            return False, "max_positions"
 
         return True, ""
 
@@ -487,18 +495,30 @@ class RiskManager:
         the return value to gate, disable, flatten, or stamp a blowout event.
         """
         if daily_loss_limit is not None and daily_loss_limit > 0:
+            self._clear_firm_floor_observations(strategy_id)
             return ""
 
         def observed(reason: str, message: str, *args) -> str:
-            self._throttled_log(self._last_firm_floor_log, strategy_id, log.error, message, *args)
+            self._record_firm_floor_observation(
+                strategy_id, reason, message, *args
+            )
             return reason
 
-        if high_water_mark is None or firm is None or account_size is None:
+        # A missing high-water mark means the real-balance measurement has not
+        # loaded. It is not evidence that firm configuration is absent or bad.
+        if high_water_mark is None:
+            return observed(
+                "firm_floor_high_water_mark_missing",
+                "🚨 firm_floor_telemetry_high_water_mark_missing: strategy_id=%d firm=%s "
+                "account_size=%s — diagnostic only; configured entry continues (#2022).",
+                strategy_id, firm, account_size,
+            )
+        if firm is None or account_size is None:
             return observed(
                 "firm_floor_config_missing",
-                "🚨 firm_floor_telemetry_missing: strategy_id=%d firm=%s account_size=%s hwm=%s "
+                "🚨 firm_floor_telemetry_missing: strategy_id=%d firm=%s account_size=%s "
                 "— diagnostic only; configured entry continues (#2022).",
-                strategy_id, firm, account_size, high_water_mark,
+                strategy_id, firm, account_size,
             )
         if snapshot_balance is None:
             return observed(
@@ -542,7 +562,24 @@ class RiskManager:
                 strategy_id, firm, float(snapshot_balance), floor, distance,
                 real_balance_safety_buffer, worst_case, required,
             )
+        self._clear_firm_floor_observations(strategy_id)
         return ""
+
+    def _record_firm_floor_observation(
+        self, strategy_id: int, reason: str, message: str, *args
+    ) -> None:
+        """Log a firm-floor condition and re-arm every condition it replaced."""
+        key = (strategy_id, reason)
+        for existing_key in tuple(self._last_firm_floor_log):
+            if existing_key[0] == strategy_id and existing_key != key:
+                self._last_firm_floor_log.pop(existing_key, None)
+        self._throttled_log(self._last_firm_floor_log, key, log.error, message, *args)
+
+    def _clear_firm_floor_observations(self, strategy_id: int) -> None:
+        """Re-arm snapshot condition warnings after a healthy measurement."""
+        for key in tuple(self._last_firm_floor_log):
+            if key[0] == strategy_id:
+                self._last_firm_floor_log.pop(key, None)
 
     def _clear_unloaded_tracking(self, strategy_id: int) -> None:
         """Re-arm unloaded-balance monitoring after a loaded balance observation."""

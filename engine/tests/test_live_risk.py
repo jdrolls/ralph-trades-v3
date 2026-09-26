@@ -94,6 +94,83 @@ class TestConfiguredActivationControls:
             False, "max_positions"
         )
 
+    @pytest.mark.parametrize(
+        ("gate_kwargs", "expected"),
+        [
+            (
+                {"daily_loss_limit": 500.0, "daily_pnl": -500.0},
+                (False, "daily_loss_limit"),
+            ),
+            (
+                {"max_positions": 1, "current_position": 1},
+                (False, "max_positions"),
+            ),
+        ],
+    )
+    def test_positive_gates_keep_real_balance_diagnostics(
+        self, caplog, gate_kwargs, expected
+    ):
+        """Configured stops retain their return while real-seat evidence is observed."""
+        caplog.set_level(logging.ERROR)
+        rm = RiskManager()
+        rm._firm_floor_breaker_enabled = True
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
+            assert _call(
+                rm,
+                current_balance=47_000.0,
+                high_water_mark=50_000.0,
+                max_drawdown=2_000.0,
+                has_real_account=True,
+                firm="tradeify",
+                account_size=50_000.0,
+                snapshot_balance=53_000.0,
+                snapshot_stale=False,
+                **gate_kwargs,
+            ) == expected
+        assert "max_drawdown_hit_observed_real" in caplog.text
+        assert "firm_floor_telemetry_" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("gate_kwargs", "expected", "expects_snapshot_unloaded_telemetry"),
+        [
+            (
+                {"daily_loss_limit": 500.0, "daily_pnl": -500.0},
+                (False, "daily_loss_limit"),
+                False,
+            ),
+            (
+                {"max_positions": 1, "current_position": 1},
+                (False, "max_positions"),
+                True,
+            ),
+        ],
+    )
+    def test_positive_gates_observe_unloaded_real_balance_without_config_alarm(
+        self, caplog, gate_kwargs, expected, expects_snapshot_unloaded_telemetry
+    ):
+        """A missing real measurement is not converted into invented equity or config state."""
+        caplog.set_level(logging.WARNING)
+        rm = RiskManager()
+        rm._firm_floor_breaker_enabled = True
+        assert _call(
+            rm,
+            current_balance=None,
+            high_water_mark=None,
+            has_real_account=True,
+            firm=None,
+            account_size=None,
+            snapshot_balance=None,
+            snapshot_stale=True,
+            **gate_kwargs,
+        ) == expected
+        assert "real_balance_telemetry_missing" in caplog.text
+        assert "max_drawdown_hit_observed_real" not in caplog.text
+        assert "firm_floor_telemetry_config_error" not in caplog.text
+        assert "firm_floor_telemetry_missing:" not in caplog.text
+        assert (
+            "firm_floor_telemetry_high_water_mark_missing" in caplog.text
+        ) is expects_snapshot_unloaded_telemetry
+
     def test_explicit_operator_disable_is_the_only_disable_path(self):
         rm = RiskManager()
         rm.disable_strategy(2022)
@@ -352,6 +429,55 @@ class TestSnapshotObservationCompatibility:
                 snapshot_stale=False, high_water_mark=52000.0, firm="tradeify",
                 account_size=50000.0, contract_worst_case_loss=500.0,
                 real_balance_safety_buffer=2.0) == ""
+
+    def test_snapshot_transition_from_stale_to_breach_logs_each_condition(self, caplog):
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
+            assert rm._firm_floor_snapshot_decision(
+                strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=53_000.0,
+                snapshot_stale=True, high_water_mark=52_000.0, firm="tradeify",
+                account_size=50_000.0, contract_worst_case_loss=500.0,
+                real_balance_safety_buffer=2.0,
+            ) == "firm_floor_stale_snapshot"
+            assert rm._firm_floor_snapshot_decision(
+                strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=49_000.0,
+                snapshot_stale=False, high_water_mark=52_000.0, firm="tradeify",
+                account_size=50_000.0, contract_worst_case_loss=500.0,
+                real_balance_safety_buffer=2.0,
+            ) == "firm_floor_snapshot_breaker"
+        assert caplog.text.count("firm_floor_telemetry_stale") == 1
+        assert caplog.text.count("firm_floor_distance_observed") == 1
+
+    def test_healthy_snapshot_rearms_a_later_breach(self, caplog):
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
+            breach = dict(
+                strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=49_000.0,
+                snapshot_stale=False, high_water_mark=52_000.0, firm="tradeify",
+                account_size=50_000.0, contract_worst_case_loss=500.0,
+                real_balance_safety_buffer=2.0,
+            )
+            assert rm._firm_floor_snapshot_decision(**breach) == "firm_floor_snapshot_breaker"
+            assert rm._firm_floor_snapshot_decision(
+                **{**breach, "snapshot_balance": 53_000.0}
+            ) == ""
+            assert rm._firm_floor_snapshot_decision(**breach) == "firm_floor_snapshot_breaker"
+        assert caplog.text.count("firm_floor_distance_observed") == 2
+
+    def test_unloaded_high_water_mark_is_not_a_configuration_error(self, caplog):
+        caplog.set_level(logging.ERROR)
+        reason = self._rm()._firm_floor_snapshot_decision(
+            strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=53_000.0,
+            snapshot_stale=False, high_water_mark=None, firm="tradeify",
+            account_size=50_000.0, contract_worst_case_loss=500.0,
+            real_balance_safety_buffer=2.0,
+        )
+        assert reason == "firm_floor_high_water_mark_missing"
+        assert "firm_floor_telemetry_high_water_mark_missing" in caplog.text
+        assert "firm_floor_telemetry_config_error" not in caplog.text
+        assert "firm_floor_telemetry_missing:" not in caplog.text
 
 
 class TestDailyLossLimitAndUnrealizedBoundaries:

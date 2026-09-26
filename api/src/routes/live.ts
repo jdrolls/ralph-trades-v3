@@ -75,6 +75,39 @@ function actorRequired(c: Context) {
 }
 
 /**
+ * A missing follower is an alarm-grade paper-seat condition, but it is only a
+ * post-commit diagnostic. It must not make a rejected or ineligible enable
+ * look successful, and telemetry availability must not change a commit.
+ */
+async function warnNoPropFarmAccountAfterDirectEnable(
+  q: typeof sql,
+  winnerId: string,
+  simAccountId: number,
+): Promise<void> {
+  try {
+    const followerPresence = await q<{ has_prop_farm_account: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM prop_farm_accounts
+        WHERE sim_account_id = ${simAccountId}
+          AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
+      ) AS has_prop_farm_account
+    `;
+    if (followerPresence[0]?.has_prop_farm_account === true) return;
+    console.error('🚨 seat_enable_no_prop_farm_account', {
+      winnerId,
+      sim_account_id: simAccountId,
+      note: 'no non-terminal PFA row for this sim — activation retained explicitly supplied limits or preserved existing/absent limits (paper-seat semantics); no firm-model limit was derived',
+    });
+  } catch {
+    console.error('seat_enable_no_prop_farm_account_telemetry_unavailable', {
+      winnerId,
+      sim_account_id: simAccountId,
+      activation_path: 'direct_enable',
+    });
+  }
+}
+
+/**
  * Gate authority is deliberately read from the SQL-owned taxonomy projection.
  * Keeping this lookup next to the policy consumers prevents API/dashboard
  * literals from becoming a second waiver authority.
@@ -694,8 +727,12 @@ async function activateAssignment(c: Context) {
       `;
       return { replay: false, response };
     });
-    await warnStopFloorProxyRisk(sql, parsedId, 'assignment_activation');
-    return c.json(result.response, result.replay ? 200 : 200);
+    // A replay is not a new activation; preserve its response without repeating
+    // an alarm that was emitted for the original committed activation.
+    if (!result.replay) {
+      await warnStopFloorProxyRisk(sql, parsedId, 'assignment_activation');
+    }
+    return c.json(result.response, 200);
   } catch (err: any) {
     if (err?.code === 'not_found') return c.json({ error: err.message, code: err.code }, 404);
     if (err?.code === 'stale_state' || err?.code === 'idempotency_conflict') return assignmentError(c, 409, err.message, err.code);
@@ -953,48 +990,6 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   const sized = validateContractSize(instrumentId, contract_size);
   if (!sized.ok) return configError(c, sized);
 
-  // Keep the historical alarm-grade signal: a master without a non-terminal
-  // follower is a paper-seat configuration. It is observational only; limits
-  // are no longer fabricated from firm models.
-  const followerPresence = await sql<{ has_prop_farm_account: boolean }[]>`
-    SELECT EXISTS (
-      SELECT 1 FROM prop_farm_accounts
-      WHERE sim_account_id = ${sim_account_id}
-        AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
-    ) AS has_prop_farm_account
-  `;
-  if (followerPresence[0]?.has_prop_farm_account !== true) {
-    console.error('🚨 seat_enable_no_prop_farm_account', {
-      winnerId,
-      sim_account_id,
-      note: 'no non-terminal PFA row for this sim — limits remain explicitly absent (paper-seat semantics)',
-    });
-  }
-
-  // The model stop floor is an internal proxy, not a broker-validity veto.
-  // Preserve a greppable warning so a potential broker stop rejection remains
-  // visible while permitting the configured activation unchanged.
-  const stopFloorRows = await sql<{ sl_ticks: number | string | null; floor: number | string | null }[]>`
-    SELECT CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
-                THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
-           f.min_sl_ticks AS floor
-    FROM winners w
-    LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
-    WHERE w.id = ${winnerId}
-  `;
-  const slTicks = stopFloorRows[0]?.sl_ticks == null ? null : Number(stopFloorRows[0].sl_ticks);
-  const slFloor = stopFloorRows[0]?.floor == null ? null : Number(stopFloorRows[0].floor);
-  if (slFloor === null || slTicks === null || slTicks < slFloor) {
-    console.error('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk', {
-      winnerId,
-      sim_account_id,
-      instrumentId,
-      sl_ticks: slTicks,
-      instrument_floor_ticks: slFloor,
-      note: 'model stop floor is observational; broker rejection remains visible and activation is not widened',
-    });
-  }
-
   const conflict = await sql`
     SELECT ls.id, w.name as winner_name
     FROM live_strategies ls
@@ -1081,6 +1076,10 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
       ) WHERE id = ${winnerId}`;
       return rows;
     });
+    // Diagnostics deliberately run only after the durable activation commits.
+    // Both helpers swallow telemetry failures, preserving the successful result.
+    await warnNoPropFarmAccountAfterDirectEnable(sql, winnerId, sim_account_id);
+    await warnStopFloorProxyRisk(sql, Number(result[0].id), 'direct_enable');
     return c.json(result[0]);
   } catch (err) {
     const message = pgCheckViolationMessage(err);

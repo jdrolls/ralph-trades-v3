@@ -137,7 +137,7 @@ export function stopFloorProxyRisk(slTicks: unknown, floorTicks: unknown): boole
 export async function warnStopFloorProxyRisk(
   q: Query,
   assignmentId: number,
-  activationPath: 'fast_activation' | 'assignment_activation',
+  activationPath: 'fast_activation' | 'assignment_activation' | 'direct_enable',
 ): Promise<void> {
   try {
     const row = first(await q`

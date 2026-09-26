@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'bun:test';
+import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { createHmac } from 'node:crypto';
+import { resolve as pathResolve } from 'node:path';
 import type { SQL } from '../db';
 import {
   classifyAck,
@@ -29,11 +31,163 @@ async function capturedErrors(run: () => Promise<void>): Promise<unknown[][]> {
   }
 }
 
+type RouteScenario = {
+  conflict: boolean;
+  eligible: boolean;
+  pfaPresent: boolean;
+  stop: unknown;
+  floor: unknown;
+  assignmentReplay: boolean;
+};
+
+const routeQueries: Array<{ query: string; values: unknown[] }> = [];
+let routeScenario: RouteScenario;
+const winnerId = '11111111-1111-4111-8111-111111111111';
+
+const routeSql = ((strings: TemplateStringsArray | string, ...values: unknown[]) => {
+  if (typeof strings === 'string') return { query: strings, values };
+  const query = strings.join('?');
+  routeQueries.push({ query, values });
+  if (query.includes('SELECT instrument_id FROM winners')) return Promise.resolve([{ instrument_id: 'CL.v.0' }]);
+  if (query.includes('SELECT ls.id, w.name as winner_name')) {
+    return Promise.resolve(routeScenario.conflict ? [{ id: 99, winner_name: 'incumbent' }] : []);
+  }
+  if (query.includes('SELECT daily_loss_limit, max_drawdown')) return Promise.resolve([]);
+  if (query.includes('SELECT EXISTS (') && query.includes('FROM prop_farm_accounts')) {
+    return Promise.resolve([{ has_prop_farm_account: routeScenario.pfaPresent }]);
+  }
+  if (query.includes('FROM live_strategies ls') && query.includes('LEFT JOIN instrument_sl_floor')) {
+    return Promise.resolve([{ sim_account_id: 7, winner_id: winnerId, instrument_id: 'CL.v.0', sl_ticks: routeScenario.stop, floor: routeScenario.floor }]);
+  }
+  if (query.includes('INSERT INTO live_strategies')) return Promise.resolve([{ id: 42, winner_id: winnerId, sim_account_id: 7 }]);
+  if (query.includes('SELECT COALESCE((live_strategy_activation_eligibility_for_values')) {
+    return Promise.resolve([{ entry_eligible: routeScenario.eligible }]);
+  }
+  if (query.includes('FROM live_strategy_operator_events') && query.includes('request_key')) {
+    return Promise.resolve(routeScenario.assignmentReplay ? [{
+      live_strategy_id: 42,
+      action: 'activate_normal',
+      actor: 'operator-1',
+      reason: 'Normal eligibility activation',
+      payload: { gate_codes: [] },
+    }] : []);
+  }
+  if (query.includes('SELECT sim_account_id FROM live_strategies')) return Promise.resolve([{ sim_account_id: 7 }]);
+  if (query.includes('FROM live_strategies ls') && query.includes('activation_eligibility')) {
+    return Promise.resolve([{ id: 42, winner_id: winnerId, sim_account_id: 7, execution_status: null,
+      updated_at: '2026-01-01T00:00:00.000Z', edge_status: 'validated', gate_codes: [], fingerprint: 'fingerprint',
+      configuration_snapshot: {}, activation_eligibility: { normal_eligible: true, gate_codes: [] } }]);
+  }
+  if (query.includes('SELECT w.instrument_id')) return Promise.resolve([{ instrument_id: 'CL.v.0' }]);
+  if (query.includes('SELECT ls.id FROM live_strategies')) return Promise.resolve([]);
+  if (query.includes('SELECT * FROM live_strategies WHERE id')) return Promise.resolve([{ id: 42, winner_id: winnerId }]);
+  if (query.includes('UPDATE live_strategies SET is_enabled = TRUE')) return Promise.resolve([{ id: 42, winner_id: winnerId }]);
+  return Promise.resolve([]);
+}) as unknown as SQL;
+(routeSql as any).begin = async (callback: (tx: SQL) => Promise<unknown>) => callback(routeSql);
+(routeSql as any).array = (value: unknown) => value;
+(routeSql as any).json = (value: unknown) => value;
+
+// The route is dynamically loaded after its DB module is replaced, keeping the
+// activation checks isolated from a real database.
+const dbAbsPath = pathResolve(import.meta.dir, '..', 'db.ts');
+mock.module('../db', () => ({ sql: routeSql }));
+mock.module(dbAbsPath, () => ({ sql: routeSql }));
+mock.module(dbAbsPath.replace(/\.ts$/, ''), () => ({ sql: routeSql }));
+
+let liveRouter: { request: (input: string, init: RequestInit) => Promise<Response> };
+beforeAll(async () => {
+  process.env.RALPH_API_INTERNAL_SECRET = 'test-internal-secret';
+  process.env.RALPH_OPERATOR_SIGNING_SECRET = 'test-operator-signing-secret-which-is-long-enough';
+  liveRouter = (await import('../routes/live')).default;
+});
+
+beforeEach(() => {
+  routeQueries.length = 0;
+  routeScenario = { conflict: false, eligible: true, pfaPresent: false, stop: 5, floor: 5, assignmentReplay: false };
+});
+
+function directEnable(body: Record<string, unknown> = { sim_account_id: 7, contract_size: 1, max_positions: 1 }) {
+  return liveRouter.request(`/api/live/strategies/${winnerId}/enable`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer test-internal-secret', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function assignmentHeaders() {
+  const subject = 'operator-1';
+  const email = '';
+  const signature = createHmac('sha256', process.env.RALPH_OPERATOR_SIGNING_SECRET!)
+    .update(`${subject}\n${email}`)
+    .digest('hex');
+  return {
+    authorization: 'Bearer test-internal-secret',
+    'content-type': 'application/json',
+    'x-ralph-operator-subject': subject,
+    'x-ralph-operator-email': email,
+    'x-ralph-operator-signature': signature,
+  };
+}
+
 
 describe('fast activation gate and acknowledgement classification', () => {
   test('operator_direct never waives operational or unclassified gates', () => {
     expect(directForbiddenGates(['edge_rejected'], [{ gate_code: 'edge_rejected', gate_class: 'evidence_lifecycle_assignment', operator_direct_allowed: true }])).toEqual([]);
     expect(directForbiddenGates(['stop_floor', 'unknown'], [{ gate_code: 'stop_floor', gate_class: 'operational', operator_direct_allowed: false }])).toEqual(['stop_floor', 'unknown']);
+  });
+
+  test('direct enable conflict emits neither post-commit alarm nor telemetry query', async () => {
+    routeScenario.conflict = true;
+    const calls = await capturedErrors(async () => {
+      const response = await directEnable();
+      expect(response.status).toBe(409);
+    });
+    expect(calls).toEqual([]);
+    expect(routeQueries.some(({ query }) => query.includes('FROM prop_farm_accounts'))).toBe(false);
+    expect(routeQueries.some(({ query }) => query.includes('instrument_sl_floor'))).toBe(false);
+  });
+
+  test('direct enable commits both absent and operator-provided limits before diagnostics', async () => {
+    for (const body of [
+      { sim_account_id: 7, contract_size: 1, max_positions: 1 },
+      { sim_account_id: 7, contract_size: 1, max_positions: 1, daily_loss_limit: 500, max_drawdown: 1000 },
+    ]) {
+      routeQueries.length = 0;
+      const calls = await capturedErrors(async () => {
+        const response = await directEnable(body);
+        expect(response.status).toBe(200);
+      });
+      const insert = routeQueries.find(({ query }) => query.includes('INSERT INTO live_strategies'));
+      expect(insert).toBeDefined();
+      expect(insert!.values).toEqual(expect.arrayContaining(
+        'daily_loss_limit' in body ? [500, 1000] : [null, null],
+      ));
+      expect(calls[0]?.[0]).toBe('🚨 seat_enable_no_prop_farm_account');
+      expect(calls[0]?.[1]).toMatchObject({
+        note: expect.stringContaining('explicitly supplied limits or preserved existing/absent limits'),
+      });
+    }
+  });
+
+  test('assignment activation logs a proxy alarm once and keeps idempotent replay silent', async () => {
+    routeScenario.stop = 4;
+    const request = () => liveRouter.request('/api/live/assignments/42/activate', {
+      method: 'POST', headers: assignmentHeaders(), body: JSON.stringify({ mode: 'normal', idempotency_key: 'replay-key' }),
+    });
+    const initialCalls = await capturedErrors(async () => {
+      const response = await request();
+      expect(response.status, await response.text()).toBe(200);
+    });
+    expect(initialCalls).toHaveLength(1);
+    expect(initialCalls[0]?.[0]).toBe('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk');
+
+    routeScenario.assignmentReplay = true;
+    const replayCalls = await capturedErrors(async () => {
+      const response = await request();
+      expect(response.status).toBe(200);
+    });
+    expect(replayCalls).toEqual([]);
   });
 
   test('reproduces the old missing-DLL hard-refusal input, then permits the configured no-limit policy', () => {
@@ -91,18 +245,18 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(calls[0]?.[1]).toMatchObject({ live_strategy_id: 42, activation_path: 'fast_activation', sl_ticks: 4, instrument_floor_ticks: 5 });
   });
 
-  test('logs missing or non-numeric proxy stops for assignment activation, while a valid floor is quiet', async () => {
-    for (const slTicks of [null, 'not-a-number']) {
+  test('logs absent, non-numeric, and NaN proxy stops for direct enable, while a valid floor is quiet', async () => {
+    for (const slTicks of [null, 'not-a-number', Number.NaN]) {
       const calls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({
         sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: slTicks, floor: 5,
-      }), 43, 'assignment_activation'));
+      }), 43, 'direct_enable'));
       expect(calls).toHaveLength(1);
-      expect(calls[0]?.[1]).toMatchObject({ activation_path: 'assignment_activation', sl_ticks: null });
+      expect(calls[0]?.[1]).toMatchObject({ activation_path: 'direct_enable', sl_ticks: null });
     }
     expect(stopFloorProxyRisk(5, 5)).toBe(false);
     const validCalls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({
       sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: 5, floor: 5,
-    }), 43, 'assignment_activation'));
+    }), 43, 'direct_enable'));
     expect(validCalls).toHaveLength(0);
   });
 

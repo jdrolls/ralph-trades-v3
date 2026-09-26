@@ -235,7 +235,12 @@ def test_reload_keeps_eligible_strategy_and_does_not_restore_legacy_floor_gate()
     executor = _reload_executor()
     db = _EligibilitySnapshotDB(_candidate(is_enabled=True, entry_eligible=True))
 
-    with patch("src.live.executor.get_db", return_value=_NoopContextWithDB(db)):
+    # Other executor tests stub the IBKR feed module at collection time; keep
+    # this activation/reload test independent of their instrument-map mock.
+    with (
+        patch("src.live.executor.get_db", return_value=_NoopContextWithDB(db)),
+        patch("src.live.executor.canonical_ibkr_instrument_id", return_value="ES.v.0"),
+    ):
         asyncio.run(executor._reload_strategies())
 
     assert [strategy.id for strategy in executor.strategies] == [2022]
