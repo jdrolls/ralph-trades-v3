@@ -901,27 +901,27 @@ run_test \
     "$GATE14_CLEAN_FIXTURE
 gate14_floor=303|SimRalph-44|bench|RTY.v.0|5|10" \
     0 \
-    "WARNING GATE_14.*sl=5 floor=10" \
+    "GATE_14 WARNING:.*sl=5 floor=10" \
     "" "1" "prev" "1" \
-    "CRITICAL GATE_14|GATE_14:"
+    "CRITICAL gate failures|CRITICAL GATE_14|GATE_14:"
 
 run_test \
     "Gate 14 unknown floor stays WARNING and exits 0 (#2022)" \
     "$GATE14_CLEAN_FIXTURE
 gate14_floor=999|SimRalph-9|live|ZZ.v.0|3|NULL" \
     0 \
-    "WARNING GATE_14.*floor=NULL" \
+    "GATE_14 WARNING:.*floor=NULL" \
     "" "1" "prev" "1" \
-    "CRITICAL GATE_14|GATE_14:"
+    "CRITICAL gate failures|CRITICAL GATE_14|GATE_14:"
 
 run_test \
     "Gate 14 psql failure stays WARNING and exits 0 (#2022)" \
     "$GATE14_CLEAN_FIXTURE
 gate14_psql_error=1" \
     0 \
-    "WARNING GATE_14.*risk failed \(rc=7\)" \
+    "GATE_14 WARNING:.*risk failed \(rc=7\)" \
     "" "1" "prev" "1" \
-    "CRITICAL GATE_14|GATE_14:"
+    "CRITICAL gate failures|CRITICAL GATE_14|GATE_14:"
 
 # ---- Summary ----
 echo
