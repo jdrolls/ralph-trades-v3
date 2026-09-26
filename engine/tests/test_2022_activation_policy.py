@@ -742,6 +742,70 @@ def test_apex_entry_state_throttles_critical_and_error_diagnostics_then_rearms(
     assert sum("intraday_apex_equity_implausible" in message for message in messages) == 1
 
 
+def test_apex_entry_and_telemetry_channels_each_log_transitions_and_relapse(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Entry diagnostics must not consume the source-tagged telemetry transition."""
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _signal_loop_strategy(daily_loss_limit=0.0)
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+    now = datetime.utcnow()
+    observations = iter(
+        [
+            (47_999.0, 50_000.0, now),  # breach
+            (50_000.0, 50_000.0, "invalid timestamp"),  # unavailable
+            (50_100.0, 50_100.0, now),  # healthy: rearm both channels
+            (47_999.0, 50_000.0, now),  # relapse
+        ]
+    )
+    executor._read_intraday_apex_equity = Mock(
+        side_effect=lambda *_args: next(observations)
+    )
+
+    with (
+        patch("src.live.executor._time_mod.monotonic", return_value=100.0),
+        patch(
+            "src.config.get_settings",
+            return_value=SimpleNamespace(
+                ralph_firm_floor_snapshot_max_age_seconds=30.0,
+            ),
+        ),
+    ):
+        for _ in range(4):
+            executor._report_intraday_apex_telemetry(
+                strategy, now, source="activation_test"
+            )
+
+    entry_diagnostics = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith(
+            (
+                "intraday_apex_floor_breached:",
+                "intraday_apex_freshness_error:",
+            )
+        )
+    ]
+    source_warnings = [
+        record
+        for record in caplog.records
+        if "intraday_apex_telemetry_diagnostic" in record.getMessage()
+        and "source=activation_test" in record.getMessage()
+    ]
+
+    assert [record.levelno for record in entry_diagnostics] == [
+        logging.CRITICAL,
+        logging.ERROR,
+        logging.CRITICAL,
+    ]
+    assert [record.levelno for record in source_warnings] == [logging.WARNING] * 3
+    assert "reason=intraday_apex_floor_breached" in source_warnings[0].getMessage()
+    assert "reason=intraday_apex_equity_unavailable" in source_warnings[1].getMessage()
+    assert "reason=intraday_apex_floor_breached" in source_warnings[2].getMessage()
+
+
 def test_signal_loop_keeps_positive_dll_as_the_only_telemetry_independent_veto():
     strategy = _signal_loop_strategy(
         daily_pnl=-490.0, unrealized_pnl=-10.0, daily_loss_limit=500.0

@@ -3499,9 +3499,10 @@ class StrategyExecutor:
     ) -> bool:
         """Return whether an Apex telemetry diagnostic may log this tick.
 
-        Each log channel has a five-minute cooldown, while a change in reason
-        (or a healthy observation between incidents) logs immediately.  The
-        lazy state setup also keeps focused ``__new__`` executor tests valid.
+        Each strategy/channel pair has a five-minute cooldown, while a change
+        in reason (or a healthy observation between incidents) logs immediately.
+        A healthy observation rearms every channel for that strategy. The lazy
+        state setup also keeps focused ``__new__`` executor tests valid.
         """
         active = getattr(self, "_intraday_apex_diagnostic_active", None)
         if active is None:
@@ -3513,12 +3514,16 @@ class StrategyExecutor:
             self._intraday_apex_diagnostic_last_logged = last_logged
 
         if reason is None:
-            active.pop(strategy_id, None)
+            # A healthy sample is strategy-wide recovery evidence: rearm every
+            # diagnostic channel so a later relapse is immediately visible.
+            for active_key in [key for key in active if key[0] == strategy_id]:
+                active.pop(active_key, None)
             return False
 
         now = _time_mod.monotonic()
-        transitioned = active.get(strategy_id) != reason
-        active[strategy_id] = reason
+        active_key = (strategy_id, channel)
+        transitioned = active.get(active_key) != reason
+        active[active_key] = reason
         key = (strategy_id, reason, channel)
         last = last_logged.get(key)
         if transitioned or last is None or now - last >= 300.0:
