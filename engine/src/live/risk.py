@@ -635,6 +635,20 @@ class RiskManager:
                 strategy_id, "real_balance_gate_error"
             )
 
+    @staticmethod
+    def _finite_firm_floor_snapshot_pair(
+        snapshot_balance: object, high_water_mark: object
+    ) -> tuple[float, float] | None:
+        """Return finite snapshot telemetry, reserving ``None`` for missing inputs."""
+        try:
+            balance = float(snapshot_balance)
+            high_water = float(high_water_mark)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(balance) or not math.isfinite(high_water):
+            return None
+        return balance, high_water
+
     def _firm_floor_snapshot_decision(
         self,
         *,
@@ -654,15 +668,36 @@ class RiskManager:
         telemetry consumers. #2022's :meth:`can_trade` records it but never uses
         the return value to gate, disable, flatten, or stamp a blowout event.
         """
+        def observed(
+            reason: str, message: str, *args, preserves_prior_observations: bool = False
+        ) -> str:
+            self._record_firm_floor_observation(
+                strategy_id, reason, message, *args,
+                preserves_prior_observations=preserves_prior_observations,
+            )
+            return reason
+
+        # Preserve missing-input precedence, but reject malformed present values
+        # before either the configured-DLL short circuit or any snapshot arithmetic.
+        # An invalid sample cannot be evidence of recovery for a prior alarm.
+        snapshot_pair = None
+        if high_water_mark is not None and snapshot_balance is not None:
+            snapshot_pair = self._finite_firm_floor_snapshot_pair(
+                snapshot_balance, high_water_mark
+            )
+            if snapshot_pair is None:
+                return observed(
+                    "firm_floor_snapshot_invalid",
+                    "🚨 firm_floor_telemetry_invalid: strategy_id=%d firm=%s "
+                    "snapshot_balance=%r high_water_mark=%r — unmeasurable diagnostic "
+                    "only; configured entry continues (#2022).",
+                    strategy_id, firm, snapshot_balance, high_water_mark,
+                    preserves_prior_observations=True,
+                )
+
         if daily_loss_limit is not None and daily_loss_limit > 0:
             self._clear_firm_floor_observations(strategy_id)
             return ""
-
-        def observed(reason: str, message: str, *args) -> str:
-            self._record_firm_floor_observation(
-                strategy_id, reason, message, *args
-            )
-            return reason
 
         # A missing high-water mark means the real-balance measurement has not
         # loaded. It is not evidence that firm configuration is absent or bad.
@@ -696,7 +731,11 @@ class RiskManager:
         try:
             from src.core.firm_configs import get_firm_config
             cfg = get_firm_config(str(firm), int(account_size))
-            floor = float(high_water_mark) - float(cfg.trailing_drawdown)
+            # ``snapshot_pair`` is finite here: missing and invalid inputs return
+            # above, before configuration lookup or arithmetic.
+            assert snapshot_pair is not None
+            snapshot_balance_value, high_water_mark_value = snapshot_pair
+            floor = high_water_mark_value - float(cfg.trailing_drawdown)
             if cfg.lock_drawdown_after > 0:
                 floor = min(floor, float(account_size) + float(cfg.lock_drawdown_after))
         except Exception as exc:
@@ -712,26 +751,40 @@ class RiskManager:
             else FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS
         )
         required = real_balance_safety_buffer * worst_case
-        distance = float(snapshot_balance) - floor
+        distance = snapshot_balance_value - floor
         if distance <= required:
             return observed(
                 "firm_floor_snapshot_breaker",
                 "🚨 firm_floor_distance_observed: strategy_id=%d firm=%s snapshot_balance=%.2f "
                 "floor=%.2f distance=%.2f buffer=%.2fx worst_case=%.2f required=%.2f "
                 "— diagnostic only; configured entry continues (#2022).",
-                strategy_id, firm, float(snapshot_balance), floor, distance,
+                strategy_id, firm, snapshot_balance_value, floor, distance,
                 real_balance_safety_buffer, worst_case, required,
             )
         self._clear_firm_floor_observations(strategy_id)
         return ""
 
     def _record_firm_floor_observation(
-        self, strategy_id: int, reason: str, message: str, *args
+        self,
+        strategy_id: int,
+        reason: str,
+        message: str,
+        *args,
+        preserves_prior_observations: bool = False,
     ) -> None:
-        """Log a firm-floor condition without letting reason changes bypass throttle."""
+        """Log a firm-floor condition without letting reason changes bypass throttle.
+
+        An invalid sample is an active unmeasurable condition, not proof that a
+        stale or near-floor condition recovered. It therefore cancels any pending
+        healthy interval without re-arming or removing the prior observation.
+        """
         key = (strategy_id, reason)
         for existing_key in tuple(self._last_firm_floor_log):
-            if existing_key[0] == strategy_id and existing_key != key:
+            if existing_key[0] != strategy_id or existing_key == key:
+                continue
+            if preserves_prior_observations:
+                self._last_firm_floor_log[existing_key].healthy_since = None
+            else:
                 self._mark_observation_healthy(self._last_firm_floor_log, existing_key)
         self._throttled_observation_log(
             self._last_firm_floor_log, key, log.error, message, *args

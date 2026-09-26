@@ -214,7 +214,7 @@ class TestConfiguredActivationControls:
                 snapshot_balance=50_000.0, snapshot_stale=False,
             ) == (True, "")
 
-        assert "condition=firm_floor_snapshot" in caplog.text
+        assert "firm_floor_telemetry_invalid" in caplog.text
         assert "firm_floor_telemetry_config_error" in caplog.text
 
     def test_observation_failure_warning_is_throttled_per_strategy_and_condition(
@@ -245,7 +245,7 @@ class TestConfiguredActivationControls:
                     account_size=50_000.0, firm="apex", has_real_account=True,
                     snapshot_balance="not-a-balance", snapshot_stale=False,
                 ) == (True, "")
-        assert caplog.text.count("condition=firm_floor_snapshot") == 1
+        assert caplog.text.count("firm_floor_telemetry_invalid") == 1
 
     def test_explicit_operator_disable_is_the_only_disable_path(self):
         rm = RiskManager()
@@ -673,6 +673,104 @@ class TestSnapshotObservationCompatibility:
         assert "firm_floor_telemetry_high_water_mark_missing" in caplog.text
         assert "firm_floor_telemetry_config_error" not in caplog.text
         assert "firm_floor_telemetry_missing:" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("snapshot_balance", float("nan")),
+            ("snapshot_balance", float("inf")),
+            ("snapshot_balance", float("-inf")),
+            ("high_water_mark", float("nan")),
+            ("high_water_mark", float("inf")),
+            ("high_water_mark", float("-inf")),
+            ("snapshot_balance", "not-a-number"),
+            ("high_water_mark", "not-a-number"),
+        ],
+    )
+    def test_fresh_invalid_snapshot_is_unmeasurable(self, field, value, caplog):
+        caplog.set_level(logging.ERROR)
+        inputs = dict(
+            strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=53_000.0,
+            snapshot_stale=False, high_water_mark=52_000.0, firm="tradeify",
+            account_size=50_000.0, contract_worst_case_loss=500.0,
+            real_balance_safety_buffer=2.0,
+        )
+        inputs[field] = value
+
+        assert self._rm()._firm_floor_snapshot_decision(**inputs) == (
+            "firm_floor_snapshot_invalid"
+        )
+        assert "firm_floor_telemetry_invalid" in caplog.text
+        assert "firm_floor_distance_observed" not in caplog.text
+
+    def test_finite_zero_snapshot_and_high_water_mark_are_measurable(self):
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
+            assert self._rm()._firm_floor_snapshot_decision(
+                strategy_id=2022, daily_loss_limit=0.0, snapshot_balance=0.0,
+                snapshot_stale=False, high_water_mark=0.0, firm="tradeify",
+                account_size=50_000.0, contract_worst_case_loss=500.0,
+                real_balance_safety_buffer=2.0,
+            ) == ""
+
+    @pytest.mark.parametrize(
+        ("prior_snapshot_balance", "prior_stale", "prior_reason"),
+        [
+            (49_000.0, False, "firm_floor_snapshot_breaker"),
+            (53_000.0, True, "firm_floor_stale_snapshot"),
+        ],
+    )
+    def test_invalid_samples_do_not_complete_latched_alarm_recovery(
+        self, monkeypatch, prior_snapshot_balance, prior_stale, prior_reason
+    ):
+        clock = {"now": 1_000.0}
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
+        rm = self._rm()
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config(2_000.0)}):
+            prior = dict(
+                strategy_id=2022, daily_loss_limit=0.0,
+                snapshot_balance=prior_snapshot_balance, snapshot_stale=prior_stale,
+                high_water_mark=52_000.0, firm="tradeify", account_size=50_000.0,
+                contract_worst_case_loss=500.0, real_balance_safety_buffer=2.0,
+            )
+            healthy = {**prior, "snapshot_balance": 53_000.0, "snapshot_stale": False}
+            invalid = {**healthy, "snapshot_balance": float("nan")}
+            assert rm._firm_floor_snapshot_decision(**prior) == prior_reason
+            clock["now"] += 1.0
+            assert rm._firm_floor_snapshot_decision(**healthy) == ""
+            clock["now"] += 1.0
+            assert rm._firm_floor_snapshot_decision(**invalid) == "firm_floor_snapshot_invalid"
+            clock["now"] += 301.0
+            assert rm._firm_floor_snapshot_decision(**invalid) == "firm_floor_snapshot_invalid"
+
+            prior_key = (2022, prior_reason)
+            assert prior_key in rm._last_firm_floor_log
+            assert rm._last_firm_floor_log[prior_key].healthy_since is None
+
+            # Only sustained finite health clears both the invalid reading and
+            # the pre-existing alarm, after which the historical condition re-arms.
+            assert rm._firm_floor_snapshot_decision(**healthy) == ""
+            clock["now"] += 300.0
+            assert rm._firm_floor_snapshot_decision(**healthy) == ""
+            assert prior_key not in rm._last_firm_floor_log
+            assert rm._firm_floor_snapshot_decision(**prior) == prior_reason
+
+    def test_invalid_snapshot_never_vetoes_unconfigured_entry(self, caplog):
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        assert _call(
+            rm, has_real_account=True, current_balance=53_000.0,
+            high_water_mark=52_000.0, firm="tradeify", account_size=50_000.0,
+            snapshot_balance="not-a-number", snapshot_stale=False,
+        ) == (True, "")
+        assert "firm_floor_telemetry_invalid" in caplog.text
+
+    def test_positive_dll_still_blocks_with_invalid_snapshot(self):
+        assert _call(
+            self._rm(), has_real_account=True, current_balance=53_000.0,
+            high_water_mark=52_000.0, firm="tradeify", account_size=50_000.0,
+            snapshot_balance=float("nan"), snapshot_stale=False,
+            daily_loss_limit=500.0, daily_pnl=-500.0,
+        ) == (False, "daily_loss_limit")
 
 
 class TestDailyLossLimitAndUnrealizedBoundaries:
