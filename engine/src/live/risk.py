@@ -9,6 +9,7 @@ never veto or automatically disable a configured entry.
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -384,6 +385,22 @@ class RiskManager:
                 self._global_daily_pnl, -self.global_limits.global_daily_loss_limit,
             )
 
+    @staticmethod
+    def _finite_real_balance_pair(
+        current_balance: object, high_water_mark: object
+    ) -> tuple[float, float] | None:
+        """Return a finite balance/HWM pair, or mark the telemetry unmeasurable."""
+        if current_balance is None or high_water_mark is None:
+            return None
+        try:
+            balance = float(current_balance)
+            high_water = float(high_water_mark)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(balance) or not math.isfinite(high_water):
+            return None
+        return balance, high_water
+
     def _observe_real_balance(
         self,
         *,
@@ -412,8 +429,24 @@ class RiskManager:
             )
             self._mdd_disabled_real_warned.add(strategy_id)
 
-        loaded = current_balance is not None and high_water_mark is not None
+        balance_pair = self._finite_real_balance_pair(
+            current_balance, high_water_mark
+        )
+        loaded = balance_pair is not None
+        invalid_telemetry = (
+            current_balance is not None
+            and high_water_mark is not None
+            and not loaded
+        )
         if has_real_account and not loaded:
+            if invalid_telemetry:
+                self._throttled_real_balance_observation(
+                    strategy_id, "real_balance_telemetry_invalid",
+                    "real_balance_telemetry_invalid: strategy_id=%d current_balance=%r "
+                    "high_water_mark=%r — unmeasurable diagnostic only; configured entry "
+                    "continues.",
+                    strategy_id, current_balance, high_water_mark,
+                )
             now = time.time()
             first = self._first_unloaded_balance_seen.setdefault(strategy_id, now)
             if (
@@ -428,7 +461,7 @@ class RiskManager:
                 )
                 self._unloaded_balance_escalated.add(strategy_id)
                 _send_unloaded_persistent_telegram(strategy_id, now - first)
-            else:
+            elif not invalid_telemetry:
                 self._throttled_log(
                     self._last_unloaded_balance_log, strategy_id, log.warning,
                     "real_balance_telemetry_missing: strategy_id=%d effective_total=%.2f "
@@ -439,8 +472,12 @@ class RiskManager:
             return
 
         if loaded:
+            current_balance_value, high_water_mark_value = balance_pair
             self._clear_unloaded_tracking(strategy_id)
-            real_dd = float(current_balance) - float(high_water_mark)
+            self._clear_real_balance_observation(
+                strategy_id, "real_balance_telemetry_invalid"
+            )
+            real_dd = current_balance_value - high_water_mark_value
             effective_total = total_pnl + historical_pnl
             # Retain the distinct stale-balance evidence which previously chose a
             # breaker value. It now documents the competing observations only.
@@ -475,8 +512,9 @@ class RiskManager:
                             strategy_id, "stale_using_strict_fallback"
                         )
             elif real_balance_stale is False:
-                # A measured fresh observation starts a new stale episode, so its
-                # first warning is never delayed by the previous episode's ledger.
+                # A measured fresh observation begins sustained recovery; it does
+                # not immediately re-arm stale diagnostics before the 300-second
+                # healthy interval has elapsed.
                 self._clear_real_balance_observation(
                     strategy_id, "stale_real_account_trusting_real_dd"
                 )
@@ -502,7 +540,7 @@ class RiskManager:
                     "max_drawdown_hit_observed_real: strategy_id=%d real_dd=%.2f "
                     "current_balance=%.2f high_water_mark=%.2f stale=%s max_drawdown=%s "
                     "— diagnostic only; not disabling configured entry (#2022)",
-                    strategy_id, real_dd, float(current_balance), float(high_water_mark),
+                    strategy_id, real_dd, current_balance_value, high_water_mark_value,
                     bool(real_balance_stale), -max_drawdown,
                 )
             else:
@@ -552,15 +590,12 @@ class RiskManager:
 
         # The old near-floor calculation is still valuable evidence. Compute it
         # best-effort and log an observed condition rather than returning a veto.
-        if (
-            current_balance is None or high_water_mark is None or firm is None
-            or account_size is None
-        ):
+        if not loaded or firm is None or account_size is None:
             return
         try:
             from src.core.firm_configs import get_firm_config
             cfg = get_firm_config(str(firm), int(account_size))
-            floor = float(high_water_mark) - float(cfg.trailing_drawdown)
+            floor = high_water_mark_value - float(cfg.trailing_drawdown)
             worst_case = (
                 float(contract_worst_case_loss)
                 if contract_worst_case_loss is not None and contract_worst_case_loss > 0
@@ -568,7 +603,7 @@ class RiskManager:
             )
             if worst_case > 0:
                 required = real_balance_safety_buffer * worst_case
-                distance = float(current_balance) - floor
+                distance = current_balance_value - floor
                 if distance < required:
                     self._throttled_real_balance_observation(
                         strategy_id, "real_account_near_drawdown_floor_observed",
@@ -576,7 +611,7 @@ class RiskManager:
                         "current_balance=%.2f floor=%.2f distance=%.2f buffer=%.2fx "
                         "worst_case=%.2f required=%.2f — diagnostic only; configured entries "
                         "remain allowed (#2022)",
-                        strategy_id, firm, float(current_balance), floor, distance,
+                        strategy_id, firm, current_balance_value, floor, distance,
                         real_balance_safety_buffer, worst_case, required,
                     )
                 else:
@@ -709,7 +744,7 @@ class RiskManager:
                 self._mark_observation_healthy(self._last_firm_floor_log, key)
 
     def _clear_unloaded_tracking(self, strategy_id: int) -> None:
-        """Re-arm unloaded-balance monitoring after a loaded balance observation."""
+        """Re-arm unloaded-balance monitoring after a finite balance observation."""
         self._first_unloaded_balance_seen.pop(strategy_id, None)
         self._unloaded_balance_escalated.discard(strategy_id)
         self._last_unloaded_balance_log.pop(strategy_id, None)

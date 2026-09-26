@@ -171,18 +171,18 @@ class TestConfiguredActivationControls:
             "firm_floor_telemetry_high_water_mark_missing" in caplog.text
         ) is expects_snapshot_unloaded_telemetry
 
-    def test_malformed_balance_observation_keeps_valid_signal_allowed(self, caplog):
-        caplog.set_level(logging.WARNING)
+    def test_malformed_balance_telemetry_keeps_valid_signal_allowed(self, caplog):
+        caplog.set_level(logging.ERROR)
         rm = RiskManager()
 
         assert _call(
             rm, current_balance="not-a-balance", high_water_mark=50_000.0,
             has_real_account=True,
         ) == (True, "")
-        assert "risk_observation_failed: strategy_id=2022 condition=real_balance" in caplog.text
+        assert "real_balance_telemetry_invalid" in caplog.text
 
-    def test_malformed_balance_observation_cannot_override_positive_dll(self, caplog):
-        caplog.set_level(logging.WARNING)
+    def test_malformed_balance_telemetry_cannot_override_positive_dll(self, caplog):
+        caplog.set_level(logging.ERROR)
         rm = RiskManager()
 
         assert _call(
@@ -190,7 +190,7 @@ class TestConfiguredActivationControls:
             current_balance="not-a-balance", high_water_mark=50_000.0,
             has_real_account=True,
         ) == (False, "daily_loss_limit")
-        assert "risk_observation_failed: strategy_id=2022 condition=real_balance" in caplog.text
+        assert "real_balance_telemetry_invalid" in caplog.text
 
     def test_malformed_firm_config_or_snapshot_never_suppresses_entry(self, caplog):
         caplog.set_level(logging.WARNING)
@@ -231,11 +231,11 @@ class TestConfiguredActivationControls:
 
         for _ in range(3):
             assert _call(rm, **malformed_balance) == (True, "")
-        assert caplog.text.count("condition=real_balance") == 1
+        assert caplog.text.count("real_balance_telemetry_invalid") == 1
 
         clock["now"] += 300.0
         assert _call(rm, **malformed_balance) == (True, "")
-        assert caplog.text.count("condition=real_balance") == 2
+        assert caplog.text.count("real_balance_telemetry_invalid") == 2
 
         rm._firm_floor_breaker_enabled = True
         with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config()}):
@@ -357,6 +357,85 @@ class TestDiagnosticOnlyAccountSignals:
                          account_size=50000.0, firm="Apex",
                          contract_worst_case_loss=500.0) == (True, "")
         assert "real_account_near_drawdown_floor_observed" in caplog.text
+
+
+class TestBalanceTelemetryValidity:
+    @pytest.mark.parametrize(
+        ("current_balance", "high_water_mark"),
+        [
+            (float("nan"), 50_000.0),
+            (50_000.0, float("inf")),
+            ("not-a-balance", 50_000.0),
+            (50_000.0, "not-a-high-water-mark"),
+        ],
+        ids=["nan", "infinity", "unparseable_balance", "unparseable_hwm"],
+    )
+    def test_invalid_balance_telemetry_is_unmeasurable_and_non_vetoing(
+        self, caplog, current_balance, high_water_mark
+    ):
+        caplog.set_level(logging.ERROR)
+        rm = RiskManager()
+
+        assert _call(
+            rm, current_balance=current_balance, high_water_mark=high_water_mark,
+            has_real_account=True,
+        ) == (True, "")
+        assert 2022 in rm._first_unloaded_balance_seen
+        assert "real_balance_telemetry_invalid" in caplog.text
+        assert "real_balance_telemetry_missing:" not in caplog.text
+
+    def test_zero_balance_and_hwm_are_valid_loaded_telemetry(self, caplog):
+        caplog.set_level(logging.ERROR)
+        rm = RiskManager()
+        assert _call(
+            rm, current_balance=None, high_water_mark=None, has_real_account=True,
+        ) == (True, "")
+        assert 2022 in rm._first_unloaded_balance_seen
+
+        assert _call(
+            rm, current_balance=0.0, high_water_mark=0.0, has_real_account=True,
+        ) == (True, "")
+        assert 2022 not in rm._first_unloaded_balance_seen
+        assert "real_balance_telemetry_invalid" not in caplog.text
+
+    def test_corrupt_samples_preserve_escalation_timer_until_finite_recovery(
+        self, monkeypatch, caplog
+    ):
+        clock = {"now": 1_000.0}
+        send = MagicMock()
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
+        monkeypatch.setattr("src.live.risk._send_unloaded_persistent_telegram", send)
+        caplog.set_level(logging.ERROR)
+        rm = RiskManager()
+        corrupt = dict(
+            current_balance=float("nan"), high_water_mark=50_000.0,
+            has_real_account=True,
+        )
+
+        assert _call(rm, **corrupt) == (True, "")
+        assert rm._first_unloaded_balance_seen[2022] == 1_000.0
+        assert _call(rm, **corrupt) == (True, "")
+        assert caplog.text.count("real_balance_telemetry_invalid") == 1
+
+        clock["now"] = 1_900.0
+        assert _call(rm, **corrupt) == (True, "")
+        send.assert_called_once_with(2022, 900.0)
+        assert 2022 in rm._unloaded_balance_escalated
+        assert rm._first_unloaded_balance_seen[2022] == 1_000.0
+
+        clock["now"] = 1_901.0
+        assert _call(
+            rm, current_balance=50_000.0, high_water_mark=50_000.0,
+            has_real_account=True,
+        ) == (True, "")
+        assert 2022 not in rm._first_unloaded_balance_seen
+        assert 2022 not in rm._unloaded_balance_escalated
+
+        clock["now"] = 2_000.0
+        assert _call(
+            rm, current_balance=None, high_water_mark=None, has_real_account=True,
+        ) == (True, "")
+        assert rm._first_unloaded_balance_seen[2022] == 2_000.0
 
 
 class TestUnloadedBalanceAlarmLifecycle:
