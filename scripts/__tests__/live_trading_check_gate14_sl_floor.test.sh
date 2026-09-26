@@ -38,12 +38,8 @@ classify_gate14() {
     printf 'WARNING\n%s enabled seat(s) have model-floor stop-through-market rejection risk (#653): %s\n' "$count" "$detail"
 }
 
-# Mirrors the script's final hard-gate exit contract: only unrelated CRITICAL gates
-# produce exit 2. Gate 14 supplies warning evidence but no CRITICAL_FAILURES entry.
-premark_exit_code() {
-    local critical_failures="${1:-}"
-    [[ -n "$critical_failures" ]] && printf '2' || printf '0'
-}
+# Process exit behavior is tested against the actual script in
+# scripts/test_live_trading_check.sh (RALPH_HEALTH_TEST_FILTER='Gate 14').
 
 assert_eq() {
     local label="$1" expected="$2" actual="$3"
@@ -68,11 +64,11 @@ assert_contains "Gate 14 uses log_warning" 'log_warning "GATE_14"' "$SOURCE"
 assert_contains "Gate 14 psql error says risk unavailable, not OK" 'Floor risk is unavailable (not OK)' "$SOURCE"
 assert_contains "Gate 14 documentation says it cannot fail pre-market" 'Gate 14 alone cannot fail pre-market' "$SOURCE"
 
-printf '\nTest 2 — psql error is WARNING evidence and does not fail pre-market\n'
+printf '\nTest 2 — psql error is WARNING evidence\n'
 R=$(classify_gate14 'ERROR: connection refused' 2)
 assert_eq "rc!=0 -> WARNING" "WARNING" "$(echo "$R" | sed -n '1p')"
 assert_contains "error remains observable" "Floor risk is unavailable (not OK)" "$(echo "$R" | sed -n '2p')"
-assert_eq "Gate 14 psql error alone -> exit 0" "0" "$(premark_exit_code '')"
+assert_contains "only critical failures produce exit 2" 'if [[ -n "$CRITICAL_FAILURES" ]]' "$SOURCE"
 
 printf '\nTest 3 — zero-risk result remains OK\n'
 R=$(classify_gate14 '' 0)
@@ -80,21 +76,18 @@ assert_eq "empty -> OK" "OK" "$(echo "$R" | sed -n '1p')"
 R=$(classify_gate14 '0' 0)
 assert_eq "bare sentinel -> OK" "OK" "$(echo "$R" | sed -n '1p')"
 
-printf '\nTest 4 — measured sub-floor is WARNING with values and does not fail pre-market\n'
+printf '\nTest 4 — measured sub-floor is WARNING with values\n'
 R=$(classify_gate14 '303|SimRalph-44|bench|RTY.v.0|5|10' 0)
 assert_eq "sub-floor -> WARNING" "WARNING" "$(echo "$R" | sed -n '1p')"
 assert_contains "detail preserves seat" "ls.id=303" "$(echo "$R" | sed -n '2p')"
 assert_contains "detail preserves measured floor" "sl=5 floor=10" "$(echo "$R" | sed -n '2p')"
-assert_eq "measured Gate 14 alone -> exit 0" "0" "$(premark_exit_code '')"
+assert_contains "measured risk retains warning context" "stop-through-market rejection risk" "$(echo "$R" | sed -n '2p')"
 
-printf '\nTest 5 — unavailable floor is WARNING with evidence and does not fail pre-market\n'
+printf '\nTest 5 — unavailable floor is WARNING with evidence\n'
 R=$(classify_gate14 '999|SimRalph-9|live|ZZ.v.0|3|NULL' 0)
 assert_eq "unknown floor -> WARNING" "WARNING" "$(echo "$R" | sed -n '1p')"
 assert_contains "detail preserves unavailable floor" "floor=NULL" "$(echo "$R" | sed -n '2p')"
-assert_eq "unknown-floor Gate 14 alone -> exit 0" "0" "$(premark_exit_code '')"
-
-printf '\nTest 6 — unrelated critical pre-market gate still fails\n'
-assert_eq "GATE_1 critical -> exit 2" "2" "$(premark_exit_code 'GATE_1: zero enabled live strategies')"
+assert_contains "unknown floor retains warning context" "stop-through-market rejection risk" "$(echo "$R" | sed -n '2p')"
 
 printf '\n----------------------------------------\n'
 printf 'PASS: %d   FAIL: %d\n' "$PASS" "$FAIL"
