@@ -742,6 +742,67 @@ def test_apex_entry_state_throttles_critical_and_error_diagnostics_then_rearms(
     assert sum("intraday_apex_equity_implausible" in message for message in messages) == 1
 
 
+@pytest.mark.parametrize("unavailable_kind", ["missing", "stale"])
+def test_apex_entry_state_rearms_measured_breach_after_unavailable_observation(
+    unavailable_kind: str, caplog: pytest.LogCaptureFixture
+):
+    """A missing/stale sample cannot suppress the next measured floor breach."""
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _signal_loop_strategy(daily_loss_limit=0.0)
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+    now = datetime.utcnow()
+    unavailable_equity = (
+        None
+        if unavailable_kind == "missing"
+        else (47_999.0, 50_000.0, now - timedelta(seconds=31))
+    )
+    executor._read_intraday_apex_equity = Mock(
+        side_effect=[
+            (47_999.0, 50_000.0, now),  # measured breach: loud
+            unavailable_equity,  # unavailable state: rearm measured breach
+            (47_999.0, 50_000.0, now),  # measured re-breach: loud immediately
+            (47_999.0, 50_000.0, now),  # identical repeat: throttled
+        ]
+    )
+
+    with (
+        patch("src.live.executor._time_mod.monotonic", return_value=100.0),
+        patch(
+            "src.config.get_settings",
+            return_value=SimpleNamespace(
+                ralph_firm_floor_snapshot_max_age_seconds=30.0,
+            ),
+        ),
+    ):
+        for _ in range(4):
+            executor._report_intraday_apex_telemetry(
+                strategy, now, source="activation_recovery"
+            )
+
+    critical_breaches = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.CRITICAL
+        and record.getMessage().startswith("intraday_apex_floor_breached:")
+    ]
+    assert len(critical_breaches) == 2
+    assert all("equity=47999.00 peak=50000.00 floor=48000.00" in message
+               for message in critical_breaches)
+    # The actual reporter path also recognizes the unavailable transition, so
+    # it logs the two distinct measured breach transitions but not the repeat.
+    reporter_breaches = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "intraday_apex_telemetry_diagnostic" in record.getMessage()
+        and "source=activation_recovery" in record.getMessage()
+        and "reason=intraday_apex_floor_breached" in record.getMessage()
+    ]
+    assert len(reporter_breaches) == 2
+
+
 def test_apex_entry_and_telemetry_channels_each_log_transitions_and_relapse(
     caplog: pytest.LogCaptureFixture,
 ):

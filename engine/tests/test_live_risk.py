@@ -977,14 +977,19 @@ class TestAccountRiskObservationThrottling:
         assert caplog.text.count("real_account_near_drawdown_floor_observed") == 3
 
     @pytest.mark.parametrize(
-        ("has_real_account", "backtest_faithful"),
-        [(False, False), (True, True)],
+        ("has_real_account", "backtest_faithful", "expects_effective_total_observation"),
+        [(False, False, True), (True, True, False)],
         ids=["loaded_bench", "backtest_faithful_real_seat"],
     )
     def test_loaded_carried_loss_observes_effective_total_and_rearms(
-        self, monkeypatch, caplog, has_real_account, backtest_faithful
+        self,
+        monkeypatch,
+        caplog,
+        has_real_account,
+        backtest_faithful,
+        expects_effective_total_observation,
     ):
-        """Loaded non-real and faithful seats retain carried-loss diagnostics."""
+        """Only loaded bench seats emit carried-loss max-drawdown diagnostics."""
         clock = {"now": 1_000.0}
         monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
         caplog.set_level(logging.ERROR)
@@ -998,16 +1003,20 @@ class TestAccountRiskObservationThrottling:
 
         for _ in range(3):
             assert _call(rm, **carried_loss) == (True, "")
-        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == 1
-        assert "effective_total=-2001.0 real_dd=-1000.00" in caplog.text
+        expected_count = int(expects_effective_total_observation)
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == expected_count
+        if expects_effective_total_observation:
+            assert "effective_total=-2001.0 real_dd=-1000.00" in caplog.text
 
         clock["now"] += 299.0
         assert _call(rm, **carried_loss) == (True, "")
-        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == 1
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == expected_count
 
         assert _call(rm, **{**carried_loss, "historical_pnl": -499.0}) == (True, "")
         assert _call(rm, **carried_loss) == (True, "")
-        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == 2
+        assert caplog.text.count("max_drawdown_hit_observed_effective_total") == (
+            expected_count * 2
+        )
 
     def test_loaded_real_drawdown_does_not_duplicate_effective_total_observation(
         self, caplog

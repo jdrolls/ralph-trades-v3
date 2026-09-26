@@ -3623,6 +3623,13 @@ class StrategyExecutor:
             return None, "intraday_apex_equity_unavailable"
         try:
             if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
+                # This must update the entry-state channel even when the generic
+                # telemetry reporter emits the user-facing warning. Otherwise a
+                # missing or stale sample leaves a prior floor breach active and
+                # suppresses an immediate, newly measured breach after recovery.
+                self._should_log_intraday_apex_diagnostic(
+                    strategy.id, "intraday_apex_equity_unavailable", "entry_state"
+                )
                 return None, "intraday_apex_equity_unavailable"
         except Exception as exc:
             if self._should_log_intraday_apex_diagnostic(

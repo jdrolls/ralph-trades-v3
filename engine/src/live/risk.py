@@ -445,13 +445,13 @@ class RiskManager:
                 )
 
             # A loaded balance remains the authoritative drawdown observation for
-            # real seats. Bench and backtest-faithful seats also retain the carried
-            # PnL diagnostic when that balance is above its drawdown threshold.
-            # Do not emit it alongside a breached real drawdown: the real-balance
-            # observation already explains that condition.
+            # real seats, including in backtest-faithful mode. Only bench seats
+            # retain the carried-PnL diagnostic when their balance is above its
+            # drawdown threshold. Do not emit it alongside a breached real
+            # drawdown: the real-balance observation already explains that condition.
             if (
                 mdd_enabled
-                and (not has_real_account or self._backtest_faithful)
+                and not has_real_account
                 and not real_dd_breached
                 and effective_total <= -max_drawdown
             ):
