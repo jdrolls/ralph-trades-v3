@@ -111,6 +111,39 @@ def test_persisted_prior_day_breach_preserves_configured_dll_risk_gate():
     assert "HISTORICAL POLICY VETO" not in detail
 
 
+def test_main_classification_seam_keeps_a_match_when_current_stop_and_historical_marker_exist():
+    """A current permissible stop prevents retired telemetry from fabricating I."""
+    strategy = (278, "mr", "ES.v.0")
+    log = {
+        "daily_loss_limit_strategy_ids": {278},
+        "deprecated_policy_blocks_by_strategy": {
+            278: {"max_drawdown_circuit_breaker": 1},
+        },
+    }
+    category, detail = M.classify_divergence(strategy, [], [], [], 1, log)
+    assert category == "A_MATCH"
+
+    category, detail = M._apply_historical_policy_veto_context(
+        category,
+        detail,
+        log["deprecated_policy_blocks_by_strategy"][278],
+        live_count=0,
+        permissible_stop_established=M._strategy_had_risk_gate(strategy, log),
+    )
+
+    assert category == "A_MATCH"
+    assert "[HISTORICAL POLICY VETO]" in detail
+
+    # Marker-only quiet days remain forensic Category I concerns.
+    marker_only_category, _ = M._apply_historical_policy_veto_context(
+        "A_MATCH",
+        "No trades in BT or live (ok)",
+        {"max_drawdown_circuit_breaker": 1},
+        live_count=0,
+    )
+    assert marker_only_category == "I_SUPPRESSION_DIVERGENCE"
+
+
 def test_persisted_only_same_day_breaker_adds_one_marker_but_never_filters_bt():
     # 05:59:59 UTC on June 23 is 23:59:59 MDT on the June 22 MT audit day.
     db = _RiskEvidenceDb([(278, datetime(2026, 6, 23, 5, 59, 59))])

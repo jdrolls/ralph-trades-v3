@@ -132,6 +132,7 @@ class RiskManager:
         # Preserve the monitoring and helper interfaces used by operations/tests.
         self._last_unloaded_balance_log: dict[int, float] = {}
         self._last_real_balance_observation_log: dict[tuple[int, str], float] = {}
+        self._last_observation_failure_log: dict[tuple[int, str], float] = {}
         self._first_unloaded_balance_seen: dict[int, float] = {}
         self._unloaded_balance_escalated: set[int] = set()
         self._mdd_disabled_real_warned: set[int] = set()
@@ -209,33 +210,43 @@ class RiskManager:
         # configured gate will reject this signal. Keep it after the explicit
         # operator-disable return above: disabled strategies intentionally do no
         # additional signal-tick work.
-        self._observe_real_balance(
-            strategy_id=strategy_id,
-            total_pnl=total_pnl,
-            historical_pnl=historical_pnl,
-            max_drawdown=max_drawdown,
-            daily_loss_limit=daily_loss_limit,
-            current_balance=current_balance,
-            high_water_mark=high_water_mark,
-            account_size=account_size,
-            firm=firm,
-            real_balance_stale=real_balance_stale,
-            contract_worst_case_loss=contract_worst_case_loss,
-            real_balance_safety_buffer=real_balance_safety_buffer,
-            has_real_account=has_real_account,
-        )
+        try:
+            self._observe_real_balance(
+                strategy_id=strategy_id,
+                total_pnl=total_pnl,
+                historical_pnl=historical_pnl,
+                max_drawdown=max_drawdown,
+                daily_loss_limit=daily_loss_limit,
+                current_balance=current_balance,
+                high_water_mark=high_water_mark,
+                account_size=account_size,
+                firm=firm,
+                real_balance_stale=real_balance_stale,
+                contract_worst_case_loss=contract_worst_case_loss,
+                real_balance_safety_buffer=real_balance_safety_buffer,
+                has_real_account=has_real_account,
+            )
+        except Exception as exc:
+            self._throttled_observation_failure(
+                strategy_id, "real_balance", exc
+            )
 
         # Preserve the broker-snapshot decision utility and logging under its
         # compatibility arm, but intentionally discard its historical would-block
         # reason. The data remains available to post-market diagnostics.
         if self._firm_floor_breaker_enabled and has_real_account:
-            self._firm_floor_snapshot_decision(
-                strategy_id=strategy_id, daily_loss_limit=daily_loss_limit,
-                snapshot_balance=snapshot_balance, snapshot_stale=snapshot_stale,
-                high_water_mark=high_water_mark, firm=firm, account_size=account_size,
-                contract_worst_case_loss=contract_worst_case_loss,
-                real_balance_safety_buffer=real_balance_safety_buffer,
-            )
+            try:
+                self._firm_floor_snapshot_decision(
+                    strategy_id=strategy_id, daily_loss_limit=daily_loss_limit,
+                    snapshot_balance=snapshot_balance, snapshot_stale=snapshot_stale,
+                    high_water_mark=high_water_mark, firm=firm, account_size=account_size,
+                    contract_worst_case_loss=contract_worst_case_loss,
+                    real_balance_safety_buffer=real_balance_safety_buffer,
+                )
+            except Exception as exc:
+                self._throttled_observation_failure(
+                    strategy_id, "firm_floor_snapshot", exc
+                )
 
         if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
             self._throttled_log(
@@ -258,6 +269,21 @@ class RiskManager:
         if now - ledger.get(key, 0.0) >= 300.0:
             level_fn(message, *args)
             ledger[key] = now
+
+    def _throttled_observation_failure(
+        self, strategy_id: int, condition: str, exc: Exception
+    ) -> None:
+        """Warn at most once per observation condition without changing entry authority."""
+        self._throttled_log(
+            self._last_observation_failure_log,
+            (strategy_id, condition),
+            log.warning,
+            "risk_observation_failed: strategy_id=%d condition=%s — diagnostic only; "
+            "configured entry continues: %s",
+            strategy_id,
+            condition,
+            exc,
+        )
 
     def _throttled_real_balance_observation(
         self, strategy_id: int, condition: str, message: str, *args

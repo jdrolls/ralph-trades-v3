@@ -2628,12 +2628,15 @@ def _apply_historical_policy_veto_context(
     *,
     live_count: int,
     broker_rejection_count: int = 0,
+    permissible_stop_established: bool = False,
 ) -> tuple[str, str]:
     """Attach retired-veto telemetry without erasing stronger live evidence.
 
     Historical discretionary markers are forensic receipts, not submissions or
-    trades. They turn only a no-fill clean/gate/unknown outcome into Category I;
-    a concrete B/F/G or broker-outcome classification remains its own verdict.
+    trades. They can turn only a no-fill, otherwise quiet outcome into Category
+    I when no current permissible stop was established; concrete B/F/G,
+    broker-outcome, and positive DLL/operator/lifecycle-stop verdicts retain
+    their own classifications.
     """
     if not deprecated_blocks:
         return category, explanation
@@ -2666,7 +2669,11 @@ def _apply_historical_policy_veto_context(
     # stronger current-day evidence and remains D_RISK_GATE; the retired marker
     # is appended above for forensics only. Never overwrite B/F/G/broker-outcome
     # verdicts, and never let a carried historical marker manufacture Category I.
-    if live_count == 0 and category in {"A_MATCH", "UNKNOWN"}:
+    if (
+        live_count == 0
+        and not permissible_stop_established
+        and category in {"A_MATCH", "UNKNOWN"}
+    ):
         category = "I_SUPPRESSION_DIVERGENCE"
     return category, explanation
 
@@ -8098,26 +8105,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             for name in FIRM_FLOOR_LOUD_CONFIG_GATES
         ):
             return None
-        if r.get("expected_gap_explainable") is True:
-            candidates = [
-                (name, int(gates.get(name, 0)))
-                for name in EXPLAINABLE_GATES
-                if int(gates.get(name, 0)) > 0
-            ]
-            if not candidates:
-                return None
-            return max(
-                candidates,
-                key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
-            )[0]
-        if r.get("expected_gap_explainable") is False:
+        # Legacy records can carry `expected_gap_explainable=True` from the
+        # former boolean-only policy. Revalidate every record against the
+        # current count contract: one permissible gate event cannot explain
+        # multiple missing signals or be spent on both the emitted and expected
+        # gap. An explicit False remains nonexplainable.
+        if (
+            r.get("expected_gap_explainable") is False
+            or r["expected_but_not_emitted"] < 1
+        ):
             return None
-        if r["expected_but_not_emitted"] < 1:
-            return None
-        hits = sum(gates.get(name, 0) for name in EXPLAINABLE_GATES)
+        hits = sum(int(gates.get(name, 0)) for name in EXPLAINABLE_GATES)
         total_gap = (
-            r.get("emitted_but_not_executed", 0)
-            + r["expected_but_not_emitted"]
+            int(r.get("emitted_but_not_executed", 0))
+            + int(r["expected_but_not_emitted"])
         )
         if hits < total_gap:
             return None
@@ -9674,6 +9675,12 @@ def main() -> int:
             deprecated_blocks,
             live_count=len(live_trades),
             broker_rejection_count=broker_rejection_count,
+            # A positive current-day DLL/operator/lifecycle receipt remains
+            # stronger than retired policy-veto telemetry. This exact
+            # per-strategy membership test prevents a historical marker from
+            # manufacturing Category I after the counterfactual already
+            # reached a quiet A_MATCH.
+            permissible_stop_established=_strategy_had_risk_gate(s, log_info),
         )
 
         categories[cat].append({

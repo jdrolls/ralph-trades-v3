@@ -935,6 +935,49 @@ def test_render_signal_parity_startup_no_dll_marker_remains_category_i_with_fore
     assert not any("#949 demoted Category I" in line for line in lines)
 
 
+def test_render_signal_parity_legacy_true_with_insufficient_permissible_count_stays_category_i():
+    """A stale boolean cannot spend one news-lockout receipt on two misses."""
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(362, {"news_lockout": 1}, "news_lockout")
+    rec["expected_but_not_emitted"] = 2
+    rec["backtest_signals_today"] = 2
+    rec["explainable"] = True
+    rec["expected_gap_explainable"] = True
+
+    _lines, findings = mod.render_signal_parity([rec])
+
+    assert any(
+        f["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        and f["subkind"] == "expected_but_not_emitted"
+        and f["strategy_id"] == 362
+        for f in findings
+    )
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
+def test_render_signal_parity_legacy_true_with_sufficient_permissible_count_demotes():
+    """Legacy records remain demotable only when gate receipts cover the gap."""
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(361, {"news_lockout": 3}, "news_lockout")
+    rec["signals_emitted_today"] = 1
+    rec["backtest_signals_today"] = 3
+    rec["emitted_but_not_executed"] = 1
+    rec["expected_but_not_emitted"] = 2
+    rec["explainable"] = True
+    rec["expected_gap_explainable"] = True
+
+    _lines, findings = mod.render_signal_parity([rec])
+
+    assert not any(
+        f["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        and f["subkind"] == "expected_but_not_emitted"
+        for f in findings
+    )
+    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
+    assert len(demoted) == 1
+    assert demoted[0]["top_gate"] == "news_lockout"
+
+
 def test_render_signal_parity_expected_gap_no_top_gate_remains_category_i():
     """Issue #949 anti-mask: strategy 363 has no covering top_gate, so it stays
     a hard expected_but_not_emitted Category I finding."""

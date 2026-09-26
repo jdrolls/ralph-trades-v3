@@ -171,6 +171,82 @@ class TestConfiguredActivationControls:
             "firm_floor_telemetry_high_water_mark_missing" in caplog.text
         ) is expects_snapshot_unloaded_telemetry
 
+    def test_malformed_balance_observation_keeps_valid_signal_allowed(self, caplog):
+        caplog.set_level(logging.WARNING)
+        rm = RiskManager()
+
+        assert _call(
+            rm, current_balance="not-a-balance", high_water_mark=50_000.0,
+            has_real_account=True,
+        ) == (True, "")
+        assert "risk_observation_failed: strategy_id=2022 condition=real_balance" in caplog.text
+
+    def test_malformed_balance_observation_cannot_override_positive_dll(self, caplog):
+        caplog.set_level(logging.WARNING)
+        rm = RiskManager()
+
+        assert _call(
+            rm, daily_loss_limit=500.0, daily_pnl=-500.0,
+            current_balance="not-a-balance", high_water_mark=50_000.0,
+            has_real_account=True,
+        ) == (False, "daily_loss_limit")
+        assert "risk_observation_failed: strategy_id=2022 condition=real_balance" in caplog.text
+
+    def test_malformed_firm_config_or_snapshot_never_suppresses_entry(self, caplog):
+        caplog.set_level(logging.WARNING)
+        rm = RiskManager()
+        rm._firm_floor_breaker_enabled = True
+        malformed_config = ModuleType("src.core.firm_configs")
+        malformed_config.get_firm_config = lambda _firm, _size: SimpleNamespace(
+            trailing_drawdown=object(), lock_drawdown_after=0.0,
+        )
+
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config()}):
+            assert _call(
+                rm, current_balance=50_000.0, high_water_mark=50_000.0,
+                account_size=50_000.0, firm="apex", has_real_account=True,
+                snapshot_balance="not-a-balance", snapshot_stale=False,
+            ) == (True, "")
+        with patch.dict(sys.modules, {"src.core.firm_configs": malformed_config}):
+            assert _call(
+                rm, current_balance=50_000.0, high_water_mark=50_000.0,
+                account_size=50_000.0, firm="apex", has_real_account=True,
+                snapshot_balance=50_000.0, snapshot_stale=False,
+            ) == (True, "")
+
+        assert "condition=firm_floor_snapshot" in caplog.text
+        assert "firm_floor_telemetry_config_error" in caplog.text
+
+    def test_observation_failure_warning_is_throttled_per_strategy_and_condition(
+        self, monkeypatch, caplog
+    ):
+        clock = {"now": 1_000.0}
+        monkeypatch.setattr("src.live.risk.time.time", lambda: clock["now"])
+        caplog.set_level(logging.WARNING)
+        rm = RiskManager()
+        malformed_balance = dict(
+            current_balance="not-a-balance", high_water_mark=50_000.0,
+            has_real_account=True,
+        )
+
+        for _ in range(3):
+            assert _call(rm, **malformed_balance) == (True, "")
+        assert caplog.text.count("condition=real_balance") == 1
+
+        clock["now"] += 300.0
+        assert _call(rm, **malformed_balance) == (True, "")
+        assert caplog.text.count("condition=real_balance") == 2
+
+        rm._firm_floor_breaker_enabled = True
+        with patch.dict(sys.modules, {"src.core.firm_configs": _firm_config()}):
+            for _ in range(3):
+                assert _call(
+                    rm, current_balance=50_000.0, high_water_mark=50_000.0,
+                    account_size=50_000.0, firm="apex", has_real_account=True,
+                    snapshot_balance="not-a-balance", snapshot_stale=False,
+                ) == (True, "")
+        assert caplog.text.count("condition=firm_floor_snapshot") == 1
+
     def test_explicit_operator_disable_is_the_only_disable_path(self):
         rm = RiskManager()
         rm.disable_strategy(2022)
