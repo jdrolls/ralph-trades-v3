@@ -427,7 +427,24 @@ export interface ReservedSliceSummary {
   composition: ReservedSliceComposition[];
 }
 
-interface EnrollmentResult {
+export type ModelFloorRiskReason =
+  | 'sl_floor_unknown'
+  | 'sl_ticks_unknown'
+  | 'sub_sl_floor';
+
+/**
+ * Non-blocking broker stop-through-market rejection-risk evidence captured from
+ * the fresh `instrument_sl_floor` read. Optional to preserve existing enrollment
+ * JSON consumers; present only on an enrolled result whose model-floor check was
+ * risky. `null` is an explicit unknown, never an omitted measured value.
+ */
+export interface ModelFloorRiskDiagnostic {
+  reason: ModelFloorRiskReason;
+  sl_ticks: number | null;
+  floor: number | null;
+}
+
+export interface EnrollmentResult {
   firm: string;
   phase: Phase;
   winner_id: string;
@@ -435,6 +452,8 @@ interface EnrollmentResult {
   bench_row_id: number;
   status: 'enrolled' | 'skipped' | 'deferred';
   reason?: string;
+  /** Present for enrolled authorized strategies with a non-blocking model-floor risk. */
+  model_floor_risk?: ModelFloorRiskDiagnostic;
 }
 
 interface RotationResult {
@@ -3954,14 +3973,35 @@ async function enrollFirm(
  * model-floor risk; `ok:false` identifies the risk that callers must log explicitly before
  * continuing their normal authorized-strategy path.
  */
+type SlFloorVerdict =
+  | { ok: true }
+  | { ok: false; reason: ModelFloorRiskReason };
+
 export function slFloorVerdict(
   slTicks: number | null,
   floor: number | null,
-): { ok: boolean; reason?: 'sl_floor_unknown' | 'sl_ticks_unknown' | 'sub_sl_floor' } {
+): SlFloorVerdict {
   if (floor === null || !Number.isFinite(floor)) return { ok: false, reason: 'sl_floor_unknown' };
   if (slTicks === null || !Number.isFinite(slTicks)) return { ok: false, reason: 'sl_ticks_unknown' };
   if (slTicks < floor) return { ok: false, reason: 'sub_sl_floor' };
   return { ok: true };
+}
+
+type SlFloorCheck = SlFloorVerdict & {
+  slTicks: number | null;
+  floor: number | null;
+};
+
+/** Translate a fresh floor read into JSON-safe enrolled-result evidence. */
+function modelFloorRiskDiagnostic(check: SlFloorCheck): ModelFloorRiskDiagnostic | undefined {
+  if (check.ok) return undefined;
+  return { reason: check.reason, sl_ticks: check.slTicks, floor: check.floor };
+}
+
+function finiteNumberOrNull(value: number | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
@@ -4037,7 +4077,7 @@ async function checkExactTargetLaneCap(
 async function checkSlFloor(
   sql: Sql,
   winnerId: string,
-): Promise<{ ok: boolean; reason?: string; slTicks: number | null; floor: number | null }> {
+): Promise<SlFloorCheck> {
   const rows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
     SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
                  THEN (w.parameters->>'sl_ticks')::numeric
@@ -4048,8 +4088,10 @@ async function checkSlFloor(
      WHERE w.id = ${winnerId}
   `;
   const row = rows[0];
-  const slTicks = row?.sl_ticks == null ? null : Number(row.sl_ticks);
-  const floor = row?.floor == null ? null : Number(row.floor);
+  // External numeric values are normalized before they enter a JSON summary: NaN
+  // and non-finite values become the explicit unknown `null` diagnostic.
+  const slTicks = finiteNumberOrNull(row?.sl_ticks);
+  const floor = finiteNumberOrNull(row?.floor);
   const verdict = slFloorVerdict(slTicks, floor);
   return { ...verdict, slTicks, floor };
 }
@@ -4250,7 +4292,7 @@ async function enrollCandidateIntoVerifiedFreeSeat(
   return benchRowId;
 }
 
-async function tryEnrollOne(
+export async function tryEnrollOne(
   sql: Sql,
   opts: CliOptions,
   cand: Candidate,
@@ -4271,12 +4313,14 @@ async function tryEnrollOne(
   // than a veto: an otherwise authorized configured strategy must continue to the
   // normal enrollment gates, while the broker stop-through-market rejection risk is
   // explicit for operators and downstream summaries.
+  let modelFloorRisk: ModelFloorRiskDiagnostic | undefined;
   {
     const fl = await checkSlFloor(sql, cand.winner_id);
-    if (!fl.ok) {
+    modelFloorRisk = modelFloorRiskDiagnostic(fl);
+    if (modelFloorRisk !== undefined) {
       console.warn(
         `⚠️  [#653] WARNING model-floor risk: enrolling authorized winner=${cand.winner_id} on ${cand.instrument_id} ` +
-        `with ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+        `with ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
         `Broker stop-through-market rejection risk remains observable; configured stop/quantity/session and other readiness gates still apply.`,
       );
     }
@@ -4391,12 +4435,20 @@ async function tryEnrollOne(
 
   if (opts.dryRun) {
     emitDrySql(opts, 'ENROLL bench row + enable bench live_strategy', { firm, phase, winner_id: cand.winner_id, sim_account_id: seat });
-    return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
+    return {
+      firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1,
+      status: 'enrolled', reason: 'dry-run',
+      ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+    };
   }
 
   const benchRowId = await enrollCandidateIntoVerifiedFreeSeat(sql, cand, firm, seat, enrollmentOptions);
 
-  return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId, status: 'enrolled' };
+  return {
+    firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId,
+    status: 'enrolled',
+    ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+  };
 }
 
 interface VerificationSeat {
@@ -4508,15 +4560,13 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
       }
       // Issue #653 — fresh floor evidence is a broker-rejection-risk diagnostic,
       // not a refusal to activate this explicitly authorized cohort strategy.
-      {
-        const fl = await checkSlFloor(sql, winnerId);
-        if (!fl.ok) {
-          console.warn(
-            `⚠️  [#653] WARNING model-floor risk: verification-cohort enrolling authorized winner=${winnerId} ` +
-            `with ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-            `Broker stop-through-market rejection risk remains observable.`,
-          );
-        }
+      const modelFloorRisk = modelFloorRiskDiagnostic(await checkSlFloor(sql, winnerId));
+      if (modelFloorRisk !== undefined) {
+        console.warn(
+          `⚠️  [#653] WARNING model-floor risk: verification-cohort enrolling authorized winner=${winnerId} ` +
+          `with ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
+          `Broker stop-through-market rejection risk remains observable.`,
+        );
       }
 
       const laneCap = await checkExactTargetLaneCap(sql, winnerId);
@@ -4557,7 +4607,11 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
           max_drawdown: maxdd,
           verification_pin: true,
         });
-        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
+        const res: EnrollmentResult = {
+          firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: -1,
+          status: 'enrolled', reason: 'dry-run',
+          ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+        };
         summary.enrollments.push(res);
         process.stdout.write(`verification-cohort dry-run winner=${winnerId} firm=${firm} seat=${seat.id}\n`);
         continue;
@@ -4570,7 +4624,11 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         maxDrawdown: maxdd,
       });
 
-      const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: benchRowId, status: 'enrolled' };
+      const res: EnrollmentResult = {
+        firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: benchRowId,
+        status: 'enrolled',
+        ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
+      };
       summary.enrollments.push(res);
       process.stdout.write(`verification-cohort enrolled winner=${winnerId} firm=${firm} bench_row=${benchRowId} seat=${seat.id}\n`);
     } catch (e) {

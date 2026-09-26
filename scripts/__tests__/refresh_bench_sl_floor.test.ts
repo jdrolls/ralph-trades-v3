@@ -15,7 +15,13 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { freshSummary, promoteVerifiedBenchRows, slFloorVerdict } from '../refresh_bench.ts';
+import {
+  freshSummary,
+  promoteVerifiedBenchRows,
+  slFloorVerdict,
+  tryEnrollOne,
+  type Candidate,
+} from '../refresh_bench.ts';
 
 describe('slFloorVerdict — conservative model-floor risk predicate', () => {
   test('in-floor (sl >= floor) passes', () => {
@@ -82,16 +88,78 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     }) as unknown as Parameters<typeof promoteVerifiedBenchRows>[0];
   }
 
-  test('tryEnrollOne and manual enrollment paths retain fresh model-floor reads without floor vetoes', () => {
-    const enroll = src.slice(src.indexOf('async function tryEnrollOne'), src.indexOf('// Issue #630 — AUTHORITATIVE vintage gate'));
-    expect(enroll).toContain('checkSlFloor(sql, cand.winner_id)');
-    expect(enroll).toContain('WARNING model-floor risk');
-    expect(enroll).not.toContain("reason: fl.reason");
+  function enrollmentCandidate(): Candidate {
+    return {
+      winner_id: '11111111-1111-1111-1111-111111111111',
+      firm: 'apex',
+      phase: 'eval',
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: 'RTY.v.0',
+      strategy_type_id: 'orb',
+      score: 100,
+    };
+  }
 
-    const cohort = src.slice(src.indexOf('async function runEnrollVerificationCohort'));
-    expect(cohort.slice(0, 7000)).toContain('checkSlFloor(sql, winnerId)');
-    const reEnroll = src.slice(src.indexOf('async function reEnrollOne'));
-    expect(reEnroll.slice(0, 3000)).toContain('checkSlFloor(sql, winnerId)');
+  /**
+   * A deterministic postgres-tag mock that drives the actual tryEnrollOne happy
+   * path, including its two-ledger transaction. This proves the JSON result that
+   * callers receive, rather than inferring behavior from source text.
+   */
+  function enrollmentSql(slTicks: number | null, floor: number | null): Parameters<typeof tryEnrollOne>[0] {
+    const sql = (async (parts: TemplateStringsArray) => {
+      const query = parts.join(' ');
+      if (query.includes('LEFT JOIN instrument_sl_floor')) return [{ sl_ticks: slTicks, floor }];
+      if (query.includes('FROM archetype_catalog_targets')) return [{ current_lanes: null }];
+      if (query.includes('SELECT w.instrument_id') && query.includes('FROM winners w')) {
+        return [{ instrument_id: 'RTY.v.0', strategy_type_id: 'orb', contract_size: 1, sl_ticks: slTicks }];
+      }
+      if (query.includes('SELECT r.backtest_end')) return [{ backtest_end: new Date('2026-01-01T00:00:00.000Z') }];
+      if (query.includes('FROM instrument_roll_calendar')) return [];
+      if (query.includes('SELECT active FROM instruments')) return [{ active: true }];
+      if (query.includes("pfa.status = 'blown'")) return [{ exists: false }];
+      if (query.includes("pfa.status IN ('pa_active','funded')")) return [{ exists: false }];
+      if (query.includes('SELECT id FROM sim_accounts')) return [{ id: 700 }];
+      if (query.includes('FROM pg_proc')) return [{ present: false }];
+      if (query.includes('assignment_ineligible_reason')) return [];
+      if (query.includes('INSERT INTO forward_test_bench')) return [{ id: 900 }];
+      if (query.includes('INSERT INTO live_strategies')) return [{ id: 901 }];
+      if (query.includes("role = 'live'\n      FOR UPDATE")) return [];
+      if (query.includes('SELECT EXISTS')) return [{ exists: false }];
+      throw new Error(`unexpected enrollment query: ${query}`);
+    }) as unknown as Parameters<typeof tryEnrollOne>[0] & {
+      begin: (callback: (tx: Parameters<typeof tryEnrollOne>[0]) => Promise<unknown>) => Promise<unknown>;
+    };
+    sql.begin = async (callback) => callback(sql);
+    return sql;
+  }
+
+  test.each([
+    ['sub-floor', 5, 10, { reason: 'sub_sl_floor', sl_ticks: 5, floor: 10 }],
+    ['unknown floor', 5, null, { reason: 'sl_floor_unknown', sl_ticks: 5, floor: null }],
+  ])('tryEnrollOne enrolls for %s and carries structured model-floor evidence', async (_case, slTicks, floor, diagnostic) => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await tryEnrollOne(enrollmentSql(slTicks, floor), opts, enrollmentCandidate(), 'apex', 'eval');
+      const expected = {
+        firm: 'apex',
+        phase: 'eval',
+        winner_id: '11111111-1111-1111-1111-111111111111',
+        sim_account_id: 700,
+        bench_row_id: 900,
+        status: 'enrolled',
+        model_floor_risk: diagnostic,
+      };
+      expect(result).toEqual(expected);
+      // `RefreshSummary.enrollments` is JSON-serialized for CLI/learning consumers.
+      expect(JSON.parse(JSON.stringify(result))).toEqual(expected);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`WARNING model-floor risk: enrolling authorized winner=`));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test.each([
