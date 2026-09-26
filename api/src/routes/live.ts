@@ -27,7 +27,7 @@ import {
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
 import { parseFastActivation } from '../lib/fast-activation-contract';
-import { activatePropFarm } from '../lib/fast-activation';
+import { activatePropFarm, warnStopFloorProxyRisk } from '../lib/fast-activation';
 import {
   fetchAccountHistory,
   fetchDailyBreakdown,
@@ -694,6 +694,7 @@ async function activateAssignment(c: Context) {
       `;
       return { replay: false, response };
     });
+    await warnStopFloorProxyRisk(sql, parsedId, 'assignment_activation');
     return c.json(result.response, result.replay ? 200 : 200);
   } catch (err: any) {
     if (err?.code === 'not_found') return c.json({ error: err.message, code: err.code }, 404);

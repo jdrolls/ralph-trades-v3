@@ -122,6 +122,55 @@ export function classifyAck(row: { state?: unknown } | null, timedOut: boolean):
   return { outcome: timedOut ? 'ack_timeout' : 'waiting_for_executor', runtime_state: state };
 }
 
+export function stopFloorProxyRisk(slTicks: unknown, floorTicks: unknown): boolean {
+  const stop = finiteOrNull(slTicks);
+  const floor = finiteOrNull(floorTicks);
+  return stop === null || floor === null || stop < floor;
+}
+
+/**
+ * The instrument stop floor is a diagnostic proxy, not activation authority.
+ * This lookup intentionally runs after the activation transaction commits and
+ * swallows its own failures: telemetry must not veto, roll back, or alter an
+ * idempotent activation outcome.
+ */
+export async function warnStopFloorProxyRisk(
+  q: Query,
+  assignmentId: number,
+  activationPath: 'fast_activation' | 'assignment_activation',
+): Promise<void> {
+  try {
+    const row = first(await q`
+      SELECT ls.sim_account_id, w.id AS winner_id, w.instrument_id,
+             CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                  THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
+             f.min_sl_ticks AS floor
+      FROM live_strategies ls
+      JOIN winners w ON w.id = ls.winner_id
+      LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
+      WHERE ls.id = ${assignmentId}
+    `);
+    if (!row || !stopFloorProxyRisk(row.sl_ticks, row.floor)) return;
+    console.error('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk', {
+      live_strategy_id: assignmentId,
+      activation_path: activationPath,
+      winnerId: row.winner_id ?? null,
+      sim_account_id: row.sim_account_id ?? null,
+      instrumentId: row.instrument_id ?? null,
+      sl_ticks: finiteOrNull(row.sl_ticks),
+      instrument_floor_ticks: finiteOrNull(row.floor),
+      note: 'model stop floor is observational; broker rejection remains visible and activation is not widened',
+    });
+  } catch {
+    // Keep a missing telemetry relation/connection observable without making
+    // it an activation failure or changing the already-committed result.
+    console.error('seat_enable_stop_floor_proxy_telemetry_unavailable', {
+      live_strategy_id: assignmentId,
+      activation_path: activationPath,
+    });
+  }
+}
+
 async function waitForExactAck(q: Query, assignmentId: number, fingerprint: string, revision: number, requestKey: string, cutoff: string, dependencies: FastActivationDependencies): Promise<Pick<FastActivationResponse, 'outcome' | 'runtime_state' | 'enabled'>> {
   const now = dependencies.now ?? (() => new Date());
   const deadline = now().getTime() + Math.max(1, Math.min(dependencies.acknowledgementTimeoutMs ?? 8_000, 59_000));
@@ -383,5 +432,6 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
     const code = typeof error === 'object' && error && 'code' in error ? String((error as { code?: unknown }).code) : '';
     return { outcome: code === '23505' ? 'conflict' : 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: code === '23505' ? 'unique_conflict' : 'database_policy_blocked' };
   }
+  await warnStopFloorProxyRisk(q, committed.assignment_id!, 'fast_activation');
   return withCurrentAck(q, committed, request.idempotency_key, dependencies);
 }

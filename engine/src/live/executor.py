@@ -2481,6 +2481,12 @@ class StrategyExecutor:
         # stopped snapshot stream.
         self._snapshot_cache: dict[str, tuple[float, Optional[tuple]]] = {}
         self._snapshot_cache_ttl_s: float = 5.0
+        # #2022: Apex intraday telemetry is sampled on every open-position tick.
+        # Keep its diagnostic output bounded per active strategy/reason/channel;
+        # a healthy sample clears the active reason so the next incident is loud.
+        self._intraday_apex_diagnostic_active: dict[int, str] = {}
+        self._intraday_apex_diagnostic_last_logged: dict[tuple[int, str, str], float] = {}
+        self._intraday_apex_read_failure_last_logged: dict[str, float] = {}
 
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
@@ -3488,6 +3494,51 @@ class StrategyExecutor:
         self._snapshot_cache[key] = (now_mono, result)
         return result
 
+    def _should_log_intraday_apex_diagnostic(
+        self, strategy_id: int, reason: Optional[str], channel: str
+    ) -> bool:
+        """Return whether an Apex telemetry diagnostic may log this tick.
+
+        Each log channel has a five-minute cooldown, while a change in reason
+        (or a healthy observation between incidents) logs immediately.  The
+        lazy state setup also keeps focused ``__new__`` executor tests valid.
+        """
+        active = getattr(self, "_intraday_apex_diagnostic_active", None)
+        if active is None:
+            active = {}
+            self._intraday_apex_diagnostic_active = active
+        last_logged = getattr(self, "_intraday_apex_diagnostic_last_logged", None)
+        if last_logged is None:
+            last_logged = {}
+            self._intraday_apex_diagnostic_last_logged = last_logged
+
+        if reason is None:
+            active.pop(strategy_id, None)
+            return False
+
+        now = _time_mod.monotonic()
+        transitioned = active.get(strategy_id) != reason
+        active[strategy_id] = reason
+        key = (strategy_id, reason, channel)
+        last = last_logged.get(key)
+        if transitioned or last is None or now - last >= 300.0:
+            last_logged[key] = now
+            return True
+        return False
+
+    def _should_log_intraday_apex_read_failure(self, account_name: str) -> bool:
+        """Bound DB-read errors separately because they have no strategy id."""
+        last_logged = getattr(self, "_intraday_apex_read_failure_last_logged", None)
+        if last_logged is None:
+            last_logged = {}
+            self._intraday_apex_read_failure_last_logged = last_logged
+        now = _time_mod.monotonic()
+        last = last_logged.get(account_name)
+        if last is None or now - last >= 300.0:
+            last_logged[account_name] = now
+            return True
+        return False
+
     def _read_intraday_apex_equity(
         self, account_name: Optional[str], account_created_at: Optional[datetime]
     ) -> Optional[tuple[float, float, datetime]]:
@@ -3530,10 +3581,15 @@ class StrategyExecutor:
                 if math.isfinite(current) and math.isfinite(peak):
                     result = (current, peak, row.received_at)
         except Exception as exc:  # noqa: BLE001 — preserve diagnostic distinction
-            log.error(
-                "intraday_apex_equity_read_failed: account=%s error=%s — telemetry unavailable",
-                key[0], type(exc).__name__,
-            )
+            if self._should_log_intraday_apex_read_failure(key[0]):
+                log.error(
+                    "intraday_apex_equity_read_failed: account=%s error=%s — telemetry unavailable",
+                    key[0], type(exc).__name__,
+                )
+        else:
+            # A completed read, including a legitimately absent/stale snapshot,
+            # re-arms a later transport/query failure for an immediate alert.
+            getattr(self, "_intraday_apex_read_failure_last_logged", {}).pop(key[0], None)
         return result
 
     def _intraday_apex_entry_state(
@@ -3554,15 +3610,21 @@ class StrategyExecutor:
             if not math.isfinite(max_age) or max_age <= 0:
                 raise ValueError("invalid Apex intraday snapshot max age")
         except Exception as exc:
-            log.error("intraday_apex_equity_unavailable: strategy_id=%d error=%s",
-                      strategy.id, type(exc).__name__)
+            if self._should_log_intraday_apex_diagnostic(
+                strategy.id, "intraday_apex_equity_unavailable", "entry_state"
+            ):
+                log.error("intraday_apex_equity_unavailable: strategy_id=%d error=%s",
+                          strategy.id, type(exc).__name__)
             return None, "intraday_apex_equity_unavailable"
         try:
             if equity is None or _compute_snapshot_stale(equity[2], now, max_age):
                 return None, "intraday_apex_equity_unavailable"
         except Exception as exc:
-            log.error("intraday_apex_freshness_error: strategy_id=%d error=%s",
-                      strategy.id, type(exc).__name__)
+            if self._should_log_intraday_apex_diagnostic(
+                strategy.id, "intraday_apex_equity_unavailable", "entry_state"
+            ):
+                log.error("intraday_apex_freshness_error: strategy_id=%d error=%s",
+                          strategy.id, type(exc).__name__)
             return None, "intraday_apex_equity_unavailable"
         current_equity, observed_peak, _received = equity
         try:
@@ -3583,26 +3645,36 @@ class StrategyExecutor:
             low = account_size - min(10000.0, 4 * trail)
             high = account_size + 2 * target
             if any(value < low or value > high for value in (current_equity, observed_peak, stored_peak)):
-                log.error(
-                    "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — telemetry diagnostic only",
-                    strategy.id, current_equity, observed_peak, stored_peak, low, high,
-                )
+                if self._should_log_intraday_apex_diagnostic(
+                    strategy.id, "intraday_apex_equity_implausible", "entry_state"
+                ):
+                    log.error(
+                        "intraday_apex_equity_implausible: strategy_id=%d equity=%.2f peak=%.2f stored=%.2f range=[%.2f, %.2f] — telemetry diagnostic only",
+                        strategy.id, current_equity, observed_peak, stored_peak, low, high,
+                    )
                 return None, "intraday_apex_equity_implausible"
             peak = max(stored_peak, observed_peak, current_equity)
         except Exception as exc:
-            log.error("intraday_apex_floor_unavailable: strategy_id=%d error=%s",
-                      strategy.id, type(exc).__name__)
+            if self._should_log_intraday_apex_diagnostic(
+                strategy.id, "intraday_apex_floor_unavailable", "entry_state"
+            ):
+                log.error("intraday_apex_floor_unavailable: strategy_id=%d error=%s",
+                          strategy.id, type(exc).__name__)
             return None, "intraday_apex_floor_unavailable"
         if current_equity <= peak - trail:
-            log.critical(
-                "intraday_apex_floor_breached: strategy_id=%d account=%s equity=%.2f peak=%.2f floor=%.2f — measured telemetry diagnostic only",
-                strategy.id, strategy.real_account_name,
-                current_equity, peak, peak - trail,
-            )
+            if self._should_log_intraday_apex_diagnostic(
+                strategy.id, "intraday_apex_floor_breached", "entry_state"
+            ):
+                log.critical(
+                    "intraday_apex_floor_breached: strategy_id=%d account=%s equity=%.2f peak=%.2f floor=%.2f — measured telemetry diagnostic only",
+                    strategy.id, strategy.real_account_name,
+                    current_equity, peak, peak - trail,
+                )
             # This is fresh, plausible measured evidence. Preserve it for the
             # risk observation path even though the breached floor remains a
             # diagnostic-only reason under #2022.
             return (current_equity, peak), "intraday_apex_floor_breached"
+        self._should_log_intraday_apex_diagnostic(strategy.id, None, "entry_state")
         return (current_equity, peak), None
 
     def _report_intraday_apex_telemetry(
@@ -3610,7 +3682,9 @@ class StrategyExecutor:
     ) -> tuple[Optional[tuple[float, float]], Optional[str]]:
         """Emit and return Apex telemetry without changing entry or exit authority."""
         state, reason = self._intraday_apex_entry_state(strategy, now)
-        if reason:
+        if reason and self._should_log_intraday_apex_diagnostic(
+            strategy.id, reason, "telemetry_report"
+        ):
             log.warning(
                 "intraday_apex_telemetry_diagnostic: strategy_id=%d account=%s "
                 "source=%s reason=%s — configured execution continues",
@@ -3638,11 +3712,14 @@ class StrategyExecutor:
                     strategy, now, source="open_position"
                 )
             except Exception as exc:  # noqa: BLE001 — diagnostics must fail open
-                log.error(
-                    "intraday_apex_open_position_telemetry_failed: strategy_id=%d "
-                    "account=%s source=open_position error=%s — configured position management continues",
-                    strategy.id, getattr(strategy, "real_account_name", None), type(exc).__name__,
-                )
+                if self._should_log_intraday_apex_diagnostic(
+                    strategy.id, "intraday_apex_equity_unavailable", "entry_state"
+                ):
+                    log.error(
+                        "intraday_apex_open_position_telemetry_failed: strategy_id=%d "
+                        "account=%s source=open_position error=%s — configured position management continues",
+                        strategy.id, getattr(strategy, "real_account_name", None), type(exc).__name__,
+                    )
                 observations[strategy.id] = (None, "intraday_apex_equity_unavailable")
         return observations
 
@@ -18185,14 +18262,26 @@ class StrategyExecutor:
                         if _entry_equity is not None:
                             _entry_real_balance, _entry_real_hwm = _entry_equity
                             _real_balance_stale = False
-                            if _intraday_reason and not _used_open_position_observation:
+                            if (
+                                _intraday_reason
+                                and not _used_open_position_observation
+                                and self._should_log_intraday_apex_diagnostic(
+                                    strategy.id, _intraday_reason, "telemetry_report"
+                                )
+                            ):
                                 log.warning(
                                     "intraday_apex_telemetry_diagnostic: strategy_id=%d "
                                     "account=%s source=signal reason=%s — measured equity/hwm "
                                     "used for observation; configured execution continues",
                                     strategy.id, strategy.real_account_name, _intraday_reason,
                                 )
-                        elif not _used_open_position_observation:
+                        elif (
+                            not _used_open_position_observation
+                            and _intraday_reason
+                            and self._should_log_intraday_apex_diagnostic(
+                                strategy.id, _intraday_reason, "telemetry_report"
+                            )
+                        ):
                             log.warning(
                                 "intraday_apex_telemetry_diagnostic: strategy_id=%d "
                                 "account=%s source=signal reason=%s — stored balance/hwm "

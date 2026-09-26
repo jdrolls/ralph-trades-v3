@@ -2006,6 +2006,90 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     )
 
 
+def _permissible_stop_assessment(
+    strategy,
+    bt_entries,
+    live_trades,
+    log_info,
+    timing_tolerance_secs,
+) -> tuple[str | None, str | None]:
+    """Assess whether positive stop evidence explains every unmatched BT entry.
+
+    This is deliberately a classifier-only check. ``apply_risk_gate_to_bt_entries``
+    remains the counterfactual replay mechanism and, in particular, must not
+    suppress a DLL event without a timestamp. Here a timestampless DLL is still
+    important evidence, but it cannot establish that any missing submission
+    happened after the gate, so it stays Category I with an honest explanation.
+
+    Explicit operator and configured lifecycle stops are the two positively
+    logged *session-wide* stop states in the activation contract. A timestamp,
+    when available, narrows either state: every unmatched BT entry must be
+    strictly after it. This keeps a missed pre-stop entry loud.
+    """
+    if not log_info:
+        return None, None
+    strategy_id = _strategy_id_of(strategy)
+    if strategy_id is None:
+        return None, None
+
+    cutoff_map = log_info.get("risk_gate_cutoff_ts_by_strategy") or {}
+    operator_ids = log_info.get("operator_disabled_strategy_ids") or set()
+    lifecycle_ids = log_info.get("lifecycle_stop_strategy_ids") or set()
+    dll_ids = log_info.get("daily_loss_limit_strategy_ids") or set()
+
+    if strategy_id in operator_ids:
+        reason = "explicit operator disable"
+        session_wide = True
+    elif strategy_id in lifecycle_ids:
+        reason = "configured graduation/payout lifecycle stop"
+        session_wide = True
+    elif strategy_id in dll_ids:
+        reason = "daily_loss_limit"
+        session_wide = False
+    else:
+        return None, None
+
+    cutoff = cutoff_map.get(strategy_id)
+    if cutoff is None:
+        if session_wide:
+            return (
+                "D_RISK_GATE",
+                f"{reason} positively logged as a session-wide entry stop",
+            )
+        return (
+            None,
+            "daily_loss_limit was positively logged, but its timestamp is unavailable; "
+            "cannot establish that missing submissions occurred after the gate",
+        )
+
+    try:
+        cutoff_ts = _ts_naive(cutoff)
+        _, _, unmatched_bt, _ = _map_bt_to_live(
+            bt_entries, live_trades, timing_tolerance_secs
+        )
+        unmatched_times = [_ts_naive(bt_entries[index]["time"]) for index in unmatched_bt]
+    except (KeyError, TypeError, ValueError):
+        return (
+            None,
+            f"{reason} was positively logged, but its cutoff or BT evidence is malformed; "
+            "cannot establish the missing-submission window",
+        )
+
+    if unmatched_times and all(entry_time > cutoff_ts for entry_time in unmatched_times):
+        return (
+            "D_RISK_GATE",
+            f"{reason} at {cutoff_ts:%H:%M:%S}Z precedes all "
+            f"{len(unmatched_times)} unmatched BT submission(s)",
+        )
+
+    pre_stop = sum(entry_time <= cutoff_ts for entry_time in unmatched_times)
+    return (
+        None,
+        f"{reason} was positively logged at {cutoff_ts:%H:%M:%S}Z, but "
+        f"{pre_stop} unmatched BT submission(s) occurred at or before that stop",
+    )
+
+
 def _position_window_applies(max_positions, bt_count, live_count) -> bool:
     """Gate the positive-evidence max_positions replay (#895, generalized by #1195).
 
@@ -2511,14 +2595,27 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
         reason_str = "; ".join(reasons) if reasons else "executor-bug signature"
         return "F_BUG_EXTRA_TRADES", f"Live={live_count} > BT={bt_count} ({reason_str})"
 
-    # BT > Live without a positively logged permissible lifecycle/DLL stop.
-    # Do not relabel a missing submission as a healthy risk gate: discretionary
-    # floor/maxDD policy vetoes were retired and must surface for investigation.
+    # BT > Live: only positively logged permissible stops can explain the
+    # missing submissions. A timestamped stop must precede EVERY unmatched BT
+    # entry; a DLL event without a timestamp stays loud because it cannot bound
+    # the missing-submission window. This branch remains after phantom/data
+    # quality classification, so those stronger evidence categories retain
+    # priority over a risk-gate explanation.
     if bt_count > live_count:
+        stop_category, stop_detail = _permissible_stop_assessment(
+            strategy, bt_entries, live_trades, log_info, timing_tolerance_secs
+        )
+        if stop_category is not None:
+            return (
+                stop_category,
+                f"BT={bt_count} > Live={live_count} ({bt_count - live_count} missing submission(s); "
+                f"{stop_detail})",
+            )
+        detail = stop_detail or "no permissible DLL/lifecycle stop established"
         return (
             "I_SUPPRESSION_DIVERGENCE",
             f"BT={bt_count} > Live={live_count} ({bt_count - live_count} missing submission(s); "
-            "no permissible DLL/lifecycle stop established)",
+            f"{detail})",
         )
 
     return "UNKNOWN", f"BT={bt_count} Live={live_count} uncategorized"

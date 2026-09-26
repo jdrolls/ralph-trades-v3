@@ -34,10 +34,10 @@ IDENTITY="$(docker exec -e PGPASSWORD=test "$CONTAINER" psql -h 127.0.0.1 -U pos
 }
 echo "disposable fixture identity: ${IDENTITY} (${CONTAINER})"
 
-q() { docker exec -i "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -Atq -v ON_ERROR_STOP=1 -c "$1"; }
-f() { docker exec -i "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -q -v ON_ERROR_STOP=1; }
-try() { docker exec -i "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -q -v ON_ERROR_STOP=1 -c "$1" >/dev/null 2>&1; }
-apply_migration() { docker exec -i "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -q -v ON_ERROR_STOP=1 -f /dev/stdin < "$MIGRATION"; }
+q() { docker exec -i -e PGPASSWORD=test "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -Atq -v ON_ERROR_STOP=1 -c "$1"; }
+f() { docker exec -i -e PGPASSWORD=test "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -q -v ON_ERROR_STOP=1; }
+try() { docker exec -i -e PGPASSWORD=test "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -q -v ON_ERROR_STOP=1 -c "$1" >/dev/null 2>&1; }
+apply_migration() { docker exec -i -e PGPASSWORD=test "$CONTAINER" psql -h 127.0.0.1 -U postgres -d "$DB" -q -v ON_ERROR_STOP=1 -f /dev/stdin < "$MIGRATION"; }
 
 # Genuine minimal historical trigger behavior: enabled prop-backed seats reject
 # absent/zero internal limits before the #2022 forward migration removes it.

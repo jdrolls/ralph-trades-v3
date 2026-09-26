@@ -659,6 +659,84 @@ def test_missing_apex_snapshot_preserves_genuinely_stale_cash_balance_alarm(
     assert len(fake_broker_orders) == 1
 
 
+def test_open_position_apex_diagnostics_throttle_rearm_and_log_reason_transitions(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Open-position sampling stays loud for changes, not every executor tick."""
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _signal_loop_strategy(daily_loss_limit=0.0)
+    strategy.current_position = 1
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+    executor.strategies = [strategy]
+    executor._intraday_apex_entry_state = Mock(
+        side_effect=[
+            ((47_999.0, 50_000.0), "intraday_apex_floor_breached"),
+            ((47_999.0, 50_000.0), "intraday_apex_floor_breached"),
+            (None, "intraday_apex_equity_unavailable"),
+            (None, "intraday_apex_equity_unavailable"),
+            ((50_100.0, 50_100.0), None),
+            ((47_999.0, 50_000.0), "intraday_apex_floor_breached"),
+        ]
+    )
+
+    # Hold monotonic time inside the cooldown: only transitions and recovery
+    # rearming, rather than elapsed time, can produce further diagnostics.
+    with patch("src.live.executor._time_mod.monotonic", return_value=100.0):
+        for _ in range(6):
+            executor._observe_open_intraday_apex_positions(datetime.utcnow())
+
+    diagnostics = [
+        record.getMessage()
+        for record in caplog.records
+        if "intraday_apex_telemetry_diagnostic" in record.getMessage()
+    ]
+    assert len(diagnostics) == 3
+    assert "reason=intraday_apex_floor_breached" in diagnostics[0]
+    assert "reason=intraday_apex_equity_unavailable" in diagnostics[1]
+    assert "reason=intraday_apex_floor_breached" in diagnostics[2]
+    assert all("source=open_position" in message for message in diagnostics)
+
+
+def test_apex_entry_state_throttles_critical_and_error_diagnostics_then_rearms(
+    caplog: pytest.LogCaptureFixture,
+):
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _signal_loop_strategy(daily_loss_limit=0.0)
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+    now = datetime.utcnow()
+    observations = iter(
+        [
+            (47_999.0, 50_000.0, now),  # first measured breach: loud
+            (47_999.0, 50_000.0, now),  # unchanged breach: suppressed
+            (50_000.0, 57_000.0, now),  # distinct implausible transition: loud
+            (50_000.0, 57_000.0, now),  # unchanged implausible: suppressed
+            (50_100.0, 50_100.0, now),  # healthy: rearm
+            (47_999.0, 50_000.0, now),  # re-breach: loud immediately
+        ]
+    )
+    executor._read_intraday_apex_equity = Mock(side_effect=lambda *_args: next(observations))
+
+    with (
+        patch("src.live.executor._time_mod.monotonic", return_value=100.0),
+        patch(
+            "src.config.get_settings",
+            return_value=SimpleNamespace(
+                ralph_firm_floor_snapshot_max_age_seconds=30.0,
+            ),
+        ),
+    ):
+        for _ in range(6):
+            executor._intraday_apex_entry_state(strategy, now)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("intraday_apex_floor_breached" in message for message in messages) == 2
+    assert sum("intraday_apex_equity_implausible" in message for message in messages) == 1
+
+
 def test_signal_loop_keeps_positive_dll_as_the_only_telemetry_independent_veto():
     strategy = _signal_loop_strategy(
         daily_pnl=-490.0, unrealized_pnl=-10.0, daily_loss_limit=500.0

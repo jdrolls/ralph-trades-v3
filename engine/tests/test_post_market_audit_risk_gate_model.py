@@ -14,6 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 
 def load_post_market_audit_module():
@@ -352,6 +353,83 @@ def test_daily_loss_limit_in_set_but_no_timestamp_does_not_suppress():
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
     assert out is ENTRIES and note is None
+
+
+# ── classify_divergence permissible-stop evidence ────────────────────────────
+def test_timestamped_dll_classifies_only_missing_entries_after_the_gate():
+    entries = [_e("14:00"), _e("14:30"), _e("15:00")]
+    log = {
+        "daily_loss_limit_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy": {5: _dt("13:45")},
+    }
+
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), entries, [], [], 1, log
+    )
+
+    assert category == "D_RISK_GATE"
+    assert "daily_loss_limit at 13:45:00Z precedes all 3 unmatched BT submission(s)" in detail
+
+
+def test_timestampless_dll_remains_category_i_without_denying_logged_evidence():
+    entries = [_e("14:00"), _e("14:30"), _e("15:00")]
+    log = {
+        "daily_loss_limit_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy": {},
+    }
+
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), entries, [], [], 1, log
+    )
+
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "daily_loss_limit was positively logged, but its timestamp is unavailable" in detail
+    assert "no permissible DLL/lifecycle stop established" not in detail
+
+
+def test_timestamped_stop_keeps_pre_stop_missing_submission_loud():
+    entries = [_e("14:00"), _e("14:30"), _e("15:00")]
+    log = {
+        "daily_loss_limit_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy": {5: _dt("14:30")},
+    }
+
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), entries, [], [], 1, log
+    )
+
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "2 unmatched BT submission(s) occurred at or before that stop" in detail
+
+
+@pytest.mark.parametrize(
+    ("stop_key", "expected_detail"),
+    [
+        ("operator_disabled_strategy_ids", "explicit operator disable"),
+        ("lifecycle_stop_strategy_ids", "configured graduation/payout lifecycle stop"),
+    ],
+)
+def test_logged_session_wide_operator_or_lifecycle_stop_is_risk_gate(stop_key, expected_detail):
+    entries = [_e("14:00"), _e("14:30"), _e("15:00")]
+    log = {stop_key: {5}, "risk_gate_cutoff_ts_by_strategy": {}}
+
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), entries, [], [], 1, log
+    )
+
+    assert category == "D_RISK_GATE"
+    assert f"{expected_detail} positively logged as a session-wide entry stop" in detail
+
+
+def test_no_permissible_stop_keeps_missing_submissions_unexplained():
+    entries = [_e("14:00"), _e("14:30"), _e("15:00")]
+
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), entries, [], [], 1, {}
+    )
+
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "no permissible DLL/lifecycle stop established" in detail
 
 
 # ── emergency_disable ────────────────────────────────────────────────────────

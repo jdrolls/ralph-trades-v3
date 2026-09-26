@@ -1,5 +1,34 @@
 import { describe, expect, test } from 'bun:test';
-import { classifyAck, directForbiddenGates, resolveFastActivationRiskLimits } from './fast-activation';
+import type { SQL } from '../db';
+import {
+  classifyAck,
+  directForbiddenGates,
+  resolveFastActivationRiskLimits,
+  stopFloorProxyRisk,
+  warnStopFloorProxyRisk,
+} from './fast-activation';
+
+function diagnosticQuery(row: Record<string, unknown> | null, shouldFail = false): SQL {
+  return ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    void strings;
+    void values;
+    if (shouldFail) return Promise.reject(new Error('telemetry unavailable'));
+    return Promise.resolve(row ? [row] : []);
+  }) as unknown as SQL;
+}
+
+async function capturedErrors(run: () => Promise<void>): Promise<unknown[][]> {
+  const original = console.error;
+  const calls: unknown[][] = [];
+  console.error = ((...args: unknown[]) => { calls.push(args); }) as typeof console.error;
+  try {
+    await run();
+    return calls;
+  } finally {
+    console.error = original;
+  }
+}
+
 
 describe('fast activation gate and acknowledgement classification', () => {
   test('operator_direct never waives operational or unclassified gates', () => {
@@ -50,5 +79,37 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(classifyAck({ state: 'not_loaded' }, true)).toEqual({ outcome: 'ack_timeout', runtime_state: 'not_loaded' });
     expect(classifyAck({ state: 'entry_blocked' }, false)).toEqual({ outcome: 'blocked', runtime_state: 'entry_blocked' });
     expect(classifyAck({ state: 'loaded' }, false)).toEqual({ outcome: 'loaded', runtime_state: 'loaded' });
+  });
+
+  test('logs below-floor proxy risk for the fast activation path without vetoing it', async () => {
+    expect(stopFloorProxyRisk(4, 5)).toBe(true);
+    const calls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({
+      sim_account_id: 1, winner_id: 'winner-1', instrument_id: 'CL.v.0', sl_ticks: 4, floor: 5,
+    }), 42, 'fast_activation'));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toBe('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk');
+    expect(calls[0]?.[1]).toMatchObject({ live_strategy_id: 42, activation_path: 'fast_activation', sl_ticks: 4, instrument_floor_ticks: 5 });
+  });
+
+  test('logs missing or non-numeric proxy stops for assignment activation, while a valid floor is quiet', async () => {
+    for (const slTicks of [null, 'not-a-number']) {
+      const calls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({
+        sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: slTicks, floor: 5,
+      }), 43, 'assignment_activation'));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.[1]).toMatchObject({ activation_path: 'assignment_activation', sl_ticks: null });
+    }
+    expect(stopFloorProxyRisk(5, 5)).toBe(false);
+    const validCalls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({
+      sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: 5, floor: 5,
+    }), 43, 'assignment_activation'));
+    expect(validCalls).toHaveLength(0);
+  });
+
+  test('telemetry lookup failure logs an observability warning but does not reject activation', async () => {
+    const calls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery(null, true), 44, 'fast_activation'));
+    expect(calls).toEqual([['seat_enable_stop_floor_proxy_telemetry_unavailable', {
+      live_strategy_id: 44, activation_path: 'fast_activation',
+    }]]);
   });
 });
