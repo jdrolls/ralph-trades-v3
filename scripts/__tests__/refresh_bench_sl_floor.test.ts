@@ -80,14 +80,20 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     floor: number | null,
     promotion: { promoted: boolean; reason: string } = { promoted: true, reason: 'promoted' },
     dryRunBlockReason: string | null = null,
+    floorLookupFails = false,
+    queries: string[] = [],
   ): Parameters<typeof promoteVerifiedBenchRows>[0] {
     return (async (parts: TemplateStringsArray) => {
       const query = parts.join(' ');
+      queries.push(query);
       if (query.includes('session_slippage_records')) return [];
       if (query.includes('FROM live_strategies ls') && query.includes("ls.execution_status = 'execution_verified'")) {
         return [{ id: 700, winner_id: '11111111-1111-1111-1111-111111111111', instrument_id: 'RTY.v.0', strategy_type_id: 'orb', best_session: 'RTH' }];
       }
-      if (query.includes('LEFT JOIN instrument_sl_floor')) return [{ sl_ticks: slTicks, floor }];
+      if (query.includes('LEFT JOIN instrument_sl_floor')) {
+        if (floorLookupFails) throw new Error('instrument_sl_floor relation unavailable');
+        return [{ sl_ticks: slTicks, floor }];
+      }
       if (query.includes('promotion_cap_block_reason')) return [{ reason: dryRunBlockReason }];
       if (query.includes('promote_live_strategy')) return [{ id: 700, ...promotion }];
       throw new Error(`unexpected promotion query: ${query}`);
@@ -119,11 +125,21 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     slTicks: number | null,
     floor: number | null,
     instrumentActive = true,
+    floorLookupFails = false,
+    unrelatedQueryFails = false,
+    queries: string[] = [],
   ): Parameters<typeof tryEnrollOne>[0] {
     const sql = (async (parts: TemplateStringsArray) => {
       const query = parts.join(' ');
-      if (query.includes('LEFT JOIN instrument_sl_floor')) return [{ sl_ticks: slTicks, floor }];
-      if (query.includes('FROM archetype_catalog_targets')) return [{ current_lanes: null }];
+      queries.push(query);
+      if (query.includes('LEFT JOIN instrument_sl_floor')) {
+        if (floorLookupFails) throw new Error('instrument_sl_floor relation unavailable');
+        return [{ sl_ticks: slTicks, floor }];
+      }
+      if (query.includes('FROM archetype_catalog_targets')) {
+        if (unrelatedQueryFails) throw new Error('archetype catalog unavailable');
+        return [{ current_lanes: null }];
+      }
       if (query.includes('SELECT w.instrument_id') && query.includes('FROM winners w')) {
         return [{ instrument_id: 'RTY.v.0', strategy_type_id: 'orb', contract_size: 1, sl_ticks: slTicks }];
       }
@@ -199,6 +215,92 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     }
   });
 
+  test('tryEnrollOne continues after a rejected optional floor SELECT and returns JSON-safe lookup risk', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const queries: string[] = [];
+    try {
+      const result = await tryEnrollOne(
+        enrollmentSql(5, 10, true, true, false, queries),
+        opts,
+        enrollmentCandidate(),
+        'apex',
+        'eval',
+      );
+      const expected = {
+        firm: 'apex', phase: 'eval', winner_id: '11111111-1111-1111-1111-111111111111',
+        sim_account_id: 700, bench_row_id: 900, status: 'enrolled',
+        model_floor_risk: { reason: 'sl_floor_lookup_failed', sl_ticks: null, floor: null },
+      };
+      expect(result).toEqual(expected);
+      expect(JSON.parse(JSON.stringify(result))).toEqual(expected);
+      expect(queries.some((query) => query.includes('INSERT INTO forward_test_bench'))).toBe(true);
+      expect(queries.some((query) => query.includes('INSERT INTO live_strategies'))).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('model-floor lookup failed'));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('sl_floor_lookup_failed'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('tryEnrollOne still honors an unrelated readiness gate after a floor lookup failure', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const queries: string[] = [];
+    try {
+      const result = await tryEnrollOne(
+        enrollmentSql(5, 10, false, true, false, queries),
+        opts,
+        enrollmentCandidate(),
+        'apex',
+        'eval',
+      );
+      expect(result).toMatchObject({ status: 'skipped', reason: 'instrument_inactive' });
+      expect(queries.some((query) => query.includes('INSERT INTO forward_test_bench'))).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('sl_floor_lookup_failed'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('tryEnrollOne does not swallow an unrelated database failure after a successful floor lookup', async () => {
+    const queries: string[] = [];
+    await expect(tryEnrollOne(
+      enrollmentSql(5, 10, true, false, true, queries),
+      opts,
+      enrollmentCandidate(),
+      'apex',
+      'eval',
+    )).rejects.toThrow('archetype catalog unavailable');
+    expect(queries.some((query) => query.includes('FROM archetype_catalog_targets'))).toBe(true);
+    expect(queries.some((query) => query.includes('INSERT INTO forward_test_bench'))).toBe(false);
+  });
+
+  test('promotion continues after a rejected optional floor SELECT and records JSON-safe lookup risk', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const queries: string[] = [];
+    try {
+      const summary = freshSummary(opts);
+      await promoteVerifiedBenchRows(
+        promotionSql(5, 10, { promoted: true, reason: 'promoted' }, null, true, queries),
+        opts,
+        summary,
+      );
+      const expected = [{
+        live_strategy_id: 700,
+        winner_id: '11111111-1111-1111-1111-111111111111',
+        promoted: true,
+        reason: 'promoted; WARNING model_floor_risk=sl_floor_lookup_failed(sl_ticks=NULL floor=UNKNOWN)',
+        model_floor_risk: { reason: 'sl_floor_lookup_failed', sl_ticks: null, floor: null },
+      }];
+      expect(summary.promotions).toEqual(expected);
+      expect(JSON.parse(JSON.stringify(summary.promotions))).toEqual(expected);
+      expect(queries.some((query) => query.includes('promote_live_strategy'))).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('model-floor lookup failed'));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('sl_floor_lookup_failed'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test.each([
     ['sub-floor', 5, 10, 'sub_sl_floor'],
     ['unknown floor', 5, null, 'sl_floor_unknown'],
@@ -213,6 +315,7 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
         winner_id: '11111111-1111-1111-1111-111111111111',
         promoted: true,
         reason: `promoted; WARNING model_floor_risk=${risk}(sl_ticks=${slTicks} floor=${floor ?? 'UNKNOWN'})`,
+        model_floor_risk: { reason: risk, sl_ticks: slTicks, floor },
       }]);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(
         'WARNING model-floor risk (candidate evaluation before dry-run/guarded promotion decision)',
@@ -238,6 +341,7 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
         winner_id: '11111111-1111-1111-1111-111111111111',
         promoted: false,
         reason: 'skipped: promotion cap; WARNING model_floor_risk=sub_sl_floor(sl_ticks=5 floor=10)',
+        model_floor_risk: { reason: 'sub_sl_floor', sl_ticks: 5, floor: 10 },
       }]);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(
         'candidate evaluation before dry-run/guarded promotion decision',
@@ -265,6 +369,7 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
         winner_id: '11111111-1111-1111-1111-111111111111',
         promoted: false,
         reason: 'dry-run: would skip — promotion cap; WARNING model_floor_risk=sub_sl_floor(sl_ticks=5 floor=10)',
+        model_floor_risk: { reason: 'sub_sl_floor', sl_ticks: 5, floor: 10 },
       }]);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(
         'candidate evaluation before dry-run/guarded promotion decision',
@@ -272,6 +377,21 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     } finally {
       warn.mockRestore();
     }
+  });
+
+  test('private verification-cohort and re-enroll callers stay wired to the centralized ordinary-client lookup', () => {
+    // These command handlers are intentionally private and write-capable, so this is a
+    // source-wiring assertion rather than invoking CLI/database behavior. checkSlFloor's
+    // own contract documents that all four callers use the ordinary client before writes;
+    // this proves these two non-exported paths retain that arrangement.
+    const cohortBody = src.slice(src.indexOf('async function runEnrollVerificationCohort'), src.indexOf('async function resolveVerificationCohortFirm'));
+    const reEnrollBody = src.slice(src.indexOf('async function reEnrollOne'), src.indexOf('async function isInstrumentActive'));
+    expect(cohortBody).toContain('checkSlFloor(sql, winnerId)');
+    expect(reEnrollBody).toContain('checkSlFloor(sql, winnerId)');
+    const checkBody = src.slice(src.indexOf('async function checkSlFloor'), src.indexOf('async function firmInstrumentBlockReason'));
+    expect(checkBody).toContain('ordinary client before their own transactional');
+    expect(checkBody).toContain('writes (tryEnrollOne starts its transaction later)');
+    expect(checkBody).toContain("reason: 'sl_floor_lookup_failed'");
   });
 
   test('promote uses the normal guarded promotion function after its fresh floor read', () => {

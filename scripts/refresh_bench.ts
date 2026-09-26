@@ -430,7 +430,10 @@ export interface ReservedSliceSummary {
 export type ModelFloorRiskReason =
   | 'sl_floor_unknown'
   | 'sl_ticks_unknown'
-  | 'sub_sl_floor';
+  | 'sub_sl_floor'
+  // #2022 — the optional instrument_sl_floor telemetry query itself failed. This is
+  // distinct from a successful lookup whose value is unknown, and is never a veto.
+  | 'sl_floor_lookup_failed';
 
 /**
  * Non-blocking broker stop-through-market rejection-risk evidence captured from
@@ -493,6 +496,8 @@ interface PromotionDelta {
   winner_id: string;
   promoted: boolean;
   reason: string;
+  /** Non-blocking model-floor telemetry risk; null fields are JSON-safe unknowns. */
+  model_floor_risk?: ModelFloorRiskDiagnostic;
 }
 
 interface RefreshSummary {
@@ -4078,15 +4083,29 @@ async function checkSlFloor(
   sql: Sql,
   winnerId: string,
 ): Promise<SlFloorCheck> {
-  const rows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
-    SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
-                 THEN (w.parameters->>'sl_ticks')::numeric
-                 ELSE NULL END)        AS sl_ticks,
-           f.min_sl_ticks              AS floor
-      FROM winners w
-      LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
-     WHERE w.id = ${winnerId}
-  `;
+  // This optional telemetry lookup is deliberately the ONLY operation caught here.
+  // All four callers invoke it with the ordinary client before their own transactional
+  // writes (tryEnrollOne starts its transaction later), so a failed SELECT cannot leave
+  // a caller-owned transaction aborted. Do not pass a transaction-bound tag here: in
+  // PostgreSQL its failed statement would abort that transaction even when caught.
+  let rows: Array<{ sl_ticks: number | null; floor: number | null }>;
+  try {
+    rows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
+      SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                   THEN (w.parameters->>'sl_ticks')::numeric
+                   ELSE NULL END)        AS sl_ticks,
+             f.min_sl_ticks              AS floor
+        FROM winners w
+        LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
+       WHERE w.id = ${winnerId}
+    `;
+  } catch {
+    // Bounded, credential-safe visibility: error text can contain connection/query
+    // details, so retain neither it nor the candidate id. Callers add their normal
+    // candidate/promotion context and continue through unrelated readiness gates.
+    console.warn('[#2022] WARNING model-floor lookup failed; treating model-floor telemetry as unknown and nonblocking.');
+    return { ok: false, reason: 'sl_floor_lookup_failed', slTicks: null, floor: null };
+  }
   const row = rows[0];
   // External numeric values are normalized before they enter a JSON summary: NaN
   // and non-finite values become the explicit unknown `null` diagnostic.
@@ -6078,15 +6097,15 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
       // activate an otherwise authorized strategy. Keep the measured values in both
       // the warning and PromotionDelta reason, then proceed through the normal guarded
       // promotion path (all non-model readiness gates remain intact).
-      const fl = await checkSlFloor(sql, row.winner_id);
-      const floorRiskNote = !fl.ok
-        ? `; WARNING model_floor_risk=${fl.reason ?? 'unknown'}(sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'})`
-        : '';
-      if (!fl.ok) {
+      const modelFloorRisk = modelFloorRiskDiagnostic(await checkSlFloor(sql, row.winner_id));
+      const floorRiskNote = modelFloorRisk === undefined
+        ? ''
+        : `; WARNING model_floor_risk=${modelFloorRisk.reason}(sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'})`;
+      if (modelFloorRisk !== undefined) {
         console.warn(
           `[promote] WARNING model-floor risk (candidate evaluation before dry-run/guarded promotion decision) ` +
             `live_strategy_id=${row.id} winner_id=${row.winner_id} on ${row.instrument_id}: ` +
-            `${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+            `${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
             `Broker stop-through-market rejection risk remains observable and nonblocking; dry-run or promote_live_strategy may still decline this candidate.`,
         );
       }
@@ -6139,6 +6158,7 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           reason: capReason
             ? `dry-run: would skip — ${capReason}${floorRiskNote}${heldNote}`
             : `dry-run${floorRiskNote}${heldNote}`,
+          ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
         });
         continue;
       }
@@ -6155,6 +6175,7 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           winner_id: row.winner_id,
           promoted: promotedRow.promoted,
           reason: `${promotedRow.reason}${floorRiskNote}${heldNote}`,
+          ...(modelFloorRisk === undefined ? {} : { model_floor_risk: modelFloorRisk }),
         });
       }
     } catch (e) {
