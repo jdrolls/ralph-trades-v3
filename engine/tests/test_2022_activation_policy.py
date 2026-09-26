@@ -409,7 +409,12 @@ def _signal_loop_strategy(
 
 
 async def _run_one_signal_loop_tick(
-    strategy, snapshot, *, apex_entry_state=None, risk=None
+    strategy,
+    snapshot,
+    *,
+    apex_entry_state=None,
+    apex_entry_exception: Exception | None = None,
+    risk=None,
 ):
     """Exercise the real signal-loop risk call and collected dispatch seam."""
     executor = StrategyExecutor.__new__(StrategyExecutor)
@@ -454,7 +459,9 @@ async def _run_one_signal_loop_tick(
     executor._timing_start = Mock()
     executor._timing_finish = Mock()
     executor._read_latest_account_snapshot = Mock(return_value=snapshot)
-    if apex_entry_state is not None:
+    if apex_entry_exception is not None:
+        executor._intraday_apex_entry_state = Mock(side_effect=apex_entry_exception)
+    elif apex_entry_state is not None:
         executor._intraday_apex_entry_state = Mock(return_value=apex_entry_state)
     executor.generate_signal = AsyncMock(return_value={"action": "Buy"})
     executor.concurrent_dispatch = False
@@ -520,41 +527,26 @@ def test_signal_loop_preserves_unavailable_snapshot_telemetry_without_veto(
 
 
 @pytest.mark.parametrize(
-    (
-        "apex_entry_state",
-        "expected_balance",
-        "expected_hwm",
-        "expected_stale",
-        "expected_reason",
-    ),
+    ("apex_entry_state", "expected_reason"),
     [
-        (((50_250.0, 50_500.0), None), 50_250.0, 50_500.0, False, None),
+        (((50_250.0, 50_500.0), None), None),
         (
             ((47_999.0, 50_000.0), "intraday_apex_floor_breached"),
-            47_999.0,
-            50_000.0,
-            False,
             "intraday_apex_floor_breached",
         ),
         (
             (None, "intraday_apex_equity_unavailable"),
-            49_500.0,
-            50_000.0,
-            True,
             "intraday_apex_equity_unavailable",
         ),
     ],
     ids=[
-        "fresh-observed-equity",
-        "measured-floor-breach-uses-fresh-equity",
-        "unavailable-retains-stored-values",
+        "healthy-measured-equity-retains-stored-risk-inputs",
+        "measured-floor-breach-retains-stored-risk-inputs",
+        "unavailable-retains-stored-risk-inputs",
     ],
 )
-def test_signal_loop_apex_telemetry_enriches_or_marks_observation_without_veto(
+def test_signal_loop_apex_telemetry_preserves_authoritative_risk_inputs_without_veto(
     apex_entry_state,
-    expected_balance,
-    expected_hwm,
-    expected_stale,
     expected_reason,
     caplog: pytest.LogCaptureFixture,
 ):
@@ -569,13 +561,68 @@ def test_signal_loop_apex_telemetry_enriches_or_marks_observation_without_veto(
     )
 
     observed = calls[0]
-    assert observed["current_balance"] == expected_balance
-    assert observed["high_water_mark"] == expected_hwm
-    assert observed["real_balance_stale"] is expected_stale
+    # Measured Apex equity, including a floor breach, is diagnostic-only. The
+    # real RiskManager receives the persisted cash state and its actual staleness.
+    assert observed["current_balance"] == 49_500.0
+    assert observed["high_water_mark"] == 50_000.0
+    assert observed["real_balance_stale"] is True
     assert observed["snapshot_stale"] is True
     assert len(fake_broker_orders) == 1
     if expected_reason:
         assert expected_reason in caplog.text
+    if apex_entry_state[0] is not None and expected_reason:
+        assert "source=signal" in caplog.text
+        assert "diagnostic-only; stored risk inputs retained" in caplog.text
+        assert "used for observation" not in caplog.text
+
+
+def test_signal_loop_telemetry_read_exception_is_diagnostic_only_and_allows_trade(
+    caplog: pytest.LogCaptureFixture,
+):
+    strategy = _signal_loop_strategy()
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+
+    calls, fake_broker_orders, _executor = asyncio.run(
+        _run_one_signal_loop_tick(
+            strategy,
+            None,
+            apex_entry_exception=RuntimeError("telemetry read failed"),
+        )
+    )
+
+    assert calls[0]["current_balance"] == 49_500.0
+    assert calls[0]["high_water_mark"] == 50_000.0
+    assert calls[0]["real_balance_stale"] is True
+    assert "source=signal" in caplog.text
+    assert "diagnostic-only; stored risk inputs retained" in caplog.text
+    assert len(fake_broker_orders) == 1
+
+
+def test_measured_apex_breach_keeps_genuinely_stale_cash_risk_inputs_nonblocking(
+    caplog: pytest.LogCaptureFixture,
+):
+    strategy = _signal_loop_strategy(daily_loss_limit=0.0)
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+
+    calls, fake_broker_orders, _executor = asyncio.run(
+        _run_one_signal_loop_tick(
+            strategy,
+            None,
+            apex_entry_state=(
+                (47_999.0, 50_000.0),
+                "intraday_apex_floor_breached",
+            ),
+            risk=RiskManager(),
+        )
+    )
+
+    assert calls == []
+    assert "real_account_stale_balance_no_intraday_floor" in caplog.text
+    assert len(fake_broker_orders) == 1
 
 
 @pytest.mark.parametrize(
@@ -702,6 +749,69 @@ def test_open_position_apex_diagnostics_throttle_rearm_and_log_reason_transition
     assert "reason=intraday_apex_equity_unavailable" in diagnostics[1]
     assert "reason=intraday_apex_floor_breached" in diagnostics[2]
     assert all("source=open_position" in message for message in diagnostics)
+
+
+def test_open_position_reporter_error_does_not_suppress_entry_state_failure(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Observer failures and entry-state failures keep separate cooldown channels."""
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = _signal_loop_strategy(daily_loss_limit=0.0)
+    strategy.current_position = 1
+    strategy.real_firm = "apex"
+    strategy.real_account_status = "eval"
+    strategy.real_apex_trail_type = "intraday"
+    executor.strategies = [strategy]
+    executor.trader = SimpleNamespace(flatten_position=AsyncMock())
+    executor.execute_signal = AsyncMock()
+    reports = 0
+
+    def one_off_report(observed_strategy, observed_now, *, source):
+        nonlocal reports
+        reports += 1
+        if reports == 1:
+            raise RuntimeError("reporter failure")
+        return StrategyExecutor._report_intraday_apex_telemetry(
+            executor, observed_strategy, observed_now, source=source
+        )
+
+    executor._report_intraday_apex_telemetry = one_off_report
+    executor._read_intraday_apex_equity = Mock(
+        side_effect=RuntimeError("entry failure")
+    )
+    now = datetime.utcnow()
+
+    with (
+        patch("src.live.executor._time_mod.monotonic", return_value=100.0),
+        patch(
+            "src.config.get_settings",
+            return_value=SimpleNamespace(
+                ralph_firm_floor_snapshot_max_age_seconds=30.0,
+            ),
+        ),
+    ):
+        executor._observe_open_intraday_apex_positions(now)
+        executor._observe_open_intraday_apex_positions(now)
+
+    messages = [record.getMessage() for record in caplog.records]
+    observer_failures = sum(
+        "intraday_apex_open_position_telemetry_failed" in message
+        for message in messages
+    )
+    entry_state_failures = sum(
+        message.startswith("intraday_apex_equity_unavailable:")
+        for message in messages
+    )
+    assert observer_failures == 1
+    assert entry_state_failures == 1
+    assert sum(
+        "intraday_apex_telemetry_diagnostic" in message
+        and "source=open_position" in message
+        and "reason=intraday_apex_equity_unavailable" in message
+        for message in messages
+    ) == 1
+    executor.trader.flatten_position.assert_not_awaited()
+    executor.execute_signal.assert_not_awaited()
 
 
 def test_apex_entry_state_throttles_critical_and_error_diagnostics_then_rearms(

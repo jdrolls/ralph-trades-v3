@@ -2484,7 +2484,7 @@ class StrategyExecutor:
         # #2022: Apex intraday telemetry is sampled on every open-position tick.
         # Keep its diagnostic output bounded per active strategy/reason/channel;
         # a healthy sample clears the active reason so the next incident is loud.
-        self._intraday_apex_diagnostic_active: dict[int, str] = {}
+        self._intraday_apex_diagnostic_active: dict[tuple[int, str], str] = {}
         self._intraday_apex_diagnostic_last_logged: dict[tuple[int, str, str], float] = {}
         self._intraday_apex_read_failure_last_logged: dict[str, float] = {}
 
@@ -3725,7 +3725,9 @@ class StrategyExecutor:
                 )
             except Exception as exc:  # noqa: BLE001 — diagnostics must fail open
                 if self._should_log_intraday_apex_diagnostic(
-                    strategy.id, "intraday_apex_equity_unavailable", "entry_state"
+                    strategy.id,
+                    "intraday_apex_equity_unavailable",
+                    "open_position_observer_error",
                 ):
                     log.error(
                         "intraday_apex_open_position_telemetry_failed: strategy_id=%d "
@@ -18253,27 +18255,50 @@ class StrategyExecutor:
                     _entry_real_hwm = strategy.real_hwm
 
                     # Apex intraday evaluation telemetry includes the live equity
-                    # peak. Fresh observed values enrich the diagnostic inputs. An
-                    # open position reuses the sample taken above so it remains one
-                    # DB read per tick; flat seats take their normal entry sample.
-                    # An unavailable equity snapshot is NOT evidence that the stored
-                    # cash balance is stale, so preserve _real_balance_stale exactly
-                    # as _compute_real_balance_stale established it.
+                    # peak. An open position reuses the sample taken above so it
+                    # remains one DB read per tick; flat seats take their normal
+                    # entry sample. These values are diagnostics only: RiskManager
+                    # must receive the stored authoritative cash balance, HWM, and
+                    # freshness state regardless of whether the sample is healthy,
+                    # breached, or unavailable.
                     if _is_apex_intraday_eval(strategy):
                         _used_open_position_observation = (
                             strategy.id in _open_intraday_apex_observations
                         )
-                        if _used_open_position_observation:
-                            _entry_equity, _intraday_reason = (
-                                _open_intraday_apex_observations[strategy.id]
-                            )
-                        else:
-                            _entry_equity, _intraday_reason = self._intraday_apex_entry_state(
-                                strategy, datetime.utcnow()
-                            )
+                        try:
+                            if _used_open_position_observation:
+                                _entry_equity, _intraday_reason = (
+                                    _open_intraday_apex_observations[strategy.id]
+                                )
+                            else:
+                                _entry_equity, _intraday_reason = (
+                                    self._intraday_apex_entry_state(
+                                        strategy, datetime.utcnow()
+                                    )
+                                )
+                        except Exception as _intraday_exc:  # noqa: BLE001
+                            # Apex telemetry must not block configured entry.
+                            _entry_equity = None
+                            _intraday_reason = "intraday_apex_equity_unavailable"
+                            if (
+                                not _used_open_position_observation
+                                and self._should_log_intraday_apex_diagnostic(
+                                    strategy.id,
+                                    _intraday_reason,
+                                    "telemetry_report",
+                                )
+                            ):
+                                log.warning(
+                                    "intraday_apex_telemetry_diagnostic: strategy_id=%d "
+                                    "account=%s source=signal reason=%s — telemetry read "
+                                    "failed (%s); diagnostic-only; stored risk inputs retained; "
+                                    "configured execution continues",
+                                    strategy.id,
+                                    strategy.real_account_name,
+                                    _intraday_reason,
+                                    type(_intraday_exc).__name__,
+                                )
                         if _entry_equity is not None:
-                            _entry_real_balance, _entry_real_hwm = _entry_equity
-                            _real_balance_stale = False
                             if (
                                 _intraday_reason
                                 and not _used_open_position_observation
@@ -18283,9 +18308,14 @@ class StrategyExecutor:
                             ):
                                 log.warning(
                                     "intraday_apex_telemetry_diagnostic: strategy_id=%d "
-                                    "account=%s source=signal reason=%s — measured equity/hwm "
-                                    "used for observation; configured execution continues",
-                                    strategy.id, strategy.real_account_name, _intraday_reason,
+                                    "account=%s source=signal reason=%s measured_equity=%.2f "
+                                    "measured_peak=%.2f — diagnostic-only; stored risk inputs "
+                                    "retained; configured execution continues",
+                                    strategy.id,
+                                    strategy.real_account_name,
+                                    _intraday_reason,
+                                    _entry_equity[0],
+                                    _entry_equity[1],
                                 )
                         elif (
                             not _used_open_position_observation
