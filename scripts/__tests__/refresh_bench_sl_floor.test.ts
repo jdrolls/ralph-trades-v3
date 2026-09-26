@@ -1,37 +1,36 @@
 /**
  * refresh_bench_sl_floor.test.ts — Issue #653 (Component 1): per-instrument minimum
- * stop-loss floor deploy gate.
+ * stop-loss floor risk diagnostics.
  *
- * Pure unit tests (no postgres fixture) for the fail-closed sl-floor decision seam plus
- * grep-proofs that the guard is wired into BOTH authoritative deploy paths:
- *   * slFloorVerdict — the pure predicate: ok ONLY when sl_ticks >= floor and both finite;
- *     fail-CLOSED on unknown floor, non-number sl_ticks, and sub-floor.
- *   * Wiring: checkSlFloor is called in tryEnrollOne (enroll choke point) AND
- *     promoteVerifiedBenchRows (promote), and --allow-sub-floor is parsed.
+ * Pure unit tests (no postgres fixture) for the model-floor risk decision seam plus
+ * deterministic promotion-stub proof that the risk is diagnostic, not a veto:
+ *   * slFloorVerdict — `ok:false` identifies unknown/sl-unknown/sub-floor broker risk.
+ *   * Wiring: every enrollment path retains a fresh check; promote proceeds through
+ *     promote_live_strategy for both sub-floor and unknown-floor evidence.
  *   * Floor math contract: the migration computes GREATEST(4, ceil(2*(pess+1))).
  *
  *   bun test scripts/__tests__/refresh_bench_sl_floor.test.ts
  */
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { slFloorVerdict } from '../refresh_bench.ts';
+import { freshSummary, promoteVerifiedBenchRows, slFloorVerdict } from '../refresh_bench.ts';
 
-describe('slFloorVerdict — fail-closed sl-floor predicate', () => {
+describe('slFloorVerdict — conservative model-floor risk predicate', () => {
   test('in-floor (sl >= floor) passes', () => {
     expect(slFloorVerdict(6, 6)).toEqual({ ok: true });
     expect(slFloorVerdict(10, 8)).toEqual({ ok: true });
   });
 
-  test('sub-floor (sl < floor) blocks with sub_sl_floor', () => {
+  test('sub-floor (sl < floor) reports sub_sl_floor risk', () => {
     // RTY 5-tick vs floor 10, YM 5-tick vs floor 8 — the named #653 offenders.
     expect(slFloorVerdict(5, 10)).toEqual({ ok: false, reason: 'sub_sl_floor' });
     expect(slFloorVerdict(5, 8)).toEqual({ ok: false, reason: 'sub_sl_floor' });
     expect(slFloorVerdict(0, 4)).toEqual({ ok: false, reason: 'sub_sl_floor' });
   });
 
-  test('boundary: sl == floor passes, sl == floor-1 blocks (off-by-one witness)', () => {
+  test('boundary: sl == floor passes, sl == floor-1 reports risk (off-by-one witness)', () => {
     expect(slFloorVerdict(10, 10)).toEqual({ ok: true });
     expect(slFloorVerdict(9, 10)).toEqual({ ok: false, reason: 'sub_sl_floor' });
   });
@@ -48,12 +47,12 @@ describe('slFloorVerdict — fail-closed sl-floor predicate', () => {
     expect(slFloorVerdict(11, 10)).toEqual({ ok: true });
   });
 
-  test('unknown floor fails CLOSED (not allowed)', () => {
+  test('unknown floor reports sl_floor_unknown risk', () => {
     expect(slFloorVerdict(20, null)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
     expect(slFloorVerdict(20, NaN)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
   });
 
-  test('non-number sl_ticks fails CLOSED (floor known but sl unknown)', () => {
+  test('non-number sl_ticks reports sl_ticks_unknown risk (floor known)', () => {
     expect(slFloorVerdict(null, 10)).toEqual({ ok: false, reason: 'sl_ticks_unknown' });
     expect(slFloorVerdict(NaN, 10)).toEqual({ ok: false, reason: 'sl_ticks_unknown' });
   });
@@ -63,63 +62,78 @@ describe('slFloorVerdict — fail-closed sl-floor predicate', () => {
   });
 });
 
-describe('wiring — the floor guard is enforced on both deploy paths', () => {
+describe('wiring — model-floor evidence is diagnostic, not an activation veto', () => {
   const src = readFileSync(join(import.meta.dir, '..', 'refresh_bench.ts'), 'utf8');
+  type Opts = Parameters<typeof freshSummary>[0];
+  const opts = {
+    command: 'promote', firm: null, dryRun: false, wipeBench: false, json: false,
+  } as unknown as Opts;
 
-  test('tryEnrollOne (enroll choke point) calls checkSlFloor', () => {
-    const idx = src.indexOf('async function tryEnrollOne');
-    expect(idx).toBeGreaterThan(-1);
-    const body = src.slice(idx, idx + 4000);
-    expect(body).toContain('checkSlFloor(sql, cand.winner_id)');
-  });
+  function promotionSql(slTicks: number | null, floor: number | null): Parameters<typeof promoteVerifiedBenchRows>[0] {
+    return (async (parts: TemplateStringsArray) => {
+      const query = parts.join(' ');
+      if (query.includes('session_slippage_records')) return [];
+      if (query.includes('FROM live_strategies ls') && query.includes("ls.execution_status = 'execution_verified'")) {
+        return [{ id: 700, winner_id: '11111111-1111-1111-1111-111111111111', instrument_id: 'RTY.v.0', strategy_type_id: 'orb', best_session: 'RTH' }];
+      }
+      if (query.includes('LEFT JOIN instrument_sl_floor')) return [{ sl_ticks: slTicks, floor }];
+      if (query.includes('promote_live_strategy')) return [{ id: 700, promoted: true, reason: 'promoted' }];
+      throw new Error(`unexpected promotion query: ${query}`);
+    }) as unknown as Parameters<typeof promoteVerifiedBenchRows>[0];
+  }
 
-  test('promoteVerifiedBenchRows withholds sub-floor rows', () => {
-    const idx = src.indexOf('export async function promoteVerifiedBenchRows');
-    expect(idx).toBeGreaterThan(-1);
-    const body = src.slice(idx, idx + 6000);
-    expect(body).toContain('checkSlFloor(sql, row.winner_id)');
-    expect(body).toContain('WITHHELD sub-floor');
-  });
+  test('tryEnrollOne and manual enrollment paths retain fresh model-floor reads without floor vetoes', () => {
+    const enroll = src.slice(src.indexOf('async function tryEnrollOne'), src.indexOf('// Issue #630 — AUTHORITATIVE vintage gate'));
+    expect(enroll).toContain('checkSlFloor(sql, cand.winner_id)');
+    expect(enroll).toContain('WARNING model-floor risk');
+    expect(enroll).not.toContain("reason: fl.reason");
 
-  test('enroll-verification-cohort and re-enroll (the manual enroll paths) are also gated', () => {
     const cohort = src.slice(src.indexOf('async function runEnrollVerificationCohort'));
-    expect(cohort.slice(0, 6000)).toContain('checkSlFloor(sql, winnerId)');
+    expect(cohort.slice(0, 7000)).toContain('checkSlFloor(sql, winnerId)');
     const reEnroll = src.slice(src.indexOf('async function reEnrollOne'));
-    expect(reEnroll.slice(0, 2500)).toContain('checkSlFloor(sql, winnerId)');
-    // reEnrollOne receives the override flag.
-    expect(src).toContain('opts.allowRollTest, opts.allowSubFloor)');
+    expect(reEnroll.slice(0, 3000)).toContain('checkSlFloor(sql, winnerId)');
   });
 
-  test('promote withhold is UNCONDITIONAL (no --allow-sub-floor override on the live path)', () => {
+  test.each([
+    ['sub-floor', 5, 10, 'sub_sl_floor'],
+    ['unknown floor', 5, null, 'sl_floor_unknown'],
+  ])('promotion proceeds for %s while retaining measured risk in warning and summary', async (_case, slTicks, floor, risk) => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const summary = freshSummary(opts);
+      await promoteVerifiedBenchRows(promotionSql(slTicks, floor), opts, summary);
+
+      expect(summary.promotions).toEqual([{
+        live_strategy_id: 700,
+        winner_id: '11111111-1111-1111-1111-111111111111',
+        promoted: true,
+        reason: `promoted; WARNING model_floor_risk=${risk}(sl_ticks=${slTicks} floor=${floor ?? 'UNKNOWN'})`,
+      }]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`WARNING model-floor risk live_strategy_id=700`));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`sl_ticks=${slTicks} floor=${floor ?? 'UNKNOWN'}`));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('promote uses the normal guarded promotion function after its fresh floor read', () => {
     const idx = src.indexOf('export async function promoteVerifiedBenchRows');
-    const body = src.slice(idx, idx + 6000);
-    // The promote withhold must NOT branch on allowSubFloor (sub-floor live is never casual).
-    const withheldBlock = body.slice(body.indexOf('checkSlFloor(sql, row.winner_id)'), body.indexOf('#599/#635 deploy-gate'));
-    expect(withheldBlock).not.toContain('opts.allowSubFloor');
+    const body = src.slice(idx, idx + 6500);
+    expect(body).toContain('checkSlFloor(sql, row.winner_id)');
+    expect(body).toContain('WARNING model-floor risk');
+    expect(body).toContain('promote_live_strategy');
+    expect(body).not.toContain('WITHHELD sub-floor');
   });
 
-  test('--allow-sub-floor override flag is parsed and defaults false', () => {
+  test('--allow-sub-floor remains a deprecated compatibility flag, not a live-path override', () => {
     expect(src).toContain("case '--allow-sub-floor':");
     expect(src).toContain('opts.allowSubFloor = true;');
-    expect(src).toContain('allowSubFloor: false,');
+    expect(src).toContain('Deprecated compatibility flag');
   });
 
   test('checkSlFloor reads the instrument_sl_floor view via a fresh winner read', () => {
     expect(src).toContain('instrument_sl_floor');
     expect(src).toContain("jsonb_typeof(w.parameters->'sl_ticks') = 'number'");
-  });
-
-  test('API enable route (live.ts) enforces the same fail-closed floor before INSERT', () => {
-    const api = readFileSync(join(import.meta.dir, '..', '..', 'api', 'src', 'routes', 'live.ts'), 'utf8');
-    const enableIdx = api.indexOf("/api/live/strategies/:winnerId/enable");
-    const body = api.slice(enableIdx, enableIdx + 8000);
-    expect(body).toContain('instrument_sl_floor');
-    expect(body).toContain('422');
-    // the floor check must sit BEFORE the INSERT INTO live_strategies
-    const floorAt = body.indexOf('instrument_sl_floor');
-    const insertAt = body.indexOf('INSERT INTO live_strategies');
-    expect(insertAt).toBeGreaterThan(-1);
-    expect(floorAt).toBeLessThan(insertAt);
   });
 });
 
@@ -132,7 +146,7 @@ describe('floor math contract — migration computes GREATEST(4, ceil(2*(pess+1)
     expect(mig).toContain('CREATE OR REPLACE VIEW instrument_sl_floor');
     expect(mig).toContain('GREATEST(');
     expect(mig).toContain('CEIL(2.0 * (i.slippage_pessimistic_ticks + 1))::int');
-    // fail-closed: NULL-pess instruments are excluded so consumers block on missing floor.
+    // NULL-pess instruments remain excluded; consumers report an unknown-floor risk.
     expect(mig).toContain('WHERE i.slippage_pessimistic_ticks IS NOT NULL');
   });
 });

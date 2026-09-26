@@ -120,10 +120,9 @@ interface CliOptions {
   wipeBench: boolean;
   // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
   autoBumpEvict: boolean;
-  // Issue #653 — per-instrument minimum stop-loss floor gate. When false (default), any
-  // enroll/promote of a winner whose sl_ticks is below its instrument floor (or whose
-  // floor is unknown) is REJECTED fail-closed. --allow-sub-floor is the explicit operator
-  // override (logs loudly) for a deliberate sub-floor deploy.
+  // Issue #653 — retained CLI compatibility only. instrument_sl_floor is a broker-rejection
+  // risk signal, not an activation veto for an otherwise authorized strategy; all paths log
+  // the measured risk and proceed through their normal readiness gates.
   allowSubFloor: boolean;
   // Verification cohort pinning — deliberately clustered seats that picker/auto-bump must ignore.
   verificationCohortWinners: string[];
@@ -993,10 +992,9 @@ Options:
   --confirm                    Required for first-run initial bench seeding
   --first-run                  Initial bench seeding mode (pairs with --confirm)
   --allow-roll-test            Permit enrollment of a winner with contract roll in next 14d (ISC-46 override)
-  --allow-sub-floor            Issue #653 — permit enroll/promote of a winner whose sl_ticks is below its
-                               per-instrument stop-loss floor (instrument_sl_floor). Default is fail-closed:
-                               sub-floor (or unknown-floor) winners are withheld (stop-through-market reject
-                               risk). DANGEROUS — only for a deliberate operator override; logs loudly.
+  --allow-sub-floor            Deprecated compatibility flag. instrument_sl_floor is always logged as a
+                               stop-through-market rejection-risk diagnostic; it does not veto an otherwise
+                               authorized enrollment or promotion.
   --force                      Permit per-firm bench size > 4 (ISC-37 override; logs loudly)
   --re-enroll <winner_id>      Re-enroll a previously-retired winner manually (ISC-50)
   --max-bench-per-firm <N>     Override config (rare; logs warning)
@@ -3942,23 +3940,19 @@ async function enrollFirm(
 }
 
 /**
- * Issue #653 — per-instrument minimum stop-loss floor check (fail-closed).
+ * Issue #653 — per-instrument stop-loss floor risk read.
  *
  * Does a FRESH DB read of the winner's sl_ticks and its instrument's floor from the
  * `instrument_sl_floor` view (computed from instruments.slippage_pessimistic_ticks) — it
- * does NOT trust any field carried on the candidate, mirroring the #630 vintage gate's
- * bypass-proof posture. Fail-CLOSED on EVERY uncertainty:
- *   - floor unknown (instrument missing from the view / pess NULL)  -> 'sl_floor_unknown'
- *   - sl_ticks not a JSON number on the winner                      -> 'sl_ticks_unknown'
- *   - sl_ticks < floor                                              -> 'sub_sl_floor'
- * A too-tight stop on a fast instrument is rejected at the broker as stop-through-market
- * (#653/#574); blocking the deploy is the safe default. `ok:true` ONLY when sl_ticks is a
- * number AND a floor exists AND sl_ticks >= floor.
+ * does NOT trust any candidate-carried field. The verdict is deliberately conservative:
+ * an unknown floor, unknown sl_ticks, or sub-floor stop is observable broker
+ * stop-through-market rejection risk. It is a diagnostic, not an enrollment or promotion
+ * veto: configured stops/quantity/session and every other readiness gate remain authoritative.
  */
 /**
- * Pure sl-floor decision seam (exported for unit testing; mirrors tryEnrollSessionReason).
- * Fail-CLOSED on every uncertainty — a non-number sl_ticks or an unknown floor blocks just
- * like a true sub-floor value. `ok:true` ONLY when both are finite numbers and slTicks >= floor.
+ * Pure sl-floor risk decision seam (exported for unit testing). `ok:true` means no measured
+ * model-floor risk; `ok:false` identifies the risk that callers must log explicitly before
+ * continuing their normal authorized-strategy path.
  */
 export function slFloorVerdict(
   slTicks: number | null,
@@ -4273,22 +4267,17 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
   }
 
-  // Issue #653 — per-instrument minimum stop-loss floor (fail-closed deploy gate).
-  // tryEnrollOne is the AUTHORITATIVE choke point every AUTOMATED new-enrollment path
-  // routes through, so the floor check lives HERE (bypass-proof, fresh DB read). A
-  // sub-floor / unknown-floor winner would place a stop the broker rejects as
-  // stop-through-market (#653/#574) — withhold unless the operator passes
-  // --allow-sub-floor (logged loudly).
+  // Issue #653 — fresh model-floor read. This is intentionally diagnostic rather
+  // than a veto: an otherwise authorized configured strategy must continue to the
+  // normal enrollment gates, while the broker stop-through-market rejection risk is
+  // explicit for operators and downstream summaries.
   {
     const fl = await checkSlFloor(sql, cand.winner_id);
     if (!fl.ok) {
-      if (!opts.allowSubFloor) {
-        return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
-      }
       console.warn(
-        `⚠️  [#653] --allow-sub-floor OVERRIDE: enrolling winner ${cand.winner_id} on ${cand.instrument_id} ` +
-        `despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-        `Stop-through-market reject risk accepted by operator.`,
+        `⚠️  [#653] WARNING model-floor risk: enrolling authorized winner=${cand.winner_id} on ${cand.instrument_id} ` +
+        `with ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+        `Broker stop-through-market rejection risk remains observable; configured stop/quantity/session and other readiness gates still apply.`,
       );
     }
   }
@@ -4517,19 +4506,16 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         process.stdout.write(`verification-cohort skip winner=${winnerId} reason=blown_within_30d\n`);
         continue;
       }
-      // Issue #653 — per-instrument stop-loss floor (fail-closed). This manual cohort
-      // path INSERTs a bench seat without routing through tryEnrollOne, so the floor
-      // check is enforced here too. Overridable via --allow-sub-floor (bench/sim only).
+      // Issue #653 — fresh floor evidence is a broker-rejection-risk diagnostic,
+      // not a refusal to activate this explicitly authorized cohort strategy.
       {
         const fl = await checkSlFloor(sql, winnerId);
         if (!fl.ok) {
-          if (!opts.allowSubFloor) {
-            const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
-            summary.enrollments.push(res);
-            process.stdout.write(`verification-cohort skip winner=${winnerId} reason=${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'})\n`);
-            continue;
-          }
-          console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: verification-cohort enrolling winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
+          console.warn(
+            `⚠️  [#653] WARNING model-floor risk: verification-cohort enrolling authorized winner=${winnerId} ` +
+            `with ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+            `Broker stop-through-market rejection risk remains observable.`,
+          );
         }
       }
 
@@ -5191,7 +5177,7 @@ export function planDepthStackEnrollment(input: {
  * Returns process exit code: 0 success, 3 refused (non-retired row exists or guards failed),
  * 5 internal error.
  */
-async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean, allowSubFloor: boolean): Promise<number> {
+async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean): Promise<number> {
   // Step 1: refuse if a non-retired row exists for this winner_id.
   const live = await sql<{ id: number; status: string }[]>`
     SELECT id, status FROM forward_test_bench
@@ -5241,17 +5227,16 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
   }
   const instrumentId = wRow[0].instrument_id;
 
-  // Issue #653 — per-instrument stop-loss floor (fail-closed). --re-enroll INSERTs a
-  // bench seat without routing through tryEnrollOne, so the floor check is enforced
-  // here too. Overridable via --allow-sub-floor (bench/sim only).
+  // Issue #653 — fresh floor evidence remains visible but cannot veto an
+  // explicitly authorized re-enrollment; all non-model readiness guards below remain.
   {
     const fl = await checkSlFloor(sql, winnerId);
     if (!fl.ok) {
-      if (!allowSubFloor) {
-        process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}); re-parametrize the stop to >= the floor or pass --allow-sub-floor\n`);
-        return 3;
-      }
-      console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: --re-enroll winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
+      console.warn(
+        `⚠️  [#653] WARNING model-floor risk: re-enrolling authorized winner=${winnerId} ` +
+        `with ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+        `Broker stop-through-market rejection risk remains observable.`,
+      );
     }
   }
 
@@ -6030,27 +6015,21 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
 
   for (const row of eligible) {
     try {
-      // Issue #653 — per-instrument minimum stop-loss floor (fail-closed). A bench row
-      // that edge-validated + execution-verified can still carry a sub-floor stop the
-      // broker would reject as stop-through-market on a fast instrument (#653/#574).
-      // WITHHOLD promotion UNCONDITIONALLY on sub-floor / unknown-floor — putting a
-      // sub-floor stop on a LIVE seat is never a casual override (the --allow-sub-floor
-      // escape hatch is enroll-only, i.e. bench/sim, never promote-to-live). Fresh DB
-      // read, bypass-proof.
+      // Issue #653 — fresh model-floor read. A sub-floor or unknown floor is an
+      // observable broker stop-through-market rejection risk, NOT a refusal to
+      // activate an otherwise authorized strategy. Keep the measured values in both
+      // the warning and PromotionDelta reason, then proceed through the normal guarded
+      // promotion path (all non-model readiness gates remain intact).
       const fl = await checkSlFloor(sql, row.winner_id);
+      const floorRiskNote = !fl.ok
+        ? `; WARNING model_floor_risk=${fl.reason ?? 'unknown'}(sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'})`
+        : '';
       if (!fl.ok) {
         console.warn(
-          `[promote] WITHHELD sub-floor live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
+          `[promote] WARNING model-floor risk live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
             `on ${row.instrument_id}: ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-            `Stop-through-market reject risk (#653). Re-parametrize the stop to >= the floor before promoting.`,
+            `Proceeding with authorized promotion; broker stop-through-market rejection risk remains observable.`,
         );
-        summary.promotions.push({
-          live_strategy_id: row.id,
-          winner_id: row.winner_id,
-          promoted: false,
-          reason: fl.reason ?? 'sub_sl_floor',
-        });
-        continue;
       }
       // #599/#635 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY unless a
       // passing Gate-C slippage record clears the slippage leg. The seat still promotes
@@ -6098,7 +6077,9 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           live_strategy_id: row.id,
           winner_id: row.winner_id,
           promoted: false,
-          reason: capReason ? `dry-run: would skip — ${capReason}${heldNote}` : `dry-run${heldNote}`,
+          reason: capReason
+            ? `dry-run: would skip — ${capReason}${floorRiskNote}${heldNote}`
+            : `dry-run${floorRiskNote}${heldNote}`,
         });
         continue;
       }
@@ -6114,7 +6095,7 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           live_strategy_id: promotedRow.id,
           winner_id: row.winner_id,
           promoted: promotedRow.promoted,
-          reason: `${promotedRow.reason}${heldNote}`,
+          reason: `${promotedRow.reason}${floorRiskNote}${heldNote}`,
         });
       }
     } catch (e) {
@@ -7152,7 +7133,7 @@ async function main(): Promise<number> {
   if (opts.reEnrollWinnerId) {
     const sql = await makeClient();
     try {
-      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest, opts.allowSubFloor);
+      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest);
       return exitCode;
     } finally {
       try { await sql.end({ timeout: 5 }); } catch { /* ignore */ }
