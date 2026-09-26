@@ -17,6 +17,12 @@ class FakeClient:
     def __init__(self, auth):
         self.closed = False
 
+    async def get_positions(self, raise_on_degraded=False):
+        assert raise_on_degraded is True
+        if FakeTrader.error:
+            raise FakeTrader.error
+        return FakeTrader.positions
+
     async def close(self):
         self.closed = True
 
@@ -71,7 +77,15 @@ def test_nonzero_positions_and_orders_fail_closed():
     assert probe.run_probe("working-orders", broker_probe=broker) == "1"
 
 
-@pytest.mark.parametrize("positions", [None, [{"quantity": 1}], [{"account": "A", "quantity": float("nan"), "marketPosition": "Long"}]])
+@pytest.mark.parametrize("positions", [
+    None,
+    [{"account": "A", "marketPosition": "Long"}],
+    [{"quantity": 1}],
+    [{"account": "A", "quantity": float("nan"), "marketPosition": "Long"}],
+    [{"account": "A", "quantity": 0, "marketPosition": "Long"}],
+    [{"account": "A", "quantity": 1, "marketPosition": "Flat"}],
+    [{"account": "A", "quantity": 1}],
+])
 def test_malformed_positions_raise_and_close(positions):
     deps = components()
     FakeTrader.positions = positions
@@ -93,10 +107,9 @@ def test_timeout_fails_closed_and_closes_client(monkeypatch):
         await asyncio.sleep(0.05)
         return []
 
-    FakeTrader.get_positions = slow
     monkeypatch.setattr(probe, "TIMEOUT_SECONDS", 0.001)
     deps = components()
-    FakeTrader.get_positions = slow
+    monkeypatch.setattr(FakeClient, "get_positions", slow)
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(probe._broker_probe("ct-flat", components=deps))
     assert FakeTrader.last_client.closed

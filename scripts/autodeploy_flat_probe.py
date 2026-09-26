@@ -28,14 +28,11 @@ def _valid_account(value: Any) -> bool:
 
 
 def _nonflat(position: Any) -> bool:
-    if isinstance(position, dict):
-        account = position.get("account")
-        qty = position.get("quantity")
-        market_position = position.get("marketPosition")
-    else:
-        account = getattr(position, "account_name", None)
-        qty = getattr(position, "net_pos", None)
-        market_position = "long" if isinstance(qty, (int, float)) and qty > 0 else "short"
+    if not isinstance(position, dict):
+        raise ValueError("CrossTrade position is not an object")
+    account = position.get("account")
+    qty = position.get("quantity")
+    market_position = position.get("marketPosition")
     if not _valid_account(account):
         raise ValueError("CrossTrade position lacks account attribution")
     if isinstance(qty, bool):
@@ -50,9 +47,9 @@ def _nonflat(position: Any) -> bool:
         "long", "short", "flat"
     }:
         raise ValueError("CrossTrade position has invalid market direction")
-    if value > 0 and market_position.lower() == "flat":
+    if (value > 0) == (market_position.lower() == "flat"):
         raise ValueError("CrossTrade position quantity conflicts with direction")
-    return value > 0 and market_position.lower() != "flat"
+    return value > 0
 
 
 async def _broker_probe(kind: str, *, components=None) -> int:
@@ -69,7 +66,9 @@ async def _broker_probe(kind: str, *, components=None) -> int:
     try:
         async def read() -> int:
             if kind == "ct-flat":
-                positions = await trader.get_positions(raise_on_degraded=True)
+                # Trader normalization drops malformed/missing quantities as zero.
+                # Inspect the strict raw response so bad data cannot appear flat.
+                positions = await client.get_positions(raise_on_degraded=True)
                 if not isinstance(positions, list):
                     raise ValueError("CrossTrade positions response is not a list")
                 return sum(1 for position in positions if _nonflat(position))
