@@ -3970,8 +3970,8 @@ async function enrollFirm(
  */
 /**
  * Pure sl-floor risk decision seam (exported for unit testing). `ok:true` means no measured
- * model-floor risk; `ok:false` identifies the risk that callers must log explicitly before
- * continuing their normal authorized-strategy path.
+ * model-floor risk; `ok:false` identifies the risk that callers must log explicitly during
+ * candidate evaluation, before continuing through unrelated readiness gates.
  */
 type SlFloorVerdict =
   | { ok: true }
@@ -4319,9 +4319,9 @@ export async function tryEnrollOne(
     modelFloorRisk = modelFloorRiskDiagnostic(fl);
     if (modelFloorRisk !== undefined) {
       console.warn(
-        `⚠️  [#653] WARNING model-floor risk: enrolling authorized winner=${cand.winner_id} on ${cand.instrument_id} ` +
-        `with ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
-        `Broker stop-through-market rejection risk remains observable; configured stop/quantity/session and other readiness gates still apply.`,
+        `⚠️  [#653] WARNING model-floor risk (candidate evaluation before remaining enrollment gates): winner=${cand.winner_id} on ${cand.instrument_id} ` +
+        `has ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
+        `Broker stop-through-market rejection risk remains observable and nonblocking; this candidate may still be skipped by configured stop/quantity/session or other readiness gates.`,
       );
     }
   }
@@ -4563,9 +4563,9 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
       const modelFloorRisk = modelFloorRiskDiagnostic(await checkSlFloor(sql, winnerId));
       if (modelFloorRisk !== undefined) {
         console.warn(
-          `⚠️  [#653] WARNING model-floor risk: verification-cohort enrolling authorized winner=${winnerId} ` +
-          `with ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
-          `Broker stop-through-market rejection risk remains observable.`,
+          `⚠️  [#653] WARNING model-floor risk (verification-cohort candidate evaluation before remaining enrollment gates): winner=${winnerId} ` +
+          `has ${modelFloorRisk.reason} (sl_ticks=${modelFloorRisk.sl_ticks ?? 'NULL'} floor=${modelFloorRisk.floor ?? 'UNKNOWN'}). ` +
+          `Broker stop-through-market rejection risk remains observable and nonblocking; this candidate may still be skipped by later readiness gates.`,
         );
       }
 
@@ -5291,9 +5291,9 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
     const fl = await checkSlFloor(sql, winnerId);
     if (!fl.ok) {
       console.warn(
-        `⚠️  [#653] WARNING model-floor risk: re-enrolling authorized winner=${winnerId} ` +
-        `with ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-        `Broker stop-through-market rejection risk remains observable.`,
+        `⚠️  [#653] WARNING model-floor risk (re-enrollment candidate evaluation before remaining enrollment gates): winner=${winnerId} ` +
+        `has ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+        `Broker stop-through-market rejection risk remains observable and nonblocking; this candidate may still be refused by later readiness gates.`,
       );
     }
   }
@@ -6084,9 +6084,10 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
         : '';
       if (!fl.ok) {
         console.warn(
-          `[promote] WARNING model-floor risk live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
-            `on ${row.instrument_id}: ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-            `Proceeding with authorized promotion; broker stop-through-market rejection risk remains observable.`,
+          `[promote] WARNING model-floor risk (candidate evaluation before dry-run/guarded promotion decision) ` +
+            `live_strategy_id=${row.id} winner_id=${row.winner_id} on ${row.instrument_id}: ` +
+            `${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+            `Broker stop-through-market rejection risk remains observable and nonblocking; dry-run or promote_live_strategy may still decline this candidate.`,
         );
       }
       // #599/#635 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY unless a

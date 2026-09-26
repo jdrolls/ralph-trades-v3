@@ -75,7 +75,12 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     command: 'promote', firm: null, dryRun: false, wipeBench: false, json: false,
   } as unknown as Opts;
 
-  function promotionSql(slTicks: number | null, floor: number | null): Parameters<typeof promoteVerifiedBenchRows>[0] {
+  function promotionSql(
+    slTicks: number | null,
+    floor: number | null,
+    promotion: { promoted: boolean; reason: string } = { promoted: true, reason: 'promoted' },
+    dryRunBlockReason: string | null = null,
+  ): Parameters<typeof promoteVerifiedBenchRows>[0] {
     return (async (parts: TemplateStringsArray) => {
       const query = parts.join(' ');
       if (query.includes('session_slippage_records')) return [];
@@ -83,7 +88,8 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
         return [{ id: 700, winner_id: '11111111-1111-1111-1111-111111111111', instrument_id: 'RTY.v.0', strategy_type_id: 'orb', best_session: 'RTH' }];
       }
       if (query.includes('LEFT JOIN instrument_sl_floor')) return [{ sl_ticks: slTicks, floor }];
-      if (query.includes('promote_live_strategy')) return [{ id: 700, promoted: true, reason: 'promoted' }];
+      if (query.includes('promotion_cap_block_reason')) return [{ reason: dryRunBlockReason }];
+      if (query.includes('promote_live_strategy')) return [{ id: 700, ...promotion }];
       throw new Error(`unexpected promotion query: ${query}`);
     }) as unknown as Parameters<typeof promoteVerifiedBenchRows>[0];
   }
@@ -109,7 +115,11 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
    * path, including its two-ledger transaction. This proves the JSON result that
    * callers receive, rather than inferring behavior from source text.
    */
-  function enrollmentSql(slTicks: number | null, floor: number | null): Parameters<typeof tryEnrollOne>[0] {
+  function enrollmentSql(
+    slTicks: number | null,
+    floor: number | null,
+    instrumentActive = true,
+  ): Parameters<typeof tryEnrollOne>[0] {
     const sql = (async (parts: TemplateStringsArray) => {
       const query = parts.join(' ');
       if (query.includes('LEFT JOIN instrument_sl_floor')) return [{ sl_ticks: slTicks, floor }];
@@ -119,7 +129,7 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
       }
       if (query.includes('SELECT r.backtest_end')) return [{ backtest_end: new Date('2026-01-01T00:00:00.000Z') }];
       if (query.includes('FROM instrument_roll_calendar')) return [];
-      if (query.includes('SELECT active FROM instruments')) return [{ active: true }];
+      if (query.includes('SELECT active FROM instruments')) return [{ active: instrumentActive }];
       if (query.includes("pfa.status = 'blown'")) return [{ exists: false }];
       if (query.includes("pfa.status IN ('pa_active','funded')")) return [{ exists: false }];
       if (query.includes('SELECT id FROM sim_accounts')) return [{ id: 700 }];
@@ -156,7 +166,34 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
       expect(result).toEqual(expected);
       // `RefreshSummary.enrollments` is JSON-serialized for CLI/learning consumers.
       expect(JSON.parse(JSON.stringify(result))).toEqual(expected);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`WARNING model-floor risk: enrolling authorized winner=`));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'WARNING model-floor risk (candidate evaluation before remaining enrollment gates):',
+      ));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('tryEnrollOne warns during candidate evaluation but omits risk from an unrelated-gate skip result', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await tryEnrollOne(enrollmentSql(5, 10, false), opts, enrollmentCandidate(), 'apex', 'eval');
+      expect(result).toEqual({
+        firm: 'apex',
+        phase: 'eval',
+        winner_id: '11111111-1111-1111-1111-111111111111',
+        sim_account_id: -1,
+        bench_row_id: -1,
+        status: 'skipped',
+        reason: 'instrument_inactive',
+      });
+      expect(result).not.toHaveProperty('model_floor_risk');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'candidate evaluation before remaining enrollment gates',
+      ));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'may still be skipped by configured stop/quantity/session or other readiness gates',
+      ));
     } finally {
       warn.mockRestore();
     }
@@ -177,8 +214,61 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
         promoted: true,
         reason: `promoted; WARNING model_floor_risk=${risk}(sl_ticks=${slTicks} floor=${floor ?? 'UNKNOWN'})`,
       }]);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`WARNING model-floor risk live_strategy_id=700`));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'WARNING model-floor risk (candidate evaluation before dry-run/guarded promotion decision)',
+      ));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('live_strategy_id=700'));
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(`sl_ticks=${slTicks} floor=${floor ?? 'UNKNOWN'}`));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('promotion risk warning remains a candidate evaluation when the guarded promotion declines', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const summary = freshSummary(opts);
+      await promoteVerifiedBenchRows(
+        promotionSql(5, 10, { promoted: false, reason: 'skipped: promotion cap' }),
+        opts,
+        summary,
+      );
+      expect(summary.promotions).toEqual([{
+        live_strategy_id: 700,
+        winner_id: '11111111-1111-1111-1111-111111111111',
+        promoted: false,
+        reason: 'skipped: promotion cap; WARNING model_floor_risk=sub_sl_floor(sl_ticks=5 floor=10)',
+      }]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'candidate evaluation before dry-run/guarded promotion decision',
+      ));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'promote_live_strategy may still decline this candidate',
+      ));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('dry-run risk warning does not claim the candidate will be promoted', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const dryRunOpts = { ...opts, dryRun: true };
+    try {
+      const summary = freshSummary(dryRunOpts);
+      await promoteVerifiedBenchRows(
+        promotionSql(5, 10, undefined, 'promotion cap'),
+        dryRunOpts,
+        summary,
+      );
+      expect(summary.promotions).toEqual([{
+        live_strategy_id: 700,
+        winner_id: '11111111-1111-1111-1111-111111111111',
+        promoted: false,
+        reason: 'dry-run: would skip — promotion cap; WARNING model_floor_risk=sub_sl_floor(sl_ticks=5 floor=10)',
+      }]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(
+        'candidate evaluation before dry-run/guarded promotion decision',
+      ));
     } finally {
       warn.mockRestore();
     }
@@ -189,7 +279,9 @@ describe('wiring — model-floor evidence is diagnostic, not an activation veto'
     const body = src.slice(idx, idx + 6500);
     expect(body).toContain('checkSlFloor(sql, row.winner_id)');
     expect(body).toContain('WARNING model-floor risk');
+    expect(body).toContain('candidate evaluation before dry-run/guarded promotion decision');
     expect(body).toContain('promote_live_strategy');
+    expect(body).not.toContain('Proceeding with authorized promotion');
     expect(body).not.toContain('WITHHELD sub-floor');
   });
 
