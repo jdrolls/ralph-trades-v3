@@ -27,6 +27,8 @@ export type FastActivationDependencies = {
   preflight?: (route: { master: string; instrument: string; follower: string; firm: string }) => Promise<CopierCoverage>;
   /** HTTP uses the 8s default; the attended CLI may opt into its historic 45s wait. */
   acknowledgementTimeoutMs?: number;
+  /** Post-commit diagnostics are bounded so they cannot consume the ACK budget. */
+  telemetryTimeoutMs?: number;
   now?: () => Date;
   sleep?: (milliseconds: number) => Promise<void>;
 };
@@ -128,6 +130,52 @@ export function stopFloorProxyRisk(slTicks: unknown, floorTicks: unknown): boole
   return stop === null || floor === null || stop < floor;
 }
 
+export const POST_COMMIT_TELEMETRY_TIMEOUT_MS = 1_500;
+
+type CancellableQuery<T> = PromiseLike<T> & { cancel?: () => void };
+export type OptionalTelemetryResult<T> =
+  | { status: 'success'; value: T }
+  | { status: 'timeout' }
+  | { status: 'unavailable' };
+
+/**
+ * Await optional post-commit telemetry only for its finite response budget.
+ * The rejection handler remains attached after timeout, so a cancelled or late
+ * database rejection cannot become an unhandled rejection.
+ */
+export function awaitOptionalTelemetry<T>(
+  query: CancellableQuery<T>,
+  timeoutMs = POST_COMMIT_TELEMETRY_TIMEOUT_MS,
+): Promise<OptionalTelemetryResult<T>> {
+  const deadlineMs = Number.isFinite(timeoutMs)
+    ? Math.max(1, Math.min(Math.floor(timeoutMs), 2_000))
+    : POST_COMMIT_TELEMETRY_TIMEOUT_MS;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: OptionalTelemetryResult<T>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      // postgres PendingQuery supports cancel(); other query implementations
+      // may not, so cancellation is deliberately best-effort.
+      try {
+        query.cancel?.();
+      } catch {
+        // The deadline, rather than cancellation support, protects the response.
+      }
+      finish({ status: 'timeout' });
+    }, deadlineMs);
+    Promise.resolve(query).then(
+      (value) => finish({ status: 'success', value }),
+      () => finish({ status: 'unavailable' }),
+    );
+  });
+}
+
 /**
  * The instrument stop floor is a diagnostic proxy, not activation authority.
  * This lookup intentionally runs after the activation transaction commits and
@@ -138,9 +186,10 @@ export async function warnStopFloorProxyRisk(
   q: Query,
   assignmentId: number,
   activationPath: 'fast_activation' | 'assignment_activation' | 'direct_enable',
+  telemetryTimeoutMs?: number,
 ): Promise<void> {
   try {
-    const row = first(await q`
+    const telemetry = await awaitOptionalTelemetry(q`
       SELECT ls.sim_account_id, w.id AS winner_id, w.instrument_id,
              CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
                   THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END AS sl_ticks,
@@ -149,8 +198,34 @@ export async function warnStopFloorProxyRisk(
       JOIN winners w ON w.id = ls.winner_id
       LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
       WHERE ls.id = ${assignmentId}
-    `);
-    if (!row || !stopFloorProxyRisk(row.sl_ticks, row.floor)) return;
+    `, telemetryTimeoutMs);
+    if (telemetry.status === 'timeout') {
+      console.error('seat_enable_stop_floor_proxy_telemetry_timeout', {
+        live_strategy_id: assignmentId,
+        activation_path: activationPath,
+        deadline_ms: Number.isFinite(telemetryTimeoutMs)
+          ? Math.max(1, Math.min(Math.floor(telemetryTimeoutMs!), 2_000))
+          : POST_COMMIT_TELEMETRY_TIMEOUT_MS,
+      });
+      return;
+    }
+    if (telemetry.status === 'unavailable') {
+      console.error('seat_enable_stop_floor_proxy_telemetry_unavailable', {
+        live_strategy_id: assignmentId,
+        activation_path: activationPath,
+      });
+      return;
+    }
+    const row = first(telemetry.value);
+    if (!row) {
+      console.error('seat_enable_stop_floor_proxy_telemetry_unavailable', {
+        live_strategy_id: assignmentId,
+        activation_path: activationPath,
+        reason: 'assignment_missing',
+      });
+      return;
+    }
+    if (!stopFloorProxyRisk(row.sl_ticks, row.floor)) return;
     console.error('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk', {
       live_strategy_id: assignmentId,
       activation_path: activationPath,
@@ -162,8 +237,8 @@ export async function warnStopFloorProxyRisk(
       note: 'model stop floor is observational; broker rejection remains visible and activation is not widened',
     });
   } catch {
-    // Keep a missing telemetry relation/connection observable without making
-    // it an activation failure or changing the already-committed result.
+    // Keep unexpected telemetry processing failures observable without making
+    // the already-committed activation result fail.
     console.error('seat_enable_stop_floor_proxy_telemetry_unavailable', {
       live_strategy_id: assignmentId,
       activation_path: activationPath,
@@ -433,7 +508,7 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
     return { outcome: code === '23505' ? 'conflict' : 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: code === '23505' ? 'unique_conflict' : 'database_policy_blocked' };
   }
   if (!committed.replayed && committed.assignment_id) {
-    await warnStopFloorProxyRisk(q, committed.assignment_id, 'fast_activation');
+    await warnStopFloorProxyRisk(q, committed.assignment_id, 'fast_activation', dependencies.telemetryTimeoutMs);
   }
   return withCurrentAck(q, committed, request.idempotency_key, dependencies);
 }

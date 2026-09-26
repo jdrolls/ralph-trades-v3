@@ -27,7 +27,7 @@ import {
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
 import { parseFastActivation } from '../lib/fast-activation-contract';
-import { activatePropFarm, warnStopFloorProxyRisk } from '../lib/fast-activation';
+import { activatePropFarm, awaitOptionalTelemetry, POST_COMMIT_TELEMETRY_TIMEOUT_MS, warnStopFloorProxyRisk } from '../lib/fast-activation';
 import {
   fetchAccountHistory,
   fetchDailyBreakdown,
@@ -85,14 +85,31 @@ async function warnNoPropFarmAccountAfterDirectEnable(
   simAccountId: number,
 ): Promise<void> {
   try {
-    const followerPresence = await q<{ has_prop_farm_account: boolean }[]>`
+    const telemetry = await awaitOptionalTelemetry(q<{ has_prop_farm_account: boolean }[]>`
       SELECT EXISTS (
         SELECT 1 FROM prop_farm_accounts
         WHERE sim_account_id = ${simAccountId}
           AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
       ) AS has_prop_farm_account
-    `;
-    if (followerPresence[0]?.has_prop_farm_account === true) return;
+    `);
+    if (telemetry.status === 'timeout') {
+      console.error('seat_enable_no_prop_farm_account_telemetry_timeout', {
+        winnerId,
+        sim_account_id: simAccountId,
+        activation_path: 'direct_enable',
+        deadline_ms: POST_COMMIT_TELEMETRY_TIMEOUT_MS,
+      });
+      return;
+    }
+    if (telemetry.status === 'unavailable') {
+      console.error('seat_enable_no_prop_farm_account_telemetry_unavailable', {
+        winnerId,
+        sim_account_id: simAccountId,
+        activation_path: 'direct_enable',
+      });
+      return;
+    }
+    if (telemetry.value[0]?.has_prop_farm_account === true) return;
     console.error('🚨 seat_enable_no_prop_farm_account', {
       winnerId,
       sim_account_id: simAccountId,

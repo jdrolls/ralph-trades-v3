@@ -35,6 +35,7 @@ type RouteScenario = {
   conflict: boolean;
   eligible: boolean;
   pfaPresent: boolean;
+  pfaStuck: boolean;
   stop: unknown;
   floor: unknown;
   assignmentReplay: boolean;
@@ -42,6 +43,13 @@ type RouteScenario = {
 
 const routeQueries: Array<{ query: string; values: unknown[] }> = [];
 let routeScenario: RouteScenario;
+let routeTelemetryCancelCalls = 0;
+
+function neverResolvingQuery<T>(): Promise<T> & { cancel: () => void } {
+  const query = new Promise<T>(() => {}) as Promise<T> & { cancel: () => void };
+  query.cancel = () => { routeTelemetryCancelCalls += 1; };
+  return query;
+}
 const winnerId = '11111111-1111-4111-8111-111111111111';
 
 const routeSql = ((strings: TemplateStringsArray | string, ...values: unknown[]) => {
@@ -54,7 +62,9 @@ const routeSql = ((strings: TemplateStringsArray | string, ...values: unknown[])
   }
   if (query.includes('SELECT daily_loss_limit, max_drawdown')) return Promise.resolve([]);
   if (query.includes('SELECT EXISTS (') && query.includes('FROM prop_farm_accounts')) {
-    return Promise.resolve([{ has_prop_farm_account: routeScenario.pfaPresent }]);
+    return routeScenario.pfaStuck
+      ? neverResolvingQuery<{ has_prop_farm_account: boolean }[]>()
+      : Promise.resolve([{ has_prop_farm_account: routeScenario.pfaPresent }]);
   }
   if (query.includes('FROM live_strategies ls') && query.includes('LEFT JOIN instrument_sl_floor')) {
     return Promise.resolve([{ sim_account_id: 7, winner_id: winnerId, instrument_id: 'CL.v.0', sl_ticks: routeScenario.stop, floor: routeScenario.floor }]);
@@ -104,7 +114,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   routeQueries.length = 0;
-  routeScenario = { conflict: false, eligible: true, pfaPresent: false, stop: 5, floor: 5, assignmentReplay: false };
+  routeTelemetryCancelCalls = 0;
+  routeScenario = { conflict: false, eligible: true, pfaPresent: false, pfaStuck: false, stop: 5, floor: 5, assignmentReplay: false };
 });
 
 function directEnable(body: Record<string, unknown> = { sim_account_id: 7, contract_size: 1, max_positions: 1 }) {
@@ -147,6 +158,35 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(routeQueries.some(({ query }) => query.includes('FROM prop_farm_accounts'))).toBe(false);
     expect(routeQueries.some(({ query }) => query.includes('instrument_sl_floor'))).toBe(false);
   });
+
+  test('direct enable eligibility failures remain blocking and skip post-commit diagnostics', async () => {
+    routeScenario.eligible = false;
+    const calls = await capturedErrors(async () => {
+      const response = await directEnable();
+      expect(response.status).toBe(422);
+    });
+    expect(calls).toEqual([]);
+    expect(routeQueries.some(({ query }) => query.includes('FROM prop_farm_accounts'))).toBe(false);
+  });
+
+  test('direct enable returns its committed response after a bounded stuck follower diagnostic', async () => {
+    routeScenario.pfaStuck = true;
+    const startedAt = Date.now();
+    const calls = await capturedErrors(async () => {
+      const response = await directEnable();
+      expect(response.status).toBe(200);
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeGreaterThanOrEqual(1_000);
+    expect(elapsedMs).toBeLessThan(2_500);
+    expect(routeTelemetryCancelCalls).toBe(1);
+    expect(calls).toEqual([['seat_enable_no_prop_farm_account_telemetry_timeout', {
+      winnerId,
+      sim_account_id: 7,
+      activation_path: 'direct_enable',
+      deadline_ms: 1500,
+    }]]);
+  }, 3_000);
 
   test('direct enable commits both absent and operator-provided limits before diagnostics', async () => {
     for (const body of [
@@ -258,6 +298,46 @@ describe('fast activation gate and acknowledgement classification', () => {
       sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: 5, floor: 5,
     }), 43, 'direct_enable'));
     expect(validCalls).toHaveLength(0);
+  });
+
+  test('bounds a stuck floor query, cancels it when supported, and absorbs a late rejection', async () => {
+    let rejectLate!: (reason?: unknown) => void;
+    const pending = new Promise<Record<string, unknown>[]>((_, reject) => { rejectLate = reject; }) as Promise<Record<string, unknown>[]> & { cancel: () => void };
+    let cancelCalls = 0;
+    pending.cancel = () => { cancelCalls += 1; };
+    const q = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      void strings;
+      void values;
+      return pending;
+    }) as unknown as SQL;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const startedAt = Date.now();
+      const calls = await capturedErrors(() => warnStopFloorProxyRisk(q, 45, 'fast_activation', 20));
+      expect(Date.now() - startedAt).toBeLessThan(250);
+      expect(cancelCalls).toBe(1);
+      expect(calls).toEqual([['seat_enable_stop_floor_proxy_telemetry_timeout', {
+        live_strategy_id: 45,
+        activation_path: 'fast_activation',
+        deadline_ms: 20,
+      }]]);
+      rejectLate(new Error('late telemetry rejection'));
+      await Bun.sleep(10);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test('missing assignment telemetry logs unavailable without vetoing activation', async () => {
+    const calls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery(null), 46, 'assignment_activation'));
+    expect(calls).toEqual([['seat_enable_stop_floor_proxy_telemetry_unavailable', {
+      live_strategy_id: 46,
+      activation_path: 'assignment_activation',
+      reason: 'assignment_missing',
+    }]]);
   });
 
   test('telemetry lookup failure logs an observability warning but does not reject activation', async () => {
