@@ -7,6 +7,8 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 # Keep this focused regression fully hermetic: the executor's production module
 # imports broker/feed integrations at import time, but this test drives only its
 # private reconciliation and close methods through stubs.
@@ -353,6 +355,35 @@ def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
     assert updates[0]["old_position"] == 0
     assert updates[0]["daily_pnl"] == -35.5
     ex.risk.reset_daily.assert_called_once_with()
+
+
+def test_daily_reset_refuses_stale_strategy_state(monkeypatch):
+    today = date(2026, 9, 28)
+    strategy = _Strategy(position=2)
+    strategy.daily_pnl = -10.0
+    ex = _executor(strategy, _Trader([]))
+    ex.risk = SimpleNamespace(reset_daily=MagicMock())
+
+    class StaleLedger:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, _params):
+            if "GROUP BY live_strategy_id" in str(statement):
+                return _Result(rows=[])
+            assert "current_position = :old_position" in str(statement)
+            return _Result(rowcount=0)
+
+    monkeypatch.setattr(ex_mod, "get_db", StaleLedger)
+    with pytest.raises(RuntimeError, match="changed concurrently"):
+        ex._reset_daily_state(today)
+
+    assert strategy.current_position == 2
+    assert strategy.daily_pnl == -10.0
+    ex.risk.reset_daily.assert_not_called()
 
 
 def test_successful_close_is_paired_verified_and_returns_true(monkeypatch):
