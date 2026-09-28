@@ -139,6 +139,16 @@ def _current_et_trade_date() -> date:
     """ET date used by close-time daily P&L attribution."""
     return datetime.now(ET).date()
 
+
+def _daily_pnl_after_close(
+    current_daily_pnl: float, prior_trade_date: Optional[date],
+    close_trade_date: date, realized_pnl: float,
+) -> float:
+    """Start a new ET daily bucket at close when the entry belonged to an older day."""
+    if prior_trade_date != close_trade_date:
+        return realized_pnl
+    return current_daily_pnl + realized_pnl
+
 # #599: backstop mirror of firm_news_calendar._NEWS_ENFORCED_FIRMS, consulted by
 # _check_firm_news_lockout ONLY on the except path (when the calendar registry
 # itself failed to import, so news_enforced_firms() is unreadable). MUST stay in
@@ -13665,6 +13675,37 @@ class StrategyExecutor:
                 symbol=strategy.contract_symbol,
             )
 
+    def _reset_daily_state(self, today: date) -> None:
+        """Reset daily counters while retaining ledger closes already booked today."""
+        from sqlalchemy import text
+
+        day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
+        with get_db() as db:
+            rows = db.execute(
+                text("""
+                    SELECT live_strategy_id, COALESCE(SUM(realized_pnl), 0) AS daily_pnl,
+                           COUNT(*) AS closed_count
+                    FROM live_positions
+                    WHERE closed_at IS NOT NULL
+                      AND closed_at >= :day_start_utc
+                      AND closed_at < :next_day_start_utc
+                    GROUP BY live_strategy_id
+                """),
+                {"day_start_utc": day_start_utc, "next_day_start_utc": next_day_start_utc},
+            ).fetchall()
+        pnl_by_strategy = {int(row.live_strategy_id): float(row.daily_pnl) for row in rows}
+        closed_by_strategy = {int(row.live_strategy_id): int(row.closed_count) for row in rows}
+
+        self.risk.reset_daily()
+        for strategy in self.strategies:
+            strategy.daily_pnl = pnl_by_strategy.get(strategy.id, 0.0)
+            strategy.entries_today = 0
+            strategy._last_entry_bar_time = None
+            strategy._last_evaluated_bar_time = None
+            if closed_by_strategy.get(strategy.id, 0):
+                strategy.last_trade_date = today
+            self._save_strategy_state(strategy)
+
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
         """Persist strategy runtime state to database."""
         from sqlalchemy import text
@@ -17318,9 +17359,12 @@ class StrategyExecutor:
         # Calculate all persisted values before entering the transaction, but do
         # not publish them to the runtime object until the commit is verified.
         realized_pnl = round(realized_pnl, 2)
-        next_daily_pnl = strategy.daily_pnl + realized_pnl
         next_total_pnl = strategy.total_pnl + realized_pnl
         close_trade_date = _current_et_trade_date()
+        next_daily_pnl = _daily_pnl_after_close(
+            strategy.daily_pnl, getattr(strategy, "last_trade_date", None),
+            close_trade_date, realized_pnl,
+        )
         try:
             with get_db() as db:
                 position_result = db.execute(
@@ -18628,13 +18672,7 @@ class StrategyExecutor:
                 # Daily reset check
                 today = datetime.now(ET).date()
                 if today != last_daily_reset:
-                    self.risk.reset_daily()
-                    for s in self.strategies:
-                        s.daily_pnl = 0.0
-                        s.entries_today = 0  # V4.1.9: Reset daily entry counter
-                        s._last_entry_bar_time = None  # V4.1.12: Reset signal dedup
-                        s._last_evaluated_bar_time = None  # V4.1.42 (issues #270, #271): Reset evaluation watermark
-                        self._save_strategy_state(s)
+                    self._reset_daily_state(today)
                     last_daily_reset = today
                     # Issue #262 — write session_events row per enabled strategy
                     # at the day-boundary. This is the per-market-open writer

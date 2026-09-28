@@ -18,6 +18,12 @@ for _module in (
 ):
     sys.modules.setdefault(_module, MagicMock())
 sys.modules["src.config"].MINI_INSTRUMENT_MAP = {}
+_utils_stub = MagicMock()
+_utils_stub.__path__ = []
+sys.modules.setdefault("src.utils", _utils_stub)
+_calendar_stub = MagicMock()
+_calendar_stub.CBOT_GRAIN_ROOTS = set()
+sys.modules.setdefault("src.utils.trading_calendar", _calendar_stub)
 
 from src.live import executor as ex_mod
 from src.live.executor import StrategyExecutor, _EXIT_KIND_FLATTEN
@@ -300,6 +306,46 @@ def test_close_stamps_et_close_date_for_overnight_position(monkeypatch):
     assert ex._close_position(strategy, 0.0, _EXIT_KIND_FLATTEN) is True
     assert strategy.last_trade_date == date(2026, 9, 28)
     assert ledger.strategy["last_trade_date"] == date(2026, 9, 28)
+    # Friday's stale daily bucket is not carried into Monday's ET close date.
+    assert strategy.daily_pnl == 40.0
+
+
+def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
+    today = date(2026, 9, 28)
+    strategy = _Strategy(position=0)
+    strategy.daily_pnl = -10.0
+    strategy.entries_today = 8
+    strategy._last_entry_bar_time = object()
+    strategy._last_evaluated_bar_time = object()
+    ex = _executor(strategy, _Trader([]))
+
+    class ResetLedger:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            assert "GROUP BY live_strategy_id" in str(statement)
+            assert params["day_start_utc"].isoformat() == "2026-09-28T04:00:00"
+            assert params["next_day_start_utc"].isoformat() == "2026-09-29T04:00:00"
+            return _Result(rows=[SimpleNamespace(live_strategy_id=7, daily_pnl=-35.5, closed_count=2)])
+
+    monkeypatch.setattr(ex_mod, "get_db", ResetLedger)
+    ex.risk = SimpleNamespace(reset_daily=MagicMock())
+    saved = []
+    ex._save_strategy_state = lambda s: saved.append((s.id, s.daily_pnl))
+
+    ex._reset_daily_state(today)
+
+    assert strategy.daily_pnl == -35.5
+    assert strategy.last_trade_date == today
+    assert strategy.entries_today == 0
+    assert strategy._last_entry_bar_time is None
+    assert strategy._last_evaluated_bar_time is None
+    assert saved == [(7, -35.5)]
+    ex.risk.reset_daily.assert_called_once_with()
 
 
 def test_successful_close_is_paired_verified_and_returns_true(monkeypatch):

@@ -6,8 +6,8 @@ It is dry-run by default. Applying requires the live executor to be stopped, str
 CrossTrade reads to show SimRalph-4 flat with no working orders, and every stored row
 to still match the reviewed pre-correction values. The transaction links the two
 native fills without changing their classifications or raw payloads, corrects the
-single ledger row, adjusts cumulative and ET close-day P&L, and appends an audit
-event. It does not change current_position.
+single ledger row, adjusts cumulative and ET close-day P&L, and verifies the established
+live_strategies audit trigger recorded the update. It does not change current_position.
 
 Run on ralph-live from engine/ with its configured environment:
     .venv/bin/python ../scripts/reconcile_issue_2026_position_21354.py
@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -60,7 +60,7 @@ EXIT_PRICE = Decimal("30733.75")
 POINT_VALUE = Decimal("20")
 NEW_POSITION_PNL = (EXIT_PRICE - ENTRY_PRICE) * POINT_VALUE
 PNL_DELTA = NEW_POSITION_PNL - OLD_POSITION_PNL
-AUDIT_EVENT = "issue_2026_position_reconciled"
+AUDIT_APPLICATION_NAME = "issue-2026-p21354-f47982-f47983-e73017"
 
 
 class ReconciliationBlocked(RuntimeError):
@@ -102,7 +102,7 @@ def validate_broker_flat(positions: Sequence[Mapping[str, Any]],
     for item in positions:
         if not isinstance(item, Mapping) or not item.get("account"):
             raise ReconciliationBlocked("broker positions contain a row without account identity")
-        if item["account"] == ACCOUNT:
+        if _normalize_account(item["account"]) == _normalize_account(ACCOUNT):
             qty = item.get("quantity")
             try:
                 nonzero = Decimal(str(qty)) != 0
@@ -116,11 +116,17 @@ def validate_broker_flat(positions: Sequence[Mapping[str, Any]],
     for item in orders:
         if not isinstance(item, Mapping) or not item.get("account"):
             raise ReconciliationBlocked("broker orders contain a row without account identity")
-        if item["account"] == ACCOUNT:
+        if _normalize_account(item["account"]) == _normalize_account(ACCOUNT):
             raise ReconciliationBlocked(
                 f"broker still reports a working {ACCOUNT} order: "
                 f"{item.get('instrument')} id={item.get('id') or item.get('orderId')}"
             )
+
+
+def _normalize_account(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ReconciliationBlocked("broker account identity is blank or malformed")
+    return value.strip().casefold()
 
 
 def assert_executor_stopped(
@@ -128,25 +134,46 @@ def assert_executor_stopped(
 ) -> None:
     """Fail closed unless systemd is inactive and no live executor process remains."""
     try:
-        service = run(
-            ["systemctl", "is-active", "ralph-live.service"],
+        state = run(
+            ["systemctl", "show", "--property=ActiveState", "--value", "ralph-live.service"],
             check=False, capture_output=True, text=True, timeout=10,
         )
-        if service.stdout.strip() != "inactive" or service.returncode != 3:
+        if state.returncode != 0 or state.stdout.strip() != "inactive":
             raise ReconciliationBlocked(
                 "ralph-live.service must be confirmed inactive before reconciliation"
             )
+        main_pid = run(
+            ["systemctl", "show", "--property=MainPID", "--value", "ralph-live.service"],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        if main_pid.stdout.strip() != "0":
+            raise ReconciliationBlocked("ralph-live.service still reports a MainPID")
         procs = run(
-            ["ps", "-eo", "args="], check=True,
+            ["ps", "-eo", "pid=,args="], check=True,
             capture_output=True, text=True, timeout=10,
         )
     except ReconciliationBlocked:
         raise
     except Exception as exc:  # noqa: BLE001
         raise ReconciliationBlocked(f"could not verify executor stopped: {exc}") from exc
-    live_re = re.compile(r"(?:^|\s)python[^\n]*\s-m\s+src\.live(?:\s|$)")
-    if any(live_re.search(line) for line in procs.stdout.splitlines()):
-        raise ReconciliationBlocked("a `python -m src.live` executor process is still present")
+    for line in procs.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            _pid, command = line.strip().split(None, 1)
+            argv = shlex.split(command)
+        except (ValueError, TypeError) as exc:
+            raise ReconciliationBlocked("could not parse process list; executor absence is unproven") from exc
+        is_module_exec = any(
+            argv[index] == "-m" and index + 1 < len(argv)
+            and (argv[index + 1] == "src.live" or argv[index + 1].startswith("src.live."))
+            for index in range(len(argv))
+        )
+        is_script_exec = any(
+            arg.replace("\\", "/").endswith("src/live/__main__.py") for arg in argv
+        )
+        if is_module_exec or is_script_exec:
+            raise ReconciliationBlocked("a live executor process is still present")
 
 
 def build_plan(snapshot: Mapping[str, Any]) -> Plan:
@@ -342,6 +369,13 @@ def load_snapshot(session: Any) -> dict[str, Any]:
 
 def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
     """Apply atomic, row-count-guarded updates; caller owns transaction lifecycle."""
+    # The live_strategies AFTER trigger writes the established append-only audit row.
+    # Tag its application_name with the incident's exact position/fill/event IDs so
+    # the row can be correlated without inserting into nt_rejection_events, which is
+    # consumed by alert-outcome and remediation workflows.
+    session.execute(text("SELECT set_config('application_name', :name, true)"),
+                    {"name": AUDIT_APPLICATION_NAME})
+
     # Link both native fills for exact position attribution, leaving classification,
     # raw_json, order evidence, and reconciled_at untouched.
     for fill_id, classification, order_id, execution_id, side, price, matched_order_id, nt_time in (
@@ -402,23 +436,23 @@ def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
     if result.rowcount != 1:
         raise ReconciliationBlocked(f"strategy P&L adjustment affected {result.rowcount} rows")
 
-    result = session.execute(text("""
-        INSERT INTO nt_rejection_events
-            (strategy_id, sim_account, instrument, event_type, sim_pos,
-             reason, action_taken)
-        VALUES (:sid, :account, :instrument, :event_type, :position_id,
-                :reason, 'manual_incident_reconciliation')
-    """), {"sid": STRATEGY_ID, "account": ACCOUNT, "instrument": SYMBOL,
-          "event_type": AUDIT_EVENT, "position_id": POSITION_ID,
-          "reason": (
-              "Issue #2026 scoped reconciliation; native entry fill 47982, exit fill 47983, "
-              "filled close event 73017; position realized_pnl +465.00 -> -3355.00 "
-              "(delta -3820.00); total_pnl delta -3820.00; daily_pnl -370.00 -> -3725.00 "
-              "(daily delta -3355.00); pre_session_test classification "
-              "and nt_order_events/raw_json preserved."
-          )})
-    if result.rowcount != 1:
-        raise ReconciliationBlocked("incident audit row was not inserted")
+    audit_count = session.execute(text("""
+        SELECT count(*)
+          FROM public.live_strategies_audit
+         WHERE txid=txid_current() AND row_id=:sid AND operation='UPDATE'
+           AND application_name=:application_name
+           AND changed_columns @> ARRAY['total_pnl','daily_pnl']::text[]
+           AND (before_state->>'total_pnl')::numeric=:old_total
+           AND (after_state->>'total_pnl')::numeric=:new_total
+           AND (before_state->>'daily_pnl')::numeric=:old_daily
+           AND (after_state->>'daily_pnl')::numeric=:new_daily
+    """), {"sid": STRATEGY_ID, "application_name": AUDIT_APPLICATION_NAME,
+          "old_total": plan.old_total_pnl, "new_total": plan.new_total_pnl,
+          "old_daily": plan.old_daily_pnl, "new_daily": plan.new_daily_pnl}).scalar_one()
+    if audit_count != 1:
+        raise ReconciliationBlocked(
+            f"live_strategies_audit did not record exactly one incident row: {audit_count}"
+        )
 
 
 async def _broker_snapshot() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

@@ -111,8 +111,18 @@ def test_broker_preflight_allows_other_accounts_only_with_explicit_identity():
     )
 
 
+def test_broker_preflight_normalizes_account_case_and_whitespace():
+    with pytest.raises(fix.ReconciliationBlocked):
+        fix.validate_broker_flat(
+            [{"account": " simralph-4 ", "instrument": "NQ DEC26", "quantity": 1}], []
+        )
+
+
 class FakeResult:
     rowcount = 1
+
+    def scalar_one(self):
+        return 1
 
 
 class RecordingSession:
@@ -131,24 +141,50 @@ def test_apply_is_single_scope_keeps_fill_provenance_and_adjusts_total_by_delta_
     fix.apply_plan(session, snapshot, plan)
 
     sql = [statement.lower() for statement, _ in session.calls]
-    assert len(sql) == 5  # 2 fill links, position row, strategy row, one audit event
+    assert len(sql) == 6  # tx tag, 2 fill links, position, strategy, trigger audit check
     fill_sql = [s for s in sql if "update nt_executions" in s]
     assert len(fill_sql) == 2
     assert all("set classification" not in s for s in fill_sql)
     assert all("set raw_json" not in s for s in fill_sql)
     assert all("execution_id=:execution_id" in s and "price=:price" in s for s in fill_sql)
-    assert "update live_positions" in sql[2]
-    assert "where id=:pid" in sql[2] and "closed_at=:old_closed_at" in sql[2]
-    assert "close_reason='flatten'" in sql[2]
-    assert "set total_pnl=total_pnl+:total_delta" in sql[3]
-    assert "daily_pnl=daily_pnl+:daily_delta" in sql[3]
-    assert "last_trade_date=:old_last_trade_date" in sql[3]
-    assert "set daily_pnl" not in sql[3] and "set current_position" not in sql[3]
-    assert "insert into nt_rejection_events" in sql[4]
-    assert session.calls[3][1]["total_delta"] == Decimal("-3820.00")
-    assert session.calls[3][1]["daily_delta"] == Decimal("-3355.00")
-    assert session.calls[0][1]["classification"] == "matched_order"
-    assert session.calls[1][1]["classification"] == "pre_session_test"
+    assert "update live_positions" in sql[3]
+    assert "where id=:pid" in sql[3] and "closed_at=:old_closed_at" in sql[3]
+    assert "close_reason='flatten'" in sql[3]
+    assert "set total_pnl=total_pnl+:total_delta" in sql[4]
+    assert "daily_pnl=daily_pnl+:daily_delta" in sql[4]
+    assert "last_trade_date=:old_last_trade_date" in sql[4]
+    assert "set daily_pnl" not in sql[4] and "set current_position" not in sql[4]
+    assert "set_config('application_name'" in sql[0]
+    assert "from public.live_strategies_audit" in sql[5]
+    assert "nt_rejection_events" not in " ".join(sql)
+    assert session.calls[4][1]["total_delta"] == Decimal("-3820.00")
+    assert session.calls[4][1]["daily_delta"] == Decimal("-3355.00")
+    assert session.calls[1][1]["classification"] == "matched_order"
+    assert session.calls[2][1]["classification"] == "pre_session_test"
+
+
+def test_executor_preflight_requires_inactive_unit_no_pid_and_no_process():
+    answers = iter([
+        type("R", (), {"returncode": 0, "stdout": "inactive\n"})(),
+        type("R", (), {"returncode": 0, "stdout": "0\n"})(),
+        type("R", (), {"returncode": 0, "stdout": "123 python housekeeping.py\n"})(),
+    ])
+    fix.assert_executor_stopped(run=lambda *_a, **_k: next(answers))
+
+
+@pytest.mark.parametrize(("active", "pid", "process"), [
+    ("active", "0", ""),
+    ("inactive", "234", ""),
+    ("inactive", "0", "42 python -m src.live.executor"),
+])
+def test_executor_preflight_fails_closed(active, pid, process):
+    answers = iter([
+        type("R", (), {"returncode": 0, "stdout": active})(),
+        type("R", (), {"returncode": 0, "stdout": pid})(),
+        type("R", (), {"returncode": 0, "stdout": process})(),
+    ])
+    with pytest.raises(fix.ReconciliationBlocked):
+        fix.assert_executor_stopped(run=lambda *_a, **_k: next(answers))
 
 
 def test_apply_aborts_transaction_path_on_any_rowcount_mismatch():
