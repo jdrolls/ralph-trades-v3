@@ -220,15 +220,30 @@ export async function warnStopFloorProxyRisk(
       });
       return;
     }
-    if (!stopFloorProxyRisk(row.sl_ticks, row.floor)) return;
+    const stop = finiteOrNull(row.sl_ticks);
+    const floor = finiteOrNull(row.floor);
+    if (stop === null || floor === null) {
+      console.error('seat_enable_stop_floor_proxy_telemetry_unavailable', {
+        live_strategy_id: assignmentId,
+        activation_path: activationPath,
+        winnerId: row.winner_id ?? null,
+        sim_account_id: row.sim_account_id ?? null,
+        instrumentId: row.instrument_id ?? null,
+        sl_ticks: stop,
+        instrument_floor_ticks: floor,
+        reason: 'stop_or_floor_unavailable',
+      });
+      return;
+    }
+    if (!stopFloorProxyRisk(stop, floor)) return;
     console.error('🚨 seat_enable_stop_floor_proxy_broker_rejection_risk', {
       live_strategy_id: assignmentId,
       activation_path: activationPath,
       winnerId: row.winner_id ?? null,
       sim_account_id: row.sim_account_id ?? null,
       instrumentId: row.instrument_id ?? null,
-      sl_ticks: finiteOrNull(row.sl_ticks),
-      instrument_floor_ticks: finiteOrNull(row.floor),
+      sl_ticks: stop,
+      instrument_floor_ticks: floor,
       note: 'model stop floor is observational; broker rejection remains visible and activation is not widened',
     });
   } catch {

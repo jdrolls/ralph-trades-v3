@@ -286,13 +286,23 @@ describe('fast activation gate and acknowledgement classification', () => {
     expect(calls[0]?.[1]).toMatchObject({ live_strategy_id: 42, activation_path: 'fast_activation', sl_ticks: 4, instrument_floor_ticks: 5 });
   });
 
-  test('logs absent, non-numeric, and NaN proxy stops for direct enable, while a valid floor is quiet', async () => {
-    for (const slTicks of [null, 'not-a-number', Number.NaN]) {
+  test('logs unavailable telemetry, never measured risk, for absent or unparseable stops and floors', async () => {
+    for (const { slTicks, floor, expectedStop, expectedFloor } of [
+      { slTicks: undefined, floor: 5, expectedStop: null, expectedFloor: 5 },
+      { slTicks: 'not-a-number', floor: 5, expectedStop: null, expectedFloor: 5 },
+      { slTicks: Number.NaN, floor: 5, expectedStop: null, expectedFloor: 5 },
+      { slTicks: 5, floor: null, expectedStop: 5, expectedFloor: null },
+    ]) {
       const calls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({
-        sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: slTicks, floor: 5,
+        sim_account_id: 2, winner_id: 'winner-2', instrument_id: 'NQ.v.0', sl_ticks: slTicks, floor,
       }), 43, 'direct_enable'));
-      expect(calls).toHaveLength(1);
-      expect(calls[0]?.[1]).toMatchObject({ activation_path: 'direct_enable', sl_ticks: null });
+      expect(calls).toEqual([['seat_enable_stop_floor_proxy_telemetry_unavailable', expect.objectContaining({
+        activation_path: 'direct_enable',
+        sl_ticks: expectedStop,
+        instrument_floor_ticks: expectedFloor,
+        reason: 'stop_or_floor_unavailable',
+      })]]);
+      expect(calls.some(([event]) => event === '🚨 seat_enable_stop_floor_proxy_broker_rejection_risk')).toBe(false);
     }
     expect(stopFloorProxyRisk(5, 5)).toBe(false);
     const validCalls = await capturedErrors(() => warnStopFloorProxyRisk(diagnosticQuery({

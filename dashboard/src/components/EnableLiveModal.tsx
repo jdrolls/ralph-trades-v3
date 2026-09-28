@@ -18,11 +18,10 @@ const TITLE_ID = 'enable-live-title';
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])';
 
-// #565: limits are DERIVED server-side from the seat's firm + trail type
-// (api/src/lib/firm-rules.ts deriveSeatLimits). The modal no longer hardcodes
-// Apex 50K values — it omits the fields unless the operator explicitly
-// overrides, so the normal workflow can't seed firm-mismatched limits
-// (the old hardcoded-Apex POST bypassed derivation for every other firm).
+// Omitted limits are sent as absent fields. The enable endpoint stores NULL
+// rather than deriving or tightening an internal limit from firm metadata.
+// Operators may provide explicit limits, but neither limit is required here;
+// broker and firm restrictions remain independently authoritative.
 
 export function buildEnablePayload(opts: {
   accountId: number;
@@ -108,9 +107,8 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, o
     if (requiresInteger && backtest < 1) return 1;
     return backtest;
   });
-  // #565: null = "derive from firm" (field omitted from the POST). The API
-  // resolves the seat's firm + apex_trail_type and applies the backtest-modeled
-  // limits; a number here is an explicit operator override.
+  // null omits the field from the POST. A configured Daily Loss Limit is an
+  // internal breaker; max drawdown is stored as reference and telemetry.
   const [maxDrawdown, setMaxDrawdown] = useState<number | null>(null);
   const [dailyLossLimit, setDailyLossLimit] = useState<number | null>(null);
   const [maxPositions, setMaxPositions] = useState(1);
@@ -293,7 +291,7 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, o
               <input
                 type="number"
                 value={maxDrawdown ?? ''}
-                placeholder="derived from firm"
+                placeholder="optional — leave unset"
                 onChange={(e) => setMaxDrawdown(e.target.value === '' ? null : Number(e.target.value))}
                 min={500}
                 step={500}
@@ -306,7 +304,7 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, o
               <input
                 type="number"
                 value={dailyLossLimit ?? ''}
-                placeholder="derived from firm"
+                placeholder="optional — leave unset"
                 onChange={(e) => setDailyLossLimit(e.target.value === '' ? null : Number(e.target.value))}
                 min={100}
                 step={100}
@@ -329,7 +327,7 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, o
             </div>
           </div>
           <div className="text-xs text-ralph-muted">
-            Leave blank to derive from the seat&apos;s firm + trail type (backtest-modeled limits). Enter a value only to explicitly override.
+            Leave blank to keep these internal settings absent; limits are not derived from the firm. Only a positive Daily Loss Limit configured for this seat is Ralph&apos;s enforced internal money-path breaker. Trailing drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto. Broker and firm restrictions still apply.
           </div>
 
           {error && (

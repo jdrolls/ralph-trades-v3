@@ -108,6 +108,21 @@ describe('EnableLiveModal markup', () => {
     expect(html).toContain('type="button"');
   });
 
+  test('risk-limit copy distinguishes the daily-loss breaker from drawdown telemetry', () => {
+    const html = renderModal({
+      id: 'w-risk',
+      name: 'orb-NQ',
+      contract_size: 1,
+      instrument_id: 'NQ.v.0',
+    });
+    expect(html).toContain('placeholder="optional — leave unset"');
+    expect(html).toContain('limits are not derived from the firm');
+    expect(html).toContain('Only a positive Daily Loss Limit configured for this seat is Ralph');
+    expect(html).toContain('enforced internal money-path breaker.');
+    expect(html).toContain('Trailing drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto.');
+    expect(html).toContain('Broker and firm restrictions still apply.');
+  });
+
   test('SI.v.0 fractional size uses mini step and shows exact SIL quantity', () => {
     const html = renderModal({
       id: 'w2',
