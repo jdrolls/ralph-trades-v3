@@ -665,13 +665,30 @@ class CrossTradeTrader:
             raw = [o for o in raw if o.get("account", "") == account_name]
         return raw
 
-    async def get_executions(self, account_name: Optional[str] = None) -> list[dict]:
-        """Get recent executions (fills) via REST API."""
+    async def get_executions(
+        self, account_name: Optional[str] = None, *, raise_on_degraded: bool = False,
+    ) -> list[dict]:
+        """Get recent executions (fills) via REST API.
+
+        Strict callers propagate degraded reads so a malformed response cannot
+        masquerade as a valid empty execution set.
+        """
         try:
-            return await self.client.get_executions(account_name)
+            executions = await self.client.get_executions(
+                account_name, raise_on_degraded=raise_on_degraded,
+            )
         except Exception as e:
+            if raise_on_degraded:
+                raise
             log.warning("get_executions_failed: %s", str(e))
             return []
+        if account_name:
+            executions = [
+                execution for execution in executions
+                if str(execution.get("account", "")).strip().casefold()
+                == account_name.strip().casefold()
+            ]
+        return executions
 
     async def get_accounts(self) -> list[dict]:
         """Get all NinjaTrader accounts visible to CrossTrade."""

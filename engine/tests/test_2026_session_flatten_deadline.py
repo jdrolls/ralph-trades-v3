@@ -7,7 +7,7 @@ a slow reconciliation and the monitor run concurrently against one fake clock.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -35,26 +35,62 @@ class StrictBroker:
         self.clock = clock
         self.fill_on_send = fill_on_send
         self.open = True
+        self.hide_positions = False
+        self.reopen_after_first_empty = False
         self.send_times: list[datetime] = []
         self.reads: list[tuple[str | None, bool]] = []
+        self.position_reads = 0
+        self.executions: list[dict[str, object]] = []
+        self.orders: list[dict[str, object]] = []
 
     async def flatten_position(self, account_name: str, instrument: str) -> bool:
         self.send_times.append(self.clock.now)
         if self.fill_on_send:
             self.open = False
+            self.executions.append({
+                "account": account_name,
+                "instrument": "NQ SEP26",
+                "marketPosition": "Short",
+                "isExit": True,
+                "quantity": 1,
+                "orderId": "close-order-1",
+                "epoch": int(self.clock.now.astimezone(timezone.utc).timestamp() * 1000),
+            })
         return True  # webhook ACK; verification below remains authoritative
 
     async def get_positions(
         self, account_name: str | None = None, raise_on_degraded: bool = False,
     ) -> list[SimpleNamespace]:
         self.reads.append((account_name, raise_on_degraded))
+        self.position_reads += 1
         assert raise_on_degraded, "all flatten verification reads must be strict"
-        if not self.open:
+        if self.reopen_after_first_empty and self.position_reads > 1:
+            return [SimpleNamespace(
+                account_name="SimRalph-4", instrument="NQ DEC26", net_pos=1,
+                avg_price=21000.0,
+            )]
+        if not self.open or self.hide_positions:
             return []
         return [SimpleNamespace(
             account_name="SimRalph-4", instrument="NQ SEP26", net_pos=1,
             avg_price=21000.0,
         )]
+
+    async def get_executions(
+        self, account_name: str | None = None, *, raise_on_degraded: bool = False,
+    ) -> list[dict[str, object]]:
+        assert raise_on_degraded
+        if account_name:
+            return [e for e in self.executions if e["account"] == account_name]
+        return list(self.executions)
+
+    async def get_orders(
+        self, account_name: str | None = None, *, raise_on_degraded: bool = False,
+    ) -> list[dict[str, object]]:
+        assert raise_on_degraded
+        if account_name:
+            return [o for o in self.orders if o.get("account") == account_name]
+        return list(self.orders)
 
 
 def _session() -> SessionConfig:
@@ -314,7 +350,7 @@ async def test_deadline_monitor_beats_112_878_second_await_bound_reconcile(monke
     assert len(broker.send_times) == 1, "per-seat claim prevents duplicate close webhooks"
     assert broker.open is False, "ACK alone is insufficient: fake broker only became flat on fill"
     assert strategy.current_position == 0
-    assert broker.reads == [("SimRalph-4", True)], "strict account-scoped verification remains required"
+    assert broker.reads.count(("SimRalph-4", True)) == 2, "both flat snapshots are strict and account-scoped"
     executor._notify_flatten_deadline_missed.assert_not_awaited()
 
 
@@ -368,7 +404,8 @@ async def test_real_run_startup_reconcile_cannot_starve_deadline_monitor(monkeyp
     )
     assert broker.open is False
     assert strategy.current_position == 0
-    assert broker.reads == [("SimRalph-4", True), (None, True)]
+    assert broker.reads.count(("SimRalph-4", True)) == 2
+    assert broker.reads.count((None, True)) == 1
 
 
 @pytest.mark.asyncio
@@ -487,3 +524,116 @@ async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> 
     assert len(broker.send_times) == 1
     assert broker.open is False
     assert broker.reads == [("SimRalph-4", True)]
+
+
+@pytest.mark.asyncio
+async def test_session_close_empty_snapshot_and_ack_without_native_fill_keeps_ledger_open(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    broker.hide_positions = True  # valid-looking transient empty snapshot
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert len(broker.send_times) == 1
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+    executor._quarantine_orphan.assert_called_once_with(strategy, "NQ.v.0")
+    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+
+
+@pytest.mark.asyncio
+async def test_session_close_requires_matching_native_exit_and_no_working_orders(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert len(broker.executions) == 1
+    assert strategy.current_position == 0
+    executor._close_position.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"account": "SimRalph-5"},
+        {"instrument": "SIL SEP26"},
+        {"marketPosition": "Long"},
+        {"quantity": 2},
+    ],
+)
+async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatch, override) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    broker.hide_positions = True
+    broker.executions = [{
+        "account": "SimRalph-4",
+        "instrument": "NQ SEP26",
+        "marketPosition": "Short",
+        "isExit": True,
+        "quantity": 1,
+        "orderId": "close-order-1",
+        "epoch": int(clock.now.astimezone(timezone.utc).timestamp() * 1000),
+        **override,
+    }]
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_session_close_keeps_ledger_open_while_matching_working_order_remains(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    broker.orders = [{
+        "account": "SimRalph-4",
+        "instrument": "NQ DEC26",
+        "orderId": "protective-stop",
+        "quantity": 1,
+    }]
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_session_close_rechecks_flat_after_fill_and_order_evidence(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    broker.reopen_after_first_empty = True
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.position_reads == 2
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()

@@ -11516,9 +11516,11 @@ class StrategyExecutor:
                     return
                 # A closeposition ACK only proves webhook receipt. Do not send a
                 # second account-wide close when the broker-side outcome is still
-                # unknown; strict verification records the unresolved risk.
+                # unknown; strict verification records the unresolved risk. The
+                # session-close ledger transition additionally needs native fill
+                # evidence and a clean working-order snapshot.
                 flatten_success = await self._flatten_with_verify(
-                    strategy, ct_instrument, retries=1,
+                    strategy, ct_instrument, retries=1, require_exit_evidence=True,
                 )
             else:
                 await self.trader.flatten_position(strategy.tradovate_account_id, strategy.contract_id)
@@ -11599,12 +11601,15 @@ class StrategyExecutor:
 
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
+        *, require_exit_evidence: bool = False,
     ) -> bool:
         """V4.1.16: Flatten + verify the broker actually closed the position.
 
         Returns True only if a follow-up CT /positions check shows the position
-        gone. Webhook success is fire-and-forget on CrossTrade — verification is
-        the only way to know it actually executed.
+        gone. Session-close callers also require an exact native exit execution
+        and no remaining working order on the same account/instrument: one
+        empty-but-valid positions snapshot is not evidence that closeposition
+        filled.
 
         V4.1.37 (issue #221): every attempt also writes a forensic record to
         logs/flatten_retry.log via log_flatten_attempt so 2026-05-13-style
@@ -11626,6 +11631,11 @@ class StrategyExecutor:
                 )
                 return False
             t0 = _time_mod.monotonic()
+            attempt_started = (
+                self._session_flatten_now(strategy.session).astimezone(timezone.utc)
+                if require_exit_evidence and getattr(strategy, "session", None) is not None
+                else datetime.now(timezone.utc)
+            )
             send_error: Optional[str] = None
             verify_error: Optional[str] = None
             still_open: Optional[bool] = None
@@ -11652,10 +11662,59 @@ class StrategyExecutor:
                     raise_on_degraded=True,
                 )
                 still_open = any(
-                    p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                    instrument_matches(p.instrument, base_symbol)
                     for p in ct_positions
                 )
                 if not still_open:
+                    if require_exit_evidence:
+                        if not await self._session_close_has_native_exit_evidence(
+                            strategy, base_symbol, attempt_started,
+                        ):
+                            verify_error = "no exact native exit execution for this close attempt"
+                            log.warning(
+                                "session_flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
+                                strategy.id, strategy.broker_account_name, ct_instrument,
+                            )
+                            raise RuntimeError(verify_error)
+                        orders = await self.ct_trader.get_orders(raise_on_degraded=True)
+                        account = strategy.broker_account_name.strip().casefold()
+                        matching_orders = []
+                        for order in orders:
+                            order_instrument = order.get("instrument", "") or ""
+                            if not instrument_matches(order_instrument, base_symbol):
+                                continue
+                            order_account = order.get("account")
+                            if order_account is None:
+                                matching_orders.append("<unknown-account>")
+                            elif str(order_account).strip().casefold() == account:
+                                matching_orders.append(
+                                    order.get("orderId") or order.get("id") or "<unknown-order>"
+                                )
+                        if matching_orders:
+                            verify_error = "working same-account instrument orders remain"
+                            log.warning(
+                                "session_flatten_working_orders_remain: strategy_id=%d account=%s instrument=%s order_ids=%s",
+                                strategy.id, strategy.broker_account_name, ct_instrument,
+                                matching_orders,
+                            )
+                            raise RuntimeError(verify_error)
+                        # One empty strict read can be a transient account
+                        # snapshot. Re-read after fill/order evidence and require
+                        # the exact account/root to remain flat before booking.
+                        final_positions = await self.ct_trader.get_positions(
+                            strategy.broker_account_name,
+                            raise_on_degraded=True,
+                        )
+                        if any(
+                            instrument_matches(p.instrument, base_symbol)
+                            for p in final_positions
+                        ):
+                            verify_error = "position reappeared on final strict broker snapshot"
+                            log.warning(
+                                "session_flatten_final_position_reappeared: strategy_id=%d account=%s instrument=%s",
+                                strategy.id, strategy.broker_account_name, ct_instrument,
+                            )
+                            raise RuntimeError(verify_error)
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,
@@ -11691,7 +11750,57 @@ class StrategyExecutor:
                 verify_error=verify_error,
                 still_open_after=still_open,
             )
+            # A session close is a single-shot account-wide mutation. If its
+            # outcome cannot be proven, retain/quarantine the position instead
+            # of issuing another close while a prior order may still be live.
+            if require_exit_evidence:
+                return False
         return False
+
+    async def _session_close_has_native_exit_evidence(
+        self, strategy: LiveStrategy, base_symbol: str, attempt_started: datetime,
+    ) -> bool:
+        """Require exact account/root/side/quantity native executions after send.
+
+        CrossTrade's execution endpoint reports NinjaTrader executions. A webhook
+        ACK or an empty position snapshot cannot substitute for an execution.
+        Requiring one native order id whose closing-side executions sum to the
+        strategy's pre-close net size avoids combining unrelated partial orders.
+        """
+        position_qty = int(getattr(strategy, "current_position", 0) or 0)
+        if position_qty == 0:
+            return False
+        expected_side = "Short" if position_qty > 0 else "Long"
+        expected_qty = abs(position_qty)
+        account = strategy.broker_account_name.strip().casefold()
+        # NT timestamps and executor timestamps can differ slightly. The small
+        # two-second lower-bound allowance handles clock skew while keeping the
+        # candidate window tied to this close attempt.
+        earliest_epoch = attempt_started.timestamp() - 2.0
+        executions = await self.ct_trader.get_executions(
+            strategy.broker_account_name, raise_on_degraded=True,
+        )
+        by_order: dict[str, int] = {}
+        for execution in executions:
+            if str(execution.get("account", "")).strip().casefold() != account:
+                continue
+            if not instrument_matches(execution.get("instrument", "") or "", base_symbol):
+                continue
+            if execution.get("isExit") is not True:
+                continue
+            if str(execution.get("marketPosition", "")).strip().casefold() != expected_side.casefold():
+                continue
+            try:
+                execution_epoch = float(execution.get("epoch")) / 1000.0
+                quantity = int(execution.get("quantity"))
+            except (TypeError, ValueError):
+                continue
+            order_id = execution.get("orderId")
+            if execution_epoch < earliest_epoch or quantity <= 0 or not order_id:
+                continue
+            key = str(order_id)
+            by_order[key] = by_order.get(key, 0) + quantity
+        return expected_qty in by_order.values()
 
     def _eval_profit_target_reached(
         self,

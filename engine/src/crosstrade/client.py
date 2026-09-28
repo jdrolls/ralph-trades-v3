@@ -13,6 +13,7 @@ import logging
 import random
 import time
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -389,15 +390,43 @@ class CrossTradeClient:
         """Get status of a specific order."""
         return await self.get(f"/orders/{order_id}/status")
 
-    async def get_executions(self, account: Optional[str] = None) -> list[dict]:
-        """Get recent executions (fills)."""
-        if account:
+    async def get_executions(
+        self, account: Optional[str] = None, *, raise_on_degraded: bool = False,
+    ) -> list[dict]:
+        """Get recent executions (fills).
+
+        Strict callers fail closed on malformed/error envelopes instead of
+        treating them as an empty fill set.
+        """
+        if raise_on_degraded and account:
+            # The supported NT8 route is account-scoped in the path. The older
+            # /executions?account= query is not implemented by current CrossTrade
+            # and returns 404; fail-closed verification must use the native route.
+            result = await self.get(
+                f"/accounts/{quote(account, safe='')}/executions?lookbackTime=900"
+            )
+        elif account:
             result = await self.get(f"/executions?account={account}")
         else:
             result = await self.get("/executions")
+        if raise_on_degraded and isinstance(result, dict) and result.get("success") is False:
+            raise CrossTradeAPIError(f"failed /executions response: {str(result)[:200]}")
         if isinstance(result, dict) and "executions" in result:
-            return result["executions"]
-        return result if isinstance(result, list) else []
+            executions = result["executions"]
+            if isinstance(executions, list):
+                return executions
+            if raise_on_degraded:
+                raise CrossTradeAPIError(
+                    f"degraded /executions response ('executions' is not a list): {str(result)[:200]}"
+                )
+            return []
+        if isinstance(result, list):
+            return result
+        if raise_on_degraded:
+            raise CrossTradeAPIError(
+                f"malformed /executions response (no 'executions' list): {str(result)[:200]}"
+            )
+        return []
 
 
 class CrossTradeAPIError(Exception):
