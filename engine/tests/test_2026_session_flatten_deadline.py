@@ -607,6 +607,30 @@ async def test_session_close_pages_pre_send_exception_after_claim() -> None:
     assert strategy.current_position == 1
     executor._notify_flatten_deadline_missed.assert_awaited_once()
     executor._close_position.assert_not_called()
+    assert strategy.id not in executor._session_flatten_attempted_dates
+
+    executor._is_cme_market_open = lambda **_kwargs: True
+    await executor._flatten_session_strategy(strategy)
+    assert len(broker.send_times) == 1
+
+
+@pytest.mark.asyncio
+async def test_tradovate_session_close_false_result_preserves_ledger() -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+    executor.broker = "tradovate"
+    executor.trader = SimpleNamespace(flatten_position=AsyncMock(return_value=False))
+    strategy.tradovate_account_id = 5
+    strategy.contract_id = 123
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+    executor._quarantine_orphan.assert_called_once_with(
+        strategy, "NQ.v.0", suppress_recovery=False,
+    )
 
 
 @pytest.mark.asyncio

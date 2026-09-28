@@ -11490,11 +11490,13 @@ class StrategyExecutor:
             return
         ct_instrument = strategy.live_instrument_id or strategy.instrument_id
         send_started = False
+        terminal_pre_send = False
         try:
             # Re-check immediately before entering either broker path. A monitor
             # can awaken precisely at the boundary; a close webhook after closure
             # can remove an OCO before the broker rejects the market order.
             if not self._is_cme_market_open(instrument=ct_instrument):
+                terminal_pre_send = True
                 log.critical(
                     "session_flatten_deadline_missed_market_closed: strategy_id=%d account=%s instrument=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument,
@@ -11509,6 +11511,7 @@ class StrategyExecutor:
             # Other emergency exit paths intentionally retain their own policy.
             now = self._session_flatten_now(strategy.session)
             if self.broker == "crosstrade" and not cme_exit_send_safe(ct_instrument, now):
+                terminal_pre_send = True
                 log.critical(
                     "session_flatten_exit_send_cutoff: strategy_id=%d account=%s instrument=%s now=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
@@ -11546,8 +11549,9 @@ class StrategyExecutor:
                 )
             else:
                 send_started = True
-                await self.trader.flatten_position(strategy.tradovate_account_id, strategy.contract_id)
-                flatten_success = True
+                flatten_success = bool(await self.trader.flatten_position(
+                    strategy.tradovate_account_id, strategy.contract_id,
+                ))
 
             if flatten_success:
                 if self.broker == "crosstrade":
@@ -11625,6 +11629,14 @@ class StrategyExecutor:
         finally:
             if self.broker == "crosstrade":
                 strategy._session_close_verified_exit_price = None
+            if not send_started and not terminal_pre_send:
+                # A transient calendar/collision exception before any broker
+                # mutation must not consume the only close attempt for this
+                # session. The next monitor tick rechecks market hours and the
+                # conservative send cutoff before it can send.
+                attempts = getattr(self, "_session_flatten_attempted_dates", None)
+                if attempts is not None:
+                    attempts.pop(strategy.id, None)
             self._flatten_pending.discard(strategy.id)
 
     async def _flatten_session_snapshot(self, strategy_ids: set[int]) -> None:
