@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -223,6 +223,242 @@ def test_clean_copy_trade_day_has_no_findings_when_mirror_fills_match_source_pnl
     ]
 
     assert audit.build_copy_trade_parity_findings(positions, mirror_fills) == []
+
+
+def test_missing_expected_entry_surfaces_nearby_fill_on_other_configured_follower(capsys):
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 28, 13, 40, 44)
+    closed = _utc(2026, 9, 28, 13, 41, 44)
+    other_follower = "SIM-FOLLOWER-B"
+    expected = {
+        **_position(601, opened, closed, 5.0),
+        "instrument_id": "M2K.v.0",
+        "contract_symbol": "M2K DEC26",
+        "quantity": 2,
+    }
+    expected["realized_pnl"] = 161.0
+    # This other position makes the candidate account a configured follower in
+    # the audit input without giving it a same-time M2K source position.
+    configured_other = {
+        **_position(602, _utc(2026, 9, 28, 15, 0), _utc(2026, 9, 28, 15, 1), 0.0),
+        "mirror_account": other_follower,
+        "instrument_id": "MNQ.v.0",
+        "contract_symbol": "MNQ DEC26",
+    }
+    source_fills = [
+        {**_fill("Long", 2000.0, opened, account=SOURCE, classification="matched_order", quantity=2), "instrument": "M2K DEC26"},
+        {**_fill("Short", 2016.1, closed, account=SOURCE, classification="matched_position_exit", quantity=2), "instrument": "M2K DEC26"},
+    ]
+    mirror_fills = [
+        {**_fill("Long", 2000.0, opened - timedelta(milliseconds=400), account=other_follower,
+                 classification="mirror", quantity=2), "instrument": "M2K DEC26"},
+        # The expected follower is active in the session, on MNQ; the M2K
+        # source execution was still missing from that exact account.
+        {**_fill("Long", 20000.0, opened, account=MIRROR, classification="mirror"),
+         "instrument": "MNQ DEC26"},
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [expected, configured_other], mirror_fills, source_fills,
+    )
+    record = next(r for r in records if r["live_strategy_id"] == expected["live_strategy_id"])
+    position = record["positions"][0]
+
+    assert record["kind"] == "F_COPY_TRADE_PNL_DIVERGENCE"
+    assert position["position_id"] == 601
+    assert position["missing_or_bad_mirror_fills"] is True
+    assert position["possible_cross_follower_fills"] == [{
+        "account": other_follower,
+        "instrument": "M2K DEC26",
+        "side": "Long",
+        "quantity": 2.0,
+        "nt_time": opened - timedelta(milliseconds=400),
+        "delta_seconds": 0.4,
+    }]
+    position["possible_cross_follower_fills"] *= 5
+    audit.print_copy_trade_parity(records)
+    output = capsys.readouterr().out
+    assert "possible_cross_follower_fills=[SIM-FOLLOWER-B Long 2 M2K DEC26" in output
+    assert "(+1 more; total=5)" in output
+    assert "not proof of route causation" in output
+
+
+def test_missing_mnq_entry_surfaces_the_reverse_crossed_follower_direction():
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 28, 13, 40, 44)
+    closed = _utc(2026, 9, 28, 13, 41, 44)
+    expected_follower = "SIM-FOLLOWER-B"
+    other_follower = MIRROR
+    expected = {
+        **_position(605, opened, closed, 80.0),
+        "live_strategy_id": 562,
+        "source_account": "SIM-SOURCE-B",
+        "mirror_account": expected_follower,
+        "instrument_id": "MNQ.v.0",
+        "contract_symbol": "MNQ DEC26",
+        "quantity": -2,
+    }
+    configured_other = {
+        **_position(606, _utc(2026, 9, 28, 15, 0), _utc(2026, 9, 28, 15, 1), 0.0),
+        "live_strategy_id": 563,
+        "mirror_account": other_follower,
+        "instrument_id": "M2K.v.0",
+        "contract_symbol": "M2K DEC26",
+    }
+    source_fills = [
+        {**_fill("Short", 20000.0, opened, account="SIM-SOURCE-B", classification="matched_order", quantity=2), "instrument": "MNQ DEC26"},
+        {**_fill("Long", 20020.0, closed, account="SIM-SOURCE-B", classification="matched_position_exit", quantity=2), "instrument": "MNQ DEC26"},
+    ]
+    mirror_fills = [
+        {**_fill("Short", 20000.0, opened - timedelta(milliseconds=400), account=other_follower,
+                 quantity=2), "instrument": "MNQ DEC26"},
+        {**_fill("Long", 5000.0, opened, account=expected_follower), "instrument": "M2K DEC26"},
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [expected, configured_other], mirror_fills, source_fills,
+    )
+    record = next(r for r in records if r["live_strategy_id"] == expected["live_strategy_id"])
+    position = record["positions"][0]
+
+    assert position["possible_cross_follower_fills"][0]["account"] == other_follower
+    assert position["possible_cross_follower_fills"][0]["side"] == "Short"
+    assert position["possible_cross_follower_fills"][0]["quantity"] == 2.0
+    assert position["possible_cross_follower_fills"][0]["delta_seconds"] == 0.4
+
+
+def test_cross_follower_diagnostic_rejects_wrong_contract_and_out_of_window_fill():
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 28, 13, 40, 44)
+    closed = _utc(2026, 9, 28, 13, 41, 44)
+    expected = {
+        **_position(601, opened, closed, 161.0),
+        "instrument_id": "M2K.v.0",
+        "contract_symbol": "M2K DEC26",
+        "quantity": 2,
+    }
+    other_follower = "SIM-FOLLOWER-B"
+    configured_other = {
+        **_position(602, _utc(2026, 9, 28, 15, 0), _utc(2026, 9, 28, 15, 1), 0.0),
+        "mirror_account": other_follower,
+        "instrument_id": "MNQ.v.0",
+        "contract_symbol": "MNQ DEC26",
+    }
+    source_fills = [
+        {**_fill("Long", 2000.0, opened, account=SOURCE, classification="matched_order", quantity=2), "instrument": "M2K DEC26"},
+        {**_fill("Short", 2016.1, closed, account=SOURCE, classification="matched_position_exit", quantity=2), "instrument": "M2K DEC26"},
+    ]
+    mirror_fills = [
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=1), account=other_follower, quantity=2),
+         "instrument": "M2K MAR27"},
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=121), account=other_follower, quantity=2),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=1), account="unconfigured", quantity=2),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, None, account=other_follower, quantity=2),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, "not-a-timestamp", account=other_follower, quantity=2),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=1), account=other_follower, quantity=float("nan")),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=1), account=other_follower, quantity=None),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=1), account=other_follower, quantity="bad"),
+         "instrument": "M2K DEC26"},
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [expected, configured_other], mirror_fills, source_fills,
+    )
+    record = next(r for r in records if r["live_strategy_id"] == expected["live_strategy_id"])
+    position = record["positions"][0]
+
+    assert position["possible_cross_follower_fills"] == []
+
+
+def test_split_candidate_fills_match_residual_but_bystander_full_size_does_not():
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 28, 13, 40, 44)
+    closed = _utc(2026, 9, 28, 13, 41, 44)
+    other_follower = "SIM-FOLLOWER-B"
+    expected = {
+        **_position(601, opened, closed, 161.0),
+        "instrument_id": "M2K.v.0", "contract_symbol": "M2K DEC26", "quantity": 2,
+    }
+    configured_other = {
+        **_position(602, _utc(2026, 9, 28, 15, 0), _utc(2026, 9, 28, 15, 1), 0.0),
+        "mirror_account": other_follower,
+        "instrument_id": "MNQ.v.0", "contract_symbol": "MNQ DEC26",
+    }
+    source_fills = [
+        {**_fill("Long", 2000.0, opened, account=SOURCE, classification="matched_order", quantity=2), "instrument": "M2K DEC26"},
+        {**_fill("Short", 2016.1, closed, account=SOURCE, classification="matched_position_exit", quantity=2), "instrument": "M2K DEC26"},
+    ]
+    split_candidates = [
+        {**_fill("Long", 2000.0, opened - timedelta(seconds=1), account=other_follower, quantity=1), "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened + timedelta(seconds=1), account=other_follower, quantity=1), "instrument": "M2K DEC26"},
+    ]
+    split_records = audit.build_copy_trade_parity_records(
+        [expected, configured_other], split_candidates, source_fills,
+    )
+    split_position = next(
+        r for r in split_records if r["live_strategy_id"] == expected["live_strategy_id"]
+    )["positions"][0]
+    assert sum(item["quantity"] for item in split_position["possible_cross_follower_fills"]) == 2.0
+
+    partial_expected = {**expected, "position_id": 603}
+    residual_fills = [
+        {**_fill("Long", 2000.0, opened + timedelta(milliseconds=100), account=MIRROR, quantity=1),
+         "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened + timedelta(milliseconds=200), account=other_follower, quantity=2),
+         "instrument": "M2K DEC26"},
+    ]
+    residual_records = audit.build_copy_trade_parity_records(
+        [partial_expected, configured_other], residual_fills, source_fills,
+    )
+    residual_position = next(
+        r for r in residual_records if r["live_strategy_id"] == partial_expected["live_strategy_id"]
+    )["positions"][0]
+    assert residual_position["possible_cross_follower_fills"] == []
+
+
+def test_candidate_fill_consumed_as_another_positions_expected_entry_is_excluded():
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 9, 28, 13, 40, 44)
+    closed = _utc(2026, 9, 28, 13, 41, 44)
+    other_follower = "SIM-FOLLOWER-B"
+    missing = {
+        **_position(601, opened, closed, 5.0),
+        "instrument_id": "M2K.v.0", "contract_symbol": "M2K DEC26",
+    }
+    copied_for_other_source = {
+        **_position(604, opened, closed, 5.0),
+        "source_account": "SimCT-Other-1", "mirror_account": other_follower,
+        "instrument_id": "M2K.v.0", "contract_symbol": "M2K DEC26",
+    }
+    configured_witness = {
+        **_position(602, _utc(2026, 9, 28, 15, 0), _utc(2026, 9, 28, 15, 1), 0.0),
+        "mirror_account": other_follower,
+        "instrument_id": "MNQ.v.0", "contract_symbol": "MNQ DEC26",
+    }
+    source_fills = [
+        {**_fill("Long", 2000.0, opened, account=SOURCE, classification="matched_order"), "instrument": "M2K DEC26"},
+        {**_fill("Short", 2001.0, closed, account=SOURCE, classification="matched_position_exit"), "instrument": "M2K DEC26"},
+        {**_fill("Long", 2000.0, opened, account="SimCT-Other-1", classification="matched_order"), "instrument": "M2K DEC26"},
+        {**_fill("Short", 2001.0, closed, account="SimCT-Other-1", classification="matched_position_exit"), "instrument": "M2K DEC26"},
+    ]
+    mirror_fills = [
+        {**_fill("Long", 2000.0, opened, account=other_follower), "instrument": "M2K DEC26"},
+    ]
+
+    records = audit.build_copy_trade_parity_records(
+        [missing, copied_for_other_source, configured_witness], mirror_fills, source_fills,
+    )
+    missing_position = next(
+        r for r in records if r["live_strategy_id"] == missing["live_strategy_id"]
+    )["positions"][0]
+
+    assert missing_position["possible_cross_follower_fills"] == []
 
 
 def test_partial_mirror_fills_replay_as_clean_fifo_roundtrip():

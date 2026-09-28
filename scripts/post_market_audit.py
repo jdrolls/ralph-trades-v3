@@ -4846,6 +4846,18 @@ def build_copy_trade_parity_records(
     mirror_accounts_with_telemetry = {
         account for account, _root in mirror_by_account_root
     }
+    configured_follower_accounts = {
+        str(pos.get("mirror_account")).strip()
+        for pos in source_positions or []
+        if pos.get("mirror_account") and str(pos.get("mirror_account")).strip()
+    }
+    mirror_by_contract_side: dict[tuple[str, str], list[tuple[str, int, dict]]] = defaultdict(list)
+    for (account, _root), account_fills in mirror_by_account_root.items():
+        for fill_idx, fill in account_fills:
+            contract = " ".join(str(fill.get("instrument") or "").upper().split())
+            side = str(fill.get("side") or "").strip().lower()
+            if contract and side in {"long", "short"}:
+                mirror_by_contract_side[(contract, side)].append((account, fill_idx, fill))
 
     rejection_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
     for idx, event in enumerate(mirror_rejections or []):
@@ -5251,11 +5263,13 @@ def build_copy_trade_parity_records(
     mirror_rejections_by_sorted_idx: dict[int, list[dict]] = {}
     mirror_unrecorded_entry_by_sorted_idx: dict[int, dict] = {}
     mirror_next_entry_anchor_by_sorted_idx: dict[int, pd.Timestamp] = {}
+    consumed_mirror_fill_indices_by_account_root: dict[tuple[str, str], set[int]] = {}
     for stream_key, sorted_indices in mirror_stream_sorted_indices.items():
         mirror_account, root = stream_key
         stream_fills = mirror_by_account_root.get((mirror_account, root), [])
         stream_rejections = rejection_by_account_root.get((mirror_account, root), [])
         used_mirror_indices = used_fill_indices_by_leg[stream_key]
+        consumed_mirror_fill_indices_by_account_root[(mirror_account, root)] = used_mirror_indices
         used_rejection_indices: set[int] = set()
         for pos_idx, sorted_idx in enumerate(sorted_indices):
             pos = sorted_positions[sorted_idx][5]
@@ -5452,6 +5466,68 @@ def build_copy_trade_parity_records(
                 "order": event, "exit_fill": exit_fill,
             }
 
+    # Cross-follower matches are per-fill evidence hints only. They never
+    # establish a route or quantity-complete copy: candidates are shown only
+    # when each unconsumed fill could contribute to the missing residual.
+    possible_cross_follower_fills_by_sorted_idx: dict[int, list[dict]] = defaultdict(list)
+    all_consumed_mirror_fill_indices = {
+        (account, root, fill_idx)
+        for (account, root), used_indices in consumed_mirror_fill_indices_by_account_root.items()
+        for fill_idx in used_indices
+    }
+    for sorted_idx, (_, _, _, _, _, pos) in enumerate(sorted_positions):
+        mirror_account = pos.get("mirror_account")
+        if not mirror_account:
+            continue
+        expected_entry_side = _position_entry_side(pos)
+        needed_qty = _position_needed_qty(pos)
+        expected_entry_qty = sum(
+            _copy_trade_fill_qty(fill)
+            for _, fill in mirror_entry_by_sorted_idx.get(sorted_idx, [])
+        )
+        residual_qty = max(0.0, needed_qty - expected_entry_qty)
+        source_entry_anchor = source_entry_anchor_by_sorted_idx.get(sorted_idx)
+        source_fills_for_position = source_diag_by_sorted_idx.get(sorted_idx, [])
+        source_contracts = {
+            " ".join(str(fill.get("instrument") or "").upper().split())
+            for fill in source_fills_for_position
+            if str(fill.get("side") or "").strip().lower() == expected_entry_side.lower()
+        } - {""}
+        if (residual_qty <= 1e-9 or source_entry_anchor is None or len(source_contracts) != 1):
+            continue
+        source_contract = next(iter(source_contracts))
+        for candidate_account, candidate_idx, candidate in mirror_by_contract_side.get(
+            (source_contract, expected_entry_side.lower()), []
+        ):
+            if (candidate_account == mirror_account
+                    or candidate_account not in configured_follower_accounts):
+                continue
+            candidate_root = _copy_trade_instrument_root(candidate.get("instrument"))
+            if (candidate_account, candidate_root, candidate_idx) in all_consumed_mirror_fill_indices:
+                continue
+            candidate_qty = _copy_trade_fill_qty(candidate)
+            if not math.isfinite(candidate_qty) or candidate_qty <= 0 or candidate_qty > residual_qty + 1e-9:
+                continue
+            try:
+                candidate_time = _ts_naive(candidate.get("nt_time"))
+                if pd.isna(candidate_time):
+                    continue
+                delta_secs = abs((candidate_time - source_entry_anchor).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                # Malformed execution telemetry is not allowed to abort
+                # classification of the source position or the audit.
+                continue
+            if not math.isfinite(delta_secs) or delta_secs > window_padding_secs:
+                continue
+            possible_cross_follower_fills_by_sorted_idx[sorted_idx].append({
+                "account": candidate_account,
+                "instrument": candidate.get("instrument"),
+                "side": candidate.get("side"),
+                "quantity": candidate_qty,
+                "nt_time": candidate.get("nt_time"),
+                "delta_seconds": round(delta_secs, 3),
+            })
+
     for sorted_idx, (_, _, _, _, _, pos) in enumerate(sorted_positions):
         closed_at = pos.get("closed_at")
         opened_at = pos.get("opened_at")
@@ -5575,6 +5651,13 @@ def build_copy_trade_parity_records(
             )
         )
 
+        possible_cross_follower_fills = possible_cross_follower_fills_by_sorted_idx.get(
+            sorted_idx, []
+        )
+        possible_cross_follower_fills.sort(
+            key=lambda item: (item["account"], item["delta_seconds"], str(item["nt_time"]))
+        )
+
         group_key = (sid, mirror_account)
         group = grouped.setdefault(group_key, {
             "kind": None,
@@ -5648,6 +5731,7 @@ def build_copy_trade_parity_records(
             "delayed_mirror_lifecycle": delayed_mirror_lifecycle,
             "early_mirror_lifecycle": early_mirror_lifecycle,
             "source_missing_diagnostics": source_missing_diagnostics,
+            "possible_cross_follower_fills": possible_cross_follower_fills,
             "actionable": actionable,
             "telemetry_gap_only": telemetry_gap_only,
             "variance": variance,
@@ -6478,6 +6562,21 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 if p.get("price_frame_divergence")
                 and p.get("price_frame_max_delta_usd") is not None else ""
             )
+            cross_follower_part = ""
+            cross_candidates = p.get("possible_cross_follower_fills") or []
+            if cross_candidates:
+                candidates_text = ", ".join(
+                    f"{item['account']} {item['side']} {item['quantity']:g} "
+                    f"{item['instrument']} @{item['nt_time']} "
+                    f"({item['delta_seconds']:g}s)"
+                    for item in cross_candidates[:4]
+                )
+                omitted_count = max(0, len(cross_candidates) - 4)
+                truncation = f" (+{omitted_count} more; total={len(cross_candidates)})" if omitted_count else ""
+                cross_follower_part = (
+                    f" possible_cross_follower_fills=[{candidates_text}]{truncation} "
+                    "(nearby fill is not proof of route causation)"
+                )
             rejection_diag = (
                 f" mirror_entry_rejections={len(p.get('mirror_rejections', []))}"
                 if p.get("mirror_rejections") else ""
@@ -6491,7 +6590,7 @@ def print_copy_trade_parity(records: list[dict]) -> None:
                 + " "
                 f"suspect={str(p.get('entry_suspect')).lower()} "
                 f"fills=[{fills_desc}]{warn}{source_warn}{source_diag}{window_note}"
-                f"{price_frame_part}{rejection_diag}"
+                f"{price_frame_part}{rejection_diag}{cross_follower_part}"
             )
 
 
