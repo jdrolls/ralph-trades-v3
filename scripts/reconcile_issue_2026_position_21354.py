@@ -6,8 +6,8 @@ It is dry-run by default. Applying requires the live executor to be stopped, str
 CrossTrade reads to show SimRalph-4 flat with no working orders, and every stored row
 to still match the reviewed pre-correction values. The transaction links the two
 native fills without changing their classifications or raw payloads, corrects the
-single ledger row, adjusts the cumulative strategy P&L by the same delta, and appends
-an audit event. It does not change daily_pnl or current_position.
+single ledger row, adjusts cumulative and ET close-day P&L, and appends an audit
+event. It does not change current_position.
 
 Run on ralph-live from engine/ with its configured environment:
     .venv/bin/python ../scripts/reconcile_issue_2026_position_21354.py

@@ -212,6 +212,8 @@ def test_reconcile_empty_bars_closes_only_from_matched_broker_fill(monkeypatch):
     ex = _executor(strategy, _Trader([[], []]))
     ex._lookup_broker_entry_fill_time = lambda *_a, **_k: None
     ex._resolve_exit_fill_price = lambda *_a, **_k: (105.0, "broker")
+    ex._lookup_native_exit_fill_for_open_position = lambda *_a, **_k: 105.0
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
 
     _run_reconcile(ex, monkeypatch, ledger)
 
