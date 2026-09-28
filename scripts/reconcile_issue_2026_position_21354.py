@@ -159,6 +159,8 @@ def assert_executor_stopped(
     for line in procs.stdout.splitlines():
         if not line.strip():
             continue
+        if "src.live" not in line and "src/live/__main__.py" not in line:
+            continue
         try:
             _pid, command = line.strip().split(None, 1)
             argv = shlex.split(command)
