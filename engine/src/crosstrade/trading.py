@@ -16,12 +16,17 @@ Key difference from Tradovate:
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Literal, Optional
 
 from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient, CrossTradeTimeoutError
 
 log = logging.getLogger(__name__)
+
+
+def _normalize_account_identity(value: object) -> str:
+    """Canonical comparison key for account names returned by CrossTrade."""
+    return str(value or "").strip().casefold()
 
 # NinjaTrader front-month resolution: month code to 2-digit month
 _MONTH_CODES = {
@@ -428,6 +433,11 @@ class CrossTradeTrader:
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
         """Close all positions for an instrument."""
+        from src.live.session import cme_exit_send_safe
+
+        if not cme_exit_send_safe(instrument_id, datetime.now(timezone.utc)):
+            log.warning("flatten_deferred_market_closed: account=%s instrument=%s", account_name, instrument_id)
+            return False
         instrument = self._instrument_for_nt(instrument_id)
         signal = self._build_signal(
             command="closeposition",
@@ -519,6 +529,15 @@ class CrossTradeTrader:
             if before_each_flatten is not None:
                 before_each_flatten()
             instrument_str = pos.instrument
+            from src.live.session import cme_exit_send_safe
+
+            if not cme_exit_send_safe(instrument_str, datetime.now(timezone.utc)):
+                log.warning(
+                    "flatten_account_deferred_market_closed: account=%s instrument=%s",
+                    account_name, instrument_str,
+                )
+                failed += 1
+                continue
             positions_log.append({
                 "instrument": instrument_str,
                 "net_pos": pos.net_pos,
@@ -620,8 +639,12 @@ class CrossTradeTrader:
         positions = []
         for p in raw:
             # Client-side account filtering (CrossTrade API doesn't filter server-side)
-            if account_name and p.get("account", "") != account_name:
-                continue
+            if account_name:
+                reported_account = _normalize_account_identity(p.get("account"))
+                if reported_account != _normalize_account_identity(account_name):
+                    if raise_on_degraded and not reported_account:
+                        raise CrossTradeAPIError("position row omitted account identity")
+                    continue
 
             qty = p.get("quantity", 0)
             if qty == 0:
@@ -662,7 +685,14 @@ class CrossTradeTrader:
         if not isinstance(raw, list):
             raw = [raw] if raw else []
         if account_name:
-            raw = [o for o in raw if o.get("account", "") == account_name]
+            matching = []
+            for order in raw:
+                reported_account = _normalize_account_identity(order.get("account"))
+                if reported_account == _normalize_account_identity(account_name):
+                    matching.append(order)
+                elif not reported_account and raise_on_degraded:
+                    raise CrossTradeAPIError("order row omitted account identity")
+            raw = matching
         return raw
 
     async def get_executions(
@@ -691,7 +721,10 @@ class CrossTradeTrader:
                 if not isinstance(execution, dict):
                     raise CrossTradeAPIError("malformed account-scoped execution row")
                 reported = execution.get("account")
-                if reported and str(reported).strip().casefold() != account_name.strip().casefold():
+                # The executions endpoint is account-scoped. Omitted account is
+                # therefore acceptable, but a present blank or contradictory
+                # identity is not safe evidence for a strict money-path caller.
+                if reported is not None and _normalize_account_identity(reported) != _normalize_account_identity(account_name):
                     raise CrossTradeAPIError("account-scoped execution row names another account")
         return executions
 

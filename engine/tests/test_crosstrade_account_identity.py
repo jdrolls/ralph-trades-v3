@@ -1,0 +1,45 @@
+"""Strict CrossTrade evidence must never cross account identity boundaries."""
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from src.crosstrade.client import CrossTradeAPIError
+from src.crosstrade.trading import CrossTradeTrader
+
+
+def _trader(*, positions=None, orders=None, executions=None):
+    class Client:
+        get_positions = AsyncMock(return_value=positions or [])
+        get_orders = AsyncMock(return_value=orders or [])
+        get_executions = AsyncMock(return_value=executions or [])
+
+    return CrossTradeTrader(Client())
+
+
+def test_positions_and_orders_normalize_case_and_surrounding_whitespace():
+    trader = _trader(
+        positions=[{"account": "  SIMRALPH-4 ", "instrument": "MES JUN26",
+                    "marketPosition": "Long", "quantity": 1}],
+        orders=[{"account": " simralph-4 ", "id": "o-1"}],
+    )
+    assert len(asyncio.run(trader.get_positions("SimRalph-4", raise_on_degraded=True))) == 1
+    assert asyncio.run(trader.get_orders("SimRalph-4", raise_on_degraded=True)) == [
+        {"account": " simralph-4 ", "id": "o-1"}
+    ]
+
+
+@pytest.mark.parametrize("method", ["get_positions", "get_orders"])
+def test_strict_unfiltered_rows_without_account_fail_closed(method):
+    trader = _trader(
+        positions=[{"instrument": "MES JUN26", "marketPosition": "Long", "quantity": 1}],
+        orders=[{"id": "o-1"}],
+    )
+    with pytest.raises(CrossTradeAPIError, match="omitted account"):
+        asyncio.run(getattr(trader, method)("SimRalph-4", raise_on_degraded=True))
+
+
+def test_strict_scoped_execution_rejects_blank_present_account():
+    trader = _trader(executions=[{"account": "  ", "id": "fill-1"}])
+    with pytest.raises(CrossTradeAPIError):
+        asyncio.run(trader.get_executions("SimRalph-4", raise_on_degraded=True))

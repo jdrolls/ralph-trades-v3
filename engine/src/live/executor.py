@@ -16200,8 +16200,7 @@ class StrategyExecutor:
                         strategy.broker_account_name, raise_on_degraded=True,
                     )
                     post_session_ct_pos = any(
-                        p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                        or base_symbol.startswith(p.instrument.replace(" ", "").split(" ")[0])
+                        instrument_matches(p.instrument, base_symbol)
                         for p in ct_check
                     )
                 except Exception as e:
@@ -16653,11 +16652,13 @@ class StrategyExecutor:
         row_limit = "" if is_closure_proof else "LIMIT 50"
         try:
             now = datetime.now(timezone.utc)
-            start_t = (
-                now - timedelta(seconds=max_lookback_seconds)
-                if max_lookback_seconds is not None
-                else datetime.min.replace(tzinfo=timezone.utc)
-            )
+            # A durable position's entire lifetime is too broad an anchor for
+            # an unrelated same-side NT execution to prove its close. Even a
+            # closed-market proof must be adjacent to the observed broker-flat
+            # transition; missing/late evidence fails closed and keeps the
+            # position retryable.
+            proof_window_seconds = 180 if is_closure_proof else max_lookback_seconds
+            start_t = now - timedelta(seconds=proof_window_seconds)
             # #473: never look before the position opened — excludes a prior
             # round-trip's exit fill on a fast-flipping seat. live_positions.opened_at
             # is a tz-NAIVE column (DateTime, read via raw SQL → naive); treat it as
@@ -16674,9 +16675,9 @@ class StrategyExecutor:
             with get_db() as db:
                 rows = db.execute(
                     text(f"""
-                        SELECT price, quantity, nt_time, classification, instrument
+                        SELECT price, quantity, nt_time, classification, instrument, order_id
                         FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
+                        WHERE LOWER(BTRIM(account)) = LOWER(:account)
                           AND instrument LIKE :instr_like
                           AND side = :side
                           AND nt_time >= :start_t
@@ -16685,26 +16686,76 @@ class StrategyExecutor:
                           {row_limit}
                     """),
                     {
-                        "account": account,
+                        "account": account.strip().lower(),
                         "instr_like": base_symbol + "%",
                         "side": exit_side,
                         "start_t": start_t,
                         "end_t": end_t,
                     },
                 ).fetchall()
-            # Closure proof considers the position's entire lifetime and accepts
-            # only one unambiguous execution cluster that composes the exact open
-            # quantity. Classification is retained as provenance; it does not
-            # erase a real native execution such as a pre-session test close.
+            # Closure proof accepts only one recent, unambiguous native-order
+            # cluster that composes the exact open quantity. `order_id` is the
+            # native NT order anchor; classification remains provenance and does
+            # not erase a genuine execution such as a pre-session test close.
             if is_closure_proof:
                 rows = [
                     row for row in rows
                     if instrument_matches(getattr(row, "instrument", "") or "", base_symbol)
                 ]
+                start_epoch = start_t.timestamp()
+                end_epoch = end_t.timestamp()
+                rows = [
+                    row for row in rows
+                    if (epoch := _fill_nt_epoch(row)) is not None
+                    and start_epoch <= epoch <= end_epoch
+                ]
+                order_ids = {str(getattr(row, "order_id", "") or "").strip() for row in rows}
+                if not rows or "" in order_ids or len(order_ids) != 1:
+                    return 0.0
                 if any(_fill_nt_epoch(row) is None for row in rows):
                     return 0.0
                 cluster = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
                 if len(cluster) != len(rows):
+                    return 0.0
+                # An execution's order_id alone is not enough to exclude an
+                # unrelated/reused native order. Require a persisted NT Filled
+                # lifecycle event for the same order, account, instrument,
+                # direction-specific closing action, exact quantity, and time.
+                # If the event bridge is late or the evidence is ambiguous,
+                # retain the durable position and retry on a later tick.
+                native_order_id = next(iter(order_ids))
+                close_actions = ("Sell",) if position_qty > 0 else ("BuyToCover",)
+                event_start = start_t - timedelta(seconds=60)
+                event_end = end_t + timedelta(seconds=60)
+                with get_db() as db:
+                    order_events = db.execute(
+                        text("""
+                            SELECT order_id, order_action, quantity, nt_time, instrument
+                            FROM nt_order_events
+                            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+                              AND order_id = :order_id
+                              AND LOWER(order_state) = 'filled'
+                              AND nt_time >= :start_t AND nt_time <= :end_t
+                        """),
+                        {
+                            "account": account.strip().lower(),
+                            "order_id": native_order_id,
+                            "start_t": event_start,
+                            "end_t": event_end,
+                        },
+                    ).fetchall()
+                matching_events = [
+                    event for event in order_events
+                    if str(getattr(event, "order_id", "") or "").strip() == native_order_id
+                    and str(getattr(event, "order_action", "") or "").replace("_", "").strip().lower()
+                        in {action.replace("_", "").lower() for action in close_actions}
+                    and getattr(event, "quantity", None) is not None
+                    and int(event.quantity) == abs(int(position_qty))
+                    and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
+                    and (event_epoch := _fill_nt_epoch(event)) is not None
+                    and event_start.timestamp() <= event_epoch <= event_end.timestamp()
+                ]
+                if len(matching_events) != 1:
                     return 0.0
                 return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
 
