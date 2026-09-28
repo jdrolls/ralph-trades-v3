@@ -82,7 +82,7 @@ class StrictBroker:
     ) -> list[dict[str, object]]:
         assert raise_on_degraded
         if account_name:
-            return [e for e in self.executions if e["account"] == account_name]
+            return [e for e in self.executions if e.get("account", account_name) == account_name]
         return list(self.executions)
 
     async def get_orders(
@@ -563,6 +563,48 @@ async def test_session_close_requires_matching_native_exit_and_no_working_orders
     assert strategy.current_position == 0
     executor._close_position.assert_called_once()
     assert executor._close_position.call_args.args[1:] == (21004.25, "flatten", 21004.25)
+
+
+@pytest.mark.asyncio
+async def test_session_close_accepts_path_scoped_fill_without_repeated_account(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+    original_flatten = broker.flatten_position
+
+    async def flatten_without_row_account(account_name, instrument):
+        result = await original_flatten(account_name, instrument)
+        broker.executions[-1].pop("account")
+        return result
+
+    broker.flatten_position = flatten_without_row_account
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 0
+    executor._close_position.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_session_close_pages_pre_send_exception_after_claim() -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+
+    def fail_market_probe(**_kwargs):
+        raise RuntimeError("market calendar unavailable")
+
+    executor._is_cme_market_open = fail_market_probe
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    executor._close_position.assert_not_called()
 
 
 @pytest.mark.asyncio

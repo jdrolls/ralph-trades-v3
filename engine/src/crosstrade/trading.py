@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Callable, Literal, Optional
 
-from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
+from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient, CrossTradeTimeoutError
 
 log = logging.getLogger(__name__)
 
@@ -682,12 +682,17 @@ class CrossTradeTrader:
                 raise
             log.warning("get_executions_failed: %s", str(e))
             return []
-        if account_name:
-            executions = [
-                execution for execution in executions
-                if str(execution.get("account", "")).strip().casefold()
-                == account_name.strip().casefold()
-            ]
+        if account_name and raise_on_degraded:
+            # The strict client route is already scoped by account in its URL.
+            # NT8 normally repeats the identity in each row, but a row that
+            # omits it is still scoped by that route. An explicit contradiction
+            # means the server response is unsafe to use as fill evidence.
+            for execution in executions:
+                if not isinstance(execution, dict):
+                    raise CrossTradeAPIError("malformed account-scoped execution row")
+                reported = execution.get("account")
+                if reported and str(reported).strip().casefold() != account_name.strip().casefold():
+                    raise CrossTradeAPIError("account-scoped execution row names another account")
         return executions
 
     async def get_accounts(self) -> list[dict]:

@@ -75,7 +75,7 @@ class _ScriptedCT:
         assert raise_on_degraded, "flatten verification must use a strict position read"
         if self.outcomes:
             self._last_out = self.outcomes.pop(0)
-        return self._last_out if self.repeat or self.outcomes else self._last_out
+        return self._last_out
 
     async def flatten_position(self, account, instrument):
         self.flatten_calls.append((account, instrument))

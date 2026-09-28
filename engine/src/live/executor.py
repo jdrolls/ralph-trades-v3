@@ -11470,6 +11470,7 @@ class StrategyExecutor:
         if not self._claim_session_flatten_attempt(strategy):
             return
         ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+        send_started = False
         try:
             # Re-check immediately before entering either broker path. A monitor
             # can awaken precisely at the boundary; a close webhook after closure
@@ -11520,10 +11521,12 @@ class StrategyExecutor:
                 # session-close ledger transition additionally needs native fill
                 # evidence and a clean working-order snapshot.
                 strategy._session_close_verified_exit_price = None
+                send_started = True
                 flatten_success = await self._flatten_with_verify(
                     strategy, ct_instrument, retries=1, require_exit_evidence=True,
                 )
             else:
+                send_started = True
                 await self.trader.flatten_position(strategy.tradovate_account_id, strategy.contract_id)
                 flatten_success = True
 
@@ -11561,6 +11564,33 @@ class StrategyExecutor:
                 )
                 self._quarantine_orphan(strategy, ct_instrument)
                 await self._notify_flatten_failure(strategy, ct_instrument)
+        except Exception as exc:  # noqa: BLE001 — a claimed close must always surface its failure
+            log.critical(
+                "session_flatten_exception: strategy_id=%d account=%s instrument=%s send_started=%s error=%s",
+                strategy.id, strategy.broker_account_name, ct_instrument, send_started, exc,
+                exc_info=True,
+            )
+            if send_started:
+                try:
+                    self._quarantine_orphan(strategy, ct_instrument)
+                except Exception as quarantine_exc:  # noqa: BLE001 — still attempt the page
+                    log.critical(
+                        "session_flatten_quarantine_failed: strategy_id=%d error=%s",
+                        strategy.id, quarantine_exc,
+                    )
+            try:
+                if send_started:
+                    await self._notify_flatten_failure(strategy, ct_instrument)
+                else:
+                    await self._notify_flatten_deadline_missed(
+                        strategy, ct_instrument,
+                        f"session close failed before broker send: {type(exc).__name__}",
+                    )
+            except Exception as alert_exc:  # noqa: BLE001 — preserve the critical log
+                log.critical(
+                    "session_flatten_exception_alert_failed: strategy_id=%d error=%s",
+                    strategy.id, alert_exc,
+                )
         finally:
             if self.broker == "crosstrade":
                 strategy._session_close_verified_exit_price = None
@@ -11808,7 +11838,8 @@ class StrategyExecutor:
         )
         by_order: dict[str, list[tuple[int, float]]] = {}
         for execution in executions:
-            if str(execution.get("account", "")).strip().casefold() != account:
+            reported_account = execution.get("account")
+            if reported_account and str(reported_account).strip().casefold() != account:
                 continue
             if not instrument_matches(execution.get("instrument", "") or "", base_symbol):
                 continue
