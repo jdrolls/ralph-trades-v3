@@ -283,12 +283,13 @@ def load_snapshot(session: Any) -> dict[str, Any]:
                  WHERE open_lp.live_strategy_id = lp.live_strategy_id
                    AND open_lp.closed_at IS NULL) AS open_positions_for_strategy,
                (SELECT count(*) FROM nt_executions ne
-                 WHERE ne.account = 'SimRalph-4' AND ne.instrument = 'NQ DEC26'
-                   AND ne.nt_time BETWEEN (lp.opened_at AT TIME ZONE 'UTC')
-                                      AND (SELECT x.nt_time FROM nt_executions x WHERE x.id=47983))
+                 WHERE ne.account = :account AND ne.instrument = :contract
+                   AND ne.nt_time BETWEEN :entry_fill_time
+                                      AND (SELECT x.nt_time FROM nt_executions x WHERE x.id=:exit_fill_id))
                    AS competing_fill_count
           FROM live_positions lp WHERE lp.id = :pid FOR UPDATE
-    """, {"pid": POSITION_ID})
+    """, {"pid": POSITION_ID, "account": ACCOUNT, "contract": CONTRACT,
+          "entry_fill_time": ENTRY_FILL_TIME, "exit_fill_id": EXIT_FILL_ID})
     if position is None:
         raise ReconciliationBlocked("position 21354 missing")
     strategy = _row(session, """

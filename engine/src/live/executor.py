@@ -11704,18 +11704,17 @@ class StrategyExecutor:
                             raise RuntimeError(verify_error)
                         orders = await self.ct_trader.get_orders(raise_on_degraded=True)
                         account = strategy.broker_account_name.strip().casefold()
-                        matching_orders = []
+                        scoped_orders = []
                         for order in orders:
-                            order_instrument = order.get("instrument", "") or ""
-                            if not instrument_matches(order_instrument, base_symbol):
-                                continue
                             order_account = order.get("account")
-                            if order_account is None:
-                                matching_orders.append("<unknown-account>")
-                            elif str(order_account).strip().casefold() == account:
-                                matching_orders.append(
-                                    order.get("orderId") or order.get("id") or "<unknown-order>"
-                                )
+                            if order_account is None or str(order_account).strip().casefold() == account:
+                                scoped_orders.append(order)
+                        # /orders defaults to activeOnly=true. The shared helper
+                        # also drops explicit zero-remaining rows while treating
+                        # unknown quantity as potentially working.
+                        matching_orders = working_orders_with_remaining_qty(
+                            scoped_orders, base_symbol,
+                        )
                         if matching_orders:
                             verify_error = "working same-account instrument orders remain"
                             log.warning(

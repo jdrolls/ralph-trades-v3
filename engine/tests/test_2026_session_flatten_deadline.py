@@ -670,6 +670,26 @@ async def test_session_close_keeps_ledger_open_while_matching_working_order_rema
 
 
 @pytest.mark.asyncio
+async def test_session_close_ignores_explicit_zero_remaining_order(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    broker.orders = [{
+        "account": "SimRalph-4", "instrument": "NQ DEC26",
+        "orderId": "already-filled", "remainingQuantity": 0,
+    }]
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 0
+    executor._close_position.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_session_close_rechecks_flat_after_fill_and_order_evidence(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
