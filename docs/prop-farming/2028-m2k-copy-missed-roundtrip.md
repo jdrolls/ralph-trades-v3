@@ -22,3 +22,21 @@ Keep #2028 and #2029 open until both exact bindings are corrected through the
 attended, reviewed NinjaTrader capability path (#1617) and fresh native fills
 prove each source maps to its configured follower. Verify no stale crossed
 route remains and account positions/orders are reconciled before and after.
+
+## Release gate for the Tradeify-3 allowlist rollback
+
+Do not install the revised unit while either crossed route can create new
+orders. First require an explicit operator disable of both affected live
+strategies, or an attended repair of both exact bindings with fresh native
+mirrored-fill proof. Independently read all relevant DB positions and strict
+CrossTrade positions and working orders; a webhook acknowledgment is not a
+fill. Record those results before restarting the executor.
+
+The live unit is a system service. A git pull alone does not change its
+effective environment. After the gate passes, install the reviewed unit at
+`/etc/systemd/system/ralph-live.service`, run `systemctl daemon-reload`, and
+inspect `systemctl cat ralph-live` including any drop-ins to confirm the
+effective source allowlist no longer contains `SimCT-Tradeify-3`. Restart the
+service and inspect its live process environment and an exact-route read-only
+gate probe. The historical halt row remains unrearmed in the database; adding
+Tradeify-3 back to the allowlist would reactivate it.
