@@ -108,7 +108,7 @@ describe('EnableLiveModal markup', () => {
     expect(html).toContain('type="button"');
   });
 
-  test('risk-limit copy distinguishes the daily-loss breaker from drawdown telemetry', () => {
+  test('risk-limit copy distinguishes blank limits on new and existing assignments', () => {
     const html = renderModal({
       id: 'w-risk',
       name: 'orb-NQ',
@@ -116,9 +116,10 @@ describe('EnableLiveModal markup', () => {
       instrument_id: 'NQ.v.0',
     });
     expect(html).toContain('placeholder="optional — leave unset"');
-    expect(html).toContain('limits are not derived from the firm');
-    expect(html).toContain('Only a positive Daily Loss Limit configured for this seat is Ralph');
-    expect(html).toContain('enforced internal money-path breaker.');
+    expect(html).toContain('On a new assignment, leave a limit blank to keep it absent.');
+    expect(html).toContain('Where a reactivation path supports an existing assignment, omitted fields preserve its configured limits.');
+    expect(html).toContain('A positive per-seat Daily Loss Limit remains Ralph');
+    expect(html).toContain('enforced internal money-path breaker until explicitly changed.');
     expect(html).toContain('Trailing drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto.');
     expect(html).toContain('Broker and firm restrictions still apply.');
   });

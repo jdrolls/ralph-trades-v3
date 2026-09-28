@@ -294,6 +294,80 @@ describe('fast activation gate and acknowledgement classification', () => {
     });
   });
 
+  test('rejects selected special or unparseable existing daily loss limits instead of clearing them', () => {
+    for (const value of [Number.NaN, Infinity, -Infinity, 'NaN', 'Infinity', '-Infinity', '1e10000', 'not-a-number']) {
+      expect(resolveFastActivationRiskLimits({
+        followers: [],
+        existingDailyLossLimit: value,
+        existingMaxDrawdown: 5000,
+      })).toEqual({
+        ok: false,
+        code: 'existing_risk_limit_invalid',
+        detail: 'selected existing daily_loss_limit or max_drawdown must be finite numeric',
+      });
+    }
+  });
+
+  test('rejects a selected special existing max drawdown instead of clearing it', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      existingDailyLossLimit: 1500,
+      existingMaxDrawdown: 'Infinity',
+    })).toEqual({
+      ok: false,
+      code: 'existing_risk_limit_invalid',
+      detail: 'selected existing daily_loss_limit or max_drawdown must be finite numeric',
+    });
+  });
+
+  test('permits a positive requested daily loss limit to replace invalid existing data', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedDailyLossLimit: 1500,
+      existingDailyLossLimit: 'NaN',
+      existingMaxDrawdown: 5000,
+    })).toEqual({
+      ok: true, dailyLossLimit: 1500, maxDrawdown: 5000, source: 'requested',
+    });
+  });
+
+  test('permits a positive requested max drawdown to replace invalid existing data', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedMaxDrawdown: 5000,
+      existingDailyLossLimit: 1500,
+      existingMaxDrawdown: '-Infinity',
+    })).toEqual({
+      ok: true, dailyLossLimit: 1500, maxDrawdown: 5000, source: 'requested',
+    });
+  });
+
+  test('rejects the remaining invalid existing field after a requested override repairs the other', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedDailyLossLimit: 1500,
+      existingDailyLossLimit: 'NaN',
+      existingMaxDrawdown: 'Infinity',
+    })).toEqual({
+      ok: false,
+      code: 'existing_risk_limit_invalid',
+      detail: 'selected existing daily_loss_limit or max_drawdown must be finite numeric',
+    });
+  });
+
+  test('defensively rejects non-finite requested helper inputs', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedDailyLossLimit: Number.NaN,
+      existingDailyLossLimit: 1500,
+      existingMaxDrawdown: 5000,
+    })).toEqual({
+      ok: false,
+      code: 'requested_risk_limit_nonfinite',
+      detail: 'requested daily_loss_limit or max_drawdown must be finite',
+    });
+  });
+
   test('permits a positive requested daily loss limit to replace a negative existing value', () => {
     expect(resolveFastActivationRiskLimits({
       followers: [],

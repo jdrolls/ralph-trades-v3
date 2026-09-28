@@ -18,10 +18,9 @@ const TITLE_ID = 'enable-live-title';
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])';
 
-// Omitted limits are sent as absent fields. The enable endpoint stores NULL
-// rather than deriving or tightening an internal limit from firm metadata.
-// Operators may provide explicit limits, but neither limit is required here;
-// broker and firm restrictions remain independently authoritative.
+// Blank limits are sent as absent fields. On a new assignment they remain
+// absent; reactivation paths that support existing assignments preserve omitted
+// configured limits. Broker and firm restrictions remain independently authoritative.
 
 export function buildEnablePayload(opts: {
   accountId: number;
@@ -327,7 +326,7 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable, o
             </div>
           </div>
           <div className="text-xs text-ralph-muted">
-            Leave blank to keep these internal settings absent; limits are not derived from the firm. Only a positive Daily Loss Limit configured for this seat is Ralph&apos;s enforced internal money-path breaker. Trailing drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto. Broker and firm restrictions still apply.
+            On a new assignment, leave a limit blank to keep it absent. Where a reactivation path supports an existing assignment, omitted fields preserve its configured limits. A positive per-seat Daily Loss Limit remains Ralph&apos;s enforced internal money-path breaker until explicitly changed. Trailing drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto. Broker and firm restrictions still apply.
           </div>
 
           {error && (

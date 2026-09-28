@@ -67,9 +67,23 @@ export type RiskLimitResolution =
   }
   | {
     ok: false;
-    code: 'apex_trail_type_required' | 'existing_risk_limit_negative';
+    code: 'apex_trail_type_required' | 'existing_risk_limit_negative' | 'existing_risk_limit_invalid' | 'requested_risk_limit_nonfinite';
     detail: string;
   };
+
+type ExistingRiskLimit =
+  | { valid: true; value: number | null }
+  | { valid: false };
+
+function resolveExistingRiskLimit(value: unknown): ExistingRiskLimit {
+  if (value === null || value === undefined) return { valid: true, value: null };
+  try {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? { valid: true, value: numeric } : { valid: false };
+  } catch {
+    return { valid: false };
+  }
+}
 
 function finiteOrNull(value: unknown): number | null {
   if (value === null || value === undefined) return null;
@@ -93,10 +107,36 @@ export function resolveFastActivationRiskLimits(args: {
   existingDailyLossLimit?: unknown;
   existingMaxDrawdown?: unknown;
 }): RiskLimitResolution {
-  const existingDailyLossLimit = finiteOrNull(args.existingDailyLossLimit);
-  const existingMaxDrawdown = finiteOrNull(args.existingMaxDrawdown);
-  const dailyLossLimit = args.requestedDailyLossLimit ?? existingDailyLossLimit;
-  const maxDrawdown = args.requestedMaxDrawdown ?? existingMaxDrawdown;
+  const requestedDailyLossLimit = args.requestedDailyLossLimit;
+  const requestedMaxDrawdown = args.requestedMaxDrawdown;
+  if ((requestedDailyLossLimit !== undefined && !Number.isFinite(requestedDailyLossLimit))
+    || (requestedMaxDrawdown !== undefined && !Number.isFinite(requestedMaxDrawdown))) {
+    return {
+      ok: false,
+      code: 'requested_risk_limit_nonfinite',
+      detail: 'requested daily_loss_limit or max_drawdown must be finite',
+    };
+  }
+
+  const existingDailyLossLimit = resolveExistingRiskLimit(args.existingDailyLossLimit);
+  const existingMaxDrawdown = resolveExistingRiskLimit(args.existingMaxDrawdown);
+  // A request owns only its selected field. It may repair malformed stored
+  // data there, but an unrequested malformed field must never be nullified by
+  // the activation update.
+  if ((requestedDailyLossLimit === undefined && !existingDailyLossLimit.valid)
+    || (requestedMaxDrawdown === undefined && !existingMaxDrawdown.valid)) {
+    return {
+      ok: false,
+      code: 'existing_risk_limit_invalid',
+      detail: 'selected existing daily_loss_limit or max_drawdown must be finite numeric',
+    };
+  }
+  const dailyLossLimit = requestedDailyLossLimit === undefined
+    ? (existingDailyLossLimit.valid ? existingDailyLossLimit.value : null)
+    : requestedDailyLossLimit;
+  const maxDrawdown = requestedMaxDrawdown === undefined
+    ? (existingMaxDrawdown.valid ? existingMaxDrawdown.value : null)
+    : requestedMaxDrawdown;
   if ((dailyLossLimit !== null && dailyLossLimit < 0)
     || (maxDrawdown !== null && maxDrawdown < 0)) {
     return {
