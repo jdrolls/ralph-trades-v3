@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import sys
 from datetime import date, datetime, time, timezone
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 
@@ -159,6 +160,23 @@ def test_exit_market_fails_closed_when_mapped_early_close_calendar_is_unavailabl
     when = _et(2026, 7, 15, 12, 0)
     assert cme_exit_market_open(when, "NQ SEP26") is False
     assert cme_exit_send_safe("NQ SEP26", when) is False
+
+
+def test_non_strict_empty_schedule_cannot_poison_strict_exit_cache(monkeypatch):
+    from src.utils import trading_calendar
+
+    requested = date(2026, 7, 15)
+    monkeypatch.setattr(trading_calendar, "_early_close_cache", {})
+    empty_calendar = SimpleNamespace(schedule=lambda *_args: SimpleNamespace(empty=True))
+    monkeypatch.setitem(
+        sys.modules, "pandas_market_calendars",
+        SimpleNamespace(get_calendar=lambda _name: empty_calendar),
+    )
+
+    assert trading_calendar.get_early_close(requested, "NQ") is None
+    assert not trading_calendar._early_close_cache
+    with pytest.raises(RuntimeError, match="early-close schedule unavailable"):
+        trading_calendar.get_early_close(requested, "NQ", fail_closed=True)
 
 
 def test_exit_market_fails_closed_after_an_authoritative_midweek_early_close(monkeypatch):

@@ -567,7 +567,10 @@ def get_early_close(
                 # no product schedule is an unknown halt, not proof of a normal
                 # 17:00 close.
                 raise RuntimeError(f"empty mapped product schedule for {d} / {cal_name}")
-            result: Optional[datetime] = None  # full closure for this product
+            # A non-strict caller may interpret this as a full closure, but a
+            # later exit guard must still re-read and reject the unknown
+            # product schedule. Do not cache this None as a normal session.
+            return None
         else:
             early = cal.early_closes(sched)
             if early.empty:
