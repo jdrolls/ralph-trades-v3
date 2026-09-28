@@ -532,13 +532,15 @@ def get_early_close(
             ``"MCL"``). Case-insensitive. Roots not in
             ``_EARLY_CLOSE_CALENDAR`` (or ``None``) resolve to ``None`` — no
             clamp, the safe direction.
+        fail_closed: Raise if a mapped product's schedule is unavailable or
+            empty, so a closeposition guard never assumes regular hours.
 
     Returns:
         The early-close instant as a tz-aware UTC ``datetime`` if ``d`` is an
         early-close day for that product; otherwise ``None`` (normal full
-        session, full closure, weekend, unmapped/unknown product, or — since
-        every failure path returns None — any error sourcing the schedule, so
-        callers degrade to their unclamped behaviour rather than crash).
+        session, full closure, weekend, or unmapped/unknown product. When
+        ``fail_closed`` is false, schedule errors also return ``None`` and are
+        not cached; strict callers instead raise.
 
     Source: ``pandas_market_calendars`` product calendars. NOTE: ``us_futures``
     (the full-closure source used by ``is_trading_day``) does NOT model early

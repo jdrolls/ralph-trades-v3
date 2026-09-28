@@ -85,8 +85,8 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
     fails closed for authoritative calendar closures. In particular, an
     early-close calendar proves that the product closed, but does not prove an
     18:00 reopen; a closeposition is unsafe until a product schedule can prove
-    otherwise. Unknown roots and unavailable calendar data retain the regular-
-    hours behavior rather than guessing a holiday.
+    otherwise. Unmapped roots retain regular hours; unavailable mapped-product
+    calendar data fails closed.
     """
     from src.utils.trading_calendar import get_early_close, is_trading_day
 
