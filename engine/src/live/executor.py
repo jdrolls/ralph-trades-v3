@@ -5972,17 +5972,17 @@ class StrategyExecutor:
     async def _defer_flat_confirmation_when_market_closed(
         self, strategy: LiveStrategy, instrument: str, source: str,
     ) -> tuple[bool, Optional[float]]:
-        """Require a native exit fill when a flat snapshot spans a CME closure.
+        """Require exact native exit-fill proof before any broker-flat ledger close.
 
-        CrossTrade's empty position snapshot is not proof of an exit fill while
-        the exchange is closed, or after a durable open position has crossed a
-        closure. A matching exact-quantity NT fill permits closure at that fill
-        price. Returns (defer, verified_fill_price).
+        Even two well-formed empty /positions snapshots can be partial or omit
+        an account. A matching exact-quantity NT fill anchored to the durable
+        open row permits closure at that fill price. Missing/degraded native
+        evidence preserves the open ledger row for a later retry. Returns
+        (defer, verified_fill_price).
         """
         from datetime import timedelta
 
         now = self._market_safety_now()
-        market_open = self._is_cme_market_open(now=now, instrument=instrument)
         lookup_attempts = getattr(self, "_closed_market_exit_lookup_at", None)
         if lookup_attempts is None:
             lookup_attempts = {}
@@ -5991,11 +5991,6 @@ class StrategyExecutor:
         last_lookup = lookup_attempts.get(key)
         if last_lookup is not None and now - last_lookup < timedelta(seconds=30):
             return (True, None)
-        if market_open and not self._open_position_spans_market_closure(
-            strategy, instrument, now,
-        ):
-            return (False, None)
-
         lookup_attempts[key] = now
         fill_price = self._lookup_native_exit_fill_for_open_position(
             strategy, instrument,
@@ -6010,7 +6005,7 @@ class StrategyExecutor:
             return (False, fill_price)
 
         log.critical(
-            "broker_flat_without_native_exit_after_market_closure: strategy_id=%d account=%s instrument=%s "
+            "broker_flat_without_native_exit: strategy_id=%d account=%s instrument=%s "
             "source=%s now=%s — preserving open ledger position",
             strategy.id, strategy.broker_account_name, instrument, source, now.isoformat(),
         )
@@ -6023,8 +6018,7 @@ class StrategyExecutor:
             try:
                 await self._notify_flatten_deadline_missed(
                     strategy, instrument,
-                    f"CrossTrade reported flat during or after a market closure ({source}); "
-                    "no exact-quantity native exit fill was confirmed",
+                    f"CrossTrade reported flat ({source}); no exact-quantity native exit fill was confirmed",
                 )
             except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
                 log.warning(
@@ -6103,7 +6097,13 @@ class StrategyExecutor:
                 instrument.replace(".v.0", ""),
                 int(row.quantity),
                 not_before=row.opened_at,
-                max_lookback_seconds=None,
+                # This is a current broker-flat witness, not lifetime P&L
+                # attribution. A recent bounded window prevents an old exit
+                # from this still-open ledger row from validating a partial
+                # /positions snapshot hours later. Native fills normally land
+                # immediately; if feed evidence is delayed beyond this window,
+                # preserve the row and page rather than book a synthetic close.
+                max_lookback_seconds=900,
             )
         except Exception as exc:  # noqa: BLE001 — never fall back to a synthetic price
             log.warning(
@@ -11375,12 +11375,25 @@ class StrategyExecutor:
         """
         for strategy in self.strategies:
             session = getattr(strategy, "session", None)
-            if (
-                getattr(strategy, "current_position", 0) != 0
-                and session is not None
-                and session.is_active()
-                and session.minutes_until_close() <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES
-            ):
+            if getattr(strategy, "current_position", 0) == 0 or session is None:
+                continue
+            now = self._session_flatten_now(session)
+            if not session.is_active(now):
+                continue
+            try:
+                early_close = self._session_product_early_close(strategy, now)
+            except Exception:
+                # An unavailable mapped-product schedule means the session
+                # deadline is unknown. Defer potentially slow reconciliation
+                # and let the independent monitor page rather than miss it.
+                return True
+            if early_close is not None:
+                minutes_to_product_close = (
+                    early_close.astimezone(now.tzinfo) - now
+                ).total_seconds() / 60.0
+                if minutes_to_product_close <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
+                    return True
+            if session.minutes_until_close(now) <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
                 return True
         return False
 
@@ -11388,13 +11401,47 @@ class StrategyExecutor:
         """Deadline-monitor clock seam; SessionConfig owns timezone conversion."""
         return datetime.now(ZoneInfo(session.timezone))
 
+    def _session_product_early_close(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> Optional[datetime]:
+        """Return the mapped product's early close for ``now``'s local date."""
+        from src.utils.trading_calendar import get_early_close
+
+        instrument = (
+            getattr(strategy, "live_instrument_id", None)
+            or getattr(strategy, "instrument_id", None)
+        )
+        root = instrument_root(instrument or "")
+        et_date = now.astimezone(_SESSION_ET).date()
+        from src.utils.trading_calendar import is_trading_day
+        if not is_trading_day(et_date):
+            return None
+        return get_early_close(et_date, root, fail_closed=True)
+
     def _session_flatten_due(self, strategy: LiveStrategy) -> bool:
         """Return whether this seat is inside its active pre-close window."""
         session = getattr(strategy, "session", None)
         if session is None or getattr(strategy, "current_position", 0) == 0:
             return False
         now = self._session_flatten_now(session)
-        return session.is_active(now) and session.should_flatten(now)
+        if not session.is_active(now):
+            return False
+        try:
+            early_close = self._session_product_early_close(strategy, now)
+        except Exception as exc:  # noqa: BLE001 — unsafe schedule is page-only
+            log.error(
+                "session_flatten_deadline_calendar_unavailable: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return False
+        if early_close is not None:
+            local_close = early_close.astimezone(now.tzinfo)
+            flatten_at = local_close - timedelta(
+                minutes=max(0, int(session.flatten_minutes_before_close or 0)),
+            )
+            if flatten_at <= now < local_close:
+                return True
+        return session.should_flatten(now)
 
     def _session_flatten_missed_close(
         self, strategy: LiveStrategy,
@@ -11411,6 +11458,24 @@ class StrategyExecutor:
         if session is None or getattr(strategy, "current_position", 0) == 0:
             return None
         now = self._session_flatten_now(session)
+        from src.utils.trading_calendar import is_trading_day
+
+        if not is_trading_day(now.date()):
+            if session.is_active(now):
+                return now
+        else:
+            try:
+                early_close = self._session_product_early_close(strategy, now)
+            except Exception as exc:  # noqa: BLE001 — page when deadline cannot be sourced
+                log.error(
+                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d error=%s",
+                    strategy.id, exc,
+                )
+                return now
+            if early_close is not None:
+                local_close = early_close.astimezone(now.tzinfo)
+                if local_close <= now:
+                    return local_close
         # The configured window is the first authority: never call an active
         # position a missed deadline merely because an overnight wall clock is
         # numerically past its morning end time.
@@ -11429,6 +11494,16 @@ class StrategyExecutor:
                 close = datetime.combine(
                     session_date, session.end_time, tzinfo=now.tzinfo,
                 )
+                try:
+                    product_close = self._session_product_early_close(strategy, close)
+                except Exception as exc:  # noqa: BLE001 — unknown past deadline, page now
+                    log.error(
+                        "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
+                        strategy.id, session_date, exc,
+                    )
+                    return now
+                if product_close is not None:
+                    close = min(close, product_close.astimezone(close.tzinfo))
                 if close <= now:
                     return close
             return None
@@ -11456,6 +11531,16 @@ class StrategyExecutor:
             close = datetime.combine(
                 start_date + timedelta(days=1), session.end_time, tzinfo=now.tzinfo,
             )
+            try:
+                product_close = self._session_product_early_close(strategy, close)
+            except Exception as exc:  # noqa: BLE001 — unknown past deadline, page now
+                log.error(
+                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
+                    strategy.id, close.date(), exc,
+                )
+                return now
+            if product_close is not None:
+                close = min(close, product_close.astimezone(close.tzinfo))
             if close <= now:
                 return close
         return None
@@ -11718,14 +11803,14 @@ class StrategyExecutor:
             # A closed-market closeposition can cancel the working OCO before the
             # broker rejects the market order. Preserve protection and page rather
             # than emitting an after-hours close command (including followers).
-            if not self._is_cme_market_open(instrument=ct_instrument):
+            if not self._is_cme_exit_send_safe(instrument=ct_instrument):
                 log.critical(
-                    "flatten_market_closed_preserving_oco: strategy_id=%d account=%s instrument=%s",
+                    "flatten_exit_window_unsafe_preserving_oco: strategy_id=%d account=%s instrument=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument,
                 )
                 await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
-                    "market closed; no additional cancel attempted; verify broker order state independently",
+                    "exit window closed or within halt buffer; no additional cancel attempted; verify broker order state independently",
                 )
                 return False
             t0 = _time_mod.monotonic()

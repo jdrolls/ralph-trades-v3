@@ -124,6 +124,7 @@ def _executor(clock: FakeClock, broker: StrictBroker) -> tuple[StrategyExecutor,
     # Drive the real exit-hours policy with the deterministic session clock;
     # do not make the test pass with an unconditional open market stub.
     executor._is_cme_market_open = lambda **_kwargs: cme_exit_market_open(clock.now)
+    executor._is_cme_exit_send_safe = lambda **_kwargs: True
     executor._flatten_cross_close_risk = lambda *_args: False
 
     def close_position(strategy: SimpleNamespace, *_args: object) -> bool:
@@ -479,14 +480,17 @@ async def test_saturday_ack_or_reject_never_sends_or_claims_oco_preserved(ack: b
     """A closed-market ACK/reject path never reaches the broker webhook."""
     executor = StrategyExecutor.__new__(StrategyExecutor)
     strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4")
-    executor._is_cme_market_open = lambda **_kwargs: False
+    executor._is_cme_exit_send_safe = lambda **_kwargs: False
     executor._notify_flatten_deadline_missed = AsyncMock()
     executor.ct_trader = SimpleNamespace(flatten_position=AsyncMock(return_value=ack))
 
     assert await executor._flatten_with_verify(strategy, "NQ.v.0", retries=1, sleep_s=0) is False
     executor.ct_trader.flatten_position.assert_not_awaited()
     reason = executor._notify_flatten_deadline_missed.await_args.args[2]
-    assert reason == "market closed; no additional cancel attempted; verify broker order state independently"
+    assert reason == (
+        "exit window closed or within halt buffer; no additional cancel attempted; "
+        "verify broker order state independently"
+    )
 
 
 @pytest.mark.asyncio
@@ -515,6 +519,7 @@ async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> 
     strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4")
     executor.ct_trader = broker
     executor._is_cme_market_open = lambda **_kwargs: True
+    executor._is_cme_exit_send_safe = lambda **_kwargs: True
     executor._notify_flatten_deadline_missed = AsyncMock()
 
     async def no_sleep(_seconds: float) -> None:
@@ -547,6 +552,47 @@ async def test_session_close_empty_snapshot_and_ack_without_native_fill_keeps_le
         strategy, "NQ.v.0", suppress_recovery=True,
     )
     executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+
+
+def test_early_close_moves_flatten_deadline_and_reconcile_guard_forward(monkeypatch) -> None:
+    from src.utils import trading_calendar
+
+    early_close_utc = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)  # 13:00 ET
+    monkeypatch.setattr(
+        trading_calendar, "get_early_close",
+        lambda day, root, **_kwargs: early_close_utc
+        if day == early_close_utc.date() and root == "NQ" else None,
+    )
+    clock = FakeClock(datetime(2026, 11, 27, 12, 58, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+
+    assert executor._session_flatten_due(strategy) is False
+    assert executor._reconcile_deferred_for_session_flatten() is False
+
+    clock.now = datetime(2026, 11, 27, 12, 59, tzinfo=ET)
+    assert executor._session_flatten_due(strategy) is True
+    assert executor._reconcile_deferred_for_session_flatten() is True
+
+    # The configured session remains active after this product-specific halt,
+    # but the monitor owns/pages the missed 13:00 ET product deadline.
+    clock.now = datetime(2026, 11, 27, 13, 1, tzinfo=ET)
+    assert executor._session_flatten_due(strategy) is False
+    assert executor._session_flatten_missed_close(strategy) == datetime(
+        2026, 11, 27, 13, 0, tzinfo=ET,
+    )
+
+
+def test_regular_flatten_deadline_is_unchanged_without_product_early_close(monkeypatch) -> None:
+    from src.utils import trading_calendar
+
+    monkeypatch.setattr(trading_calendar, "get_early_close", lambda *_args, **_kwargs: None)
+    clock = FakeClock(datetime(2026, 9, 28, 16, 58, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+
+    assert executor._session_flatten_due(strategy) is False
+    clock.now = datetime(2026, 9, 28, 16, 59, tzinfo=ET)
+    assert executor._session_flatten_due(strategy) is True
 
 
 @pytest.mark.asyncio

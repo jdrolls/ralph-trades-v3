@@ -99,8 +99,24 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
         # Sunday 18:00 normally begins Monday's session. A known full Monday
         # closure is authoritative evidence that it does not; do not cancel an
         # OCO on an assumed reopen. Early-close Mondays retain the ordinary
-        # reopen because the calendar still proves a tradeable session exists.
-        return wall >= time(18, 0) and is_trading_day(et.date() + timedelta(days=1))
+        # reopen because the product calendar still proves a session exists.
+        if wall < time(18, 0) or not is_trading_day(et.date() + timedelta(days=1)):
+            return False
+        try:
+            # The broad CME calendar can say Monday is a trading day while a
+            # mapped product has no scheduled session. The mapped schedule read
+            # is cached by date/calendar and fails closed on provider errors or
+            # an empty product schedule.
+            get_early_close(
+                et.date() + timedelta(days=1), root, fail_closed=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — no proven product reopen
+            log.error(
+                "cme_exit_sunday_reopen_schedule_unavailable: root=%s date=%s error=%s",
+                root, et.date() + timedelta(days=1), exc,
+            )
+            return False
+        return True
     if wd == 4 and wall >= time(17, 0):  # Friday weekly close
         return False
     # The actual Mon–Thu maintenance halt is 17:00–18:00. The wider

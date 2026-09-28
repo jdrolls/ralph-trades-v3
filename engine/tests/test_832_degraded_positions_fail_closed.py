@@ -28,7 +28,7 @@ Run:  python3 -m pytest engine/tests/test_832_degraded_positions_fail_closed.py
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -167,6 +167,7 @@ def test_genuine_flat_still_books_exit(monkeypatch):
     strategy = _Strategy(position=2)
     ct = _ScriptedCT([[], []])  # first read flat, confirm read flat
     harness = _ExitHarness(ct, strategy)
+    harness.native_exit_fill_price = 100.25
     _run_exit_check(harness, monkeypatch)
 
     assert len(harness.close_position_calls) == 1, "genuine flat must still book the exit"
@@ -191,16 +192,42 @@ def test_sunday_closed_market_flat_preserves_position_without_exit_fill(monkeypa
 
 
 def test_market_open_flat_still_books_exit(monkeypatch):
-    """The Monday market-open path keeps existing confirmed-flat behavior."""
+    """The Monday market-open path books once exact native fill is available."""
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ExitHarness(ct, strategy)
+    harness.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
+    harness.native_exit_fill_price = 20_510.25
+    _run_exit_check(harness, monkeypatch)
+
+    assert len(harness.close_position_calls) == 1
+    assert strategy.current_position == 0
+    assert harness.closed_market_alerts == []
+
+
+def test_market_open_partial_empty_snapshots_without_native_fill_preserve_position(monkeypatch):
+    """Two valid but potentially partial snapshots cannot book a bar-price close."""
     strategy = _Strategy(position=1, instrument="NQ.v.0")
     ct = _ScriptedCT([[], []])
     harness = _ExitHarness(ct, strategy)
     harness.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
     _run_exit_check(harness, monkeypatch)
 
-    assert len(harness.close_position_calls) == 1
-    assert strategy.current_position == 0
-    assert harness.closed_market_alerts == []
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 1
+    assert len(harness.closed_market_alerts) == 1
+
+
+def test_market_open_flat_confirmation_retries_until_native_feed_arrives():
+    """A healthy but delayed native feed can settle the same broker-flat state later."""
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    harness = _ExitHarness(_ScriptedCT([]), strategy)
+    method = _bind(ex_mod.StrategyExecutor._defer_flat_confirmation_when_market_closed, harness)
+
+    assert asyncio.run(method(strategy, "NQ.v.0", "test")) == (True, None)
+    harness.fake_now += timedelta(seconds=31)
+    harness.native_exit_fill_price = 20_510.25
+    assert asyncio.run(method(strategy, "NQ.v.0", "test")) == (False, 20_510.25)
 
 
 def test_market_reopen_exact_native_fill_books_fill_price_after_restart(monkeypatch):
@@ -271,6 +298,7 @@ class _FlattenHarness:
     def __init__(self, ct_trader):
         self.ct_trader = ct_trader
         self._is_cme_market_open = lambda **_kwargs: True
+        self._is_cme_exit_send_safe = lambda **_kwargs: True
 
         async def _no_deadline_alert(*_args, **_kwargs):
             return None
@@ -423,6 +451,7 @@ def test_reconcile_two_confirmed_flat_reads_close_position(monkeypatch):
     strategy = _Strategy(position=2)
     ct = _ScriptedCT([[], []])  # first read flat, confirm read flat
     harness = _ReconcileHarness(ct, strategy)
+    harness.native_exit_fill_price = 100.25
     # give a bar so exit_price > 0 and _close_position fires
     bars = MagicMock()
     bars.empty = False
@@ -455,7 +484,25 @@ def test_reconcile_sunday_closed_market_flat_preserves_position(monkeypatch):
 
 
 def test_reconcile_market_open_flat_still_closes_position(monkeypatch):
-    """An open-session strict flat confirmation still reconciles normally."""
+    """Open-session reconciliation settles from the exact native fill."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ReconcileHarness(ct, strategy)
+    harness.native_exit_fill_price = 20_510.25
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert len(harness.close_position_calls) == 1
+    assert strategy.current_position == 0
+    assert harness.closed_market_alerts == []
+
+
+def test_reconcile_partial_empty_snapshots_without_native_fill_preserve_open_row(monkeypatch):
+    """A partial full-account snapshot cannot close a ledger row at bar price."""
     async def _no_sleep(_s):
         return None
     monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
@@ -466,9 +513,9 @@ def test_reconcile_market_open_flat_still_closes_position(monkeypatch):
     method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
     asyncio.run(method())
 
-    assert len(harness.close_position_calls) == 1
-    assert strategy.current_position == 0
-    assert harness.closed_market_alerts == []
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 1
+    assert len(harness.closed_market_alerts) == 1
 
 
 def test_reconcile_matches_normalized_account_identity(monkeypatch):

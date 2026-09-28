@@ -179,6 +179,20 @@ def test_non_strict_empty_schedule_cannot_poison_strict_exit_cache(monkeypatch):
         trading_calendar.get_early_close(requested, "NQ", fail_closed=True)
 
 
+def test_sunday_reopen_requires_a_product_session_on_monday(monkeypatch):
+    from src.utils import trading_calendar
+
+    monday = date(2026, 9, 28)
+
+    def no_product_session(day, root, **_kwargs):
+        if day == monday and root == "NQ":
+            raise RuntimeError("mapped product schedule is empty")
+        return None
+
+    monkeypatch.setattr(trading_calendar, "get_early_close", no_product_session)
+    assert cme_exit_market_open(_et(2026, 9, 27, 18, 0), "NQ SEP26") is False
+
+
 def test_exit_market_fails_closed_after_an_authoritative_midweek_early_close(monkeypatch):
     """Thanksgiving Thursday is an early-close date, not proof of an 18:00 reopen."""
     from src.utils import trading_calendar
