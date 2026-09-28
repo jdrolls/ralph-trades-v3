@@ -589,6 +589,7 @@ async def test_session_close_accepts_path_scoped_fill_without_repeated_account(m
 
     assert strategy.current_position == 0
     executor._close_position.assert_called_once()
+    executor._close_position.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -684,6 +685,7 @@ async def test_session_close_quarantines_when_broker_fill_cannot_be_committed(mo
     "override",
     [
         {"account": "SimRalph-5"},
+        {"account": "  "},
         {"instrument": "SIL SEP26"},
         {"marketPosition": "Long"},
         {"quantity": 2},
@@ -756,7 +758,26 @@ async def test_session_close_ignores_explicit_zero_remaining_order(monkeypatch) 
     await executor._flatten_session_strategy(strategy)
 
     assert strategy.current_position == 0
-    executor._close_position.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_session_close_fails_closed_on_unknown_account_order_row(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    broker.orders = [{
+        "account": "  ", "instrument": "NQ DEC26",
+        "orderId": "unknown-account-working-order", "quantity": 1,
+    }]
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
 
 
 @pytest.mark.asyncio

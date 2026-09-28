@@ -11780,7 +11780,15 @@ class StrategyExecutor:
                         scoped_orders = []
                         for order in orders:
                             order_account = order.get("account")
-                            if order_account is None or str(order_account).strip().casefold() == account:
+                            normalized_order_account = (
+                                str(order_account).strip().casefold()
+                                if order_account is not None else ""
+                            )
+                            if not normalized_order_account:
+                                raise RuntimeError(
+                                    "working-order snapshot contains blank or missing account identity"
+                                )
+                            if normalized_order_account == account:
                                 scoped_orders.append(order)
                         # /orders defaults to activeOnly=true. The shared helper
                         # also drops explicit zero-remaining rows while treating
@@ -11882,7 +11890,9 @@ class StrategyExecutor:
         by_order: dict[str, list[tuple[int, float]]] = {}
         for execution in executions:
             reported_account = execution.get("account")
-            if reported_account and str(reported_account).strip().casefold() != account:
+            if reported_account is not None and not str(reported_account).strip():
+                return None
+            if reported_account is not None and str(reported_account).strip().casefold() != account:
                 continue
             if not instrument_matches(execution.get("instrument", "") or "", base_symbol):
                 continue
@@ -16861,8 +16871,9 @@ class StrategyExecutor:
                 matching_events = [
                     event for event in order_events
                     if str(getattr(event, "order_id", "") or "").strip() == native_order_id
-                    and str(getattr(event, "order_action", "") or "").replace("_", "").strip().lower()
-                        in {action.replace("_", "").lower() for action in close_actions}
+                    and str(getattr(event, "order_action", "") or "")
+                        .replace("_", "").replace(" ", "").strip().lower()
+                        in {action.replace("_", "").replace(" ", "").lower() for action in close_actions}
                     and getattr(event, "quantity", None) is not None
                     and int(event.quantity) == abs(int(position_qty))
                     and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
@@ -18083,7 +18094,8 @@ class StrategyExecutor:
                     position,
                 )
                 return
-            positions_by_account.setdefault(account, []).append(position)
+            account_key = account.strip().casefold()
+            positions_by_account.setdefault(account_key, []).append(position)
 
         for strategy in self.strategies:
             if not getattr(self, "running", True):
@@ -18092,18 +18104,38 @@ class StrategyExecutor:
                 return
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
+            strategy_account_key = (
+                str(strategy.broker_account_name).strip().casefold()
+                if strategy.broker_account_name is not None else ""
+            )
+            if not strategy_account_key:
+                log.critical(
+                    "reconcile_strategy_missing_account: strategy_id=%d — preserving position this cycle",
+                    strategy.id,
+                )
+                continue
             # Missing account means this strict, validated full snapshot observed
             # that account flat; do not confuse it with a failed/degraded read.
-            ct_positions = positions_by_account.get(strategy.broker_account_name, [])
+            ct_positions = positions_by_account.get(strategy_account_key, [])
 
             # Find matching position on NinjaTrader
             nt_pos = 0
             nt_price = 0.0
-            for pos in ct_positions:
-                if _ct_position_matches_symbol(pos, base_symbol):
-                    nt_pos = pos.net_pos
-                    nt_price = pos.avg_price
-                    break
+            matching_positions = [
+                pos for pos in ct_positions
+                if _ct_position_matches_symbol(pos, base_symbol)
+            ]
+            if len(matching_positions) > 1:
+                log.critical(
+                    "reconcile_ambiguous_account_instrument_positions: strategy_id=%d account=%s "
+                    "instrument=%s matching_rows=%d — preserving position this cycle",
+                    strategy.id, strategy.broker_account_name, base_symbol,
+                    len(matching_positions),
+                )
+                continue
+            if matching_positions:
+                nt_pos = matching_positions[0].net_pos
+                nt_price = matching_positions[0].avg_price
 
             db_pos = strategy.current_position
             restored_from_ledger = False

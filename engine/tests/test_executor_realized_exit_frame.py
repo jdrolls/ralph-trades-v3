@@ -341,7 +341,7 @@ def test_market_closure_lookup_is_open_anchored_and_keeps_fill_classification():
         classification="pre_session_test", instrument="GC DEC26", order_id="nt-47983",
     )
     event = SimpleNamespace(
-        order_id="nt-47983", order_action="BuyToCover", quantity=1,
+        order_id="nt-47983", order_action="Buy to Cover", quantity=1,
         nt_time=now, instrument="GC DEC26",
     )
     cm, db = _patched_closure_proof_db([fill], [event])

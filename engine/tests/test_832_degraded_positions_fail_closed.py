@@ -471,6 +471,35 @@ def test_reconcile_market_open_flat_still_closes_position(monkeypatch):
     assert harness.closed_market_alerts == []
 
 
+def test_reconcile_matches_normalized_account_identity(monkeypatch):
+    """Whitespace/case variation in the strict full snapshot must not read as flat."""
+    strategy = _Strategy(position=2, account="SimCT-Apex-1")
+    ct = _ScriptedCT([[_pos(account="  simct-apex-1 ", net_pos=2)]])
+    harness = _ReconcileHarness(ct, strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert ct.calls == [True]
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 2
+
+
+def test_reconcile_defers_duplicate_account_root_rows(monkeypatch):
+    """Multiple same-root rows cannot be resolved by taking whichever arrived first."""
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[
+        _pos(net_pos=1),
+        _pos(instrument="MES DEC26", net_pos=1),
+    ]])
+    harness = _ReconcileHarness(ct, strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert ct.calls == [True]
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 2
+
+
 def test_market_reopen_after_restart_requires_durable_native_fill(monkeypatch):
     """A durable open-row closure crossing blocks stale Sunday-reopen fallback."""
     async def _no_sleep(_s):
