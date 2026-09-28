@@ -16,6 +16,7 @@ from src.live.copy_episode import (
     notify_missed_roundtrip,
     persist_copy_episode,
     persist_copy_route_halt,
+    persist_rejected_entry_route_halt,
     rearm_copy_route_halt,
 )
 
@@ -558,3 +559,37 @@ def test_telemetry_exception_does_not_change_tracker_persistence_or_fail_closed_
     assert calls == [("episode", "open"), ("episode", "follower_missed_roundtrip"), ("halt", "follower_missed_roundtrip")]
     assert tracker.is_halted(APEX_NQ)
     assert tracker.halt_persistence_failed_for(APEX_NQ)
+
+
+def test_rejected_follower_entry_halt_is_independent_and_rearm_clears_both_sets():
+    calls = []
+    tracker = CopyEpisodeTracker()
+    assert tracker.arm_rejected_entry_halt(
+        APEX_NQ, evidence={"nt_time": T0.isoformat(), "native_reason": None},
+        persist=lambda route, evidence: calls.append((route, evidence)) or True,
+    )
+    assert tracker.is_rejected_entry_halted(APEX_NQ)
+    assert tracker.is_halted(APEX_NQ)
+    assert tracker.rearm(
+        APEX_NQ, verified_by="ops", verification_evidence="ticket-2020",
+        persist_rearm=lambda *_: True,
+    )
+    assert not tracker.is_rejected_entry_halted(APEX_NQ)
+    assert not tracker.is_halted(APEX_NQ)
+    assert calls
+
+
+def test_rejected_route_halt_persistence_does_not_rearm_verified_route_from_old_event():
+    class Result:
+        rowcount = 0
+
+    class Session:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, *args): return Result()
+        def rollback(self): pass
+        def commit(self): raise AssertionError("old rejection must not clear rearm")
+
+    assert not persist_rejected_entry_route_halt(
+        lambda: Session(), APEX_NQ, {"nt_time": T0.isoformat(), "native_reason": None},
+    )

@@ -50,6 +50,7 @@ from src.live.copy_episode import (
     notify_missed_roundtrip,
     persist_copy_episode,
     persist_copy_route_halt,
+    persist_rejected_entry_route_halt,
     rearm_copy_route_halt,
 )
 from src.live.risk import RiskManager, RiskLimits
@@ -953,6 +954,13 @@ _SL_OVERLAP_FILL_WAIT_S = 20.0
 _SL_OVERLAP_POLL_INTERVAL_S = 0.25
 _ASYNC_SL_REJECT_WINDOW_S = 30.0
 _ASYNC_SL_REJECT_POLL_INTERVAL_S = 0.25
+_COPY_ENTRY_REJECT_WINDOW_S = 120.0
+_COPY_ENTRY_REJECT_POLL_INTERVAL_S = 1.0
+# Keep a bounded week-long recovery window so a weekend restart still sees a
+# reject that could not be persisted before shutdown. Verified rearm timestamps
+# remain the authoritative lower bound, so this does not re-halt old incidents.
+_COPY_ENTRY_REJECT_RECOVERY_LOOKBACK_S = 7 * 24 * 60 * 60
+_COPY_REJECT_UNKNOWN_SOURCE_TRADE = "unknown-source-follower-reject"
 
 # #577: grace floor (seconds) for the exit-window anchor. When THIS position's real
 # entry fill cannot be matched in nt_executions (or fails the price-identity gate),
@@ -1609,12 +1617,18 @@ class StrategyExecutor:
         for a verified absence of active route halts.
         """
         tracker = self._copy_episode_state()
-        if getattr(self, "_copy_episode_halts_hydrated", False) and not force:
+        if (getattr(self, "_copy_episode_halts_hydrated", False)
+                and not getattr(self, "_copy_episode_halt_load_failed", False)
+                and not force):
             return True
         try:
             tracker.restore_halts(load_active_copy_route_halts(get_db, logger=log, strict=True))
+            tracker.restore_rejected_entry_halts(load_active_copy_route_halts(
+                get_db, logger=log, strict=True, reason="follower_entry_rejected",
+            ))
             tracker.restore_episodes(load_open_copy_episodes(get_db, logger=log, strict=True))
         except Exception as exc:
+            self._copy_episode_halts_hydrated = False
             self._copy_episode_halt_load_failed = True
             self._record_containment("containment_hydration", "failed", before={}, after={"error": type(exc).__name__})
             log.error("copy_episode_halt_hydration_failed: %s", type(exc).__name__)
@@ -1715,13 +1729,70 @@ class StrategyExecutor:
 
     def _copy_episode_entry_permitted(self, strategy, canonical_contract: str) -> tuple[bool, str | None]:
         """Gate only a *new normal source entry* on exact durable route state."""
-        if not self._copy_episode_halts_enabled(strategy):
-            return True, None
         followers = getattr(strategy, "follower_accounts", None)
         source = getattr(strategy, "broker_account_name", None)
         if not isinstance(source, str) or not source.strip() or not isinstance(followers, (list, tuple)):
+            if not isinstance(followers, (list, tuple)) or followers:
+                return False, "copy_episode_topology_unverified"
+            if not self._copy_episode_halts_enabled(strategy):
+                return True, None
             return False, "copy_episode_topology_unverified"
+        if not followers and not self._copy_episode_halts_enabled(strategy):
+            # Sim-only/no-follower seats do not participate in copy containment.
+            # Keep their existing observe-only behavior even if the shared halt
+            # store is unavailable.
+            return True, None
+        if followers and (not isinstance(canonical_contract, str) or not canonical_contract.strip()):
+            return False, "copy_episode_contract_unverified"
         if len(followers) != 1 or not isinstance(followers[0], str) or not followers[0].strip():
+            # Rejected-entry halts remain authoritative for every exact route,
+            # including legacy multi-follower seats that #1659 cannot observe.
+            if not self._copy_episode_halts_enabled(strategy):
+                if not self._hydrate_copy_episode_halts():
+                    return False, "copy_episode_reject_state_unavailable"
+                tracker = self._copy_episode_state()
+                valid_followers = []
+                for follower in followers:
+                    if not isinstance(follower, str) or not follower.strip():
+                        continue
+                    valid_followers.append(follower)
+                    route = CopyRouteKey(source, follower, canonical_contract)
+                    if tracker.is_rejected_entry_halted(route):
+                        return False, "copy_episode_follower_entry_rejected"
+                    if tracker.halt_persistence_failed_for(route):
+                        return False, "copy_episode_reject_state_unavailable"
+                if len(valid_followers) != len(followers):
+                    return False, "copy_episode_topology_unverified"
+                if not getattr(self, "_copy_entry_reject_recovery_enabled", True):
+                    return True, None
+                for follower in valid_followers:
+                    route = CopyRouteKey(source, follower, canonical_contract)
+                    try:
+                        recovered = self._lookup_recent_copy_entry_rejection(
+                            route, max_age_seconds=_COPY_ENTRY_REJECT_RECOVERY_LOOKBACK_S,
+                            strategy_id=getattr(strategy, "id", None),
+                        )
+                    except Exception as exc:
+                        log.error("copy_entry_reject_recovery_unavailable: %s", type(exc).__name__)
+                        tracker.arm_route_unavailable(CopyRoute(
+                            source, follower, canonical_contract, "recovery-unavailable",
+                        ))
+                        return False, "copy_episode_reject_state_unavailable"
+                    if recovered is not None:
+                        event_time = recovered.get("nt_time")
+                        event_iso = event_time.isoformat() if hasattr(event_time, "isoformat") else event_time
+                        tracker.arm_rejected_entry_halt(
+                            CopyRoute(source, follower, canonical_contract,
+                                      _COPY_REJECT_UNKNOWN_SOURCE_TRADE),
+                            evidence={"event": {**recovered, "nt_time": event_iso},
+                                      "nt_time": event_iso, "source_entry_at": event_iso,
+                                      "source_entry_at_kind": "follower_reject_time",
+                                      "source_trade_id_kind": "unknown",
+                                      "recovered_after_restart": True},
+                            persist=lambda r, e: persist_rejected_entry_route_halt(get_db, r, e, logger=log),
+                        )
+                        return False, "copy_episode_follower_entry_rejected"
+                return True, None
             return False, f"copy_episode_topology_not_one_to_one: fanout={len(followers)}"
         if not isinstance(canonical_contract, str) or not canonical_contract.strip():
             return False, "copy_episode_contract_unverified"
@@ -1731,8 +1802,54 @@ class StrategyExecutor:
             return False, "copy_episode_halt_state_unavailable"
         route = CopyRouteKey(source, followers[0], canonical_contract)
         tracker = self._copy_episode_state()
-        if tracker.has_pending_exit(route):
+        # This containment is always armed: a broker rejection can mean the
+        # follower is liquidation-only even while #1659 remains shadow-only.
+        if tracker.is_rejected_entry_halted(route):
+            return False, "copy_episode_follower_entry_rejected"
+        if tracker.halt_persistence_failed_for(route):
+            return False, (
+                "copy_episode_halt_persistence_unavailable"
+                if self._copy_episode_halts_enabled(strategy)
+                else "copy_episode_reject_state_unavailable"
+            )
+        if tracker.halt_persistence_failed:
+            if not self._hydrate_copy_episode_halts(force=True):
+                return False, "copy_episode_halt_state_unavailable"
+        if tracker.has_pending_exit(route) and self._copy_episode_halts_enabled(strategy):
             return False, "copy_episode_episode_pending"
+        if tracker.is_halted(route) and self._copy_episode_halts_enabled(strategy):
+            return False, "copy_episode_route_halted"
+        # Recover a rejection that landed after a CT send but before an
+        # executor restart. The native event is authoritative and the join
+        # excludes events that predate a verified operator rearm.
+        if not getattr(self, "_copy_entry_reject_recovery_enabled", True):
+            return True, None
+        try:
+            recovered = self._lookup_recent_copy_entry_rejection(
+                route, max_age_seconds=_COPY_ENTRY_REJECT_RECOVERY_LOOKBACK_S,
+                strategy_id=getattr(strategy, "id", None),
+            )
+        except Exception as exc:
+            log.error("copy_entry_reject_recovery_unavailable: %s", type(exc).__name__)
+            return False, "copy_episode_reject_state_unavailable"
+        if recovered is not None:
+            evidence = {
+                "event": {**recovered, "nt_time": recovered.get("nt_time").isoformat() if hasattr(recovered.get("nt_time"), "isoformat") else recovered.get("nt_time")},
+                "nt_time": recovered.get("nt_time").isoformat() if hasattr(recovered.get("nt_time"), "isoformat") else recovered.get("nt_time"),
+                "source_entry_at": recovered.get("nt_time").isoformat() if hasattr(recovered.get("nt_time"), "isoformat") else recovered.get("nt_time"),
+                "source_entry_at_kind": "follower_reject_time",
+                "source_trade_id_kind": "unknown",
+                "recovered_after_restart": True,
+            }
+            tracker.arm_rejected_entry_halt(
+                CopyRoute(route.source_account, route.follower_account, route.canonical_contract,
+                          _COPY_REJECT_UNKNOWN_SOURCE_TRADE),
+                evidence=evidence,
+                persist=lambda r, e: persist_rejected_entry_route_halt(get_db, r, e, logger=log),
+            )
+            return False, "copy_episode_follower_entry_rejected"
+        if not self._copy_episode_halts_enabled(strategy):
+            return True, None
         # A failed armed halt write is route-local only after a strict reload
         # proves durable halt state is still readable. If that reload fails,
         # containment must fail closed for every route rather than silently
@@ -1745,6 +1862,65 @@ class StrategyExecutor:
         if tracker.is_halted(route):
             return False, "copy_episode_route_halted"
         return True, None
+
+    def _lookup_recent_copy_entry_rejection(
+        self, route: CopyRouteKey, *, max_age_seconds: int, strategy_id: int | None = None,
+    ) -> Optional[dict]:
+        """Find an un-rearmed copied-entry rejection for restart recovery."""
+        from sqlalchemy import text
+        if strategy_id is None:
+            raise ValueError("strategy identity is required for rejection recovery")
+        with get_db() as db:
+            db.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            row = db.execute(text("""
+                SELECT e.order_id, e.order_action, e.order_type, e.nt_time, e.native_reason
+                  FROM nt_order_events e
+             LEFT JOIN follower_copy_route_halts h
+                    ON h.source_account = :source_account
+                   AND h.follower_account = :follower_account
+                   AND h.canonical_contract = :canonical_contract
+                 WHERE e.account = :follower_account
+                   AND e.instrument LIKE :instrument_pattern
+                   AND BTRIM(e.order_name) = 'Copied'
+                   AND e.order_state IN ('Rejected', 'Reject')
+                   AND e.order_type = 'Market'
+                   AND e.nt_time >= CURRENT_TIMESTAMP - (:lookback * INTERVAL '1 second')
+                   AND e.nt_time > COALESCE(h.rearmed_at, '-infinity'::timestamptz)
+                   AND EXISTS (
+                       SELECT 1
+                         FROM execution_intents ei
+                         JOIN live_orders lo ON lo.id = ei.live_order_id
+                        WHERE lo.live_strategy_id = :strategy_id
+                          AND ei.source_account = :source_account
+                          AND ei.canonical_contract = :canonical_contract
+                          AND lo.action = e.order_action
+                          AND lo.signal_reason LIKE CASE
+                              WHEN e.order_action = 'Buy' THEN 'entry_long%%'
+                              ELSE 'entry_short%%' END
+                          AND ei.created_at <= e.nt_time
+                          -- live_orders.created_at is UTC timestamp without time zone.
+                          AND e.nt_time BETWEEN
+                              (lo.created_at AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+                              AND (lo.created_at AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM nt_order_events f
+                        WHERE f.account = e.account
+                          AND f.order_id = e.order_id
+                          AND f.order_state IN ('Filled', 'Fill')
+                          AND f.nt_time > e.nt_time
+                   )
+                 ORDER BY e.nt_time DESC
+                 LIMIT 1
+            """), {
+                "source_account": route.source_account, "follower_account": route.follower_account,
+                "canonical_contract": route.canonical_contract,
+                "instrument_pattern": f"{instrument_root(route.canonical_contract)} %",
+                "lookback": max_age_seconds, "strategy_id": strategy_id,
+            }).fetchone()
+        if row is None:
+            return None
+        return {"order_id": row[0], "order_action": row[1], "order_type": row[2], "nt_time": row[3], "native_reason": row[4]}
 
     def _copy_episode_entry_block_reason(self, strategy, canonical_contract: str) -> str | None:
         """Return an auditable normal-entry block reason, if containment applies."""
@@ -1954,6 +2130,7 @@ class StrategyExecutor:
         self, strategy, *, follower_account: str, canonical_contract: str,
         verified_by: str, verification_evidence: str, observation_complete: bool,
         source_position: int | None, follower_position: int | None,
+        broker_entry_acceptance_verified: bool = False,
     ) -> bool:
         """Explicit local operator seam; it never mutates a copier.
 
@@ -1974,7 +2151,8 @@ class StrategyExecutor:
         return self._copy_episode_state().rearm(
             key, verified_by=verified_by, verification_evidence=verification_evidence,
             persist_rearm=lambda route, operator, evidence: rearm_copy_route_halt(
-                get_db, route, operator, evidence, logger=log
+                get_db, route, operator, evidence, logger=log,
+                broker_entry_acceptance_verified=broker_entry_acceptance_verified,
             ),
         )
 
@@ -2165,6 +2343,10 @@ class StrategyExecutor:
         # the async SL-reject watchers (GC guard, same pattern as #658).
         self._sl_overlap_tasks: set["asyncio.Task[None]"] = set()
         self._async_sl_reject_watchers: set["asyncio.Task[None]"] = set()
+        # #2020: retain follower entry-reject watchers so liquidation-only
+        # accounts become durable route halts even while #1659 is shadow-only.
+        self._copy_entry_reject_watchers: set["asyncio.Task[None]"] = set()
+        self._copy_entry_reject_recovery_enabled = True
         # #1379: retain copy-aware post-master-flatten reconciliation tasks.
         self._copy_reconcile_tasks: set["asyncio.Task[None]"] = set()
         # #472: throttle (position id -> monotonic ts) + strong-ref task set for
@@ -6458,6 +6640,20 @@ class StrategyExecutor:
                     )
                 except Exception:  # noqa: BLE001 — tz edge must not break dispatch
                     _since_ts = _placed_at
+            # #2020: CrossTrade's Sent acknowledgement does not include the
+            # follower's NT result. Watch the authoritative local NT feed and
+            # durably halt the exact source/follower/contract route on a copied
+            # entry rejection. This is independent of the #1659 shadow flag.
+            _copy_followers = getattr(strategy, "follower_accounts", None)
+            if self.broker == "crosstrade" and isinstance(_copy_followers, (list, tuple)):
+                for _follower in _copy_followers:
+                    if not isinstance(_follower, str) or not _follower.strip():
+                        continue
+                    _reject_task = asyncio.create_task(self._watch_async_copy_entry_reject(
+                        strategy, instrument, action, _since_ts, str(order_db_id), _follower,
+                    ))
+                    self._copy_entry_reject_watchers.add(_reject_task)
+                    _reject_task.add_done_callback(self._copy_entry_reject_watchers.discard)
             # V4.1.15: Post-send fast poll for CrossTrade to catch tight-SL trades
             # that open and close inside one regular (5s) poll cycle. Addresses
             # 2026-04-21 s54 Tradeify-1 miss where trade opened at T and SL'd at
@@ -7289,6 +7485,185 @@ class StrategyExecutor:
                 "async_sl_reject_watch_error: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, str(e),
             )
+
+    async def _watch_async_copy_entry_reject(
+        self, strategy: LiveStrategy, instrument: str, action: str,
+        since_ts: datetime, source_trade_id: str, follower_account: str,
+    ) -> None:
+        """#2020: contain a copied follower entry rejected by NT.
+
+        A CrossTrade ``Sent`` response says nothing about the follower's NT
+        account.  A persisted ``Copied`` entry rejection is authoritative
+        evidence that this exact route may be liquidation-only.  The route is
+        halted even when the #1659 episode detector is observe-only; only the
+        existing documented operator rearm can clear it.
+        """
+        waited_s = 0.0
+        had_successful_read = False
+        skipped_event_ids: list[int] = []
+        try:
+            while waited_s < _COPY_ENTRY_REJECT_WINDOW_S:
+                try:
+                    event = await asyncio.to_thread(
+                        self._lookup_rejected_copy_entry_event,
+                        follower_account, instrument, action, since_ts,
+                        self._copy_episode_canonical_contract(strategy),
+                        str(strategy.broker_account_name),
+                        strategy.id, source_trade_id,
+                        skipped_event_ids,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "copy_entry_reject_lookup_retry: strategy_id=%d follower=%s error=%s",
+                        strategy.id, follower_account, type(exc).__name__,
+                    )
+                    self._copy_episode_state().arm_route_unavailable(CopyRoute(
+                        str(strategy.broker_account_name), follower_account,
+                        self._copy_episode_canonical_contract(strategy), source_trade_id,
+                    ))
+                    return
+                had_successful_read = True
+                if event is None:
+                    await asyncio.sleep(_COPY_ENTRY_REJECT_POLL_INTERVAL_S)
+                    waited_s += _COPY_ENTRY_REJECT_POLL_INTERVAL_S
+                    continue
+                canonical = self._copy_episode_canonical_contract(strategy)
+                route = CopyRoute(
+                    str(strategy.broker_account_name), follower_account, canonical, source_trade_id,
+                )
+                evidence = {
+                    "event": {**event, "nt_time": event.get("nt_time").isoformat() if hasattr(event.get("nt_time"), "isoformat") else event.get("nt_time")},
+                    "source_entry_at": since_ts.isoformat() if hasattr(since_ts, "isoformat") else since_ts,
+                    "nt_time": event.get("nt_time").isoformat() if hasattr(event.get("nt_time"), "isoformat") else event.get("nt_time"),
+                }
+                tracker = self._copy_episode_state()
+                if tracker.is_rejected_entry_halted(route):
+                    return
+                persisted = tracker.arm_rejected_entry_halt(
+                    route, evidence=evidence,
+                    persist=lambda r, e: persist_rejected_entry_route_halt(get_db, r, e, logger=log),
+                )
+                if not persisted and not tracker.halt_persistence_failed_for(route):
+                    # A verified rearm raced this old event. Keep watching for
+                    # a later rejection of this dispatch rather than declaring
+                    # the whole window clear from a stale candidate. Exclude
+                    # this event ID so LIMIT 1 cannot return it indefinitely.
+                    event_id = event.get("event_id")
+                    if not isinstance(event_id, int):
+                        tracker.arm_route_unavailable(route)
+                        return
+                    skipped_event_ids.append(event_id)
+                    await asyncio.sleep(_COPY_ENTRY_REJECT_POLL_INTERVAL_S)
+                    waited_s += _COPY_ENTRY_REJECT_POLL_INTERVAL_S
+                    continue
+                log.critical(
+                    "copy_follower_entry_rejected_route_halted: strategy_id=%d source=%s follower=%s "
+                    "instrument=%s order_id=%s native_reason=%s",
+                    strategy.id, strategy.broker_account_name, follower_account,
+                    instrument, event.get("order_id"), event.get("native_reason"),
+                )
+                return
+            if not had_successful_read:
+                self._copy_episode_state().arm_route_unavailable(CopyRoute(
+                    str(strategy.broker_account_name), follower_account,
+                    self._copy_episode_canonical_contract(strategy), source_trade_id,
+                ))
+        except asyncio.CancelledError:
+            self._copy_episode_state().arm_route_unavailable(CopyRoute(
+                str(strategy.broker_account_name), follower_account,
+                self._copy_episode_canonical_contract(strategy), source_trade_id,
+            ))
+            raise
+        except Exception as exc:
+            log.warning(
+                "copy_entry_reject_watch_error: strategy_id=%d follower=%s error=%s",
+                strategy.id, follower_account, type(exc).__name__,
+            )
+            self._copy_episode_state().arm_route_unavailable(CopyRoute(
+                str(strategy.broker_account_name), follower_account,
+                self._copy_episode_canonical_contract(strategy), source_trade_id,
+            ))
+
+    def _lookup_rejected_copy_entry_event(
+        self, account: str, instrument: str, action: str, since_ts,
+        canonical_contract: str | None = None, source_account: str | None = None,
+        strategy_id: int | None = None, source_trade_id: str | None = None,
+        skipped_event_ids: list[int] | None = None,
+    ) -> Optional[dict]:
+        """Read a forward-only NT rejection tied to this source dispatch."""
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or action not in ("Buy", "Sell"):
+            return None
+        base_root = instrument_root(instrument.replace(".v.0", ""))
+        if not base_root:
+            return None
+        if strategy_id is None or source_trade_id is None:
+            raise ValueError("source strategy and order identity required for rejection watch")
+        live_order_id = int(source_trade_id)
+        # The pre-send clock is deliberately naive UTC in the live order path.
+        # Bind an aware UTC instant for comparison with NT's timestamptz.
+        if since_ts.tzinfo is None:
+            since_ts = since_ts.replace(tzinfo=timezone.utc)
+        end_t = since_ts + timedelta(seconds=120)
+        with get_db() as db:
+            db.execute(text("SET LOCAL statement_timeout = '250ms'"))
+            row = db.execute(text("""
+                SELECT e.id, e.order_id, e.order_action, e.order_type, e.nt_time, e.native_reason
+                  FROM nt_order_events e
+             LEFT JOIN follower_copy_route_halts h
+                    ON h.source_account = :source_account
+                   AND h.follower_account = :account
+                   AND h.canonical_contract = :canonical_contract
+                 WHERE e.account = :account
+                   AND e.instrument LIKE :instrument_pattern
+                   AND BTRIM(e.order_name) = 'Copied'
+                   AND e.order_state IN ('Rejected', 'Reject')
+                   AND e.order_type = 'Market'
+                   AND e.order_action = :action
+                   AND e.id <> ALL(CAST(:skipped_event_ids AS bigint[]))
+                   AND e.nt_time > COALESCE(h.rearmed_at, '-infinity'::timestamptz)
+                   AND e.nt_time >= :since_ts AND e.nt_time <= :end_t
+                   AND EXISTS (
+                       SELECT 1 FROM execution_intents ei
+                         JOIN live_orders lo ON lo.id = ei.live_order_id
+                        WHERE lo.id = :live_order_id
+                          AND lo.live_strategy_id = :strategy_id
+                          AND ei.source_account = :source_account
+                          AND ei.canonical_contract = :canonical_contract
+                          AND lo.action = e.order_action
+                          AND lo.signal_reason LIKE CASE
+                              WHEN e.order_action = 'Buy' THEN 'entry_long%%'
+                              ELSE 'entry_short%%' END
+                          AND ei.created_at <= e.nt_time
+                          AND e.nt_time BETWEEN
+                              (lo.created_at AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+                              AND (lo.created_at AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM nt_order_events f
+                        WHERE f.account = e.account
+                          AND f.order_id = e.order_id
+                          AND f.order_state IN ('Filled', 'Fill')
+                          AND f.nt_time > e.nt_time
+                   )
+                 ORDER BY e.nt_time ASC
+                 LIMIT 1
+            """), {
+                "account": account, "source_account": source_account or "",
+                "canonical_contract": canonical_contract or instrument,
+                "instrument_pattern": f"{base_root} %", "action": action,
+                "since_ts": since_ts, "end_t": end_t,
+                "strategy_id": strategy_id, "live_order_id": live_order_id,
+                "skipped_event_ids": skipped_event_ids or [],
+            }).fetchone()
+        if row is None:
+            return None
+        return {
+            "event_id": row[0], "order_id": row[1], "order_action": row[2],
+            "order_type": row[3], "nt_time": row[4], "native_reason": row[5],
+        }
 
     def _lookup_rejected_stop_event(
         self, account: str, base_symbol: str, action: str, since_ts,
