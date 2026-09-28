@@ -623,6 +623,7 @@ class _DriveExecutor:
         # Recovery tests run independently of wall-clock / weekend state;
         # production supplies the real shared CME predicate.
         self._is_cme_market_open = lambda **kwargs: True
+        self._is_cme_exit_send_safe = lambda **kwargs: True
         self._orphan_alert_subject = lambda strategy: f"{strategy.id}:test-incident"
 
     async def _send_telegram(self, msg: str) -> bool:
@@ -821,7 +822,7 @@ async def test_run_orphan_recovery_parks_while_cme_is_closed(monkeypatch):
     def _market_open(**kwargs):
         return next(market_states, True)
 
-    harness._is_cme_market_open = _market_open
+    harness._is_cme_exit_send_safe = _market_open
 
     async def _wake_then_clear(_s):
         strategy.orphan_quarantined_at = None
@@ -869,7 +870,7 @@ async def test_run_orphan_recovery_resumes_after_cme_reopens_for_globex_seat(mon
     trader = _StubCTTrader(positions_sequence=[[open_pos]])
     harness = _DriveExecutor(trader)
     market_states = iter([False, True, True])
-    harness._is_cme_market_open = lambda **kwargs: next(market_states, True)
+    harness._is_cme_exit_send_safe = lambda **kwargs: next(market_states, True)
     stub_db = _StubDB(rows=[
         _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
     ])
@@ -883,6 +884,42 @@ async def test_run_orphan_recovery_resumes_after_cme_reopens_for_globex_seat(mon
 
     attempt.assert_awaited_once()
     assert trader.get_positions_calls == ["SimCT-Apex-1"]
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_never_cancels_or_countertrades_quantity_mismatch(monkeypatch):
+    """A broker position must exactly match ledger quantity before mutation."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {
+            "ralph_flatten_recovery_minutes": 1,
+            "telegram_bot_token": "",
+            "telegram_chat_id": "",
+        })(),
+    )
+    db_rows = [_DBRow(orphan_quarantined_at=datetime.now(), current_position=2)]
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(_StubDB(rows=db_rows)))
+
+    # One contract is still broker-open while the ledger says two. A counter
+    # sell of two would reverse the account; global cancel could strip its OCO.
+    trader = _StubCTTrader(positions_sequence=[[
+        _make_position("SimCT-Apex-1", "M2K SEP26", 1),
+    ]])
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    await _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)(strategy, "M2K.v.0")
+
+    assert trader.get_positions_raise_on_degraded == [True]
+    assert trader.cancel_calls == []
+    assert trader.place_order_calls == []
 
 
 @pytest.mark.asyncio
@@ -1065,6 +1102,36 @@ async def test_quarantine_orphan_idempotent_no_double_spawn(monkeypatch):
     await harness._recovery_tasks[strategy.id]
     # Two distinct spawn events should be recorded (one before clear, one after).
     assert spawn_events.count(56) == 2
+
+
+def test_session_close_quarantine_suppresses_automatic_counter_recovery(monkeypatch):
+    """An ambiguous closeposition may have stripped its OCO; quarantine pages only."""
+    from src.live import executor as ex_mod
+
+    class _NoopDB:
+        def execute(self, *a, **kw):
+            return _StubResult(None)
+
+    class _NoopDBCtx:
+        def __enter__(self):
+            return _NoopDB()
+
+        def __exit__(self, *a):
+            return None
+
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _NoopDBCtx())
+    harness = _DriveExecutor(_StubCTTrader())
+    spawn = MagicMock()
+    harness._spawn_orphan_recovery = spawn
+    strategy = _LiveStrategyLike(strategy_id=58, position=1, account="SimCT-Apex-1")
+    quarantine = _bind(ex_mod.StrategyExecutor._quarantine_orphan, harness)
+
+    quarantine(strategy, "M2K.v.0", suppress_recovery=True)
+    quarantine(strategy, "M2K.v.0")  # later sweep/re-entry must keep the page-only marker
+
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy._session_close_recovery_suppressed is True
+    spawn.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

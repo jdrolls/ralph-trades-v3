@@ -5956,6 +5956,15 @@ class StrategyExecutor:
             now = now.replace(tzinfo=_SESSION_ET)
         return instrument_market_open(instrument, now.astimezone(_SESSION_ET))
 
+    def _is_cme_exit_send_safe(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> bool:
+        """Use the conservative segment-close buffer before any close mutation."""
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_exit_send_safe(instrument, now.astimezone(_SESSION_ET))
+
     def _market_safety_now(self) -> datetime:
         """Clock seam for broker-flat safety decisions (ET-aware)."""
         return datetime.now(_SESSION_ET)
@@ -11548,7 +11557,10 @@ class StrategyExecutor:
                             "session_flatten_missing_verified_price: strategy_id=%d account=%s instrument=%s",
                             strategy.id, strategy.broker_account_name, ct_instrument,
                         )
-                        self._quarantine_orphan(strategy, ct_instrument)
+                        self._quarantine_orphan(
+                            strategy, ct_instrument,
+                            suppress_recovery=self.broker == "crosstrade",
+                        )
                         await self._notify_flatten_failure(strategy, ct_instrument)
                         return
                     close_ok = self._close_position(
@@ -11565,14 +11577,20 @@ class StrategyExecutor:
                         "session_flatten_ledger_close_failed: strategy_id=%d account=%s instrument=%s",
                         strategy.id, strategy.broker_account_name, ct_instrument,
                     )
-                    self._quarantine_orphan(strategy, ct_instrument)
+                    self._quarantine_orphan(
+                        strategy, ct_instrument,
+                        suppress_recovery=self.broker == "crosstrade",
+                    )
                     await self._notify_flatten_failure(strategy, ct_instrument)
             else:
                 log.error(
                     "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
                     strategy.id, ct_instrument,
                 )
-                self._quarantine_orphan(strategy, ct_instrument)
+                self._quarantine_orphan(
+                    strategy, ct_instrument,
+                    suppress_recovery=self.broker == "crosstrade",
+                )
                 await self._notify_flatten_failure(strategy, ct_instrument)
         except Exception as exc:  # noqa: BLE001 — a claimed close must always surface its failure
             log.critical(
@@ -11582,7 +11600,10 @@ class StrategyExecutor:
             )
             if send_started:
                 try:
-                    self._quarantine_orphan(strategy, ct_instrument)
+                    self._quarantine_orphan(
+                        strategy, ct_instrument,
+                        suppress_recovery=self.broker == "crosstrade",
+                    )
                 except Exception as quarantine_exc:  # noqa: BLE001 — still attempt the page
                     log.critical(
                         "session_flatten_quarantine_failed: strategy_id=%d error=%s",
@@ -12677,7 +12698,10 @@ class StrategyExecutor:
         )
         return True
 
-    def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
+    def _quarantine_orphan(
+        self, strategy: LiveStrategy, ct_instrument: str, *,
+        suppress_recovery: bool = False,
+    ) -> None:
         """V4.1.16: Mark a strategy orphaned after a failed flatten.
 
         Idempotent. Sets orphan_quarantined_at in DB + on the in-memory object.
@@ -12694,6 +12718,15 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
+        if suppress_recovery:
+            # A session closeposition may already have cancelled the seat's
+            # OCO while its market close was rejected or its fill proof failed.
+            # Do not follow that ambiguous state with cancelallorders or a
+            # counter-market order. Keep the seat quarantined and page-only.
+            strategy._session_close_recovery_suppressed = True
+        recovery_suppressed = bool(
+            getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
         first_quarantine = strategy.orphan_quarantined_at is None
         if first_quarantine:
             now = datetime.utcnow()
@@ -12722,9 +12755,9 @@ class StrategyExecutor:
             # background. Only on first-transition so re-quarantine calls
             # (which happen on every post-session sweep retry that fails)
             # don't accumulate parallel recovery tasks.
-            if self.broker == "crosstrade":
+            if self.broker == "crosstrade" and not recovery_suppressed:
                 self._spawn_orphan_recovery(strategy, ct_instrument)
-        elif self.broker == "crosstrade":
+        elif self.broker == "crosstrade" and not recovery_suppressed:
             # V4.1.37 hardening (PR #228 review, CRITICAL #1): re-entry from
             # restart. DB says quarantined but the in-memory _recovery_tasks
             # dict was wiped when the process restarted. Without this branch
@@ -12807,18 +12840,18 @@ class StrategyExecutor:
         # block below only covers the recover-here path.
         cancel_skipped = False
 
-        async def _wait_for_market_open() -> None:
+        async def _wait_for_safe_exit_window() -> None:
             parked = False
-            while not self._is_cme_market_open(instrument=ct_instrument):
+            while not self._is_cme_exit_send_safe(instrument=ct_instrument):
                 if not parked:
                     parked = True
                     log.info(
-                        "orphan_recovery_parked_market_closed: strategy_id=%d instrument=%s",
+                        "orphan_recovery_parked_exit_window_unsafe: strategy_id=%d instrument=%s",
                         strategy.id, ct_instrument,
                     )
-                # Keep this task alive through the closure so GLOBEX/None-session
-                # seats resume at reopen; the post-session sweep only owns
-                # windowed sessions.
+                # No global cancel or counter-order near/after a segment halt:
+                # closeposition can strip OCO legs, and cancelallorders is fleet-wide.
+                # Keep the task alive until the product has a safe exit window.
                 await asyncio.sleep(60)
 
         async def _clear_leftover_before_flat_exit() -> None:
@@ -12837,14 +12870,13 @@ class StrategyExecutor:
 
         from sqlalchemy import text
 
-        await _wait_for_market_open()
+        await _wait_for_safe_exit_window()
         for delay in delays:
             await asyncio.sleep(delay)
 
-            # The market may close while waiting for a later backoff slot.
-            # Park without a broker call or terminal alert, then resume this
-            # same task when CME reopens.
-            await _wait_for_market_open()
+            # The market may enter its pre-halt send buffer while waiting.
+            # Park without any cancel/order call, then resume after a safe reopen.
+            await _wait_for_safe_exit_window()
 
             # Early-exit conditions: quarantine cleared from under us, or
             # position became flat via some other path (e.g., NT auto-flat
@@ -12923,37 +12955,61 @@ class StrategyExecutor:
             # open a fresh OPPOSITE position. Abort instead of trading.
             base_symbol = ct_instrument.replace(".v.0", "")
             try:
-                # #841: fail-CLOSED — a degraded /positions read must NOT be treated
-                # as 'broker flat' (it would abandon a real orphan on a false-flat,
-                # contradicting the V4.1.16 lesson the except-branch below cites).
-                # raise_on_degraded=True → a degraded read RAISES → the except falls
-                # through to the recovery attempt instead of aborting. Mirrors the
-                # strict mode threaded into the #841 sibling-count broker reads.
+                # Counter-market recovery is a fresh entry if the broker is
+                # already flat or has a different quantity. Require one strict,
+                # exact-account/root net snapshot matching the durable strategy
+                # quantity before *any* global cancel or counter-order.
                 broker_positions = await self.ct_trader.get_positions(
                     strategy.broker_account_name, raise_on_degraded=True,
                 )
-                broker_open = False
+                broker_net = 0
                 for p in broker_positions:
-                    instr_token = (p.instrument or "").replace(" ", "").split(" ")[0]
-                    if instr_token.startswith(base_symbol) and getattr(p, "net_pos", 0) != 0:
-                        broker_open = True
-                        break
-                if not broker_open:
+                    if not instrument_matches(p.instrument or "", base_symbol):
+                        continue
+                    position_account = getattr(p, "account_name", None)
+                    if (
+                        not position_account
+                        or str(position_account).strip().casefold()
+                        != strategy.broker_account_name.strip().casefold()
+                    ):
+                        raise RuntimeError("position snapshot has missing or mismatched account")
+                    broker_net += int(getattr(p, "net_pos", 0) or 0)
+                if broker_net != int(strategy.current_position):
                     log.info(
-                        "orphan_recovery_aborted_broker_flat: strategy_id=%d "
-                        "account=%s instrument=%s — broker shows no open position",
+                        "orphan_recovery_aborted_position_mismatch: strategy_id=%d "
+                        "account=%s instrument=%s ledger_qty=%d broker_qty=%d",
                         strategy.id, strategy.broker_account_name, ct_instrument,
+                        strategy.current_position, broker_net,
                     )
-                    await _clear_leftover_before_flat_exit()
-                    return
+                    last_detail = {
+                        "precheck_error": "strict broker net did not match ledger quantity",
+                        "ledger_qty": int(strategy.current_position),
+                        "broker_qty": broker_net,
+                    }
+                    if broker_net == 0:
+                        # Never counter-trade a broker-flat seat. If a prior
+                        # recovery iteration skipped its global cancel, run its
+                        # existing sibling-aware leftover-order net, which pages
+                        # instead of cancelling when another seat is exposed.
+                        await _clear_leftover_before_flat_exit()
+                        return
+                    continue
             except Exception as e:
-                # If we cannot query the broker, fall through to the
-                # primary path — failing to verify must not be silently
-                # treated as flat (V4.1.16 lesson). Logged for forensics.
+                # A degraded or unscoped read is not permission to cancel
+                # protective orders or place a market order.
                 log.warning(
                     "orphan_recovery_broker_precheck_failed: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
+                last_detail = {"precheck_error": str(e)}
+                continue
+
+            # Recheck the halt buffer after the REST read and immediately before
+            # the first mutation. If the product entered its unsafe window,
+            # defer without canceling any working OCO/order.
+            if not self._is_cme_exit_send_safe(instrument=ct_instrument):
+                last_detail = {"precheck_error": "exit send window became unsafe"}
+                continue
 
             recovery_attempts += 1
 
@@ -12978,6 +13034,9 @@ class StrategyExecutor:
             # and SHORT as -N; counter is Sell for long, Buy for short.
             counter_action = "Sell" if strategy.current_position > 0 else "Buy"
             counter_qty = abs(strategy.current_position)
+            if not self._is_cme_exit_send_safe(instrument=ct_instrument):
+                last_detail = {"precheck_error": "exit send window became unsafe before recovery mutation"}
+                continue
             try:
                 ok, detail = await attempt_second_path_flatten(
                     ct_trader=self.ct_trader,
@@ -13483,6 +13542,8 @@ class StrategyExecutor:
         from sqlalchemy import text
 
         strategy.orphan_quarantined_at = None
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
         if hasattr(self, "_orphan_retry_state"):
             self._orphan_retry_state.pop(strategy.id, None)
         if hasattr(self, "_recovery_tasks"):

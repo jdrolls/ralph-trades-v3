@@ -509,7 +509,7 @@ def get_early_closes(
 
 
 def get_early_close(
-    d: date, instrument_root: Optional[str] = None
+    d: date, instrument_root: Optional[str] = None, *, fail_closed: bool = False,
 ) -> Optional[datetime]:
     """Return the CME early-close time (UTC, tz-aware) for ``d`` and product.
 
@@ -561,6 +561,12 @@ def get_early_close(
         iso = d.isoformat()
         sched = cal.schedule(iso, iso)
         if sched.empty:
+            if fail_closed:
+                # is_trading_day already rejects the canonical full CME
+                # closures. For a mapped root, an otherwise-trading date with
+                # no product schedule is an unknown halt, not proof of a normal
+                # 17:00 close.
+                raise RuntimeError(f"empty mapped product schedule for {d} / {cal_name}")
             result: Optional[datetime] = None  # full closure for this product
         else:
             early = cal.early_closes(sched)
@@ -569,11 +575,15 @@ def get_early_close(
             else:
                 # tz-aware pandas Timestamp (UTC) → plain tz-aware datetime.
                 result = early.iloc[0]["market_close"].to_pydatetime()
-    except Exception:  # noqa: BLE001 — never let a calendar hiccup break callers
+    except Exception as exc:  # noqa: BLE001 — caller chooses its failure policy
         logger.debug(
             "get_early_close: could not source early close for %s (%s); "
             "no clamp applied", d, cal_name, exc_info=True,
         )
+        if fail_closed:
+            raise RuntimeError(
+                f"early-close schedule unavailable for {d} / {cal_name}"
+            ) from exc
         return None  # NOT cached — retry on the next tick
 
     # Bound the cache (PR #920 review): a long-running executor would otherwise

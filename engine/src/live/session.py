@@ -110,7 +110,17 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
 
     if not is_trading_day(et.date()):
         return False
-    early_close = get_early_close(et.date(), root)
+    try:
+        # A mapped-product calendar outage cannot be interpreted as a normal
+        # 17:00 session: the product may already have halted early, and a
+        # closeposition can cancel its protective OCO before the market rejects it.
+        early_close = get_early_close(et.date(), root, fail_closed=True)
+    except Exception as exc:  # noqa: BLE001 — an unknown close means no safe send
+        log.error(
+            "cme_exit_early_close_calendar_unavailable: root=%s date=%s error=%s",
+            root, et.date(), exc,
+        )
+        return False
     if early_close is not None:
         # An authoritative same-date early close does not establish that the
         # product reopens at 18:00. Refuse the exit after that boundary rather
@@ -156,7 +166,10 @@ def cme_exit_segment_close(instrument: Optional[str], dt: datetime) -> Optional[
     from src.utils.trading_calendar import get_early_close
 
     root = (instrument or "").split(".")[0].split(" ")[0].upper()
-    early_close = get_early_close(et.date(), root)
+    # This is only called after cme_exit_market_open has established a healthy
+    # calendar read. Keep this strict too so a race/provider failure can never
+    # turn into the regular-close fallback.
+    early_close = get_early_close(et.date(), root, fail_closed=True)
     if early_close is None:
         return close
     early_et = early_close.astimezone(ET)
@@ -173,10 +186,17 @@ def cme_exit_send_safe(instrument: Optional[str], dt: datetime) -> bool:
     it does not alter entry, risk, or other emergency-exit controls.
     """
     et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
-    if not instrument_market_open(instrument, et):
+    try:
+        if not instrument_market_open(instrument, et):
+            return False
+        close = cme_exit_segment_close(instrument, et)
+        return close is None or et < close - CME_EXIT_SEND_BUFFER
+    except Exception as exc:  # noqa: BLE001 — fail closed before canceling OCO legs
+        log.error(
+            "cme_exit_send_calendar_unavailable: instrument=%s time=%s error=%s",
+            instrument, et.isoformat(), exc,
+        )
         return False
-    close = cme_exit_segment_close(instrument, et)
-    return close is None or et < close - CME_EXIT_SEND_BUFFER
 
 
 def grain_can_enter(instrument: Optional[str], dt: datetime, cutoff_minutes: int = 5) -> bool:

@@ -119,7 +119,7 @@ def test_exit_send_cutoff_uses_a_known_product_early_close(monkeypatch):
     monkeypatch.setattr(
         trading_calendar,
         "get_early_close",
-        lambda _date, root: datetime(2026, 7, 15, 17, 0, tzinfo=ZoneInfo("UTC"))
+        lambda _date, root, **_kwargs: datetime(2026, 7, 15, 17, 0, tzinfo=ZoneInfo("UTC"))
         if root == "NQ" else None,
     )
     assert cme_exit_send_safe("NQ SEP26", _et(2026, 7, 15, 12, 59, 39)) is True
@@ -134,7 +134,7 @@ def test_exit_market_rejects_nq_after_authoritative_black_friday_early_close(mon
     monkeypatch.setattr(
         trading_calendar,
         "get_early_close",
-        lambda d, root: black_friday if d == black_friday.date() and root == "NQ" else None,
+        lambda d, root, **_kwargs: black_friday if d == black_friday.date() and root == "NQ" else None,
     )
 
     assert instrument_market_open("NQ SEP26", _et(2026, 11, 27, 12, 59, 59)) is True
@@ -149,6 +149,18 @@ def test_exit_market_rejects_authoritative_full_cme_closure():
     assert instrument_market_open("NQ SEP26", _et(2026, 12, 25, 12, 0)) is False
 
 
+def test_exit_market_fails_closed_when_mapped_early_close_calendar_is_unavailable(monkeypatch):
+    from src.utils import trading_calendar
+
+    def broken_schedule(_date, _root, **_kwargs):
+        raise RuntimeError("calendar provider unavailable")
+
+    monkeypatch.setattr(trading_calendar, "get_early_close", broken_schedule)
+    when = _et(2026, 7, 15, 12, 0)
+    assert cme_exit_market_open(when, "NQ SEP26") is False
+    assert cme_exit_send_safe("NQ SEP26", when) is False
+
+
 def test_exit_market_fails_closed_after_an_authoritative_midweek_early_close(monkeypatch):
     """Thanksgiving Thursday is an early-close date, not proof of an 18:00 reopen."""
     from src.utils import trading_calendar
@@ -158,7 +170,7 @@ def test_exit_market_fails_closed_after_an_authoritative_midweek_early_close(mon
     monkeypatch.setattr(
         trading_calendar,
         "get_early_close",
-        lambda d, root: early_close if d == thanksgiving and root == "NQ" else None,
+        lambda d, root, **_kwargs: early_close if d == thanksgiving and root == "NQ" else None,
     )
     after_reopen_boundary = _et(2026, 11, 26, 18, 0)
 

@@ -543,7 +543,9 @@ async def test_session_close_empty_snapshot_and_ack_without_native_fill_keeps_le
     assert len(broker.send_times) == 1
     assert strategy.current_position == 1
     executor._close_position.assert_not_called()
-    executor._quarantine_orphan.assert_called_once_with(strategy, "NQ.v.0")
+    executor._quarantine_orphan.assert_called_once_with(
+        strategy, "NQ.v.0", suppress_recovery=True,
+    )
     executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
 
 
@@ -647,7 +649,9 @@ async def test_session_close_quarantines_when_broker_fill_cannot_be_committed(mo
     await executor._flatten_session_strategy(strategy)
 
     assert strategy.current_position == 1
-    executor._quarantine_orphan.assert_called_once_with(strategy, "NQ.v.0")
+    executor._quarantine_orphan.assert_called_once_with(
+        strategy, "NQ.v.0", suppress_recovery=True,
+    )
     executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
 
 
