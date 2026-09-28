@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.crosstrade.client import CrossTradeAPIError
-from src.crosstrade.trading import CrossTradeTrader
+from src.crosstrade.trading import CrossTradeTrader, PositionInfo
 
 
 def _trader(*, positions=None, orders=None, executions=None):
@@ -43,3 +43,21 @@ def test_strict_scoped_execution_rejects_blank_present_account():
     trader = _trader(executions=[{"account": "  ", "id": "fill-1"}])
     with pytest.raises(CrossTradeAPIError):
         asyncio.run(trader.get_executions("SimRalph-4", raise_on_degraded=True))
+
+
+def test_direct_flatten_senders_do_not_emit_closeposition_during_market_closed_gate(monkeypatch):
+    class Client:
+        send_webhook = AsyncMock(return_value={"ok": True})
+
+    client = Client()
+    trader = CrossTradeTrader(client)
+    monkeypatch.setattr("src.live.session.cme_exit_send_safe", lambda *_: False)
+
+    assert asyncio.run(trader.flatten_position("SimRalph-4", "MES.v.0")) is False
+    trader.get_positions = AsyncMock(return_value=[
+        PositionInfo("SimRalph-4", "MES SEP26", 1, 5000.0, 0.0)
+    ])
+    result = asyncio.run(trader.flatten_account("SimRalph-4"))
+    assert result["ok"] is False
+    assert result["failed"] == 1
+    client.send_webhook.assert_not_awaited()
