@@ -353,8 +353,7 @@ def test_market_closure_lookup_is_open_anchored_and_keeps_fill_classification():
     assert out == 4323.3
     sql = str(db.execute.call_args_list[0].args[0])
     params = db.execute.call_args_list[0].args[1]
-    assert params["start_t"] > opened_at
-    assert params["start_t"] > datetime.now(timezone.utc) - timedelta(minutes=4)
+    assert params["start_t"] == opened_at
     assert params["account"] == "simct-apex3"
     assert params["instr_like"] == "GC%"
     assert params["side"] == "Long"
@@ -422,7 +421,7 @@ def test_market_closure_proof_requires_matching_filled_closing_event():
     assert out == 0.0
 
 
-def test_market_closure_proof_does_not_accept_old_position_lifetime_fill():
+def test_market_closure_proof_accepts_unique_durable_position_lifetime_fill():
     from datetime import datetime, timezone, timedelta
     ex = _executor()
     now = datetime.now(timezone.utc)
@@ -441,8 +440,8 @@ def test_market_closure_proof_does_not_accept_old_position_lifetime_fill():
             "SimCT-Apex3", "GC", -1,
             not_before=now - timedelta(days=2), max_lookback_seconds=None,
         )
-    assert out == 0.0
-    assert db.execute.call_args.args[1]["start_t"] > old_fill
+    assert out == 4323.3
+    assert db.execute.call_args_list[0].args[1]["start_t"] < old_fill
 
 
 def test_open_position_closure_crossing_is_rederived_from_durable_open_time():

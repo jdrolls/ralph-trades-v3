@@ -16811,13 +16811,16 @@ class StrategyExecutor:
         row_limit = "" if is_closure_proof else "LIMIT 50"
         try:
             now = datetime.now(timezone.utc)
-            # A durable position's entire lifetime is too broad an anchor for
-            # an unrelated same-side NT execution to prove its close. Even a
-            # closed-market proof must be adjacent to the observed broker-flat
-            # transition; missing/late evidence fails closed and keeps the
-            # position retryable.
-            proof_window_seconds = 180 if is_closure_proof else max_lookback_seconds
-            start_t = now - timedelta(seconds=proof_window_seconds)
+            # Ordinary price preference is recent. Durable closure proof may
+            # arrive after a halt or a delayed bridge read, so search from the
+            # exact open row instead; unique native-order/event checks below
+            # reject unrelated same-side fills from that wider lifetime.
+            if is_closure_proof and not_before is None:
+                return 0.0
+            start_t = (
+                now - timedelta(seconds=max_lookback_seconds)
+                if not is_closure_proof else None
+            )
             # #473: never look before the position opened — excludes a prior
             # round-trip's exit fill on a fast-flipping seat. live_positions.opened_at
             # is a tz-NAIVE column (DateTime, read via raw SQL → naive); treat it as
@@ -16828,7 +16831,7 @@ class StrategyExecutor:
             if not_before is not None:
                 if getattr(not_before, "tzinfo", None) is None:
                     not_before = not_before.replace(tzinfo=timezone.utc)
-                if not_before > start_t:
+                if start_t is None or not_before > start_t:
                     start_t = not_before
             end_t = now + timedelta(seconds=30)
             with get_db() as db:
@@ -16852,7 +16855,7 @@ class StrategyExecutor:
                         "end_t": end_t,
                     },
                 ).fetchall()
-            # Closure proof accepts only one recent, unambiguous native-order
+            # Closure proof accepts only one unambiguous native-order
             # cluster that composes the exact open quantity. `order_id` is the
             # native NT order anchor; classification remains provenance and does
             # not erase a genuine execution such as a pre-session test close.
