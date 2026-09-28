@@ -312,6 +312,90 @@ def test_lookup_old_not_before_does_not_widen_window():
     assert params["start_t"] > old                # stayed at ~now-180s
 
 
+def test_market_closure_lookup_is_open_anchored_and_keeps_fill_classification():
+    """Weekend proof can use an exact native fill regardless of its classification."""
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(days=2)
+    cm, db = _patched_db(SimpleNamespace(
+        price=4323.3, quantity=1, nt_time=datetime.now(timezone.utc),
+        classification="pre_session_test", instrument="GC DEC26",
+    ))
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1, not_before=opened_at,
+            max_lookback_seconds=None,
+        )
+    assert out == 4323.3
+    sql = str(db.execute.call_args.args[0])
+    params = db.execute.call_args.args[1]
+    assert params["start_t"] is opened_at
+    assert params["account"] == "SimCT-Apex3"
+    assert params["instr_like"] == "GC%"
+    assert params["side"] == "Long"
+    assert "LIMIT 50" not in sql
+    assert "classification" in sql
+    assert "NOT IN" not in sql
+
+
+def test_market_closure_lookup_rejects_multiple_execution_clusters():
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    now = datetime.now(timezone.utc)
+    rows = [
+        SimpleNamespace(price=4323.3, quantity=1, nt_time=now,
+                        instrument="GC DEC26", classification="pre_session_test"),
+        SimpleNamespace(price=4320.0, quantity=1, nt_time=now - timedelta(minutes=10),
+                        instrument="GC DEC26", classification=None),
+    ]
+    cm, _db = _patched_db(rows)
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1,
+            not_before=now - timedelta(days=2), max_lookback_seconds=None,
+        )
+    assert out == 0.0
+
+
+def test_open_position_closure_crossing_is_rederived_from_durable_open_time():
+    """A Monday restart still recognizes a Friday position crossed the weekend."""
+    from datetime import datetime, timezone
+    ex = _executor()
+    strategy = SimpleNamespace(id=841, current_position=1)
+    opened_at = datetime(2026, 9, 25, 18, 30)  # UTC-naive DB timestamp
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=opened_at,
+    )
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    with patch("src.live.executor.get_db", return_value=cm):
+        spans = ex._open_position_spans_market_closure(
+            strategy, "NQ.v.0", datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc),
+        )
+    assert spans is True
+
+
+def test_open_position_entered_after_reopen_does_not_require_old_fill():
+    from datetime import datetime, timezone
+    ex = _executor()
+    strategy = SimpleNamespace(id=841, current_position=1)
+    opened_at = datetime(2026, 9, 27, 22, 5)  # Sunday 18:05 ET, after reopen
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=opened_at,
+    )
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    with patch("src.live.executor.get_db", return_value=cm):
+        spans = ex._open_position_spans_market_closure(
+            strategy, "NQ.v.0", datetime(2026, 9, 27, 22, 30, tzinfo=timezone.utc),
+        )
+    assert spans is False
+
+
 def test_lookup_naive_not_before_normalized_not_swallowed():
     """live_positions.opened_at is a tz-NAIVE column. The lookup MUST normalize it
     to aware UTC before comparing to the tz-aware window — a naive-vs-aware `>`

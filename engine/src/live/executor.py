@@ -5932,20 +5932,46 @@ class StrategyExecutor:
 
     async def _defer_flat_confirmation_when_market_closed(
         self, strategy: LiveStrategy, instrument: str, source: str,
-    ) -> bool:
-        """Keep a position open in the ledger when CT says flat during closure.
+    ) -> tuple[bool, Optional[float]]:
+        """Require a native exit fill when a flat snapshot spans a CME closure.
 
-        CrossTrade's empty position snapshot is not proof of an exit fill. During
-        a known market closure, retain the open state until a later open-session
-        observation can be reconciled; never fabricate a bracket close from a
-        stale bar. Returns True when the caller must defer its close.
+        CrossTrade's empty position snapshot is not proof of an exit fill while
+        the exchange is closed, or after a durable open position has crossed a
+        closure. A matching exact-quantity NT fill permits closure at that fill
+        price. Returns (defer, verified_fill_price).
         """
+        from datetime import timedelta
+
         now = self._market_safety_now()
-        if self._is_cme_market_open(now=now, instrument=instrument):
-            return False
+        market_open = self._is_cme_market_open(now=now, instrument=instrument)
+        lookup_attempts = getattr(self, "_closed_market_exit_lookup_at", None)
+        if lookup_attempts is None:
+            lookup_attempts = {}
+            self._closed_market_exit_lookup_at = lookup_attempts
+        key = (strategy.id, instrument)
+        last_lookup = lookup_attempts.get(key)
+        if last_lookup is not None and now - last_lookup < timedelta(seconds=30):
+            return (True, None)
+        if market_open and not self._open_position_spans_market_closure(
+            strategy, instrument, now,
+        ):
+            return (False, None)
+
+        lookup_attempts[key] = now
+        fill_price = self._lookup_native_exit_fill_for_open_position(
+            strategy, instrument,
+        )
+        if fill_price > 0:
+            log.warning(
+                "broker_flat_native_exit_verified: strategy_id=%d account=%s instrument=%s "
+                "source=%s exit_price=%.8f now=%s",
+                strategy.id, strategy.broker_account_name, instrument, source,
+                fill_price, now.isoformat(),
+            )
+            return (False, fill_price)
 
         log.critical(
-            "broker_flat_during_market_closed: strategy_id=%d account=%s instrument=%s "
+            "broker_flat_without_native_exit_after_market_closure: strategy_id=%d account=%s instrument=%s "
             "source=%s now=%s — preserving open ledger position",
             strategy.id, strategy.broker_account_name, instrument, source, now.isoformat(),
         )
@@ -5953,20 +5979,99 @@ class StrategyExecutor:
         if alerted is None:
             alerted = {}
             self._closed_market_flat_alerted_dates = alerted
-        key = (strategy.id, instrument)
         if alerted.get(key) != now.date():
             alerted[key] = now.date()
             try:
                 await self._notify_flatten_deadline_missed(
                     strategy, instrument,
-                    f"CrossTrade reported flat during a market closure ({source}); no exit fill was confirmed",
+                    f"CrossTrade reported flat during or after a market closure ({source}); "
+                    "no exact-quantity native exit fill was confirmed",
                 )
             except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
                 log.warning(
                     "closed_market_flat_alert_failed: strategy_id=%d error=%s",
                     strategy.id, exc,
                 )
-        return True
+        return (True, None)
+
+    def _open_position_spans_market_closure(
+        self, strategy: LiveStrategy, instrument: str, now: datetime,
+    ) -> bool:
+        """Derive closure crossing from the durable open row, including after restart."""
+        from datetime import timedelta, timezone
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT quantity, opened_at
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is None or int(row.quantity) != int(strategy.current_position):
+                return True
+            opened_at = row.opened_at
+            if opened_at is None:
+                return True
+            if opened_at.tzinfo is None:
+                opened_at = opened_at.replace(tzinfo=timezone.utc)
+            opened_at = opened_at.astimezone(_SESSION_ET)
+            now = now.astimezone(_SESSION_ET) if now.tzinfo else now.replace(tzinfo=_SESSION_ET)
+            if opened_at >= now:
+                return True
+            # Positions older than a week necessarily crossed a regular CME
+            # closure. Recent positions are checked on a bounded five-minute grid.
+            if now - opened_at > timedelta(days=7):
+                return True
+            sample = opened_at
+            while sample < now:
+                if not self._is_cme_market_open(now=sample, instrument=instrument):
+                    return True
+                sample += timedelta(minutes=5)
+            return False
+        except Exception as exc:  # noqa: BLE001 — uncertainty requires native fill proof
+            log.warning(
+                "position_market_closure_probe_failed: strategy_id=%d error=%s — requiring native exit fill",
+                strategy.id, exc,
+            )
+            return True
+
+    def _lookup_native_exit_fill_for_open_position(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> float:
+        """Find an exact-quantity exit execution anchored to this durable position."""
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT quantity, opened_at
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is None or int(row.quantity) != int(strategy.current_position):
+                return 0.0
+            return self._lookup_broker_exit_fill_price(
+                strategy.broker_account_name,
+                instrument.replace(".v.0", ""),
+                int(row.quantity),
+                not_before=row.opened_at,
+                max_lookback_seconds=None,
+            )
+        except Exception as exc:  # noqa: BLE001 — never fall back to a synthetic price
+            log.warning(
+                "native_exit_fill_position_anchor_failed: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return 0.0
 
     @staticmethod
     def _orphan_alert_subject(strategy: LiveStrategy) -> str:
@@ -16233,9 +16338,10 @@ class StrategyExecutor:
                     )
                     continue
 
-                if await self._defer_flat_confirmation_when_market_closed(
+                defer_close, verified_exit_fill = await self._defer_flat_confirmation_when_market_closed(
                     strategy, instrument, "check_fills_crosstrade",
-                ):
+                )
+                if defer_close:
                     continue
 
                 # Both reads confirmed flat — TP or SL hit.
@@ -16257,15 +16363,25 @@ class StrategyExecutor:
                 # between the two reads, booking one price while logging another.
                 # Compute only the frame-consistent .v.0 fallback; _close_position
                 # prefers the real fill over it when one exists.
-                exit_price, source = self._compute_bracket_exit_price(
-                    strategy, ibkr_close,
-                )
+                if verified_exit_fill is not None:
+                    exit_price, source = verified_exit_fill, "native_exit_fill"
+                else:
+                    exit_price, source = self._compute_bracket_exit_price(
+                        strategy, ibkr_close,
+                    )
 
                 log.info(
                     "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d fallback_exit=%.4f fallback_source=%s ibkr_close=%.4f",
                     strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
-                if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                if verified_exit_fill is not None:
+                    close_ok = self._close_position(
+                        strategy, exit_price, _EXIT_KIND_BRACKET,
+                        verified_exit_fill_price=verified_exit_fill,
+                    )
+                else:
+                    close_ok = self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
+                if not close_ok:
                     log.error(
                         "ct_tp_sl_exit_close_not_durable: strategy_id=%d "
                         "exit_price=%.4f — preserving retryable state",
@@ -16277,6 +16393,7 @@ class StrategyExecutor:
 
     def _lookup_broker_exit_fill_price(
         self, account: str, base_symbol: str, position_qty: int, not_before=None,
+        max_lookback_seconds: Optional[int] = 180,
     ) -> float:
         """Return the broker's REAL exit fill price from nt_executions for a
         just-closed position, or 0.0 if none found. Mirrors the #409
@@ -16335,9 +16452,15 @@ class StrategyExecutor:
             )
             return 0.0
         exit_side = "Short" if position_qty > 0 else "Long"
+        is_closure_proof = max_lookback_seconds is None
+        row_limit = "" if is_closure_proof else "LIMIT 50"
         try:
             now = datetime.now(timezone.utc)
-            start_t = now - timedelta(seconds=180)
+            start_t = (
+                now - timedelta(seconds=max_lookback_seconds)
+                if max_lookback_seconds is not None
+                else datetime.min.replace(tzinfo=timezone.utc)
+            )
             # #473: never look before the position opened — excludes a prior
             # round-trip's exit fill on a fast-flipping seat. live_positions.opened_at
             # is a tz-NAIVE column (DateTime, read via raw SQL → naive); treat it as
@@ -16353,8 +16476,8 @@ class StrategyExecutor:
             end_t = now + timedelta(seconds=30)
             with get_db() as db:
                 rows = db.execute(
-                    text("""
-                        SELECT price, quantity, nt_time
+                    text(f"""
+                        SELECT price, quantity, nt_time, classification, instrument
                         FROM nt_executions
                         WHERE LOWER(account) = LOWER(:account)
                           AND instrument LIKE :instr_like
@@ -16362,7 +16485,7 @@ class StrategyExecutor:
                           AND nt_time >= :start_t
                           AND nt_time <= :end_t
                         ORDER BY nt_time DESC
-                        LIMIT 50
+                          {row_limit}
                     """),
                     {
                         "account": account,
@@ -16372,6 +16495,22 @@ class StrategyExecutor:
                         "end_t": end_t,
                     },
                 ).fetchall()
+            # Closure proof considers the position's entire lifetime and accepts
+            # only one unambiguous execution cluster that composes the exact open
+            # quantity. Classification is retained as provenance; it does not
+            # erase a real native execution such as a pre-session test close.
+            if is_closure_proof:
+                rows = [
+                    row for row in rows
+                    if instrument_matches(getattr(row, "instrument", "") or "", base_symbol)
+                ]
+                if any(_fill_nt_epoch(row) is None for row in rows):
+                    return 0.0
+                cluster = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
+                if len(cluster) != len(rows):
+                    return 0.0
+                return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
+
             # #584: tighten the generous candidacy window to the just-happened exit
             # burst (#508 acceptance-proximity gate) so a same-account neighbor's
             # earlier closing-side fills cannot enter the set, then book the
@@ -16776,6 +16915,7 @@ class StrategyExecutor:
     def _close_position(
         self, strategy: LiveStrategy, exit_price: float,
         exit_kind: str = _EXIT_KIND_FLATTEN,
+        verified_exit_fill_price: Optional[float] = None,
     ) -> bool:
         """Durably close one open position and its matching strategy state.
 
@@ -16837,11 +16977,14 @@ class StrategyExecutor:
         # the lookup to this position's real entry-fill time (#577) so a fast
         # round-trip can still match its exit fill when the fill beat the DB row
         # write, while preserving the #473 prior-trip exclusion.
-        exit_price, exit_source = self._resolve_exit_fill_price(
-            strategy, exit_price, quantity,
-            opened_at=getattr(pos, "opened_at", None),
-            entry_price=entry_price,
-        )
+        if verified_exit_fill_price is not None:
+            exit_price, exit_source = verified_exit_fill_price, "broker"
+        else:
+            exit_price, exit_source = self._resolve_exit_fill_price(
+                strategy, exit_price, quantity,
+                opened_at=getattr(pos, "opened_at", None),
+                entry_price=entry_price,
+            )
         try:
             exit_price = float(exit_price)
         except (TypeError, ValueError):
@@ -17786,9 +17929,10 @@ class StrategyExecutor:
                         strategy.current_position = reconfirm_nt_pos
                         self._save_strategy_state(strategy)
                     continue
-                if await self._defer_flat_confirmation_when_market_closed(
+                defer_close, verified_exit_fill = await self._defer_flat_confirmation_when_market_closed(
                     strategy, instrument, "reconcile_positions",
-                ):
+                )
+                if defer_close:
                     continue
                 # Both queries confirmed flat — close the DB position.
                 log.info(
@@ -17800,7 +17944,14 @@ class StrategyExecutor:
                 # With no bar fallback, _close_position may still close from a
                 # uniquely matched broker exit fill.  It alone publishes flat
                 # runtime state after the paired DB commit is verified.
-                if not self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                if verified_exit_fill is not None:
+                    close_ok = self._close_position(
+                        strategy, verified_exit_fill, _EXIT_KIND_FLATTEN,
+                        verified_exit_fill_price=verified_exit_fill,
+                    )
+                else:
+                    close_ok = self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                if not close_ok:
                     log.error(
                         "reconcile_close_not_durable: strategy_id=%d db_pos=%d "
                         "exit_price=%.4f — preserving retryable non-flat state",

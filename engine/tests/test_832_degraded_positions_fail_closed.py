@@ -104,11 +104,13 @@ class _ExitHarness:
         self.save_state_calls: list = []
         self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
         self.closed_market_alerts: list = []
+        self.native_exit_fill_price = 0.0
+        self.spans_market_closure = False
 
     def _compute_bracket_exit_price(self, strategy, ibkr_close):
         return (100.0, "test_bracket")  # positive so the booking path is exercised
 
-    def _close_position(self, strategy, exit_price, exit_kind):
+    def _close_position(self, strategy, exit_price, exit_kind, verified_exit_fill_price=None):
         self.close_position_calls.append((strategy.id, exit_price, exit_kind))
         strategy.current_position = 0
         return True
@@ -134,6 +136,12 @@ class _ExitHarness:
         return await ex_mod.StrategyExecutor._defer_flat_confirmation_when_market_closed(
             self, *args,
         )
+
+    def _open_position_spans_market_closure(self, strategy, instrument, now):
+        return self.spans_market_closure
+
+    def _lookup_native_exit_fill_for_open_position(self, strategy, instrument):
+        return self.native_exit_fill_price
 
 
 def _bind(method, harness):
@@ -193,6 +201,20 @@ def test_market_open_flat_still_books_exit(monkeypatch):
     assert len(harness.close_position_calls) == 1
     assert strategy.current_position == 0
     assert harness.closed_market_alerts == []
+
+
+def test_market_reopen_exact_native_fill_books_fill_price_after_restart(monkeypatch):
+    """Monday can settle a Friday close from an anchored exact native fill."""
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ExitHarness(ct, strategy)
+    harness.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
+    harness.spans_market_closure = True
+    harness.native_exit_fill_price = 20_510.25
+    _run_exit_check(harness, monkeypatch)
+
+    assert harness.close_position_calls == [(strategy.id, 20_510.25, _EXIT_KIND_BRACKET)]
+    assert strategy.current_position == 0
 
 
 def test_degraded_first_read_books_no_phantom_exit(monkeypatch):
@@ -304,6 +326,8 @@ class _ReconcileHarness:
         self.running = True
         self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
         self.closed_market_alerts: list = []
+        self.native_exit_fill_price = 0.0
+        self.spans_market_closure = False
 
     def _had_recent_broker_fill(self, account, base_symbol, db_pos):
         return False
@@ -311,8 +335,8 @@ class _ReconcileHarness:
     async def _notify_reconcile_mismatch(self, *a, **k):
         return None
 
-    def _close_position(self, strategy, exit_price, exit_kind):
-        self.close_position_calls.append((strategy.id, exit_kind))
+    def _close_position(self, strategy, exit_price, exit_kind, verified_exit_fill_price=None):
+        self.close_position_calls.append((strategy.id, exit_price, exit_kind))
         strategy.current_position = 0
         return True
 
@@ -337,6 +361,12 @@ class _ReconcileHarness:
         return await ex_mod.StrategyExecutor._defer_flat_confirmation_when_market_closed(
             self, *args,
         )
+
+    def _open_position_spans_market_closure(self, strategy, instrument, now):
+        return self.spans_market_closure
+
+    def _lookup_native_exit_fill_for_open_position(self, strategy, instrument):
+        return self.native_exit_fill_price
 
     def _save_strategy_state(self, strategy):
         return None
@@ -439,6 +469,24 @@ def test_reconcile_market_open_flat_still_closes_position(monkeypatch):
     assert len(harness.close_position_calls) == 1
     assert strategy.current_position == 0
     assert harness.closed_market_alerts == []
+
+
+def test_market_reopen_after_restart_requires_durable_native_fill(monkeypatch):
+    """A durable open-row closure crossing blocks stale Sunday-reopen fallback."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ReconcileHarness(ct, strategy)
+    harness.spans_market_closure = True
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 1
+    assert len(harness.closed_market_alerts) == 1
 
 
 if __name__ == "__main__":
