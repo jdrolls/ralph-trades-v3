@@ -96,6 +96,9 @@ class _Ledger:
             self.position_updates += 1
             return _Result(rowcount=1)
         if "UPDATE live_strategies" in sql:
+            if "SET current_position = 0" in sql:
+                assert "current_position = :old_pos" in sql
+                assert params["old_pos"] == 2
             if self.strategy_rowcount != 1:
                 return _Result(rowcount=0)
             self.strategy.update(
@@ -318,6 +321,7 @@ def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
     strategy._last_entry_bar_time = object()
     strategy._last_evaluated_bar_time = object()
     ex = _executor(strategy, _Trader([]))
+    updates = []
 
     class ResetLedger:
         def __enter__(self):
@@ -327,16 +331,17 @@ def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
             return False
 
         def execute(self, statement, params):
-            assert "GROUP BY live_strategy_id" in str(statement)
-            assert params["day_start_utc"].isoformat() == "2026-09-28T04:00:00"
-            assert params["next_day_start_utc"].isoformat() == "2026-09-29T04:00:00"
-            return _Result(rows=[SimpleNamespace(live_strategy_id=7, daily_pnl=-35.5, closed_count=2)])
+            if "GROUP BY live_strategy_id" in str(statement):
+                assert params["day_start_utc"].isoformat() == "2026-09-28T04:00:00"
+                assert params["next_day_start_utc"].isoformat() == "2026-09-29T04:00:00"
+                return _Result(rows=[SimpleNamespace(live_strategy_id=7, daily_pnl=-35.5, closed_count=2)])
+            assert "SET daily_pnl" in str(statement)
+            assert "SET current_position" not in str(statement)
+            updates.append(params)
+            return _Result(rowcount=1)
 
     monkeypatch.setattr(ex_mod, "get_db", ResetLedger)
     ex.risk = SimpleNamespace(reset_daily=MagicMock())
-    saved = []
-    ex._save_strategy_state = lambda s: saved.append((s.id, s.daily_pnl))
-
     ex._reset_daily_state(today)
 
     assert strategy.daily_pnl == -35.5
@@ -344,7 +349,9 @@ def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
     assert strategy.entries_today == 0
     assert strategy._last_entry_bar_time is None
     assert strategy._last_evaluated_bar_time is None
-    assert saved == [(7, -35.5)]
+    assert len(updates) == 1
+    assert updates[0]["old_position"] == 0
+    assert updates[0]["daily_pnl"] == -35.5
     ex.risk.reset_daily.assert_called_once_with()
 
 

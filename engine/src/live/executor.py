@@ -13776,8 +13776,44 @@ class StrategyExecutor:
                 """),
                 {"day_start_utc": day_start_utc, "next_day_start_utc": next_day_start_utc},
             ).fetchall()
-        pnl_by_strategy = {int(row.live_strategy_id): float(row.daily_pnl) for row in rows}
-        closed_by_strategy = {int(row.live_strategy_id): int(row.closed_count) for row in rows}
+            pnl_by_strategy = {int(row.live_strategy_id): float(row.daily_pnl) for row in rows}
+            closed_by_strategy = {int(row.live_strategy_id): int(row.closed_count) for row in rows}
+            # The deadline monitor can close a position independently of the
+            # main loop. Persist only the daily fields, and roll back the whole
+            # reset if any strategy changed since it was loaded. In particular,
+            # never write an old in-memory current_position or total_pnl here.
+            for strategy in self.strategies:
+                new_daily_pnl = pnl_by_strategy.get(strategy.id, 0.0)
+                new_trade_date = (
+                    today if closed_by_strategy.get(strategy.id, 0)
+                    else strategy.last_trade_date
+                )
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET daily_pnl = :daily_pnl,
+                            last_trade_date = :last_trade_date,
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND current_position = :old_position
+                          AND total_pnl = :old_total_pnl
+                          AND daily_pnl = :old_daily_pnl
+                          AND last_trade_date IS NOT DISTINCT FROM :old_trade_date
+                    """),
+                    {
+                        "id": strategy.id,
+                        "daily_pnl": new_daily_pnl,
+                        "last_trade_date": new_trade_date,
+                        "old_position": strategy.current_position,
+                        "old_total_pnl": strategy.total_pnl,
+                        "old_daily_pnl": strategy.daily_pnl,
+                        "old_trade_date": strategy.last_trade_date,
+                    },
+                )
+                if getattr(result, "rowcount", 0) != 1:
+                    raise RuntimeError(
+                        f"daily reset strategy state changed concurrently: strategy_id={strategy.id}"
+                    )
 
         self.risk.reset_daily()
         for strategy in self.strategies:
@@ -13787,7 +13823,6 @@ class StrategyExecutor:
             strategy._last_evaluated_bar_time = None
             if closed_by_strategy.get(strategy.id, 0):
                 strategy.last_trade_date = today
-            self._save_strategy_state(strategy)
 
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
         """Persist strategy runtime state to database."""
@@ -17470,12 +17505,14 @@ class StrategyExecutor:
                             total_pnl = :tpnl, last_signal_time = :lst,
                             last_trade_date = :ltd, updated_at = NOW()
                         WHERE id = :id
+                          AND current_position = :old_pos
                           AND daily_pnl = :old_dpnl
                           AND total_pnl = :old_tpnl
                           AND last_trade_date IS NOT DISTINCT FROM :old_ltd
                     """),
                     {
                         "id": strategy.id,
+                        "old_pos": quantity,
                         "dpnl": next_daily_pnl,
                         "tpnl": next_total_pnl,
                         "old_dpnl": strategy.daily_pnl,
