@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -48,7 +49,10 @@ class _Ledger:
         self.superseded = superseded
         self.probe_error = probe_error
         self.verify_error = verify_error
-        self.strategy = {"current_position": 2, "daily_pnl": 0.0, "total_pnl": 0.0}
+        self.strategy = {
+            "current_position": 2, "daily_pnl": 0.0, "total_pnl": 0.0,
+            "last_trade_date": date(2026, 9, 25),
+        }
         self.position_updates = 0
         self.strategy_updates = 0
 
@@ -91,14 +95,16 @@ class _Ledger:
             self.strategy.update(
                 current_position=params.get("pos", params.get("current_position", 0)),
                 daily_pnl=params["dpnl"], total_pnl=params["tpnl"],
+                last_trade_date=params["ltd"],
             )
             self.strategy_updates += 1
             return _Result(rowcount=1)
-        if "SELECT ls.current_position, ls.daily_pnl, ls.total_pnl" in sql:
+        if "SELECT ls.current_position, ls.daily_pnl, ls.total_pnl," in sql:
             if not self.superseded:
                 return _Result()
             return _Result(SimpleNamespace(
                 current_position=0, daily_pnl=75.0, total_pnl=125.0,
+                last_trade_date=date(2026, 9, 28),
             ))
         if "SELECT 1 FROM live_positions AS lp" in sql:
             if self.verify_error:
@@ -106,6 +112,7 @@ class _Ledger:
             row = next((r for r in self.rows if r["id"] == params["pos_id"]), None)
             matches = bool(row and row["closed_at"] and self.verify and self.strategy == {
                 "current_position": 0, "daily_pnl": params["dpnl"], "total_pnl": params["tpnl"],
+                "last_trade_date": params["ltd"],
             })
             return _Result((1,) if matches else None)
         return _Result()
@@ -132,6 +139,7 @@ class _Strategy(SimpleNamespace):
     def __init__(self, position=2):
         super().__init__(
             id=7, current_position=position, daily_pnl=0.0, total_pnl=0.0,
+            last_trade_date=date(2026, 9, 25),
             broker_account_name="SimCT-test", live_instrument_id="MES.v.0",
             instrument_id="MES.v.0", parameters={"tp_ticks": 4, "sl_ticks": 4},
             tick_size=0.25, point_value=5.0, follower_accounts=[],
@@ -211,7 +219,10 @@ def test_reconcile_empty_bars_closes_only_from_matched_broker_fill(monkeypatch):
     assert strategy.daily_pnl == strategy.total_pnl == 50.0
     assert ledger.rows[0]["closed_at"] == "committed"
     assert ledger.rows[0]["current_price"] == 105.0
-    assert ledger.strategy == {"current_position": 0, "daily_pnl": 50.0, "total_pnl": 50.0}
+    assert ledger.strategy == {
+        "current_position": 0, "daily_pnl": 50.0, "total_pnl": 50.0,
+        "last_trade_date": date(2026, 9, 28),
+    }
 
 
 def test_reconcile_empty_bars_without_matched_fill_preserves_retry_state(monkeypatch):
@@ -266,8 +277,32 @@ def test_close_zero_row_or_failed_verification_never_mutates_runtime(monkeypatch
         assert strategy.daily_pnl == strategy.total_pnl == 0.0
 
 
+def test_et_daily_reconciliation_uses_dst_aware_utc_bounds():
+    # One ET day straddling spring-forward is 23 UTC hours; a fixed -5/-4 hour
+    # conversion would either lose or double-count a close at the boundary.
+    start, end = ex_mod._et_day_utc_bounds(date(2026, 3, 8))
+    assert start.isoformat() == "2026-03-08T05:00:00"
+    assert end.isoformat() == "2026-03-09T04:00:00"
+
+
+def test_close_stamps_et_close_date_for_overnight_position(monkeypatch):
+    strategy = _Strategy(position=2)
+    # Model an entry on Friday and a broker-confirmed close on Monday without
+    # any new Monday entry changing last_trade_date first.
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
+    ledger = _Ledger(rows=[_open_row()])
+    ex = _executor(strategy, _Trader([]))
+    monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
+    ex._resolve_exit_fill_price = lambda *_a, **_k: (104.0, "broker")
+
+    assert ex._close_position(strategy, 0.0, _EXIT_KIND_FLATTEN) is True
+    assert strategy.last_trade_date == date(2026, 9, 28)
+    assert ledger.strategy["last_trade_date"] == date(2026, 9, 28)
+
+
 def test_successful_close_is_paired_verified_and_returns_true(monkeypatch):
     strategy = _Strategy(position=2)
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
     ledger = _Ledger(rows=[_open_row()])
     ex = _executor(strategy, _Trader([]))
     monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
@@ -276,11 +311,13 @@ def test_successful_close_is_paired_verified_and_returns_true(monkeypatch):
     assert ex._close_position(strategy, 0.0, _EXIT_KIND_FLATTEN) is True
     assert strategy.current_position == 0
     assert strategy.daily_pnl == strategy.total_pnl == 40.0
+    assert strategy.last_trade_date == date(2026, 9, 28)
     assert ledger.position_updates == ledger.strategy_updates == 1
 
 
 def test_strategy_optimistic_guard_rolls_back_position_and_runtime(monkeypatch):
     strategy = _Strategy(position=2)
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
     ledger = _Ledger(rows=[_open_row()], strategy_rowcount=0)
     ex = _executor(strategy, _Trader([]))
     monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
@@ -294,6 +331,7 @@ def test_strategy_optimistic_guard_rolls_back_position_and_runtime(monkeypatch):
 
 def test_superseded_receipt_publishes_authoritative_flat_pnl(monkeypatch):
     strategy = _Strategy(position=2)
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
     ledger = _Ledger(rows=[_open_row()], verify=False, superseded=True)
     ex = _executor(strategy, _Trader([]))
     monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
@@ -303,10 +341,12 @@ def test_superseded_receipt_publishes_authoritative_flat_pnl(monkeypatch):
     assert strategy.current_position == 0
     assert strategy.daily_pnl == 75.0
     assert strategy.total_pnl == 125.0
+    assert strategy.last_trade_date == date(2026, 9, 28)
 
 
 def test_verification_exception_recovers_from_authoritative_flat_state(monkeypatch):
     strategy = _Strategy(position=2)
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
     ledger = _Ledger(rows=[_open_row()], verify_error=True, superseded=True)
     ex = _executor(strategy, _Trader([]))
     monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)

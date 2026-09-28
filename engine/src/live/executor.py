@@ -124,6 +124,21 @@ CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
 
+
+def _et_day_utc_bounds(day: date) -> tuple[datetime, datetime]:
+    """UTC-naive bounds for one ET calendar day in timestamp-without-time-zone ledgers."""
+    start_et = datetime.combine(day, datetime.min.time(), tzinfo=ET)
+    end_et = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=ET)
+    return (
+        start_et.astimezone(timezone.utc).replace(tzinfo=None),
+        end_et.astimezone(timezone.utc).replace(tzinfo=None),
+    )
+
+
+def _current_et_trade_date() -> date:
+    """ET date used by close-time daily P&L attribution."""
+    return datetime.now(ET).date()
+
 # #599: backstop mirror of firm_news_calendar._NEWS_ENFORCED_FIRMS, consulted by
 # _check_firm_news_lockout ONLY on the except path (when the calendar registry
 # itself failed to import, so news_enforced_firms() is unreadable). MUST stay in
@@ -2806,8 +2821,11 @@ class StrategyExecutor:
             elif row.last_trade_date and row.last_trade_date == today and daily_pnl != 0:
                 # V4.1.7: Same-day restart — reconcile daily_pnl against actual
                 # closed positions in DB rather than trusting stale in-memory values.
-                # Prevents global_daily_loss_limit from blocking all strategies on restart.
+                # Attribute by ET close date, not entry date: an overnight position
+                # that exits today contributes its realized loss to today's risk budget.
+                # UTC-naive bounds preserve the timestamp convention and remain indexable.
                 try:
+                    day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
                     with get_db() as db2:
                         reconciled = db2.execute(
                             text("""
@@ -2815,9 +2833,11 @@ class StrategyExecutor:
                                 FROM live_positions
                                 WHERE live_strategy_id = :sid
                                   AND closed_at IS NOT NULL
-                                  AND opened_at::date = :today
+                                  AND closed_at >= :day_start_utc
+                                  AND closed_at < :next_day_start_utc
                             """),
-                            {"sid": row.id, "today": today},
+                            {"sid": row.id, "day_start_utc": day_start_utc,
+                             "next_day_start_utc": next_day_start_utc},
                         ).fetchone()
                         actual_pnl = float(reconciled[0]) if reconciled else 0.0
                         if abs(actual_pnl - daily_pnl) > 0.01:
@@ -17072,6 +17092,7 @@ class StrategyExecutor:
         realized_pnl = round(realized_pnl, 2)
         next_daily_pnl = strategy.daily_pnl + realized_pnl
         next_total_pnl = strategy.total_pnl + realized_pnl
+        close_trade_date = _current_et_trade_date()
         try:
             with get_db() as db:
                 position_result = db.execute(
@@ -17095,6 +17116,7 @@ class StrategyExecutor:
                         WHERE id = :id
                           AND daily_pnl = :old_dpnl
                           AND total_pnl = :old_tpnl
+                          AND last_trade_date IS NOT DISTINCT FROM :old_ltd
                     """),
                     {
                         "id": strategy.id,
@@ -17103,7 +17125,8 @@ class StrategyExecutor:
                         "old_dpnl": strategy.daily_pnl,
                         "old_tpnl": strategy.total_pnl,
                         "lst": getattr(strategy, "last_signal_time", None),
-                        "ltd": getattr(strategy, "last_trade_date", None),
+                        "ltd": close_trade_date,
+                        "old_ltd": getattr(strategy, "last_trade_date", None),
                     },
                 )
                 if getattr(strategy_result, "rowcount", 0) != 1:
@@ -17135,6 +17158,7 @@ class StrategyExecutor:
                           AND ls.current_position = 0
                           AND ls.daily_pnl = :dpnl
                           AND ls.total_pnl = :tpnl
+                          AND ls.last_trade_date = :ltd
                     """),
                     {
                         "pos_id": pos.id,
@@ -17143,6 +17167,7 @@ class StrategyExecutor:
                         "eprice": exit_price,
                         "dpnl": next_daily_pnl,
                         "tpnl": next_total_pnl,
+                        "ltd": close_trade_date,
                     },
                 ).fetchone()
         except Exception as verify_error:
@@ -17161,7 +17186,8 @@ class StrategyExecutor:
                 with get_db() as db:
                     superseded = db.execute(
                         text("""
-                            SELECT ls.current_position, ls.daily_pnl, ls.total_pnl
+                            SELECT ls.current_position, ls.daily_pnl, ls.total_pnl,
+                                   ls.last_trade_date
                             FROM live_positions AS lp
                             JOIN live_strategies AS ls ON ls.id = lp.live_strategy_id
                             WHERE lp.id = :pos_id
@@ -17205,6 +17231,9 @@ class StrategyExecutor:
             settled_total = getattr(
                 superseded, "total_pnl", mapping.get("total_pnl")
             )
+            settled_trade_date = getattr(
+                superseded, "last_trade_date", mapping.get("last_trade_date")
+            )
             try:
                 settled_position = int(settled_position)
                 settled_daily = float(settled_daily)
@@ -17224,6 +17253,7 @@ class StrategyExecutor:
                 return False
             next_daily_pnl = settled_daily
             next_total_pnl = settled_total
+            close_trade_date = settled_trade_date
             log.warning(
                 "position_close_receipt_superseded: strategy_id=%d pos_id=%d "
                 "— later durable P&L update observed; publishing authoritative flat state",
@@ -17233,6 +17263,7 @@ class StrategyExecutor:
         strategy.daily_pnl = next_daily_pnl
         strategy.total_pnl = next_total_pnl
         strategy.current_position = 0
+        strategy.last_trade_date = close_trade_date
         log.info(
             "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
             strategy.id, entry_price, exit_price, realized_pnl, exit_source,
