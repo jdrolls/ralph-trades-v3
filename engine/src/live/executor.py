@@ -5926,6 +5926,48 @@ class StrategyExecutor:
             now = now.replace(tzinfo=_SESSION_ET)
         return instrument_market_open(instrument, now.astimezone(_SESSION_ET))
 
+    def _market_safety_now(self) -> datetime:
+        """Clock seam for broker-flat safety decisions (ET-aware)."""
+        return datetime.now(_SESSION_ET)
+
+    async def _defer_flat_confirmation_when_market_closed(
+        self, strategy: LiveStrategy, instrument: str, source: str,
+    ) -> bool:
+        """Keep a position open in the ledger when CT says flat during closure.
+
+        CrossTrade's empty position snapshot is not proof of an exit fill. During
+        a known market closure, retain the open state until a later open-session
+        observation can be reconciled; never fabricate a bracket close from a
+        stale bar. Returns True when the caller must defer its close.
+        """
+        now = self._market_safety_now()
+        if self._is_cme_market_open(now=now, instrument=instrument):
+            return False
+
+        log.critical(
+            "broker_flat_during_market_closed: strategy_id=%d account=%s instrument=%s "
+            "source=%s now=%s — preserving open ledger position",
+            strategy.id, strategy.broker_account_name, instrument, source, now.isoformat(),
+        )
+        alerted = getattr(self, "_closed_market_flat_alerted_dates", None)
+        if alerted is None:
+            alerted = {}
+            self._closed_market_flat_alerted_dates = alerted
+        key = (strategy.id, instrument)
+        if alerted.get(key) != now.date():
+            alerted[key] = now.date()
+            try:
+                await self._notify_flatten_deadline_missed(
+                    strategy, instrument,
+                    f"CrossTrade reported flat during a market closure ({source}); no exit fill was confirmed",
+                )
+            except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
+                log.warning(
+                    "closed_market_flat_alert_failed: strategy_id=%d error=%s",
+                    strategy.id, exc,
+                )
+        return True
+
     @staticmethod
     def _orphan_alert_subject(strategy: LiveStrategy) -> str:
         """Stable dedup subject for one quarantine event, not one strategy forever."""
@@ -16191,6 +16233,11 @@ class StrategyExecutor:
                     )
                     continue
 
+                if await self._defer_flat_confirmation_when_market_closed(
+                    strategy, instrument, "check_fills_crosstrade",
+                ):
+                    continue
+
                 # Both reads confirmed flat — TP or SL hit.
                 # V4.1.2: Compute exit price from known bracket levels instead of
                 # using IBKR bar close (which can be 2-15 ticks off).
@@ -17738,6 +17785,10 @@ class StrategyExecutor:
                     if reconfirm_nt_pos != db_pos:
                         strategy.current_position = reconfirm_nt_pos
                         self._save_strategy_state(strategy)
+                    continue
+                if await self._defer_flat_confirmation_when_market_closed(
+                    strategy, instrument, "reconcile_positions",
+                ):
                     continue
                 # Both queries confirmed flat — close the DB position.
                 log.info(

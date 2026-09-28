@@ -28,6 +28,7 @@ Run:  python3 -m pytest engine/tests/test_832_degraded_positions_fail_closed.py
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -101,6 +102,8 @@ class _ExitHarness:
         self.md_feed.get_bars.return_value = empty_bars
         self.close_position_calls: list = []
         self.save_state_calls: list = []
+        self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
+        self.closed_market_alerts: list = []
 
     def _compute_bracket_exit_price(self, strategy, ibkr_close):
         return (100.0, "test_bracket")  # positive so the booking path is exercised
@@ -115,6 +118,22 @@ class _ExitHarness:
 
     async def _update_position_prices(self):
         return None
+
+    def _market_safety_now(self):
+        return self.fake_now
+
+    def _is_cme_market_open(self, now=None, instrument=None):
+        return ex_mod.StrategyExecutor._is_cme_market_open(
+            self, now=now or self.fake_now, instrument=instrument,
+        )
+
+    async def _notify_flatten_deadline_missed(self, *args):
+        self.closed_market_alerts.append(args)
+
+    async def _defer_flat_confirmation_when_market_closed(self, *args):
+        return await ex_mod.StrategyExecutor._defer_flat_confirmation_when_market_closed(
+            self, *args,
+        )
 
 
 def _bind(method, harness):
@@ -147,6 +166,33 @@ def test_genuine_flat_still_books_exit(monkeypatch):
     assert strategy.current_position == 0
     # Both reads must have been strict (fail-closed on degraded).
     assert ct.calls == [True, True]
+
+
+def test_sunday_closed_market_flat_preserves_position_without_exit_fill(monkeypatch):
+    """A valid empty snapshot during the Sunday closure is not an exit fill."""
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ExitHarness(ct, strategy)
+    harness.fake_now = datetime(2026, 9, 27, 9, 1, tzinfo=timezone.utc)
+    _run_exit_check(harness, monkeypatch)
+
+    assert ct.calls == [True, True]
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 1
+    assert len(harness.closed_market_alerts) == 1
+
+
+def test_market_open_flat_still_books_exit(monkeypatch):
+    """The Monday market-open path keeps existing confirmed-flat behavior."""
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ExitHarness(ct, strategy)
+    harness.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
+    _run_exit_check(harness, monkeypatch)
+
+    assert len(harness.close_position_calls) == 1
+    assert strategy.current_position == 0
+    assert harness.closed_market_alerts == []
 
 
 def test_degraded_first_read_books_no_phantom_exit(monkeypatch):
@@ -254,6 +300,10 @@ class _ReconcileHarness:
         empty_bars.empty = True
         self.md_feed.get_bars.return_value = empty_bars
         self.close_position_calls: list = []
+        self.broker = "crosstrade"
+        self.running = True
+        self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
+        self.closed_market_alerts: list = []
 
     def _had_recent_broker_fill(self, account, base_symbol, db_pos):
         return False
@@ -271,6 +321,30 @@ class _ReconcileHarness:
 
     async def _check_follower_divergence(self):
         return None
+
+    def _market_safety_now(self):
+        return self.fake_now
+
+    def _is_cme_market_open(self, now=None, instrument=None):
+        return ex_mod.StrategyExecutor._is_cme_market_open(
+            self, now=now or self.fake_now, instrument=instrument,
+        )
+
+    async def _notify_flatten_deadline_missed(self, *args):
+        self.closed_market_alerts.append(args)
+
+    async def _defer_flat_confirmation_when_market_closed(self, *args):
+        return await ex_mod.StrategyExecutor._defer_flat_confirmation_when_market_closed(
+            self, *args,
+        )
+
+    def _save_strategy_state(self, strategy):
+        return None
+
+    def _notify_reconcile_mismatch(self, *args, **kwargs):
+        async def _noop():
+            return None
+        return _noop()
 
 
 def test_reconcile_degraded_read_preserves_position(monkeypatch):
@@ -329,6 +403,42 @@ def test_reconcile_two_confirmed_flat_reads_close_position(monkeypatch):
 
     assert len(harness.close_position_calls) == 1, "two confirmed-flat reads must close the DB position"
     assert strategy.current_position == 0
+
+
+def test_reconcile_sunday_closed_market_flat_preserves_position(monkeypatch):
+    """The bulk reconcile snapshot and strict recheck cannot close during closure."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ReconcileHarness(ct, strategy)
+    harness.fake_now = datetime(2026, 9, 27, 9, 1, tzinfo=timezone.utc)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert ct.calls == [True, True]
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 1
+    assert len(harness.closed_market_alerts) == 1
+
+
+def test_reconcile_market_open_flat_still_closes_position(monkeypatch):
+    """An open-session strict flat confirmation still reconciles normally."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ReconcileHarness(ct, strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert len(harness.close_position_calls) == 1
+    assert strategy.current_position == 0
+    assert harness.closed_market_alerts == []
 
 
 if __name__ == "__main__":
