@@ -11799,7 +11799,12 @@ class StrategyExecutor:
         triple-failure incidents can be diagnosed without journal parsing.
         """
         base_symbol = ct_instrument.replace(".v.0", "")
-        for attempt in range(retries):
+        # CrossTrade's closeposition is account-wide and fire-and-forget. Its
+        # boolean only reports webhook acknowledgement, not an order/fill ID.
+        # Therefore one invocation may emit at most one mutating close; an
+        # unacknowledged/timeout result is outcome-unknown and must be surfaced
+        # to the caller for quarantine/alerting rather than resent here.
+        for attempt in range(1):
             # A closed-market closeposition can cancel the working OCO before the
             # broker rejects the market order. Preserve protection and page rather
             # than emitting an after-hours close command (including followers).
@@ -11823,15 +11828,35 @@ class StrategyExecutor:
             verify_error: Optional[str] = None
             still_open: Optional[bool] = None
             try:
-                await self.ct_trader.flatten_position(
+                send_acknowledged = await self.ct_trader.flatten_position(
                     strategy.broker_account_name, ct_instrument,
                 )
+                if send_acknowledged is not True:
+                    send_error = "closeposition webhook returned no positive acknowledgement"
             except Exception as e:
                 send_error = str(e)
                 log.warning(
-                    "flatten_send_error: strategy_id=%d attempt=%d error=%s",
+                    "flatten_send_outcome_unknown: strategy_id=%d attempt=%d error=%s — no retry",
                     strategy.id, attempt + 1, send_error,
                 )
+            if send_error is not None:
+                log.critical(
+                    "flatten_send_unacknowledged_preserving_position: strategy_id=%d account=%s "
+                    "instrument=%s — outcome unknown, refusing resend or flat-snapshot booking",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                log_flatten_attempt(
+                    strategy_id=strategy.id,
+                    instrument=ct_instrument,
+                    method="closeposition",
+                    attempt=attempt + 1,
+                    success=False,
+                    elapsed_ms=int((_time_mod.monotonic() - t0) * 1000),
+                    send_error=send_error,
+                    verify_error="not verified after unacknowledged send",
+                    still_open_after=None,
+                )
+                return False
             await asyncio.sleep(sleep_s)
             try:
                 # #832 (H1): a silently-degraded /positions body (204/empty/
@@ -11849,17 +11874,17 @@ class StrategyExecutor:
                     for p in ct_positions
                 )
                 if not still_open:
-                    if require_exit_evidence:
-                        verified_exit_price = await self._session_close_has_native_exit_evidence(
-                            strategy, base_symbol, attempt_started,
+                    verified_exit_price = await self._session_close_has_native_exit_evidence(
+                        strategy, base_symbol, attempt_started,
+                    )
+                    if verified_exit_price is None:
+                        verify_error = "no exact native exit execution and Filled order event for this close attempt"
+                        log.warning(
+                            "flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
                         )
-                        if verified_exit_price is None:
-                            verify_error = "no exact native exit execution for this close attempt"
-                            log.warning(
-                                "session_flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
-                                strategy.id, strategy.broker_account_name, ct_instrument,
-                            )
-                            raise RuntimeError(verify_error)
+                        raise RuntimeError(verify_error)
+                    if require_exit_evidence:
                         orders = await self.ct_trader.get_orders(raise_on_degraded=True)
                         account = strategy.broker_account_name.strip().casefold()
                         scoped_orders = []
@@ -11889,24 +11914,24 @@ class StrategyExecutor:
                                 matching_orders,
                             )
                             raise RuntimeError(verify_error)
-                        # One empty strict read can be a transient account
-                        # snapshot. Re-read after fill/order evidence and require
-                        # the exact account/root to remain flat before booking.
-                        final_positions = await self.ct_trader.get_positions(
-                            strategy.broker_account_name,
-                            raise_on_degraded=True,
+                    # One empty strict read can be a transient account snapshot.
+                    # Re-read after native fill/order evidence before accepting
+                    # the close on every path, not only the scheduled session path.
+                    final_positions = await self.ct_trader.get_positions(
+                        strategy.broker_account_name,
+                        raise_on_degraded=True,
+                    )
+                    if any(
+                        instrument_matches(p.instrument, base_symbol)
+                        for p in final_positions
+                    ):
+                        verify_error = "position reappeared on final strict broker snapshot"
+                        log.warning(
+                            "flatten_final_position_reappeared: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
                         )
-                        if any(
-                            instrument_matches(p.instrument, base_symbol)
-                            for p in final_positions
-                        ):
-                            verify_error = "position reappeared on final strict broker snapshot"
-                            log.warning(
-                                "session_flatten_final_position_reappeared: strategy_id=%d account=%s instrument=%s",
-                                strategy.id, strategy.broker_account_name, ct_instrument,
-                            )
-                            raise RuntimeError(verify_error)
-                        strategy._session_close_verified_exit_price = verified_exit_price
+                        raise RuntimeError(verify_error)
+                    strategy._session_close_verified_exit_price = verified_exit_price
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,
@@ -11966,9 +11991,11 @@ class StrategyExecutor:
         expected_qty = abs(position_qty)
         account = strategy.broker_account_name.strip().casefold()
         # NT timestamps and executor timestamps can differ slightly. The small
-        # two-second lower-bound allowance handles clock skew while keeping the
-        # candidate window tied to this close attempt.
+        # two-second lower-bound allowance handles clock skew; a finite upper
+        # bound rejects future-dated execution rows and keeps candidates tied to
+        # this one close attempt.
         earliest_epoch = attempt_started.timestamp() - 2.0
+        latest_epoch = attempt_started.timestamp() + 30.0
         executions = await self.ct_trader.get_executions(
             strategy.broker_account_name, raise_on_degraded=True,
         )
@@ -11991,7 +12018,13 @@ class StrategyExecutor:
             except (TypeError, ValueError):
                 continue
             order_id = execution.get("orderId")
-            if execution_epoch < earliest_epoch or quantity <= 0 or not order_id:
+            if (
+                not math.isfinite(execution_epoch)
+                or execution_epoch < earliest_epoch
+                or execution_epoch > latest_epoch
+                or quantity <= 0
+                or not order_id
+            ):
                 continue
             try:
                 price = float(execution.get("price"))
@@ -12003,8 +12036,57 @@ class StrategyExecutor:
             by_order.setdefault(key, []).append((quantity, price))
         if len(by_order) != 1:
             return None
-        fills = next(iter(by_order.values()))
+        order_id, fills = next(iter(by_order.items()))
         if sum(quantity for quantity, _price in fills) != expected_qty:
+            return None
+        # REST execution identity alone does not establish the order's native
+        # lifecycle. Require the same NT order to have a Filled event for the
+        # expected account, instrument root, closing action, quantity and this
+        # close attempt's time window. Missing bridge evidence defers ledger
+        # closure; it never substitutes a bar price.
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                native_events = db.execute(
+                    text("""
+                        SELECT order_id, order_action, quantity, nt_time, instrument
+                        FROM nt_order_events
+                        WHERE LOWER(BTRIM(account)) = :account
+                          AND order_id = :order_id
+                          AND LOWER(order_state) = 'filled'
+                          AND nt_time >= :start_t AND nt_time <= :end_t
+                    """),
+                    {
+                        "account": account,
+                        "order_id": order_id,
+                        "start_t": datetime.fromtimestamp(earliest_epoch, tz=timezone.utc),
+                        "end_t": datetime.fromtimestamp(latest_epoch, tz=timezone.utc),
+                    },
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 — no event evidence means no ledger close
+            log.warning(
+                "session_flatten_native_order_event_read_failed: strategy_id=%d order_id=%s error=%s",
+                strategy.id, order_id, exc,
+            )
+            return None
+        expected_action = "sell" if position_qty > 0 else "buytocover"
+        matching_events = [
+            event for event in native_events
+            if str(getattr(event, "order_id", "") or "").strip() == str(order_id).strip()
+            and str(getattr(event, "order_action", "") or "")
+                .replace("_", "").replace(" ", "").strip().casefold() == expected_action
+            and getattr(event, "quantity", None) is not None
+            and int(event.quantity) == expected_qty
+            and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
+            and (event_epoch := _fill_nt_epoch(event)) is not None
+            and earliest_epoch <= event_epoch <= latest_epoch
+        ]
+        if len(matching_events) != 1:
+            log.warning(
+                "session_flatten_native_order_event_unverified: strategy_id=%d order_id=%s matches=%d",
+                strategy.id, order_id, len(matching_events),
+            )
             return None
         return sum(quantity * price for quantity, price in fills) / expected_qty
 
@@ -16491,6 +16573,31 @@ class StrategyExecutor:
                         # Do NOT resolve — leave pending for operator/next tick.
                         continue
 
+                    # One closeposition may still be executing even when the
+                    # webhook ACK is missing or CrossTrade's position snapshot
+                    # is lagging. The first failed/ambiguous attempt latches this
+                    # pending order: subsequent ticks may observe flat and resolve
+                    # it, but must not emit another account-wide mutation while
+                    # the broker still reports the position open.
+                    prior_failures = self._post_session_flatten_failures.get(strategy.id, 0)
+                    if prior_failures:
+                        fails = prior_failures + 1
+                        self._post_session_flatten_failures[strategy.id] = fails
+                        log.critical(
+                            "post_session_flatten_retry_suppressed_unknown_prior_send: "
+                            "strategy_id=%d instrument=%s consecutive_checks=%d — "
+                            "position remains pending; no duplicate closeposition sent",
+                            strategy.id, instrument, fails,
+                        )
+                        if fails >= _POST_SESSION_FLATTEN_ALERT_AFTER:
+                            try:
+                                await self._notify_post_session_flatten_stuck(
+                                    strategy, ct_instrument, fails,
+                                )
+                            except Exception as _e:  # noqa: BLE001 — paging must not break the tick
+                                log.warning("post_session_flatten_stuck_page_failed: %s", str(_e))
+                        continue
+
                     log.warning(
                         "post_session_fill_detected_flattening: strategy_id=%d instrument=%s — session ended, flattening real position",
                         strategy.id, instrument,
@@ -18354,6 +18461,14 @@ class StrategyExecutor:
                         strategy.id, strategy.broker_account_name, base_symbol,
                         nt_pos, canary_lease["run_id"],
                         canary_lease["expires_at"].isoformat(),
+                    )
+                    continue
+                if getattr(self, "_post_session_flatten_failures", {}).get(strategy.id, 0):
+                    log.critical(
+                        "reconcile_orphan_flatten_suppressed_unknown_prior_send: "
+                        "strategy_id=%d account=%s instrument=%s nt_pos=%d — "
+                        "awaiting broker resolution; no duplicate closeposition sent",
+                        strategy.id, strategy.broker_account_name, instrument, nt_pos,
                     )
                     continue
             # Issue #783: the dominant false positive is the benign DB-close lag —

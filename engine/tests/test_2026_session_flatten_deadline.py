@@ -143,6 +143,39 @@ def _executor(clock: FakeClock, broker: StrictBroker) -> tuple[StrategyExecutor,
     return executor, strategy
 
 
+def _stub_nt_filled_order_events(monkeypatch, broker: StrictBroker) -> None:
+    """Model the persisted NT lifecycle row associated with the fake execution."""
+    def get_db():
+        db = MagicMock()
+
+        def execute(_statement, params):
+            order_id = params["order_id"]
+            matches = [e for e in broker.executions if str(e.get("orderId")) == order_id]
+            events = []
+            if matches:
+                stamp = datetime.fromtimestamp(
+                    float(matches[0]["epoch"]) / 1000.0, tz=timezone.utc,
+                )
+                events.append(SimpleNamespace(
+                    order_id=order_id,
+                    order_action="Sell",
+                    quantity=sum(int(e["quantity"]) for e in matches),
+                    nt_time=stamp,
+                    instrument=matches[0]["instrument"],
+                ))
+            result = MagicMock()
+            result.fetchall.return_value = events
+            return result
+
+        db.execute.side_effect = execute
+        context = MagicMock()
+        context.__enter__.return_value = db
+        context.__exit__.return_value = False
+        return context
+
+    monkeypatch.setattr(ex_mod, "get_db", get_db)
+
+
 def test_friday_1659_session_flatten_uses_actual_exit_hours_without_a_market_gate_mock() -> None:
     """#841's 07:00–17:00 seat may send its final Friday exit at 16:59 ET.
 
@@ -327,6 +360,7 @@ async def test_deadline_monitor_beats_112_878_second_await_bound_reconcile(monke
     await-bound reconciliation consumes 112.878 seconds across the deadline."""
     clock = FakeClock(datetime(2026, 9, 25, 16, 58, 35, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
     native_sleep = asyncio.sleep
 
@@ -362,6 +396,7 @@ async def test_real_run_startup_reconcile_cannot_starve_deadline_monitor(monkeyp
     reconciliation; a slow strict snapshot must not consume Friday 16:59."""
     clock = FakeClock(datetime(2026, 9, 25, 16, 58, 35, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
     native_sleep = asyncio.sleep
     first_full_snapshot = True
@@ -513,10 +548,11 @@ async def test_bench_deadline_miss_delivers_safety_alert(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> None:
-    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    clock = FakeClock(datetime.now(ET))
     broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor = StrategyExecutor.__new__(StrategyExecutor)
-    strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4")
+    strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4", current_position=1)
     executor.ct_trader = broker
     executor._is_cme_market_open = lambda **_kwargs: True
     executor._is_cme_exit_send_safe = lambda **_kwargs: True
@@ -529,7 +565,7 @@ async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> 
     assert await executor._flatten_with_verify(strategy, "NQ.v.0", retries=1, sleep_s=0) is True
     assert len(broker.send_times) == 1
     assert broker.open is False
-    assert broker.reads == [("SimRalph-4", True)]
+    assert broker.reads == [("SimRalph-4", True), ("SimRalph-4", True)]
 
 
 @pytest.mark.asyncio
@@ -599,6 +635,7 @@ def test_regular_flatten_deadline_is_unchanged_without_product_early_close(monke
 async def test_session_close_requires_matching_native_exit_and_no_working_orders(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
 
     async def no_sleep(_seconds: float) -> None:
@@ -614,9 +651,34 @@ async def test_session_close_requires_matching_native_exit_and_no_working_orders
 
 
 @pytest.mark.asyncio
+async def test_session_close_requires_native_filled_order_event(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+    db = MagicMock()
+    db.execute.return_value.fetchall.return_value = []
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db", lambda: context)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert len(broker.executions) == 1
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+    executor._quarantine_orphan.assert_called_once_with(strategy, "NQ.v.0")
+
+
+@pytest.mark.asyncio
 async def test_session_close_accepts_path_scoped_fill_without_repeated_account(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
     original_flatten = broker.flatten_position
 
@@ -692,6 +754,7 @@ async def test_session_close_uses_exact_native_partial_fill_vwap(monkeypatch) ->
          "epoch": stamp}
         for price in (21004.0, 21004.5)
     ]
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
     strategy.current_position = 2
 
@@ -766,6 +829,29 @@ async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_session_close_rejects_future_dated_native_execution(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    broker.hide_positions = True
+    future_epoch = int((clock.now + timedelta(seconds=31)).astimezone(timezone.utc).timestamp() * 1000)
+    broker.executions = [{
+        "account": "SimRalph-4", "instrument": "NQ SEP26", "marketPosition": "Short",
+        "isExit": True, "quantity": 1, "price": 21004.25,
+        "orderId": "future-order", "epoch": future_epoch,
+    }]
+    executor, strategy = _executor(clock, broker)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 1
+    executor._close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_session_close_keeps_ledger_open_while_matching_working_order_remains(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
@@ -795,6 +881,7 @@ async def test_session_close_ignores_explicit_zero_remaining_order(monkeypatch) 
         "account": "SimRalph-4", "instrument": "NQ DEC26",
         "orderId": "already-filled", "remainingQuantity": 0,
     }]
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
 
     async def no_sleep(_seconds: float) -> None:
@@ -814,6 +901,7 @@ async def test_session_close_fails_closed_on_unknown_account_order_row(monkeypat
         "account": "  ", "instrument": "NQ DEC26",
         "orderId": "unknown-account-working-order", "quantity": 1,
     }]
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
 
     async def no_sleep(_seconds: float) -> None:
@@ -830,6 +918,7 @@ async def test_session_close_fails_closed_on_unknown_account_order_row(monkeypat
 async def test_session_close_rechecks_flat_after_fill_and_order_evidence(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     broker.reopen_after_first_empty = True
     executor, strategy = _executor(clock, broker)
 

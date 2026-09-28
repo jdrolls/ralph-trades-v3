@@ -139,7 +139,13 @@ class _PendingHarness:
         # The post-session path uses the production strict send+verify chokepoint.
         self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
         self._is_cme_market_open = lambda **_kwargs: True
+        # Workflow integration adds the stronger pre-close send-safety guard.
+        # Keep this harness permissive so these tests isolate retry semantics.
+        self._is_cme_exit_send_safe = lambda **_kwargs: True
         self._notify_flatten_deadline_missed = _noop_async
+
+    async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
+        return 100.0
 
     def _try_nt_execution_recovery(self, pending):
         return False
@@ -198,15 +204,14 @@ def test_post_session_flatten_success_resolves(monkeypatch):
 
 
 def test_post_session_flatten_false_keeps_pending(monkeypatch):
-    """flatten_position returns False (failed flatten) → order stays PENDING for the
-    next-tick retry, NOT silently resolved. This is the #906 P1 fix."""
+    """A false/unknown close result stays PENDING without a duplicate send."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")] * 3, "three strict flatten attempts are required"
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "one unknown close attempt is permitted"
     assert pending in harness._pending_orders, (
         "a FAILED flatten (False) must keep the order pending, not resolve/discard it"
     )
@@ -221,16 +226,14 @@ def test_post_session_flatten_raises_keeps_pending(monkeypatch):
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")] * 3
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
     assert pending in harness._pending_orders, (
         "a raising flatten must keep the order pending, not resolve/discard it"
     )
 
 
-def test_post_session_persistent_failure_escalates_then_resets(monkeypatch):
-    """A persistently-failing flatten escalates (pages) after
-    _POST_SESSION_FLATTEN_ALERT_AFTER consecutive ticks, keeps the order pending
-    throughout, and clears the counter once a flatten succeeds. #906 'escalate'."""
+def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
+    """Unknown close outcome stays pending without a duplicate webhook."""
     n = ex_mod._POST_SESSION_FLATTEN_ALERT_AFTER
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
@@ -248,12 +251,14 @@ def test_post_session_persistent_failure_escalates_then_resets(monkeypatch):
     assert harness.stuck_pages == [(56, "MES.v.0", n)], "page after N consecutive failures"
     assert pending in harness._pending_orders
     assert harness._post_session_flatten_failures.get(56) == n
+    assert len(ct.flatten_calls) == 1, "later ticks must not resend an unknown closeposition"
 
-    # Flatten now succeeds → order resolves and the failure counter clears.
-    ct.flatten_result = True
+    # A later strict broker-flat read resolves the pending entry without another send.
+    ct._last_out = []
     _run_check(harness, monkeypatch)
     assert pending not in harness._pending_orders, "a successful flatten resolves the order"
     assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
+    assert len(ct.flatten_calls) == 1
 
 
 def test_post_session_no_position_still_resolves(monkeypatch):

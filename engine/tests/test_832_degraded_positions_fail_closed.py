@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -50,10 +51,13 @@ class _ScriptedCT:
     normalizes to [] (legacy default).
     """
 
-    def __init__(self, outcomes):
+    def __init__(self, outcomes, *, flatten_result=True, flatten_error=None):
         self.outcomes = list(outcomes)
         self.calls: list[bool] = []
         self.flatten_calls: list[tuple[str, str]] = []
+        self.flatten_result = flatten_result
+        self.flatten_error = flatten_error
+        self.executions = []
 
     async def get_positions(self, account_name=None, raise_on_degraded=False):
         self.calls.append(raise_on_degraded)
@@ -66,7 +70,24 @@ class _ScriptedCT:
 
     async def flatten_position(self, account, instrument):
         self.flatten_calls.append((account, instrument))
-        return None
+        if self.flatten_error is not None:
+            raise self.flatten_error
+        if self.flatten_result:
+            self.executions = [{
+                "account": account,
+                "instrument": "MES SEP26",
+                "marketPosition": "Short",
+                "isExit": True,
+                "quantity": 2,
+                "price": 100.0,
+                "orderId": "native-close-1",
+                "epoch": int(datetime.now(timezone.utc).timestamp() * 1000),
+            }]
+        return self.flatten_result
+
+    async def get_executions(self, account_name=None, *, raise_on_degraded=False):
+        assert raise_on_degraded
+        return self.executions
 
 
 def _pos(account="SimCT-Apex-1", instrument="MES SEP26", net_pos=2):
@@ -304,11 +325,42 @@ class _FlattenHarness:
             return None
         self._notify_flatten_deadline_missed = _no_deadline_alert
 
+    async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
+        return 100.0
+
 
 def _run_flatten_verify(ct, monkeypatch, tmp_path):
     monkeypatch.setenv("RALPH_FLATTEN_RETRY_LOG", str(tmp_path / "flatten_retry.log"))
     import src.live._flatten_recovery as fr
     fr._RETRY_LOGGER = None
+
+    def _fake_get_db():
+        db = MagicMock()
+
+        def _execute(_statement, params):
+            execution = next(
+                (e for e in ct.executions if e["orderId"] == params.get("order_id")), None,
+            )
+            events = []
+            if execution is not None:
+                events.append(SimpleNamespace(
+                    order_id=execution["orderId"],
+                    order_action="Sell",
+                    quantity=execution["quantity"],
+                    nt_time=datetime.fromtimestamp(execution["epoch"] / 1000, tz=timezone.utc),
+                    instrument=execution["instrument"],
+                ))
+            result = MagicMock()
+            result.fetchall.return_value = events
+            return result
+
+        db.execute.side_effect = _execute
+        context = MagicMock()
+        context.__enter__.return_value = db
+        context.__exit__.return_value = False
+        return context
+
+    monkeypatch.setattr(ex_mod, "get_db", _fake_get_db)
     harness = _FlattenHarness(ct)
     strategy = _Strategy(position=2)
     method = _bind(ex_mod.StrategyExecutor._flatten_with_verify, harness)
@@ -318,7 +370,7 @@ def _run_flatten_verify(ct, monkeypatch, tmp_path):
 def test_flatten_verify_genuine_flat_reports_success(monkeypatch, tmp_path):
     ct = _ScriptedCT([[]])  # valid empty → confirmed flat
     assert _run_flatten_verify(ct, monkeypatch, tmp_path) is True
-    assert ct.calls == [True], "flatten-verify read must be strict"
+    assert ct.calls == [True, True], "both post-fill flat reads must be strict"
 
 
 def test_flatten_verify_degraded_read_is_not_success(monkeypatch, tmp_path):
@@ -332,6 +384,28 @@ def test_flatten_verify_degraded_read_is_not_success(monkeypatch, tmp_path):
 def test_flatten_verify_still_open_reports_failure(monkeypatch, tmp_path):
     ct = _ScriptedCT([[_pos()]])
     assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
+
+
+def test_flatten_verify_does_not_treat_flat_snapshot_as_success_after_negative_ack(monkeypatch, tmp_path):
+    """A false webhook result is not overridden by a later empty snapshot."""
+    ct = _ScriptedCT([[]], flatten_result=False)
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
+    assert len(ct.flatten_calls) == 1
+    assert ct.calls == [], "unacknowledged close must fail closed before flat verification"
+
+
+def test_flatten_verify_timeout_sends_once_and_never_books_flat_snapshot(monkeypatch, tmp_path):
+    ct = _ScriptedCT([[]], flatten_error=TimeoutError("ack timeout"))
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
+    assert len(ct.flatten_calls) == 1
+    assert ct.calls == [], "unknown timeout outcome cannot be converted to a flat close"
+
+
+def test_flatten_verify_ack_with_still_open_snapshot_never_resends(monkeypatch, tmp_path):
+    ct = _ScriptedCT([[_pos()]], flatten_result=True)
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
+    assert len(ct.flatten_calls) == 1, "legacy retries must not emit duplicate closeposition signals"
+    assert ct.calls == [True]
 
 
 # ---------------------------------------------------------------------------
