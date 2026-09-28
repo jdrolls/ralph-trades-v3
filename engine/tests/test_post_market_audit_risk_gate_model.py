@@ -44,6 +44,18 @@ def _dt(hhmm):
     return datetime(2026, 6, 22, int(hhmm[:2]), int(hhmm[3:5]), 0)
 
 
+def _parse_gate_logs(monkeypatch, lines):
+    """Parse deterministic journal-shaped gate evidence without host access."""
+    class _Result:
+        returncode = 0
+        stdout = lines
+        stderr = ""
+
+    monkeypatch.setattr("subprocess.run", lambda *_args, **_kwargs: _Result())
+    monkeypatch.setattr(M, "_line_within_mt_day", lambda *_args: True)
+    return M.parse_executor_logs("2026-06-22", target_date=date(2026, 6, 22))
+
+
 ENTRIES = [_e("14:00"), _e("14:30"), _e("15:00"), _e("15:30"), _e("16:00")]
 
 
@@ -386,6 +398,65 @@ def test_daily_loss_limit_in_set_but_no_timestamp_does_not_suppress():
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
     assert out is ENTRIES and note is None
+
+
+# ── mixed permissible-stop cutoffs remain reason-specific ───────────────────
+def test_earlier_dll_does_not_backdate_later_lifecycle_stop(monkeypatch):
+    """A recoverable DLL cannot hide unmatched entries before lifecycle stop."""
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+2026-06-22 16:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+""")
+    entries = [_e("14:30"), _e("15:00"), _e("15:30")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), filtered, [], [], 1, log
+    )
+
+    assert log["risk_gate_cutoff_ts_by_strategy"][5] == _dt("14:00")
+    assert log["risk_gate_cutoff_ts_by_strategy_reason"][5] == {
+        "daily_loss_limit": _dt("14:00"), "lifecycle_stop": _dt("16:00"),
+    }
+    assert filtered == entries and note is None
+    assert category == "I_SUPPRESSION_DIVERGENCE", detail
+    assert "lifecycle stop was positively logged at 16:00:00Z" in detail
+
+
+def test_earlier_lifecycle_stop_still_filters_later_dll_entries(monkeypatch):
+    """Reversed reasons retain the lifecycle cutoff rather than DLL ordering."""
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 16:00:00 INFO src.live.risk daily_loss_limit_hit strategy_id=5
+""")
+    entries = [_e("14:30"), _e("15:00"), _e("15:30")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+
+    assert log["risk_gate_cutoff_ts_by_strategy_reason"][5] == {
+        "lifecycle_stop": _dt("14:00"), "daily_loss_limit": _dt("16:00"),
+    }
+    assert filtered == []
+    assert "graduation_or_payout_lifecycle_stop" in note
+    assert "after 14:00:00Z" in note
+
+
+def test_operator_priority_uses_its_own_cutoff_over_lifecycle(monkeypatch):
+    """Priority picks operator evidence, but never borrows lifecycle's timestamp."""
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 16:00:00 INFO src.live.executor strategy_disabled_by_operator strategy_id=5
+""")
+    entries = [_e("14:30"), _e("15:00"), _e("15:30")]
+
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    category, detail = M.classify_divergence(
+        (5, "mr", "ES.v.0"), filtered, [], [], 1, log
+    )
+
+    assert filtered == entries and note is None
+    assert category == "I_SUPPRESSION_DIVERGENCE", detail
+    assert "explicit operator disable was positively logged at 16:00:00Z" in detail
 
 
 # ── classify_divergence permissible-stop evidence ────────────────────────────

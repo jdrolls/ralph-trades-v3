@@ -1904,6 +1904,21 @@ def _strategy_type_of(strategy):
     return getattr(strategy, "strategy_type_id", None)
 
 
+def _risk_gate_cutoff_for_reason(log_info, strategy_id, reason):
+    """Return a selected stop reason's cutoff without borrowing another's.
+
+    ``risk_gate_cutoff_ts_by_strategy`` remains the legacy earliest-cutoff
+    forensic summary. Parsed logs additionally carry per-strategy, per-reason
+    timestamps. Only use the legacy summary when reason-specific data is absent
+    entirely, preserving compatibility for historical callers while preventing
+    a recoverable DLL timestamp from backdating a lifecycle/operator stop.
+    """
+    by_strategy_reason = log_info.get("risk_gate_cutoff_ts_by_strategy_reason")
+    if by_strategy_reason is not None:
+        return (by_strategy_reason.get(strategy_id) or {}).get(reason)
+    return (log_info.get("risk_gate_cutoff_ts_by_strategy") or {}).get(strategy_id)
+
+
 def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=None,
                                   timing_tolerance_secs=0):
     """#761 Workstream A (A2 — replay live's logged gate events). Drop BT counterfactual
@@ -1934,7 +1949,6 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     if not entries or not log_info:
         return entries, None
 
-    cutoff_map = log_info.get("risk_gate_cutoff_ts_by_strategy", {})
     # The gate window is (cutoff_start, cutoff_end]. cutoff_start=None => session-wide;
     # cutoff_end=None => OPEN-ended (live stays stopped for the rest of the session).
     cutoff_start = None
@@ -1945,14 +1959,20 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
         # Explicit operator disable is a session lifecycle stop. It may lack a
         # parseable timestamp, in which case only its positively logged
         # session-wide state is used.
-        cutoff_start = cutoff_map.get(strategy_id)
+        cutoff_start = _risk_gate_cutoff_for_reason(
+            log_info, strategy_id, "operator_disable"
+        )
         reason = "operator_disable"
     elif strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
-        cutoff_start = cutoff_map.get(strategy_id)
+        cutoff_start = _risk_gate_cutoff_for_reason(
+            log_info, strategy_id, "lifecycle_stop"
+        )
         reason = "graduation_or_payout_lifecycle_stop"
     elif strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
         # DLL with no timestamp cannot safely bound a mid-session cutoff.
-        ts = cutoff_map.get(strategy_id)
+        ts = _risk_gate_cutoff_for_reason(
+            log_info, strategy_id, "daily_loss_limit"
+        )
         if ts is not None:
             cutoff_start, reason = ts, "daily_loss_limit"
 
@@ -2032,24 +2052,26 @@ def _permissible_stop_assessment(
     if strategy_id is None:
         return None, None
 
-    cutoff_map = log_info.get("risk_gate_cutoff_ts_by_strategy") or {}
     operator_ids = log_info.get("operator_disabled_strategy_ids") or set()
     lifecycle_ids = log_info.get("lifecycle_stop_strategy_ids") or set()
     dll_ids = log_info.get("daily_loss_limit_strategy_ids") or set()
 
     if strategy_id in operator_ids:
         reason = "explicit operator disable"
+        cutoff_reason = "operator_disable"
         session_wide = True
     elif strategy_id in lifecycle_ids:
         reason = "configured graduation/payout lifecycle stop"
+        cutoff_reason = "lifecycle_stop"
         session_wide = True
     elif strategy_id in dll_ids:
         reason = "daily_loss_limit"
+        cutoff_reason = "daily_loss_limit"
         session_wide = False
     else:
         return None, None
 
-    cutoff = cutoff_map.get(strategy_id)
+    cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, cutoff_reason)
     if cutoff is None:
         if session_wide:
             return (
@@ -2930,13 +2952,16 @@ def _record_deprecated_policy_block(patterns: dict, sid: int, reason: str, line:
     patterns["journal_deprecated_policy_block_timestamps_by_strategy_reason"][sid][reason].append(timestamp)
 
 
-def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
-    """#761 A2 — record the EARLIEST timestamp at which a HARD risk gate
-    (daily_loss_limit hit / max_drawdown emergency-disable) fired for a strategy.
-    The BT counterfactual suppresses entries after this cutoff so it declines the
-    same trades live declined. Lines without a parseable timestamp are ignored (they
-    cannot bound the cutoff — the strategy still lands in the *_strategy_ids set, so a
-    timeless gate is handled as session-wide by apply_risk_gate_to_bt_entries)."""
+def _record_risk_gate_cutoff(
+    patterns: dict, sid: int, line: str, reason: str = "daily_loss_limit"
+) -> None:
+    """Record the earliest parseable cutoff for one strategy and stop reason.
+
+    Keep the legacy earliest-per-strategy value for forensic compatibility, but
+    never use it to select a different reason's activation window. A DLL can
+    recover and reopen, so an earlier DLL timestamp must not backdate a later
+    lifecycle or operator stop.
+    """
     tm = _LOG_TIMESTAMP_RE.match(line)
     if not tm:
         return
@@ -2944,6 +2969,12 @@ def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
         ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return
+    by_reason = patterns.setdefault(
+        "risk_gate_cutoff_ts_by_strategy_reason", defaultdict(dict)
+    )[sid]
+    cur = by_reason.get(reason)
+    if cur is None or ts < cur:
+        by_reason[reason] = ts
     cur = patterns["risk_gate_cutoff_ts_by_strategy"].get(sid)
     if cur is None or ts < cur:
         patterns["risk_gate_cutoff_ts_by_strategy"][sid] = ts
@@ -3160,11 +3191,11 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # detection only consults the three PROTECTIVE reasons (#965 keeps
         # config_missing / config_error loud Category I).
         "firm_floor_span_by_strategy_reason": {},
-        # #761 A2 — earliest UTC timestamp a HARD risk gate (daily_loss_limit /
-        # max_drawdown emergency-disable) fired per strategy. The BT counterfactual
-        # suppresses entries AFTER this cutoff so it declines the same trades live's
-        # risk manager declined (apply_risk_gate_to_bt_entries).
+        # Legacy forensic summary: earliest cutoff regardless of reason. Selection
+        # uses the reason-specific map below so a recoverable DLL cannot backdate
+        # a later lifecycle/operator stop.
         "risk_gate_cutoff_ts_by_strategy": {},
+        "risk_gate_cutoff_ts_by_strategy_reason": defaultdict(dict),
         # Issue #586 item 1 — per-strategy count of ACTIONABLE signals the
         # executor discarded via the late-bucket stale-break (`late_bucket_skipped`
         # marker, emitted from generate_signal). A base_tf bucket completing
@@ -3416,7 +3447,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 if m:
                     sid = int(m.group(1))
                     patterns["daily_loss_limit_strategy_ids"].add(sid)
-                    _record_risk_gate_cutoff(patterns, sid, line)  # #761 A2
+                    _record_risk_gate_cutoff(
+                        patterns, sid, line, "daily_loss_limit"
+                    )
             elif _has_historical_policy_marker(line, "max_drawdown_hit_disabling"):
                 # Historical incident evidence only. The current activation
                 # contract no longer permits a maxDD breaker to veto entries.
@@ -3433,7 +3466,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 if m:
                     sid = int(m.group(1))
                     patterns["operator_disabled_strategy_ids"].add(sid)
-                    _record_risk_gate_cutoff(patterns, sid, line)
+                    _record_risk_gate_cutoff(
+                        patterns, sid, line, "operator_disable"
+                    )
             elif (
                 "eval_profit_take_flattened_awaiting_settlement" in line
                 or "entry_deferred_dropped_eval_settlement_pending" in line
@@ -3442,7 +3477,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 if m:
                     sid = int(m.group(1))
                     patterns["lifecycle_stop_strategy_ids"].add(sid)
-                    _record_risk_gate_cutoff(patterns, sid, line)
+                    _record_risk_gate_cutoff(
+                        patterns, sid, line, "lifecycle_stop"
+                    )
             # Issue #581 — risk-gate SOFT-BLOCK (unloaded real balance). The
             # `_persistent` escalation line CONTAINS the base marker substring,
             # so it MUST be matched FIRST, else the base branch swallows it and

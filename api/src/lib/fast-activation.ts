@@ -67,7 +67,7 @@ export type RiskLimitResolution =
   }
   | {
     ok: false;
-    code: 'apex_trail_type_required';
+    code: 'apex_trail_type_required' | 'existing_risk_limit_negative';
     detail: string;
   };
 
@@ -81,7 +81,9 @@ function finiteOrNull(value: unknown): number | null {
  * Selects only explicitly configured limits. Firm-model outputs are telemetry,
  * not activation authority: they must never resize or tighten a strategy. A
  * requested positive DLL wins unchanged; otherwise the persisted literal is
- * retained (including 0), and absence is stored as NULL. MDD is likewise
+ * retained (including 0), and absence is stored as NULL. Negative persisted
+ * values are rejected only when selected; a requested replacement repairs the
+ * field rather than carrying its stale value forward. MDD is likewise
  * preserved/optional rather than inferred.
  */
 export function resolveFastActivationRiskLimits(args: {
@@ -91,6 +93,18 @@ export function resolveFastActivationRiskLimits(args: {
   existingDailyLossLimit?: unknown;
   existingMaxDrawdown?: unknown;
 }): RiskLimitResolution {
+  const existingDailyLossLimit = finiteOrNull(args.existingDailyLossLimit);
+  const existingMaxDrawdown = finiteOrNull(args.existingMaxDrawdown);
+  const dailyLossLimit = args.requestedDailyLossLimit ?? existingDailyLossLimit;
+  const maxDrawdown = args.requestedMaxDrawdown ?? existingMaxDrawdown;
+  if ((dailyLossLimit !== null && dailyLossLimit < 0)
+    || (maxDrawdown !== null && maxDrawdown < 0)) {
+    return {
+      ok: false,
+      code: 'existing_risk_limit_negative',
+      detail: 'existing daily_loss_limit or max_drawdown cannot be negative',
+    };
+  }
   // Apex trail type remains structural account metadata. It is unrelated to
   // whether a model-derived limit should veto this activation.
   if (args.followers.some((follower) => follower.firm?.trim().toLowerCase() === 'apex'
@@ -105,8 +119,8 @@ export function resolveFastActivationRiskLimits(args: {
   const existing = args.existingDailyLossLimit !== undefined || args.existingMaxDrawdown !== undefined;
   return {
     ok: true,
-    dailyLossLimit: args.requestedDailyLossLimit ?? finiteOrNull(args.existingDailyLossLimit),
-    maxDrawdown: args.requestedMaxDrawdown ?? finiteOrNull(args.existingMaxDrawdown),
+    dailyLossLimit,
+    maxDrawdown,
     source: requested ? 'requested' : existing ? 'existing' : 'absent',
   };
 }

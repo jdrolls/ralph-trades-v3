@@ -253,13 +253,89 @@ describe('fast activation gate and acknowledgement classification', () => {
     });
   });
 
-  test('preserves existing literal 0 and leaves absent MDD null', () => {
+  test('preserves existing zero and null limit representations', () => {
     expect(resolveFastActivationRiskLimits({
       followers: [],
       existingDailyLossLimit: 0,
       existingMaxDrawdown: null,
     })).toEqual({
       ok: true, dailyLossLimit: 0, maxDrawdown: null, source: 'existing',
+    });
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      existingDailyLossLimit: null,
+      existingMaxDrawdown: 0,
+    })).toEqual({
+      ok: true, dailyLossLimit: null, maxDrawdown: 0, source: 'existing',
+    });
+  });
+
+  test('rejects a negative existing daily loss limit instead of carrying it forward', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      existingDailyLossLimit: -1,
+      existingMaxDrawdown: null,
+    })).toEqual({
+      ok: false,
+      code: 'existing_risk_limit_negative',
+      detail: 'existing daily_loss_limit or max_drawdown cannot be negative',
+    });
+  });
+
+  test('rejects a negative existing max drawdown instead of carrying it forward', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      existingDailyLossLimit: null,
+      existingMaxDrawdown: -1,
+    })).toEqual({
+      ok: false,
+      code: 'existing_risk_limit_negative',
+      detail: 'existing daily_loss_limit or max_drawdown cannot be negative',
+    });
+  });
+
+  test('permits a positive requested daily loss limit to replace a negative existing value', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedDailyLossLimit: 1500,
+      existingDailyLossLimit: -1,
+      existingMaxDrawdown: 5000,
+    })).toEqual({
+      ok: true, dailyLossLimit: 1500, maxDrawdown: 5000, source: 'requested',
+    });
+  });
+
+  test('permits a positive requested max drawdown to replace a negative existing value', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedMaxDrawdown: 5000,
+      existingDailyLossLimit: 1500,
+      existingMaxDrawdown: -1,
+    })).toEqual({
+      ok: true, dailyLossLimit: 1500, maxDrawdown: 5000, source: 'requested',
+    });
+  });
+
+  test('rejects a negative limit that remains after only the other limit is overridden', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      requestedDailyLossLimit: 1500,
+      existingDailyLossLimit: -1,
+      existingMaxDrawdown: -5000,
+    })).toEqual({
+      ok: false,
+      code: 'existing_risk_limit_negative',
+      detail: 'existing daily_loss_limit or max_drawdown cannot be negative',
+    });
+  });
+
+  test('carries forward unchanged positive existing limits', () => {
+    expect(resolveFastActivationRiskLimits({
+      followers: [],
+      existingDailyLossLimit: 1500,
+      existingMaxDrawdown: 5000,
+    })).toEqual({
+      ok: true, dailyLossLimit: 1500, maxDrawdown: 5000, source: 'existing',
     });
   });
 
