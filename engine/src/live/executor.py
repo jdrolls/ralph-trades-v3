@@ -11519,6 +11519,7 @@ class StrategyExecutor:
                 # unknown; strict verification records the unresolved risk. The
                 # session-close ledger transition additionally needs native fill
                 # evidence and a clean working-order snapshot.
+                strategy._session_close_verified_exit_price = None
                 flatten_success = await self._flatten_with_verify(
                     strategy, ct_instrument, retries=1, require_exit_evidence=True,
                 )
@@ -11527,10 +11528,32 @@ class StrategyExecutor:
                 flatten_success = True
 
             if flatten_success:
-                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                if self.broker == "crosstrade":
+                    verified_price = getattr(strategy, "_session_close_verified_exit_price", None)
+                    if verified_price is None:
+                        log.critical(
+                            "session_flatten_missing_verified_price: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                        )
+                        self._quarantine_orphan(strategy, ct_instrument)
+                        await self._notify_flatten_failure(strategy, ct_instrument)
+                        return
+                    close_ok = self._close_position(
+                        strategy, verified_price, _EXIT_KIND_FLATTEN, verified_price,
+                    )
+                else:
+                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                    close_ok = self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                if close_ok:
                     strategy._last_entry_bar_time = None
+                else:
+                    log.critical(
+                        "session_flatten_ledger_close_failed: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
+                    self._quarantine_orphan(strategy, ct_instrument)
+                    await self._notify_flatten_failure(strategy, ct_instrument)
             else:
                 log.error(
                     "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
@@ -11539,6 +11562,8 @@ class StrategyExecutor:
                 self._quarantine_orphan(strategy, ct_instrument)
                 await self._notify_flatten_failure(strategy, ct_instrument)
         finally:
+            if self.broker == "crosstrade":
+                strategy._session_close_verified_exit_price = None
             self._flatten_pending.discard(strategy.id)
 
     async def _flatten_session_snapshot(self, strategy_ids: set[int]) -> None:
@@ -11667,9 +11692,10 @@ class StrategyExecutor:
                 )
                 if not still_open:
                     if require_exit_evidence:
-                        if not await self._session_close_has_native_exit_evidence(
+                        verified_exit_price = await self._session_close_has_native_exit_evidence(
                             strategy, base_symbol, attempt_started,
-                        ):
+                        )
+                        if verified_exit_price is None:
                             verify_error = "no exact native exit execution for this close attempt"
                             log.warning(
                                 "session_flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
@@ -11715,6 +11741,7 @@ class StrategyExecutor:
                                 strategy.id, strategy.broker_account_name, ct_instrument,
                             )
                             raise RuntimeError(verify_error)
+                        strategy._session_close_verified_exit_price = verified_exit_price
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,
@@ -11759,8 +11786,8 @@ class StrategyExecutor:
 
     async def _session_close_has_native_exit_evidence(
         self, strategy: LiveStrategy, base_symbol: str, attempt_started: datetime,
-    ) -> bool:
-        """Require exact account/root/side/quantity native executions after send.
+    ) -> Optional[float]:
+        """Return a verified native exit VWAP after send, or None.
 
         CrossTrade's execution endpoint reports NinjaTrader executions. A webhook
         ACK or an empty position snapshot cannot substitute for an execution.
@@ -11769,7 +11796,7 @@ class StrategyExecutor:
         """
         position_qty = int(getattr(strategy, "current_position", 0) or 0)
         if position_qty == 0:
-            return False
+            return None
         expected_side = "Short" if position_qty > 0 else "Long"
         expected_qty = abs(position_qty)
         account = strategy.broker_account_name.strip().casefold()
@@ -11780,7 +11807,7 @@ class StrategyExecutor:
         executions = await self.ct_trader.get_executions(
             strategy.broker_account_name, raise_on_degraded=True,
         )
-        by_order: dict[str, int] = {}
+        by_order: dict[str, list[tuple[int, float]]] = {}
         for execution in executions:
             if str(execution.get("account", "")).strip().casefold() != account:
                 continue
@@ -11798,9 +11825,20 @@ class StrategyExecutor:
             order_id = execution.get("orderId")
             if execution_epoch < earliest_epoch or quantity <= 0 or not order_id:
                 continue
+            try:
+                price = float(execution.get("price"))
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(price) or price <= 0:
+                return None
             key = str(order_id)
-            by_order[key] = by_order.get(key, 0) + quantity
-        return expected_qty in by_order.values()
+            by_order.setdefault(key, []).append((quantity, price))
+        if len(by_order) != 1:
+            return None
+        fills = next(iter(by_order.values()))
+        if sum(quantity for quantity, _price in fills) != expected_qty:
+            return None
+        return sum(quantity * price for quantity, price in fills) / expected_qty
 
     def _eval_profit_target_reached(
         self,

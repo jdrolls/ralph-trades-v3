@@ -53,6 +53,7 @@ class StrictBroker:
                 "marketPosition": "Short",
                 "isExit": True,
                 "quantity": 1,
+                "price": 21004.25,
                 "orderId": "close-order-1",
                 "epoch": int(self.clock.now.astimezone(timezone.utc).timestamp() * 1000),
             })
@@ -561,6 +562,51 @@ async def test_session_close_requires_matching_native_exit_and_no_working_orders
     assert len(broker.executions) == 1
     assert strategy.current_position == 0
     executor._close_position.assert_called_once()
+    assert executor._close_position.call_args.args[1:] == (21004.25, "flatten", 21004.25)
+
+
+@pytest.mark.asyncio
+async def test_session_close_uses_exact_native_partial_fill_vwap(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    broker.hide_positions = True
+    stamp = int(clock.now.astimezone(timezone.utc).timestamp() * 1000)
+    broker.executions = [
+        {"account": "SimRalph-4", "instrument": "NQ SEP26", "marketPosition": "Short",
+         "isExit": True, "quantity": 1, "price": price, "orderId": "close-order-1",
+         "epoch": stamp}
+        for price in (21004.0, 21004.5)
+    ]
+    executor, strategy = _executor(clock, broker)
+    strategy.current_position = 2
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert executor._close_position.call_args.args[1:] == (21004.25, "flatten", 21004.25)
+    assert strategy.current_position == 0
+
+
+@pytest.mark.asyncio
+async def test_session_close_quarantines_when_broker_fill_cannot_be_committed(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+    executor._close_position.side_effect = None
+    executor._close_position.return_value = False
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+    await executor._flatten_session_strategy(strategy)
+
+    assert strategy.current_position == 1
+    executor._quarantine_orphan.assert_called_once_with(strategy, "NQ.v.0")
+    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
 
 
 @pytest.mark.asyncio
@@ -571,6 +617,7 @@ async def test_session_close_requires_matching_native_exit_and_no_working_orders
         {"instrument": "SIL SEP26"},
         {"marketPosition": "Long"},
         {"quantity": 2},
+        {"price": "nan"},
     ],
 )
 async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatch, override) -> None:
@@ -583,6 +630,7 @@ async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatc
         "marketPosition": "Short",
         "isExit": True,
         "quantity": 1,
+        "price": 21004.25,
         "orderId": "close-order-1",
         "epoch": int(clock.now.astimezone(timezone.utc).timestamp() * 1000),
         **override,
