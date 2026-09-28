@@ -1,5 +1,6 @@
 """Strict CrossTrade evidence must never cross account identity boundaries."""
 import asyncio
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -45,19 +46,25 @@ def test_strict_scoped_execution_rejects_blank_present_account():
         asyncio.run(trader.get_executions("SimRalph-4", raise_on_degraded=True))
 
 
-def test_direct_flatten_senders_do_not_emit_closeposition_during_market_closed_gate(monkeypatch):
+def test_direct_flatten_senders_do_not_emit_closeposition_inside_send_safety_buffer(monkeypatch, caplog):
     class Client:
         send_webhook = AsyncMock(return_value={"ok": True})
 
     client = Client()
     trader = CrossTradeTrader(client)
+    # The product may still be tradable, but a webhook accepted in the final
+    # buffer could be processed after close and cancel protective OCO legs.
+    monkeypatch.setattr("src.live.session.instrument_market_open", lambda *_: True)
     monkeypatch.setattr("src.live.session.cme_exit_send_safe", lambda *_: False)
 
-    assert asyncio.run(trader.flatten_position("SimRalph-4", "MES.v.0")) is False
+    with caplog.at_level(logging.CRITICAL, logger="src.crosstrade.trading"):
+        assert asyncio.run(trader.flatten_position("SimRalph-4", "MES.v.0")) is False
     trader.get_positions = AsyncMock(return_value=[
         PositionInfo("SimRalph-4", "MES SEP26", 1, 5000.0, 0.0)
     ])
     result = asyncio.run(trader.flatten_account("SimRalph-4"))
     assert result["ok"] is False
     assert result["failed"] == 1
+    assert "preserve OCO" in result["error"]
+    assert "flatten_suppressed_exit_send_cutoff_preserving_oco" in caplog.text
     client.send_webhook.assert_not_awaited()

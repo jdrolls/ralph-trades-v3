@@ -436,7 +436,10 @@ class CrossTradeTrader:
         from src.live.session import cme_exit_send_safe
 
         if not cme_exit_send_safe(instrument_id, datetime.now(timezone.utc)):
-            log.warning("flatten_deferred_market_closed: account=%s instrument=%s", account_name, instrument_id)
+            log.critical(
+                "flatten_suppressed_exit_send_cutoff_preserving_oco: account=%s instrument=%s",
+                account_name, instrument_id,
+            )
             return False
         instrument = self._instrument_for_nt(instrument_id)
         signal = self._build_signal(
@@ -524,25 +527,27 @@ class CrossTradeTrader:
         #    helper expects Ralph IDs (ES.v.0). Build the signal directly.
         flattened = 0
         failed = 0
+        market_closed_suppressed = False
         positions_log = []
         for pos in positions:
             if before_each_flatten is not None:
                 before_each_flatten()
             instrument_str = pos.instrument
-            from src.live.session import cme_exit_send_safe
-
-            if not cme_exit_send_safe(instrument_str, datetime.now(timezone.utc)):
-                log.warning(
-                    "flatten_account_deferred_market_closed: account=%s instrument=%s",
-                    account_name, instrument_str,
-                )
-                failed += 1
-                continue
             positions_log.append({
                 "instrument": instrument_str,
                 "net_pos": pos.net_pos,
                 "avg_price": pos.avg_price,
             })
+            from src.live.session import cme_exit_send_safe
+
+            if not cme_exit_send_safe(instrument_str, datetime.now(timezone.utc)):
+                log.critical(
+                    "flatten_account_suppressed_exit_send_cutoff_preserving_oco: account=%s instrument=%s",
+                    account_name, instrument_str,
+                )
+                market_closed_suppressed = True
+                failed += 1
+                continue
             signal = self._build_signal(
                 command="closeposition",
                 account=account_name,
@@ -576,7 +581,14 @@ class CrossTradeTrader:
             "flattened": flattened,
             "failed": failed,
             "positions": positions_log,
-            "error": None if ok else f"{failed}/{flattened + failed} flatten signals failed",
+            "error": (
+                None if ok else (
+                    f"market closed or inside exit-send safety buffer; closeposition suppressed to preserve OCO; "
+                    f"{failed}/{flattened + failed} flatten signals failed"
+                    if market_closed_suppressed else
+                    f"{failed}/{flattened + failed} flatten signals failed"
+                )
+            ),
         }
 
     async def cancel_all_orders(self, account_name: str, instrument_id: str) -> bool:
