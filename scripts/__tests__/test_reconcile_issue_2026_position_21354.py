@@ -33,7 +33,7 @@ def valid_snapshot():
         },
         "entry_fill": {
             "id": 47982, "execution_id": "nt:10:SimRalph-4:57b4b0ca30854ee195bfa5a6973b7e41",
-            "native_execution_id": "", "order_id": fix.ENTRY_ORDER_ID,
+            "native_execution_id": None, "order_id": fix.ENTRY_ORDER_ID,
             "account": "SimRalph-4", "instrument": "NQ DEC26", "side": "Long",
             "price": Decimal("30901.5"), "quantity": 1,
             "nt_time": fix.ENTRY_FILL_TIME,
@@ -42,7 +42,7 @@ def valid_snapshot():
         },
         "exit_fill": {
             "id": 47983, "execution_id": "nt:10:SimRalph-4:cc3f867aa6a94607829e716cbd12836e",
-            "native_execution_id": "", "order_id": fix.EXIT_ORDER_ID,
+            "native_execution_id": None, "order_id": fix.EXIT_ORDER_ID,
             "account": "SimRalph-4", "instrument": "NQ DEC26", "side": "Short",
             "price": Decimal("30733.75"), "quantity": 1,
             "nt_time": fix.EXIT_FILL_TIME,
@@ -81,6 +81,7 @@ def test_build_plan_calculates_actual_pnl_and_fill_time_without_relabeling():
     ("strategy", "monday_pnl", Decimal("-400")),
     ("strategy", "last_trade_date", date(2026, 9, 27)),
     ("exit_fill", "classification", "matched_order"),
+    ("exit_fill", "native_execution_id", ""),
     ("exit_fill", "quantity", 2),
     ("exit_event", "order_state", "Working"),
     ("exit_event", "order_action", "Buy"),

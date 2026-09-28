@@ -221,7 +221,7 @@ def build_plan(snapshot: Mapping[str, Any]) -> Plan:
                 valid = actual == value
             if not valid:
                 raise ReconciliationBlocked(f"{label} fill {row.get('id')} mismatch for {key}: {actual!r}")
-    if entry.get("native_execution_id") or exit_fill.get("native_execution_id"):
+    if entry.get("native_execution_id") is not None or exit_fill.get("native_execution_id") is not None:
         # These two reviewed rows use stable execution_id values; an unexpected native id
         # means the evidence population changed and needs a fresh review.
         raise ReconciliationBlocked("native execution identity changed since incident review")
@@ -356,7 +356,7 @@ def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
             UPDATE nt_executions SET matched_position_id=:pid
              WHERE id=:fid AND account=:account AND instrument=:instrument
                AND order_id=:order_id AND classification=:classification
-               AND execution_id=:execution_id AND native_execution_id=''
+               AND execution_id=:execution_id AND native_execution_id IS NULL
                AND side=:side AND price=:price AND quantity=1 AND nt_time=:nt_time
                AND matched_position_id IS NULL
                AND matched_order_id IS NOT DISTINCT FROM :matched_order_id
