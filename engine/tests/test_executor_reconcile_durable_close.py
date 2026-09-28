@@ -7,6 +7,8 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 # Keep this focused regression fully hermetic: the executor's production module
 # imports broker/feed integrations at import time, but this test drives only its
 # private reconciliation and close methods through stubs.
@@ -353,6 +355,78 @@ def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
     assert updates[0]["old_position"] == 0
     assert updates[0]["daily_pnl"] == -35.5
     ex.risk.reset_daily.assert_called_once_with()
+
+
+def test_lifetime_exit_lookup_requires_one_filled_native_order(monkeypatch):
+    from datetime import datetime, timezone
+
+    opened_at = datetime(2026, 9, 25, 18, 0, tzinfo=timezone.utc)
+    fill_time = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
+    fill = SimpleNamespace(
+        price=30733.75, quantity=1, nt_time=fill_time,
+        classification="pre_session_test", instrument="NQ DEC26",
+        order_id="native-close-1", has_filled_order_event=True,
+    )
+    db = MagicMock()
+    db.execute.return_value.fetchall.return_value = [fill]
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db", lambda: context)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._exit_attribution_collisions = set()
+
+    price = ex._lookup_broker_exit_fill_price(
+        "SimRalph-4", "NQ", 1, not_before=opened_at,
+        max_lookback_seconds=None,
+    )
+
+    assert price == 30733.75
+    sql = str(db.execute.call_args.args[0])
+    params = db.execute.call_args.args[1]
+    assert "nt_order_events" in sql and "order_state" in sql
+    assert "LIMIT 50" not in sql
+    assert params["start_t"] == opened_at
+    assert params["event_action"] == "sell"
+    assert params["expected_quantity"] == 1
+
+
+@pytest.mark.parametrize("rows", [
+    [SimpleNamespace(
+        price=30733.75, quantity=1, nt_time=date(2026, 9, 28),
+        classification="pre_session_test", instrument="NQ DEC26",
+        order_id="native-close-1", has_filled_order_event=False,
+    )],
+    [
+        SimpleNamespace(
+            price=30733.75, quantity=1, nt_time=date(2026, 9, 28),
+            classification="pre_session_test", instrument="NQ DEC26",
+            order_id="native-close-1", has_filled_order_event=True,
+        ),
+        SimpleNamespace(
+            price=30733.50, quantity=1, nt_time=date(2026, 9, 28),
+            classification="matched_order", instrument="NQ DEC26",
+            order_id="other-close-2", has_filled_order_event=True,
+        ),
+    ],
+])
+def test_lifetime_exit_lookup_defers_without_unique_filled_order(rows, monkeypatch):
+    from datetime import datetime, timezone
+
+    db = MagicMock()
+    db.execute.return_value.fetchall.return_value = rows
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db", lambda: context)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._exit_attribution_collisions = set()
+
+    price = ex._lookup_broker_exit_fill_price(
+        "SimRalph-4", "NQ", 2, not_before=datetime(2026, 9, 25, tzinfo=timezone.utc),
+        max_lookback_seconds=None,
+    )
+    assert price == 0.0
 
 
 def test_successful_close_is_paired_verified_and_returns_true(monkeypatch):
