@@ -18416,8 +18416,10 @@ class StrategyExecutor:
         a seat that had not traded. `copy_path_canary_leases` is the shared
         ownership protocol the two components lacked.
 
-        EVERY uncertain path returns None, which restores the pre-#1538 orphan
-        behaviour exactly:
+        EVERY uncertain path returns None, so no lease is allowed to defer the
+        mismatch. The reconciler pages and quarantines an unledgered broker
+        position; it does not issue an account-wide close without durable
+        position quantity/entry evidence:
 
           * no row, a released row, or an expired row — nothing to defer to;
           * a different account or a different symbol root — a lease is never
@@ -18699,6 +18701,13 @@ class StrategyExecutor:
                 self._last_mismatch_alert_sent.pop(strategy.id, None)
                 continue  # In sync
 
+            # A DB-flat/broker-open row has no durable quantity/entry anchor
+            # that lets a close be tied to this strategy's own position. The
+            # CrossTrade closeposition webhook can cancel an OCO before fill
+            # proof exists, so this orphan must be paged and quarantined for
+            # operator resolution rather than automatically flattened.
+            orphan_without_ledger_evidence = db_pos == 0 and nt_pos != 0
+
             log.warning(
                 "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
                 strategy.id, strategy.broker_account_name, db_pos, nt_pos, nt_price,
@@ -18708,8 +18717,9 @@ class StrategyExecutor:
             # position that looks exactly like an orphan from here. Defer ONLY on
             # the orphan direction (db flat, broker open) and ONLY for an exact,
             # unreleased, unexpired lease on this account + symbol root; every
-            # other state fails closed through _active_canary_lease(). Deferring
-            # also suppresses the page, because attributing a canary hold to this
+            # other state is paged and quarantined, never flattened without
+            # ledger evidence. Deferring also suppresses the page, because
+            # attributing a canary hold to this
             # strategy is what made the 2026-08-10 alert misleading — it named
             # strategy 913 for a trade 913 never placed.
             if db_pos == 0 and nt_pos != 0:
@@ -18774,9 +18784,10 @@ class StrategyExecutor:
                 _now_t = _time_mod.monotonic()
                 if _now_t - self._last_mismatch_alert_sent.get(strategy.id, 0.0) > 300:
                     self._last_mismatch_alert_sent[strategy.id] = _now_t
-                    asyncio.ensure_future(
-                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
-                    )
+                    if not orphan_without_ledger_evidence:
+                        asyncio.ensure_future(
+                            self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                        )
 
             if db_pos != 0 and nt_pos == 0:
                 # DB thinks we have a position but NinjaTrader appears flat.
@@ -18879,54 +18890,28 @@ class StrategyExecutor:
                     )
 
             elif db_pos == 0 and nt_pos != 0:
-                # NinjaTrader has a position but DB thinks we're flat
-                # This is an orphan position — flatten it on NinjaTrader
-                # #906 (P2): same account-wide cross-close guard as the post-session
-                # flatten — an orphan flatten of (account, instrument) would also
-                # cross-close a sibling seat's live position when ≥2 seats share the
-                # account+instrument. Doctrine forbids that config; PAGE + skip the
-                # ambiguous flatten rather than cross-close a sibling.
-                if self._flatten_cross_close_risk(strategy.broker_account_name, instrument):
-                    log.critical(
-                        "reconcile_orphan_flatten_cross_close_blocked: strategy_id=%d account=%s "
-                        "instrument=%s nt_pos=%d — ≥2 seats share this account+instrument; refusing "
-                        "account-wide orphan flatten (would cross-close a sibling).",
-                        strategy.id, strategy.broker_account_name, instrument, nt_pos,
-                    )
-                    try:
-                        await self._notify_flatten_cross_close_blocked(
-                            strategy, instrument, "reconcile_orphan",
-                        )
-                    except Exception as _e:  # noqa: BLE001 — paging must never break the sweep
-                        log.warning("reconcile_orphan_flatten_cross_close_page_failed: %s", str(_e))
-                    continue
-                log.warning(
-                    "reconcile_flattening_orphan: strategy_id=%d account=%s nt_pos=%d",
-                    strategy.id, strategy.broker_account_name, nt_pos,
+                # NinjaTrader has a position but there is no durable ledger
+                # quantity/entry anchor to authorize an account-wide close.
+                # Quarantine and page only; the broker may still have a live
+                # protective OCO that closeposition could cancel.
+                log.critical(
+                    "reconcile_orphan_flatten_refused_missing_ledger_evidence: strategy_id=%d "
+                    "account=%s instrument=%s broker_qty=%d — no automatic close",
+                    strategy.id, strategy.broker_account_name, instrument, nt_pos,
                 )
-                flatten_ok = False
+                self._quarantine_orphan(
+                    strategy, instrument, suppress_recovery=True,
+                )
                 try:
-                    flatten_ok = await self._flatten_with_verify(strategy, instrument)
-                except Exception as e:
-                    log.error("reconcile_flatten_failed: %s", str(e))
-                if flatten_ok:
-                    self._schedule_follower_reconcile_after_master_flatten(
-                        strategy, instrument, "reconcile_orphan",
+                    await self._notify_reconcile_mismatch(
+                        strategy, instrument, db_pos, nt_pos,
                     )
-                else:
-                    # No phantom ledger mutation and no follower close attempt:
-                    # the source remains open or market-closed with its OCO intact.
+                except Exception as page_error:  # noqa: BLE001 — surface alert failure explicitly
                     log.critical(
-                        "reconcile_orphan_flatten_unverified: strategy_id=%d account=%s instrument=%s",
-                        strategy.id, strategy.broker_account_name, instrument,
+                        "reconcile_orphan_quarantine_page_failed: strategy_id=%d account=%s error=%s",
+                        strategy.id, strategy.broker_account_name, page_error,
                     )
-                    # Ledger-flat orphan reconciliation has no durable entry
-                    # anchor for native fill proof. Latch the unknown attempt so
-                    # the next 300s sweep and a process restart cannot resend.
-                    self._quarantine_orphan(
-                        strategy, instrument,
-                        suppress_recovery=self.broker == "crosstrade",
-                    )
+                continue
 
             elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
                 # Both have positions but they disagree — trust NinjaTrader
