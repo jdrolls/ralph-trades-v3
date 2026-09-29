@@ -477,7 +477,10 @@ class CrossTradeTrader:
             log.info("position_flattened: account=%s instrument=%s", account_name, instrument)
             return True, False
         except Exception as e:
-            log.error("flatten_failed: account=%s instrument=%s error=%s", account_name, instrument, str(e))
+            log.error(
+                "flatten_failed: account=%s instrument=%s error_type=%s",
+                account_name, instrument, type(e).__name__,
+            )
             return False, False
 
     async def flatten_account(

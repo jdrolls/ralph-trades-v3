@@ -12674,7 +12674,8 @@ class StrategyExecutor:
                         return False
                     send_error = "closeposition webhook returned no positive acknowledgement"
             except Exception as e:
-                send_error = str(e)
+                # Broker transport errors can embed a tokenized webhook URL.
+                send_error = type(e).__name__
                 log.warning(
                     "flatten_send_outcome_unknown: strategy_id=%d attempt=%d error=%s — no retry",
                     strategy.id, attempt + 1, send_error,

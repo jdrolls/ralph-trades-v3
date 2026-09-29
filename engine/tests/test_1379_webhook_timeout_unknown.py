@@ -41,7 +41,7 @@ def _client():
 
 
 @pytest.mark.asyncio
-async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(monkeypatch):
+async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(monkeypatch, caplog):
     monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
     client = _client()
     fake_http = SimpleNamespace(post=AsyncMock(side_effect=httpx.ReadTimeout("")))
@@ -52,12 +52,14 @@ async def test_send_webhook_timeout_is_unknown_and_generic_error_is_diagnosable(
     assert "ReadTimeout" in str(timeout_error.value)
     assert str(timeout_error.value)
 
-    fake_http.post.side_effect = ValueError("")
+    fake_http.post.side_effect = ValueError("webhook-token-secret")
     with pytest.raises(CrossTradeAPIError) as generic_error:
         await client.send_webhook("signal")
     assert type(generic_error.value) is CrossTradeAPIError
     assert "ValueError" in str(generic_error.value)
     assert str(generic_error.value)
+    assert "webhook-token-secret" not in str(generic_error.value)
+    assert "webhook-token-secret" not in caplog.text
 
 
 @pytest.mark.asyncio

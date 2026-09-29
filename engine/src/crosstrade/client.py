@@ -267,8 +267,9 @@ class CrossTradeClient:
                     "outcome UNKNOWN, order may have reached the broker"
                 )
             except Exception as e:
-                log.error("crosstrade_webhook_error: %s", str(e))
-                raise CrossTradeAPIError(f"Webhook send failed: {type(e).__name__}: {e}")
+                # httpx exception text may include the credential-bearing webhook URL.
+                log.error("crosstrade_webhook_error: error_type=%s", type(e).__name__)
+                raise CrossTradeAPIError(f"Webhook send failed: {type(e).__name__}")
 
         if not throttle:
             return await _do_send()
