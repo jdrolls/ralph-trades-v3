@@ -133,6 +133,7 @@ class _ExitHarness:
         self.closed_market_alerts: list = []
         self.reconcile_alerts: list = []
         self.fake_market_open = True
+        self.fake_market_status = "auto"
         self.native_exit_fill_price = 0.0
         self.spans_market_closure = False
 
@@ -155,6 +156,11 @@ class _ExitHarness:
 
     def _is_cme_market_open(self, now=None, instrument=None):
         return self.fake_market_open
+
+    def _cme_market_open_status(self, now=None, instrument=None):
+        if self.fake_market_status == "auto":
+            return self.fake_market_open
+        return self.fake_market_status
 
     async def _notify_flatten_deadline_missed(self, *args):
         self.closed_market_alerts.append(args)
@@ -261,6 +267,66 @@ def test_market_open_flat_confirmation_retries_until_native_feed_arrives():
     harness.fake_now += timedelta(seconds=31)
     harness.native_exit_fill_price = 20_510.25
     assert asyncio.run(method(strategy, "NQ.v.0", "test")) == (False, 20_510.25)
+
+
+def test_unknown_calendar_alert_does_not_consume_later_closed_market_page():
+    """Calendar uncertainty and a real closed-market miss have separate page keys."""
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    harness = _ExitHarness(_ScriptedCT([]), strategy)
+    harness.fake_market_status = None
+    alerts = []
+
+    async def record_alert(*args, **kwargs):
+        alerts.append((args, kwargs))
+
+    harness._notify_flatten_deadline_missed = record_alert
+    method = _bind(ex_mod.StrategyExecutor._defer_flat_confirmation_when_market_closed, harness)
+    assert asyncio.run(method(strategy, "NQ.v.0", "test")) == (True, None)
+    assert alerts[0][1] == {"alert_class": "calendar_unavailable"}
+    assert harness._closed_market_flat_alerted_dates[
+        (strategy.id, "NQ.v.0", "calendar_unavailable")
+    ] == harness.fake_now.date()
+    assert not any(key[-1] == "closed_market" for key in harness._closed_market_flat_alerted_dates)
+
+    harness.fake_now += timedelta(seconds=31)
+    harness.fake_market_status = False
+    assert asyncio.run(method(strategy, "NQ.v.0", "test")) == (True, None)
+    assert alerts[1][1] == {}
+    assert harness._closed_market_flat_alerted_dates[
+        (strategy.id, "NQ.v.0", "closed_market")
+    ] == harness.fake_now.date()
+
+
+def test_calendar_unavailable_and_missed_deadline_use_distinct_durable_alert_keys(monkeypatch):
+    from types import SimpleNamespace
+    from src.live import _alert_dedup
+
+    recorded_keys = []
+    async def has_fired_once(alert_type, subject):
+        recorded_keys.append((alert_type, subject))
+        return False
+
+    async def record_fired_once(alert_type, subject):
+        return None
+
+    monkeypatch.setattr(_alert_dedup, "has_fired_once", has_fired_once)
+    monkeypatch.setattr(_alert_dedup, "record_fired_once", record_fired_once)
+    monkeypatch.setattr(ex_mod, "record_fire", lambda *args, **kwargs: None)
+    ex = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    async def send_telegram(_msg):
+        return True
+
+    ex._send_telegram = send_telegram
+    strategy = SimpleNamespace(id=42, broker_account_name="SimRalph-4")
+    notify = _bind(ex_mod.StrategyExecutor._notify_flatten_deadline_missed, ex)
+
+    assert asyncio.run(notify(strategy, "NQ.v.0", "calendar unavailable", alert_class="calendar_unavailable"))
+    assert asyncio.run(notify(strategy, "NQ.v.0", "missed actual close"))
+    assert [key[0] for key in recorded_keys] == [
+        "session_flatten_calendar_unavailable",
+        "session_flatten_deadline_safety",
+    ]
+    assert recorded_keys[0][1] != recorded_keys[1][1]
 
 
 def test_market_reopen_exact_native_fill_books_fill_price_after_restart(monkeypatch):
@@ -489,6 +555,9 @@ class _ReconcileHarness:
         return self.fake_now
 
     def _is_cme_market_open(self, now=None, instrument=None):
+        return self.fake_market_open
+
+    def _cme_market_open_status(self, now=None, instrument=None):
         return self.fake_market_open
 
     async def _notify_flatten_deadline_missed(self, *args):

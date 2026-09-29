@@ -6049,14 +6049,18 @@ class StrategyExecutor:
             alerted = {}
             self._closed_market_flat_alerted_dates = alerted
         try:
-            market_open = self._is_cme_market_open(now=now, instrument=instrument)
+            market_open = self._cme_market_open_status(now=now, instrument=instrument)
         except Exception as exc:  # noqa: BLE001 — unknown calendar is not proof of a missed deadline
             market_open = None
             log.error(
                 "broker_flat_alert_market_state_unavailable: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, exc,
             )
-        alert_class = "closed_market" if market_open is False else "in_session_or_unknown"
+        alert_class = (
+            "closed_market" if market_open is False
+            else "calendar_unavailable" if market_open is None
+            else "in_session_or_unknown"
+        )
         alert_key = (strategy.id, instrument, alert_class)
         if alerted.get(alert_key) != now.date():
             alerted[alert_key] = now.date()
@@ -6067,10 +6071,21 @@ class StrategyExecutor:
                         f"CrossTrade reported flat ({source}) while the product market was closed; "
                         "no exact-quantity native exit fill was confirmed",
                     )
+                elif market_open is None:
+                    # A failed calendar lookup cannot consume the durable
+                    # missed-deadline alert key. Keep calendar uncertainty in
+                    # its own dedup namespace so a later known-closed result
+                    # still emits the real missed-deadline page.
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument,
+                        f"CrossTrade reported flat ({source}) without exact native exit evidence; "
+                        "product market status is unavailable, so verify the position and orders",
+                        alert_class="calendar_unavailable",
+                    )
                 else:
                     # An in-session native bridge lag is a reconciliation
                     # mismatch, not a missed session deadline. Unknown calendar
-                    # state also avoids asserting that a deadline was missed.
+                    # state was already paged under its own dedup key above.
                     now_monotonic = _time_mod.monotonic()
                     mismatch_pages = getattr(self, "_last_mismatch_alert_sent", None)
                     if mismatch_pages is None:
@@ -11448,6 +11463,7 @@ class StrategyExecutor:
 
     async def _notify_flatten_deadline_missed(
         self, strategy: LiveStrategy, instrument: str, reason: str,
+        *, alert_class: str = "deadline",
     ) -> bool:
         """Page a missed session deadline without risking a closed-market order.
 
@@ -11458,9 +11474,17 @@ class StrategyExecutor:
         # session event. Old should_fire reservations use another alert type and
         # cannot suppress this page after an unsuccessful POST.
         page_day = datetime.now(timezone.utc).date().isoformat()
-        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed:{page_day}"
+        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed:"
+        if alert_class == "calendar_unavailable":
+            subject += "calendar_unavailable:"
+        subject += page_day
+        title = (
+            "Ralph product calendar unavailable"
+            if alert_class == "calendar_unavailable"
+            else "Ralph session flatten deadline missed"
+        )
         msg = (
-            "🚨 <b>Ralph session flatten deadline missed</b>\n\n"
+            f"🚨 <b>{html.escape(title)}</b>\n\n"
             f"Strategy {html.escape(str(getattr(strategy, 'id', 'unknown')))} / "
             f"{html.escape(str(getattr(strategy, 'broker_account_name', 'unknown')))} / "
             f"{html.escape(str(instrument))}: {html.escape(str(reason))}.\n"
@@ -11470,7 +11494,11 @@ class StrategyExecutor:
         # a bench deadline miss is evidence that the mechanism protecting funded
         # seats is degraded too. Dedup is stored only after confirmed delivery.
         from src.live._alert_dedup import has_fired_once, record_fired_once
-        alert_type = "session_flatten_deadline_safety"
+        alert_type = (
+            "session_flatten_calendar_unavailable"
+            if alert_class == "calendar_unavailable"
+            else "session_flatten_deadline_safety"
+        )
         attempt_key = f"{alert_type}:{subject}"
         if not self._claim_session_safety_page_attempt(attempt_key):
             return False
