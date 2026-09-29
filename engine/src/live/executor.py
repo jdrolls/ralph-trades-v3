@@ -11391,7 +11391,7 @@ class StrategyExecutor:
                 minutes_to_product_close = (
                     early_close.astimezone(now.tzinfo) - now
                 ).total_seconds() / 60.0
-                if minutes_to_product_close <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
+                if 0 <= minutes_to_product_close <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
                     return True
             if session.minutes_until_close(now) <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
                 return True

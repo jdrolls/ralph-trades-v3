@@ -684,6 +684,10 @@ def test_early_close_moves_flatten_deadline_and_reconcile_guard_forward(monkeypa
     # but the monitor owns/pages the missed 13:00 ET product deadline.
     clock.now = datetime(2026, 11, 27, 13, 1, tzinfo=ET)
     assert executor._session_flatten_due(strategy) is False
+    # Once the product halt has passed, its negative minutes-to-close value
+    # must not keep reconciliation deferred until the configured 17:00 close.
+    assert strategy.session.is_active(clock.now) is True
+    assert executor._reconcile_deferred_for_session_flatten() is False
     assert executor._session_flatten_missed_close(strategy) == datetime(
         2026, 11, 27, 13, 0, tzinfo=ET,
     )
