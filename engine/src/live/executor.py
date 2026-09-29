@@ -12917,11 +12917,11 @@ class StrategyExecutor:
     ) -> bool:
         """V4.1.16: Flatten + verify the broker actually closed the position.
 
-        Returns True only if a follow-up CT /positions check shows the position
-        gone. Session-close callers also require an exact native exit execution
-        and no remaining working order on the same account/instrument: one
-        empty-but-valid positions snapshot is not evidence that closeposition
-        filled.
+        Every CrossTrade caller requires an exact native Filled execution,
+        no working order on the account/instrument, and two strict flat broker
+        reads. ``require_exit_evidence`` selects the session-clock timestamp
+        anchor; it does not make exit evidence optional. An empty position
+        snapshot alone is never proof that closeposition filled.
 
         V4.1.37 (issue #221): every attempt also writes a forensic record to
         logs/flatten_retry.log via log_flatten_attempt so 2026-05-13-style
