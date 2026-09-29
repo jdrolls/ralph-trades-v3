@@ -187,6 +187,7 @@ def _candidate(*, is_enabled: bool, entry_eligible: bool) -> SimpleNamespace:
         authorization_revision=0,
         configuration_fingerprint="test",
         orphan_quarantined_at=None,
+        orphan_recovery_suppressed=False,
         entry_timing_mode="signal_close",
         follower_accounts=[],
         follower_firms=[],

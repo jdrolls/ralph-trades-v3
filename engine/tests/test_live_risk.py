@@ -822,11 +822,12 @@ class TestComputeRealBalanceStale:
         assert _compute_real_balance_stale(aware, self.NOW) is False
 
 
-# The row fixture mirrors executor.py's current 13-element hot-reload tuple.
+# The row fixture mirrors executor.py's current 14-element hot-reload tuple.
 def _make_strategy(
     sid=1, daily_loss_limit=5000.0, max_drawdown=2000.0, contract_size=1.0,
     max_positions=None, session_start=None, session_end=None, trading_days=None,
-    orphan_quarantined_at=None, entry_timing_mode="signal_close", role="bench",
+    orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+    entry_timing_mode="signal_close", role="bench",
     executor_revision="stable", authorization_revision=0, configuration_fingerprint="",
 ):
     strategy = MagicMock()
@@ -839,6 +840,7 @@ def _make_strategy(
         session_start=session_start, session_end=session_end, trading_days=trading_days
     )
     strategy.orphan_quarantined_at = orphan_quarantined_at
+    strategy.orphan_recovery_suppressed = orphan_recovery_suppressed
     strategy.entry_timing_mode = entry_timing_mode
     strategy.role = role
     strategy.executor_revision = executor_revision
@@ -852,6 +854,7 @@ def _make_db_row(**overrides):
         id=1, daily_loss_limit=5000.0, max_drawdown=2000.0, contract_size=1.0,
         max_positions=None, session_start=None, session_end=None,
         trading_days=None, orphan_quarantined_at=None,
+        orphan_recovery_suppressed=False,
         entry_timing_mode="signal_close", role="bench", executor_revision="stable",
         authorization_revision=0, configuration_fingerprint="",
     )
@@ -866,6 +869,7 @@ def _db_fingerprint(row):
         float(row.contract_size or 1.0), row.max_positions,
         row.session_start or time(9, 30), row.session_end or time(16, 0),
         row.trading_days or "Mon,Tue,Wed,Thu,Fri", row.orphan_quarantined_at is not None,
+        bool(row.orphan_recovery_suppressed),
         row.entry_timing_mode or "signal_close",
         row.role if row.role in ("live", "bench", "test") else "",
         row.executor_revision if row.executor_revision in ("stable", "canary") else "stable",
@@ -876,7 +880,7 @@ def _db_fingerprint(row):
 class TestHotReloadFingerprint:
     def test_current_fixture_matches_current_field_count(self):
         row = _make_db_row(configuration_fingerprint="a", authorization_revision=3)
-        assert len(_db_fingerprint(row)) == 13
+        assert len(_db_fingerprint(row)) == 14
         assert _db_fingerprint(row) == StrategyExecutor._strategy_field_fingerprint(
             _make_strategy(configuration_fingerprint="a", authorization_revision=3)
         )
@@ -919,6 +923,11 @@ class TestHotReloadFingerprint:
             StrategyExecutor._strategy_field_fingerprint(
                 _make_strategy(orphan_quarantined_at=memory_value)
             )
+        )
+
+    def test_detects_orphan_recovery_suppression_changes(self):
+        assert _db_fingerprint(_make_db_row(orphan_recovery_suppressed=True)) != (
+            StrategyExecutor._strategy_field_fingerprint(_make_strategy())
         )
 
 
