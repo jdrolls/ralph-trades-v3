@@ -874,6 +874,9 @@ def test_passed_account_scan_retries_missing_audit_and_rate_limits_delivered_pag
 
     assert attempts == 1
     assert "alert_fires" in session.sql and "pfa.status = 'eval_passed'" in session.sql
+    assert "pfa.status = 'pa_pending'" in session.sql
+    assert "pfa.eval_pass_date >= ((NOW() AT TIME ZONE 'UTC')::date - 1)" in session.sql
+    assert "pfa.status = 'pa_active'" not in session.sql
     assert "ORDER BY af.fired_at DESC, af.id DESC" in session.sql
     assert "latest.delivered AND latest.fired_at >= NOW() - INTERVAL '1 hour'" in session.sql
     assert sent[0][0] == 17 and "NEEDS OPERATOR" in sent[0][1]

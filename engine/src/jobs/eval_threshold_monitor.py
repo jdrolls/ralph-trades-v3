@@ -188,8 +188,10 @@ PENDING_POSTPASS_EXPOSURE_PAGES_QUERY = text(
              AND af.subject_id = pfa.id::text
            ORDER BY af.fired_at DESC, af.id DESC
            LIMIT 1
-      ) latest ON TRUE
+     ) latest ON TRUE
      WHERE pfa.status = 'eval_passed'
+        OR (pfa.status = 'pa_pending'
+            AND pfa.eval_pass_date >= ((NOW() AT TIME ZONE 'UTC')::date - 1))
         OR (latest.fired_at IS NOT NULL AND NOT latest.delivered)
      ORDER BY pfa.id
     """
