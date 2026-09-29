@@ -6038,7 +6038,7 @@ class StrategyExecutor:
             with get_db() as db:
                 row = db.execute(
                     text("""
-                        SELECT quantity, opened_at, avg_entry_price
+                        SELECT quantity, opened_at
                         FROM live_positions
                         WHERE live_strategy_id = :sid AND closed_at IS NULL
                         ORDER BY opened_at DESC LIMIT 1
@@ -6083,7 +6083,7 @@ class StrategyExecutor:
             with get_db() as db:
                 row = db.execute(
                     text("""
-                        SELECT quantity, opened_at
+                        SELECT quantity, opened_at, avg_entry_price
                         FROM live_positions
                         WHERE live_strategy_id = :sid AND closed_at IS NULL
                         ORDER BY opened_at DESC LIMIT 1

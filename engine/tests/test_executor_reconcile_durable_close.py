@@ -411,6 +411,7 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     assert received["not_before"] == opened_at
     assert received["max_lookback_seconds"] is None
     assert received["expected_entry_price"] == 100.0
+    assert "avg_entry_price" in str(db.execute.call_args.args[0])
 
 
 def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
