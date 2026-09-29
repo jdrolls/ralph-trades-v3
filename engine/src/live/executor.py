@@ -12605,6 +12605,53 @@ class StrategyExecutor:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    def _schedule_session_preflight_refusal_page(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Audit/page a pre-send refusal without holding a dispatcher slot."""
+        tasks = getattr(self, "_session_preflight_refusal_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._session_preflight_refusal_tasks = tasks
+        active = getattr(self, "_session_preflight_refusal_keys", None)
+        if active is None:
+            active = set()
+            self._session_preflight_refusal_keys = active
+        key = (strategy.id, instrument)
+        if key in active:
+            return
+        active.add(key)
+
+        async def deliver() -> None:
+            try:
+                delivered = await self._notify_flatten_deadline_missed(
+                    strategy, instrument, reason, alert_class="pre_send_refusal",
+                )
+                if not delivered:
+                    log.critical(
+                        "session_flatten_preflight_refusal_page_not_delivered: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, instrument,
+                    )
+            except Exception as exc:  # noqa: BLE001 — preserve fail-closed outcome and release the dispatcher
+                log.critical(
+                    "session_flatten_preflight_refusal_page_failed: strategy_id=%d account=%s instrument=%s error_type=%s",
+                    strategy.id, strategy.broker_account_name, instrument, type(exc).__name__,
+                )
+            finally:
+                active.discard(key)
+
+        try:
+            task = asyncio.create_task(deliver())
+        except RuntimeError as exc:
+            active.discard(key)
+            log.critical(
+                "session_flatten_preflight_refusal_page_schedule_failed: strategy_id=%d account=%s instrument=%s error_type=%s",
+                strategy.id, strategy.broker_account_name, instrument, type(exc).__name__,
+            )
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
     async def _strict_session_position_preflight(
         self, strategy: LiveStrategy, instrument: str,
     ) -> tuple[Optional[bool], str]:
@@ -12806,11 +12853,10 @@ class StrategyExecutor:
                             strategy.id, strategy.broker_account_name, ct_instrument,
                             preflight_reason,
                         )
-                    await self._notify_flatten_deadline_missed(
+                    self._schedule_session_preflight_refusal_page(
                         strategy, ct_instrument,
                         f"{preflight_reason}; no closeposition was sent and ledger remains open; "
                         "verify native fills before any ledger repair",
-                        alert_class="pre_send_refusal",
                     )
                     return
                 getattr(self, "_session_flatten_cross_close_blocked_dates", {}).pop(strategy.id, None)

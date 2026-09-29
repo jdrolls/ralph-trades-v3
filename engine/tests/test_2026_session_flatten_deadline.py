@@ -249,6 +249,7 @@ async def test_broker_flat_ledger_candidate_never_sends_or_closes_ledger() -> No
     executor, strategy = _executor(clock, broker)
 
     await executor._flatten_session_strategy(strategy)
+    await asyncio.gather(*tuple(executor._session_preflight_refusal_tasks))
 
     assert broker.send_times == []
     assert broker.position_reads == 1
@@ -275,6 +276,7 @@ async def test_broker_preflight_degraded_read_defers_without_sending_or_quaranti
     executor, strategy = _executor(clock, broker)
 
     await executor._flatten_session_strategy(strategy)
+    await asyncio.gather(*tuple(executor._session_preflight_refusal_tasks))
 
     assert broker.send_times == []
     assert strategy.current_position == 1
@@ -322,6 +324,7 @@ async def test_preflight_rejects_old_contract_expiry_before_current_front_month_
     executor, strategy = _executor(clock, broker)
 
     await executor._flatten_session_strategy(strategy)
+    await asyncio.gather(*tuple(executor._session_preflight_refusal_tasks))
 
     assert broker.send_times == []
     assert strategy.current_position == 1
@@ -358,6 +361,7 @@ async def test_preflight_identity_or_quantity_ambiguity_never_sends_or_claims(po
     executor, strategy = _executor(clock, broker)
 
     await executor._flatten_session_strategy(strategy)
+    await asyncio.gather(*tuple(executor._session_preflight_refusal_tasks))
 
     assert broker.send_times == []
     assert strategy.current_position == 1
@@ -389,7 +393,15 @@ async def test_many_broker_flat_seats_do_not_consume_real_close_send_budget() ->
     )
     strategies.append(live)
     executor.strategies = strategies
-    executor._notify_flatten_deadline_missed = AsyncMock()
+    page_started = asyncio.Event()
+    page_release = asyncio.Event()
+
+    async def stalled_page(*_args, **_kwargs):
+        page_started.set()
+        await page_release.wait()
+        return False
+
+    executor._notify_flatten_deadline_missed = stalled_page
     open_ids = []
     send_times = []
 
@@ -422,6 +434,12 @@ async def test_many_broker_flat_seats_do_not_consume_real_close_send_budget() ->
     assert send_times[0] < datetime(2026, 9, 25, 17, 0, tzinfo=ET)
     assert all(strategy.current_position == 1 for strategy in strategies[:-1])
     assert live.current_position == 0
+    # Telegram remains stalled for every stale seat, but detached tracked tasks
+    # cannot occupy the ten dispatcher slots or delay the genuine broker-open send.
+    await asyncio.wait_for(page_started.wait(), timeout=1.0)
+    assert len(executor._session_preflight_refusal_tasks) == 42
+    page_release.set()
+    await asyncio.gather(*tuple(executor._session_preflight_refusal_tasks))
 
 
 @pytest.mark.asyncio
