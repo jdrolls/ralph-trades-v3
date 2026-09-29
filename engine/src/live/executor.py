@@ -11864,24 +11864,37 @@ class StrategyExecutor:
         from src.live._alert_dedup import has_fired_once, record_fired_once
         subject = self._orphan_alert_subject(strategy)
         try:
-            if await has_fired_once("orphan_recovery_exhausted", subject):
-                return
-            delivered = await self._send_telegram(msg)
-            record_fire(
-                "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
-                delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
-            )
-            if delivered:
-                await record_fired_once("orphan_recovery_exhausted", subject)
+            already_sent = await has_fired_once("orphan_recovery_exhausted", subject)
         except Exception as exc:
+            log.critical(
+                "orphan_recovery_page_dedup_read_failed: strategy_id=%d error_type=%s; attempting page",
+                strategy.id, type(exc).__name__,
+            )
+            # This is a critical page-only recovery state. A dedup outage must
+            # not suppress the only operator notification.
+            already_sent = False
+        if already_sent:
+            return
+        try:
+            delivered = await self._send_telegram(msg)
+        except Exception as exc:
+            delivered = False
             log.critical(
                 "orphan_recovery_manual_review_page_failed: strategy_id=%d error_type=%s",
                 strategy.id, type(exc).__name__,
             )
-            record_fire(
-                "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
-                delivery_action=ACTION_IMMEDIATE, delivered=False, message=msg,
-            )
+        record_fire(
+            "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
+        if delivered:
+            try:
+                await record_fired_once("orphan_recovery_exhausted", subject)
+            except Exception as exc:
+                log.critical(
+                    "orphan_recovery_page_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
 
     def _schedule_recovery_suppressed_page(
         self, strategy: LiveStrategy, instrument: str, reason: str,
@@ -18086,7 +18099,7 @@ class StrategyExecutor:
                                     strategy, ct_instrument, fails,
                                 )
                             except Exception as _e:  # noqa: BLE001 — paging must not break the tick
-                                log.warning("post_session_flatten_stuck_page_failed: %s", str(_e))
+                                log.warning("post_session_flatten_stuck_page_failed: error_type=%s", type(_e).__name__)
                         continue
 
                     log.warning(
@@ -18131,7 +18144,7 @@ class StrategyExecutor:
                                     strategy, ct_instrument, fails,
                                 )
                             except Exception as _e:  # noqa: BLE001 — paging must never break the tick
-                                log.warning("post_session_flatten_stuck_page_failed: %s", str(_e))
+                                log.warning("post_session_flatten_stuck_page_failed: error_type=%s", type(_e).__name__)
                         continue
                     # Flatten confirmed — clear the consecutive-failure counter.
                     self._post_session_flatten_failures.pop(strategy.id, None)
