@@ -552,6 +552,10 @@ def test_market_closure_proof_accepts_sell_via_unique_filled_live_order_link():
             expected_strategy_id=365,
         )
     assert out == 99.0
+    # PostgreSQL timestamp-without-time-zone values are interpreted as UTC by
+    # the entry-link proof; both naive created_at and filled_at must pass.
+    assert live_entry.created_at.tzinfo is None
+    assert live_entry.filled_at.tzinfo is None
     entry_event_query = next(
         call for call in db.execute.call_args_list
         if "FROM nt_order_events" in str(call.args[0])
@@ -639,9 +643,10 @@ def test_market_closure_proof_rejects_ambiguous_sell_alias(scenario):
     exit_time = datetime.now(timezone.utc)
     entry_side = "Long" if scenario == "wrong-position-side" else "Short"
     entry_position_id = 999 if scenario == "wrong-position-side" else 21682
-    matched_order_id = 24458 if scenario == "ambiguous-live-orders" else None
+    entry_price = 100.5 if scenario == "entry-price-mismatch" else 100.0
+    matched_order_id = 24458 if scenario in {"ambiguous-live-orders", "entry-price-mismatch"} else None
     entry_fill = SimpleNamespace(
-        price=100.0, quantity=1, nt_time=opened_at, side=entry_side,
+        price=entry_price, quantity=1, nt_time=opened_at, side=entry_side,
         instrument="GC DEC26", order_id="short-entry-1", account="SimCT-Apex3",
         matched_position_id=entry_position_id if matched_order_id is None else None,
         matched_order_id=matched_order_id,
@@ -666,12 +671,14 @@ def test_market_closure_proof_rejects_ambiguous_sell_alias(scenario):
             account="SimCT-Apex3",
         ))
     candidates = []
-    if scenario == "ambiguous-live-orders":
-        for order_id in (24458, 24459):
+    if scenario in {"ambiguous-live-orders", "entry-price-mismatch"}:
+        order_ids = (24458, 24459) if scenario == "ambiguous-live-orders" else (24458,)
+        for order_id in order_ids:
             candidates.append(SimpleNamespace(
                 id=order_id, live_strategy_id=365, effective_account="SimCT-Apex3",
                 contract_symbol="GC DEC26", action="Sell", order_type="Market",
-                status="Filled", quantity=1, filled_quantity=1, avg_fill_price=100.0,
+                status="Filled", quantity=1, filled_quantity=1,
+                avg_fill_price=100.0,
                 created_at=opened_at.replace(tzinfo=None),
                 filled_at=opened_at.replace(tzinfo=None),
             ))
@@ -679,7 +686,7 @@ def test_market_closure_proof_rejects_ambiguous_sell_alias(scenario):
         [exit_fill], [close_event, *entry_events],
         lifetime_rows=[entry_fill, exit_fill], live_order_rows=candidates,
     )
-    expected_price = 100.5 if scenario == "entry-price-mismatch" else 100.0
+    expected_price = entry_price
     with patch("src.live.executor.get_db", return_value=cm):
         out = ex._lookup_broker_exit_fill_price(
             "SimCT-Apex3", "GC", -1, not_before=opened_at,

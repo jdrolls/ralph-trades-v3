@@ -568,6 +568,7 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = SimpleNamespace(
         id=21682, quantity=1, opened_at=opened_at, avg_entry_price=100.0,
+        effective_account="SimCT-test", contract_symbol="MESU26",
     )
     context = MagicMock()
     context.__enter__.return_value = db
@@ -588,6 +589,39 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     assert received["expected_entry_price"] == 100.0
     assert received["expected_strategy_id"] == strategy.id
     assert "avg_entry_price" in str(db.execute.call_args.args[0])
+    assert received["symbol"] == "MES"
+
+
+@pytest.mark.parametrize(
+    "position_account,position_instrument,strategy_account,instrument",
+    [
+        ("", "MESU26", "SimCT-test", "MES.v.0"),
+        ("   ", "MESU26", "SimCT-test", "MES.v.0"),
+        ("SimCT-other", "MESU26", "SimCT-test", "MES.v.0"),
+        ("SimCT-test", "", "SimCT-test", "MES.v.0"),
+        ("SimCT-test", "MNQU26", "SimCT-test", "MES.v.0"),
+    ],
+)
+def test_native_reconcile_requires_position_account_and_contract_identity(
+    monkeypatch, position_account, position_instrument, strategy_account, instrument,
+):
+    from datetime import datetime, timezone
+
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=datetime.now(timezone.utc), avg_entry_price=100.0,
+        effective_account=position_account, contract_symbol=position_instrument,
+    )
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db", lambda: context)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._lookup_broker_exit_fill_price = MagicMock(return_value=101.0)
+    strategy = SimpleNamespace(id=7, current_position=1, broker_account_name=strategy_account)
+
+    assert ex._lookup_native_exit_fill_for_open_position(strategy, instrument) == 0.0
+    ex._lookup_broker_exit_fill_price.assert_not_called()
 
 
 def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):

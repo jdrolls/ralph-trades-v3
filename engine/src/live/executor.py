@@ -6171,11 +6171,12 @@ class StrategyExecutor:
                 return 0.0
             stored_account = str(getattr(row, "effective_account", None) or "").strip()
             stored_instrument = str(getattr(row, "contract_symbol", None) or "").strip()
-            if stored_account and stored_account.casefold() != str(
-                strategy.broker_account_name or ""
-            ).strip().casefold():
+            strategy_account = str(strategy.broker_account_name or "").strip()
+            if not stored_account or not strategy_account:
                 return 0.0
-            if stored_instrument and not instrument_matches(stored_instrument, instrument):
+            if stored_account.casefold() != strategy_account.casefold():
+                return 0.0
+            if not stored_instrument or not instrument_matches(stored_instrument, instrument):
                 return 0.0
             return self._lookup_broker_exit_fill_price(
                 strategy.broker_account_name,
