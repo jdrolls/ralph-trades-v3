@@ -169,7 +169,6 @@ class _ExitHarness:
     def _lookup_native_exit_fill_for_open_position(self, strategy, instrument):
         return self.native_exit_fill_price
 
-
 def _bind(method, harness):
     return method.__get__(harness, type(harness))
 
@@ -333,8 +332,16 @@ class _FlattenHarness:
     async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
         return 100.0
 
+    def _claim_ambiguous_close_intent(self, strategy, instrument):
+        self.close_intent_claimed = True
+        return getattr(self, "claim_close_ok", True)
 
-def _run_flatten_verify(ct, monkeypatch, tmp_path):
+    def _clear_close_intent_if_no_open_ledger(self, strategy):
+        self.close_intent_cleared = True
+        return True
+
+
+def _run_flatten_verify(ct, monkeypatch, tmp_path, *, claim_ok=True):
     monkeypatch.setenv("RALPH_FLATTEN_RETRY_LOG", str(tmp_path / "flatten_retry.log"))
     import src.live._flatten_recovery as fr
     fr._RETRY_LOGGER = None
@@ -367,6 +374,7 @@ def _run_flatten_verify(ct, monkeypatch, tmp_path):
 
     monkeypatch.setattr(ex_mod, "get_db", _fake_get_db)
     harness = _FlattenHarness(ct)
+    harness.claim_close_ok = claim_ok
     strategy = _Strategy(position=2)
     method = _bind(ex_mod.StrategyExecutor._flatten_with_verify, harness)
     return asyncio.run(method(strategy, "MES.v.0", retries=1, sleep_s=0))
@@ -414,6 +422,12 @@ def test_flatten_verify_timeout_sends_once_and_never_books_flat_snapshot(monkeyp
     assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
     assert len(ct.flatten_calls) == 1
     assert ct.calls == [], "unknown timeout outcome cannot be converted to a flat close"
+
+
+def test_flatten_verify_refuses_send_when_intent_claim_is_not_durable(monkeypatch, tmp_path):
+    ct = _ScriptedCT([[_pos()]])
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path, claim_ok=False) is False
+    assert ct.flatten_calls == [], "closeposition must not send before durable intent commits"
 
 
 def test_flatten_verify_ack_with_still_open_snapshot_never_resends(monkeypatch, tmp_path):

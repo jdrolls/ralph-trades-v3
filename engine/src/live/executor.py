@@ -8994,39 +8994,19 @@ class StrategyExecutor:
     async def _flatten_follower_once_with_durable_latch(
         self, strategy: "LiveStrategy", follower: str, instrument: str,
     ) -> str:
-        """Send one follower close and durably suppress retries on unknown outcome."""
-        if (
-            getattr(strategy, "orphan_recovery_suppressed", False)
-            or getattr(strategy, "_session_close_recovery_suppressed", False)
-        ):
-            log.critical(
-                "follower_close_suppressed_durable_unknown: strategy_id=%d follower=%s instrument=%s",
-                strategy.id, follower, instrument,
-            )
-            return "durable_unknown_close_suppressed"
-        if not self._is_cme_exit_send_safe(instrument=instrument):
-            log.critical(
-                "follower_close_suppressed_exit_window: strategy_id=%d follower=%s instrument=%s",
-                strategy.id, follower, instrument,
-            )
-            return "exit_window_suppressed"
-        try:
-            acknowledged = await self.ct_trader.flatten_position(follower, instrument)
-            if acknowledged is not True:
-                raise RuntimeError("closeposition returned no positive acknowledgement")
-            positions = await self.ct_trader.get_positions(follower, raise_on_degraded=True)
-            root = instrument.replace(".v.0", "")
-            still_open = any(instrument_matches(p.instrument, root) for p in positions)
-            if still_open:
-                raise RuntimeError("strict follower snapshot still shows position open")
-            return "ct_closeposition_verified_flat"
-        except Exception as exc:
-            log.critical(
-                "follower_close_outcome_unknown_latched: strategy_id=%d follower=%s instrument=%s error=%s",
-                strategy.id, follower, instrument, exc,
-            )
-            self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
-            return f"ct_closeposition_unknown:{type(exc).__name__}"
+        """Fail closed when a follower-scoped durable native-fill proof is absent.
+
+        The master strategy's close-intent bit is not a valid per-follower key:
+        one follower's unknown result must not silently suppress another's
+        independent remediation. CrossTrade also exposes no native order ID that
+        currently binds a follower close to its NT Filled event. Page each
+        account/instrument mismatch for manual handling until that proof exists.
+        """
+        log.critical(
+            "follower_close_deferred_native_proof_unavailable: strategy_id=%d follower=%s instrument=%s",
+            strategy.id, follower, instrument,
+        )
+        return "follower_close_deferred_native_proof_unavailable"
 
     async def _settle_reconfirm_and_flatten_follower(
         self,
@@ -11833,6 +11813,93 @@ class StrategyExecutor:
                 log.exception("session_flatten_deadline_monitor_error: error=%s", exc)
             await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
 
+    def _claim_ambiguous_close_intent(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> bool:
+        """Commit a no-recovery latch before any account-wide closeposition send."""
+        from sqlalchemy import text
+
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "orphan_quarantined_at", None) is not None
+        ):
+            log.critical(
+                "close_intent_already_claimed_no_resend: strategy_id=%d instrument=%s",
+                strategy.id, instrument,
+            )
+            return False
+        # Fail closed in this process even when the DB claim itself fails.
+        strategy.orphan_recovery_suppressed = True
+        strategy._session_close_recovery_suppressed = True
+        now = datetime.utcnow()
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                            orphan_recovery_suppressed = TRUE,
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND orphan_quarantined_at IS NULL
+                          AND orphan_recovery_suppressed = FALSE
+                          AND current_position = :expected_position
+                    """),
+                    {"id": strategy.id, "ts": now,
+                     "expected_position": int(strategy.current_position)},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                log.critical(
+                    "close_intent_claim_not_confirmed: strategy_id=%d instrument=%s",
+                    strategy.id, instrument,
+                )
+                return False
+        except Exception as exc:
+            log.critical(
+                "close_intent_claim_failed: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, exc,
+            )
+            return False
+        strategy.orphan_quarantined_at = strategy.orphan_quarantined_at or now
+        return True
+
+    def _clear_close_intent_if_no_open_ledger(self, strategy: LiveStrategy) -> bool:
+        """Clear a claimed close only after native proof and with no open ledger row."""
+        from sqlalchemy import text
+
+        try:
+            with get_db_bounded() as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies ls
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
+                        WHERE ls.id = :id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM live_positions lp
+                              WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL
+                          )
+                    """),
+                    {"id": strategy.id},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                return False
+        except Exception as exc:
+            log.critical(
+                "close_intent_clear_failed: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return False
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        return True
+
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
         *, require_exit_evidence: bool = False,
@@ -11867,6 +11934,12 @@ class StrategyExecutor:
                 await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
                     "exit window closed or within halt buffer; no additional cancel attempted; verify broker order state independently",
+                )
+                return False
+            if not self._claim_ambiguous_close_intent(strategy, ct_instrument):
+                log.critical(
+                    "flatten_send_blocked_intent_not_durable: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
                 )
                 return False
             t0 = _time_mod.monotonic()
@@ -11982,6 +12055,8 @@ class StrategyExecutor:
                         )
                         raise RuntimeError(verify_error)
                     strategy._session_close_verified_exit_price = verified_exit_price
+                    if not strategy.current_position:
+                        self._clear_close_intent_if_no_open_ledger(strategy)
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,
@@ -12411,7 +12486,7 @@ class StrategyExecutor:
             snapshot_id, cash_value, _received_at = snapshot
             if cash_value < target_balance:
                 with get_db() as db:
-                    result = db.execute(
+                    db.execute(
                         text(
                             """
                             UPDATE eval_auto_transitions
@@ -12979,7 +13054,7 @@ class StrategyExecutor:
             strategy.orphan_quarantined_at = now
             try:
                 with get_db() as db:
-                    db.execute(
+                    result = db.execute(
                         text("""
                             UPDATE live_strategies
                             SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
@@ -17877,7 +17952,13 @@ class StrategyExecutor:
                         UPDATE live_strategies
                         SET current_position = 0, daily_pnl = :dpnl,
                             total_pnl = :tpnl, last_signal_time = :lst,
-                            last_trade_date = :ltd, updated_at = NOW()
+                            last_trade_date = :ltd,
+                            orphan_quarantined_at = CASE
+                                WHEN orphan_recovery_suppressed THEN NULL
+                                ELSE orphan_quarantined_at
+                            END,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
                         WHERE id = :id
                           AND current_position = :old_pos
                           AND daily_pnl = :old_dpnl
@@ -18030,6 +18111,11 @@ class StrategyExecutor:
         strategy.daily_pnl = next_daily_pnl
         strategy.total_pnl = next_total_pnl
         strategy.current_position = 0
+        if getattr(strategy, "orphan_recovery_suppressed", False):
+            strategy.orphan_quarantined_at = None
+            strategy.orphan_recovery_suppressed = False
+            if hasattr(strategy, "_session_close_recovery_suppressed"):
+                delattr(strategy, "_session_close_recovery_suppressed")
         strategy.last_trade_date = close_trade_date
         log.info(
             "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",

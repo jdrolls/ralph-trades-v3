@@ -1159,6 +1159,31 @@ def test_startup_hydration_skips_durably_suppressed_recovery():
     assert spawned == []
 
 
+def test_close_intent_claim_requires_committed_row_before_send(monkeypatch):
+    from src.live import executor as ex_mod
+    from types import SimpleNamespace
+
+    class _Result:
+        rowcount = 0
+
+    db = MagicMock()
+    db.execute.return_value = _Result()
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: context)
+
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    strategy = SimpleNamespace(
+        id=92, current_position=0,
+        orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+    )
+    assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
+    assert strategy.orphan_recovery_suppressed is True
+    assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
+    db.execute.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # #831: global cancelallorders must not strip the fleet's protective stops
 # ---------------------------------------------------------------------------

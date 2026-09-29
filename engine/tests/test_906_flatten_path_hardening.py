@@ -179,6 +179,18 @@ class _PendingHarness:
             strategy.orphan_recovery_suppressed = True
         self.quarantines.append((strategy.id, ct_instrument, suppress_recovery))
 
+    def _claim_ambiguous_close_intent(self, strategy, instrument):
+        if strategy.orphan_recovery_suppressed or strategy.orphan_quarantined_at is not None:
+            return False
+        strategy.orphan_recovery_suppressed = True
+        strategy.orphan_quarantined_at = datetime.utcnow()
+        return True
+
+    def _clear_close_intent_if_no_open_ledger(self, strategy):
+        strategy.orphan_recovery_suppressed = False
+        strategy.orphan_quarantined_at = None
+        return True
+
 
 def _run_check(harness, monkeypatch):
     async def _no_sleep(_s):

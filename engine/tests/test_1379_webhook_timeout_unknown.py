@@ -228,8 +228,8 @@ async def test_copy_aware_reconcile_flattens_only_naked_follower(monkeypatch):
     monkeypatch.setattr(executor_module.asyncio, "sleep", AsyncMock())
 
     await executor._reconcile_followers_after_master_flatten(strategy, "NQ SEP26", "test")
-    executor.ct_trader.flatten_position.assert_awaited_once_with("APEX2573690000058", "NQ SEP26")
-    assert executor._record_rejection_event.call_args.kwargs["action_taken"] == "ct_closeposition_verified_flat"
+    executor.ct_trader.flatten_position.assert_not_awaited()
+    assert executor._record_rejection_event.call_args.kwargs["action_taken"] == "follower_close_deferred_native_proof_unavailable"
 
     executor.ct_trader.flatten_position.reset_mock()
     executor._record_rejection_event.reset_mock()
@@ -249,36 +249,23 @@ async def test_copy_aware_reconcile_flattens_only_naked_follower(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_follower_unknown_close_durably_suppresses_retry():
+async def test_follower_close_defers_without_account_scoped_fill_proof():
     executor = _follower_executor()
     executor._is_cme_market_open = lambda **kwargs: True
     strategy = SimpleNamespace(
         id=1379, broker_account_name="SimCT-Apex-1",
         orphan_quarantined_at=None, orphan_recovery_suppressed=False,
     )
-    executor._quarantine_orphan.side_effect = lambda s, _instrument, **_kwargs: setattr(
-        s, "orphan_recovery_suppressed", True,
-    )
     executor.ct_trader = SimpleNamespace(
         flatten_position=AsyncMock(return_value=False),
         get_positions=AsyncMock(return_value=[]),
     )
 
-    first = await executor._flatten_follower_once_with_durable_latch(
+    action = await executor._flatten_follower_once_with_durable_latch(
         strategy, "APEX2573690000058", "NQ SEP26",
     )
-    second = await executor._flatten_follower_once_with_durable_latch(
-        strategy, "APEX2573690000058", "NQ SEP26",
-    )
-
-    assert first.startswith("ct_closeposition_unknown:")
-    assert second == "durable_unknown_close_suppressed"
-    executor.ct_trader.flatten_position.assert_awaited_once_with(
-        "APEX2573690000058", "NQ SEP26",
-    )
-    executor._quarantine_orphan.assert_called_once_with(
-        strategy, "NQ SEP26", suppress_recovery=True,
-    )
+    assert action == "follower_close_deferred_native_proof_unavailable"
+    executor.ct_trader.flatten_position.assert_not_awaited()
 
 
 @pytest.mark.asyncio

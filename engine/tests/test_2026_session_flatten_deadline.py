@@ -111,6 +111,8 @@ def _executor(clock: FakeClock, broker: StrictBroker) -> tuple[StrategyExecutor,
         broker_account_name="SimRalph-4",
         live_instrument_id="NQ.v.0",
         instrument_id="NQ.v.0",
+        orphan_quarantined_at=None,
+        orphan_recovery_suppressed=False,
     )
     executor = StrategyExecutor.__new__(StrategyExecutor)
     executor.running = True
@@ -129,9 +131,19 @@ def _executor(clock: FakeClock, broker: StrictBroker) -> tuple[StrategyExecutor,
 
     def close_position(strategy: SimpleNamespace, *_args: object) -> bool:
         strategy.current_position = 0
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
         return True
 
     executor._close_position = MagicMock(side_effect=close_position)
+    def claim_close_intent(strategy, _instrument):
+        if strategy.orphan_recovery_suppressed:
+            return False
+        strategy.orphan_quarantined_at = clock.now
+        strategy.orphan_recovery_suppressed = True
+        return True
+    executor._claim_ambiguous_close_intent = claim_close_intent
+    executor._clear_close_intent_if_no_open_ledger = lambda _strategy: True
     executor.md_feed = MagicMock()
     bars = MagicMock()
     bars.empty = True
@@ -613,6 +625,8 @@ async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> 
     executor._is_cme_market_open = lambda **_kwargs: True
     executor._is_cme_exit_send_safe = lambda **_kwargs: True
     executor._notify_flatten_deadline_missed = AsyncMock()
+    executor._claim_ambiguous_close_intent = lambda *_args: True
+    executor._clear_close_intent_if_no_open_ledger = lambda *_args: True
 
     async def no_sleep(_seconds: float) -> None:
         return None
