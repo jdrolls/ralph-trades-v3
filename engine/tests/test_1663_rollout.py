@@ -18,6 +18,7 @@ def test_scoped_activation_enforces_halt_and_preserves_other_sources(monkeypatch
     executor._copy_episode_tracker = CopyEpisodeTracker()
     executor._copy_episode_halts_hydrated = True
     executor._copy_episode_halt_load_failed = False
+    executor._copy_entry_reject_recovery_enabled = False
     key = CopyRouteKey("SimCT-Bulenox-1", "BX-M103090070163", "MYM.v.0")
     executor._copy_episode_tracker.restore_halts({key})
     strategy = SimpleNamespace(
