@@ -693,6 +693,24 @@ def test_early_close_moves_flatten_deadline_and_reconcile_guard_forward(monkeypa
     )
 
 
+def test_product_calendar_failure_does_not_stall_reconcile_far_from_close(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 28, 12, 0, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+
+    def calendar_failure(*_args, **_kwargs):
+        raise RuntimeError("calendar unavailable")
+
+    monkeypatch.setattr(executor, "_session_product_early_close", calendar_failure)
+
+    # The mapped-product calendar is unavailable, but the known configured
+    # close is hours away; do not globally starve reconciliation.
+    assert executor._reconcile_deferred_for_session_flatten() is False
+
+    # The configured close remains an authoritative fallback guard.
+    clock.now = datetime(2026, 9, 28, 16, 59, tzinfo=ET)
+    assert executor._reconcile_deferred_for_session_flatten() is True
+
+
 def test_regular_flatten_deadline_is_unchanged_without_product_early_close(monkeypatch) -> None:
     from src.utils import trading_calendar
 

@@ -11385,11 +11385,16 @@ class StrategyExecutor:
                 continue
             try:
                 early_close = self._session_product_early_close(strategy, now)
-            except Exception:
-                # An unavailable mapped-product schedule means the session
-                # deadline is unknown. Defer potentially slow reconciliation
-                # and let the independent monitor page rather than miss it.
-                return True
+            except Exception as exc:
+                # A broken product calendar must not stall fleet-wide
+                # reconciliation hours before the configured session end.
+                # The configured close remains a known fallback deadline; the
+                # independent monitor handles product-calendar failure.
+                log.warning(
+                    "session_reconcile_product_calendar_unavailable: strategy_id=%d error=%s",
+                    strategy.id, exc,
+                )
+                early_close = None
             if early_close is not None:
                 minutes_to_product_close = (
                     early_close.astimezone(now.tzinfo) - now
