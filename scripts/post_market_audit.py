@@ -1022,7 +1022,7 @@ def generate_signals_for_strategy(
 
 
 def load_live_data(db, target_date):
-    """Load enabled or same-day operator-disabled strategies and their activity.
+    """Load enabled seats plus seats with same-day stop or trading evidence.
 
     All time filters use America/Denver (MT) civil-day windows via
     `AT TIME ZONE 'America/Denver'`. Dora postgres runs in UTC, so a naive
@@ -1066,6 +1066,42 @@ def load_live_data(db, target_date):
                SELECT 1 FROM live_strategy_operator_events oe
                WHERE oe.live_strategy_id = ls.id AND oe.action = 'disable'
                  AND oe.created_at >= :start AND oe.created_at < :end_dt
+           )
+           OR EXISTS (
+               SELECT 1 FROM eval_auto_transitions eat
+               WHERE eat.source = 'executor_protective_take'
+                 AND (eat.sim_account_id = ls.sim_account_id
+                      OR (eat.sim_account_id IS NULL AND eat.trigger_strategy_id = ls.id))
+                 AND eat.triggered_at < :end_dt
+                 AND ls.created_at AT TIME ZONE 'UTC' < :end_dt
+                 AND ls.created_at AT TIME ZONE 'UTC' <= COALESCE(
+                     CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                          THEN eat.passed_at
+                          WHEN eat.state IN ('released_below_target', 'flatten_failed')
+                          THEN eat.completed_at ELSE NULL END,
+                     :end_dt)
+                 AND (eat.state NOT IN ('passed', 'released_below_target',
+                                        'reconciled_below_target', 'flatten_failed')
+                      OR COALESCE(
+                          CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                               THEN eat.passed_at
+                               ELSE eat.completed_at END, :end_dt) >= :start)
+           )
+           OR EXISTS (
+               SELECT 1 FROM live_positions lp
+               WHERE lp.live_strategy_id = ls.id
+                 AND lp.opened_at >= :start AND lp.opened_at < :end_dt
+           )
+           OR EXISTS (
+               SELECT 1 FROM eval_auto_transitions graduation
+               WHERE ls.id = ANY(graduation.disabled_strategy_ids)
+                 AND graduation.passed_at >= :start
+                 AND graduation.passed_at < :end_dt
+           )
+           OR EXISTS (
+               SELECT 1 FROM live_orders lo
+               WHERE lo.live_strategy_id = ls.id
+                 AND lo.created_at >= :start AND lo.created_at < :end_dt
            )
         ORDER BY ls.id
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
@@ -1220,8 +1256,12 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
           AND ls.created_at AT TIME ZONE 'UTC' < :end_dt
           AND (eat.state NOT IN ('released_below_target',
                                  'reconciled_below_target', 'flatten_failed', 'passed')
-               OR COALESCE(eat.passed_at, eat.completed_at) IS NULL
-               OR COALESCE(eat.passed_at, eat.completed_at) > :start)
+               OR CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                       THEN eat.passed_at
+                       ELSE eat.completed_at END IS NULL
+               OR CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                       THEN eat.passed_at
+                       ELSE eat.completed_at END > :start)
         ORDER BY ls.id, eat.triggered_at, eat.id
     """), {"start": start, "end_dt": end}).fetchall()
     durable = defaultdict(list)
@@ -1256,11 +1296,59 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
         log_info.setdefault("lifecycle_stop_strategy_ids", set()).add(sid)
 
 
+def hydrate_graduation_disable_evidence(db, target_date, log_info):
+    """Bound each monitor-disabled seat, without stopping later seats on its master."""
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    rows = db.execute(text("""
+        SELECT disabled.live_strategy_id, eat.passed_at, eat.state,
+               eat.completed_at,
+               (SELECT min(oe.created_at)
+                FROM live_strategy_operator_events oe
+                WHERE oe.live_strategy_id = disabled.live_strategy_id
+                  AND oe.action IN ('activate_normal', 'activate_override', 'activate_direct')
+                  AND oe.created_at > eat.passed_at) AS reactivated_at
+        FROM eval_auto_transitions eat
+        CROSS JOIN LATERAL unnest(eat.disabled_strategy_ids)
+            AS disabled(live_strategy_id)
+        WHERE eat.passed_at < :end_dt
+          AND (eat.state <> 'reconciled_below_target'
+               OR eat.completed_at IS NULL OR eat.completed_at > :start)
+        ORDER BY disabled.live_strategy_id, eat.passed_at, eat.id
+    """), {"start": start, "end_dt": end}).fetchall()
+    spans = defaultdict(list)
+    day_start, day_end = _ts_naive(start), _ts_naive(end)
+    for sid_raw, passed_at, state, completed_at, reactivated_at in rows:
+        sid = int(sid_raw)
+        opened = _ts_naive(passed_at)
+        closes = []
+        if state == "reconciled_below_target":
+            if completed_at is None:
+                raise ValueError(f"reconciled graduation for strategy {sid} lacks completion time")
+            closes.append(_ts_naive(completed_at))
+        if reactivated_at is not None:
+            closes.append(_ts_naive(reactivated_at))
+        closed = min(closes) if closes else None
+        if closed is not None and closed < opened:
+            raise ValueError(f"graduation for strategy {sid} closes before pass")
+        if closed is not None and closed <= day_start:
+            continue
+        spans[sid].append((
+            None if opened < day_start else opened,
+            closed if closed is not None and closed < day_end else None,
+        ))
+    log_info["graduation_disable_windows_by_strategy"] = dict(spans)
+    log_info.setdefault("lifecycle_stop_strategy_ids", set()).update(spans)
+
+
 def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
     """Read independent ledgers in independent PostgreSQL transactions."""
     for hydrator, name in (
         (hydrate_operator_disable_evidence, "operator_disable"),
         (hydrate_eval_lifecycle_evidence, "eval_lifecycle"),
+        (hydrate_graduation_disable_evidence, "graduation_disable"),
     ):
         db = session_factory()
         try:
@@ -1268,6 +1356,8 @@ def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
         except Exception as exc:
             if name == "eval_lifecycle":
                 log_info["lifecycle_stop_windows_by_strategy"] = {}
+            elif name == "graduation_disable":
+                log_info["graduation_disable_windows_by_strategy"] = {}
             print(
                 f"{name}_evidence_unavailable: {exc} — "
                 "leaving missing submissions Category I fail-loud",
@@ -2093,6 +2183,12 @@ def _permissible_gate_windows(log_info, strategy_id):
             _risk_gate_cutoff_for_reason(log_info, strategy_id, "lifecycle_stop"),
             None,
         ))
+    windows.extend(
+        ("graduation_or_payout_lifecycle_stop", start, end)
+        for start, end in (
+            log_info.get("graduation_disable_windows_by_strategy") or {}
+        ).get(strategy_id, [])
+    )
     # DLL can recover intraday. A later durable lifecycle/operator stop must
     # not turn an earlier one-shot DLL marker into an open-ended explanation.
     if not windows and strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
@@ -2974,8 +3070,11 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
             broker_rejection_count=len(rejections),
         )
     lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
-    lifecycle_still_active = lifecycle_windows is None or any(
-        end is None for _, end in lifecycle_windows.get(strategy_id, [])
+    graduation_windows = log_info.get("graduation_disable_windows_by_strategy")
+    lifecycle_still_active = (
+        lifecycle_windows is None
+        or any(end is None for _, end in lifecycle_windows.get(strategy_id, []))
+        or any(end is None for _, end in (graduation_windows or {}).get(strategy_id, []))
     )
     if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()) and lifecycle_still_active:
         return _apply_historical_policy_veto_context(

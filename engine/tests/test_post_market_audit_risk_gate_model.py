@@ -604,10 +604,81 @@ def test_passed_eval_does_not_suppress_later_authorized_assignment():
     assert 6 not in graduation_day["lifecycle_stop_windows_by_strategy"]
 
 
+@pytest.mark.parametrize("prior_day", [False, True])
+def test_reconciled_eval_hold_ends_when_disabled_seats_resume(prior_day):
+    day_before = datetime(2026, 6, 21, 23)
+    triggered = day_before if prior_day else _dt("14:00")
+    passed = day_before if prior_day else _dt("15:00")
+
+    class DB:
+        def execute(self, query, params):
+            assert "eat.state IN ('passed', 'reconciled_below_target')" in str(query)
+            return self
+
+        def fetchall(self):
+            return [(5, datetime(2026, 6, 21, 10), triggered,
+                     "reconciled_below_target", _dt("16:00"), passed)]
+
+    log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    if prior_day:
+        assert 5 not in log["lifecycle_stop_windows_by_strategy"]
+    else:
+        assert log["lifecycle_stop_windows_by_strategy"][5] == [
+            (_dt("14:00"), _dt("15:00"))
+        ]
+
+    class GraduationDB:
+        def execute(self, query, params):
+            assert "unnest(eat.disabled_strategy_ids)" in str(query)
+            return self
+
+        def fetchall(self):
+            return [(5, passed, "reconciled_below_target", _dt("16:00"), None)]
+
+    M.hydrate_graduation_disable_evidence(GraduationDB(), date(2026, 6, 22), log)
+    assert log["graduation_disable_windows_by_strategy"][5] == [
+        (None if prior_day else _dt("15:00"), _dt("16:00"))
+    ]
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("15:30"), _e("16:30")], 5, log)
+    assert filtered == [_e("16:30")]
+
+
+def test_graduated_seat_stop_is_bounded_by_reconcile_or_authorized_reactivation():
+    class DB:
+        def execute(self, query, params):
+            sql = str(query)
+            assert "unnest(eat.disabled_strategy_ids)" in sql
+            assert "live_strategy_operator_events" in sql
+            return self
+
+        def fetchall(self):
+            return [
+                (5, _dt("15:00"), "passed", None, None),
+                (6, _dt("15:00"), "reconciled_below_target", _dt("16:00"), None),
+                (7, _dt("15:00"), "passed", None, _dt("16:00")),
+            ]
+
+    log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_graduation_disable_evidence(DB(), date(2026, 6, 22), log)
+    assert log["graduation_disable_windows_by_strategy"] == {
+        5: [(_dt("15:00"), None)],
+        6: [(_dt("15:00"), _dt("16:00"))],
+        7: [(_dt("15:00"), _dt("16:00"))],
+    }
+    assert 9 not in log["graduation_disable_windows_by_strategy"]
+    for sid in (6, 7):
+        filtered, _ = M.apply_risk_gate_to_bt_entries([_e("15:30"), _e("16:30")], sid, log)
+        assert filtered == [_e("16:30")]
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("15:30"), _e("16:30")], 5, log)
+    assert filtered == []
+
+
 def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
     class Session:
-        def __init__(self, fail):
+        def __init__(self, fail, graduation=False):
             self.fail = fail
+            self.graduation = graduation
             self.closed = False
 
         def execute(self, query, params):
@@ -615,16 +686,20 @@ def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
                 assert "FROM live_strategy_operator_events" in str(query)
                 raise RuntimeError("statement timeout; transaction is aborted")
             assert "FROM eval_auto_transitions" in str(query)
+            if self.graduation:
+                assert "unnest(eat.disabled_strategy_ids)" in str(query)
             return self
 
         def fetchall(self):
+            if self.graduation:
+                return []
             return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
                      "released_below_target", _dt("14:05"), None)]
 
         def close(self):
             self.closed = True
 
-    sessions = [Session(True), Session(False)]
+    sessions = [Session(True), Session(False), Session(False, graduation=True)]
     pending = sessions.copy()
     log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
     M.hydrate_permissible_stop_evidence(
