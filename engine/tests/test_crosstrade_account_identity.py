@@ -69,3 +69,31 @@ def test_direct_flatten_senders_do_not_emit_closeposition_inside_send_safety_buf
     assert "preserve OCO" in result["error"]
     assert "flatten_suppressed_exit_send_cutoff_preserving_oco" in caplog.text
     client.send_webhook.assert_not_awaited()
+
+
+def test_shared_flatten_senders_refuse_grain_maintenance_gap(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.live.session import cme_exit_send_safe as real_send_safe
+
+    client = type("Client", (), {"send_webhook": AsyncMock(return_value={"ok": True})})()
+    trader = CrossTradeTrader(client)
+    grain_halt = datetime(2026, 7, 15, 18, 30, tzinfo=ZoneInfo("America/New_York"))
+    # Keep the actual product policy under test while pinning the trader's wall
+    # clock input to the grain's 14:20–20:00 ET closed segment.
+    monkeypatch.setattr(
+        "src.live.session.cme_exit_send_safe",
+        lambda _instrument, _now: real_send_safe("ZS SEP26", grain_halt),
+    )
+
+    assert asyncio.run(trader.flatten_position("SimRalph-4", "ZS.v.0")) is False
+    assert trader._last_flatten_refused_before_send is True
+
+    trader.get_positions = AsyncMock(return_value=[
+        PositionInfo("SimRalph-4", "ZS SEP26", 1, 1200.0, 0.0)
+    ])
+    account_result = asyncio.run(trader.flatten_account("SimRalph-4"))
+    assert account_result["ok"] is False
+    assert account_result["failed"] == 1
+    assert "preserve OCO" in account_result["error"]
+    client.send_webhook.assert_not_awaited()

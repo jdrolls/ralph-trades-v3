@@ -127,6 +127,58 @@ def test_exit_send_cutoff_uses_a_known_product_early_close(monkeypatch):
     assert cme_exit_send_safe("NQ SEP26", _et(2026, 7, 15, 12, 59, 40)) is False
 
 
+def test_grain_exit_guards_reject_closed_segments_and_allow_the_20_et_reopen():
+    """Every exit wrapper follows ZS hours, not the broader index-futures envelope."""
+    day = (2026, 7, 15)  # ordinary Wednesday
+    assert cme_exit_market_open(_et(*day, 14, 19, 39), "ZS SEP26") is True
+    assert cme_exit_send_safe("ZS SEP26", _et(*day, 14, 19, 39)) is True
+    assert cme_exit_send_safe("ZS SEP26", _et(*day, 14, 19, 40)) is False
+
+    for hour, minute in ((14, 20), (18, 0), (19, 59)):
+        instant = _et(*day, hour, minute)
+        assert cme_exit_market_open(instant, "ZS SEP26") is False
+        assert instrument_market_open("ZS SEP26", instant) is False
+        assert cme_exit_send_safe("ZS SEP26", instant) is False
+
+    reopen = _et(*day, 20, 0)
+    assert cme_exit_market_open(reopen, "ZS SEP26") is True
+    assert instrument_market_open("ZS SEP26", reopen) is True
+    assert cme_exit_send_safe("ZS SEP26", reopen) is True
+
+
+def test_grain_exit_guards_apply_product_early_close_and_its_send_buffer(monkeypatch):
+    """An authoritative grain early close is the segment deadline, including buffer."""
+    from src.utils import trading_calendar
+
+    early_close_et = _et(2026, 7, 15, 13, 0)
+    monkeypatch.setattr(
+        trading_calendar,
+        "get_early_close",
+        lambda d, root, **_kwargs: early_close_et.astimezone(timezone.utc)
+        if d == early_close_et.date() and root == "ZS" else None,
+    )
+    assert cme_exit_market_open(_et(2026, 7, 15, 12, 59, 39), "ZS SEP26") is True
+    assert cme_exit_send_safe("ZS SEP26", _et(2026, 7, 15, 12, 59, 39)) is True
+    assert cme_exit_send_safe("ZS SEP26", _et(2026, 7, 15, 12, 59, 40)) is False
+    for instant in (_et(2026, 7, 15, 13, 0), _et(2026, 7, 15, 18, 0)):
+        assert cme_exit_market_open(instant, "ZS SEP26") is False
+        assert cme_exit_send_safe("ZS SEP26", instant) is False
+    assert cme_exit_market_open(_et(2026, 7, 15, 20, 0), "ZS SEP26") is False
+    assert cme_exit_send_safe("ZS SEP26", _et(2026, 7, 15, 20, 0)) is False
+    # Once the next regular trading date arrives, its evening reopen is proven
+    # independently of the prior date's early close.
+    assert cme_exit_send_safe("ZS SEP26", _et(2026, 7, 16, 20, 0)) is True
+
+
+def test_grain_evening_reopen_respects_next_day_full_closure():
+    # Thursday's 20:00 grain session would run into Good Friday, a full CME
+    # closure. The generic weekly grain hours are not proof of that reopen.
+    thursday_before_good_friday = _et(2028, 4, 13, 20, 0)
+    assert cme_exit_market_open(thursday_before_good_friday, "ZS MAY28") is False
+    assert instrument_market_open("ZS MAY28", thursday_before_good_friday) is False
+    assert cme_exit_send_safe("ZS MAY28", thursday_before_good_friday) is False
+
+
 def test_exit_market_rejects_nq_after_authoritative_black_friday_early_close(monkeypatch):
     """All closeposition guards share this product-specific early-close gate."""
     from src.utils import trading_calendar

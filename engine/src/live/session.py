@@ -71,8 +71,34 @@ def is_grain_instrument(instrument: Optional[str]) -> bool:
     return root in CBOT_GRAIN_ROOTS
 
 
+def grain_exit_segment_close(instrument: Optional[str], dt: datetime) -> Optional[datetime]:
+    """Return the currently open grain exit segment, including product early closes."""
+    et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
+    close = grain_session_close(instrument, et)
+    if close is None:
+        return None
+
+    close_et = close.astimezone(ET)
+    # Product early closes shorten the day segment only. The overnight segment
+    # still ends at 08:45 ET, and an evening reopen belongs to the next session.
+    if close_et.date() != et.date() or close_et.time() != time(14, 20):
+        return close
+
+    from src.utils.trading_calendar import get_early_close
+
+    root = (instrument or "").split(".")[0].split(" ")[0].upper()
+    early_close = get_early_close(et.date(), root, fail_closed=True)
+    if early_close is None:
+        return close
+    early_et = early_close.astimezone(ET)
+    if early_et.date() == et.date() and early_et < close_et:
+        # A day segment past its authoritative early close is no longer open.
+        return None if et >= early_et else early_et
+    return close
+
+
 def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Optional[bool]:
-    """Return whether a non-grain CME product is tradable for an exit.
+    """Return whether this product is currently tradable for an exit.
 
     This intentionally differs from :func:`cme_globex_open`, which is the
     conservative entry/feed-health gate and suppresses its 16:55–18:05 ET
@@ -89,6 +115,31 @@ def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Op
     calendar data fails closed.
     """
     from src.utils.trading_calendar import get_early_close, is_trading_day
+
+    try:
+        if is_grain_instrument(instrument):
+            wall = et.time()
+            evening_reopen = wall >= time(20, 0)
+            session_date = et.date() + timedelta(days=1) if evening_reopen else et.date()
+            if not is_trading_day(session_date):
+                return False
+            if evening_reopen:
+                # A product-specific early close does not prove an evening
+                # reopen. Preserve OCO legs until a later regular session has
+                # established a safe segment; don't infer today's evening
+                # session from the ordinary weekly hours alone.
+                root = (instrument or "").split(".")[0].split(" ")[0].upper()
+                if get_early_close(et.date(), root, fail_closed=True) is not None:
+                    return False
+            # None means a known closed segment; calendar exceptions remain
+            # unknown so session-close callers may retry without sending.
+            return grain_exit_segment_close(instrument, et) is not None
+    except Exception as exc:  # noqa: BLE001 — uncertainty must never authorize a send
+        log.error(
+            "cme_exit_market_calendar_unavailable: instrument=%s time=%s error=%s",
+            instrument, et.isoformat(), exc,
+        )
+        return None
 
     wd = et.weekday()  # Mon=0 .. Sat=5 .. Sun=6
     wall = et.time()
@@ -150,8 +201,6 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
 def instrument_market_open(instrument: Optional[str], dt: datetime) -> bool:
     """Product hours for safety exits; independent of entry/feed suppression."""
     et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
-    if is_grain_instrument(instrument):
-        return grain_session_close(instrument, et) is not None
     return cme_exit_market_open(et, instrument)
 
 
@@ -166,7 +215,7 @@ def cme_exit_segment_close(instrument: Optional[str], dt: datetime) -> Optional[
     """
     et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
     if is_grain_instrument(instrument):
-        return grain_session_close(instrument, et)
+        return grain_exit_segment_close(instrument, et)
 
     wall = et.time()
     weekday = et.weekday()
@@ -208,6 +257,8 @@ def cme_exit_send_status(instrument: Optional[str], dt: datetime) -> Optional[bo
         if not market_status:
             return False
         close = cme_exit_segment_close(instrument, et)
+        if is_grain_instrument(instrument) and close is None:
+            return False
         return close is None or et < close - CME_EXIT_SEND_BUFFER
     except Exception as exc:  # noqa: BLE001 — fail closed before canceling OCO legs
         log.error(
