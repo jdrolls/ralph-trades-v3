@@ -7465,10 +7465,10 @@ class StrategyExecutor:
         )
         msg = (
             "\U0001f6a8 <b>Ralph SL Rejected → Emergency Flatten</b>\n\n"
-            f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Instrument: {instrument}\n"
-            f"Account: {strategy.broker_account_name}\n"
-            f"NT error: {error_msg}\n"
+            f"Strategy: {html.escape(str(strategy_name))} (id={strategy.id})\n"
+            f"Instrument: {html.escape(str(instrument))}\n"
+            f"Account: {html.escape(str(strategy.broker_account_name))}\n"
+            f"NT error: {html.escape(str(error_msg))}\n"
             f"Emergency flatten: <b>{status_label}</b>\n\n"
             + (
                 "No closeposition was sent by this attempt. "
@@ -8332,10 +8332,10 @@ class StrategyExecutor:
         )
         msg = (
             f"\U0001f6a8 <b>Ralph {headline}</b>\n\n"
-            f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Instrument: {instrument}\n"
-            f"Account: {strategy.broker_account_name}\n"
-            f"Detail: {reason}\n"
+            f"Strategy: {html.escape(str(strategy_name))} (id={strategy.id})\n"
+            f"Instrument: {html.escape(str(instrument))}\n"
+            f"Account: {html.escape(str(strategy.broker_account_name))}\n"
+            f"Detail: {html.escape(str(reason))}\n"
             f"Auto-flatten: <b>{flatten_label}</b>\n\n"
             "Bracket entry filled but TP/SL never became Working orders. "
             "Confirm the position is flat/protected in NinjaTrader."
