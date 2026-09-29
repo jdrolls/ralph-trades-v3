@@ -98,6 +98,7 @@ def executor() -> StrategyExecutor:
     """Bare StrategyExecutor — bypasses broker init via __new__."""
     e = StrategyExecutor.__new__(StrategyExecutor)
     e._strategy_names = {}
+    e.broker = "crosstrade"
     return e
 
 
