@@ -2,7 +2,7 @@
 
 This tool never submits a broker order. It closes only explicitly allowlisted
 ledger rows after exact native entry/exit proof and two consecutive strict,
-account-scoped CrossTrade snapshots show the account/root flat with no orders.
+count-validated global CrossTrade snapshots show no broker positions or orders.
 """
 from __future__ import annotations
 
@@ -11,23 +11,32 @@ import asyncio
 import json
 import logging
 import math
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Optional
 
 from sqlalchemy import text
 
 from src.crosstrade.client import CrossTradeClient
-from src.crosstrade.trading import CrossTradeTrader
 from src.database.connection import get_db
-from src.live._flatten_recovery import instrument_matches
+from src.live._flatten_recovery import instrument_matches, instrument_root
 from src.live.executor import (
+    _EXIT_FILL_CLUSTER_SECS,
+    _SESSION_ET,
+    _assemble_exit_fill_price,
+    _cluster_exit_fills,
     StrategyExecutor,
-    _current_et_trade_date,
     _daily_pnl_after_close,
+    _fill_nt_epoch,
 )
 
 log = logging.getLogger("flat_native_ledger_repair")
 CONFIRMATION = "REPAIR NATIVE-PROVEN FLAT LEDGER ROWS"
+APPLICATION_NAME = "offline-flat-native-ledger-repair"
+CLOSE_REASON = "manual_native_flat_repair"
+BROKER_SNAPSHOT_MAX_AGE_S = 20.0
 
 
 def _normalize_account(value: object) -> str:
@@ -39,7 +48,7 @@ def _load_candidate(strategy_id: int) -> tuple[Optional[SimpleNamespace], str]:
     with get_db() as db:
         rows = db.execute(text("""
             SELECT ls.id AS strategy_id, ls.winner_id AS strategy_winner_id,
-                   ls.current_position, ls.daily_pnl,
+                   ls.sim_account_id, ls.current_position, ls.daily_pnl,
                    ls.total_pnl, ls.last_trade_date, ls.last_signal_time,
                    ls.orphan_quarantined_at,
                    COALESCE(ls.orphan_recovery_suppressed, FALSE) AS recovery_suppressed,
@@ -71,6 +80,10 @@ def _load_candidate(strategy_id: int) -> tuple[Optional[SimpleNamespace], str]:
         return None, "strategy signed position does not match durable open position"
     if row.point_value is None or not math.isfinite(float(row.point_value)) or float(row.point_value) <= 0:
         return None, "instrument point value is unavailable or invalid"
+    if row.avg_entry_price is None or not math.isfinite(float(row.avg_entry_price)) or float(row.avg_entry_price) <= 0:
+        return None, "durable entry price is unavailable or invalid"
+    if not math.isfinite(float(row.daily_pnl or 0)) or not math.isfinite(float(row.total_pnl or 0)):
+        return None, "strategy P&L state is non-finite"
 
     # Fail closed when a second live seat owns the same broker account/root.
     with get_db() as db:
@@ -90,34 +103,37 @@ def _load_candidate(strategy_id: int) -> tuple[Optional[SimpleNamespace], str]:
     return SimpleNamespace(**row._mapping), "candidate loaded"
 
 
-async def _two_strict_flat_snapshots(
-    trader: CrossTradeTrader, account: str, root: str, *, interval_s: float = 1.0,
-) -> tuple[bool, str]:
-    """Sequential exact-account reads; any degraded or contradictory read fails closed."""
+def _strict_global_rows(payload: object, key: str) -> list[dict]:
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise RuntimeError(f"global {key} envelope lacks success=true")
+    rows, count = payload.get(key), payload.get("count")
+    if not isinstance(rows, list):
+        raise RuntimeError(f"global {key} collection is not a list")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0 or count != len(rows):
+        raise RuntimeError(f"global {key} count is missing or inconsistent")
+    if any(not isinstance(row, dict) for row in rows):
+        raise RuntimeError(f"global {key} contains a malformed row")
+    return rows
+
+
+async def _two_strict_flat_snapshots(client, *, interval_s: float = 1.0) -> tuple[bool, str]:
+    """Require two count-validated all-account snapshots with zero rows."""
     for sample in (1, 2):
         try:
-            positions = await trader.get_positions(account, raise_on_degraded=True)
-            orders = await trader.get_orders(account, raise_on_degraded=True)
+            # Serial raw reads preserve the documented global success/count envelope.
+            # The global zero requirement is the restart gate and avoids fanout across
+            # the many individual accounts. The HTTP client enforces its rate limit.
+            positions = _strict_global_rows(await client.get("/positions"), "positions")
+            orders = _strict_global_rows(await client.get("/orders"), "orders")
         except Exception as exc:  # secrets/URLs are intentionally not logged
-            return False, f"strict CrossTrade snapshot {sample} failed ({type(exc).__name__})"
-        position_symbols = [str(getattr(p, "instrument", "") or "").strip() for p in positions]
-        if any(not symbol for symbol in position_symbols):
-            return False, f"strict CrossTrade snapshot {sample} has a position with unknown instrument"
-        order_symbols = [
-            str(o.get("instrument") or "").strip() if isinstance(o, dict) else ""
-            for o in orders
-        ]
-        if any(not symbol for symbol in order_symbols):
-            return False, f"strict CrossTrade snapshot {sample} has an order with unknown instrument"
-        matching_positions = [symbol for symbol in position_symbols if instrument_matches(symbol, root)]
-        matching_orders = [symbol for symbol in order_symbols if instrument_matches(symbol, root)]
-        if matching_positions:
-            return False, f"strict CrossTrade snapshot {sample} has matching positions"
-        if matching_orders:
-            return False, f"strict CrossTrade snapshot {sample} has matching orders"
+            return False, f"strict global snapshot {sample} failed ({type(exc).__name__})"
+        if positions:
+            return False, f"strict global snapshot {sample} has {len(positions)} broker positions"
+        if orders:
+            return False, f"strict global snapshot {sample} has {len(orders)} working orders"
         if sample == 1 and interval_s > 0:
             await asyncio.sleep(interval_s)
-    return True, "two strict account-scoped snapshots show no matching positions or orders"
+    return True, "two count-validated global snapshots show zero positions and working orders"
 
 
 def _native_exit_price(candidate: SimpleNamespace) -> float:
@@ -133,7 +149,120 @@ def _native_exit_price(candidate: SimpleNamespace) -> float:
     ))
 
 
-def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> None:
+def _native_exit_receipt(candidate: SimpleNamespace, production_price: float) -> SimpleNamespace:
+    """Bind the helper's exact price to current native execution IDs and ET exit time."""
+    from sqlalchemy import text
+
+    opened_at = candidate.opened_at
+    if opened_at.tzinfo is None:
+        opened_at = opened_at.replace(tzinfo=timezone.utc)
+    else:
+        opened_at = opened_at.astimezone(timezone.utc)
+    now = datetime.now(timezone.utc)
+    root = instrument_root(candidate.contract_symbol)
+    if not root:
+        raise RuntimeError("position contract has no canonical instrument root")
+    with get_db() as db:
+        latest = db.execute(text("""
+            SELECT id, quantity, opened_at, contract_symbol, effective_account
+            FROM live_positions
+            WHERE live_strategy_id = :sid AND closed_at IS NULL
+            ORDER BY opened_at DESC LIMIT 1
+        """), {"sid": candidate.strategy_id}).fetchone()
+    if (
+        latest is None or int(latest.id) != int(candidate.position_id)
+        or int(latest.quantity) != int(candidate.quantity)
+        or latest.opened_at != candidate.opened_at
+        or str(latest.contract_symbol or "") != str(candidate.contract_symbol)
+        or _normalize_account(latest.effective_account) != _normalize_account(candidate.effective_account)
+    ):
+        raise RuntimeError("native proof is no longer anchored to the same durable position row")
+    exit_side = "Short" if int(candidate.quantity) > 0 else "Long"
+    with get_db() as db:
+        rows = db.execute(text("""
+            SELECT id, order_id, account, instrument, side, quantity, price, nt_time,
+                   matched_position_id
+            FROM nt_executions
+            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+              AND instrument LIKE :instrument_prefix
+              AND side = :side AND nt_time >= :opened_at AND nt_time <= :end_at
+            ORDER BY nt_time
+        """), {
+            "account": candidate.broker_account,
+            "instrument_prefix": root + "%", "side": exit_side,
+            "opened_at": opened_at, "end_at": now + timedelta(seconds=30),
+        }).fetchall()
+    rows = [row for row in rows if instrument_matches(row.instrument or "", root)]
+    if not rows or any(
+        not str(getattr(row, "order_id", "") or "").strip()
+        or int(getattr(row, "matched_position_id", -1) or -1) != int(candidate.position_id)
+        or getattr(row, "quantity", None) is None or int(row.quantity) <= 0
+        or getattr(row, "price", None) is None or _fill_nt_epoch(row) is None
+        for row in rows
+    ):
+        raise RuntimeError("native exit fills lack exact position linkage or required fields")
+    order_ids = {str(row.order_id).strip() for row in rows}
+    if len(order_ids) != 1 or sum(int(row.quantity) for row in rows) != abs(int(candidate.quantity)):
+        raise RuntimeError("native exit set is not one order composing exact open quantity")
+    cluster = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
+    if len(cluster) != len(rows):
+        raise RuntimeError("native exit executions form multiple/ambiguous clusters")
+    price = _assemble_exit_fill_price(cluster, abs(int(candidate.quantity)))
+    if not math.isclose(float(price), float(production_price), rel_tol=1e-10, abs_tol=1e-8):
+        raise RuntimeError("native receipt price disagrees with production closure proof")
+
+    order_id = next(iter(order_ids))
+    exit_at = datetime.fromtimestamp(max(_fill_nt_epoch(row) for row in cluster), timezone.utc)
+    event_start = opened_at - timedelta(seconds=60)
+    event_end = now + timedelta(seconds=90)
+    action = "Sell" if int(candidate.quantity) > 0 else "BuyToCover"
+    with get_db() as db:
+        events = db.execute(text("""
+            SELECT id, order_id, account, instrument, order_action, order_state,
+                   quantity, nt_time
+            FROM nt_order_events
+            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+              AND order_id = :order_id AND LOWER(order_state) = 'filled'
+              AND nt_time >= :start_at AND nt_time <= :end_at
+        """), {
+            "account": candidate.broker_account, "order_id": order_id,
+            "start_at": event_start, "end_at": event_end,
+        }).fetchall()
+    normalized_action = action.replace("_", "").replace(" ", "").casefold()
+    matching = [
+        event for event in events
+        if str(event.order_id or "").strip() == order_id
+        and str(event.order_action or "").replace("_", "").replace(" ", "").strip().casefold()
+            == normalized_action
+        and int(event.quantity or 0) == abs(int(candidate.quantity))
+        and instrument_matches(event.instrument or "", root)
+        and _fill_nt_epoch(event) is not None
+        and event_start.timestamp() <= _fill_nt_epoch(event) <= event_end.timestamp()
+    ]
+    if len(matching) != 1:
+        raise RuntimeError("native exit lacks one exact Filled lifecycle event")
+    exit_day = exit_at.astimezone(_SESSION_ET).date()
+    if candidate.last_trade_date is not None and candidate.last_trade_date > exit_day:
+        raise RuntimeError("strategy last_trade_date is later than native exit ET date")
+    return SimpleNamespace(
+        price=float(price), fill_ids=[int(row.id) for row in cluster],
+        order_id=order_id, exit_at=exit_at, exit_day=exit_day,
+        event_id=int(matching[0].id),
+    )
+
+
+def _service_is_inactive(unit: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", unit], check=False, capture_output=True,
+            text=True, timeout=5,
+        )
+    except Exception:
+        return False
+    return result.stdout.strip() in {"inactive", "failed", "dead"}
+
+
+def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str) -> None:
     """Atomically close the exact proven row, update strategy P&L, and audit it."""
     if not actor.strip():
         raise RuntimeError("operator identity is required for an applied repair")
@@ -141,8 +270,11 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
     pos_id = int(candidate.position_id)
     qty = int(candidate.quantity)
     entry = float(candidate.avg_entry_price)
+    exit_price = float(receipt.price)
     realized = round((exit_price - entry) * qty * float(candidate.point_value), 2)
-    close_day = _current_et_trade_date()
+    close_day = receipt.exit_day
+    if candidate.last_trade_date is not None and candidate.last_trade_date > close_day:
+        raise RuntimeError("strategy trade date is later than native exit; refusing P&L rewrite")
     next_daily = _daily_pnl_after_close(
         float(candidate.daily_pnl or 0.0), candidate.last_trade_date,
         close_day, realized,
@@ -155,11 +287,18 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
         "quantity": qty,
         "entry_price": entry,
         "native_exit_price": exit_price,
-        "proof": "production_native_closure_proof_and_two_strict_account_snapshots",
+        "native_exit_order_id": receipt.order_id,
+        "native_exit_execution_ids": receipt.fill_ids,
+        "native_exit_event_id": receipt.event_id,
+        "native_exit_at_utc": receipt.exit_at.isoformat(),
+        "native_exit_et_date": close_day.isoformat(),
+        "proof": "production_native_closure_proof_plus_exact_position_matched_fills",
         "operator": actor,
     }, sort_keys=True)
 
     with get_db() as db:
+        db.execute(text("SELECT set_config('application_name', :name, true)"),
+                   {"name": APPLICATION_NAME})
         locked = db.execute(text("""
             SELECT lp.id, lp.quantity, lp.opened_at, lp.avg_entry_price,
                    lp.contract_symbol, lp.effective_account,
@@ -167,6 +306,7 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
                    ls.last_trade_date, ls.orphan_quarantined_at,
                    COALESCE(ls.orphan_recovery_suppressed, FALSE) AS recovery_suppressed,
                    COALESCE(sa.broker_account_name, sa.name) AS broker_account,
+                   ls.sim_account_id,
                    ls.winner_id AS strategy_winner_id, i.id AS instrument_id,
                    i.point_value
             FROM live_positions lp
@@ -189,6 +329,7 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
             and _normalize_account(locked.effective_account) == _normalize_account(candidate.effective_account)
             and _normalize_account(locked.broker_account) == _normalize_account(candidate.broker_account)
             and str(locked.strategy_winner_id) == str(candidate.strategy_winner_id)
+            and int(locked.sim_account_id) == int(candidate.sim_account_id)
             and str(locked.instrument_id) == str(candidate.instrument_id)
             and float(locked.point_value) == float(candidate.point_value)
             and float(locked.daily_pnl or 0.0) == float(candidate.daily_pnl or 0.0)
@@ -202,15 +343,18 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
 
         p_result = db.execute(text("""
             UPDATE live_positions
-            SET closed_at = NOW(), realized_pnl = :pnl,
-                current_price = :price, unrealized_pnl = 0
+            SET closed_at = :closed_at, realized_pnl = :pnl,
+                current_price = :price, unrealized_pnl = 0,
+                close_reason = :close_reason
             WHERE id = :pid AND live_strategy_id = :sid
               AND closed_at IS NULL AND quantity = :qty
               AND opened_at = :opened_at
               AND effective_account = :account
               AND contract_symbol = :contract
         """), {
-            "pnl": realized, "price": exit_price, "pid": pos_id,
+            "closed_at": receipt.exit_at.replace(tzinfo=None),
+            "pnl": realized, "price": exit_price, "close_reason": CLOSE_REASON,
+            "pid": pos_id,
             "sid": sid, "qty": qty, "opened_at": candidate.opened_at,
             "account": candidate.effective_account,
             "contract": candidate.contract_symbol,
@@ -227,6 +371,7 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
                 updated_at = NOW()
             WHERE id = :sid AND current_position = :qty
               AND winner_id = :winner_id
+              AND sim_account_id = :sim_account_id
               AND daily_pnl IS NOT DISTINCT FROM :old_daily_pnl
               AND total_pnl IS NOT DISTINCT FROM :old_total_pnl
               AND last_trade_date IS NOT DISTINCT FROM :old_trade_date
@@ -236,6 +381,7 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
             "daily_pnl": next_daily, "total_pnl": next_total,
             "close_day": close_day, "sid": sid, "qty": qty,
             "winner_id": candidate.strategy_winner_id,
+            "sim_account_id": candidate.sim_account_id,
             "old_daily_pnl": candidate.daily_pnl,
             "old_total_pnl": candidate.total_pnl,
             "old_trade_date": candidate.last_trade_date,
@@ -262,16 +408,42 @@ def _commit_one(candidate: SimpleNamespace, exit_price: float, actor: str) -> No
             SELECT 1 FROM live_strategies_audit
             WHERE txid = txid_current() AND row_id = :sid
               AND operation = 'UPDATE'
+              AND application_name = :application_name
               AND changed_columns @> ARRAY['current_position', 'daily_pnl', 'total_pnl']::text[]
+              AND before_state->>'current_position' = :before_position
+              AND after_state->>'current_position' = '0'
+              AND (before_state->>'daily_pnl')::numeric = :before_daily
+              AND (after_state->>'daily_pnl')::numeric = :after_daily
+              AND (before_state->>'total_pnl')::numeric = :before_total
+              AND (after_state->>'total_pnl')::numeric = :after_total
+              AND before_state->>'last_trade_date' IS NOT DISTINCT FROM :before_trade_date
+              AND after_state->>'last_trade_date' = :after_trade_date
+              AND COALESCE((before_state->>'orphan_recovery_suppressed')::boolean, FALSE)
+                    = :before_suppressed
+              AND ((before_state->>'orphan_quarantined_at') IS NULL) = :before_quarantine_null
+              AND after_state->>'orphan_recovery_suppressed' = 'false'
+              AND after_state->>'orphan_quarantined_at' IS NULL
             LIMIT 1
-        """), {"sid": sid}).fetchone()
+        """), {
+            "sid": sid, "application_name": APPLICATION_NAME,
+            "before_position": str(qty), "before_daily": float(candidate.daily_pnl or 0),
+            "after_daily": next_daily, "before_total": float(candidate.total_pnl or 0),
+            "after_total": next_total,
+            "before_trade_date": (
+                candidate.last_trade_date.isoformat()
+                if candidate.last_trade_date is not None else None
+            ),
+            "after_trade_date": close_day.isoformat(),
+            "before_suppressed": bool(candidate.recovery_suppressed),
+            "before_quarantine_null": candidate.orphan_quarantined_at is None,
+        }).fetchone()
         if audit is None:
             raise RuntimeError("live_strategies audit trigger receipt missing")
 
 
 async def _run_one(
-    strategy_id: int, trader: CrossTradeTrader, *, apply: bool,
-    actor: str, interval_s: float,
+    strategy_id: int, client, *, apply: bool, actor: str,
+    snapshot_at: float, service_unit: str,
 ) -> tuple[bool, str]:
     candidate, reason = _load_candidate(strategy_id)
     if candidate is None:
@@ -281,18 +453,20 @@ async def _run_one(
     price = _native_exit_price(candidate)
     if not math.isfinite(price) or price <= 0:
         return False, "strict native closure proof did not produce one exact exit price"
-    flat, broker_reason = await _two_strict_flat_snapshots(
-        trader, candidate.broker_account, candidate.contract_symbol,
-        interval_s=interval_s,
-    )
-    if not flat:
-        return False, broker_reason
+    try:
+        receipt = _native_exit_receipt(candidate, price)
+    except Exception as exc:
+        return False, f"native fill receipt refused ({type(exc).__name__})"
+    if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
+        return False, "global broker-flat proof expired before candidate review"
     if not apply:
-        pnl = round((price - float(candidate.avg_entry_price))
+        pnl = round((receipt.price - float(candidate.avg_entry_price))
                     * int(candidate.quantity) * float(candidate.point_value), 2)
         return True, (
             f"DRY RUN eligible position_id={candidate.position_id} "
-            f"exit_price={price:.8f} realized_pnl={pnl:.2f}; {broker_reason}"
+            f"exit_price={receipt.price:.8f} exit_at={receipt.exit_at.isoformat()} "
+            f"exit_et_date={receipt.exit_day.isoformat()} realized_pnl={pnl:.2f}; "
+            "two count-validated global snapshots show zero positions and orders"
         )
 
     # Re-prove immediately before the transaction; do not rely on the dry-run
@@ -310,14 +484,22 @@ async def _run_one(
     price = _native_exit_price(refreshed)
     if not math.isfinite(price) or price <= 0:
         return False, "pre-commit native proof no longer passes"
-    flat, broker_reason = await _two_strict_flat_snapshots(
-        trader, refreshed.broker_account, refreshed.contract_symbol,
-        interval_s=interval_s,
+    try:
+        receipt = _native_exit_receipt(refreshed, price)
+    except Exception as exc:
+        return False, f"pre-commit native fill receipt refused ({type(exc).__name__})"
+    if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
+        return False, "global broker-flat proof expired before commit"
+    if not _service_is_inactive(service_unit):
+        return False, f"service {service_unit} is not confirmed inactive immediately before commit"
+    if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
+        return False, "global broker-flat proof expired after service check"
+    _commit_one(refreshed, receipt, actor)
+    return True, (
+        f"APPLIED position_id={refreshed.position_id} exit_price={receipt.price:.8f} "
+        f"exit_at={receipt.exit_at.isoformat()} ET_date={receipt.exit_day.isoformat()}; "
+        "recent two-snapshot global broker-flat proof"
     )
-    if not flat:
-        return False, f"pre-commit {broker_reason}"
-    _commit_one(refreshed, price, actor)
-    return True, f"APPLIED position_id={refreshed.position_id} exit_price={price:.8f}; {broker_reason}"
 
 
 def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -331,7 +513,9 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--operator", default="",
                         help="operator identity recorded in the same-transaction audit event")
     parser.add_argument("--snapshot-interval-seconds", type=float, default=1.0,
-                        help="pause between the two serial strict account-scoped snapshots")
+                        help="pause between the two serial strict global snapshots")
+    parser.add_argument("--service-unit", default="ralph-live.service",
+                        help="executor service that must already be stopped for --apply")
     args = parser.parse_args(argv)
     if len(set(args.strategy_id)) != len(args.strategy_id):
         parser.error("duplicate --strategy-id entries are not allowed")
@@ -347,16 +531,37 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 async def _main(args: argparse.Namespace) -> int:
-    # A single trader is used serially. No gather/task fanout: CrossTrade account
-    # routes are rate-limited and concurrent verification can exceed its budget.
-    trader = CrossTradeTrader(CrossTradeClient())
+    # One client is used serially. No task fanout: CrossTrade is rate-limited.
+    client = CrossTradeClient()
     failed = False
     try:
+        if args.apply and not _service_is_inactive(args.service_unit):
+            log.critical("repair_apply_refused_service_active: service=%s", args.service_unit)
+            return 2
+        flat, reason = await _two_strict_flat_snapshots(
+            client, interval_s=args.snapshot_interval_seconds,
+        )
+        if not flat:
+            log.critical("repair_refused_broker_not_globally_flat: %s", reason)
+            return 2
+        snapshot_at = time.monotonic()
         for strategy_id in args.strategy_id:
             try:
+                if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
+                    if args.apply and not _service_is_inactive(args.service_unit):
+                        log.critical("repair_apply_refused_service_active: service=%s", args.service_unit)
+                        return 2
+                    flat, reason = await _two_strict_flat_snapshots(
+                        client, interval_s=args.snapshot_interval_seconds,
+                    )
+                    if not flat:
+                        log.critical("repair_refused_broker_not_globally_flat: %s", reason)
+                        return 2
+                    snapshot_at = time.monotonic()
                 ok, message = await _run_one(
-                    strategy_id, trader, apply=args.apply, actor=args.operator,
-                    interval_s=args.snapshot_interval_seconds,
+                    strategy_id, client, apply=args.apply, actor=args.operator,
+                    snapshot_at=snapshot_at,
+                    service_unit=args.service_unit,
                 )
             except Exception as exc:  # audit-safe; continue other explicitly scoped rows
                 ok, message = False, f"refused ({type(exc).__name__})"
@@ -365,7 +570,7 @@ async def _main(args: argparse.Namespace) -> int:
             print(json.dumps({"strategy_id": strategy_id, "ok": ok, "result": message}))
             failed = failed or not ok
     finally:
-        await trader.client.close()
+        await client.close()
     return 2 if failed else 0
 
 
