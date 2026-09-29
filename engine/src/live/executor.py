@@ -11932,8 +11932,13 @@ class StrategyExecutor:
 
     async def _notify_recovery_suppressed(
         self, strategy: LiveStrategy, instrument: str, reason: str,
-    ) -> None:
-        """Page once when durable state requires attended broker verification."""
+    ) -> bool:
+        """Page when durable state requires attended broker verification.
+
+        Retry boundedly until Telegram confirms acceptance. Durable dedup is
+        written only after that confirmation, so a failed POST cannot burn the
+        restart page while the account may still be exposed.
+        """
         log.critical(
             "orphan_recovery_suppressed_manual_review: strategy_id=%d account=%s "
             "instrument=%s reason=%s",
@@ -11954,7 +11959,7 @@ class StrategyExecutor:
         settings = get_settings()
         if not settings.telegram_bot_token or not settings.telegram_chat_id:
             record_fire(
-                "orphan_recovery_exhausted", self._orphan_alert_subject(strategy),
+                "orphan_recovery_suppressed", self._orphan_alert_subject(strategy),
                 severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP,
                 delivered=False, message=msg,
             )
@@ -11963,11 +11968,12 @@ class StrategyExecutor:
                 "Telegram credentials are missing",
                 strategy.id,
             )
-            return
+            return False
         from src.live._alert_dedup import has_fired_once, record_fired_once
         subject = self._orphan_alert_subject(strategy)
+        alert_type = "orphan_recovery_suppressed"
         try:
-            already_sent = await has_fired_once("orphan_recovery_exhausted", subject)
+            already_sent = await has_fired_once(alert_type, subject)
         except Exception as exc:
             log.critical(
                 "orphan_recovery_page_dedup_read_failed: strategy_id=%d error_type=%s; attempting page",
@@ -11977,7 +11983,7 @@ class StrategyExecutor:
             # not suppress the only operator notification.
             already_sent = False
         if already_sent:
-            return
+            return True
         try:
             delivered = await self._send_telegram(msg)
         except Exception as exc:
@@ -11986,19 +11992,48 @@ class StrategyExecutor:
                 "orphan_recovery_manual_review_page_failed: strategy_id=%d error_type=%s",
                 strategy.id, type(exc).__name__,
             )
-        record_fire(
-            "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
-            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
-            delivered=delivered, message=msg,
-        )
+        try:
+            record_fire(
+                alert_type, subject, severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — log audit failure without suppressing retries
+            log.critical(
+                "orphan_recovery_manual_review_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
         if delivered:
             try:
-                await record_fired_once("orphan_recovery_exhausted", subject)
+                await record_fired_once(alert_type, subject)
             except Exception as exc:
                 log.critical(
                     "orphan_recovery_page_dedup_write_failed: strategy_id=%d error_type=%s",
                     strategy.id, type(exc).__name__,
                 )
+        return delivered
+
+    async def _retry_recovery_suppressed_page(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Retry the attended-review page at a capped cadence until delivered or cleared."""
+        retry_delays = (2.0, 5.0, 15.0, 30.0, 60.0)
+        attempt = 0
+        while (
+            getattr(strategy, "orphan_quarantined_at", None) is not None
+            and getattr(strategy, "orphan_recovery_suppressed", False)
+        ):
+            try:
+                if await self._notify_recovery_suppressed(strategy, instrument, reason):
+                    return
+            except Exception as exc:  # noqa: BLE001 — keep retrying an undelivered safety page
+                log.critical(
+                    "orphan_recovery_manual_review_page_attempt_error: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+            delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+            attempt += 1
+            await asyncio.sleep(delay)
 
     def _schedule_recovery_suppressed_page(
         self, strategy: LiveStrategy, instrument: str, reason: str,
@@ -12009,7 +12044,7 @@ class StrategyExecutor:
         current = self._recovery_suppressed_page_tasks.get(strategy.id)
         if current is not None and not current.done():
             return
-        page_coro = self._notify_recovery_suppressed(strategy, instrument, reason)
+        page_coro = self._retry_recovery_suppressed_page(strategy, instrument, reason)
         try:
             task = asyncio.create_task(page_coro)
         except RuntimeError as exc:
@@ -14502,7 +14537,7 @@ class StrategyExecutor:
                     "Durable suppression could not be confirmed; no broker mutation was sent."
                 )
             )
-            await self._notify_recovery_suppressed(strategy, ct_instrument, reason)
+            self._schedule_recovery_suppressed_page(strategy, ct_instrument, reason)
             return
 
         window_minutes = int(settings.ralph_flatten_recovery_minutes or 0)

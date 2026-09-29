@@ -633,7 +633,19 @@ class _DriveExecutor:
 
     async def _notify_recovery_suppressed(self, strategy, instrument, reason) -> None:
         from src.live.executor import StrategyExecutor
-        await StrategyExecutor._notify_recovery_suppressed(
+        return await StrategyExecutor._notify_recovery_suppressed(
+            self, strategy, instrument, reason,
+        )
+
+    def _schedule_recovery_suppressed_page(self, strategy, instrument, reason) -> None:
+        from src.live.executor import StrategyExecutor
+        StrategyExecutor._schedule_recovery_suppressed_page(
+            self, strategy, instrument, reason,
+        )
+
+    async def _retry_recovery_suppressed_page(self, strategy, instrument, reason) -> None:
+        from src.live.executor import StrategyExecutor
+        await StrategyExecutor._retry_recovery_suppressed_page(
             self, strategy, instrument, reason,
         )
 
@@ -902,6 +914,7 @@ async def test_cross_trade_recovery_is_page_only_and_audits_bench_alert(monkeypa
     run = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
     await run(strategy, "M2K.v.0")
     await run(strategy, "M2K.v.0")  # restart/re-entry remains page-only and deduplicates
+    await asyncio.gather(*harness._recovery_suppressed_page_tasks.values())
 
     assert db.suppressed is True
     assert db.updates == 2
@@ -961,6 +974,7 @@ async def test_cross_trade_recovery_db_failure_still_pages_without_broker_mutati
     strategy.orphan_quarantined_at = datetime.now()
 
     await _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)(strategy, "M2K.v.0")
+    await asyncio.gather(*harness._recovery_suppressed_page_tasks.values())
 
     assert strategy.orphan_recovery_suppressed is True
     assert trader.get_positions_calls == []
@@ -970,6 +984,56 @@ async def test_cross_trade_recovery_db_failure_still_pages_without_broker_mutati
     assert "could not be confirmed" in harness.sent_telegrams[0]
     audit.assert_called_once()
     assert audit.call_args.kwargs["delivered"] is True
+
+
+@pytest.mark.asyncio
+async def test_suppressed_retry_loop_retries_until_page_delivered(monkeypatch):
+    from src.live import executor as ex_mod
+
+    strategy = _LiveStrategyLike(strategy_id=57, position=1, account="SimRalph-4")
+    strategy.orphan_quarantined_at = datetime.now()
+    strategy.orphan_recovery_suppressed = True
+    harness = _DriveExecutor(_StubCTTrader())
+    harness._notify_recovery_suppressed = AsyncMock(side_effect=[False] * 6 + [True])
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", AsyncMock())
+
+    await _bind(ex_mod.StrategyExecutor._retry_recovery_suppressed_page, harness)(
+        strategy, "M2K.v.0", "verify broker and working orders",
+    )
+
+    assert harness._notify_recovery_suppressed.await_count == 7
+    assert [item.args[0] for item in ex_mod.asyncio.sleep.await_args_list] == [
+        2.0, 5.0, 15.0, 30.0, 60.0, 60.0,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suppressed_page_dedup_records_only_confirmed_delivery(monkeypatch):
+    from src.live import executor as ex_mod
+    from unittest.mock import MagicMock
+
+    strategy = _LiveStrategyLike(strategy_id=58, position=1, account="SimRalph-4")
+    harness = _DriveExecutor(_StubCTTrader())
+    harness._send_telegram = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {"telegram_bot_token": "token", "telegram_chat_id": "chat"})(),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    dedup_write = AsyncMock()
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", dedup_write)
+    audit = MagicMock()
+    monkeypatch.setattr(ex_mod, "record_fire", audit)
+
+    notify = _bind(ex_mod.StrategyExecutor._notify_recovery_suppressed, harness)
+    assert await notify(strategy, "M2K.v.0", "verify broker and working orders") is False
+    assert await notify(strategy, "M2K.v.0", "verify broker and working orders") is True
+
+    assert harness._send_telegram.await_count == 2
+    assert [call.kwargs["delivered"] for call in audit.call_args_list] == [False, True]
+    dedup_write.assert_awaited_once_with(
+        "orphan_recovery_suppressed", "58:test-incident",
+    )
 
 
 def test_close_intent_cas_miss_restores_in_memory_state_for_retry(monkeypatch):

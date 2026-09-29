@@ -79,7 +79,7 @@ async def test_recovery_page_attempts_delivery_when_dedup_read_fails(monkeypatch
     ex._send_telegram.assert_awaited_once()
     fire.assert_called_once()
     assert fire.call_args.kwargs["delivered"] is True
-    recorded.assert_awaited_once_with("orphan_recovery_exhausted", "strategy-2026")
+    recorded.assert_awaited_once_with("orphan_recovery_suppressed", "strategy-2026")
 
 
 @pytest.mark.asyncio
