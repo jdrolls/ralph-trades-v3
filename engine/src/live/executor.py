@@ -11821,8 +11821,8 @@ class StrategyExecutor:
                 await record_fired_once("orphan_recovery_exhausted", subject)
         except Exception as exc:
             log.critical(
-                "orphan_recovery_manual_review_page_failed: strategy_id=%d error=%s",
-                strategy.id, exc, exc_info=True,
+                "orphan_recovery_manual_review_page_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             record_fire(
                 "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
@@ -11844,8 +11844,8 @@ class StrategyExecutor:
         except RuntimeError as exc:
             page_coro.close()
             log.critical(
-                "orphan_recovery_manual_review_task_not_scheduled: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "orphan_recovery_manual_review_task_not_scheduled: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return
         self._recovery_suppressed_page_tasks[strategy.id] = task
@@ -11857,8 +11857,8 @@ class StrategyExecutor:
                 done_task.result()
             except Exception as exc:  # noqa: BLE001 — the critical helper already logs
                 log.critical(
-                    "orphan_recovery_manual_review_task_failed: strategy_id=%d error=%s",
-                    strategy.id, exc,
+                    "orphan_recovery_manual_review_task_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
                 )
 
         task.add_done_callback(_forget)
@@ -12357,8 +12357,8 @@ class StrategyExecutor:
             except Exception as exc:  # noqa: BLE001 — alert delivery cannot stall other seats
                 release_dedupe()
                 log.error(
-                    "session_flatten_cross_close_page_failed: strategy_id=%d error=%s",
-                    strategy.id, str(exc),
+                    "session_flatten_cross_close_page_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
                 )
 
         tasks = getattr(self, "_session_cross_close_alert_tasks", None)
@@ -12370,8 +12370,8 @@ class StrategyExecutor:
         except RuntimeError as exc:
             release_dedupe()
             log.error(
-                "session_flatten_cross_close_page_schedule_failed: strategy_id=%d error=%s",
-                strategy.id, str(exc),
+                "session_flatten_cross_close_page_schedule_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return
         tasks.add(task)
