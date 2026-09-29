@@ -1209,7 +1209,7 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
     ).astimezone(pytz.utc)
     rows = db.execute(text("""
         SELECT ls.id, ls.created_at AT TIME ZONE 'UTC' AS assignment_created_at,
-               eat.triggered_at, eat.state, eat.completed_at
+               eat.triggered_at, eat.state, eat.completed_at, eat.passed_at
         FROM eval_auto_transitions eat
         JOIN live_strategies ls
           ON ls.sim_account_id = eat.sim_account_id
@@ -1219,25 +1219,31 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
           AND eat.triggered_at < :end_dt
           AND ls.created_at AT TIME ZONE 'UTC' < :end_dt
           AND (eat.state NOT IN ('released_below_target',
-                                 'reconciled_below_target', 'flatten_failed')
-               OR eat.completed_at IS NULL OR eat.completed_at > :start)
+                                 'reconciled_below_target', 'flatten_failed', 'passed')
+               OR COALESCE(eat.passed_at, eat.completed_at) IS NULL
+               OR COALESCE(eat.passed_at, eat.completed_at) > :start)
         ORDER BY ls.id, eat.triggered_at, eat.id
     """), {"start": start, "end_dt": end}).fetchall()
     durable = defaultdict(list)
     day_start, day_end = _ts_naive(start), _ts_naive(end)
-    for sid_raw, assignment_created_at, triggered_at, state, completed_at in rows:
+    for sid_raw, assignment_created_at, triggered_at, state, completed_at, passed_at in rows:
         sid = int(sid_raw)
         opened = max(_ts_naive(triggered_at), _ts_naive(assignment_created_at))
-        if state in ("released_below_target", "reconciled_below_target", "flatten_failed"):
+        if state in ("passed", "reconciled_below_target"):
+            if passed_at is None:
+                raise ValueError(f"eval transition for strategy {sid} lacks pass time")
+            closed = _ts_naive(passed_at)
+        elif state in ("released_below_target", "flatten_failed"):
             if completed_at is None:
                 raise ValueError(f"eval transition for strategy {sid} lacks release time")
             closed = _ts_naive(completed_at)
+        else:
+            closed = None
+        if closed is not None:
             if closed <= day_start:
                 continue
             if closed < opened:
                 continue  # assignment did not exist while this hold was active
-        else:
-            closed = None
         durable[sid].append((
             None if opened < day_start else opened,
             closed if closed is not None and closed < day_end else None,

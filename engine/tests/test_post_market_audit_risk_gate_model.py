@@ -516,7 +516,7 @@ def test_durable_eval_release_bounds_a_missing_journal_release(monkeypatch):
 
         def fetchall(self):
             return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
-                     "released_below_target", _dt("14:05"))]
+                     "released_below_target", _dt("14:05"), None)]
 
     M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
     assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
@@ -532,7 +532,7 @@ def test_durable_prior_day_eval_hold_ends_at_same_day_release():
 
         def fetchall(self):
             return [(5, datetime(2026, 6, 21, 10), datetime(2026, 6, 21, 23),
-                     "released_below_target", _dt("15:00"))]
+                     "released_below_target", _dt("15:00"), None)]
 
     log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
     M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
@@ -552,11 +552,11 @@ def test_durable_eval_hold_projects_to_account_siblings_and_respects_creation():
         def fetchall(self):
             return [
                 (5, datetime(2026, 6, 21, 10), _dt("14:00"),
-                 "released_below_target", _dt("15:00")),
+                 "released_below_target", _dt("15:00"), None),
                 (6, datetime(2026, 6, 21, 10), _dt("14:00"),
-                 "released_below_target", _dt("15:00")),
+                 "released_below_target", _dt("15:00"), None),
                 (7, _dt("14:15"), _dt("14:00"),
-                 "released_below_target", _dt("15:00")),
+                 "released_below_target", _dt("15:00"), None),
             ]
 
     log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
@@ -577,6 +577,33 @@ def test_durable_eval_hold_projects_to_account_siblings_and_respects_creation():
     assert filtered == [_e("15:30")]
 
 
+def test_passed_eval_does_not_suppress_later_authorized_assignment():
+    class DB:
+        def execute(self, query, params):
+            sql = str(query)
+            assert "eat.passed_at" in sql
+            assert "ls.created_at AT TIME ZONE 'UTC'" in sql
+            return self
+
+        def fetchall(self):
+            return [
+                (5, datetime(2026, 9, 24, 10), datetime(2026, 9, 25, 14),
+                 "passed", datetime(2026, 9, 25, 15), datetime(2026, 9, 25, 15)),
+                (6, datetime(2026, 9, 28, 10), datetime(2026, 9, 25, 14),
+                 "passed", datetime(2026, 9, 25, 15), datetime(2026, 9, 25, 15)),
+            ]
+
+    log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 9, 29), log)
+    assert log["lifecycle_stop_windows_by_strategy"] == {}
+    graduation_day = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 9, 25), graduation_day)
+    assert graduation_day["lifecycle_stop_windows_by_strategy"][5] == [
+        (datetime(2026, 9, 25, 14), datetime(2026, 9, 25, 15))
+    ]
+    assert 6 not in graduation_day["lifecycle_stop_windows_by_strategy"]
+
+
 def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
     class Session:
         def __init__(self, fail):
@@ -592,7 +619,7 @@ def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
 
         def fetchall(self):
             return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
-                     "released_below_target", _dt("14:05"))]
+                     "released_below_target", _dt("14:05"), None)]
 
         def close(self):
             self.closed = True
