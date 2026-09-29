@@ -521,6 +521,7 @@ _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
 # Emergency close webhooks are bounded so a large fleet is not serially delayed
 # past the session deadline while still avoiding an unbounded broker burst.
 _SESSION_FLATTEN_CONCURRENCY = 10
+_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS = 5.0
 # This task is deliberately independent of the main loop: a broker/DB await in
 # fills, reload, or reconciliation must not consume the final close minute.
 _SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS = 0.25
@@ -12604,6 +12605,118 @@ class StrategyExecutor:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    def _schedule_session_preflight_refusal_page(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Audit/page a pre-send refusal without holding a dispatcher slot."""
+        tasks = getattr(self, "_session_preflight_refusal_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._session_preflight_refusal_tasks = tasks
+        active = getattr(self, "_session_preflight_refusal_keys", None)
+        if active is None:
+            active = set()
+            self._session_preflight_refusal_keys = active
+        key = (strategy.id, instrument)
+        if key in active:
+            return
+        active.add(key)
+
+        async def deliver() -> None:
+            try:
+                delivered = await self._notify_flatten_deadline_missed(
+                    strategy, instrument, reason, alert_class="pre_send_refusal",
+                )
+                if not delivered:
+                    log.critical(
+                        "session_flatten_preflight_refusal_page_not_delivered: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, instrument,
+                    )
+            except Exception as exc:  # noqa: BLE001 — preserve fail-closed outcome and release the dispatcher
+                log.critical(
+                    "session_flatten_preflight_refusal_page_failed: strategy_id=%d account=%s instrument=%s error_type=%s",
+                    strategy.id, strategy.broker_account_name, instrument, type(exc).__name__,
+                )
+            finally:
+                active.discard(key)
+
+        try:
+            task = asyncio.create_task(deliver())
+        except RuntimeError as exc:
+            active.discard(key)
+            log.critical(
+                "session_flatten_preflight_refusal_page_schedule_failed: strategy_id=%d account=%s instrument=%s error_type=%s",
+                strategy.id, strategy.broker_account_name, instrument, type(exc).__name__,
+            )
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _strict_session_position_preflight(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> tuple[Optional[bool], str]:
+        """Prove this exact ledger position is still broker-open before sending.
+
+        A strict flat snapshot suppresses the account-wide closeposition send, but
+        never closes the ledger: native execution evidence remains mandatory for
+        any ledger transition. Unknown, duplicate, or mismatched snapshots also
+        fail closed so a stale seat cannot flatten unrelated broker exposure.
+        """
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        if not account:
+            return None, "strategy has no broker account identity"
+        contract_resolver = getattr(self.ct_trader, "_instrument_for_nt", None)
+        if not callable(contract_resolver):
+            return None, "broker adapter cannot resolve the exact NT send contract"
+        try:
+            from src.live.stale_tick_detector import canonical_nt_contract
+
+            send_contract = canonical_nt_contract(contract_resolver(instrument))
+        except Exception as exc:  # noqa: BLE001 — unknown contract must fail closed
+            return None, f"exact NT send contract resolution failed ({type(exc).__name__})"
+        if not send_contract:
+            return None, "exact NT send contract is malformed or unavailable"
+        positions = await asyncio.wait_for(
+            self.ct_trader.get_positions(account, raise_on_degraded=True),
+            timeout=_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS,
+        )
+        if not isinstance(positions, list):
+            return None, "strict broker position read did not return a list"
+        matching = []
+        for position in positions:
+            if not instrument_matches(
+                str(getattr(position, "instrument", "") or ""), instrument,
+            ):
+                continue
+            reported_account = str(
+                getattr(position, "account_name", "") or "",
+            ).strip().casefold()
+            if not reported_account or reported_account != account.casefold():
+                return None, "strict broker position has blank or contradictory account identity"
+            broker_contract = canonical_nt_contract(
+                str(getattr(position, "instrument", "") or ""),
+            )
+            if not broker_contract or broker_contract != send_contract:
+                return None, "strict broker contract expiry does not match the NT send contract"
+            matching.append(position)
+        if not matching:
+            return False, "strict broker snapshot has no target instrument position"
+        if len(matching) != 1:
+            return None, f"strict broker snapshot has {len(matching)} target instrument rows"
+        raw_quantity = getattr(matching[0], "net_pos", None)
+        try:
+            numeric_quantity = float(raw_quantity)
+        except (TypeError, ValueError, OverflowError):
+            return None, "strict broker target quantity is invalid"
+        if not math.isfinite(numeric_quantity) or not numeric_quantity.is_integer():
+            return None, "strict broker target quantity is invalid"
+        if int(numeric_quantity) != int(strategy.current_position):
+            return None, (
+                f"strict broker target quantity {int(numeric_quantity)} does not match "
+                f"ledger quantity {int(strategy.current_position)}"
+            )
+        return True, "strict broker snapshot matches the ledger position"
+
     async def _flatten_session_strategy(self, strategy: LiveStrategy) -> None:
         """Attempt one snapshotted session flatten without fabricating a close."""
         if not self._claim_session_flatten_attempt(strategy):
@@ -12713,6 +12826,38 @@ class StrategyExecutor:
                         self._schedule_session_cross_close_alert(
                             strategy, ct_instrument, session_date,
                         )
+                    return
+                # The session snapshot is ledger-owned and may contain stale
+                # DB-open/broker-flat seats. Do not send an account-wide
+                # closeposition until a strict account-scoped read confirms this
+                # exact instrument and signed quantity are still open.
+                try:
+                    broker_open, preflight_reason = await self._strict_session_position_preflight(
+                        strategy, ct_instrument,
+                    )
+                except Exception as exc:  # noqa: BLE001 — never send on a degraded read
+                    broker_open = None
+                    preflight_reason = f"strict broker position read failed ({type(exc).__name__})"
+                if broker_open is not True:
+                    now = self._session_flatten_now(strategy.session)
+                    if broker_open is False:
+                        terminal_pre_send = True
+                        log.critical(
+                            "session_flatten_broker_already_flat_no_send: strategy_id=%d account=%s instrument=%s; ledger unchanged",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                        )
+                    else:
+                        self._defer_session_flatten_for_calendar_retry(strategy, now)
+                        log.critical(
+                            "session_flatten_broker_preflight_unverified_no_send: strategy_id=%d account=%s instrument=%s reason=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                            preflight_reason,
+                        )
+                    self._schedule_session_preflight_refusal_page(
+                        strategy, ct_instrument,
+                        f"{preflight_reason}; no closeposition was sent and ledger remains open; "
+                        "verify native fills before any ledger repair",
+                    )
                     return
                 getattr(self, "_session_flatten_cross_close_blocked_dates", {}).pop(strategy.id, None)
                 getattr(self, "_session_flatten_cross_close_retry_at", {}).pop(strategy.id, None)

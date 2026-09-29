@@ -689,6 +689,14 @@ class CrossTradeTrader:
                     raise CrossTradeAPIError("account-scoped position row omitted account identity")
                 if reported_account != _normalize_account_identity(account_name):
                     raise CrossTradeAPIError("account-scoped position row names another account")
+                if not isinstance(p.get("instrument"), str) or not p["instrument"].strip():
+                    raise CrossTradeAPIError("account-scoped position row has blank instrument")
+                raw_qty = p.get("quantity")
+                if type(raw_qty) is not int or raw_qty <= 0:
+                    raise CrossTradeAPIError("account-scoped position row has invalid quantity")
+                raw_side = p.get("marketPosition")
+                if not isinstance(raw_side, str) or raw_side.strip().casefold() not in {"long", "short"}:
+                    raise CrossTradeAPIError("account-scoped position row has unknown marketPosition")
             # Client-side account filtering (CrossTrade API doesn't filter server-side)
             if account_name:
                 reported_account = _normalize_account_identity(p.get("account"))
@@ -702,7 +710,7 @@ class CrossTradeTrader:
                 continue
 
             # Determine sign from marketPosition
-            market_pos = p.get("marketPosition", "").lower()
+            market_pos = p.get("marketPosition", "").strip().casefold()
             if market_pos == "short":
                 qty = -abs(qty)
             else:
