@@ -19147,6 +19147,18 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
+        # A verified close receipt is a one-call capability. Consume it before
+        # any DB work so an exception or early return cannot authorize a later,
+        # unrelated ledger close with stale proof.
+        verified_claim_token = getattr(
+            strategy, "_close_intent_verified_claimed_at", None,
+        )
+        verified_close_price = getattr(
+            strategy, "_session_close_verified_exit_price", None,
+        )
+        strategy._close_intent_verified_claimed_at = None
+        strategy._session_close_verified_exit_price = None
+
         # Read the open position first — the signed quantity is needed to resolve
         # the exit-fill side. Done in its own txn so the exit-fill lookup below is
         # NOT a nested get_db() inside the write transaction. The executor close
@@ -19277,11 +19289,25 @@ class StrategyExecutor:
             close_trade_date, realized_pnl,
         )
         close_intent_claimed_at = getattr(strategy, "_close_intent_claimed_at", None)
+        try:
+            price_matches_verified_close = (
+                verified_exit_fill_price is not None
+                and verified_close_price is not None
+                and math.isfinite(float(verified_exit_fill_price))
+                and math.isfinite(float(verified_close_price))
+                and math.isclose(
+                    float(verified_exit_fill_price), float(verified_close_price),
+                    rel_tol=0.0, abs_tol=1e-9,
+                )
+            )
+        except (TypeError, ValueError):
+            price_matches_verified_close = False
         clear_close_intent = bool(
-            verified_exit_fill_price is not None
+            exit_kind == _EXIT_KIND_FLATTEN
+            and price_matches_verified_close
+            and verified_exit_fill_price is not None
             and close_intent_claimed_at is not None
-            and getattr(strategy, "_close_intent_verified_claimed_at", None)
-                == close_intent_claimed_at
+            and verified_claim_token == close_intent_claimed_at
             and (
                 getattr(strategy, "orphan_recovery_suppressed", False)
                 or getattr(strategy, "_session_close_recovery_suppressed", False)
