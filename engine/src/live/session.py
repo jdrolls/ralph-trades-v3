@@ -123,11 +123,13 @@ def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Op
             session_date = et.date() + timedelta(days=1) if evening_reopen else et.date()
             if not is_trading_day(session_date):
                 return False
-            if evening_reopen:
+            if evening_reopen and et.weekday() != 6:
                 # A product-specific early close does not prove an evening
                 # reopen. Preserve OCO legs until a later regular session has
                 # established a safe segment; don't infer today's evening
-                # session from the ordinary weekly hours alone.
+                # session from the ordinary weekly hours alone. Sunday has no
+                # same-date product schedule, so Monday's trading-day proof
+                # above is the authoritative check for its weekly reopen.
                 root = (instrument or "").split(".")[0].split(" ")[0].upper()
                 if get_early_close(et.date(), root, fail_closed=True) is not None:
                     return False

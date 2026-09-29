@@ -455,6 +455,13 @@ _EARLY_CLOSE_CALENDAR: dict[str, str] = {
     # Energy — same shape as metals.
     "CL": "CMEGlobex_Crude", "MCL": "CMEGlobex_Crude",
     "NG": "CMEGlobex_NatGas", "QG": "CMEGlobex_NatGas",
+    # CBOT grains and oilseeds share the CME agriculture holiday close
+    # schedule. CMEGlobex_Grains exposes the regular 13:20 CT close but omits
+    # the shortened 12:00 CT holiday closes; CBOT_Agriculture provides those
+    # date-specific early closes while retaining the 13:20 CT regular close.
+    "ZC": "CBOT_Agriculture", "ZS": "CBOT_Agriculture",
+    "ZW": "CBOT_Agriculture", "ZO": "CBOT_Agriculture",
+    "ZM": "CBOT_Agriculture", "ZL": "CBOT_Agriculture",
     # Treasuries — halt 13:00 ET / 13:15 (Black Friday).
     "UB": "CME_Bond", "ZB": "CME_Bond", "ZN": "CME_Bond",
     "ZF": "CME_Bond", "ZT": "CME_Bond",

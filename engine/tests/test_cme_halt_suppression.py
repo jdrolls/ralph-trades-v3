@@ -179,6 +179,28 @@ def test_grain_evening_reopen_respects_next_day_full_closure():
     assert cme_exit_send_safe("ZS MAY28", thursday_before_good_friday) is False
 
 
+def test_grain_early_close_calendar_maps_cbot_products_and_sunday_reopen():
+    """The real product calendar supplies grain holiday closes and Sunday has no date row."""
+    from src.utils.trading_calendar import get_early_close
+
+    # CBOT_Agriculture has the same normal 13:20 CT (=14:20 ET) grain close,
+    # and carries the 12:00 CT (=13:00 ET) shortened Black Friday close.
+    black_friday = date(2026, 11, 27)
+    expected_early_close = _et(2026, 11, 27, 13, 0).astimezone(timezone.utc)
+    for root in ("ZC", "ZW", "ZO", "ZS", "ZM", "ZL"):
+        actual = get_early_close(black_friday, root, fail_closed=True)
+        assert actual == expected_early_close
+
+    assert cme_exit_market_open(_et(2026, 11, 27, 12, 59), "ZS DEC26") is True
+    assert cme_exit_market_open(_et(2026, 11, 27, 13, 0), "ZS DEC26") is False
+
+    # PMC has no Sunday calendar row; the ordinary Monday product session
+    # proves the Sunday 20:00 ET reopen without querying Sunday's early-close row.
+    sunday_reopen = _et(2026, 9, 27, 20, 0)
+    assert cme_exit_market_open(sunday_reopen, "ZS DEC26") is True
+    assert cme_exit_send_safe("ZS DEC26", sunday_reopen) is True
+
+
 def test_exit_market_rejects_nq_after_authoritative_black_friday_early_close(monkeypatch):
     """All closeposition guards share this product-specific early-close gate."""
     from src.utils import trading_calendar
