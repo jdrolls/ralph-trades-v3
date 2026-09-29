@@ -49,6 +49,10 @@ class StrictBroker:
         self.executions: list[dict[str, object]] = []
         self.orders: list[dict[str, object]] = []
 
+    def _instrument_for_nt(self, instrument: str) -> str:
+        assert instrument == "NQ.v.0"
+        return "NQ 12-26"
+
     async def flatten_position(self, account_name: str, instrument: str) -> bool:
         self.send_times.append(self.clock.now)
         if self.fill_on_send or self.close_on_send:
@@ -58,7 +62,7 @@ class StrictBroker:
         if self.fill_on_send:
             self.executions.append({
                 "account": account_name,
-                "instrument": "NQ SEP26",
+                "instrument": "NQ DEC26",
                 "marketPosition": "Short",
                 "isExit": True,
                 "quantity": 1,
@@ -82,7 +86,7 @@ class StrictBroker:
         if not self.open or self.hide_positions:
             return []
         return [SimpleNamespace(
-            account_name="SimRalph-4", instrument="NQ SEP26", net_pos=self.net_pos,
+                account_name="SimRalph-4", instrument="NQ DEC26", net_pos=self.net_pos,
             avg_price=21000.0,
         )]
 
@@ -303,6 +307,67 @@ async def test_broker_preflight_timeout_is_bounded_and_never_sends(monkeypatch) 
 
 
 @pytest.mark.asyncio
+async def test_preflight_rejects_old_contract_expiry_before_current_front_month_send() -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+
+    async def stale_month_positions(account_name, raise_on_degraded=False):
+        assert raise_on_degraded
+        return [SimpleNamespace(
+            account_name=account_name, instrument="NQ SEP26", net_pos=1,
+            avg_price=21000.0,
+        )]
+
+    broker.get_positions = stale_month_positions
+    executor, strategy = _executor(clock, broker)
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    assert strategy.orphan_recovery_suppressed is False
+    executor._close_position.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert "contract expiry does not match" in executor._notify_flatten_deadline_missed.await_args.args[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "positions,reason",
+    [
+        ([SimpleNamespace(account_name="SimRalph-4", instrument="NQ DEC26", net_pos=-1)],
+         "does not match ledger quantity"),
+        ([SimpleNamespace(account_name="SimRalph-4", instrument="NQ DEC26", net_pos=1)] * 2,
+         "2 target instrument rows"),
+        ([SimpleNamespace(account_name="SimRalph-other", instrument="NQ DEC26", net_pos=1)],
+         "contradictory account identity"),
+        ([SimpleNamespace(account_name="SimRalph-4", instrument="ES DEC26", net_pos=1)],
+         "no target instrument position"),
+    ],
+    ids=["wrong-signed-qty", "duplicate-root-rows", "contradictory-account", "wrong-root"],
+)
+async def test_preflight_identity_or_quantity_ambiguity_never_sends_or_claims(positions, reason) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+
+    async def rows(_account_name, raise_on_degraded=False):
+        assert raise_on_degraded
+        return positions
+
+    broker.get_positions = rows
+    executor, strategy = _executor(clock, broker)
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    assert strategy.orphan_recovery_suppressed is False
+    executor._close_position.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert reason in executor._notify_flatten_deadline_missed.await_args.args[2]
+
+
+@pytest.mark.asyncio
 async def test_many_broker_flat_seats_do_not_consume_real_close_send_budget() -> None:
     """The bounded dispatcher skips 42 stale rows and still reaches a live seat."""
     clock = FakeClock(datetime(2026, 9, 25, 16, 59, 0, tzinfo=ET))
@@ -334,7 +399,7 @@ async def test_many_broker_flat_seats_do_not_consume_real_close_send_budget() ->
         await asyncio.sleep(0)
         if account_name == live.broker_account_name:
             return [SimpleNamespace(
-                account_name=account_name, instrument="NQ SEP26", net_pos=1,
+                account_name=account_name, instrument="NQ DEC26", net_pos=1,
                 avg_price=21000.0,
             )]
         return []
@@ -1337,7 +1402,7 @@ async def test_session_close_uses_exact_native_partial_fill_vwap(monkeypatch) ->
     broker.close_on_send = True
     stamp = int(clock.now.astimezone(timezone.utc).timestamp() * 1000)
     broker.executions = [
-        {"account": "SimRalph-4", "instrument": "NQ SEP26", "marketPosition": "Short",
+        {"account": "SimRalph-4", "instrument": "NQ DEC26", "marketPosition": "Short",
          "isExit": True, "quantity": 1, "price": price, "orderId": "close-order-1",
          "epoch": stamp}
         for price in (21004.0, 21004.5)
@@ -1398,7 +1463,7 @@ async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatc
     broker.close_on_send = True
     broker.executions = [{
         "account": "SimRalph-4",
-        "instrument": "NQ SEP26",
+        "instrument": "NQ DEC26",
         "marketPosition": "Short",
         "isExit": True,
         "quantity": 1,
@@ -1426,7 +1491,7 @@ async def test_session_close_rejects_future_dated_native_execution(monkeypatch) 
     broker.close_on_send = True
     future_epoch = int((clock.now + timedelta(seconds=31)).astimezone(timezone.utc).timestamp() * 1000)
     broker.executions = [{
-        "account": "SimRalph-4", "instrument": "NQ SEP26", "marketPosition": "Short",
+        "account": "SimRalph-4", "instrument": "NQ DEC26", "marketPosition": "Short",
         "isExit": True, "quantity": 1, "price": 21004.25,
         "orderId": "future-order", "epoch": future_epoch,
     }]

@@ -12618,6 +12618,17 @@ class StrategyExecutor:
         account = str(getattr(strategy, "broker_account_name", "") or "").strip()
         if not account:
             return None, "strategy has no broker account identity"
+        contract_resolver = getattr(self.ct_trader, "_instrument_for_nt", None)
+        if not callable(contract_resolver):
+            return None, "broker adapter cannot resolve the exact NT send contract"
+        try:
+            from src.live.stale_tick_detector import canonical_nt_contract
+
+            send_contract = canonical_nt_contract(contract_resolver(instrument))
+        except Exception as exc:  # noqa: BLE001 — unknown contract must fail closed
+            return None, f"exact NT send contract resolution failed ({type(exc).__name__})"
+        if not send_contract:
+            return None, "exact NT send contract is malformed or unavailable"
         positions = await asyncio.wait_for(
             self.ct_trader.get_positions(account, raise_on_degraded=True),
             timeout=_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS,
@@ -12635,6 +12646,11 @@ class StrategyExecutor:
             ).strip().casefold()
             if not reported_account or reported_account != account.casefold():
                 return None, "strict broker position has blank or contradictory account identity"
+            broker_contract = canonical_nt_contract(
+                str(getattr(position, "instrument", "") or ""),
+            )
+            if not broker_contract or broker_contract != send_contract:
+                return None, "strict broker contract expiry does not match the NT send contract"
             matching.append(position)
         if not matching:
             return False, "strict broker snapshot has no target instrument position"
