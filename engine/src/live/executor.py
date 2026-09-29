@@ -19713,8 +19713,14 @@ class StrategyExecutor:
         except (TypeError, ValueError):
             price_matches_verified_close = False
         clear_close_intent = bool(
-            exit_kind == _EXIT_KIND_FLATTEN
-            and price_matches_verified_close
+            # `_flatten_with_verify` may be followed by the independent CT
+            # fill poll before the flatten caller books the ledger. The poll
+            # can classify the same verified native close as a bracket exit;
+            # allow the one-call verified receipt to clear its own claim
+            # regardless of that bookkeeping label. Without the exact claim
+            # token + verified fill price, an unrelated TP/SL close cannot
+            # clear this latch.
+            price_matches_verified_close
             and verified_exit_fill_price is not None
             and close_intent_claimed_at is not None
             and verified_claim_token == close_intent_claimed_at

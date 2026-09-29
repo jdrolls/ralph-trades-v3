@@ -847,13 +847,9 @@ def test_verified_closeposition_receipt_clears_only_its_latch(monkeypatch):
     assert strategy._session_close_verified_exit_price is None
 
 
-@pytest.mark.parametrize(
-    ("exit_kind", "booked_price"),
-    [(_EXIT_KIND_FLATTEN, 104.25), ("bracket", 104.0)],
-)
-def test_close_intent_proof_is_consumed_when_kind_or_price_does_not_match(
-    monkeypatch, exit_kind, booked_price,
-):
+def test_close_intent_proof_is_consumed_when_fill_price_does_not_match(monkeypatch):
+    exit_kind = _EXIT_KIND_FLATTEN
+    booked_price = 104.25
     strategy = _Strategy(position=2)
     claim_time = date(2026, 9, 28)
     strategy.orphan_quarantined_at = claim_time
@@ -878,6 +874,72 @@ def test_close_intent_proof_is_consumed_when_kind_or_price_does_not_match(
     assert strategy.orphan_quarantined_at == claim_time
     assert strategy._close_intent_verified_claimed_at is None
     assert strategy._session_close_verified_exit_price is None
+
+
+def test_verified_close_intent_receipt_clears_when_async_fill_poll_books_bracket_exit(
+    monkeypatch,
+):
+    strategy = _Strategy(position=2)
+    claim_time = date(2026, 9, 28)
+    strategy.orphan_quarantined_at = claim_time
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim_time
+    # Set only after `_flatten_with_verify` proves the exact native fill/order,
+    # strict broker-flat snapshots, and no same-account working orders.
+    strategy._close_intent_verified_claimed_at = claim_time
+    strategy._session_close_verified_exit_price = 104.0
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
+    ledger = _Ledger(rows=[_open_row()])
+    ledger.strategy["orphan_quarantined_at"] = claim_time
+    ledger.strategy["orphan_recovery_suppressed"] = True
+    ex = _executor(strategy, _Trader([]))
+    monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
+    ex._resolve_exit_fill_price = lambda *_a, **_k: (104.0, "broker")
+
+    assert ex._close_position(
+        strategy, 104.0, "bracket", verified_exit_fill_price=104.0,
+    ) is True
+
+    assert strategy.current_position == 0
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert not hasattr(strategy, "_close_intent_claimed_at")
+    update_params = next(
+        params for sql, params in ledger.executions if "SET current_position = 0" in sql
+    )
+    assert update_params["clear_close_intent"] is True
+    assert update_params["close_intent_claimed_at"] == claim_time
+
+
+def test_unrelated_bracket_exit_cannot_clear_ambiguous_close_latch(monkeypatch):
+    strategy = _Strategy(position=2)
+    claim_time = date(2026, 9, 28)
+    strategy.orphan_quarantined_at = claim_time
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim_time
+    # A bracket fill alone is not the strict flatten verifier receipt.
+    strategy._session_close_verified_exit_price = 104.0
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
+    ledger = _Ledger(rows=[_open_row()])
+    ledger.strategy["orphan_quarantined_at"] = claim_time
+    ledger.strategy["orphan_recovery_suppressed"] = True
+    ex = _executor(strategy, _Trader([]))
+    monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
+    ex._resolve_exit_fill_price = lambda *_a, **_k: (104.0, "broker")
+
+    assert ex._close_position(
+        strategy, 104.0, "bracket", verified_exit_fill_price=104.0,
+    ) is True
+
+    assert strategy.orphan_quarantined_at == claim_time
+    assert strategy.orphan_recovery_suppressed is True
+    update_params = next(
+        params for sql, params in ledger.executions if "SET current_position = 0" in sql
+    )
+    assert update_params["clear_close_intent"] is False
 
 
 def test_failed_ledger_commit_consumes_close_proof_and_keeps_latch(monkeypatch):
