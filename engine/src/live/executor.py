@@ -11251,6 +11251,95 @@ class StrategyExecutor:
         if delivered:
             await record_fired_once("orphan_quarantine", subject)
 
+    async def _notify_recovery_suppressed(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Page once when durable state requires attended broker verification."""
+        log.critical(
+            "orphan_recovery_suppressed_manual_review: strategy_id=%d account=%s "
+            "instrument=%s reason=%s",
+            strategy.id, strategy.broker_account_name, instrument, reason,
+        )
+        msg = (
+            "🚨 <b>Ralph orphan: automatic recovery suppressed</b>\n\n"
+            f"Strategy id: {strategy.id}\nInstrument: {instrument}\n"
+            f"Account: {strategy.broker_account_name}\n\n"
+            f"Reason: {reason}\n\n"
+            "No recovery cancel or counter-order was sent. Verify the live position "
+            "and working orders in NinjaTrader. If the account is exposed, flatten it "
+            "manually; reconcile the ledger, and clear quarantine only after broker "
+            "flatness and order cleanup are confirmed."
+        )
+        from src.config import get_settings
+        settings = get_settings()
+        if not settings.telegram_bot_token or not settings.telegram_chat_id:
+            record_fire(
+                "orphan_recovery_exhausted", self._orphan_alert_subject(strategy),
+                severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP,
+                delivered=False, message=msg,
+            )
+            log.critical(
+                "orphan_recovery_manual_review_page_unavailable: strategy_id=%d "
+                "Telegram credentials are missing",
+                strategy.id,
+            )
+            return
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+        subject = self._orphan_alert_subject(strategy)
+        try:
+            if await has_fired_once("orphan_recovery_exhausted", subject):
+                return
+            delivered = await self._send_telegram(msg)
+            record_fire(
+                "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            )
+            if delivered:
+                await record_fired_once("orphan_recovery_exhausted", subject)
+        except Exception as exc:
+            log.critical(
+                "orphan_recovery_manual_review_page_failed: strategy_id=%d error=%s",
+                strategy.id, exc, exc_info=True,
+            )
+            record_fire(
+                "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE, delivered=False, message=msg,
+            )
+
+    def _schedule_recovery_suppressed_page(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> None:
+        """Schedule one attended-review page per strategy while delivery runs."""
+        if not hasattr(self, "_recovery_suppressed_page_tasks"):
+            self._recovery_suppressed_page_tasks: dict[int, asyncio.Task] = {}
+        current = self._recovery_suppressed_page_tasks.get(strategy.id)
+        if current is not None and not current.done():
+            return
+        page_coro = self._notify_recovery_suppressed(strategy, instrument, reason)
+        try:
+            task = asyncio.create_task(page_coro)
+        except RuntimeError as exc:
+            page_coro.close()
+            log.critical(
+                "orphan_recovery_manual_review_task_not_scheduled: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return
+        self._recovery_suppressed_page_tasks[strategy.id] = task
+
+        def _forget(done_task):
+            if self._recovery_suppressed_page_tasks.get(strategy.id) is done_task:
+                self._recovery_suppressed_page_tasks.pop(strategy.id, None)
+            try:
+                done_task.result()
+            except Exception as exc:  # noqa: BLE001 — the critical helper already logs
+                log.critical(
+                    "orphan_recovery_manual_review_task_failed: strategy_id=%d error=%s",
+                    strategy.id, exc,
+                )
+
+        task.add_done_callback(_forget)
+
     async def _send_telegram(self, msg: str) -> bool:
         """V4.1.37 (issue #221): minimal Telegram helper for recovery outcome alerts.
 
@@ -13127,6 +13216,14 @@ class StrategyExecutor:
                     "— ambiguous close requires broker/operator resolution; no cancel/close recovery",
                     s.id, s.orphan_quarantined_at,
                 )
+                reason = (
+                    "a prior CrossTrade close has an ambiguous outcome; verify broker position and working orders"
+                    if s.current_position != 0 else
+                    "the ledger is flat but a prior CrossTrade close remains quarantined; verify broker position and working orders before clearing it"
+                )
+                self._schedule_recovery_suppressed_page(
+                    s, getattr(s, "live_instrument_id", None) or s.instrument_id, reason,
+                )
                 continue
             if s.current_position == 0:
                 # A zero ledger position can still hide an unknown prior
@@ -13136,6 +13233,10 @@ class StrategyExecutor:
                     "orphan_hydrate_skip_zero_ledger: strategy_id=%d quarantined_at=%s "
                     "current_position=0 — broker outcome requires manual verification",
                     s.id, s.orphan_quarantined_at,
+                )
+                self._schedule_recovery_suppressed_page(
+                    s, getattr(s, "live_instrument_id", None) or s.instrument_id,
+                    "the ledger is flat but the CrossTrade orphan remains quarantined; verify broker position and working orders before clearing it",
                 )
                 continue
             existing = self._recovery_tasks.get(s.id)
@@ -13328,6 +13429,15 @@ class StrategyExecutor:
             # safe even when a recovery is already running on the same id.
             if strategy.current_position != 0:
                 self._spawn_orphan_recovery(strategy, ct_instrument)
+        if self.broker == "crosstrade" and recovery_suppressed:
+            reason = (
+                "a prior CrossTrade close has an ambiguous outcome; verify broker position and working orders"
+                if strategy.current_position != 0 else
+                "the ledger is flat but a prior CrossTrade close remains quarantined; verify broker position and working orders before clearing it"
+            )
+            self._schedule_recovery_suppressed_page(
+                strategy, ct_instrument, reason,
+            )
 
     def _spawn_orphan_recovery(
         self, strategy: LiveStrategy, ct_instrument: str,
@@ -13371,6 +13481,79 @@ class StrategyExecutor:
         """
         from src.config import get_settings
         settings = get_settings()
+        if self.broker == "crosstrade":
+            # CrossTrade's available second path is account-wide cancelallorders
+            # followed by a counter-market entry. That can remove protective
+            # orders before any exit fill, and its broker-flat verification does
+            # not provide the exact native close fill needed for ledger P&L.
+            # Keep every CrossTrade orphan page-only until attended reconciliation.
+            from sqlalchemy import text
+
+            strategy.orphan_recovery_suppressed = True
+            durable = False
+            persistence_error = None
+            try:
+                with get_db_bounded(
+                    statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                    lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+                ) as db:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_recovery_suppressed = TRUE,
+                                updated_at = NOW()
+                            WHERE id = :id
+                              AND orphan_quarantined_at IS NOT NULL
+                              AND COALESCE(orphan_recovery_suppressed, FALSE) = FALSE
+                              AND current_position = :expected_position
+                        """),
+                        {
+                            "id": strategy.id,
+                            "expected_position": int(strategy.current_position),
+                        },
+                    )
+                durable = getattr(result, "rowcount", 0) == 1
+                if not durable:
+                    # Idempotent restart: an existing suppression latch counts
+                    # as durable only when its quarantine and quantity still match.
+                    with get_db_bounded(
+                        statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                        lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+                    ) as db:
+                        row = db.execute(
+                            text("""
+                                SELECT orphan_quarantined_at, current_position,
+                                       COALESCE(orphan_recovery_suppressed, FALSE)
+                                           AS orphan_recovery_suppressed
+                                FROM live_strategies WHERE id = :id
+                            """),
+                            {"id": strategy.id},
+                        ).fetchone()
+                    durable = bool(
+                        row is not None
+                        and row.orphan_quarantined_at is not None
+                        and int(row.current_position or 0) == int(strategy.current_position)
+                        and bool(row.orphan_recovery_suppressed)
+                    )
+            except Exception as exc:
+                persistence_error = str(exc)
+                log.critical(
+                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error=%s",
+                    strategy.id, persistence_error,
+                )
+            reason = (
+                "CrossTrade orphan recovery is page-only: the available recovery "
+                "path can cancel protective orders before a fill and cannot prove "
+                "an exact native exit price. "
+                + (
+                    "Durable suppression is recorded."
+                    if durable else
+                    "Durable suppression could not be confirmed; no broker mutation was sent."
+                )
+            )
+            await self._notify_recovery_suppressed(strategy, ct_instrument, reason)
+            return
+
         window_minutes = int(settings.ralph_flatten_recovery_minutes or 0)
         if window_minutes <= 0:
             log.info(
