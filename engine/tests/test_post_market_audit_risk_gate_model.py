@@ -463,6 +463,82 @@ def test_earlier_lifecycle_stop_is_not_hidden_by_later_operator_disable(monkeypa
     assert stop_category == "D_RISK_GATE", stop_detail
 
 
+def test_eval_settlement_release_restores_audit_submission_expectation(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 14:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+""")
+    pending, released = _e("14:02"), [_e("15:00"), _e("15:30"), _e("16:00")]
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
+    filtered, note = M.apply_risk_gate_to_bt_entries([pending, *released], 5, log)
+    assert filtered == released
+    assert "14:00:00-14:05:00Z" in note
+    category, detail = M.classify_divergence((5, "mr", "ES.v.0"), filtered, [], [], 1, log)
+    assert category == "I_SUPPRESSION_DIVERGENCE", detail
+    assert "outside every evidenced stop window" in detail
+    category, detail = M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)
+    assert category == "UNKNOWN", detail
+    stop_category, stop_detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [pending], [], log, 1
+    )
+    assert stop_category == "D_RISK_GATE" and "until 14:05:00Z" in stop_detail
+
+
+def test_eval_settlement_multiple_stop_release_episodes(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 14:01:00 INFO src.live.executor entry_deferred_dropped_eval_settlement_pending strategy_id=5
+2026-06-22 14:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+2026-06-22 15:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 15:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+""")
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [
+        (_dt("14:00"), _dt("14:05")), (_dt("15:00"), _dt("15:05")),
+    ]
+    between = _e("14:30")
+    filtered, note = M.apply_risk_gate_to_bt_entries(
+        [_e("14:02"), between, _e("15:02")], 5, log
+    )
+    assert filtered == [between]
+    assert "suppressed 2 BT entries" in note
+
+
+def test_durable_eval_release_bounds_a_missing_journal_release(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+""")
+
+    class DB:
+        def execute(self, query, params):
+            assert "FROM eval_auto_transitions" in str(query)
+            assert params["start"] < params["end_dt"]
+            return self
+
+        def fetchall(self):
+            return [(5, _dt("14:00"), "released_below_target", _dt("14:05"))]
+
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("14:02"), _e("15:00")], 5, log)
+    assert filtered == [_e("15:00")]
+
+
+def test_durable_prior_day_eval_hold_ends_at_same_day_release():
+    class DB:
+        def execute(self, query, params):
+            assert "FROM eval_auto_transitions" in str(query)
+            return self
+
+        def fetchall(self):
+            return [(5, datetime(2026, 6, 21, 23), "released_below_target", _dt("15:00"))]
+
+    log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [(None, _dt("15:00"))]
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("14:00"), _e("15:30")], 5, log)
+    assert filtered == [_e("15:30")]
+
+
 @pytest.mark.parametrize("activation_action", ["activate_normal", "activate_direct"])
 def test_durable_operator_disable_window_ends_at_reactivation(activation_action):
     class DB:

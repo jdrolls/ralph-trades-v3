@@ -1201,6 +1201,50 @@ def hydrate_operator_disable_evidence(db, target_date, log_info):
             by_reason["operator_disable"] = first
 
 
+def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
+    """Use committed settlement state to bound eval stops if journal lines are lost."""
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    rows = db.execute(text("""
+        SELECT trigger_strategy_id, flatten_confirmed_at, state, completed_at
+        FROM eval_auto_transitions
+        WHERE source = 'executor_protective_take'
+          AND trigger_strategy_id IS NOT NULL
+          AND flatten_confirmed_at IS NOT NULL
+          AND flatten_confirmed_at < :end_dt
+          AND (state NOT IN ('released_below_target', 'reconciled_below_target')
+               OR completed_at IS NULL OR completed_at > :start)
+        ORDER BY trigger_strategy_id, flatten_confirmed_at, id
+    """), {"start": start, "end_dt": end}).fetchall()
+    durable = defaultdict(list)
+    day_start, day_end = _ts_naive(start), _ts_naive(end)
+    for sid_raw, flattened_at, state, completed_at in rows:
+        sid = int(sid_raw)
+        opened = _ts_naive(flattened_at)
+        if state in ("released_below_target", "reconciled_below_target"):
+            if completed_at is None:
+                raise ValueError(f"eval transition for strategy {sid} lacks release time")
+            closed = _ts_naive(completed_at)
+            if closed <= day_start:
+                continue
+            if closed < opened:
+                raise ValueError(f"eval transition for strategy {sid} closes before flatten")
+        else:
+            closed = None
+        durable[sid].append((
+            None if opened < day_start else opened,
+            closed if closed is not None and closed < day_end else None,
+        ))
+    windows = log_info.setdefault("lifecycle_stop_windows_by_strategy", {})
+    for sid, spans in durable.items():
+        # The transition state is the committed authority for this seat;
+        # replace journal windows rather than unioning a stale open marker.
+        windows[sid] = spans
+        log_info.setdefault("lifecycle_stop_strategy_ids", set()).add(sid)
+
+
 def load_candidate_decision_evidence(
     db, target_date: date, linked_fingerprints=None,
 ) -> tuple[dict[int, list[dict]], str | None]:
@@ -2005,7 +2049,13 @@ def _permissible_gate_windows(log_info, strategy_id):
             _risk_gate_cutoff_for_reason(log_info, strategy_id, "operator_disable"),
             None,
         ))
-    if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
+    lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
+    if lifecycle_windows is not None:
+        windows.extend(
+            ("graduation_or_payout_lifecycle_stop", start, end)
+            for start, end in lifecycle_windows.get(strategy_id, [])
+        )
+    elif strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
         windows.append((
             "graduation_or_payout_lifecycle_stop",
             _risk_gate_cutoff_for_reason(log_info, strategy_id, "lifecycle_stop"),
@@ -2038,8 +2088,8 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     Permissible sources under the activation contract:
       1. explicit operator disable — session-wide only when positively logged.
       2. configured daily_loss_limit — live took no NEW entries after the limit hit.
-      3. configured evaluation graduation/payout lifecycle stop — session-wide
-         only when positively logged.
+      3. configured evaluation graduation/payout lifecycle stop — bounded by
+         any logged below-target settlement release.
 
     Historical max-drawdown, unloaded-balance, and firm-floor markers remain
     parsed for forensics but are deliberately excluded: they were discretionary
@@ -2125,10 +2175,10 @@ def _permissible_stop_assessment(
     important evidence, but it cannot establish that any missing submission
     happened after the gate, so it stays Category I with an honest explanation.
 
-    Explicit operator and configured lifecycle stops are the two positively
-    logged *session-wide* stop states in the activation contract. A timestamp,
-    when available, narrows either state: every unmatched BT entry must be
-    strictly after it. This keeps a missed pre-stop entry loud.
+    Explicit operator and configured lifecycle stops require positive evidence.
+    Their start and end timestamps bound the state: every unmatched BT entry
+    must fall inside an evidenced window. This keeps missed entries before a
+    stop or after its release loud.
     """
     if not log_info:
         return None, None
@@ -2186,6 +2236,12 @@ def _permissible_stop_assessment(
                 )
             elif cutoff is None:
                 when = "positively logged as a session-wide entry stop"
+            elif cutoff_end is not None:
+                when = (
+                    f"was active from {_ts_naive(cutoff):%H:%M:%S}Z until "
+                    f"{_ts_naive(cutoff_end):%H:%M:%S}Z and explains all "
+                    f"{len(unmatched_times)} unmatched BT submission(s)"
+                )
             else:
                 when = (
                     f"at {_ts_naive(cutoff):%H:%M:%S}Z precedes all "
@@ -2881,7 +2937,11 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
             live_count=live_count,
             broker_rejection_count=len(rejections),
         )
-    if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
+    lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
+    lifecycle_still_active = lifecycle_windows is None or any(
+        end is None for _, end in lifecycle_windows.get(strategy_id, [])
+    )
+    if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()) and lifecycle_still_active:
         return _apply_historical_policy_veto_context(
             "D_RISK_GATE", "configured graduation/payout lifecycle stop",
             (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
@@ -3090,6 +3150,18 @@ def _record_risk_gate_cutoff(
         patterns["risk_gate_cutoff_ts_by_strategy"][sid] = ts
 
 
+def _record_lifecycle_stop_event(patterns: dict, sid: int, line: str, action: str) -> None:
+    """Keep start/release receipts so a settled eval hold cannot mask later gaps."""
+    tm = _LOG_TIMESTAMP_RE.match(line)
+    if not tm:
+        return
+    try:
+        ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return
+    patterns["_lifecycle_stop_events_by_strategy"][sid].append((ts, action))
+
+
 def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dict) -> int:
     """Carry durable max-drawdown disables across audit-day log boundaries (#1195, #1230).
 
@@ -3251,6 +3323,8 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # graduation/payout lifecycle stop are permissible non-DLL stops.
         "operator_disabled_strategy_ids": set(),
         "lifecycle_stop_strategy_ids": set(),
+        "lifecycle_stop_windows_by_strategy": {},
+        "_lifecycle_stop_events_by_strategy": defaultdict(list),
         # Retain historical discretionary markers without allowing them to
         # justify a missing submission. Values are telemetry-line counts, not
         # trade counts.
@@ -3626,6 +3700,13 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                     _record_risk_gate_cutoff(
                         patterns, sid, line, "lifecycle_stop"
                     )
+                    _record_lifecycle_stop_event(patterns, sid, line, "stop")
+            elif "eval_profit_take_released_below_target" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    _record_lifecycle_stop_event(
+                        patterns, int(m.group(1)), line, "release"
+                    )
             # Issue #581 — risk-gate SOFT-BLOCK (unloaded real balance). The
             # `_persistent` escalation line CONTAINS the base marker substring,
             # so it MUST be matched FIRST, else the base branch swallows it and
@@ -3839,6 +3920,20 @@ def parse_executor_logs(ssh_date_str, target_date=None):
             except Exception:
                 pass
     patterns["_risk_reasons_aggregate"] = dict(risk_reasons)
+
+    for sid, events in patterns.pop("_lifecycle_stop_events_by_strategy").items():
+        spans = []
+        opened = None
+        for when, action in sorted(events, key=lambda event: event[0]):
+            if action == "stop":
+                if opened is None:
+                    opened = when
+            elif opened is not None:
+                spans.append((opened, when))
+                opened = None
+        if opened is not None:
+            spans.append((opened, None))
+        patterns["lifecycle_stop_windows_by_strategy"][sid] = spans
 
     return patterns
 
@@ -9966,6 +10061,15 @@ def main() -> int:
     except Exception as exc:
         print(
             f"operator_disable_evidence_unavailable: {exc} — "
+            "leaving missing submissions Category I fail-loud",
+            file=sys.stderr,
+        )
+    try:
+        hydrate_eval_lifecycle_evidence(db_operator_evidence, target_date, log_info)
+    except Exception as exc:
+        log_info["lifecycle_stop_windows_by_strategy"] = {}
+        print(
+            f"eval_lifecycle_evidence_unavailable: {exc} — "
             "leaving missing submissions Category I fail-loud",
             file=sys.stderr,
         )
