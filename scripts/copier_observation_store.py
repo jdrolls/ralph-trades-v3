@@ -98,7 +98,11 @@ class DurableCopierObservationStore:
                 inserted = _strict_bool(cursor.fetchone()[0])
             if not inserted:
                 connection.rollback()
-                raise RuntimeError("copier observation replay or durable intent collision")
+                # The guarded SQL function intentionally returns only a boolean;
+                # callers must not treat a false result as an idempotent success.
+                # It may be a replay, intent collision, stale evidence, or any
+                # other refusal introduced by the database contract.
+                raise RuntimeError("copier observation record refused")
             connection.commit()
         except Exception:
             connection.rollback()

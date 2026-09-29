@@ -103,6 +103,19 @@ INSERT INTO public.production_capability_intents(
  '$SCOPE'::jsonb,'claimed','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
  clock_timestamp(),'owner-2'
 );
+INSERT INTO public.production_capability_intents(
+ intent_id,grant_id,lease_id,incident_id,owner_id,proposal_idempotency_key,
+ step_idempotency_key,risk_attestation_id,replay_key,required_predecessor_keys,
+ precondition_version_id,operation,scope_digest,scope,execution_state,
+ execution_claim_id,execution_claimed_at,execution_claim_owner
+) VALUES (
+ 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','dddddddd-dddd-dddd-dddd-dddddddddddd',
+ 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee','ffffffff-ffff-ffff-ffff-ffffffffffff',
+ 'owner-3','proposal-3','step-3','risk-3','replay-key-0000003','{}',1,
+ 'copier_repair',public.production_capability_scope_digest('$SCOPE'::jsonb),
+ '$SCOPE'::jsonb,'claimed','cccccccc-cccc-cccc-cccc-cccccccccccc',
+ clock_timestamp(),'owner-3'
+);
 SET session_replication_role = origin;
 SQL
 
@@ -121,6 +134,24 @@ fi
 pass 'untrusted runtime role cannot record observation'
 
 CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','copier-a','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
+
+# Exercise owner and execution-claim predicates on a fresh, unclaimed row.
+# Testing these after the successful claim below would only prove the one-shot
+# conflict path and could mask the predicate under test.
+NEG_OBS='obs-negative-123456'
+NEG_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+NEG_SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-negative'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('66666666-6666-6666-6666-666666666666'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$NEG_OBS'::text)::text,to_jsonb(to_char('$NEG_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-negative-1'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
+NEG_RECORD="SELECT public.production_capability_record_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);"
+[[ "$(cap -Atq -c "$NEG_RECORD")" == t ]] || fail 'negative observation record'
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','copier-a','spoofed-owner','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
+  fail 'spoofed owner claimed fresh observation'
+fi
+pass 'spoofed owner is rejected on an unclaimed observation'
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','55555555-5555-5555-5555-555555555555','copier-a','owner-2','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
+  fail 'altered execution claim accepted on fresh observation'
+fi
+pass 'altered execution claim is rejected on an unclaimed observation'
+
 [[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
 pass 'fresh connection claims exact intent'
 
@@ -150,6 +181,12 @@ sleep 0.2
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'post-claim guard accepted stale kill-switch state after lock wait'
 wait "$KILL_UPDATER"; wait "$KILL_LOCKER"
 pass 'post-claim guard resamples kill switch after lock wait'
+# Restore a healthy baseline so later negative checks test their own
+# predecessor (grant, lease, key, observation, or risk) rather than the kill
+# switch left active by the lock-wait scenario.
+admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'healthy post-lock baseline was not restored'
+pass 'healthy post-lock baseline is restored'
 
 admin -c "UPDATE public.production_capability_grants SET grant_state='revoked',revoked_at=clock_timestamp() WHERE grant_id='22222222-2222-2222-2222-222222222222'" >/dev/null
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'revoked grant bypassed final execution fence'
@@ -170,29 +207,19 @@ pass 'grant, lease, observer key, observation, and risk invalidation fail closed
 [[ "$(cap -Atq -c "$CLAIM")" == f ]] || fail 'replay claim was accepted'
 pass 'restart/replay claim is rejected'
 
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','copier-a','spoofed-owner','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);" | grep -qx t; then
-  fail 'spoofed owner claimed observation'
-fi
-pass 'spoofed owner is rejected'
-
 if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('missing-observation','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','copier-a','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);" | grep -qx t; then
   fail 'missing observation claimed'
 fi
 pass 'missing observation fails closed'
 
-# A different execution claim cannot reuse the already-consumed observation.
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','66666666-6666-6666-6666-666666666666','copier-a','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);" | grep -qx t; then
-  fail 'altered execution claim reused observation'
-fi
-pass 'altered execution claim is rejected'
-
 # Two independent authenticated sessions race the same one-shot claim. Exactly
 # one can insert the immutable claim row.
 OBS2='obs-concurrent-123'
-SIG2=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-b'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('66666666-6666-6666-6666-666666666666'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$OBS2'::text)::text,to_jsonb(to_char('$OBS_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-key-223456'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
-RECORD2="SELECT public.production_capability_record_copier_observation('$OBS2','66666666-6666-6666-6666-666666666666','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS_TIME'::timestamptz);"
+OBS2_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+SIG2=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-b'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$OBS2'::text)::text,to_jsonb(to_char('$OBS2_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-key-223456'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
+RECORD2="SELECT public.production_capability_record_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$RECORD2")" == t ]] || fail 'second observation record'
-CLAIM2="SELECT public.production_capability_claim_copier_observation('$OBS2','66666666-6666-6666-6666-666666666666','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','copier-a','owner-2','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS_TIME'::timestamptz);"
+CLAIM2="SELECT public.production_capability_claim_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','cccccccc-cccc-cccc-cccc-cccccccccccc','copier-a','owner-3','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
 OUT1=$(mktemp); OUT2=$(mktemp)
 cap -Atq -c "$CLAIM2" >"$OUT1" & P1=$!
 cap -Atq -c "$CLAIM2" >"$OUT2" & P2=$!

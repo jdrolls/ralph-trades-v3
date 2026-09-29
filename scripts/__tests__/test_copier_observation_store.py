@@ -94,7 +94,7 @@ def store(): return DurableCopierObservationStore(FakeDB)
 def test_record_replay_is_durable_across_store_instances():
     desired, plan, binding = _binding()
     store().record(binding, desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=verifier(), now=NOW)
-    with pytest.raises(RuntimeError, match='replay or durable intent'):
+    with pytest.raises(RuntimeError, match='record refused'):
         store().record(binding, desired=desired, exclusions=evidence(), plan=plan, tabs=tabs(), observer_verifier=verifier(), now=NOW)
 
 
