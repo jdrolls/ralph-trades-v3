@@ -390,9 +390,9 @@ async def confirm_broker_flat(trader: CrossTradeTrader, account_name: str) -> tu
             account_name=account_name, raise_on_degraded=True
         )
     except CrossTradeAPIError as e:
-        return False, f"crosstrade_get_positions_failed: {e}"
+        return False, f"crosstrade_get_positions_failed: {type(e).__name__}"
     except Exception as e:
-        return False, f"crosstrade_get_positions_unexpected: {type(e).__name__}: {e}"
+        return False, f"crosstrade_get_positions_unexpected: {type(e).__name__}"
     if positions:
         details = ", ".join(f"{p.instrument} net={p.net_pos}" for p in positions)
         return False, f"open broker positions: {details}"
@@ -408,7 +408,7 @@ async def confirm_broker_orders_clear(
             account_name=account_name, raise_on_degraded=True,
         )
     except Exception as e:
-        return False, f"crosstrade_get_orders_failed: {type(e).__name__}: {e}"
+        return False, f"crosstrade_get_orders_failed: {type(e).__name__}"
     if orders:
         return False, f"working broker orders: {len(orders)}"
     return True, None

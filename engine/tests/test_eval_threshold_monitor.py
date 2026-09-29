@@ -506,6 +506,30 @@ async def test_1580_broker_flat_check_rejects_degraded_position_reads():
     )
 
 
+@pytest.mark.asyncio
+async def test_broker_gate_errors_do_not_return_exception_text():
+    secret_url = "https://hooks.example/private?key=must-not-escape"
+    position_trader = SimpleNamespace(
+        get_positions=AsyncMock(side_effect=etm.CrossTradeAPIError(secret_url)),
+    )
+    flat, position_error = await etm.confirm_broker_flat(
+        position_trader, "APEX2573690000058",
+    )
+    assert flat is False
+    assert position_error == "crosstrade_get_positions_failed: CrossTradeAPIError"
+    assert "must-not-escape" not in position_error
+
+    order_trader = SimpleNamespace(
+        get_orders=AsyncMock(side_effect=RuntimeError(secret_url)),
+    )
+    clear, order_error = await etm.confirm_broker_orders_clear(
+        order_trader, "APEX2573690000058",
+    )
+    assert clear is False
+    assert order_error == "crosstrade_get_orders_failed: RuntimeError"
+    assert "must-not-escape" not in order_error
+
+
 def test_1580_reconcile_refuses_manual_or_ambiguous_transition_shape():
     session = _FakeSession(strategies=[])
     row = {

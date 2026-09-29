@@ -291,6 +291,29 @@ def test_gate_b_crosstrade_error_returns_3():
     assert "manual override by operator" in sent[0]
 
 
+def test_broker_gate_errors_do_not_return_exception_text():
+    secret_url = "https://hooks.example/private?key=must-not-escape"
+
+    async def fail_positions(*_args, **_kwargs):
+        from src.crosstrade.client import CrossTradeAPIError
+        raise CrossTradeAPIError(secret_url)
+
+    async def fail_orders(*_args, **_kwargs):
+        raise RuntimeError(secret_url)
+
+    position_ok, position_error = asyncio.run(
+        mep.confirm_broker_flat(SimpleNamespace(get_positions=fail_positions), "A1"),
+    )
+    orders_ok, orders_error = asyncio.run(
+        mep.confirm_broker_orders_clear(SimpleNamespace(get_orders=fail_orders), "A1"),
+    )
+    assert position_ok is False
+    assert position_error == "crosstrade_get_positions_failed: CrossTradeAPIError"
+    assert orders_ok is False
+    assert orders_error == "crosstrade_get_orders_failed: RuntimeError"
+    assert "must-not-escape" not in (position_error + orders_error)
+
+
 def test_post_pass_order_check_is_strict_and_account_scoped():
     trader = SimpleNamespace(
         get_orders=AsyncMock(return_value=[{"account": "APEX2573690000058"}])
