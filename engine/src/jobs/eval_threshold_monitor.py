@@ -9,8 +9,8 @@ sim master), the account is:
   1. Marked `status='eval_passed'`, `eval_pass_date=NOW()`.
   2. Every `live_strategies.is_enabled=false` on rows joining to the
      PFA's sim master.
-  3. CrossTrade `flatten_account` fired against the broker account
-     (defense-in-depth; the pre-check should already have confirmed flat).
+  3. Broker positions and working orders rechecked read-only after commit;
+     any residual exposure is explicitly paged, never auto-flattened.
   4. Telegram alert posted with `%{http_code}` check (silent-failure
      prevention per CLAUDE.md gotcha guidance).
 
@@ -205,7 +205,7 @@ BACKFILL_PROFIT_TARGET_QUERY = text(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Detect eval prop-farm accounts that crossed their profit target and auto-flatten followers."
+        description="Detect eval prop-farm accounts that crossed their profit target and verify broker flatness."
     )
     parser.add_argument(
         "--dry-run",
@@ -220,7 +220,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-crosstrade",
         action="store_true",
-        help="Skip CrossTrade flatten_account call (use when CrossTrade is down or for unit tests).",
+        help="Skip CrossTrade broker verification (use when CrossTrade is down or for unit tests).",
     )
     return parser.parse_args()
 
@@ -274,7 +274,9 @@ def send_telegram(message: str, no_telegram: bool) -> None:
         sys.path.insert(0, scripts_dir)
     from notify import notify
 
-    if "EVAL PASS —" in message:
+    if "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message:
+        alert_type, severity = "eval_pass_postcommit_broker_exposure", "CRITICAL"
+    elif "EVAL PASS —" in message:
         alert_type, severity = "eval_threshold_passed", "INFO"
     elif "FAILED" in message or " error on " in message:
         alert_type, severity = "eval_threshold_monitor_failure", "CRITICAL"
@@ -397,6 +399,21 @@ async def confirm_broker_flat(trader: CrossTradeTrader, account_name: str) -> tu
     return True, None
 
 
+async def confirm_broker_orders_clear(
+    trader: CrossTradeTrader, account_name: str,
+) -> tuple[bool, Optional[str]]:
+    """Fail closed unless CrossTrade reports no active orders for this account."""
+    try:
+        orders = await trader.get_orders(
+            account_name=account_name, raise_on_degraded=True,
+        )
+    except Exception as e:
+        return False, f"crosstrade_get_orders_failed: {type(e).__name__}: {e}"
+    if orders:
+        return False, f"working broker orders: {len(orders)}"
+    return True, None
+
+
 def handle_eval_pass(
     session,
     row: dict,
@@ -489,7 +506,7 @@ def handle_eval_pass(
         )
         return "deferred_broker_error"
 
-    # --- Gates clear: flip status, disable strategies, fire flatten.
+    # --- Gates clear: flip status and disable strategies.
     disabled: list[int] = []
     if not args.dry_run:
         # Serialize final cash truth with the NinjaTrader snapshot writer and
@@ -701,36 +718,39 @@ def handle_eval_pass(
             if s.get("is_enabled"):
                 disabled.append(int(s["id"]))
 
-    # Fire CrossTrade flatten_account (defense-in-depth; broker should be flat).
-    flatten_summary = ""
+    # Verify the exact broker account again after the state transition. This is
+    # read-only: a position can open between Gate B and commit, and
+    # flatten_account would cancel its protective OCO before closing it.
+    broker_summary = ""
     if trader is not None and not args.no_crosstrade and not args.dry_run:
-        try:
-            flatten_result = asyncio.run(trader.flatten_account(account_name))
-            if flatten_result["ok"]:
-                if flatten_result["flattened"] == 0:
-                    flatten_summary = "flatten: already flat"
-                else:
-                    flatten_summary = (
-                        f"flatten: sent {flatten_result['flattened']} closeposition(s)"
-                    )
-            else:
-                flatten_summary = (
-                    f"flatten: PARTIAL ({flatten_result['flattened']} ok, "
-                    f"{flatten_result['failed']} failed)"
-                )
-        except Exception as e:
-            log.error(
-                "flatten_account_call_failed: account=%s error=%s",
-                account_name,
-                str(e),
+        flat, flat_error = asyncio.run(confirm_broker_flat(trader, account_name))
+        orders_clear, orders_error = asyncio.run(
+            confirm_broker_orders_clear(trader, account_name),
+        )
+        residual_error = "; ".join(
+            error for error in (flat_error, orders_error) if error
+        )
+        if not flat or not orders_clear:
+            broker_summary = f"🚨 POST-PASS BROKER EXPOSURE — {residual_error}"
+            log.critical(
+                "eval_pass_postcommit_broker_exposure: account_id=%s account=%s reason=%s",
+                account_id, account_name, residual_error,
             )
-            flatten_summary = f"flatten: ERROR ({type(e).__name__})"
+            send_telegram(
+                f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+                f"Account: {account_name} ({firm})\n"
+                f"Reason: {residual_error}\n"
+                "Action: no automatic close was sent; inspect the account and its protective orders.",
+                args.no_telegram,
+            )
+        else:
+            broker_summary = "broker: flat; no working orders (post-pass verified)"
     elif args.dry_run:
-        flatten_summary = "flatten: SKIPPED (dry-run)"
+        broker_summary = "broker verification: SKIPPED (dry-run)"
     elif args.no_crosstrade:
-        flatten_summary = "flatten: SKIPPED (--no-crosstrade)"
+        broker_summary = "broker verification: SKIPPED (--no-crosstrade)"
     else:
-        flatten_summary = "flatten: SKIPPED (no trader)"
+        broker_summary = "broker verification: SKIPPED (no trader)"
 
     if disabled:
         disabled_text = "Followers disabled: " + ", ".join(str(i) for i in disabled)
@@ -745,7 +765,7 @@ def handle_eval_pass(
         f"{format_money(target_balance)} target.\n"
         f"Balance: {format_money(new_balance)}\n"
         f"{disabled_text}\n"
-        f"{flatten_summary}\n"
+        f"{broker_summary}\n"
         f"Activate PA manually."
     )
     log.warning(
@@ -757,7 +777,7 @@ def handle_eval_pass(
         format_money(new_balance),
         format_money(target_balance),
         disabled_text,
-        flatten_summary,
+        broker_summary,
     )
     send_telegram(msg, args.no_telegram)
     return "passed_no_strategies" if not disabled and sim_account is None else "passed"

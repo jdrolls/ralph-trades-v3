@@ -19,11 +19,12 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -290,6 +291,22 @@ def test_gate_b_crosstrade_error_returns_3():
     assert "manual override by operator" in sent[0]
 
 
+def test_post_pass_order_check_is_strict_and_account_scoped():
+    trader = SimpleNamespace(
+        get_orders=AsyncMock(return_value=[{"account": "APEX2573690000058"}])
+    )
+
+    clear, error = asyncio.run(
+        mep.confirm_broker_orders_clear(trader, "APEX2573690000058")
+    )
+
+    assert clear is False
+    assert error == "working broker orders: 1"
+    trader.get_orders.assert_awaited_once_with(
+        account_name="APEX2573690000058", raise_on_degraded=True,
+    )
+
+
 def _async_noop():
     """Helper — an awaitable that immediately resolves to None."""
     async def _f():
@@ -393,6 +410,32 @@ def test_happy_path_no_crosstrade_returns_0_and_audits():
     assert len(disables) == 2
 
 
+def test_manual_pass_rechecks_account_read_only_without_flatten():
+    session = _FakeSession(account_row=_eval_row(), strategies=[])
+    trader = SimpleNamespace(
+        get_positions=AsyncMock(return_value=[]),
+        get_orders=AsyncMock(return_value=[]),
+        flatten_account=AsyncMock(),
+        client=SimpleNamespace(close=AsyncMock()),
+    )
+    sent = []
+
+    with _patch_session(session), \
+         patch.object(mep, "send_telegram",
+                      lambda msg, no_tg: sent.append(msg) or (True, "OK")), \
+         patch.object(mep, "init_trader", lambda no_ct: trader):
+        exit_code = mep.run(_args(no_crosstrade=False, yes=True))
+
+    assert exit_code == 0
+    assert session.committed is True
+    assert trader.get_positions.await_count == 2  # Gate B and post-commit check
+    trader.get_orders.assert_awaited_once_with(
+        account_name="BX103090-05", raise_on_degraded=True,
+    )
+    trader.flatten_account.assert_not_awaited()
+    assert any("post-pass verified" in message for message in sent)
+
+
 # ---------------------------------------------------------------------------
 # --dry-run
 # ---------------------------------------------------------------------------
@@ -437,18 +480,33 @@ def test_send_telegram_drops_parse_mode():
     captured = {}
 
     class _FakeResp:
-        status_code = 200
-        text = "ok"
+        status = 200
 
-    def _fake_post(url, json=None, timeout=None):
-        captured["url"] = url
-        captured["json"] = json
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def getcode(self):
+            return self.status
+
+    def _fake_urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["data"] = request.data
         captured["timeout"] = timeout
         return _FakeResp()
 
+    notification = sys.modules["notify"]
     with patch.object(mep, "TELEGRAM_BOT_TOKEN", "xxx"), \
          patch.object(mep, "TELEGRAM_CHAT_ID", "111"), \
-         patch.object(mep.requests, "post", _fake_post):
+         patch.object(notification, "_load_telegram_environment", lambda: None), \
+         patch.dict(notification.os.environ, {
+             "TELEGRAM_BOT_TOKEN": "xxx", "TELEGRAM_CHAT_ID": "111",
+         }), \
+         patch.object(notification.urlrequest, "urlopen", _fake_urlopen), \
+         patch.object(notification, "_append_alert_fire", lambda **_row: True), \
+         patch.object(notification, "_send_buzz_alert", lambda *_args, **_kwargs: None):
         ok, audit = mep.send_telegram(
             "instrument <NQ.v.0> failed: <oops>",
             no_telegram=False,
@@ -456,28 +514,45 @@ def test_send_telegram_drops_parse_mode():
 
     assert ok is True and audit == "OK"
     assert captured, "requests.post must have been called"
-    assert "parse_mode" not in captured["json"], (
+    from urllib.parse import parse_qs
+
+    payload = parse_qs(captured["data"].decode())
+    assert "parse_mode" not in payload, (
         "M3 regression: parse_mode reappeared — '<' in user-controlled "
         "strings will 400 the request and silently lose the alert"
     )
-    assert "<NQ.v.0>" in captured["json"]["text"]
-    assert "<oops>" in captured["json"]["text"]
+    assert "<NQ.v.0>" in payload["text"][0]
+    assert "<oops>" in payload["text"][0]
 
 
 def test_send_telegram_non_200_returns_failed():
     """A 401/404/5xx must yield (False, 'FAILED:<code>') not silent OK."""
     class _FakeResp:
-        status_code = 401
-        text = "Unauthorized"
+        status = 401
 
+        def getcode(self):
+            return self.status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    notification = sys.modules["notify"]
     with patch.object(mep, "TELEGRAM_BOT_TOKEN", "xxx"), \
          patch.object(mep, "TELEGRAM_CHAT_ID", "111"), \
-         patch.object(mep.requests, "post",
-                      lambda url, json, timeout: _FakeResp()):
+         patch.object(notification, "_load_telegram_environment", lambda: None), \
+         patch.dict(notification.os.environ, {
+             "TELEGRAM_BOT_TOKEN": "xxx", "TELEGRAM_CHAT_ID": "111",
+         }), \
+         patch.object(notification.urlrequest, "urlopen", lambda *_args, **_kwargs: _FakeResp()), \
+         patch.object(notification, "_append_alert_fire", lambda **_row: True), \
+         patch.object(notification, "_send_buzz_alert", lambda *_args, **_kwargs: None):
         ok, audit = mep.send_telegram("msg", no_telegram=False)
 
     assert ok is False
-    assert audit == "FAILED:401"
+    assert audit == "FAILED:delivery"
 
 
 # ---------------------------------------------------------------------------

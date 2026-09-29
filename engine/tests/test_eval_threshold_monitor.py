@@ -25,6 +25,7 @@ Covers all four sub-fixes:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -229,6 +230,62 @@ def test_h1_no_trigger_raise_completes_normally():
     assert outcome == "passed"
     assert session.committed is True
     assert session.rolled_back is False
+
+
+def test_post_pass_residual_position_pages_without_account_flatten():
+    session = _FakeSession(strategies=[])
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "sim_account_id": 7,
+    }
+    trader = SimpleNamespace(flatten_account=AsyncMock())
+    broker_reads = AsyncMock(side_effect=[
+        (True, None),
+        (False, "open broker positions: NQ JUN26 net=1"),
+    ])
+    sent = []
+
+    with (
+        patch.object(etm, "confirm_broker_flat", broker_reads),
+        patch.object(
+            etm, "confirm_broker_orders_clear", AsyncMock(return_value=(True, None)),
+        ) as order_read,
+        patch.object(etm, "send_telegram", lambda msg, _: sent.append(msg)),
+    ):
+        outcome = etm.handle_eval_pass(
+            session,
+            row,
+            etm.Decimal("53000"),
+            etm.Decimal("53000"),
+            trader=trader,
+            args=_args(no_crosstrade=False),
+        )
+
+    assert outcome == "passed"
+    assert session.committed is True
+    assert broker_reads.await_count == 2
+    order_read.assert_awaited_once_with(trader, "APEX2573690000058")
+    trader.flatten_account.assert_not_awaited()
+    assert any("POST-PASS BROKER EXPOSURE" in message for message in sent)
+    assert any("no automatic close was sent" in message for message in sent)
+
+
+def test_post_pass_working_order_check_is_strict_and_account_scoped():
+    trader = SimpleNamespace(
+        get_orders=AsyncMock(return_value=[{"account": "APEX2573690000058", "instrument": "NQ JUN26"}])
+    )
+
+    clear, error = asyncio.run(
+        etm.confirm_broker_orders_clear(trader, "APEX2573690000058")
+    )
+
+    assert clear is False
+    assert error == "working broker orders: 1"
+    trader.get_orders.assert_awaited_once_with(
+        account_name="APEX2573690000058", raise_on_degraded=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -674,29 +731,54 @@ def test_m3_send_telegram_drops_parse_mode():
     captured = {}
 
     class _FakeResp:
-        status_code = 200
-        text = "ok"
+        status = 200
 
-    def _fake_post(url, json=None, timeout=None):
-        captured["url"] = url
-        captured["json"] = json
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def _fake_urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["data"] = request.data
         captured["timeout"] = timeout
         return _FakeResp()
 
     with patch.object(etm, "TELEGRAM_BOT_TOKEN", "xxx"), \
-         patch.object(etm, "TELEGRAM_CHAT_ID", "111"), \
-         patch.object(etm.requests, "post", _fake_post):
-        etm.send_telegram(
-            "instrument <NQ.v.0> failed: <oops>",
-            no_telegram=False,
+         patch.object(etm, "TELEGRAM_CHAT_ID", "111"):
+        # `send_telegram` routes through scripts.notify, whose durable audit
+        # and secondary sink are unrelated to this payload-shape regression.
+        # Keep this test hermetic: never reach the local or production DB or
+        # spawn the Buzz notifier.
+        scripts_dir = etm.os.path.abspath(
+            etm.os.path.join(etm.os.path.dirname(__file__), "../../scripts")
         )
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import notify as notification
+
+        with patch.object(notification, "_load_telegram_environment", lambda: None), \
+             patch.dict(notification.os.environ, {
+                 "TELEGRAM_BOT_TOKEN": "xxx", "TELEGRAM_CHAT_ID": "111",
+             }), \
+             patch.object(notification.urlrequest, "urlopen", _fake_urlopen), \
+             patch.object(notification, "_append_alert_fire", lambda **_row: True), \
+             patch.object(notification, "_send_buzz_alert", lambda *_args, **_kwargs: None):
+            etm.send_telegram(
+                "instrument <NQ.v.0> failed: <oops>",
+                no_telegram=False,
+            )
 
     assert captured, "requests.post must have been called"
-    assert "parse_mode" not in captured["json"], (
+    from urllib.parse import parse_qs
+
+    payload = parse_qs(captured["data"].decode())
+    assert "parse_mode" not in payload, (
         "M3 regression: parse_mode reappeared in Telegram payload — "
         "an unescaped '<' in user-controlled strings will 400 the request"
     )
     # The raw '<' must survive end-to-end (no escaping done client-side
     # since the issue spec said 'drop is simpler').
-    assert "<NQ.v.0>" in captured["json"]["text"]
-    assert "<oops>" in captured["json"]["text"]
+    assert "<NQ.v.0>" in payload["text"][0]
+    assert "<oops>" in payload["text"][0]
