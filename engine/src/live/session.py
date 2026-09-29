@@ -255,11 +255,12 @@ def cme_exit_segment_close(instrument: Optional[str], dt: datetime) -> Optional[
 
 
 def cme_exit_send_status(instrument: Optional[str], dt: datetime) -> Optional[bool]:
-    """Whether a session-flatten close can be sent before the known segment close.
+    """Whether a CrossTrade close can be sent before the known segment close.
 
     The buffer covers CrossTrade's 15-second webhook timeout plus scheduler
-    overhead. This gate is deliberately for the session-flatten path only;
-    it does not alter entry, risk, or other emergency-exit controls.
+    overhead. All closeposition paths use this guard because even an emergency
+    close cancels protective orders before the market order can fill. An
+    unproven reopen fails closed and pages for attended broker verification.
     """
     et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
     try:
