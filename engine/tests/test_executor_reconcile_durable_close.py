@@ -567,7 +567,7 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     opened_at = (datetime.now(timezone.utc) - timedelta(hours=3)).replace(tzinfo=None)
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = SimpleNamespace(
-        quantity=1, opened_at=opened_at, avg_entry_price=100.0,
+        id=21682, quantity=1, opened_at=opened_at, avg_entry_price=100.0,
     )
     context = MagicMock()
     context.__enter__.return_value = db
@@ -586,6 +586,7 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     assert received["not_before"] == opened_at
     assert received["max_lookback_seconds"] is None
     assert received["expected_entry_price"] == 100.0
+    assert received["expected_strategy_id"] == strategy.id
     assert "avg_entry_price" in str(db.execute.call_args.args[0])
 
 

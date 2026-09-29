@@ -27,6 +27,8 @@ private methods exercised directly):
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from src.live.executor import StrategyExecutor
 
 
@@ -60,15 +62,75 @@ def _patched_db(fetchone_return):
     return cm, db
 
 
-def _patched_closure_proof_db(fill_rows, order_events):
-    """Return distinct execution and native Filled-order event result sets."""
+def _patched_closure_proof_db(
+    fill_rows, order_events, lifetime_rows=None, live_order_rows=None,
+    bypass_event_order_time=False,
+):
+    """Return proof rows while honoring the SQL identity/time predicates."""
     db = MagicMock()
 
     def execute(statement, _params):
         result = MagicMock()
-        result.fetchall.return_value = (
-            order_events if "FROM nt_order_events" in str(statement) else fill_rows
-        )
+        sql = str(statement)
+        params = _params or {}
+
+        def scoped(rows):
+            kept = []
+            for row in rows:
+                row_account = getattr(row, "account", None) or getattr(
+                    row, "effective_account", None
+                ) or getattr(row, "sim_broker_account_name", None) or getattr(
+                    row, "sim_account_name", None
+                ) or getattr(row, "proven_account", None)
+                if row_account is not None and str(row_account).strip().casefold() != str(
+                    params.get("account", "")
+                ).strip().casefold():
+                    continue
+                row_order_id = getattr(row, "order_id", None)
+                if row_order_id is None:
+                    row_order_id = getattr(row, "id", None)
+                if (
+                    not (bypass_event_order_time and "FROM nt_order_events" in sql)
+                    and params.get("order_id") is not None
+                    and str(row_order_id or "").strip() != str(
+                    params["order_id"]
+                    ).strip()
+                ):
+                    continue
+                row_time = getattr(row, "nt_time", None)
+                if row_time is None:
+                    row_time = getattr(row, "filled_at", None)
+                if row_time is not None:
+                    if (
+                        not (bypass_event_order_time and "FROM nt_order_events" in sql)
+                        and params.get("start_t") is not None
+                        and row_time < params["start_t"]
+                    ):
+                        continue
+                    if (
+                        not (bypass_event_order_time and "FROM nt_order_events" in sql)
+                        and params.get("end_t") is not None
+                        and row_time > params["end_t"]
+                    ):
+                        continue
+                strategy_id = getattr(row, "live_strategy_id", None)
+                if params.get("strategy_id") is not None and strategy_id is not None and int(
+                    strategy_id
+                ) != int(params["strategy_id"]):
+                    continue
+                kept.append(row)
+            return kept
+
+        if "FROM nt_order_events" in sql:
+            result.fetchall.return_value = scoped(order_events)
+        elif "FROM live_orders" in sql:
+            result.fetchall.return_value = scoped(live_order_rows or [])
+        elif "SELECT nt_time, instrument, side, price, quantity, order_id" in sql:
+            result.fetchall.return_value = scoped(
+                fill_rows if lifetime_rows is None else lifetime_rows
+            )
+        else:
+            result.fetchall.return_value = scoped(fill_rows)
         return result
 
     db.execute.side_effect = execute
@@ -442,6 +504,242 @@ def test_market_closure_proof_accepts_unique_durable_position_lifetime_fill():
         )
     assert out == 4323.3
     assert db.execute.call_args_list[0].args[1]["start_t"] < old_fill
+
+
+def test_market_closure_proof_accepts_sell_via_unique_filled_live_order_link():
+    """Production-shaped short entry links through matched_order_id to this seat."""
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    exit_time = datetime.now(timezone.utc)
+    exit_fill = SimpleNamespace(
+        price=99.0, quantity=1, nt_time=exit_time, side="Long",
+        instrument="GC DEC26", order_id="short-close-1", account="SimRalph-10",
+    )
+    entry_fill = SimpleNamespace(
+        price=104.9375, quantity=1, nt_time=opened_at, side="Short",
+        instrument="GC DEC26", order_id="nt-entry-365", account="SimRalph-10",
+        matched_position_id=None, matched_order_id=24458,
+    )
+    close_event = SimpleNamespace(
+        order_id="short-close-1", order_action="BuyToCover", quantity=1,
+        nt_time=exit_time, instrument="GC DEC26", account="SimRalph-10",
+    )
+    entry_event = SimpleNamespace(
+        order_id="nt-entry-365", order_action="Sell", quantity=1,
+        nt_time=opened_at, instrument="GC DEC26", account="SimRalph-10",
+    )
+    live_entry = SimpleNamespace(
+        id=24458, live_strategy_id=365, effective_account="SimRalph-10",
+        contract_symbol="GC DEC26", action="Sell", order_type="Bracket",
+        status="Filled", quantity=1, filled_quantity=1, avg_fill_price=104.9375,
+        created_at=opened_at.replace(tzinfo=None), filled_at=opened_at.replace(tzinfo=None),
+    )
+    prefix_neighbor_order = SimpleNamespace(
+        id=24459, live_strategy_id=999, effective_account="SimRalph-10",
+        contract_symbol="GCL DEC26", action="Sell", order_type="Market",
+        status="Filled", quantity=1, filled_quantity=1, avg_fill_price=104.9375,
+        created_at=opened_at.replace(tzinfo=None), filled_at=opened_at.replace(tzinfo=None),
+    )
+    cm, db = _patched_closure_proof_db(
+        [exit_fill], [close_event, entry_event], lifetime_rows=[entry_fill, exit_fill],
+        live_order_rows=[live_entry, prefix_neighbor_order],
+    )
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimRalph-10", "GC", -1, not_before=opened_at,
+            max_lookback_seconds=None, expected_entry_price=104.9375,
+            expected_strategy_id=365,
+        )
+    assert out == 99.0
+    entry_event_query = next(
+        call for call in db.execute.call_args_list
+        if "FROM nt_order_events" in str(call.args[0])
+        and call.args[1].get("order_id") == "nt-entry-365"
+    )
+    entry_event_sql, entry_event_params = str(entry_event_query.args[0]), entry_event_query.args[1]
+    assert "LOWER(BTRIM(account)) = LOWER(:account)" in entry_event_sql
+    assert "order_id = :order_id" in entry_event_sql
+    assert "nt_time >= :start_t AND nt_time <= :end_t" in entry_event_sql
+    assert entry_event_params == {
+        "account": "simralph-10", "order_id": "nt-entry-365",
+        "start_t": opened_at - timedelta(seconds=60),
+        "end_t": opened_at + timedelta(seconds=60),
+    }
+    order_query = next(
+        call for call in db.execute.call_args_list if "FROM live_orders lo" in str(call.args[0])
+    )
+    order_sql, order_params = str(order_query.args[0]), order_query.args[1]
+    assert "JOIN live_strategies ls ON ls.id = lo.live_strategy_id" in order_sql
+    assert "JOIN sim_accounts sa ON sa.id = ls.sim_account_id" in order_sql
+    assert "lo.contract_symbol LIKE :instr_like" in order_sql
+    assert "lo.created_at >= :start_t AND lo.created_at <= :end_t" in order_sql
+    assert order_params == {
+        "account": "simralph-10", "instr_like": "GC%", "quantity": 1,
+        "start_t": opened_at.replace(tzinfo=None) - timedelta(seconds=60),
+        "end_t": opened_at.replace(tzinfo=None) + timedelta(seconds=60),
+    }
+    assert "LOWER(COALESCE(NULLIF(BTRIM(lo.effective_account), '')" in order_sql
+    assert "COALESCE(sa.broker_account_name, sa.name)" in order_sql
+    assert "lo.created_at >= :start_t AND lo.created_at <= :end_t" in order_sql
+
+
+@pytest.mark.parametrize("candidate_rows", [
+    [],
+    [SimpleNamespace(
+        id=24458, live_strategy_id=999, effective_account="SimRalph-10",
+        contract_symbol="GC DEC26", action="Sell", order_type="Market",
+        status="Filled", quantity=1, filled_quantity=1, avg_fill_price=104.9375,
+        created_at=None, filled_at=None,
+    )],
+])
+def test_market_closure_proof_rejects_unmatched_or_other_strategy_sell_order(candidate_rows):
+    """A nearest native match is insufficient without a unique seat-owned order."""
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    exit_time = datetime.now(timezone.utc)
+    exit_fill = SimpleNamespace(
+        price=99.0, quantity=1, nt_time=exit_time, side="Long",
+        instrument="GC DEC26", order_id="short-close-1", account="SimRalph-10",
+    )
+    entry_fill = SimpleNamespace(
+        price=104.9375, quantity=1, nt_time=opened_at, side="Short",
+        instrument="GC DEC26", order_id="nt-entry-365", account="SimRalph-10",
+        matched_position_id=None, matched_order_id=24458,
+    )
+    events = [
+        SimpleNamespace(order_id="short-close-1", order_action="BuyToCover", quantity=1,
+                        nt_time=exit_time, instrument="GC DEC26", account="SimRalph-10"),
+        SimpleNamespace(order_id="nt-entry-365", order_action="Sell", quantity=1,
+                        nt_time=opened_at, instrument="GC DEC26", account="SimRalph-10"),
+    ]
+    cm, _db = _patched_closure_proof_db(
+        [exit_fill], events, lifetime_rows=[entry_fill, exit_fill],
+        live_order_rows=candidate_rows,
+    )
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimRalph-10", "GC", -1, not_before=opened_at,
+            max_lookback_seconds=None, expected_entry_price=104.9375,
+            expected_strategy_id=365,
+        )
+    assert out == 0.0
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["wrong-position-side", "position-only-link", "duplicate-filled-events",
+     "entry-price-mismatch", "ambiguous-live-orders"],
+)
+def test_market_closure_proof_rejects_ambiguous_sell_alias(scenario):
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    exit_time = datetime.now(timezone.utc)
+    entry_side = "Long" if scenario == "wrong-position-side" else "Short"
+    entry_position_id = 999 if scenario == "wrong-position-side" else 21682
+    matched_order_id = 24458 if scenario == "ambiguous-live-orders" else None
+    entry_fill = SimpleNamespace(
+        price=100.0, quantity=1, nt_time=opened_at, side=entry_side,
+        instrument="GC DEC26", order_id="short-entry-1", account="SimCT-Apex3",
+        matched_position_id=entry_position_id if matched_order_id is None else None,
+        matched_order_id=matched_order_id,
+    )
+    exit_fill = SimpleNamespace(
+        price=99.0, quantity=1, nt_time=exit_time, side="Long",
+        instrument="GC DEC26", order_id="short-close-1", account="SimCT-Apex3",
+    )
+    close_event = SimpleNamespace(
+        order_id="short-close-1", order_action="BuyToCover", quantity=1,
+        nt_time=exit_time, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+    entry_event = SimpleNamespace(
+        order_id="short-entry-1", order_action="Sell", quantity=1,
+        nt_time=opened_at, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+    entry_events = [entry_event]
+    if scenario == "duplicate-filled-events":
+        entry_events.append(SimpleNamespace(
+            order_id="short-entry-1", order_action="Sell", quantity=1,
+            nt_time=opened_at + timedelta(seconds=1), instrument="GC DEC26",
+            account="SimCT-Apex3",
+        ))
+    candidates = []
+    if scenario == "ambiguous-live-orders":
+        for order_id in (24458, 24459):
+            candidates.append(SimpleNamespace(
+                id=order_id, live_strategy_id=365, effective_account="SimCT-Apex3",
+                contract_symbol="GC DEC26", action="Sell", order_type="Market",
+                status="Filled", quantity=1, filled_quantity=1, avg_fill_price=100.0,
+                created_at=opened_at.replace(tzinfo=None),
+                filled_at=opened_at.replace(tzinfo=None),
+            ))
+    cm, _db = _patched_closure_proof_db(
+        [exit_fill], [close_event, *entry_events],
+        lifetime_rows=[entry_fill, exit_fill], live_order_rows=candidates,
+    )
+    expected_price = 100.5 if scenario == "entry-price-mismatch" else 100.0
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1, not_before=opened_at,
+            max_lookback_seconds=None, expected_entry_price=expected_price,
+            expected_strategy_id=365,
+        )
+    assert out == 0.0
+
+
+@pytest.mark.parametrize(
+    "entry_event_changes",
+    [
+        {"order_id": "other-entry-order"},
+        {"account": "OtherAccount"},
+        {"instrument": "SI DEC26"},
+        {"nt_time": "outside_window"},
+        {"quantity": 2},
+    ],
+    ids=["wrong-order-id", "wrong-account", "wrong-instrument", "out-of-window", "wrong-quantity"],
+)
+def test_market_closure_proof_rejects_sell_entry_event_identity_mismatch(entry_event_changes):
+    """Sell acceptance still requires exact native account/order/root/qty/time proof."""
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    exit_time = datetime.now(timezone.utc)
+    exit_fill = SimpleNamespace(
+        price=99.0, quantity=1, nt_time=exit_time,
+        side="Long", instrument="GC DEC26", classification="matched_order",
+        order_id="short-close-1", account="SimCT-Apex3",
+    )
+    entry_fill = SimpleNamespace(
+        price=100.0, quantity=1, nt_time=opened_at,
+        side="Short", instrument="GC DEC26", classification="matched_order",
+        order_id="short-entry-1", account="SimCT-Apex3",
+        matched_position_id=21682, matched_order_id=None,
+    )
+    close_event = SimpleNamespace(
+        order_id="short-close-1", order_action="BuyToCover", quantity=1,
+        nt_time=exit_time, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+    entry_event_values = {
+        "order_id": "short-entry-1", "order_action": "Sell", "quantity": 1,
+        "nt_time": opened_at, "instrument": "GC DEC26", "account": "SimCT-Apex3",
+    }
+    entry_event_values.update(entry_event_changes)
+    if entry_event_values["nt_time"] == "outside_window":
+        entry_event_values["nt_time"] = opened_at + timedelta(seconds=120)
+    mismatched_entry_event = SimpleNamespace(**entry_event_values)
+    cm, _db = _patched_closure_proof_db(
+        [exit_fill], [close_event, mismatched_entry_event],
+        lifetime_rows=[entry_fill, exit_fill], bypass_event_order_time=True,
+    )
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1, not_before=opened_at,
+            max_lookback_seconds=None, expected_entry_price=100.0,
+            expected_strategy_id=365,
+        )
+    assert out == 0.0
 
 
 def test_open_position_closure_crossing_is_rederived_from_durable_open_time():
