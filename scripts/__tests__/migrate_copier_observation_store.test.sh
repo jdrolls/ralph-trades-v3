@@ -130,7 +130,6 @@ observer_sig() {
   local claim="$1" intent="$2" obs="$3" replay="$4" observed="$5" digest="${6:-$DIGEST}"
   admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"desired_topology_digest\":%s,\"durable_intent_id\":%s,\"exclusion_attestation_digest\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observation_source\":%s,\"observed_at\":%s,\"observer_id\":%s,\"repair_plan_digest\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('$claim'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$intent'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$obs'::text)::text,to_jsonb('windows_uia'::text)::text,to_jsonb(to_char('$observed'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$replay'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$digest'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')"
 }
-SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-a'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('11111111-1111-1111-1111-111111111111'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$OBS'::text)::text,to_jsonb(to_char('$OBS_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-key-123456'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
 SIG="$(observer_sig claim-a 11111111-1111-1111-1111-111111111111 "$OBS" replay-key-123456 "$OBS_TIME")"
 RECORD="SELECT public.production_capability_record_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
 if runtime -c "$RECORD" >/dev/null 2>&1; then
@@ -164,7 +163,7 @@ admin >/dev/null 2>&1 <<'SQL' &
 BEGIN;
 SELECT is_active FROM public.production_capability_kill_switch WHERE singleton FOR UPDATE;
 SELECT pg_advisory_xact_lock(1617001);
-SELECT pg_sleep(2);
+SELECT pg_sleep(0.5);
 COMMIT;
 SQL
 KILL_LOCKER=$!
@@ -193,6 +192,7 @@ done
 [[ "$UPDATER_BLOCKED" == 1 ]] || fail 'kill-switch updater was not observed waiting on the locked row'
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'post-claim guard accepted stale kill-switch state after lock wait'
 wait "$KILL_UPDATER"; wait "$KILL_LOCKER"
+[[ "$(admin -Atq -c "SELECT extract(epoch FROM clock_timestamp() - observed_at) BETWEEN 0 AND 10 FROM public.production_capability_copier_observations WHERE observation_id='$OBS'")" == t ]] || fail 'lock scenario exceeded signed observation freshness window'
 pass 'post-claim guard resamples kill switch after lock wait'
 # Restore a healthy kill-switch baseline before independent negative checks.
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
@@ -213,7 +213,6 @@ pass 'NULL grant and lease predecessors fail closed'
 # remains fresh throughout claim and post-lock revalidation assertions.
 NEG_OBS='obs-negative-123456'
 NEG_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
-NEG_SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-negative'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('66666666-6666-6666-6666-666666666666'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$NEG_OBS'::text)::text,to_jsonb(to_char('$NEG_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-negative-1'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
 NEG_SIG="$(observer_sig claim-negative 66666666-6666-6666-6666-666666666666 "$NEG_OBS" replay-negative-1 "$NEG_TIME")"
 NEG_RECORD="SELECT public.production_capability_record_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$NEG_RECORD")" == t ]] || fail 'negative observation record'
@@ -254,7 +253,6 @@ pass 'missing observation fails closed'
 # one can insert the immutable claim row.
 OBS2='obs-concurrent-123'
 OBS2_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
-SIG2=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-b'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$OBS2'::text)::text,to_jsonb(to_char('$OBS2_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-key-223456'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
 SIG2="$(observer_sig claim-b bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb "$OBS2" replay-key-223456 "$OBS2_TIME")"
 RECORD2="SELECT public.production_capability_record_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$RECORD2")" == t ]] || fail 'second observation record'
