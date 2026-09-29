@@ -450,6 +450,33 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
     mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
 
 
+@pytest.mark.asyncio
+async def test_notify_flatten_cross_close_blocked_releases_dedup_after_http_failure(
+    executor: StrategyExecutor,
+) -> None:
+    """A Telegram HTTP error leaves the next session monitor eligible to retry."""
+    strat = _full_strat("SimCT-Bulenox-2")
+    mock_should_fire = AsyncMock(return_value=True)
+    mock_acknowledge = AsyncMock()
+    fake_post = AsyncMock(return_value=SimpleNamespace(status_code=503))
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.should_fire", new=mock_should_fire), \
+         patch("src.live._alert_dedup.acknowledge", new=mock_acknowledge):
+        delivered = await executor._notify_flatten_cross_close_blocked(
+            strat, ct_instrument="MES.v.0", source="session_close",
+        )
+
+    assert delivered is False
+    mock_acknowledge.assert_awaited_once_with(
+        "flatten_cross_close_blocked", "simct-bulenox-2:mes",
+    )
+
+
 def test_notify_post_session_flatten_stuck_suppressed_on_simralph(
     executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
 ) -> None:

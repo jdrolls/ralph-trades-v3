@@ -2431,6 +2431,7 @@ class StrategyExecutor:
         self._last_reconcile_check: float = 0.0
         # Dedup: don't send a reconcile-mismatch Telegram more than once per 5 min per strategy
         self._last_mismatch_alert_sent: dict[int, float] = {}
+        self._session_cross_close_alert_tasks: set["asyncio.Task[None]"] = set()
 
         # #571 Ask #2 / #904: NT tick clocks currently suspected FROZEN.
         # Populated by _check_stale_ticks each recovery cycle. Roots are kept for
@@ -10398,7 +10399,7 @@ class StrategyExecutor:
 
     async def _notify_flatten_cross_close_blocked(
         self, strategy: "LiveStrategy", ct_instrument: str, source: str
-    ) -> None:
+    ) -> bool:
         """#906 (P2): page when a safety flatten was REFUSED because ≥2 seats share
         the broker account + base instrument, so an account-wide `closeposition`
         would cross-close a sibling's live position. Deduped (per account+base key)
@@ -10414,21 +10415,25 @@ class StrategyExecutor:
                 "telegram_suppressed_forward_test: alert=flatten_cross_close_blocked strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
-            return
+            return True
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
-            return
-        from src.live._alert_dedup import should_fire
+            log.error(
+                "telegram_flatten_cross_close_blocked_missing_credentials: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+        from src.live._alert_dedup import acknowledge, should_fire
         acct = (strategy.broker_account_name or "").strip().lower()
         base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
         if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
             record_fire(
                 "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
-            return
+            return True
         msg = (
             "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
             f"A <b>{source}</b> safety flatten for strategy {strategy.id} on "
@@ -10444,13 +10449,26 @@ class StrategyExecutor:
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                response = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+                status_code = getattr(response, "status_code", None)
+                if isinstance(status_code, int) and status_code >= 400:
+                    raise RuntimeError(
+                        f"Telegram returned HTTP {status_code} for cross-close alert",
+                    )
                 delivered = True
         except Exception as e:
             log.warning("telegram_flatten_cross_close_blocked_failed: %s", str(e))
         record_fire(
             "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
+        if not delivered:
+            # should_fire reserves the dedupe row before the transport attempt;
+            # release it on a failed delivery so the in-memory retry can reach
+            # Telegram instead of being suppressed for six hours.
+            await acknowledge("flatten_cross_close_blocked", f"{acct}:{base}")
+        return delivered
 
     async def _notify_post_session_flatten_stuck(
         self, strategy: "LiveStrategy", ct_instrument: str, consecutive_failures: int
@@ -11811,21 +11829,51 @@ class StrategyExecutor:
         return True
 
     def _schedule_session_cross_close_alert(
-        self, strategy: LiveStrategy, ct_instrument: str,
+        self, strategy: LiveStrategy, ct_instrument: str, session_date: date,
     ) -> None:
         """Page a blocked session close without holding the single monitor loop."""
+        alerted_dates = getattr(self, "_session_flatten_cross_close_alerted_dates", None)
+        if alerted_dates is None:
+            alerted_dates = {}
+            self._session_flatten_cross_close_alerted_dates = alerted_dates
+
+        def release_dedupe() -> None:
+            if alerted_dates.get(strategy.id) == session_date:
+                alerted_dates.pop(strategy.id, None)
+
         async def deliver() -> None:
             try:
-                await self._notify_flatten_cross_close_blocked(
+                delivered = await self._notify_flatten_cross_close_blocked(
                     strategy, ct_instrument, "session_close",
                 )
+                if delivered is False:
+                    release_dedupe()
+                    log.error(
+                        "session_flatten_cross_close_page_not_delivered: strategy_id=%d; eligible for retry",
+                        strategy.id,
+                    )
             except Exception as exc:  # noqa: BLE001 — alert delivery cannot stall other seats
+                release_dedupe()
                 log.error(
                     "session_flatten_cross_close_page_failed: strategy_id=%d error=%s",
                     strategy.id, str(exc),
                 )
 
-        asyncio.create_task(deliver())
+        tasks = getattr(self, "_session_cross_close_alert_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._session_cross_close_alert_tasks = tasks
+        try:
+            task = asyncio.create_task(deliver())
+        except RuntimeError as exc:
+            release_dedupe()
+            log.error(
+                "session_flatten_cross_close_page_schedule_failed: strategy_id=%d error=%s",
+                strategy.id, str(exc),
+            )
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _flatten_session_strategy(self, strategy: LiveStrategy) -> None:
         """Attempt one snapshotted session flatten without fabricating a close."""
@@ -11903,7 +11951,9 @@ class StrategyExecutor:
                         strategy.id, strategy.broker_account_name, ct_instrument,
                     )
                     if should_alert:
-                        self._schedule_session_cross_close_alert(strategy, ct_instrument)
+                        self._schedule_session_cross_close_alert(
+                            strategy, ct_instrument, session_date,
+                        )
                     return
                 getattr(self, "_session_flatten_cross_close_blocked_dates", {}).pop(strategy.id, None)
                 getattr(self, "_session_flatten_cross_close_retry_at", {}).pop(strategy.id, None)

@@ -277,6 +277,47 @@ async def test_session_cross_close_block_pages_once_and_rechecks_without_starvin
     assert strategy.current_position == 0
 
 
+@pytest.mark.asyncio
+async def test_session_cross_close_alert_task_is_retained_and_failed_delivery_can_retry() -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=True))
+    session_date = clock.now.date()
+    executor._session_flatten_cross_close_alerted_dates = {strategy.id: session_date}
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def notify(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+            return False
+        return True
+
+    executor._notify_flatten_cross_close_blocked = notify
+    executor._schedule_session_cross_close_alert(strategy, "NQ.v.0", session_date)
+    await started.wait()
+    assert len(executor._session_cross_close_alert_tasks) == 1
+
+    release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # let done callback discard the strong reference
+    assert executor._session_cross_close_alert_tasks == set()
+    assert strategy.id not in executor._session_flatten_cross_close_alerted_dates
+
+    # The failed page released its per-day claim; the next collision check can
+    # schedule a retry, whose successful delivery retains the dedupe date.
+    executor._session_flatten_cross_close_alerted_dates[strategy.id] = session_date
+    executor._schedule_session_cross_close_alert(strategy, "NQ.v.0", session_date)
+    await asyncio.gather(*tuple(executor._session_cross_close_alert_tasks))
+    await asyncio.sleep(0)
+    assert calls == 2
+    assert executor._session_flatten_cross_close_alerted_dates[strategy.id] == session_date
+    assert executor._session_cross_close_alert_tasks == set()
+
+
 @pytest.mark.parametrize(
     ("instant", "expected"),
     [
