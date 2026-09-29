@@ -330,8 +330,12 @@ def test_lifetime_exit_lookup_accepts_delayed_fill_but_rejects_later_activity(mo
         order_id="native-close-1", order_action="Sell", quantity=1,
         nt_time=exit_time, instrument="MES DEC26",
     )
+    entry_event = SimpleNamespace(
+        order_id="native-entry-1", order_action="Buy", quantity=1,
+        nt_time=opened_at + timedelta(milliseconds=250), instrument="MES DEC26",
+    )
 
-    def resolve(later_rows):
+    def resolve(later_rows, entry_events=None):
         calls = []
         db = MagicMock()
 
@@ -342,7 +346,10 @@ def test_lifetime_exit_lookup_accepts_delayed_fill_but_rejects_later_activity(mo
             if "FROM nt_executions" in sql and "SELECT nt_time, instrument" not in sql:
                 result.fetchall.return_value = [fill]
             elif "FROM nt_order_events" in sql:
-                result.fetchall.return_value = [event]
+                if params["order_id"] == "native-close-1":
+                    result.fetchall.return_value = [event]
+                else:
+                    result.fetchall.return_value = list(entry_events or [])
             elif "SELECT nt_time, instrument, side" in sql:
                 result.fetchall.return_value = later_rows
             else:
@@ -364,13 +371,39 @@ def test_lifetime_exit_lookup_accepts_delayed_fill_but_rejects_later_activity(mo
         return price, calls
 
     original_entry = SimpleNamespace(
-        nt_time=opened_at, instrument="MES DEC26", side="Long",
-        price=100.0, quantity=1,
+        nt_time=opened_at + timedelta(milliseconds=250), instrument="MES DEC26", side="Long",
+        price=100.0, quantity=1, order_id="native-entry-1",
     )
-    price, calls = resolve([original_entry])
+    price, calls = resolve([original_entry], [entry_event])
     assert price == 101.25
     assert calls[0][1]["start_t"] == opened_at
     assert calls[0][1]["start_t"] < exit_time - timedelta(seconds=900)
+    lifetime_query = next(params for sql, params in calls if "SELECT nt_time, instrument, side, price, quantity, order_id" in sql)
+    assert lifetime_query["position_opened_at"] == opened_at - timedelta(seconds=2)
+    entry_event_query = next(
+        (sql, params) for sql, params in calls
+        if "FROM nt_order_events" in sql and params["order_id"] == "native-entry-1"
+    )
+    assert entry_event_query[1]["account"] == "simct-test"
+    assert "LOWER(BTRIM(account)) = LOWER(:account)" in entry_event_query[0]
+    assert "order_id = :order_id" in entry_event_query[0]
+
+    # The timestamp tolerance alone is insufficient: without the independently
+    # matched account/root/order/action/quantity Filled event, refuse the proof.
+    price, _calls = resolve([original_entry], [])
+    assert price == 0.0
+    wrong_entry_evidence = SimpleNamespace(
+        order_id="native-entry-1", order_action="Buy", quantity=2,
+        nt_time=entry_event.nt_time, instrument="MES DEC26",
+    )
+    price, _calls = resolve([original_entry], [wrong_entry_evidence])
+    assert price == 0.0
+    wrong_root_evidence = SimpleNamespace(
+        order_id="native-entry-1", order_action="Buy", quantity=1,
+        nt_time=entry_event.nt_time, instrument="MNQ DEC26",
+    )
+    price, _calls = resolve([original_entry], [wrong_root_evidence])
+    assert price == 0.0
 
     later_fill = SimpleNamespace(
         nt_time=now - timedelta(minutes=10), instrument="MES DEC26", side="Long",

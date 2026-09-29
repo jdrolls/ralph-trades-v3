@@ -3731,7 +3731,7 @@ class StrategyExecutor:
                         "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                         strategy.id, instrument,
                     )
-                    self._quarantine_orphan(strategy, instrument, suppress_recovery=self.broker == "crosstrade")
+                    self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=self.broker == "crosstrade")
                     await self._notify_flatten_failure(strategy, instrument)
             except Exception as exc:
                 log.error(
@@ -7298,7 +7298,7 @@ class StrategyExecutor:
                     strategy.id, instrument,
                 )
                 if self.broker == "crosstrade":
-                    self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
+                    self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
                 # #1854 review round-3 MED: this method is now the PRIMARY
                 # handler for post-Sent NT stop rejections (the async watcher
                 # funnels here) — a failed flatten is a naked seat Ralph may
@@ -7545,7 +7545,7 @@ class StrategyExecutor:
                         strategy.id, instrument,
                     )
                     if self.broker == "crosstrade":
-                        self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
+                        self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
                     # The flatten failed and there is NO protective stop on this
                     # position (by design). Escalate to the #575 naked path — it
                     # pages immediately and re-attempts the flatten when
@@ -8139,7 +8139,7 @@ class StrategyExecutor:
         #    the initial DISPATCHING page.
         if not ok:
             if self.broker == "crosstrade":
-                self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
+                self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
             try:
                 await self._notify_naked_bracket(
                     strategy, instrument, reason, confirmed_naked,
@@ -11680,10 +11680,34 @@ class StrategyExecutor:
             attempts = {}
             self._session_flatten_attempted_dates = attempts
         if attempts.get(strategy.id) == session_date:
-            return False
+            blocked_dates = getattr(self, "_session_flatten_cross_close_blocked_dates", {})
+            retry_at = getattr(self, "_session_flatten_cross_close_retry_at", {}).get(strategy.id)
+            if (
+                blocked_dates.get(strategy.id) != session_date
+                or retry_at is None
+                or self._session_flatten_now(session) < retry_at
+            ):
+                return False
         attempts[strategy.id] = session_date
         self._flatten_pending.add(strategy.id)
         return True
+
+    def _schedule_session_cross_close_alert(
+        self, strategy: LiveStrategy, ct_instrument: str,
+    ) -> None:
+        """Page a blocked session close without holding the single monitor loop."""
+        async def deliver() -> None:
+            try:
+                await self._notify_flatten_cross_close_blocked(
+                    strategy, ct_instrument, "session_close",
+                )
+            except Exception as exc:  # noqa: BLE001 — alert delivery cannot stall other seats
+                log.error(
+                    "session_flatten_cross_close_page_failed: strategy_id=%d error=%s",
+                    strategy.id, str(exc),
+                )
+
+        asyncio.create_task(deliver())
 
     async def _flatten_session_strategy(self, strategy: LiveStrategy) -> None:
         """Attempt one snapshotted session flatten without fabricating a close."""
@@ -11734,12 +11758,37 @@ class StrategyExecutor:
                 return
             if self.broker == "crosstrade":
                 if self._flatten_cross_close_risk(strategy.broker_account_name, ct_instrument):
+                    session_date = self._session_flatten_now(strategy.session).date()
+                    blocked_dates = getattr(self, "_session_flatten_cross_close_blocked_dates", None)
+                    if blocked_dates is None:
+                        blocked_dates = {}
+                        self._session_flatten_cross_close_blocked_dates = blocked_dates
+                    blocked_dates[strategy.id] = session_date
+                    retry_at = getattr(self, "_session_flatten_cross_close_retry_at", None)
+                    if retry_at is None:
+                        retry_at = {}
+                        self._session_flatten_cross_close_retry_at = retry_at
+                    retry_at[strategy.id] = self._session_flatten_now(strategy.session) + timedelta(seconds=5)
+                    alerted_dates = getattr(self, "_session_flatten_cross_close_alerted_dates", None)
+                    if alerted_dates is None:
+                        alerted_dates = {}
+                        self._session_flatten_cross_close_alerted_dates = alerted_dates
+                    should_alert = alerted_dates.get(strategy.id) != session_date
+                    if should_alert:
+                        # Claim page ownership before scheduling delivery. Keep the
+                        # close attempt pending for bounded rechecks without
+                        # repeatedly blocking the single session dispatcher.
+                        alerted_dates[strategy.id] = session_date
+                    terminal_pre_send = True
                     log.critical(
                         "session_flatten_cross_close_blocked: strategy_id=%d account=%s instrument=%s",
                         strategy.id, strategy.broker_account_name, ct_instrument,
                     )
-                    await self._notify_flatten_cross_close_blocked(strategy, ct_instrument, "session_close")
+                    if should_alert:
+                        self._schedule_session_cross_close_alert(strategy, ct_instrument)
                     return
+                getattr(self, "_session_flatten_cross_close_blocked_dates", {}).pop(strategy.id, None)
+                getattr(self, "_session_flatten_cross_close_retry_at", {}).pop(strategy.id, None)
                 # A closeposition ACK only proves webhook receipt. Do not send a
                 # second account-wide close when the broker-side outcome is still
                 # unknown; strict verification records the unresolved risk. The
@@ -11764,7 +11813,7 @@ class StrategyExecutor:
                             "session_flatten_missing_verified_price: strategy_id=%d account=%s instrument=%s",
                             strategy.id, strategy.broker_account_name, ct_instrument,
                         )
-                        self._quarantine_orphan(
+                        self._quarantine_failed_flatten(
                             strategy, ct_instrument,
                             suppress_recovery=self.broker == "crosstrade",
                         )
@@ -11784,7 +11833,7 @@ class StrategyExecutor:
                         "session_flatten_ledger_close_failed: strategy_id=%d account=%s instrument=%s",
                         strategy.id, strategy.broker_account_name, ct_instrument,
                     )
-                    self._quarantine_orphan(
+                    self._quarantine_failed_flatten(
                         strategy, ct_instrument,
                         suppress_recovery=self.broker == "crosstrade",
                     )
@@ -11795,12 +11844,13 @@ class StrategyExecutor:
                 ):
                     # No webhook was sent and no durable ambiguous-close claim
                     # exists. Keep the session attempt retryable for a later safe tick.
+                    strategy._last_flatten_refused_before_send = False
                     return
                 log.error(
                     "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
                     strategy.id, ct_instrument,
                 )
-                self._quarantine_orphan(
+                self._quarantine_failed_flatten(
                     strategy, ct_instrument,
                     suppress_recovery=self.broker == "crosstrade",
                 )
@@ -11813,7 +11863,7 @@ class StrategyExecutor:
             )
             if send_started:
                 try:
-                    self._quarantine_orphan(
+                    self._quarantine_failed_flatten(
                         strategy, ct_instrument,
                         suppress_recovery=self.broker == "crosstrade",
                     )
@@ -11842,7 +11892,8 @@ class StrategyExecutor:
                 # A transient calendar/collision exception before any broker
                 # mutation must not consume the only close attempt for this
                 # session. The next monitor tick rechecks market hours and the
-                # conservative send cutoff before it can send.
+                # conservative send cutoff before it can send. A known collision
+                # retains ownership under its explicit cooldown state above.
                 attempts = getattr(self, "_session_flatten_attempted_dates", None)
                 if attempts is not None:
                     attempts.pop(strategy.id, None)
@@ -12938,7 +12989,7 @@ class StrategyExecutor:
                     strategy.id,
                     ct_instrument,
                 )
-                self._quarantine_orphan(
+                self._quarantine_failed_flatten(
                     strategy, ct_instrument,
                     suppress_recovery=self.broker == "crosstrade",
                 )
@@ -13151,6 +13202,29 @@ class StrategyExecutor:
         )
         return True
 
+    def _quarantine_failed_flatten(
+        self, strategy: LiveStrategy, ct_instrument: str, *,
+        suppress_recovery: bool = False,
+    ) -> bool:
+        """Quarantine a failed close, except when the send was refused pre-mutation.
+
+        Consume the refusal marker here so it cannot suppress a later,
+        independent orphan quarantine for this strategy.
+        """
+        if self.broker == "crosstrade" and getattr(
+            strategy, "_last_flatten_refused_before_send", False,
+        ):
+            strategy._last_flatten_refused_before_send = False
+            log.warning(
+                "orphan_quarantine_skipped_pre_send_refusal: strategy_id=%d instrument=%s",
+                strategy.id, ct_instrument,
+            )
+            return False
+        self._quarantine_orphan(
+            strategy, ct_instrument, suppress_recovery=suppress_recovery,
+        )
+        return True
+
     def _quarantine_orphan(
         self, strategy: LiveStrategy, ct_instrument: str, *,
         suppress_recovery: bool = False,
@@ -13171,12 +13245,6 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
-        if getattr(strategy, "_last_flatten_refused_before_send", False):
-            log.warning(
-                "orphan_quarantine_skipped_pre_send_refusal: strategy_id=%d instrument=%s",
-                strategy.id, ct_instrument,
-            )
-            return
         if suppress_recovery:
             # A session closeposition may already have cancelled the seat's
             # OCO while its market close was rejected or its fill proof failed.
@@ -17036,6 +17104,7 @@ class StrategyExecutor:
                         if getattr(strategy, "_last_flatten_refused_before_send", False):
                             # Unsafe send window is a deliberate no-op, not an
                             # unknown broker outcome. Leave pending work retryable.
+                            strategy._last_flatten_refused_before_send = False
                             continue
                         # #906 (P1): #846 made the flatten DECISION fail-closed; this
                         # is the EXECUTION half. flatten_position returns False (or
@@ -17043,7 +17112,7 @@ class StrategyExecutor:
                         # open outside RTH. Persist a quarantine so a process
                         # restart cannot turn an unknown prior send into another
                         # account-wide close from orphan reconciliation.
-                        self._quarantine_orphan(
+                        self._quarantine_failed_flatten(
                             strategy, ct_instrument, suppress_recovery=True,
                         )
                         fails = self._post_session_flatten_failures.get(strategy.id, 0) + 1
@@ -17553,7 +17622,7 @@ class StrategyExecutor:
                 with get_db() as db:
                     lifetime_activity = db.execute(
                         text("""
-                            SELECT nt_time, instrument, side, price, quantity
+                            SELECT nt_time, instrument, side, price, quantity, order_id
                             FROM nt_executions
                             WHERE LOWER(BTRIM(account)) = LOWER(:account)
                               AND instrument LIKE :instr_like
@@ -17564,7 +17633,12 @@ class StrategyExecutor:
                         {
                             "account": account.strip().lower(),
                             "instr_like": base_symbol + "%",
-                            "position_opened_at": start_t,
+                            # DB opened_at is stamped from the application path,
+                            # while NT's native execution carries millisecond
+                            # precision. Include a small clock/precision window
+                            # before that stamp, then prove the exact originating
+                            # native order independently below.
+                            "position_opened_at": start_t - timedelta(seconds=2),
                             "end_t": end_t,
                         },
                     ).fetchall()
@@ -17580,29 +17654,81 @@ class StrategyExecutor:
                     for activity in exact_lifetime_activity
                 ):
                     return 0.0
-                # The originating entry can share opened_at's exact timestamp
-                # because the ledger row is inserted from that fill. Allow only
-                # one such row, and only when its full quantity and price match
-                # the durable position entry. Any later same-side execution is
+                # The originating entry can differ from opened_at by a small
+                # timestamp precision/clock offset because the ledger row is
+                # stamped by the application path. Allow only one nearby row
+                # when its exact native order has a matching Filled lifecycle
+                # event, quantity, and price. Any other same-side execution is
                 # an ambiguous scale-in and defers closure.
                 entry_side = "Long" if position_qty > 0 else "Short"
-                in_lifetime_entry_rows = [
+                same_side_lifetime_entries = [
                     activity for activity in exact_lifetime_activity
                     if getattr(activity, "side", None) == entry_side
-                    and start_t.timestamp() <= _fill_nt_epoch(activity) <= exit_fill_epoch
+                    and _fill_nt_epoch(activity) <= exit_fill_epoch
                 ]
-                if in_lifetime_entry_rows:
-                    matches_originating_entry = (
-                        len(in_lifetime_entry_rows) == 1
-                        and _fill_nt_epoch(in_lifetime_entry_rows[0]) == start_t.timestamp()
-                        and _exit_fill_qty(in_lifetime_entry_rows[0]) == abs(int(position_qty))
+                if same_side_lifetime_entries:
+                    originating_candidates = [
+                        activity for activity in same_side_lifetime_entries
+                        if abs(_fill_nt_epoch(activity) - start_t.timestamp()) <= 2.0
+                    ]
+                    # Any other same-side execution in the open-position lifetime
+                    # could be an untracked scale-in. Do not let a nearby candidate
+                    # excuse the remaining ambiguous activity.
+                    entry = originating_candidates[0] if (
+                        len(same_side_lifetime_entries) == 1
+                        and len(originating_candidates) == 1
+                    ) else None
+                    entry_order_id = str(getattr(entry, "order_id", "") or "").strip() if entry else ""
+                    matches_entry_values = bool(
+                        entry is not None
+                        and entry_order_id
+                        and _exit_fill_qty(entry) == abs(int(position_qty))
                         and expected_entry_price is not None
-                        and getattr(in_lifetime_entry_rows[0], "price", None) is not None
+                        and getattr(entry, "price", None) is not None
                         and math.isclose(
-                            float(in_lifetime_entry_rows[0].price),
-                            float(expected_entry_price), rel_tol=1e-10, abs_tol=1e-8,
+                            float(entry.price), float(expected_entry_price),
+                            rel_tol=1e-10, abs_tol=1e-8,
                         )
                     )
+                    matches_originating_entry = False
+                    if matches_entry_values:
+                        entry_actions = ("Buy",) if position_qty > 0 else ("SellShort",)
+                        entry_event_start = start_t - timedelta(seconds=60)
+                        entry_event_end = start_t + timedelta(seconds=60)
+                        with get_db() as db:
+                            entry_events = db.execute(
+                                text("""
+                                    SELECT order_id, order_action, quantity, nt_time, instrument
+                                    FROM nt_order_events
+                                    WHERE LOWER(BTRIM(account)) = LOWER(:account)
+                                      AND order_id = :order_id
+                                      AND LOWER(order_state) = 'filled'
+                                      AND nt_time >= :start_t AND nt_time <= :end_t
+                                """),
+                                {
+                                    "account": account.strip().lower(),
+                                    "order_id": entry_order_id,
+                                    "start_t": entry_event_start,
+                                    "end_t": entry_event_end,
+                                },
+                            ).fetchall()
+                        normalized_entry_actions = {
+                            action.replace("_", "").replace(" ", "").lower()
+                            for action in entry_actions
+                        }
+                        matching_entry_events = [
+                            event for event in entry_events
+                            if str(getattr(event, "order_id", "") or "").strip() == entry_order_id
+                            and str(getattr(event, "order_action", "") or "")
+                                .replace("_", "").replace(" ", "").strip().lower()
+                                in normalized_entry_actions
+                            and getattr(event, "quantity", None) is not None
+                            and int(event.quantity) == abs(int(position_qty))
+                            and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
+                            and (entry_event_epoch := _fill_nt_epoch(event)) is not None
+                            and entry_event_start.timestamp() <= entry_event_epoch <= entry_event_end.timestamp()
+                        ]
+                        matches_originating_entry = len(matching_entry_events) == 1
                     if not matches_originating_entry:
                         return 0.0
                 return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
@@ -19680,7 +19806,7 @@ class StrategyExecutor:
                                     "daily_loss_limit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                                     _s.id, _ct_instr,
                                 )
-                                self._quarantine_orphan(
+                                self._quarantine_failed_flatten(
                                     _s, _ct_instr,
                                     suppress_recovery=self.broker == "crosstrade",
                                 )
@@ -19774,7 +19900,7 @@ class StrategyExecutor:
                                 "heartbeat_time_exit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                                 _hb.id, _hb_instr,
                             )
-                            self._quarantine_orphan(
+                            self._quarantine_failed_flatten(
                                 _hb, _hb_instr,
                                 suppress_recovery=self.broker == "crosstrade",
                             )
@@ -19890,7 +20016,7 @@ class StrategyExecutor:
                                         "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
                                         strategy.id, ct_instrument,
                                     )
-                                    self._quarantine_orphan(
+                                    self._quarantine_failed_flatten(
                                         strategy, ct_instrument,
                                         suppress_recovery=self.broker == "crosstrade",
                                     )
@@ -20336,7 +20462,7 @@ class StrategyExecutor:
                                 "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                                 strategy.id, ct_instrument,
                             )
-                            self._quarantine_orphan(
+                            self._quarantine_failed_flatten(
                                 strategy, ct_instrument,
                                 suppress_recovery=self.broker == "crosstrade",
                             )

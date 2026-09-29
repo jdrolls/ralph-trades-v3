@@ -237,6 +237,46 @@ async def test_session_flatten_does_not_resend_an_ack_with_unknown_broker_outcom
     executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
 
 
+@pytest.mark.asyncio
+async def test_session_cross_close_block_pages_once_and_rechecks_without_starving_later_close(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    executor, strategy = _executor(clock, broker)
+    collision = {"active": True}
+    executor._flatten_cross_close_risk = lambda *_args: collision["active"]
+    _stub_nt_filled_order_events(monkeypatch, broker)
+    native_sleep = asyncio.sleep
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
+
+    await executor._flatten_session_strategy(strategy)
+    await native_sleep(0)
+    assert broker.send_times == []
+    assert executor._notify_flatten_cross_close_blocked.await_count == 1
+
+    # The 250ms deadline monitor cadence cannot reclaim the blocked attempt or
+    # repeatedly await a paging integration while other seats need dispatch.
+    await executor._flatten_session_strategy(strategy)
+    await native_sleep(0)
+    assert executor._notify_flatten_cross_close_blocked.await_count == 1
+    clock.advance(5)
+    await executor._flatten_session_strategy(strategy)
+    await native_sleep(0)
+    assert executor._notify_flatten_cross_close_blocked.await_count == 1
+    assert broker.send_times == []
+
+    # Once the sibling collision resolves, a bounded recheck can still send the
+    # genuine close during the remaining safe window.
+    collision["active"] = False
+    clock.advance(5)
+    await executor._flatten_session_strategy(strategy)
+    assert len(broker.send_times) == 1
+    assert strategy.current_position == 0
+
+
 @pytest.mark.parametrize(
     ("instant", "expected"),
     [

@@ -145,6 +145,9 @@ class _PendingHarness:
         )
         # The post-session path uses the production strict send+verify chokepoint.
         self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
+        self._quarantine_failed_flatten = ex_mod.StrategyExecutor._quarantine_failed_flatten.__get__(
+            self, type(self),
+        )
         self._is_cme_market_open = lambda **_kwargs: True
         # Workflow integration adds the stronger pre-close send-safety guard.
         # Keep this harness permissive so these tests isolate retry semantics.
@@ -397,11 +400,8 @@ def test_unsafe_flatten_refusal_does_not_claim_or_quarantine(monkeypatch):
     safe = {"value": False}
     harness._is_cme_exit_send_safe = lambda **_kwargs: safe["value"]
     harness._notify_flatten_deadline_missed = _noop_async
-    # Use the production quarantine implementation to verify it does not persist
-    # durable recovery suppression for a known no-send result.
-    harness._quarantine_orphan = ex_mod.StrategyExecutor._quarantine_orphan.__get__(
-        harness, type(harness),
-    )
+    quarantine_calls = []
+    harness._quarantine_orphan = lambda *args, **kwargs: quarantine_calls.append((args, kwargs))
 
     result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
         harness, type(harness),
@@ -412,9 +412,13 @@ def test_unsafe_flatten_refusal_does_not_claim_or_quarantine(monkeypatch):
     assert strategy.orphan_recovery_suppressed is False
     assert ct.flatten_calls == []
     # The subsequent caller's generic failure handling must remain harmless.
-    harness._quarantine_orphan(strategy, "MES.v.0", suppress_recovery=True)
+    assert harness._quarantine_failed_flatten(
+        strategy, "MES.v.0", suppress_recovery=True,
+    ) is False
     assert strategy.orphan_quarantined_at is None
     assert strategy.orphan_recovery_suppressed is False
+    assert strategy._last_flatten_refused_before_send is False
+    assert quarantine_calls == []
 
     # A later safe tick remains eligible and performs one verified send.
     safe["value"] = True
@@ -440,6 +444,24 @@ def test_flatten_booking_price_keeps_tradovate_bar_fallback():
     harness = type("PriceProbe", (), {"broker": "tradovate"})()
     price_fn = ex_mod.StrategyExecutor._flatten_booking_price.__get__(harness, type(harness))
     assert price_fn(strategy, 99.0) == (99.0, None)
+
+
+def test_pre_send_refusal_marker_is_consumed_and_cannot_skip_later_quarantine():
+    strategy = _Strategy()
+    strategy._last_flatten_refused_before_send = True
+    harness = type("QuarantineProbe", (), {"broker": "crosstrade"})()
+    later_quarantine = []
+    harness._quarantine_orphan = lambda *args, **kwargs: later_quarantine.append((args, kwargs))
+    quarantine_fn = ex_mod.StrategyExecutor._quarantine_failed_flatten.__get__(
+        harness, type(harness),
+    )
+
+    assert quarantine_fn(strategy, "MES.v.0", suppress_recovery=True) is False
+    assert strategy._last_flatten_refused_before_send is False
+    assert later_quarantine == []
+    # A later, independent orphan finding must still persist quarantine.
+    harness._quarantine_orphan(strategy, "MES.v.0", suppress_recovery=True)
+    assert len(later_quarantine) == 1
 
 
 if __name__ == "__main__":
