@@ -35,6 +35,9 @@ def test_python_signature_is_accepted_by_real_postgres(observed_at):
         key_id="observer-key-1", observer_id="observer-a", host="host-a",
         session_id="session-a", replay_key="python-replay-" + uuid4().hex[:20],
         claim_id="python-claim-" + uuid4().hex[:12],
+        desired_topology_digest="b" * 64,
+        exclusion_attestation_digest="c" * 64,
+        repair_plan_digest="d" * 64,
     )
     signature = sign_observer_receipt(copier_id, intent, unsigned, bytes.fromhex("11" * 32))
     conn = psycopg2.connect(dsn)

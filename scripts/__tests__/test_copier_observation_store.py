@@ -69,12 +69,8 @@ def _binding():
     desired, plan = desired_and_plan()
     intent = str(uuid4())
     unsigned = observation(intent=intent, replay='replay-' + intent.replace('-', '')[:16])
-    signed = unsigned.__class__(
-        unsigned.source, unsigned.observation_id, unsigned.observed_at, unsigned.topology_digest,
-        unsigned.xml_sha256, unsigned.key_id, unsigned.observer_id, unsigned.host,
-        unsigned.session_id, unsigned.replay_key, unsigned.claim_id,
-        sign_observer_receipt('sim-topology-a', intent, unsigned, b'observer-secret-1617-0123456789012345'),
-    )
+    signed = replace(unsigned, signature=sign_observer_receipt(
+        'sim-topology-a', intent, unsigned, b'observer-secret-1617-0123456789012345'))
     binding = bind_copier_repair_precondition(
         copier_id='sim-topology-a', durable_intent_id=intent, desired=desired,
         exclusions=evidence(), plan=plan, tabs=tabs(), observation=signed,
@@ -143,6 +139,10 @@ def test_migration_is_append_only_and_claim_is_atomic():
     assert 'FOR SHARE' in sql
     assert 'ON CONFLICT DO NOTHING' in sql
     assert 'operation <> \'copier_repair\'' in sql
+    assert "p_observation_source <> 'windows_uia'" in sql
+    assert 'c.copier_id IS DISTINCT FROM i.scope->>\'copier_id\'' in sql
+    assert 'o.copier_id IS DISTINCT FROM i.scope->>\'copier_id\'' in sql
+    assert 'COALESCE(public.production_capability_risk_is_current' in sql
     assert 'production_capability_copier_claims_no_mutation' in sql
     assert 'BEFORE TRUNCATE' in sql
     assert 'production_capability_copier_observer_keys' in sql

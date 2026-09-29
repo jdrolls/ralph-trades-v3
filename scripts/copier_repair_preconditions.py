@@ -33,6 +33,7 @@ _HEX = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _MAX_OBSERVATION_AGE_SECONDS = 10
 _MAX_EXCLUSION_AGE_SECONDS = 300
+_AUTHENTICATED_OBSERVATION_SOURCES = frozenset({"windows_uia"})
 
 
 def _utc(value: datetime) -> datetime | None:
@@ -214,6 +215,9 @@ class CopierObservationProvenance:
     replay_key: str | None = None
     claim_id: str | None = None
     signature: str | None = None
+    desired_topology_digest: str | None = None
+    exclusion_attestation_digest: str | None = None
+    repair_plan_digest: str | None = None
 
 
 class CopierObservationVerifier(Protocol):
@@ -297,7 +301,13 @@ def _observer_payload(copier_id: str, durable_intent_id: str,
         # for whole-second observations, so Python and the durable verifier
         # sign identical bytes.
         "observed_at": _utc(observation.observed_at).isoformat(timespec="microseconds"),
-        "topology_digest": observation.topology_digest, "xml_sha256": observation.xml_sha256,
+        "desired_topology_digest": observation.desired_topology_digest,
+        "exclusion_attestation_digest": observation.exclusion_attestation_digest,
+        "observation_source": observation.source,
+        "repair_plan_digest": observation.repair_plan_digest,
+        "topology_digest": observation.topology_digest,
+        "version": "copier-observer-receipt-v1",
+        "xml_sha256": observation.xml_sha256,
     }
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -385,7 +395,7 @@ def bind_copier_repair_precondition(
         raise ValueError("durable intent identity is malformed")
     if not isinstance(evidence_id, str) or not _TOKEN.fullmatch(evidence_id.strip()):
         raise ValueError("copier evidence identity is malformed")
-    if not isinstance(observation.source, str) or not observation.source.strip() or observation.source.strip().casefold().startswith("xml"):
+    if not isinstance(observation.source, str) or observation.source.strip() not in _AUTHENTICATED_OBSERVATION_SOURCES:
         raise ValueError("XML is corroboration only; trusted observation source is required")
     if not isinstance(observation.observation_id, str) or not _TOKEN.fullmatch(observation.observation_id.strip()):
         raise ValueError("observation identity is malformed")
@@ -415,6 +425,9 @@ def bind_copier_repair_precondition(
         raise ValueError("desired exclusions do not match attestation")
     if type(plan) is not CopierStatePlan or plan.excluded != desired.exclusions:
         raise ValueError("repair plan exclusions do not match desired state")
+    if (observation.desired_topology_digest, observation.exclusion_attestation_digest,
+            observation.repair_plan_digest) != (desired_digest, exclusion_digest, repair_digest):
+        raise ValueError("authenticated observer receipt is not bound to authorization digests")
     if not hasattr(observer_verifier, "verify"):
         raise ValueError("authenticated observer verifier is required")
     try:
@@ -463,6 +476,8 @@ def validate_copier_repair_precondition(
                 binding.observer_key_id, binding.observer_id, binding.observer_host,
                 binding.observer_session_id, binding.observer_replay_key,
                 binding.observer_claim_id, binding.observer_signature,
+                binding.desired_topology_digest, binding.exclusion_attestation_digest,
+                binding.repair_plan_digest,
             ), observer_verifier=observer_verifier, evidence_id=binding.evidence_id, now=now,
         )
     except (TypeError, ValueError):

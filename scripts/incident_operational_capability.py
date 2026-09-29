@@ -466,13 +466,12 @@ def execute_typed_capability(
     # not consume an intent. A reviewed adapter must be installed first.
     if executor is None or isinstance(executor, UnavailableOperationalExecutor):
         return _receipt(request, CapabilityResult.UNAVAILABLE)
-    if request.operation is CapabilityOperation.COPIER_REPAIR and (
-        copier_observation_store is None or copier_observation is None
-        or not hasattr(copier_observation_store, "claim")
-        or not hasattr(copier_observation_store, "revalidate")
-    ):
-        return _receipt(request, CapabilityResult.DENIED, CapabilityDenial.PREREQUISITE_INCOMPLETE)
-
+    # A durable observation proves what was seen; it cannot hold a database
+    # fence across a NinjaTrader side effect.  Until a reviewed synchronous
+    # adapter supplies that transaction-to-side-effect contract, copier repair
+    # remains unavailable even when a caller supplies an arbitrary executor.
+    if request.operation is CapabilityOperation.COPIER_REPAIR:
+        return _receipt(request, CapabilityResult.UNAVAILABLE)
     # Re-read trusted risk and durable predecessor evidence immediately before
     # consuming the one-shot intent. The store's guarded routine repeats the
     # durable check atomically; this second read closes the local stale window.

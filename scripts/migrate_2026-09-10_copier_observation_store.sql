@@ -39,6 +39,20 @@ CREATE TABLE IF NOT EXISTS public.production_capability_copier_observer_keys (
   secret bytea NOT NULL CHECK (octet_length(secret) >= 32),
   active boolean NOT NULL DEFAULT true
 );
+ALTER TABLE public.production_capability_copier_observer_keys
+  ADD COLUMN IF NOT EXISTS observation_source text NOT NULL DEFAULT 'windows_uia';
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.production_capability_copier_observer_keys'::regclass
+      AND conname = 'production_capability_observer_source_allowed'
+  ) THEN
+    ALTER TABLE public.production_capability_copier_observer_keys
+      ADD CONSTRAINT production_capability_observer_source_allowed
+      CHECK (observation_source = 'windows_uia');
+  END IF;
+END $$;
 
 -- A claim is a separate immutable fact. Recording an observation never marks a
 -- capability intent executable; claim insertion requires the exact claimed
@@ -101,7 +115,8 @@ BEGIN
      OR p_exclusion_attestation_digest IS NULL OR p_exclusion_attestation_digest !~ '^[0-9a-f]{64}$'
      OR p_repair_plan_digest IS NULL OR p_repair_plan_digest !~ '^[0-9a-f]{64}$'
      OR p_observed_topology_digest IS NULL OR p_observed_topology_digest !~ '^[0-9a-f]{64}$'
-     OR p_observation_source IS NULL OR p_observation_source !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+     OR p_observation_source IS NULL OR p_observation_source <> 'windows_uia'
+     OR p_observation_source !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
      OR p_observer_key_id IS NULL OR p_observer_key_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
      OR p_observer_id IS NULL OR p_observer_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
      OR p_observer_host IS NULL OR p_observer_host !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
@@ -117,14 +132,18 @@ BEGIN
     WHERE k.key_id = p_observer_key_id AND k.active
       AND k.observer_id = p_observer_id AND k.observer_host = p_observer_host
       AND k.observer_session_id = p_observer_session_id
+      AND k.observation_source = p_observation_source
       AND encode(public.production_capability_crypto_hmac(
-        format('{"claim_id":%s,"copier_id":%s,"durable_intent_id":%s,"host":%s,"key_id":%s,"observation_id":%s,"observed_at":%s,"observer_id":%s,"replay_key":%s,"session_id":%s,"topology_digest":%s,"version":"copier-observer-receipt-v1","xml_sha256":%s}',
+        format('{"claim_id":%s,"copier_id":%s,"desired_topology_digest":%s,"durable_intent_id":%s,"exclusion_attestation_digest":%s,"host":%s,"key_id":%s,"observation_id":%s,"observation_source":%s,"observed_at":%s,"observer_id":%s,"repair_plan_digest":%s,"replay_key":%s,"session_id":%s,"topology_digest":%s,"version":"copier-observer-receipt-v1","xml_sha256":%s}',
           to_jsonb(p_observer_claim_id)::text, to_jsonb(p_copier_id)::text,
-          to_jsonb(p_durable_intent_id::text)::text, to_jsonb(p_observer_host)::text,
+          to_jsonb(p_desired_topology_digest)::text, to_jsonb(p_durable_intent_id::text)::text,
+          to_jsonb(p_exclusion_attestation_digest)::text, to_jsonb(p_observer_host)::text,
           to_jsonb(p_observer_key_id)::text, to_jsonb(p_observation_id)::text,
+          to_jsonb(p_observation_source)::text,
           to_jsonb(to_char(p_observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00'))::text,
-          to_jsonb(p_observer_id)::text, to_jsonb(p_observer_replay_key)::text,
-          to_jsonb(p_observer_session_id)::text, to_jsonb(p_observed_topology_digest)::text,
+          to_jsonb(p_observer_id)::text, to_jsonb(p_repair_plan_digest)::text,
+          to_jsonb(p_observer_replay_key)::text, to_jsonb(p_observer_session_id)::text,
+          to_jsonb(p_observed_topology_digest)::text,
           COALESCE(to_jsonb(p_xml_sha256)::text, 'null')
         )::bytea, k.secret), 'hex') = p_observer_signature
   ) THEN RETURN false; END IF;
@@ -163,7 +182,8 @@ BEGIN
      OR p_exclusion_attestation_digest IS NULL OR p_exclusion_attestation_digest !~ '^[0-9a-f]{64}$'
      OR p_repair_plan_digest IS NULL OR p_repair_plan_digest !~ '^[0-9a-f]{64}$'
      OR p_observed_topology_digest IS NULL OR p_observed_topology_digest !~ '^[0-9a-f]{64}$'
-     OR p_observation_source IS NULL OR p_observation_source !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+     OR p_observation_source IS NULL OR p_observation_source <> 'windows_uia'
+     OR p_observation_source !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
      OR p_observer_key_id IS NULL OR p_observer_key_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
      OR p_observer_id IS NULL OR p_observer_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
      OR p_observer_host IS NULL OR p_observer_host !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
@@ -252,26 +272,30 @@ BEGIN
      OR i.operation <> 'copier_repair'
      OR EXISTS (SELECT 1 FROM public.production_capability_receipts WHERE intent_id = i.intent_id)
      OR NOT EXISTS (SELECT 1 FROM public.production_capability_receipt_outbox WHERE intent_id = i.intent_id)
-     OR NOT public.production_capability_risk_is_current(
+     OR COALESCE(public.production_capability_risk_is_current(
           i.risk_attestation_id, g.incident_id, g.grant_id, l.lease_id,
-          p_owner_id, g.scope_digest, i.source_intent_id, g.operation, g.scope)
+          p_owner_id, g.scope_digest, i.source_intent_id, g.operation, g.scope), false) IS NOT TRUE
      THEN RETURN false; END IF;
   SELECT * INTO c FROM public.production_capability_copier_observation_claims
    WHERE observation_id = p_observation_id FOR SHARE;
   IF NOT FOUND OR c.durable_intent_id IS DISTINCT FROM i.intent_id
      OR c.execution_claim_id IS DISTINCT FROM p_execution_claim_id
-     OR c.owner_id IS DISTINCT FROM p_owner_id THEN RETURN false; END IF;
+     OR c.owner_id IS DISTINCT FROM p_owner_id
+     OR c.copier_id IS DISTINCT FROM i.scope->>'copier_id' THEN RETURN false; END IF;
   SELECT * INTO o FROM public.production_capability_copier_observations
    WHERE observation_id = p_observation_id FOR SHARE;
   now_at := clock_timestamp();
   IF NOT FOUND OR o.durable_intent_id IS DISTINCT FROM i.intent_id
+     OR o.copier_id IS DISTINCT FROM i.scope->>'copier_id'
+     OR o.observation_source IS DISTINCT FROM 'windows_uia'
      OR o.observed_at > now_at OR o.observed_at < now_at - interval '10 seconds'
-     OR NOT EXISTS (
+     OR COALESCE((NOT EXISTS (
        SELECT 1 FROM public.production_capability_copier_observer_keys k
         WHERE k.key_id = o.observer_key_id AND k.active
           AND k.observer_id = o.observer_id AND k.observer_host = o.observer_host
           AND k.observer_session_id = o.observer_session_id
-     ) THEN RETURN false; END IF;
+          AND k.observation_source = o.observation_source
+     )), true) THEN RETURN false; END IF;
   RETURN true;
 END $$;
 
