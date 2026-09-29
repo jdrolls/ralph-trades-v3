@@ -15,7 +15,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 pass() { echo "PASS: $1"; }
 
 command -v docker >/dev/null || { echo 'SKIP: docker unavailable'; exit 0; }
-docker run -d --rm --name "$C" -e POSTGRES_PASSWORD="$PW" postgres:16 >/dev/null || fail 'postgres container'
+docker run -d --rm --name "$C" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PW" postgres:16 >/dev/null || fail 'postgres container'
 for _ in $(seq 1 60); do
   docker exec "$C" pg_isready -U postgres >/dev/null 2>&1 && break
   sleep 1
@@ -278,5 +278,12 @@ OLDRECORD="SELECT public.production_capability_record_copier_observation('obs-ex
 [[ "$(cap -Atq -c "$OLDRECORD")" == f ]] || fail 'expired observation was recorded'
 [[ "$(cap -Atq -c "SELECT public.production_capability_record_copier_observation('obs-altered-123','11111111-1111-1111-1111-111111111111','copier-a','bad','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-423456','claim-d','$SIG',NULL,clock_timestamp());")" == f ]] || fail 'altered digest was accepted'
 pass 'expired and altered observations fail closed'
+
+PORT="$(docker port "$C" 5432/tcp | sed -E 's/.*:([0-9]+)$/\1/')"
+[[ "$PORT" =~ ^[0-9]+$ ]] || fail 'disposable postgres loopback port'
+PGOPTIONS='-c role=ralph_production_capability' \
+  COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \
+  python3 -m pytest -q "$ROOT/scripts/__tests__/test_copier_observer_python_pg.py" || fail 'Python/PostgreSQL HMAC interoperability'
+pass 'Python/PostgreSQL HMAC interoperability'
 
 echo 'PASS: copier observation PostgreSQL integration suite'

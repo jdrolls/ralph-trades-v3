@@ -5,7 +5,7 @@ Run against the disposable migration fixture with
 The fixture must have the observer key ``observer-key-1`` enrolled with 32
 bytes of ``0x11`` and grant the test role the reviewed record function.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from uuid import uuid4
 
@@ -18,16 +18,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from copier_repair_preconditions import CopierObservationProvenance, sign_observer_receipt
 
 
-@pytest.mark.parametrize("observed_at", [
-    datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc),
-    datetime(2026, 9, 8, 12, 0, 0, 123456, tzinfo=timezone.utc),
-])
-def test_python_signature_is_accepted_by_real_postgres(observed_at):
+@pytest.mark.parametrize("microseconds", [0, 123456])
+def test_python_signature_is_accepted_by_real_postgres(microseconds):
     dsn = os.environ.get("COPIER_OBSERVER_PG_DSN")
     if not dsn:
         pytest.skip("set COPIER_OBSERVER_PG_DSN to the disposable migration fixture")
     copier_id = "python-interoperability-test"
-    intent = "11111111-1111-1111-1111-111111111111"
+    current = datetime.now(timezone.utc)
+    observed_at = current.replace(microsecond=microseconds)
+    if observed_at > current:
+        observed_at -= timedelta(seconds=1)
+    intent = str(uuid4())
     observation_id = "python-observation-" + uuid4().hex
     observed_digest = "a" * 64
     unsigned = CopierObservationProvenance(

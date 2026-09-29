@@ -538,37 +538,6 @@ def execute_typed_capability(
             intent_store, request, CapabilityDenial.EXECUTION_FENCE_FAILED,
         )
 
-    if request.operation is CapabilityOperation.COPIER_REPAIR:
-        try:
-            observation_matches = _copier_observation_matches_request(
-                copier_observation, request, trusted_clock(),
-            )
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
-            # A consumed intent must always be terminalized, even when the
-            # trusted observation/clock has a malformed shape.
-            observation_matches = False
-        if not observation_matches:
-            return _abort_consumed_intent(
-                intent_store, request, CapabilityDenial.PRECONDITION_EVIDENCE_INVALID,
-            )
-        try:
-            copier_observation_store.claim(
-                copier_observation, execution_claim_id, request.owner_id,
-            )
-        except Exception:
-            return _abort_consumed_intent(
-                intent_store, request, CapabilityDenial.PRECONDITION_EVIDENCE_INVALID,
-            )
-        try:
-            copier_observation_store.revalidate(
-                request.durable_intent.intent_id, execution_claim_id, request.owner_id,
-                copier_observation.observation_id,
-            )
-        except Exception:
-            return _abort_consumed_intent(
-                intent_store, request, CapabilityDenial.EXECUTION_FENCE_FAILED,
-            )
-
     # The reviewed executor contract is synchronous and cancellation-safe. Its
     # own transport/UI deadline must complete before returning; detached work is
     # forbidden because it could perform a late side effect after UNKNOWN.
