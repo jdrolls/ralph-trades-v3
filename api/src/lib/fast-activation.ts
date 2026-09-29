@@ -382,14 +382,20 @@ function responseFromEvent(event: Row, replayed: boolean): FastActivationRespons
   };
 }
 
-async function withCurrentAck(q: Query, response: FastActivationResponse, requestKey: string, dependencies: FastActivationDependencies): Promise<FastActivationResponse> {
+async function currentAckCutoff(q: Query): Promise<string> {
+  const clock = first(await q`SELECT clock_timestamp()::text AS cutoff`);
+  if (typeof clock?.cutoff !== 'string') throw new Error('database clock unavailable');
+  return clock.cutoff;
+}
+
+async function withCurrentAck(q: Query, response: FastActivationResponse, requestKey: string, dependencies: FastActivationDependencies, committedCutoff?: string | null): Promise<FastActivationResponse> {
   if (!response.assignment_id || !response.configuration_fingerprint) return response;
   try {
     // Database time preserves microsecond precision and excludes all pre-commit
     // receipts. Replays also demand a fresh observation of the current operation.
-    const clock = first(await q`SELECT clock_timestamp()::text AS cutoff`);
-    if (typeof clock?.cutoff !== 'string') throw new Error('database clock unavailable');
-    const ack = await waitForExactAck(q, response.assignment_id, response.configuration_fingerprint, response.authorization_revision, requestKey, clock.cutoff, dependencies);
+    const cutoff = committedCutoff === undefined ? await currentAckCutoff(q) : committedCutoff;
+    if (!cutoff) throw new Error('database clock unavailable');
+    const ack = await waitForExactAck(q, response.assignment_id, response.configuration_fingerprint, response.authorization_revision, requestKey, cutoff, dependencies);
     return { ...response, ...ack };
   } catch {
     // A failed receipt lookup must never erase the durable commit fact.
@@ -571,8 +577,12 @@ export async function activatePropFarm(request: FastActivationRequest, actor: st
     const code = typeof error === 'object' && error && 'code' in error ? String((error as { code?: unknown }).code) : '';
     return { outcome: code === '23505' ? 'conflict' : 'blocked', committed: false, enabled: false, replayed: false, assignment_id: null, prop_farm_account_id: null, authorization_revision: 0, configuration_fingerprint: null, runtime_state: 'not_loaded', detail: code === '23505' ? 'unique_conflict' : 'database_policy_blocked' };
   }
+  // Anchor receipt freshness immediately after commit. Optional diagnostic
+  // telemetry may take longer than an executor's first valid acknowledgement.
+  let committedCutoff: string | null = null;
+  try { committedCutoff = await currentAckCutoff(q); } catch { /* withCurrentAck reports unavailable */ }
   if (!committed.replayed && committed.assignment_id) {
     await warnStopFloorProxyRisk(q, committed.assignment_id, 'fast_activation', dependencies.telemetryTimeoutMs);
   }
-  return withCurrentAck(q, committed, request.idempotency_key, dependencies);
+  return withCurrentAck(q, committed, request.idempotency_key, dependencies, committedCutoff);
 }

@@ -275,6 +275,32 @@ async function main(): Promise<void> {
   assert(await count('live_strategy_execution_authorizations') === 1, 'new enabled real seat receives its direct authorization');
 
   await setup();
+  // The executor's exact receipt can arrive while optional diagnostics are
+  // running. Its DB timestamp must still be newer than the post-commit cutoff.
+  const receiptDuringTelemetryDb = new Proxy(db, {
+    apply(target, context, args) {
+      if (String(args[0]?.[0]).includes('SELECT ls.sim_account_id, w.id AS winner_id')) {
+        return (async () => {
+          const assignment = (await db`SELECT id FROM live_strategies WHERE is_enabled=TRUE`)[0];
+          assert(assignment?.id, 'activation is committed before optional telemetry');
+          await db`INSERT INTO live_strategy_runtime_acknowledgements
+            (live_strategy_id, configuration_fingerprint, authorization_revision, state, observed_at)
+            VALUES (${assignment.id}, 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'loaded', clock_timestamp())`;
+          await Bun.sleep(50);
+          return Reflect.apply(target, context, args);
+        })();
+      }
+      return Reflect.apply(target, context, args);
+    },
+  });
+  const receiptDuringTelemetry = await activatePropFarm(direct, 'operator-a', receiptDuringTelemetryDb as never, {
+    preflight, acknowledgementTimeoutMs: 1_000,
+  });
+  assert(receiptDuringTelemetry.committed && receiptDuringTelemetry.outcome === 'loaded'
+    && receiptDuringTelemetry.runtime_state === 'loaded',
+  `executor receipt during optional telemetry remains fresh: ${JSON.stringify(receiptDuringTelemetry)}`);
+
+  await setup();
   const unavailableDb = new Proxy(db, {
     apply(target, context, args) {
       if (String(args[0]?.[0]).includes('SELECT clock_timestamp()::text')) throw new Error('simulated post-commit connection failure');
