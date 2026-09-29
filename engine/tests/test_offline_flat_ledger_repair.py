@@ -25,10 +25,11 @@ class _RawGlobalClient:
 
 def test_two_strict_flat_snapshots_validate_raw_global_envelopes_serially():
     client = _RawGlobalClient()
-    ok, reason = asyncio.run(repair._two_strict_flat_snapshots(
+    ok, reason, snapshot_at = asyncio.run(repair._two_strict_flat_snapshots(
         client, interval_s=0,
     ))
     assert ok
+    assert snapshot_at is not None
     assert "count-validated" in reason
     assert client.calls == ["/positions", "/orders", "/positions", "/orders"]
 
@@ -46,20 +47,22 @@ def test_two_strict_snapshots_refuse_any_global_exposure_or_working_order(positi
         "/positions": {"success": True, "count": len(positions), "positions": positions},
         "/orders": {"success": True, "count": len(orders), "orders": orders},
     })
-    ok, reason = asyncio.run(repair._two_strict_flat_snapshots(
+    ok, reason, snapshot_at = asyncio.run(repair._two_strict_flat_snapshots(
         client, interval_s=0,
     ))
     assert not ok
+    assert snapshot_at is None
     assert "global snapshot" in reason
     assert len(client.calls) == 2
 
 
 def test_two_strict_snapshots_fail_closed_on_degraded_read():
     client = _RawGlobalClient(error=RuntimeError("redacted"))
-    ok, reason = asyncio.run(repair._two_strict_flat_snapshots(
+    ok, reason, snapshot_at = asyncio.run(repair._two_strict_flat_snapshots(
         client, interval_s=0,
     ))
     assert not ok
+    assert snapshot_at is None
     assert "RuntimeError" in reason
     assert "redacted" not in reason
 
@@ -83,10 +86,11 @@ def test_two_strict_snapshots_fail_closed_on_incomplete_envelope(path, payload):
     }
     payloads[path] = payload
     client = _RawGlobalClient(payloads=payloads)
-    ok, reason = asyncio.run(repair._two_strict_flat_snapshots(
+    ok, reason, snapshot_at = asyncio.run(repair._two_strict_flat_snapshots(
         client, interval_s=0,
     ))
     assert not ok
+    assert snapshot_at is None
     assert "snapshot 1 failed" in reason
 
 
@@ -197,10 +201,13 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
     )
     db = MagicMock()
     calls = []
+    execution_order = []
 
-    def execute(statement, params):
+    def execute(statement, params=None):
+        params = params or {}
         sql = " ".join(str(statement).split())
         calls.append((sql, params))
+        execution_order.append(sql)
         result = MagicMock()
         if "FOR UPDATE OF lp, ls" in sql:
             result.fetchone.return_value = locked
@@ -217,16 +224,30 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
     context.__enter__.return_value = db
     context.__exit__.return_value = False
     monkeypatch.setattr(repair, "get_db", lambda: context)
+    monkeypatch.setattr(
+        repair, "_service_is_inactive",
+        lambda: execution_order.append("service-check") or True,
+    )
+    monkeypatch.setattr(repair.time, "monotonic", lambda: 100.0)
 
     receipt = SimpleNamespace(
         price=51795.0, exit_day=date(2026, 9, 29),
         exit_at=datetime(2026, 9, 29, 13, 34, 4, tzinfo=timezone.utc),
         order_id="native-exit", fill_ids=[48738], event_id=5,
+        entry_fill_id=48720, entry_order_id=321, entry_event_id=4,
     )
-    repair._commit_one(candidate, receipt, "operator-test")
+    repair._commit_one(candidate, receipt, "operator-test", snapshot_at=100.0)
 
     statements = [sql for sql, _params in calls]
     assert any("FOR UPDATE OF lp, ls" in sql for sql in statements)
+    assert "SET LOCAL lock_timeout = '5s'" in statements
+    assert "SET LOCAL statement_timeout = '15s'" in statements
+    assert execution_order.index("service-check") > next(
+        i for i, sql in enumerate(execution_order) if "FOR UPDATE OF lp, ls" in sql
+    )
+    assert execution_order.index("service-check") < next(
+        i for i, sql in enumerate(execution_order) if sql.startswith("UPDATE live_positions")
+    )
     assert any("closed_at IS NULL AND quantity = :qty" in sql for sql in statements)
     pos_update = next((sql, params) for sql, params in calls if sql.startswith("UPDATE live_positions"))
     assert "close_reason = COALESCE(close_reason, :close_reason)" in pos_update[0]
@@ -244,6 +265,90 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
     assert "application_name = :application_name" in audit_call[0]
     assert audit_call[1]["application_name"] == repair.APPLICATION_NAME
     assert any("set_config('application_name'" in sql for sql in statements)
+
+
+def test_snapshot_freshness_anchors_to_first_serial_request_start(monkeypatch):
+    now = [0.0]
+
+    class SlowClient(_RawGlobalClient):
+        async def get(self, path):
+            # Each request takes six seconds; the last response must not become
+            # the freshness timestamp for the full four-response proof.
+            started = now[0]
+            now[0] += 6.0
+            self.calls.append(path)
+            return self.payloads[path]
+
+    monkeypatch.setattr(repair.time, "monotonic", lambda: now[0])
+    client = SlowClient()
+    ok, _reason, snapshot_at = asyncio.run(
+        repair._two_strict_flat_snapshots(client, interval_s=0),
+    )
+    assert ok
+    assert snapshot_at == 0.0
+    assert now[0] - snapshot_at > repair.BROKER_SNAPSHOT_MAX_AGE_S
+
+
+@pytest.mark.parametrize(
+    "now,service_stopped,error",
+    [(121.0, True, "proof expired"), (100.0, False, "no longer confirmed stopped")],
+    ids=["stale-snapshot-after-lock", "executor-reactivated-after-lock"],
+)
+def test_commit_refuses_before_any_write_if_post_lock_gate_fails(
+    monkeypatch, now, service_stopped, error,
+):
+    from datetime import date, datetime, timezone
+
+    opened_at = datetime(2026, 9, 29, 13, 30)
+    candidate = SimpleNamespace(
+        strategy_id=491, strategy_winner_id="winner-1", sim_account_id=100,
+        position_id=21720, quantity=-1, avg_entry_price=51795.0,
+        point_value=5.0, daily_pnl=-20.0, total_pnl=120.0,
+        last_trade_date=date(2026, 9, 29), opened_at=opened_at,
+        contract_symbol="YM DEC26", effective_account="SimRalph-100",
+        broker_account="SimRalph-100", instrument_id="YM.v.0",
+        orphan_quarantined_at=None, recovery_suppressed=False,
+        close_reason="sl_overlap_flatten",
+    )
+    locked = SimpleNamespace(
+        id=21720, quantity=-1, opened_at=opened_at, avg_entry_price=51795.0,
+        contract_symbol="YM DEC26", effective_account="SimRalph-100",
+        current_position=-1, daily_pnl=-20.0, total_pnl=120.0,
+        last_trade_date=date(2026, 9, 29), orphan_quarantined_at=None,
+        recovery_suppressed=False, broker_account="SimRalph-100",
+        strategy_winner_id="winner-1", sim_account_id=100,
+        instrument_id="YM.v.0", point_value=5.0,
+        close_reason="sl_overlap_flatten",
+    )
+    statements = []
+    db = MagicMock()
+
+    def execute(statement, params=None):
+        sql = " ".join(str(statement).split())
+        statements.append(sql)
+        result = MagicMock()
+        if "FOR UPDATE OF lp, ls" in sql:
+            result.fetchone.return_value = locked
+        return result
+
+    db.execute.side_effect = execute
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(repair, "get_db", lambda: context)
+    monkeypatch.setattr(repair.time, "monotonic", lambda: now)
+    monkeypatch.setattr(repair, "_service_is_inactive", lambda: service_stopped)
+    receipt = SimpleNamespace(
+        price=51795.0, exit_day=date(2026, 9, 29),
+        exit_at=datetime(2026, 9, 29, 13, 34, 4, tzinfo=timezone.utc),
+        order_id="native-exit", fill_ids=[48738], event_id=5,
+        entry_fill_id=48720, entry_order_id=321, entry_event_id=4,
+    )
+
+    with pytest.raises(RuntimeError, match=error):
+        repair._commit_one(candidate, receipt, "operator-test", snapshot_at=100.0)
+    assert any("FOR UPDATE OF lp, ls" in sql for sql in statements)
+    assert not any(sql.startswith("UPDATE ") or sql.startswith("INSERT ") for sql in statements)
 
 
 def test_service_gate_requires_fixed_units_zero_mainpid_and_no_executor(monkeypatch):
@@ -406,6 +511,10 @@ def test_native_exit_receipt_requires_position_matched_fills_and_exact_filled_ev
         _db_context_with_rows([event]),
     ]
     monkeypatch.setattr(repair, "get_db", lambda: contexts.pop(0))
+    monkeypatch.setattr(
+        repair, "_native_entry_receipt",
+        lambda *_args: SimpleNamespace(fill_id=48720, linked_order_id=123, event_id=98),
+    )
     candidate = SimpleNamespace(
         strategy_id=491, position_id=21720, quantity=-1,
         opened_at=opened_at, contract_symbol="YM DEC26",
@@ -422,3 +531,108 @@ def test_native_exit_receipt_requires_position_matched_fills_and_exact_filled_ev
     else:
         with pytest.raises(RuntimeError, match="position linkage"):
             repair._native_exit_receipt(candidate, 51686.0)
+
+
+def test_native_exit_receipt_orders_distinct_time_split_fills_newest_first(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    opened_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    older = datetime.now(timezone.utc) - timedelta(seconds=8)
+    newer = older + timedelta(seconds=3)
+    # Deliberately provide chronological input as a mock would; receipt output
+    # still must be newest-first and use the latest native exit timestamp.
+    fills = [
+        SimpleNamespace(id=50001, order_id="native-close-2", account="SimRalph-100",
+                        instrument="YM DEC26", side="Long", quantity=1, price=51686.0,
+                        nt_time=older, matched_position_id=21720),
+        SimpleNamespace(id=50002, order_id="native-close-2", account="SimRalph-100",
+                        instrument="YM DEC26", side="Long", quantity=1, price=51684.0,
+                        nt_time=newer, matched_position_id=21720),
+    ]
+    event = SimpleNamespace(
+        id=100, order_id="native-close-2", account="SimRalph-100",
+        instrument="YM DEC26", order_action="BuyToCover", order_state="Filled",
+        quantity=2, nt_time=newer,
+    )
+    contexts = [
+        _db_context_with_rows([SimpleNamespace(
+            id=21720, quantity=-2, opened_at=opened_at, contract_symbol="YM DEC26",
+            effective_account="SimRalph-100",
+        )]),
+        _db_context_with_rows(fills), _db_context_with_rows([event]),
+    ]
+    monkeypatch.setattr(repair, "get_db", lambda: contexts.pop(0))
+    monkeypatch.setattr(
+        repair, "_native_entry_receipt",
+        lambda *_args: SimpleNamespace(fill_id=50000, linked_order_id=122, event_id=97),
+    )
+    candidate = SimpleNamespace(
+        strategy_id=491, position_id=21720, quantity=-2,
+        opened_at=opened_at, contract_symbol="YM DEC26",
+        effective_account="SimRalph-100", broker_account="SimRalph-100",
+        last_trade_date=None,
+    )
+
+    receipt = repair._native_exit_receipt(candidate, 51685.0)
+    assert receipt.fill_ids == [50002, 50001]
+    assert receipt.exit_at == newer
+    assert receipt.price == pytest.approx(51685.0)
+
+
+@pytest.mark.parametrize(
+    "ledger_basis,order_basis,events,should_pass",
+    [(90.35, 90.35, "filled", True), (90.525, 90.525, "filled", False),
+     (90.35, 90.35, "missing", False)],
+    ids=["exact-entry-basis", "stale-ledger-and-order-basis", "missing-filled-event"],
+)
+def test_native_entry_receipt_requires_exact_fill_order_event_and_basis(
+    monkeypatch, ledger_basis, order_basis, events, should_pass,
+):
+    from datetime import datetime, timedelta, timezone
+
+    entry_at = datetime.now(timezone.utc) - timedelta(seconds=20)
+    exit_at = entry_at + timedelta(seconds=5)
+    entry = SimpleNamespace(
+        id=60001, order_id="native-entry", matched_order_id=321,
+        matched_position_id=None, account="SimRalph-98", instrument="QM DEC26",
+        side="Short", quantity=1, price=90.35, nt_time=entry_at,
+    )
+    exit_fill = SimpleNamespace(
+        id=60002, order_id="native-exit", matched_order_id=None,
+        matched_position_id=21831, account="SimRalph-98", instrument="QM DEC26",
+        side="Long", quantity=1, price=90.1, nt_time=exit_at,
+    )
+    linked_order = SimpleNamespace(
+        id=321, live_strategy_id=1059, effective_account="SimRalph-98",
+        sim_broker_account="SimRalph-98", contract_symbol="QM DEC26",
+        action="Sell", order_type="Bracket", status="Filled", quantity=1,
+        filled_quantity=1, avg_fill_price=order_basis,
+        created_at=entry_at.replace(tzinfo=None), filled_at=entry_at.replace(tzinfo=None),
+    )
+    filled_event = SimpleNamespace(
+        id=88, order_id="native-entry", account="SimRalph-98",
+        instrument="QM DEC26", order_action="Sell", order_state="Filled",
+        quantity=1, nt_time=entry_at,
+    )
+    contexts = [
+        _db_context_with_rows([entry, exit_fill]),
+        _db_context_with_rows([linked_order]),
+        _db_context_with_rows([filled_event] if events == "filled" else []),
+    ]
+    monkeypatch.setattr(repair, "get_db", lambda: contexts.pop(0))
+    candidate = SimpleNamespace(
+        strategy_id=1059, position_id=21831, quantity=-1,
+        avg_entry_price=ledger_basis, opened_at=entry_at + timedelta(seconds=0.3),
+        contract_symbol="QM DEC26", effective_account="SimRalph-98",
+        broker_account="SimRalph-98",
+    )
+
+    if should_pass:
+        proof = repair._native_entry_receipt(candidate, exit_at, [60002])
+        assert proof.fill_id == 60001
+        assert proof.linked_order_id == 321
+        assert proof.event_id == 88
+    else:
+        expected_error = "Filled lifecycle event" if events == "missing" else "entry execution"
+        with pytest.raises(RuntimeError, match=expected_error):
+            repair._native_entry_receipt(candidate, exit_at, [60002])
