@@ -676,6 +676,26 @@ def test_no_telegram_postpass_page_is_undelivered_and_audited_for_retry():
     assert captured["kwargs"]["suppress_telegram"] is True
 
 
+def test_manual_degraded_postpass_read_uses_verification_alert_type():
+    captured = {}
+
+    def _notify(alert_type, subject_id, severity, message, **kwargs):
+        captured.update(alert_type=alert_type, subject_id=subject_id, message=message)
+        return False
+
+    page = mep.postpass_broker_page(
+        "A1", "Apex", "crosstrade_get_positions_failed: TimeoutError",
+    )
+    with patch.object(mep, "notify", _notify):
+        delivered, _reason = mep.send_telegram(page, False, subject_id="17")
+
+    assert not delivered
+    assert "BROKER STATE COULD NOT BE VERIFIED" in captured["message"]
+    assert "BROKER EXPOSURE NEEDS OPERATOR" not in captured["message"]
+    assert captured["alert_type"] == "eval_pass_postcommit_broker_exposure"
+    assert captured["subject_id"] == "17"
+
+
 # ---------------------------------------------------------------------------
 # Invalid peak-balance
 # ---------------------------------------------------------------------------

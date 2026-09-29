@@ -383,10 +383,14 @@ def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
         has_undelivered_page = row.get("latest_page_delivered") is False
         attempts += 1
         try:
-            if trader is None:
-                flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
-            else:
-                flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
+            try:
+                if trader is None:
+                    flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
+                else:
+                    flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
+            except Exception as exc:
+                flat = False
+                reason = f"broker verification raised {type(exc).__name__}; current state is unknown"
             if not has_undelivered_page and (flat or bool(row.get("recently_delivered"))):
                 continue
 
@@ -401,12 +405,21 @@ def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
                         "historical alert if needed. No automatic close was sent."
                     )
                 elif postpass_broker_nonflat_proven(reason):
-                    message = (
-                        f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
-                        f"Original alert time: {page_time_text}. Current verification: {reason}. "
-                        f"Current account status: {row.get('status')}. Current non-flat state may "
-                        "reflect later trading; verify broker orders and position history manually."
-                    )
+                    if row.get("status") in ("eval_passed", "pa_pending"):
+                        message = (
+                            f"🚨 PRIOR EVAL-PASS SAFETY PAGE STILL REQUIRES ACTION — {account_name} ({firm})\n"
+                            f"Original alert time: {page_time_text}. Current strict broker reads confirm "
+                            f"non-flat state: {reason}. Current account status: {row.get('status')}. "
+                            "Treat this as unresolved post-pass exposure and inspect positions/orders now; "
+                            "no automatic close was sent."
+                        )
+                    else:
+                        message = (
+                            f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                            f"Original alert time: {page_time_text}. Current verification: {reason}. "
+                            f"Current account status: {row.get('status')}. Current non-flat state may "
+                            "reflect later trading; verify broker orders and position history manually."
+                        )
                 else:
                     message = (
                         f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
@@ -421,8 +434,14 @@ def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
                 )
             else:
                 message = postpass_broker_page(account_name, firm, reason)
-            if not send_postpass_exposure_page(account_id, message, no_telegram):
-                log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
+            try:
+                if not send_postpass_exposure_page(account_id, message, no_telegram):
+                    log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
+            except Exception as exc:
+                log.critical(
+                    "postpass_exposure_page_delivery_error: account_id=%s error_type=%s",
+                    account_id, type(exc).__name__,
+                )
         except Exception as exc:
             log.critical(
                 "postpass_exposure_account_retry_failed: account_id=%s error_type=%s",

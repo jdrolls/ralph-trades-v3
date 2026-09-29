@@ -185,13 +185,35 @@ def format_money(value: Decimal) -> str:
     return f"${value:,.2f}"
 
 
+def postpass_broker_page(account_name: str, firm: str, reason: Optional[str]) -> str:
+    detail = reason or "broker read returned an unknown state"
+    proven_nonflat = detail.startswith(("open broker positions:", "working broker orders:"))
+    if proven_nonflat:
+        return (
+            f"🚨 MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+            f"Account: {account_name} ({firm})\nReason: {detail}\n"
+            "Action: no automatic close was sent; inspect positions and protective orders."
+        )
+    return (
+        f"⚠️ MANUAL EVAL PASS APPLIED — POST-PASS BROKER STATE COULD NOT BE VERIFIED\n"
+        f"Account: {account_name} ({firm})\nReason: {detail}\n"
+        "No conclusion about flatness or exposure is implied. No automatic close was sent; "
+        "verify positions and protective orders manually."
+    )
+
+
 def send_telegram(message: str, no_telegram: bool, *, subject_id: str = "-") -> tuple[bool, str]:
     """POST to Telegram through the notification chokepoint.
 
     Per eval_threshold_monitor M3 (issue #340): we do NOT set parse_mode.
     A stray '<' in a Telegram message body otherwise causes 400.
     """
-    critical_postpass_page = "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message
+    critical_postpass_page = any(
+        phrase in message for phrase in (
+            "POST-PASS BROKER EXPOSURE NEEDS OPERATOR",
+            "POST-PASS BROKER STATE COULD NOT BE VERIFIED",
+        )
+    )
     if no_telegram and not critical_postpass_page:
         log.info("telegram_send: SKIPPED:--no-telegram")
         return True, "SKIPPED:--no-telegram"
@@ -212,7 +234,7 @@ def send_telegram(message: str, no_telegram: bool, *, subject_id: str = "-") -> 
         alert_type = "manual_eval_pass_update_race"
     elif "status=" in message and "REFUSED" in message:
         alert_type = "manual_eval_pass_wrong_status_refused"
-    elif "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message:
+    elif critical_postpass_page:
         alert_type = "eval_pass_postcommit_broker_exposure"
     elif "EVAL PASS" in message:
         alert_type = "manual_eval_pass_claimed"
@@ -679,16 +701,13 @@ def run(args: argparse.Namespace) -> int:
                     error for error in (flat_error, orders_error) if error
                 )
                 if not flat or not orders_clear:
-                    broker_summary = f"🚨 POST-PASS BROKER EXPOSURE — {residual_error}"
+                    broker_summary = f"POST-PASS BROKER VERIFICATION: {residual_error}"
                     log.critical(
-                        "manual_eval_pass_postcommit_broker_exposure: account_id=%s account=%s reason=%s",
+                        "manual_eval_pass_postcommit_broker_not_clear: account_id=%s account=%s reason=%s",
                         account_id, account_name, residual_error,
                     )
                     page_sent, _page_status = send_telegram(
-                        f"🚨 MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
-                        f"Account: {account_name} ({firm})\n"
-                        f"Reason: {residual_error}\n"
-                        "Action: no automatic close was sent; inspect the account and its protective orders.",
+                        postpass_broker_page(account_name, firm, residual_error),
                         args.no_telegram,
                         subject_id=str(account_id),
                     )

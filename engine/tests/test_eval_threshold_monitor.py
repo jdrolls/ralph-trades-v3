@@ -1022,9 +1022,56 @@ def test_retry_row_failure_does_not_block_later_accounts():
         return False, "working broker orders: 1"
 
     with patch.object(etm, "confirm_eval_pass_broker_clear", _verify), \
-         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(aid) or True):
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append((aid, msg)) or True):
+        assert etm.retry_pending_postpass_pages(session, object(), False) == 2
+    assert [aid for aid, _msg in pages] == [1, 2]
+    assert "BROKER STATE COULD NOT BE VERIFIED" in pages[0][1]
+
+
+def test_notify_exception_for_one_retry_row_does_not_block_later_accounts():
+    rows = [
+        SimpleNamespace(_mapping={"id": 1, "account_name": "A1", "firm": "Apex", "status": "eval_passed", "latest_page_delivered": None, "latest_page_at": None, "recently_delivered": False}),
+        SimpleNamespace(_mapping={"id": 2, "account_name": "A2", "firm": "Apex", "status": "eval_passed", "latest_page_delivered": None, "latest_page_at": None, "recently_delivered": False}),
+    ]
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: rows))
+    pages = []
+
+    async def _nonflat(_trader, _account):
+        return False, "open broker positions: ES net=1"
+
+    def _notify(account_id, message, _quiet):
+        if account_id == 1:
+            raise RuntimeError("sink unavailable")
+        pages.append(account_id)
+        return True
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _nonflat), \
+         patch.object(etm, "send_postpass_exposure_page", _notify):
         assert etm.retry_pending_postpass_pages(session, object(), False) == 2
     assert pages == [2]
+
+
+def test_failed_current_page_for_eval_pass_keeps_urgent_exposure_wording():
+    row = SimpleNamespace(_mapping={
+        "id": 17, "account_name": "EVAL-17", "firm": "Apex", "status": "eval_passed",
+        "latest_page_delivered": False,
+        "latest_page_at": etm.dt.datetime(2026, 9, 28, tzinfo=etm.dt.timezone.utc),
+        "recently_delivered": False,
+    })
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [row]))
+    pages = []
+
+    async def _open(_trader, _account):
+        return False, "open broker positions: MES short 1"
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _open), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(msg) or True):
+        etm.retry_pending_postpass_pages(session, object(), False)
+
+    assert len(pages) == 1
+    assert "STILL REQUIRES ACTION" in pages[0]
+    assert "Current strict broker reads confirm non-flat state" in pages[0]
+    assert "may reflect later trading" not in pages[0]
 
 
 def test_retry_query_failure_rolls_back_before_threshold_fetch():
