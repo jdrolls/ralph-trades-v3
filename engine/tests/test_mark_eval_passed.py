@@ -488,6 +488,32 @@ def test_manual_pass_rechecks_account_read_only_without_flatten():
     assert any("post-pass verified" in message for message in sent)
 
 
+def test_manual_postcommit_page_delivery_failure_returns_nonzero():
+    session = _FakeSession(account_row=_eval_row(), strategies=[])
+    trader = SimpleNamespace(
+        get_positions=AsyncMock(side_effect=[[], [SimpleNamespace(instrument="NQ", net_pos=1)]]),
+        get_orders=AsyncMock(return_value=[]),
+        client=SimpleNamespace(close=AsyncMock()),
+    )
+    calls = []
+
+    def _send(message, no_telegram, **kwargs):
+        calls.append((message, kwargs))
+        if "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message:
+            return False, "FAILED:delivery"
+        return True, "OK"
+
+    with _patch_session(session), \
+         patch.object(mep, "send_telegram", _send), \
+         patch.object(mep, "init_trader", lambda no_ct: trader):
+        exit_code = mep.run(_args(no_crosstrade=False, yes=True))
+
+    assert exit_code == 7
+    assert session.committed is True  # pass remains applied; never roll back on paging failure
+    page = next(item for item in calls if "POST-PASS BROKER EXPOSURE" in item[0])
+    assert page[1]["subject_id"] == "21"
+
+
 # ---------------------------------------------------------------------------
 # --dry-run
 # ---------------------------------------------------------------------------
@@ -605,6 +631,30 @@ def test_send_telegram_non_200_returns_failed():
 
     assert ok is False
     assert audit == "FAILED:delivery"
+
+
+def test_postpass_page_is_audited_even_without_credentials_and_uses_account_subject():
+    captured = {}
+
+    def _notify(alert_type, subject_id, severity, message, **kwargs):
+        captured.update(alert_type=alert_type, subject_id=subject_id, severity=severity)
+        return False
+
+    with patch.object(mep, "notify", _notify), \
+         patch.object(mep, "TELEGRAM_BOT_TOKEN", ""), \
+         patch.object(mep, "TELEGRAM_CHAT_ID", ""):
+        delivered, reason = mep.send_telegram(
+            "MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR",
+            no_telegram=False,
+            subject_id="241",
+        )
+
+    assert delivered is False and reason == "FAILED:delivery"
+    assert captured == {
+        "alert_type": "eval_pass_postcommit_broker_exposure",
+        "subject_id": "241",
+        "severity": "CRITICAL",
+    }
 
 
 # ---------------------------------------------------------------------------

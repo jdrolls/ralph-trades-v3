@@ -172,6 +172,27 @@ RECONCILE_CANDIDATES_QUERY = text(
     """
 )
 
+# Failed post-pass exposure pages are durable retry work. alert_fires is
+# append-only; the indexed latest row tells the hourly monitor whether the
+# last attempt reached Telegram. Account status covers both automatic and
+# manual eval passes.
+PENDING_POSTPASS_EXPOSURE_PAGES_QUERY = text(
+    """
+    SELECT pfa.id, pfa.account_name, pfa.firm
+      FROM prop_farm_accounts pfa
+      JOIN LATERAL (
+          SELECT af.delivered
+            FROM alert_fires af
+           WHERE af.alert_type = 'eval_pass_postcommit_broker_exposure'
+             AND af.subject_id = pfa.id::text
+           ORDER BY af.fired_at DESC, af.id DESC
+           LIMIT 1
+      ) latest ON NOT latest.delivered
+     WHERE pfa.status = 'eval_passed'
+     ORDER BY pfa.id
+    """
+)
+
 LEGACY_FALSE_PASS_QUERY = text(
     """
     SELECT pfa.id, pfa.account_name, pfa.firm, pfa.account_size,
@@ -291,6 +312,63 @@ def send_telegram(message: str, no_telegram: bool) -> None:
         parse_mode=None,
         timeout=TELEGRAM_HTTP_TIMEOUT,
     )
+
+
+def send_postpass_exposure_page(account_id: int, message: str, no_telegram: bool) -> bool:
+    """Send and audit a retryable critical page, including missing credentials."""
+    if no_telegram:
+        log.error("postpass_exposure_page_suppressed: account_id=%s --no-telegram", account_id)
+        return False
+    scripts_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../scripts"))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    return bool(notify(
+        "eval_pass_postcommit_broker_exposure",
+        str(account_id),
+        "CRITICAL",
+        message,
+        source="engine/src/jobs/eval_threshold_monitor.py",
+        parse_mode=None,
+        timeout=TELEGRAM_HTTP_TIMEOUT,
+    ))
+
+
+def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
+    """Retry latest failed post-pass page for each still-passed account.
+
+    A recovered account gets an explicit delivered resolution page, so the
+    append-only latest-fire selector stops retrying without deleting evidence.
+    This is read-only with respect to trading state.
+    """
+    rows = session.execute(PENDING_POSTPASS_EXPOSURE_PAGES_QUERY).fetchall()
+    attempts = 0
+    for raw in rows:
+        row = dict(raw._mapping)
+        account_id = int(row["id"])
+        account_name = str(row["account_name"])
+        firm = str(row["firm"])
+        if trader is None:
+            flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
+        else:
+            flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
+        if flat:
+            message = (
+                f"✅ EVAL PASS BROKER EXPOSURE CLEARED — {account_name} ({firm})\n"
+                "Strict account positions and working-order reads are clear. "
+                "No automatic close was sent."
+            )
+        else:
+            message = (
+                f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+                f"Account: {account_name} ({firm})\nReason: {reason}\n"
+                "Action: no automatic close was sent; inspect the account and its protective orders."
+            )
+        attempts += 1
+        if not send_postpass_exposure_page(account_id, message, no_telegram):
+            log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
+    return attempts
 
 
 def should_send_null_target_warning(account_id: int, no_telegram: bool) -> bool:
@@ -748,13 +826,16 @@ def handle_eval_pass(
                 "eval_pass_postcommit_broker_exposure: account_id=%s account=%s reason=%s",
                 account_id, account_name, residual_error,
             )
-            send_telegram(
+            page_delivered = send_postpass_exposure_page(
+                int(account_id),
                 f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
                 f"Account: {account_name} ({firm})\n"
                 f"Reason: {residual_error}\n"
                 "Action: no automatic close was sent; inspect the account and its protective orders.",
                 args.no_telegram,
             )
+            if not page_delivered:
+                log.critical("postpass_exposure_page_undelivered: account_id=%s; monitor will retry", account_id)
         else:
             broker_summary = "broker: flat; no working orders (post-pass verified)"
     elif args.dry_run:
@@ -1181,6 +1262,12 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         with get_db() as session:
+            if not args.dry_run:
+                try:
+                    retry_pending_postpass_pages(session, trader, args.no_telegram)
+                except Exception as exc:
+                    counters["errors"] += 1
+                    log.error("postpass_exposure_page_retry_failed: %s", type(exc).__name__)
             try:
                 rows = fetch_eval_accounts(session)
             except Exception as exc:

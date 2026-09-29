@@ -252,6 +252,7 @@ def test_post_pass_residual_position_pages_without_account_flatten():
         patch.object(
             etm, "confirm_broker_orders_clear", AsyncMock(return_value=(True, None)),
         ) as order_read,
+        patch.object(etm, "send_postpass_exposure_page", lambda _aid, msg, _quiet: sent.append(msg) or True),
         patch.object(etm, "send_telegram", lambda msg, _: sent.append(msg)),
     ):
         outcome = etm.handle_eval_pass(
@@ -847,3 +848,38 @@ def test_m3_send_telegram_drops_parse_mode():
     # since the issue spec said 'drop is simpler').
     assert "<NQ.v.0>" in payload["text"][0]
     assert "<oops>" in payload["text"][0]
+
+
+def test_pending_postpass_page_retries_and_resolves_from_append_only_audit():
+    row = SimpleNamespace(_mapping={"id": 17, "account_name": "A<1>", "firm": "F"})
+
+    class _PendingSession:
+        def __init__(self):
+            self.sql = ""
+
+        def execute(self, stmt):
+            self.sql = str(stmt)
+            return SimpleNamespace(fetchall=lambda: [row])
+
+    session = _PendingSession()
+    sent = []
+
+    async def _unclear(_trader, _account):
+        return False, "working broker orders: 1"
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _unclear), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, no_tg: sent.append((aid, msg)) or False):
+        attempts = etm.retry_pending_postpass_pages(session, object(), False)
+
+    assert attempts == 1
+    assert "alert_fires" in session.sql and "pfa.status = 'eval_passed'" in session.sql
+    assert "ORDER BY af.fired_at DESC, af.id DESC" in session.sql
+    assert sent[0][0] == 17 and "NEEDS OPERATOR" in sent[0][1]
+
+    async def _clear(_trader, _account):
+        return True, None
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _clear), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, no_tg: sent.append((aid, msg)) or True):
+        assert etm.retry_pending_postpass_pages(session, object(), False) == 1
+    assert "EXPOSURE CLEARED" in sent[-1][1]

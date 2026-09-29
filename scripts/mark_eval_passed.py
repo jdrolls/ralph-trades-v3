@@ -184,7 +184,7 @@ def format_money(value: Decimal) -> str:
     return f"${value:,.2f}"
 
 
-def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
+def send_telegram(message: str, no_telegram: bool, *, subject_id: str = "-") -> tuple[bool, str]:
     """POST to Telegram through the notification chokepoint.
 
     Per eval_threshold_monitor M3 (issue #340): we do NOT set parse_mode.
@@ -193,12 +193,12 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
     if no_telegram:
         log.info("telegram_send: SKIPPED:--no-telegram")
         return True, "SKIPPED:--no-telegram"
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    critical_postpass_page = "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message
+    if (not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID) and not critical_postpass_page:
         log.warning(
             "telegram_send: SKIPPED — TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing"
         )
         return False, "SKIPPED:env_missing"
-
     if "account_id=" in message:
         alert_type = "manual_eval_pass_account_not_found"
     elif "gotcha-#83 trigger raised" in message:
@@ -212,7 +212,7 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
     elif "status=" in message and "REFUSED" in message:
         alert_type = "manual_eval_pass_wrong_status_refused"
     elif "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message:
-        alert_type = "manual_eval_pass_postcommit_broker_exposure"
+        alert_type = "eval_pass_postcommit_broker_exposure"
     elif "EVAL PASS" in message:
         alert_type = "manual_eval_pass_claimed"
     else:
@@ -221,7 +221,7 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
     try:
         delivered = notify(
             alert_type,
-            "-",
+            str(subject_id) if subject_id != "-" else "-",
             severity,
             message,
             source="scripts/mark_eval_passed.py",
@@ -436,6 +436,8 @@ def run(args: argparse.Namespace) -> int:
     if new_balance <= 0:
         log.error("invalid_peak_balance: %s — must be > 0", new_balance)
         return 6
+
+    critical_page_undelivered = False
 
     log.info(
         "mark_eval_passed_starting: account=%d peak_balance=%s dry_run=%s "
@@ -680,13 +682,21 @@ def run(args: argparse.Namespace) -> int:
                         "manual_eval_pass_postcommit_broker_exposure: account_id=%s account=%s reason=%s",
                         account_id, account_name, residual_error,
                     )
-                    send_telegram(
+                    page_sent, _page_status = send_telegram(
                         f"🚨 MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
                         f"Account: {account_name} ({firm})\n"
                         f"Reason: {residual_error}\n"
                         "Action: no automatic close was sent; inspect the account and its protective orders.",
                         args.no_telegram,
+                        subject_id=str(account_id),
                     )
+                    critical_page_undelivered = not page_sent
+                    if critical_page_undelivered:
+                        log.critical(
+                            "manual_eval_pass_postcommit_page_undelivered: account_id=%s; "
+                            "the hourly monitor will retry from alert_fires",
+                            account_id,
+                        )
                 else:
                     broker_summary = "broker: flat; no working orders (post-pass verified)"
             elif args.dry_run:
@@ -759,7 +769,7 @@ def run(args: argparse.Namespace) -> int:
             except Exception:  # noqa: BLE001
                 pass
 
-    return 0
+    return 7 if critical_page_undelivered else 0
 
 
 def main() -> int:
