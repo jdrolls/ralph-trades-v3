@@ -1153,7 +1153,7 @@ def hydrate_operator_disable_evidence(db, target_date, log_info):
         SELECT live_strategy_id, action, created_at
         FROM live_strategy_operator_events
         WHERE created_at >= :start AND created_at < :end_dt
-          AND action IN ('disable', 'activate_normal', 'activate_override')
+          AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
         ORDER BY live_strategy_id, created_at, id
     """), {"start": start, "end_dt": end}).fetchall()
     windows = defaultdict(list)

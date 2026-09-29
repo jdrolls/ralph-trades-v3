@@ -463,17 +463,19 @@ def test_earlier_lifecycle_stop_is_not_hidden_by_later_operator_disable(monkeypa
     assert stop_category == "D_RISK_GATE", stop_detail
 
 
-def test_durable_operator_disable_window_ends_at_reactivation():
+@pytest.mark.parametrize("activation_action", ["activate_normal", "activate_direct"])
+def test_durable_operator_disable_window_ends_at_reactivation(activation_action):
     class DB:
         def execute(self, query, params):
             assert "live_strategy_operator_events" in str(query)
+            assert "'activate_direct'" in str(query)
             assert params["start"] < datetime(2026, 6, 22, 14, 0, tzinfo=params["start"].tzinfo)
             return self
 
         def fetchall(self):
             return [
                 (5, "disable", _dt("14:00")),
-                (5, "activate_normal", _dt("15:00")),
+                (5, activation_action, _dt("15:00")),
             ]
 
     log = {}
