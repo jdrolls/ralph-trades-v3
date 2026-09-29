@@ -460,6 +460,8 @@ def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
 async def _broker_snapshot() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from src.crosstrade.client import CrossTradeClient
 
+    # The client supplies CrossTradeAuth from its environment when omitted;
+    # both raw endpoints below raise on degraded/error responses in strict mode.
     client = CrossTradeClient()
     try:
         positions = await client.get_positions(raise_on_degraded=True)
