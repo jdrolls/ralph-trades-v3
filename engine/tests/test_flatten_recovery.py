@@ -31,7 +31,7 @@ import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 
@@ -213,42 +213,49 @@ def test_exhausted_message_contains_clear_orphan_command():
 
 def test_log_flatten_attempt_writes_json_line(tmp_path, monkeypatch):
     """log_flatten_attempt appends a single JSON line per call."""
-    # Force the dedicated retry logger to a fresh path for this test by
-    # resetting the module-level cache.
     import src.live._flatten_recovery as fr
-    fr._RETRY_LOGGER = None
 
     log_path = tmp_path / "flatten_retry.log"
+    retry_logger = logging.getLogger("ralph.flatten_retry")
+    # Other tests can initialize this named logger at a different path. Isolate
+    # both its module cache and handlers, then let monkeypatch restore them.
+    monkeypatch.setattr(retry_logger, "handlers", [])
+    monkeypatch.setattr(fr, "_RETRY_LOGGER", None)
     monkeypatch.setenv("RALPH_FLATTEN_RETRY_LOG", str(log_path))
 
-    log_flatten_attempt(
-        strategy_id=56,
-        instrument="M2K.v.0",
-        method="closeposition",
-        attempt=1,
-        success=False,
-        elapsed_ms=3100,
-        send_error="webhook timeout",
-        still_open_after=True,
-    )
-    # flush handler
-    for h in fr._get_retry_logger().handlers:
-        try:
-            h.flush()
-        except Exception:
-            pass
+    try:
+        log_flatten_attempt(
+            strategy_id=56,
+            instrument="M2K.v.0",
+            method="closeposition",
+            attempt=1,
+            success=False,
+            elapsed_ms=3100,
+            send_error="webhook timeout",
+            still_open_after=True,
+        )
+        # Flush the test's dedicated handler before reading its file.
+        for h in fr._get_retry_logger().handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
 
-    content = log_path.read_text().strip().splitlines()
-    assert len(content) == 1
-    rec = json.loads(content[0])
-    assert rec["strategy_id"] == 56
-    assert rec["method"] == "closeposition"
-    assert rec["attempt"] == 1
-    assert rec["success"] is False
-    assert rec["send_error"] == "webhook timeout"
-    assert rec["still_open_after"] is True
-    # Reset cache so other tests get a fresh logger if needed.
-    fr._RETRY_LOGGER = None
+        content = log_path.read_text().strip().splitlines()
+        assert len(content) == 1
+        rec = json.loads(content[0])
+        assert rec["strategy_id"] == 56
+        assert rec["method"] == "closeposition"
+        assert rec["attempt"] == 1
+        assert rec["success"] is False
+        assert rec["send_error"] == "webhook timeout"
+        assert rec["still_open_after"] is True
+    finally:
+        # Close only the temporary handler; monkeypatch restores the prior cache
+        # and handler list for the rest of the suite.
+        for h in list(retry_logger.handlers):
+            retry_logger.removeHandler(h)
+            h.close()
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +464,7 @@ class _LiveStrategyLike:
         self.broker_account_name = account
         self.instrument_id = "M2K.v.0"
         self.orphan_quarantined_at = None
+        self.orphan_recovery_suppressed = False
         self._last_entry_bar_time = None
 
 
@@ -554,8 +562,7 @@ class _StubDB:
     """Scripted DB stub for the _run_orphan_recovery DB-recheck path.
 
     Each .execute() call pops the next scripted row from `rows`. Empty
-    sequence yields None — matches the production code's fallback to
-    in-memory state on transient DB outages.
+    sequence yields None, matching a missing durable strategy row.
     """
 
     def __init__(self, rows: list) -> None:
@@ -569,8 +576,9 @@ class _StubDB:
 
 
 class _StubResult:
-    def __init__(self, row) -> None:
+    def __init__(self, row=None, *, rowcount=1) -> None:
         self._row = row
+        self.rowcount = rowcount
 
     def fetchone(self):
         return self._row
@@ -616,11 +624,30 @@ class _DriveExecutor:
         # Recovery tests run independently of wall-clock / weekend state;
         # production supplies the real shared CME predicate.
         self._is_cme_market_open = lambda **kwargs: True
+        self._is_cme_exit_send_safe = lambda **kwargs: True
         self._orphan_alert_subject = lambda strategy: f"{strategy.id}:test-incident"
 
     async def _send_telegram(self, msg: str) -> bool:
         self.sent_telegrams.append(msg)
         return True
+
+    async def _notify_recovery_suppressed(self, strategy, instrument, reason) -> None:
+        from src.live.executor import StrategyExecutor
+        return await StrategyExecutor._notify_recovery_suppressed(
+            self, strategy, instrument, reason,
+        )
+
+    def _schedule_recovery_suppressed_page(self, strategy, instrument, reason, **kwargs) -> None:
+        from src.live.executor import StrategyExecutor
+        StrategyExecutor._schedule_recovery_suppressed_page(
+            self, strategy, instrument, reason, **kwargs,
+        )
+
+    async def _retry_recovery_suppressed_page(self, strategy, instrument, reason, **kwargs) -> None:
+        from src.live.executor import StrategyExecutor
+        await StrategyExecutor._retry_recovery_suppressed_page(
+            self, strategy, instrument, reason, **kwargs,
+        )
 
     def _clear_orphan_state(self, strategy) -> None:
         strategy.orphan_quarantined_at = None
@@ -664,307 +691,6 @@ class _DriveExecutor:
 def _bind(method, harness):
     """Bind an unbound StrategyExecutor method to a harness instance."""
     return method.__get__(harness, type(harness))
-
-
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_success_path(monkeypatch):
-    """Drive _run_orphan_recovery on a strategy that recovers on attempt #2.
-
-    Proof: exactly one format_recovery_success_msg-shaped Telegram, no
-    format_recovery_exhausted_msg.
-    """
-    from src.live import executor as ex_mod
-
-    # Patch asyncio.sleep INSIDE the executor module so the backoff schedule
-    # doesn't block the test for minutes.
-    async def _no_sleep(_s):
-        return None
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    # Two get_positions calls per attempt: precheck (broker open) + verify
-    # (post-counter). Attempt 1 verify shows still-open; attempt 2 verify
-    # shows flat → success.
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(
-        cancel_ok=True,
-        place_order_result=OrderResult(order_id=0, status="Sent"),
-        positions_sequence=[
-            [open_pos],   # attempt 1 precheck → open
-            [open_pos],   # attempt 1 verify → still open
-            [open_pos],   # attempt 2 precheck → open
-            [],           # attempt 2 verify → flat
-        ],
-    )
-
-    harness = _DriveExecutor(trader)
-    # DB recheck stub: both iterations see "still quarantined, position 2"
-    # so the loop progresses to the counter-trade.
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    # Exactly one success telegram, NO exhausted telegram.
-    success_tg = [t for t in harness.sent_telegrams if "orphan recovered" in t]
-    exhausted_tg = [
-        t for t in harness.sent_telegrams if "auto-recovery exhausted" in t
-    ]
-    assert len(success_tg) == 1, (
-        f"expected one success telegram, got {len(success_tg)}: {harness.sent_telegrams}"
-    )
-    assert exhausted_tg == [], (
-        f"unexpected exhausted telegram: {exhausted_tg}"
-    )
-    # Counter-trade fired exactly twice (one per attempt).
-    assert len(trader.place_order_calls) == 2
-    # In-memory state cleared after success.
-    assert strategy.orphan_quarantined_at is None
-    assert strategy.current_position == 0
-
-
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_clear_orphan_race(monkeypatch):
-    """CRITICAL #2 proof: clear_orphan sets DB row to NULL after the first sleep.
-
-    The in-memory strategy still says quarantined + position != 0, but the
-    DB recheck reads NULL and aborts the loop. Assert:
-      - NO place_order call ever hits the trader
-      - NO cancel_all_orders call hits the trader
-      - exactly one orphan_recovery_aborted_db_cleared log line
-    """
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    trader = _StubCTTrader()
-
-    # First (and only) DB recheck sees the clear: orphan_quarantined_at=None,
-    # current_position=0. Loop must abort without contacting the broker.
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=None, current_position=0),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    harness = _DriveExecutor(trader)
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()  # stale in-memory
-
-    # Capture log records to assert the abort line fires exactly once.
-    captured: list[str] = []
-
-    class _LogSpy(logging.Handler):
-        def emit(self, record):
-            captured.append(record.getMessage())
-
-    spy = _LogSpy()
-    spy.setLevel(logging.INFO)
-    ex_mod.log.addHandler(spy)
-    prev_level = ex_mod.log.level
-    ex_mod.log.setLevel(logging.INFO)
-    try:
-        run_recovery = _bind(
-            ex_mod.StrategyExecutor._run_orphan_recovery, harness,
-        )
-        await run_recovery(strategy, "M2K.v.0")
-    finally:
-        ex_mod.log.removeHandler(spy)
-        ex_mod.log.setLevel(prev_level)
-
-    # No broker contact whatsoever.
-    assert trader.place_order_calls == [], (
-        f"counter-trade fired despite DB clear: {trader.place_order_calls}"
-    )
-    assert trader.cancel_calls == [], (
-        f"cancelallorders fired despite DB clear: {trader.cancel_calls}"
-    )
-    assert trader.get_positions_calls == [], (
-        f"broker queried despite DB clear: {trader.get_positions_calls}"
-    )
-    # No telegrams (neither success nor exhausted) — clear_orphan owns the message.
-    assert harness.sent_telegrams == []
-
-    aborted = [m for m in captured if "orphan_recovery_aborted_db_cleared" in m]
-    assert len(aborted) == 1, (
-        f"expected single abort log line, got {len(aborted)}: captured={captured!r}"
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_parks_while_cme_is_closed(monkeypatch):
-    """#1011: no broker call or terminal page while CME is closed."""
-    from src.live import executor as ex_mod
-
-    trader = _StubCTTrader()
-    harness = _DriveExecutor(trader)
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-    market_states = iter([False, True])
-
-    def _market_open(**kwargs):
-        return next(market_states, True)
-
-    harness._is_cme_market_open = _market_open
-
-    async def _wake_then_clear(_s):
-        strategy.orphan_quarantined_at = None
-        strategy.current_position = 0
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _wake_then_clear)
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    assert trader.get_positions_calls == []
-    assert trader.cancel_calls == []
-    assert trader.place_order_calls == []
-    assert harness.sent_telegrams == []
-
-
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_resumes_after_cme_reopens_for_globex_seat(monkeypatch):
-    """#1011: a GLOBEX seat (no session window) retries after a CME closure.
-
-    The post-session sweep cannot pick up a ``session=None`` strategy. Its
-    already-spawned recovery task must therefore stay alive through the halt
-    and reach the broker once Globex reopens.
-    """
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-    attempt = AsyncMock(return_value=(False, {"counter_error": "offline"}))
-    monkeypatch.setattr(ex_mod, "attempt_second_path_flatten", attempt)
-    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=True))
-    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
-    monkeypatch.setattr(
-        "src.config.get_settings",
-        lambda: type("Settings", (), {
-            "ralph_flatten_recovery_minutes": 1,
-            "telegram_bot_token": "token",
-            "telegram_chat_id": "chat",
-        })(),
-    )
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(positions_sequence=[[open_pos]])
-    harness = _DriveExecutor(trader)
-    market_states = iter([False, True, True])
-    harness._is_cme_market_open = lambda **kwargs: next(market_states, True)
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.session = None
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    attempt.assert_awaited_once()
-    assert trader.get_positions_calls == ["SimCT-Apex-1"]
-
-
-@pytest.mark.asyncio
-async def test_exhausted_recovery_alert_uses_durable_single_shot_dedup(monkeypatch):
-    """#1011: an exhausted retry emits only when the incident key is new."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr(
-        ex_mod, "attempt_second_path_flatten", AsyncMock(return_value=(False, {"counter_error": "offline"})),
-    )
-    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=True))
-    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
-    monkeypatch.setattr(
-        "src.config.get_settings",
-        lambda: type("Settings", (), {
-            "ralph_flatten_recovery_minutes": 1,
-            "telegram_bot_token": "token",
-            "telegram_chat_id": "chat",
-        })(),
-    )
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(positions_sequence=[[open_pos]])
-    harness = _DriveExecutor(trader)
-    stub_db = _StubDB(rows=[_DBRow(orphan_quarantined_at=datetime.now(), current_position=2)])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    assert harness.sent_telegrams == []
-    from src.live._alert_dedup import has_fired_once
-    assert has_fired_once.await_args.args[0] == "orphan_recovery_exhausted"
-    assert has_fired_once.await_args.args[1].startswith("56:")
-
-
-@pytest.mark.asyncio
-async def test_exhausted_alert_retries_after_telegram_credentials_are_restored(monkeypatch):
-    """#1011: missing creds must not consume a terminal-alert dedup key."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr(
-        ex_mod, "attempt_second_path_flatten", AsyncMock(return_value=(False, {"counter_error": "offline"})),
-    )
-    has_fired_once = AsyncMock(return_value=False)
-    record_fired_once = AsyncMock()
-    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", has_fired_once)
-    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", record_fired_once)
-    settings = type("Settings", (), {
-        "ralph_flatten_recovery_minutes": 1,
-        "telegram_bot_token": "",
-        "telegram_chat_id": "",
-    })()
-    monkeypatch.setattr("src.config.get_settings", lambda: settings)
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(positions_sequence=[[open_pos], [open_pos]])
-    harness = _DriveExecutor(trader)
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-
-    await run_recovery(strategy, "M2K.v.0")
-    has_fired_once.assert_not_awaited()
-    record_fired_once.assert_not_awaited()
-    assert harness.sent_telegrams == []
-
-    settings.telegram_bot_token = "token"
-    settings.telegram_chat_id = "chat"
-    await run_recovery(strategy, "M2K.v.0")
-
-    has_fired_once.assert_awaited_once()
-    record_fired_once.assert_awaited_once()
-    assert len(harness.sent_telegrams) == 1
 
 
 @pytest.mark.asyncio
@@ -1058,6 +784,305 @@ async def test_quarantine_orphan_idempotent_no_double_spawn(monkeypatch):
     await harness._recovery_tasks[strategy.id]
     # Two distinct spawn events should be recorded (one before clear, one after).
     assert spawn_events.count(56) == 2
+
+
+def test_session_close_quarantine_suppresses_automatic_counter_recovery(monkeypatch):
+    """An ambiguous closeposition may have stripped its OCO; quarantine pages only."""
+    from src.live import executor as ex_mod
+
+    class _NoopDB:
+        def execute(self, *a, **kw):
+            return _StubResult(None)
+
+    class _NoopDBCtx:
+        def __enter__(self):
+            return _NoopDB()
+
+        def __exit__(self, *a):
+            return None
+
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _NoopDBCtx())
+    harness = _DriveExecutor(_StubCTTrader())
+    spawn = MagicMock()
+    page = MagicMock()
+    harness._spawn_orphan_recovery = spawn
+    harness._schedule_recovery_suppressed_page = page
+    strategy = _LiveStrategyLike(strategy_id=58, position=1, account="SimCT-Apex-1")
+    quarantine = _bind(ex_mod.StrategyExecutor._quarantine_orphan, harness)
+
+    quarantine(strategy, "M2K.v.0", suppress_recovery=True)
+    quarantine(strategy, "M2K.v.0")  # later sweep/re-entry must keep the page-only marker
+
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    spawn.assert_not_called()
+    assert page.call_count >= 1
+
+
+def test_startup_hydration_skips_durably_suppressed_recovery():
+    """Restarted executors must not cancel/close after an ambiguous close send."""
+    from src.live import executor as ex_mod
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    strategy = _LiveStrategyLike(strategy_id=91, position=1, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime(2026, 9, 27)
+    # Represents load_strategies hydrating the new persisted suppression column.
+    strategy.orphan_recovery_suppressed = True
+    spawned = []
+    paged = []
+    executor = SimpleNamespace(
+        broker="crosstrade",
+        strategies=[strategy],
+        _recovery_tasks={},
+        _spawn_orphan_recovery=lambda _strategy, instrument: spawned.append(instrument),
+        _schedule_recovery_suppressed_page=lambda _strategy, instrument, reason: paged.append((instrument, reason)),
+    )
+
+    ex_mod.StrategyExecutor._hydrate_recovery_tasks_on_startup(executor)
+
+    assert spawned == []
+    assert len(paged) == 1
+    assert "ambiguous outcome" in paged[0][1]
+
+
+def test_startup_hydration_pages_zero_ledger_quarantine_too():
+    from src.live import executor as ex_mod
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    strategy = _LiveStrategyLike(strategy_id=92, position=0, account="SimRalph-4")
+    strategy.orphan_quarantined_at = datetime(2026, 9, 28)
+    strategy.orphan_recovery_suppressed = False
+    paged = []
+    executor = SimpleNamespace(
+        broker="crosstrade", strategies=[strategy], _recovery_tasks={},
+        _spawn_orphan_recovery=MagicMock(),
+        _schedule_recovery_suppressed_page=lambda _strategy, instrument, reason: paged.append((instrument, reason)),
+    )
+
+    ex_mod.StrategyExecutor._hydrate_recovery_tasks_on_startup(executor)
+
+    executor._spawn_orphan_recovery.assert_not_called()
+    assert len(paged) == 1
+    assert "ledger is flat" in paged[0][1]
+
+
+@pytest.mark.asyncio
+async def test_cross_trade_recovery_is_page_only_and_audits_bench_alert(monkeypatch):
+    """Ambiguous CT recovery persists suppression, pages even bench seats, and never mutates broker."""
+    from src.live import executor as ex_mod
+    from unittest.mock import MagicMock
+
+    class _StateDB(_StubDB):
+        def __init__(self):
+            self.suppressed = False
+            self.position = 1
+            self.quarantined = datetime.now()
+            self.updates = 0
+
+        def execute(self, stmt, params=None):
+            query = str(stmt)
+            if "UPDATE live_strategies" in query:
+                self.updates += 1
+                if not self.suppressed and self.position == params["expected_position"]:
+                    self.suppressed = True
+                    return _StubResult(rowcount=1)
+                return _StubResult(rowcount=0)
+            return _StubResult(_DBRow(
+                orphan_quarantined_at=self.quarantined,
+                current_position=self.position,
+                orphan_recovery_suppressed=self.suppressed,
+            ))
+
+    db = _StateDB()
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: _StubDBCtx(db))
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {"telegram_bot_token": "token", "telegram_chat_id": "chat"})(),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(side_effect=[False, True]))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    audit = MagicMock()
+    monkeypatch.setattr(ex_mod, "record_fire", audit)
+
+    trader = _StubCTTrader()
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=1, account="SimRalph-4")
+    strategy.orphan_quarantined_at = db.quarantined
+    run = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run(strategy, "M2K.v.0")
+    await run(strategy, "M2K.v.0")  # restart/re-entry remains page-only and deduplicates
+    await asyncio.gather(*harness._recovery_suppressed_page_tasks.values())
+
+    assert db.suppressed is True
+    assert db.updates == 2
+    assert trader.get_positions_calls == []
+    assert trader.cancel_calls == []
+    assert trader.place_order_calls == []
+    assert len(harness.sent_telegrams) == 1
+    assert "SimRalph-4" in harness.sent_telegrams[0]
+    assert "working orders" in harness.sent_telegrams[0]
+    audit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_recovery_suppression_without_telegram_credentials_is_audited(monkeypatch):
+    from src.live import executor as ex_mod
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {"telegram_bot_token": "", "telegram_chat_id": ""})(),
+    )
+    audit = MagicMock()
+    monkeypatch.setattr(ex_mod, "record_fire", audit)
+    harness = _DriveExecutor(_StubCTTrader())
+    strategy = _LiveStrategyLike(strategy_id=56, position=0, account="SimRalph-4")
+
+    await _bind(ex_mod.StrategyExecutor._notify_recovery_suppressed, harness)(
+        strategy, "M2K.v.0", "ledger flat; broker state unknown",
+    )
+
+    audit.assert_called_once()
+    assert audit.call_args.kwargs["delivered"] is False
+    assert audit.call_args.kwargs["delivery_action"] == ex_mod.ACTION_DROP
+
+
+@pytest.mark.asyncio
+async def test_cross_trade_recovery_db_failure_still_pages_without_broker_mutation(monkeypatch):
+    from src.live import executor as ex_mod
+    from unittest.mock import MagicMock
+
+    def _db_failure(**_kwargs):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(ex_mod, "get_db_bounded", _db_failure)
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {"telegram_bot_token": "token", "telegram_chat_id": "chat"})(),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    audit = MagicMock()
+    monkeypatch.setattr(ex_mod, "record_fire", audit)
+
+    trader = _StubCTTrader()
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=1, account="SimRalph-4")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    await _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)(strategy, "M2K.v.0")
+    await asyncio.gather(*harness._recovery_suppressed_page_tasks.values())
+
+    assert strategy.orphan_recovery_suppressed is True
+    assert trader.get_positions_calls == []
+    assert trader.cancel_calls == []
+    assert trader.place_order_calls == []
+    assert len(harness.sent_telegrams) == 1
+    assert "could not be confirmed" in harness.sent_telegrams[0]
+    audit.assert_called_once()
+    assert audit.call_args.kwargs["delivered"] is True
+
+
+@pytest.mark.asyncio
+async def test_suppressed_retry_loop_retries_until_page_delivered(monkeypatch):
+    from src.live import executor as ex_mod
+
+    strategy = _LiveStrategyLike(strategy_id=57, position=1, account="SimRalph-4")
+    strategy.orphan_quarantined_at = datetime.now()
+    strategy.orphan_recovery_suppressed = True
+    harness = _DriveExecutor(_StubCTTrader())
+    harness._notify_recovery_suppressed = AsyncMock(side_effect=[False] * 6 + [True])
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", AsyncMock())
+
+    await _bind(ex_mod.StrategyExecutor._retry_recovery_suppressed_page, harness)(
+        strategy, "M2K.v.0", "verify broker and working orders",
+    )
+
+    assert harness._notify_recovery_suppressed.await_count == 7
+    assert [item.args[0] for item in ex_mod.asyncio.sleep.await_args_list] == [
+        2.0, 5.0, 15.0, 30.0, 60.0, 60.0,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_suppression_pages_without_a_quarantine_marker(monkeypatch):
+    from src.live import executor as ex_mod
+
+    strategy = _LiveStrategyLike(strategy_id=59, position=1, account="SimRalph-4")
+    strategy.orphan_quarantined_at = None
+    strategy.orphan_recovery_suppressed = True
+    harness = _DriveExecutor(_StubCTTrader())
+    harness._notify_recovery_suppressed = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", AsyncMock())
+
+    await _bind(ex_mod.StrategyExecutor._retry_recovery_suppressed_page, harness)(
+        strategy, "M2K.v.0", "durable suppression unconfirmed", require_delivery=True,
+    )
+
+    assert harness._notify_recovery_suppressed.await_count == 2
+    ex_mod.asyncio.sleep.assert_awaited_once_with(2.0)
+
+
+@pytest.mark.asyncio
+async def test_suppressed_page_dedup_records_only_confirmed_delivery(monkeypatch):
+    from src.live import executor as ex_mod
+    from unittest.mock import MagicMock
+
+    strategy = _LiveStrategyLike(strategy_id=58, position=1, account="SimRalph-4")
+    harness = _DriveExecutor(_StubCTTrader())
+    harness._send_telegram = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: type("Settings", (), {"telegram_bot_token": "token", "telegram_chat_id": "chat"})(),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    dedup_write = AsyncMock()
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", dedup_write)
+    audit = MagicMock()
+    monkeypatch.setattr(ex_mod, "record_fire", audit)
+
+    notify = _bind(ex_mod.StrategyExecutor._notify_recovery_suppressed, harness)
+    assert await notify(strategy, "M2K.v.0", "verify broker and working orders") is False
+    assert await notify(strategy, "M2K.v.0", "verify broker and working orders") is True
+
+    assert harness._send_telegram.await_count == 2
+    assert [call.kwargs["delivered"] for call in audit.call_args_list] == [False, True]
+    dedup_write.assert_awaited_once_with(
+        "orphan_recovery_suppressed", "58:test-incident",
+    )
+
+
+def test_close_intent_cas_miss_restores_in_memory_state_for_retry(monkeypatch):
+    from src.live import executor as ex_mod
+    from types import SimpleNamespace
+
+    class _Result:
+        rowcount = 0
+
+    db = MagicMock()
+    db.execute.return_value = _Result()
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: context)
+
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    strategy = SimpleNamespace(
+        id=92, current_position=0,
+        orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+    )
+    assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
+    # A definite CAS miss proves this process did not acquire the durable
+    # no-resend intent and therefore could not have emitted the close. Restore
+    # the prior in-memory state so the caller can retry on a later pass.
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert strategy._last_flatten_refused_before_send is True
+    assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
+    db.execute.assert_has_calls([call(ANY, ANY), call(ANY, ANY)])
 
 
 # ---------------------------------------------------------------------------
@@ -1386,95 +1411,8 @@ async def test_reverify_get_orders_failure_pages_unconfirmed():
     assert outcomes[0]["action"] == "routed_naked"
 
 
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_skips_global_cancel_with_siblings(monkeypatch):
-    """#831 e2e: when sibling seats hold open positions, _run_orphan_recovery
-    skips the global cancelallorders (fleet protection) and does NOT run the
-    post-cancel re-verify — yet still recovers via the counter-market."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(
-        cancel_ok=True,
-        place_order_result=OrderResult(order_id=0, status="Sent"),
-        positions_sequence=[
-            [open_pos],   # attempt 1 precheck → open
-            [],           # attempt 1 verify → flat → success
-        ],
-    )
-    harness = _DriveExecutor(trader)
-    harness._sibling_count = 2  # two other seats exposed → skip global cancel
-
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    # Global cancel must NOT have fired (fleet protection).
-    assert trader.cancel_calls == [], "global cancel must be skipped when siblings are open"
-    # Re-verify net does not run when the cancel was skipped.
-    assert getattr(harness, "reverify_calls", 0) == 0
-    # #841: the recovered-seat leftover-leg net MUST run on the SKIP path (the
-    # seat's own wedged bracket was never cancelled → phantom-re-entry hazard).
-    assert getattr(harness, "leftover_net_calls", 0) == 1, (
-        "leftover-leg net must run when the global cancel was skipped (#841)"
-    )
-    # Recovery still succeeded via the counter-market.
-    assert len(trader.place_order_calls) == 1
-    assert strategy.current_position == 0
-    assert any("orphan recovered" in t for t in harness.sent_telegrams)
 
 
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_broker_arm_alone_triggers_skip(monkeypatch):
-    """#841 R2: when the DB sibling count is 0 but the BROKER count is >0 (a sibling
-    filled on the broker, not yet booked to live_positions), max(db, broker) must
-    still SKIP the global cancel — the exact TOCTOU R2 closes. Proves the broker
-    term is load-bearing (a mutant dropping it would fire the fleet-stripping cancel)."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(
-        cancel_ok=True,
-        place_order_result=OrderResult(order_id=0, status="Sent"),
-        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
-    )
-    harness = _DriveExecutor(trader)
-    harness._sibling_count = 0         # DB sees no sibling…
-    harness._sibling_broker_count = 2  # …but the broker does → skip must still fire
-
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    assert trader.cancel_calls == [], (
-        "broker-only sibling exposure must skip the global cancel (R2 TOCTOU)"
-    )
-    assert getattr(harness, "reverify_calls", 0) == 0, "no fired cancel → no re-verify"
-    # Skip path → leftover-leg net runs (cancel_all_ok is not True).
-    assert getattr(harness, "leftover_net_calls", 0) == 1
-    assert strategy.current_position == 0, "still recovers via the counter-market"
 
 
 class _SeqOrdersTrader:
@@ -1528,126 +1466,10 @@ async def test_reverify_confirms_naked_only_after_full_poll_window():
     assert "3 polls" in routed[0]["reason"]
 
 
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_reverifies_when_cancel_fires(monkeypatch):
-    """#831 (Engineer MED): when NO sibling is flagged, the global cancel fires
-    AND the post-cancel sibling re-verify net is invoked (fleet-strip detection)."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(
-        cancel_ok=True,
-        place_order_result=OrderResult(order_id=0, status="Sent"),
-        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
-    )
-    harness = _DriveExecutor(trader)
-    harness._sibling_count = 0  # no siblings flagged → cancel fires
-
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    assert len(trader.cancel_calls) >= 1, "global cancel must fire when no siblings flagged"
-    assert getattr(harness, "reverify_calls", 0) >= 1, "re-verify net must run after a fired cancel"
-    # #841: on the FIRE path with a CONFIRMED-OK cancel (cancel_all_ok=True) the
-    # seat's own legs were already cleared → the leftover-leg net must NOT run.
-    assert getattr(harness, "leftover_net_calls", 0) == 0, (
-        "leftover-leg net must NOT run when the global cancel confirmed success (#841)"
-    )
 
 
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_leftover_net_on_fire_path_cancel_failed(monkeypatch):
-    """#841: on the FIRE path where the global cancel was attempted but did NOT
-    confirm success (cancel_all_ok False — webhook error/rejected), the recovering
-    seat's own legs may still rest → the leftover-leg net MUST run (gate is
-    cancel_all_ok is-not-True, not fired-vs-skipped)."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(
-        cancel_ok=False,  # cancel webhook returns not-ok → cancel_all_ok=False
-        place_order_result=OrderResult(order_id=0, status="Sent"),
-        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
-    )
-    harness = _DriveExecutor(trader)
-    harness._sibling_count = 0  # no siblings flagged → cancel is attempted (fired)
-
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    assert len(trader.cancel_calls) >= 1, "cancel is attempted when no siblings flagged"
-    assert getattr(harness, "leftover_net_calls", 0) == 1, (
-        "leftover-leg net MUST run when the fired cancel did not confirm success (#841)"
-    )
 
 
-@pytest.mark.asyncio
-async def test_run_orphan_recovery_leftover_net_on_broker_flat_exit_after_skip(monkeypatch):
-    """#841 HIGH-1: a prior iteration SKIPS the global cancel (sibling exposed),
-    its counter-market does not verify flat, then a LATER iteration finds the seat
-    flat via the broker-precheck (the counter finally filled, or a leftover leg
-    filled). The seat's own bracket legs from the skipped cancel may still rest →
-    the leftover-leg net MUST run on that non-recovered flat exit (not only in the
-    recovered block)."""
-    from src.live import executor as ex_mod
-
-    async def _no_sleep(_s):
-        return None
-    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
-
-    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
-    trader = _StubCTTrader(
-        cancel_ok=True,
-        place_order_result=OrderResult(order_id=0, status="Sent"),
-        positions_sequence=[
-            [open_pos],   # iter1 broker-precheck → open
-            [open_pos],   # iter1 attempt verify → still open → ok=False
-            [],           # iter2 broker-precheck → FLAT → broker-flat exit
-        ],
-    )
-    harness = _DriveExecutor(trader)
-    harness._sibling_count = 2  # sibling exposed → skip the global cancel each attempt
-
-    stub_db = _StubDB(rows=[
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
-    ])
-    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
-
-    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
-    strategy.orphan_quarantined_at = datetime.now()
-
-    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
-    await run_recovery(strategy, "M2K.v.0")
-
-    assert trader.cancel_calls == [], "global cancel stays skipped (sibling exposed)"
-    assert getattr(harness, "leftover_net_calls", 0) >= 1, (
-        "leftover-leg net MUST run on the broker-flat exit after a prior skip (#841 HIGH-1)"
-    )
 
 
 # ===========================================================================

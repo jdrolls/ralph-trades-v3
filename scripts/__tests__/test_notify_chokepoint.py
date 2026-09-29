@@ -60,6 +60,29 @@ def test_exactly_one_row_per_call(monkeypatch):
     assert [row["delivery_action"] for row in rows] == ["immediate", "immediate", "drop", "immediate"]
 
 
+def test_explicit_telegram_suppression_still_audits_undelivered_attempt(monkeypatch):
+    rows = []
+    sent = []
+    monkeypatch.setattr(notify_module, "write_alert_fire", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(notify_module, "send_telegram", lambda *args, **kwargs: sent.append(args) or True)
+
+    delivered = notify_module.notify(
+        "eval_pass_postcommit_broker_exposure",
+        "241",
+        "CRITICAL",
+        "residual position",
+        source="manual-test",
+        suppress_telegram=True,
+    )
+
+    assert delivered is False
+    assert sent == []
+    assert len(rows) == 1
+    assert rows[0]["subject_id"] == "241"
+    assert rows[0]["delivered"] is False
+    assert rows[0]["delivery_action"] == "immediate"
+
+
 def test_buzz_and_alert_fires_share_the_same_envelope(monkeypatch):
     rows = []
     buzz_calls = []

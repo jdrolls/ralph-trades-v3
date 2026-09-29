@@ -47,8 +47,9 @@ Sequence (matches the auto-monitor's handle_eval_pass workflow):
           the whole txn (including 5a and 5b), emit a REFUSE-TRIGGER
           Telegram, and exit non-zero.
 
-  6. CrossTrade `flatten_account` (defense-in-depth; broker should be flat
-     after Gate B). Skipped with `--no-crosstrade` or `--dry-run`.
+  6. Read-only post-pass broker positions and working-orders verification.
+     Residual exposure is paged for operator action; no account-wide close is
+     sent. Skipped with `--no-crosstrade` or `--dry-run`.
 
   7. Telegram alert flagged `(manual override by operator)` so the recipient
      can distinguish CLI-driven passes from auto-trigger passes.
@@ -62,6 +63,7 @@ Exit codes:
     4  — gotcha-83 trigger raised during disable loop (TOCTOU)
     5  — user declined the confirmation prompt
     6  — unexpected DB / runtime error
+    7  — pass committed, but post-pass critical exposure page was not delivered
 
 Refs:
     - Parent: #336 (Phase 3)
@@ -183,21 +185,47 @@ def format_money(value: Decimal) -> str:
     return f"${value:,.2f}"
 
 
-def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
+def postpass_broker_page(account_name: str, firm: str, reason: Optional[str]) -> str:
+    detail = reason or "broker read returned an unknown state"
+    proven_nonflat = any(
+        segment.strip().startswith(prefix)
+        for segment in detail.split(";")
+        for prefix in ("open broker positions:", "working broker orders:")
+    )
+    if proven_nonflat:
+        return (
+            f"🚨 MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+            f"Account: {account_name} ({firm})\nReason: {detail}\n"
+            "Action: no automatic close was sent; inspect positions and protective orders."
+        )
+    return (
+        f"⚠️ MANUAL EVAL PASS APPLIED — POST-PASS BROKER STATE COULD NOT BE VERIFIED\n"
+        f"Account: {account_name} ({firm})\nReason: {detail}\n"
+        "No conclusion about flatness or exposure is implied. No automatic close was sent; "
+        "verify positions and protective orders manually."
+    )
+
+
+def send_telegram(message: str, no_telegram: bool, *, subject_id: str = "-") -> tuple[bool, str]:
     """POST to Telegram through the notification chokepoint.
 
     Per eval_threshold_monitor M3 (issue #340): we do NOT set parse_mode.
     A stray '<' in a Telegram message body otherwise causes 400.
     """
-    if no_telegram:
+    critical_postpass_page = any(
+        phrase in message for phrase in (
+            "POST-PASS BROKER EXPOSURE NEEDS OPERATOR",
+            "POST-PASS BROKER STATE COULD NOT BE VERIFIED",
+        )
+    )
+    if no_telegram and not critical_postpass_page:
         log.info("telegram_send: SKIPPED:--no-telegram")
         return True, "SKIPPED:--no-telegram"
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    if (not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID) and not critical_postpass_page and not no_telegram:
         log.warning(
             "telegram_send: SKIPPED — TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing"
         )
         return False, "SKIPPED:env_missing"
-
     if "account_id=" in message:
         alert_type = "manual_eval_pass_account_not_found"
     elif "gotcha-#83 trigger raised" in message:
@@ -210,6 +238,8 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
         alert_type = "manual_eval_pass_update_race"
     elif "status=" in message and "REFUSED" in message:
         alert_type = "manual_eval_pass_wrong_status_refused"
+    elif critical_postpass_page:
+        alert_type = "eval_pass_postcommit_broker_exposure"
     elif "EVAL PASS" in message:
         alert_type = "manual_eval_pass_claimed"
     else:
@@ -218,12 +248,13 @@ def send_telegram(message: str, no_telegram: bool) -> tuple[bool, str]:
     try:
         delivered = notify(
             alert_type,
-            "-",
+            str(subject_id) if subject_id != "-" else "-",
             severity,
             message,
             source="scripts/mark_eval_passed.py",
             parse_mode=None,
             timeout=TELEGRAM_HTTP_TIMEOUT,
+            suppress_telegram=no_telegram and critical_postpass_page,
         )
         if not delivered:
             log.error("telegram_send: FAILED:delivery")
@@ -257,15 +288,38 @@ async def confirm_broker_flat(trader, account_name: str) -> tuple[bool, Optional
     from src.crosstrade.client import CrossTradeAPIError  # noqa: WPS433
 
     try:
-        positions = await trader.get_positions(account_name=account_name)
+        positions = await trader.get_positions(
+            account_name=account_name, raise_on_degraded=True,
+        )
     except CrossTradeAPIError as e:
-        return False, f"crosstrade_get_positions_failed: {e}"
+        return False, f"crosstrade_get_positions_failed: {type(e).__name__}"
     except Exception as e:  # noqa: BLE001 — surface ANY broker check failure
-        return False, f"crosstrade_get_positions_unexpected: {type(e).__name__}: {e}"
+        return False, f"crosstrade_get_positions_unexpected: {type(e).__name__}"
     if positions:
         details = ", ".join(f"{p.instrument} net={p.net_pos}" for p in positions)
         return False, f"open broker positions: {details}"
     return True, None
+
+
+async def confirm_broker_orders_clear(trader, account_name: str) -> tuple[bool, Optional[str]]:
+    """Fail closed unless the exact broker account has no active orders."""
+    try:
+        orders = await trader.get_orders(
+            account_name=account_name, raise_on_degraded=True,
+        )
+    except Exception as e:  # noqa: BLE001 — operator must inspect degraded state
+        return False, f"crosstrade_get_orders_failed: {type(e).__name__}"
+    if orders:
+        return False, f"working broker orders: {len(orders)}"
+    return True, None
+
+
+async def confirm_eval_pass_broker_clear(trader, account_name: str) -> tuple[bool, Optional[str]]:
+    """Gate the pass on no exact-account positions or active orders."""
+    flat, error = await confirm_broker_flat(trader, account_name)
+    if not flat:
+        return False, error
+    return await confirm_broker_orders_clear(trader, account_name)
 
 
 def init_trader(no_crosstrade: bool):
@@ -355,7 +409,7 @@ def parse_args() -> argparse.Namespace:
         "--no-crosstrade",
         action="store_true",
         help=(
-            "Skip CrossTrade Gate B and the defense-in-depth flatten_account. "
+            "Skip CrossTrade broker verification (pre- and post-pass). "
             "ONLY use when CrossTrade is unreachable AND operator has firm-side proof."
         ),
     )
@@ -388,7 +442,7 @@ def confirm_prompt(
         f"  - current_balance → {format_money(new_balance)} "
         f"(target was {format_money(target_balance)})\n"
         f"  - disable all sim-master strategies for sim_account_id\n"
-        f"  - fire CrossTrade flatten_account (defense-in-depth)\n"
+        f"  - recheck broker positions and working orders (read-only)\n"
         f"  - append eval_manual_overrides audit row\n"
         f"  - send Telegram flagged '(manual override by operator)'\n"
     )
@@ -410,6 +464,8 @@ def run(args: argparse.Namespace) -> int:
     if new_balance <= 0:
         log.error("invalid_peak_balance: %s — must be > 0", new_balance)
         return 6
+
+    critical_page_undelivered = False
 
     log.info(
         "mark_eval_passed_starting: account=%d peak_balance=%s dry_run=%s "
@@ -517,14 +573,16 @@ def run(args: argparse.Namespace) -> int:
                 send_telegram(msg, args.no_telegram)
                 return 2
 
-            # --- Gate B: confirm broker is flat (skip with --no-crosstrade).
+            # --- Gate B: confirm no broker positions or working orders.
+            # A resting entry may fill after this check and be unmanaged once
+            # the sim strategies are disabled, so degraded order reads refuse.
             if trader is not None and not args.no_crosstrade:
-                flat, err = asyncio.run(
-                    confirm_broker_flat(trader, account_name)
+                broker_clear, err = asyncio.run(
+                    confirm_eval_pass_broker_clear(trader, account_name)
                 )
-                if not flat:
+                if not broker_clear:
                     msg = (
-                        f"⚠️ MANUAL EVAL-PASS REFUSED — broker not flat "
+                        f"⚠️ MANUAL EVAL-PASS REFUSED — broker positions/orders not clear "
                         f"(manual override by operator)\n"
                         f"Account: {account_name} ({firm})\n"
                         f"Peak: {format_money(new_balance)}\n"
@@ -630,43 +688,48 @@ def run(args: argparse.Namespace) -> int:
                     int(s["id"]) for s in strategies if s.get("is_enabled")
                 ]
 
-            # --- CrossTrade flatten (defense-in-depth).
-            flatten_summary = ""
+            # --- Read-only post-pass verification. A new position can open
+            # between Gate B and commit; account-wide flatten would cancel its
+            # protection, so residual exposure is paged for operator action.
+            broker_summary = ""
             if (
                 trader is not None
                 and not args.no_crosstrade
                 and not args.dry_run
             ):
-                try:
-                    flatten_result = asyncio.run(
-                        trader.flatten_account(account_name)
+                flat, flat_error = asyncio.run(confirm_broker_flat(trader, account_name))
+                orders_clear, orders_error = asyncio.run(
+                    confirm_broker_orders_clear(trader, account_name)
+                )
+                residual_error = "; ".join(
+                    error for error in (flat_error, orders_error) if error
+                )
+                if not flat or not orders_clear:
+                    broker_summary = f"POST-PASS BROKER VERIFICATION: {residual_error}"
+                    log.critical(
+                        "manual_eval_pass_postcommit_broker_not_clear: account_id=%s account=%s reason=%s",
+                        account_id, account_name, residual_error,
                     )
-                    if flatten_result["ok"]:
-                        if flatten_result["flattened"] == 0:
-                            flatten_summary = "flatten: already flat"
-                        else:
-                            flatten_summary = (
-                                f"flatten: sent "
-                                f"{flatten_result['flattened']} closeposition(s)"
-                            )
-                    else:
-                        flatten_summary = (
-                            f"flatten: PARTIAL "
-                            f"({flatten_result['flattened']} ok, "
-                            f"{flatten_result['failed']} failed)"
+                    page_sent, _page_status = send_telegram(
+                        postpass_broker_page(account_name, firm, residual_error),
+                        args.no_telegram,
+                        subject_id=str(account_id),
+                    )
+                    critical_page_undelivered = not page_sent
+                    if critical_page_undelivered:
+                        log.critical(
+                            "manual_eval_pass_postcommit_page_undelivered: account_id=%s; "
+                            "the hourly monitor will retry from alert_fires",
+                            account_id,
                         )
-                except Exception as e:  # noqa: BLE001
-                    log.error(
-                        "flatten_account_call_failed: account=%s error=%s",
-                        account_name, e,
-                    )
-                    flatten_summary = f"flatten: ERROR ({type(e).__name__})"
+                else:
+                    broker_summary = "broker: flat; no working orders (post-pass verified)"
             elif args.dry_run:
-                flatten_summary = "flatten: SKIPPED (dry-run)"
+                broker_summary = "broker verification: SKIPPED (dry-run)"
             elif args.no_crosstrade:
-                flatten_summary = "flatten: SKIPPED (--no-crosstrade)"
+                broker_summary = "broker verification: SKIPPED (--no-crosstrade)"
             else:
-                flatten_summary = "flatten: SKIPPED (no trader)"
+                broker_summary = "broker verification: SKIPPED (no trader)"
 
             # --- Telegram (distinguishable from auto-trigger).
             if disabled:
@@ -700,7 +763,7 @@ def run(args: argparse.Namespace) -> int:
                     if args.firm_confirmation_url else ""
                 )
                 + f"{disabled_text}\n"
-                f"{flatten_summary}\n"
+                f"{broker_summary}\n"
                 f"{audit_text}\n"
                 f"Activate PA manually."
             )
@@ -711,7 +774,7 @@ def run(args: argparse.Namespace) -> int:
                 format_money(new_balance),
                 format_money(target_balance),
                 disabled_text,
-                flatten_summary,
+                broker_summary,
                 audit_text,
             )
             send_telegram(msg, args.no_telegram)
@@ -731,7 +794,7 @@ def run(args: argparse.Namespace) -> int:
             except Exception:  # noqa: BLE001
                 pass
 
-    return 0
+    return 7 if critical_page_undelivered else 0
 
 
 def main() -> int:

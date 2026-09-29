@@ -9,8 +9,8 @@ sim master), the account is:
   1. Marked `status='eval_passed'`, `eval_pass_date=NOW()`.
   2. Every `live_strategies.is_enabled=false` on rows joining to the
      PFA's sim master.
-  3. CrossTrade `flatten_account` fired against the broker account
-     (defense-in-depth; the pre-check should already have confirmed flat).
+  3. Broker positions and working orders rechecked read-only after commit;
+     any residual exposure is explicitly paged, never auto-flattened.
   4. Telegram alert posted with `%{http_code}` check (silent-failure
      prevention per CLAUDE.md gotcha guidance).
 
@@ -172,6 +172,33 @@ RECONCILE_CANDIDATES_QUERY = text(
     """
 )
 
+# Scan passed accounts from the account table so a failed or missing
+# best-effort alert_fires insert cannot erase retry work. The indexed latest
+# alert limits repeat pages to one per hour after confirmed delivery.
+PENDING_POSTPASS_EXPOSURE_PAGES_QUERY = text(
+    """
+    SELECT pfa.id, pfa.account_name, pfa.firm, pfa.status,
+           latest.delivered AS latest_page_delivered,
+           latest.fired_at AS latest_page_at,
+           COALESCE(latest.delivered AND latest.fired_at >= NOW() - INTERVAL '1 hour', FALSE)
+               AS recently_delivered
+      FROM prop_farm_accounts pfa
+      LEFT JOIN LATERAL (
+          SELECT af.delivered, af.fired_at
+            FROM alert_fires af
+           WHERE af.alert_type = 'eval_pass_postcommit_broker_exposure'
+             AND af.subject_id = pfa.id::text
+           ORDER BY af.fired_at DESC, af.id DESC
+           LIMIT 1
+     ) latest ON TRUE
+     WHERE pfa.status = 'eval_passed'
+        OR (pfa.status = 'pa_pending'
+            AND pfa.eval_pass_date >= ((NOW() AT TIME ZONE 'UTC')::date - 1))
+        OR (latest.fired_at IS NOT NULL AND NOT latest.delivered)
+     ORDER BY pfa.id
+    """
+)
+
 LEGACY_FALSE_PASS_QUERY = text(
     """
     SELECT pfa.id, pfa.account_name, pfa.firm, pfa.account_size,
@@ -205,7 +232,7 @@ BACKFILL_PROFIT_TARGET_QUERY = text(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Detect eval prop-farm accounts that crossed their profit target and auto-flatten followers."
+        description="Detect eval prop-farm accounts that crossed their profit target and verify broker flatness."
     )
     parser.add_argument(
         "--dry-run",
@@ -220,7 +247,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-crosstrade",
         action="store_true",
-        help="Skip CrossTrade flatten_account call (use when CrossTrade is down or for unit tests).",
+        help="Skip CrossTrade broker verification (use when CrossTrade is down or for unit tests).",
     )
     return parser.parse_args()
 
@@ -274,7 +301,9 @@ def send_telegram(message: str, no_telegram: bool) -> None:
         sys.path.insert(0, scripts_dir)
     from notify import notify
 
-    if "EVAL PASS —" in message:
+    if "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message:
+        alert_type, severity = "eval_pass_postcommit_broker_exposure", "CRITICAL"
+    elif "EVAL PASS —" in message:
         alert_type, severity = "eval_threshold_passed", "INFO"
     elif "FAILED" in message or " error on " in message:
         alert_type, severity = "eval_threshold_monitor_failure", "CRITICAL"
@@ -289,6 +318,145 @@ def send_telegram(message: str, no_telegram: bool) -> None:
         parse_mode=None,
         timeout=TELEGRAM_HTTP_TIMEOUT,
     )
+
+
+def send_postpass_exposure_page(account_id: int, message: str, no_telegram: bool) -> bool:
+    """Send and audit a retryable critical page, including missing credentials."""
+    scripts_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../scripts"))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from notify import notify
+
+    delivered = bool(notify(
+            "eval_pass_postcommit_broker_exposure",
+            str(account_id),
+            "CRITICAL",
+            message,
+            source="engine/src/jobs/eval_threshold_monitor.py",
+            parse_mode=None,
+            timeout=TELEGRAM_HTTP_TIMEOUT,
+            suppress_telegram=no_telegram,
+        ))
+    if no_telegram:
+        log.error("postpass_exposure_page_suppressed: account_id=%s --no-telegram", account_id)
+    return delivered
+
+
+def postpass_broker_nonflat_proven(reason: Optional[str]) -> bool:
+    prefixes = ("open broker positions:", "working broker orders:")
+    return any(
+        segment.strip().startswith(prefix)
+        for segment in (reason or "").split(";")
+        for prefix in prefixes
+    )
+
+
+def postpass_broker_page(account_name: str, firm: str, reason: Optional[str]) -> str:
+    """Describe only what strict broker reads actually established."""
+    detail = reason or "broker read returned an unknown state"
+    proven_nonflat = postpass_broker_nonflat_proven(detail)
+    if proven_nonflat:
+        return (
+            f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+            f"Account: {account_name} ({firm})\nReason: {detail}\n"
+            "Action: no automatic close was sent; inspect the account and its protective orders."
+        )
+    return (
+        f"⚠️ EVAL PASS APPLIED — POST-PASS BROKER STATE COULD NOT BE VERIFIED\n"
+        f"Account: {account_name} ({firm})\nReason: {detail}\n"
+        "No conclusion about flatness or exposure is implied. No automatic close was sent; "
+        "verify positions and protective orders manually."
+    )
+
+
+def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
+    """Recheck passed accounts and retry pages whose audit insert may fail.
+
+    All eval-passed accounts are scanned, so account state remains the durable
+    retry source even when both Telegram and best-effort audit writes fail.
+    Undelivered fires remain selected across status changes; successful pages
+    are rate-limited to one per hour while exposure remains. Read-only broker.
+    """
+    rows = session.execute(PENDING_POSTPASS_EXPOSURE_PAGES_QUERY).fetchall()
+    attempts = 0
+    for raw in rows:
+        row = dict(raw._mapping)
+        account_id = int(row["id"])
+        account_name = str(row["account_name"])
+        firm = str(row["firm"])
+        has_undelivered_page = row.get("latest_page_delivered") is False
+        attempts += 1
+        try:
+            try:
+                if trader is None:
+                    flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
+                else:
+                    flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
+            except Exception as exc:
+                flat = False
+                exception_type = type(exc).__name__
+                reason = f"broker verification raised {exception_type}; current state is unknown"
+                log.critical(
+                    "postpass_broker_verification_exception: account_id=%s exception_type=%s",
+                    account_id, exception_type,
+                )
+            if not has_undelivered_page and (flat or bool(row.get("recently_delivered"))):
+                continue
+
+            if has_undelivered_page:
+                page_time = row.get("latest_page_at")
+                page_time_text = page_time.isoformat() if page_time is not None else "time unavailable"
+                if flat:
+                    message = (
+                        f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                        f"Original alert time: {page_time_text}. Current strict account reads are flat "
+                        "with no working orders. This resolves current exposure; review the missed "
+                        "historical alert if needed. No automatic close was sent."
+                    )
+                elif postpass_broker_nonflat_proven(reason):
+                    if row.get("status") in ("eval_passed", "pa_pending"):
+                        message = (
+                            f"🚨 PRIOR EVAL-PASS SAFETY PAGE STILL REQUIRES ACTION — {account_name} ({firm})\n"
+                            f"Original alert time: {page_time_text}. Current strict broker reads confirm "
+                            f"non-flat state: {reason}. Current account status: {row.get('status')}. "
+                            "Treat this as unresolved post-pass exposure and inspect positions/orders now; "
+                            "no automatic close was sent."
+                        )
+                    else:
+                        message = (
+                            f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                            f"Original alert time: {page_time_text}. Current verification: {reason}. "
+                            f"Current account status: {row.get('status')}. Current non-flat state may "
+                            "reflect later trading; verify broker orders and position history manually."
+                        )
+                else:
+                    message = (
+                        f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                        f"Original alert time: {page_time_text}. Current broker verification is unavailable: "
+                        f"{reason}. Current exposure is unknown. Verify positions and protective orders manually."
+                    )
+            elif trader is None:
+                message = postpass_broker_page(
+                    account_name,
+                    firm,
+                    "CrossTrade client unavailable; broker state was not reverified",
+                )
+            else:
+                message = postpass_broker_page(account_name, firm, reason)
+            try:
+                if not send_postpass_exposure_page(account_id, message, no_telegram):
+                    log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
+            except Exception as exc:
+                log.critical(
+                    "postpass_exposure_page_delivery_error: account_id=%s error_type=%s",
+                    account_id, type(exc).__name__,
+                )
+        except Exception as exc:
+            log.critical(
+                "postpass_exposure_account_retry_failed: account_id=%s error_type=%s",
+                account_id, type(exc).__name__,
+            )
+    return attempts
 
 
 def should_send_null_target_warning(account_id: int, no_telegram: bool) -> bool:
@@ -388,13 +556,38 @@ async def confirm_broker_flat(trader: CrossTradeTrader, account_name: str) -> tu
             account_name=account_name, raise_on_degraded=True
         )
     except CrossTradeAPIError as e:
-        return False, f"crosstrade_get_positions_failed: {e}"
+        return False, f"crosstrade_get_positions_failed: {type(e).__name__}"
     except Exception as e:
-        return False, f"crosstrade_get_positions_unexpected: {type(e).__name__}: {e}"
+        return False, f"crosstrade_get_positions_unexpected: {type(e).__name__}"
     if positions:
         details = ", ".join(f"{p.instrument} net={p.net_pos}" for p in positions)
         return False, f"open broker positions: {details}"
     return True, None
+
+
+async def confirm_broker_orders_clear(
+    trader: CrossTradeTrader, account_name: str,
+) -> tuple[bool, Optional[str]]:
+    """Fail closed unless CrossTrade reports no active orders for this account."""
+    try:
+        orders = await trader.get_orders(
+            account_name=account_name, raise_on_degraded=True,
+        )
+    except Exception as e:
+        return False, f"crosstrade_get_orders_failed: {type(e).__name__}"
+    if orders:
+        return False, f"working broker orders: {len(orders)}"
+    return True, None
+
+
+async def confirm_eval_pass_broker_clear(
+    trader: CrossTradeTrader, account_name: str,
+) -> tuple[bool, Optional[str]]:
+    """Gate eval graduation on no exact-account positions or active orders."""
+    flat, error = await confirm_broker_flat(trader, account_name)
+    if not flat:
+        return False, error
+    return await confirm_broker_orders_clear(trader, account_name)
 
 
 def handle_eval_pass(
@@ -445,19 +638,21 @@ def handle_eval_pass(
         send_telegram(msg, args.no_telegram)
         return "refused_open"
 
-    # --- Gate B: confirm broker is flat. Required by the issue spec: only
-    #     trigger on closed-P&L basis. If we can't confirm (open positions
-    #     OR CrossTrade unreachable), defer to next run.
+    # --- Gate B: require a position-flat and working-order-flat broker view.
+    # A resting entry can fill after this transaction and become unmanaged
+    # when the sim strategies are disabled, so order-read failure also defers.
     if trader is not None and not args.no_crosstrade:
-        flat, err = asyncio.run(confirm_broker_flat(trader, account_name))
-        if not flat:
+        broker_clear, err = asyncio.run(
+            confirm_eval_pass_broker_clear(trader, account_name),
+        )
+        if not broker_clear:
             outcome = (
                 "deferred_broker_error"
                 if err and "crosstrade_" in err
                 else "deferred_broker_open"
             )
             msg = (
-                f"⚠️ EVAL-PASS DEFERRED — broker not flat\n"
+                f"⚠️ EVAL-PASS DEFERRED — broker positions/orders not clear\n"
                 f"Account: {account_name} ({firm})\n"
                 f"Balance: {format_money(new_balance)} (target {format_money(target_balance)})\n"
                 f"Reason: {err}\n"
@@ -489,7 +684,7 @@ def handle_eval_pass(
         )
         return "deferred_broker_error"
 
-    # --- Gates clear: flip status, disable strategies, fire flatten.
+    # --- Gates clear: flip status and disable strategies.
     disabled: list[int] = []
     if not args.dry_run:
         # Serialize final cash truth with the NinjaTrader snapshot writer and
@@ -701,36 +896,39 @@ def handle_eval_pass(
             if s.get("is_enabled"):
                 disabled.append(int(s["id"]))
 
-    # Fire CrossTrade flatten_account (defense-in-depth; broker should be flat).
-    flatten_summary = ""
+    # Verify the exact broker account again after the state transition. This is
+    # read-only: a position can open between Gate B and commit, and
+    # flatten_account would cancel its protective OCO before closing it.
+    broker_summary = ""
     if trader is not None and not args.no_crosstrade and not args.dry_run:
-        try:
-            flatten_result = asyncio.run(trader.flatten_account(account_name))
-            if flatten_result["ok"]:
-                if flatten_result["flattened"] == 0:
-                    flatten_summary = "flatten: already flat"
-                else:
-                    flatten_summary = (
-                        f"flatten: sent {flatten_result['flattened']} closeposition(s)"
-                    )
-            else:
-                flatten_summary = (
-                    f"flatten: PARTIAL ({flatten_result['flattened']} ok, "
-                    f"{flatten_result['failed']} failed)"
-                )
-        except Exception as e:
-            log.error(
-                "flatten_account_call_failed: account=%s error=%s",
-                account_name,
-                str(e),
+        flat, flat_error = asyncio.run(confirm_broker_flat(trader, account_name))
+        orders_clear, orders_error = asyncio.run(
+            confirm_broker_orders_clear(trader, account_name),
+        )
+        residual_error = "; ".join(
+            error for error in (flat_error, orders_error) if error
+        )
+        if not flat or not orders_clear:
+            broker_summary = f"🚨 POST-PASS BROKER EXPOSURE — {residual_error}"
+            log.critical(
+                "eval_pass_postcommit_broker_exposure: account_id=%s account=%s reason=%s",
+                account_id, account_name, residual_error,
             )
-            flatten_summary = f"flatten: ERROR ({type(e).__name__})"
+            page_delivered = send_postpass_exposure_page(
+                int(account_id),
+                postpass_broker_page(account_name, firm, residual_error),
+                args.no_telegram,
+            )
+            if not page_delivered:
+                log.critical("postpass_exposure_page_undelivered: account_id=%s; monitor will retry", account_id)
+        else:
+            broker_summary = "broker: flat; no working orders (post-pass verified)"
     elif args.dry_run:
-        flatten_summary = "flatten: SKIPPED (dry-run)"
+        broker_summary = "broker verification: SKIPPED (dry-run)"
     elif args.no_crosstrade:
-        flatten_summary = "flatten: SKIPPED (--no-crosstrade)"
+        broker_summary = "broker verification: SKIPPED (--no-crosstrade)"
     else:
-        flatten_summary = "flatten: SKIPPED (no trader)"
+        broker_summary = "broker verification: SKIPPED (no trader)"
 
     if disabled:
         disabled_text = "Followers disabled: " + ", ".join(str(i) for i in disabled)
@@ -745,7 +943,7 @@ def handle_eval_pass(
         f"{format_money(target_balance)} target.\n"
         f"Balance: {format_money(new_balance)}\n"
         f"{disabled_text}\n"
-        f"{flatten_summary}\n"
+        f"{broker_summary}\n"
         f"Activate PA manually."
     )
     log.warning(
@@ -757,7 +955,7 @@ def handle_eval_pass(
         format_money(new_balance),
         format_money(target_balance),
         disabled_text,
-        flatten_summary,
+        broker_summary,
     )
     send_telegram(msg, args.no_telegram)
     return "passed_no_strategies" if not disabled and sim_account is None else "passed"
@@ -1149,6 +1347,19 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         with get_db() as session:
+            if not args.dry_run:
+                try:
+                    retry_pending_postpass_pages(session, trader, args.no_telegram)
+                except Exception as exc:
+                    counters["errors"] += 1
+                    log.error("postpass_exposure_page_retry_failed: %s", type(exc).__name__)
+                    try:
+                        session.rollback()
+                    except Exception as rollback_exc:
+                        log.critical(
+                            "postpass_retry_query_rollback_failed: %s",
+                            type(rollback_exc).__name__,
+                        )
             try:
                 rows = fetch_eval_accounts(session)
             except Exception as exc:

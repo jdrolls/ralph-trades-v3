@@ -139,6 +139,7 @@ async def test_notify_flatten_failure_calls_should_fire_with_correct_args():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(return_value=response)
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -172,6 +173,7 @@ async def test_notify_flatten_failure_suppresses_when_dedup_returns_false():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(return_value=response)
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -200,6 +202,7 @@ async def test_notify_flatten_failure_is_single_shot_until_orphan_is_cleared():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(return_value=response)
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -229,6 +232,7 @@ async def test_notify_flatten_failure_records_only_after_confirmed_delivery():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(side_effect=[OSError("telegram unavailable"), response])
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -406,7 +410,7 @@ def test_clear_orphan_state_deletes_dedup_row_inline():
         def execute(self, stmt, params=None):
             # SQLAlchemy `text(...)` objects expose .text or stringify.
             executed.append((str(stmt), params or {}))
-            return SimpleNamespace(first=lambda: None)
+            return SimpleNamespace(first=lambda: None, rowcount=1)
 
     with patch("src.live.executor.get_db", return_value=_StubDB()):
         ex._clear_orphan_state(strat)
@@ -459,7 +463,7 @@ def test_clear_orphan_state_swallows_dedup_db_error():
             # live_strategies pass so we can isolate the DELETE swallow.
             if "DELETE FROM alert_dedup" in str(stmt):
                 raise OSError("simulated DB outage")
-            return SimpleNamespace(first=lambda: None)
+            return SimpleNamespace(first=lambda: None, rowcount=1)
 
     with patch("src.live.executor.get_db", return_value=_StubDB()):
         # Must not raise.
@@ -467,3 +471,47 @@ def test_clear_orphan_state_swallows_dedup_db_error():
 
     # Quarantine flag still cleared in memory even though DB DELETE failed.
     assert strat.orphan_quarantined_at is None
+
+
+def test_clear_orphan_state_preserves_ambiguous_close_until_operator_clear():
+    ex = _make_executor()
+    strat = _make_strategy(strategy_id=99)
+    claim_time = datetime(2026, 9, 28, 12, 0)
+    strat.orphan_quarantined_at = claim_time
+    strat.orphan_recovery_suppressed = True
+    strat._session_close_recovery_suppressed = True
+    ex._orphan_retry_state = {99: object()}
+    ex._recovery_tasks = {99: object()}
+
+    with patch("src.live.executor.get_db") as get_db:
+        ex._clear_orphan_state(strat)
+
+    get_db.assert_not_called()
+    assert strat.orphan_quarantined_at == claim_time
+    assert strat.orphan_recovery_suppressed is True
+    assert strat._session_close_recovery_suppressed is True
+    assert 99 in ex._orphan_retry_state
+    assert 99 in ex._recovery_tasks
+
+
+def test_clear_orphan_state_keeps_runtime_latch_when_db_cas_misses():
+    ex = _make_executor()
+    strat = _make_strategy(strategy_id=99)
+    claim_time = datetime(2026, 9, 28, 12, 0)
+    strat.orphan_quarantined_at = claim_time
+    strat.orphan_recovery_suppressed = False
+
+    class _StubDB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(rowcount=0)
+
+    with patch("src.live.executor.get_db", return_value=_StubDB()):
+        ex._clear_orphan_state(strat)
+
+    assert strat.orphan_quarantined_at == claim_time

@@ -18,6 +18,8 @@ test_follower_account_validation.py). Skipped without ib_async.
 """
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -36,6 +38,45 @@ from src.live.executor import StrategyExecutor  # noqa: E402
 def _pos(account: str, instrument: str, net: int) -> SimpleNamespace:
     """A CT /positions row-like (only the attrs the code reads)."""
     return SimpleNamespace(account_name=account, instrument=instrument, net_pos=net, avg_price=0.0)
+
+
+class StrictReconcileBroker:
+    """Full-snapshot fake whose flat state follows a modeled fill, never just an ACK."""
+
+    def __init__(self, positions: list[SimpleNamespace]) -> None:
+        self.positions = list(positions)
+        self.flatten_position = AsyncMock(side_effect=self._send_closeposition)
+        self.get_positions = AsyncMock(side_effect=self._get_positions)
+
+    async def _get_positions(
+        self, account_name: str | None = None, raise_on_degraded: bool = False,
+    ) -> list[SimpleNamespace]:
+        assert raise_on_degraded, "reconciliation reads must remain strict"
+        if account_name is None:
+            return list(self.positions)
+        return [position for position in self.positions if position.account_name == account_name]
+
+    async def _send_closeposition(self, account: str, instrument: str) -> bool:
+        base_symbol = instrument.replace(".v.0", "")
+        matching = [
+            position for position in self.positions
+            if position.account_name == account and position.instrument.startswith(base_symbol)
+        ]
+        if len(matching) != 1:
+            raise AssertionError(
+                f"closeposition must target exactly one open account/instrument position; got {matching!r}"
+            )
+        # The webhook ACK below is not evidence of flatness. Model the fill, then
+        # let _flatten_with_verify prove that account's strict snapshot is empty.
+        self.positions.remove(matching[0])
+        return True
+
+    def is_flat(self, account: str, instrument: str) -> bool:
+        base_symbol = instrument.replace(".v.0", "")
+        return not any(
+            position.account_name == account and position.instrument.startswith(base_symbol)
+            for position in self.positions
+        )
 
 
 def _strategy(
@@ -292,6 +333,12 @@ def _reconcile_executor(positions, *, recent_fill: bool, strat) -> StrategyExecu
     ex._last_mismatch_alert_sent = {}
     ex._notify_reconcile_mismatch = AsyncMock(return_value=None)
     ex._had_recent_broker_fill = MagicMock(return_value=recent_fill)
+    ex._market_safety_now = MagicMock(return_value=datetime(2026, 9, 28, 12, 20))
+    ex._is_cme_market_open = MagicMock(return_value=True)
+    ex._lookup_native_exit_fill_for_open_position = MagicMock(return_value=0.0)
+    ex._closed_market_exit_lookup_at = {}
+    ex._closed_market_flat_alerted_dates = {}
+    ex._notify_flatten_deadline_missed = AsyncMock(return_value=None)
     ex._close_position = MagicMock(return_value=None)
     ex._save_strategy_state = MagicMock(return_value=None)
     ex.md_feed = SimpleNamespace(get_bars=MagicMock(return_value=SimpleNamespace(empty=True)))
@@ -300,15 +347,22 @@ def _reconcile_executor(positions, *, recent_fill: bool, strat) -> StrategyExecu
 
 @pytest.mark.asyncio
 async def test_reconcile_benign_db_lag_suppresses_page():
-    """db_pos=+1, broker flat, recent fill → _notify called with suppress_telegram=True."""
+    """Recent fill suppression stays auditable; missing native proof still pages once."""
     strat = _strategy(db_pos=1, followers=())  # no followers → skip follower sweep
     ex = _reconcile_executor([], recent_fill=True, strat=strat)  # broker flat
-    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+    real_sleep = asyncio.sleep
+
+    async def _yielding_sleep(seconds):
+        await real_sleep(0)
+
+    with patch("src.live.executor.asyncio.sleep", _yielding_sleep):
         await ex._reconcile_positions()
-    ex._notify_reconcile_mismatch.assert_called_once()
-    assert ex._notify_reconcile_mismatch.call_args.kwargs.get("suppress_telegram") is True
-    # dedup timer NOT bumped on a suppressed page
-    assert ex._last_mismatch_alert_sent == {}
+    assert ex._notify_reconcile_mismatch.await_count == 2
+    calls = ex._notify_reconcile_mismatch.await_args_list
+    assert calls[0].kwargs.get("suppress_telegram") is True
+    assert calls[1].kwargs.get("suppress_telegram") in (None, False)
+    # Only the unsuppressed alert bumps the page dedupe timer.
+    assert strat.id in ex._last_mismatch_alert_sent
 
 
 @pytest.mark.asyncio
@@ -325,16 +379,28 @@ async def test_reconcile_broker_flat_no_recent_fill_pages():
 
 @pytest.mark.asyncio
 async def test_reconcile_orphan_always_pages():
-    """db_pos=0, broker holds +1 (orphan, the dangerous direction) → always PAGE,
-    never suppressed even if a recent fill exists."""
+    """db-flat/broker-open pages and quarantines; no unproven account-wide close."""
     strat = _strategy(db_pos=0, followers=())
     positions = [_pos("SimCT-Apex-1", "YM SEP25", 1)]
     ex = _reconcile_executor(positions, recent_fill=True, strat=strat)
-    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+    ex._active_canary_lease = MagicMock(return_value=None)
+    ex._quarantine_orphan = MagicMock()
+    ex._flatten_with_verify = AsyncMock(return_value=True)
+    db = MagicMock()
+    db.__enter__.return_value = db
+    db.__exit__.return_value = None
+    db.execute.return_value.fetchall.return_value = []
+    with patch("src.live.executor.get_db", return_value=db):
         await ex._reconcile_positions()
     ex._notify_reconcile_mismatch.assert_called_once()
     assert ex._notify_reconcile_mismatch.call_args.kwargs.get("suppress_telegram") in (None, False)
-    ex.ct_trader.flatten_position.assert_awaited_once()  # orphan gets flattened
+    ex._quarantine_orphan.assert_called_once_with(
+        strat, "YM.v.0", suppress_recovery=True,
+    )
+    ex._flatten_with_verify.assert_not_awaited()
+    ex.ct_trader.get_positions.assert_awaited_once_with(
+        account_name=None, raise_on_degraded=True,
+    )
 
 
 @pytest.mark.asyncio

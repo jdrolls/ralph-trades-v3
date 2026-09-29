@@ -152,6 +152,7 @@ def clear_in_db(strategy_id: int) -> tuple[int, int]:
         ls_res = db.execute(text("""
             UPDATE live_strategies
             SET orphan_quarantined_at = NULL,
+                orphan_recovery_suppressed = FALSE,
                 current_position = 0,
                 updated_at = NOW()
             WHERE id = :id AND orphan_quarantined_at IS NOT NULL
@@ -206,6 +207,7 @@ def clear_confirmed_missing_ledger_state(
             UPDATE live_strategies
             SET current_position = 0,
                 orphan_quarantined_at = NULL,
+                orphan_recovery_suppressed = FALSE,
                 updated_at = NOW()
             WHERE id = :id
               AND current_position = :expected_position

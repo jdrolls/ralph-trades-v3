@@ -13,8 +13,9 @@ The incident, on the money path:
 Every test below drives the REAL ``StrategyExecutor._reconcile_positions`` — not
 a reimplementation of it — through the exact db=0 / broker=+1 shape, and asserts
 which of the two outcomes happens: defer (an exact, valid, unexpired lease) or
-flatten (everything else). The fail-closed cases matter more than the happy one,
-so there are more of them.
+page and durably quarantine (everything else). An automatic account-wide
+``closeposition`` is unsafe without a ledger quantity/native close proof because
+CrossTrade may cancel the broker OCO before fill proof exists.
 
 The executor imports broker/feed integrations at module load, so this runs in an
 isolated interpreter with those stubbed — the same containment
@@ -66,24 +67,35 @@ STRATEGY_ID = 913
 
 
 class Position:
-    def __init__(self, instrument, net_pos, avg_price=3400.0):
+    def __init__(self, instrument, net_pos, avg_price=3400.0, account_name=None):
+        self.account_name = account_name or ACCOUNT
         self.instrument = instrument
         self.net_pos = net_pos
         self.avg_price = avg_price
 
 
 class Trader:
-    """Broker holds +1 GC — the canary's synthetic position."""
+    """Broker holds +1 GC until a modeled closeposition fill makes it flat."""
 
     def __init__(self):
         self.flattens = []
+        self.open = True
+        self.position_reads = []
 
-    async def get_positions(self, account_name, raise_on_degraded=False):
-        assert raise_on_degraded, "reconcile must fail closed on a degraded read"
-        return [Position("GC DEC26", 1)]
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
+        # The first reconcile read is a strict full snapshot. A flatten verify
+        # is a separate strict account-scoped confirmation, not an ACK proxy.
+        if not self.position_reads:
+            assert account_name is None, "reconcile must request the full snapshot"
+        else:
+            assert account_name == ACCOUNT, "verification must scope to the affected account"
+        assert raise_on_degraded, "all safety reads must fail closed"
+        self.position_reads.append((account_name, raise_on_degraded))
+        return [Position("GC DEC26", 1)] if self.open else []
 
     async def flatten_position(self, account_name, instrument_id):
         self.flattens.append((account_name, instrument_id))
+        self.open = False
         return True
 
 
@@ -94,6 +106,8 @@ class Strategy:
     instrument_id = "GC.v.0"
     current_position = 0          # the DB believes this seat is flat
     follower_accounts = []
+    orphan_quarantined_at = None
+    orphan_recovery_suppressed = False
 
 
 def build(lease_row, *, lease_raises=False):
@@ -104,6 +118,7 @@ def build(lease_row, *, lease_raises=False):
     ex.ct_trader = Trader()
     ex._last_mismatch_alert_sent = {}
     ex.notified = []
+    ex.db_writes = []
 
     async def notify(*args, **kwargs):
         ex.notified.append((args, kwargs))
@@ -111,17 +126,31 @@ def build(lease_row, *, lease_raises=False):
     ex._notify_reconcile_mismatch = notify
     ex._flatten_cross_close_risk = lambda account, instrument: False
     ex._schedule_follower_reconcile_after_master_flatten = lambda *a, **k: None
+    # Bind the real exit-hours decision to the incident's Monday open clock;
+    # this is a deterministic clock, not a production-gate bypass.
+    ex._is_cme_market_open = lambda now=None, instrument=None: StrategyExecutor._is_cme_market_open(
+        ex, now=NOW, instrument=instrument,
+    )
+
+    async def deadline_alert(*_args, **_kwargs):
+        raise AssertionError("an open-market canary reconcile must not page a missed deadline")
+    ex._notify_flatten_deadline_missed = deadline_alert
 
     class Row:
         def __init__(self, mapping):
             self._mapping = mapping
 
     class Result:
-        def __init__(self, row):
+        def __init__(self, row=None, rows=None, rowcount=0):
             self.row = row
+            self.rows = rows or []
+            self.rowcount = rowcount
 
         def fetchone(self):
             return self.row
+
+        def fetchall(self):
+            return self.rows
 
     class Db:
         def __enter__(self):
@@ -132,6 +161,13 @@ def build(lease_row, *, lease_raises=False):
 
         def execute(self, statement, params=None):
             sql = " ".join(str(statement).split())
+            if "FROM live_positions" in sql:
+                assert "closed_at IS NULL" in sql and "live_strategy_id" in sql, sql
+                return Result(rows=[])
+            if "UPDATE live_strategies" in sql:
+                assert "orphan_quarantined_at" in sql and "orphan_recovery_suppressed" in sql, sql
+                ex.db_writes.append((sql, params))
+                return Result(rowcount=1)
             assert "copy_path_canary_leases" in sql, sql
             if lease_raises:
                 raise RuntimeError("relation copy_path_canary_leases does not exist")
@@ -202,6 +238,8 @@ log = sweep(ex)
 assert ex.ct_trader.flattens == [], (
     "the canary position was flattened despite a valid lease: %r" % (ex.ct_trader.flattens,)
 )
+assert ex.ct_trader.open is True, "deferred canary position must remain genuinely open"
+assert ex.ct_trader.position_reads == [(None, True)], ex.ct_trader.position_reads
 assert ex.notified == [], (
     "a strategy-attributed Ralph Position Mismatch was raised for a canary hold: %r"
     % (ex.notified,)
@@ -214,16 +252,22 @@ assert "symbol=GC" in log, log
 ''')
 
 
-def test_no_lease_still_flattens_and_pages() -> None:
-    """The protection must not weaken ordinary orphan handling."""
+def test_no_lease_pages_and_quarantines_without_account_wide_close() -> None:
+    """No lease/ledger proof means preserve the live OCO and await review."""
     _run(r'''
 ex = build(None)
 log = sweep(ex)
 
-assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], ex.ct_trader.flattens
+assert ex.ct_trader.flattens == [], ex.ct_trader.flattens
+assert ex.ct_trader.open is True, "page-only reconciliation must preserve broker position and OCO"
+assert ex.ct_trader.position_reads == [(None, True)], ex.ct_trader.position_reads
 assert len(ex.notified) == 1, ex.notified
-assert "reconcile_flattening_orphan:" in log, log
+assert "reconcile_orphan_flatten_refused_missing_ledger_evidence:" in log, log
+assert "no automatic close" in log, log
 assert "reconcile_canary_lease_deferred:" not in log, log
+assert ex.strategies[0].orphan_quarantined_at is not None
+assert ex.strategies[0].orphan_recovery_suppressed is True
+assert len(ex.db_writes) == 1, ex.db_writes
 ''')
 
 
@@ -234,9 +278,12 @@ from datetime import timedelta
 ex = build(lease(expires_at=NOW - timedelta(seconds=1)))
 log = sweep(ex)
 
-assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], ex.ct_trader.flattens
+assert ex.ct_trader.flattens == [], ex.ct_trader.flattens
 assert len(ex.notified) == 1, ex.notified
 assert "canary_lease_expired:" in log, log
+assert ex.ct_trader.open is True
+assert ex.ct_trader.position_reads == [(None, True)]
+assert ex.strategies[0].orphan_recovery_suppressed is True
 ''')
 
 
@@ -251,23 +298,28 @@ assert sweep(ex) and ex.ct_trader.flattens == []
 # Same absolute expiry, but the DB says it has passed.
 ex = build(lease(expires_at=NOW + timedelta(seconds=5), db_now=NOW + timedelta(seconds=6)))
 sweep(ex)
-assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], ex.ct_trader.flattens
+assert ex.ct_trader.flattens == [], ex.ct_trader.flattens
+assert ex.strategies[0].orphan_recovery_suppressed is True
 ''')
 
 
 def test_lease_for_another_account_or_symbol_never_applies() -> None:
-    """No wildcard, no account-wide suppression."""
+    """Wrong-key leases cannot defer; unresolved orphan remains page-only."""
     _run(r'''
 for wrong in ({"_stored_account": "SimCT-Apex-1"}, {"_stored_symbol": "MNQ"}):
     ex = build(lease(**wrong))
-    sweep(ex)
-    assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], (wrong, ex.ct_trader.flattens)
+    log = sweep(ex)
+    assert ex.ct_trader.flattens == [], (wrong, ex.ct_trader.flattens)
+    assert ex.ct_trader.open is True
+    assert ex.ct_trader.position_reads == [(None, True)]
     assert len(ex.notified) == 1, (wrong, ex.notified)
+    assert ex.strategies[0].orphan_recovery_suppressed is True
+    assert "reconcile_orphan_flatten_refused_missing_ledger_evidence:" in log
 ''')
 
 
 def test_malformed_lease_rows_fail_closed() -> None:
-    """Every shape of unusable row flattens, and says why."""
+    """Every unusable lease shape pages/quarantines without an account-wide close."""
     _run(r'''
 cases = [
     {"run_id": ""},                 # blank identity
@@ -284,21 +336,29 @@ for case in cases:
     row.setdefault("_stored_symbol", SYMBOL)
     ex = build(row)
     log = sweep(ex)
-    assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], (case, ex.ct_trader.flattens)
+    assert ex.ct_trader.flattens == [], (case, ex.ct_trader.flattens)
+    assert ex.ct_trader.open is True
+    assert ex.ct_trader.position_reads == [(None, True)]
+    assert ex.strategies[0].orphan_recovery_suppressed is True
+    assert len(ex.notified) == 1
     assert "canary_lease_malformed:" in log, (case, log)
 ''')
 
 
 def test_a_missing_lease_table_fails_closed() -> None:
-    """A box where the migration has not been applied keeps the old behaviour."""
+    """Missing lease schema cannot authorize a close; quarantine and page instead."""
     _run(r'''
 ex = build(None, lease_raises=True)
 log = sweep(ex)
 
-assert ex.ct_trader.flattens == [("SimCT-Bulenox-2", "GC.v.0")], ex.ct_trader.flattens
+assert ex.ct_trader.flattens == [], ex.ct_trader.flattens
 assert len(ex.notified) == 1, ex.notified
+assert ex.ct_trader.open is True
+assert ex.ct_trader.position_reads == [(None, True)]
+assert ex.strategies[0].orphan_recovery_suppressed is True
 assert "canary_lease_lookup_failed:" in log, log
 assert "treating as UNLEASED" in log, log
+assert "reconcile_orphan_flatten_refused_missing_ledger_evidence:" in log, log
 ''')
 
 

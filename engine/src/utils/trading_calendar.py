@@ -455,6 +455,13 @@ _EARLY_CLOSE_CALENDAR: dict[str, str] = {
     # Energy — same shape as metals.
     "CL": "CMEGlobex_Crude", "MCL": "CMEGlobex_Crude",
     "NG": "CMEGlobex_NatGas", "QG": "CMEGlobex_NatGas",
+    # CBOT grains and oilseeds share the CME agriculture holiday close
+    # schedule. CMEGlobex_Grains exposes the regular 13:20 CT close but omits
+    # the shortened 12:00 CT holiday closes; CBOT_Agriculture provides those
+    # date-specific early closes while retaining the 13:20 CT regular close.
+    "ZC": "CBOT_Agriculture", "ZS": "CBOT_Agriculture",
+    "ZW": "CBOT_Agriculture", "ZO": "CBOT_Agriculture",
+    "ZM": "CBOT_Agriculture", "ZL": "CBOT_Agriculture",
     # Treasuries — halt 13:00 ET / 13:15 (Black Friday).
     "UB": "CME_Bond", "ZB": "CME_Bond", "ZN": "CME_Bond",
     "ZF": "CME_Bond", "ZT": "CME_Bond",
@@ -509,7 +516,7 @@ def get_early_closes(
 
 
 def get_early_close(
-    d: date, instrument_root: Optional[str] = None
+    d: date, instrument_root: Optional[str] = None, *, fail_closed: bool = False,
 ) -> Optional[datetime]:
     """Return the CME early-close time (UTC, tz-aware) for ``d`` and product.
 
@@ -532,13 +539,15 @@ def get_early_close(
             ``"MCL"``). Case-insensitive. Roots not in
             ``_EARLY_CLOSE_CALENDAR`` (or ``None``) resolve to ``None`` — no
             clamp, the safe direction.
+        fail_closed: Raise if a mapped product's schedule is unavailable or
+            empty, so a closeposition guard never assumes regular hours.
 
     Returns:
         The early-close instant as a tz-aware UTC ``datetime`` if ``d`` is an
         early-close day for that product; otherwise ``None`` (normal full
-        session, full closure, weekend, unmapped/unknown product, or — since
-        every failure path returns None — any error sourcing the schedule, so
-        callers degrade to their unclamped behaviour rather than crash).
+        session, full closure, weekend, or unmapped/unknown product. When
+        ``fail_closed`` is false, schedule errors also return ``None`` and are
+        not cached; strict callers instead raise.
 
     Source: ``pandas_market_calendars`` product calendars. NOTE: ``us_futures``
     (the full-closure source used by ``is_trading_day``) does NOT model early
@@ -561,7 +570,16 @@ def get_early_close(
         iso = d.isoformat()
         sched = cal.schedule(iso, iso)
         if sched.empty:
-            result: Optional[datetime] = None  # full closure for this product
+            if fail_closed:
+                # is_trading_day already rejects the canonical full CME
+                # closures. For a mapped root, an otherwise-trading date with
+                # no product schedule is an unknown halt, not proof of a normal
+                # 17:00 close.
+                raise RuntimeError(f"empty mapped product schedule for {d} / {cal_name}")
+            # A non-strict caller may interpret this as a full closure, but a
+            # later exit guard must still re-read and reject the unknown
+            # product schedule. Do not cache this None as a normal session.
+            return None
         else:
             early = cal.early_closes(sched)
             if early.empty:
@@ -569,11 +587,15 @@ def get_early_close(
             else:
                 # tz-aware pandas Timestamp (UTC) → plain tz-aware datetime.
                 result = early.iloc[0]["market_close"].to_pydatetime()
-    except Exception:  # noqa: BLE001 — never let a calendar hiccup break callers
+    except Exception as exc:  # noqa: BLE001 — caller chooses its failure policy
         logger.debug(
             "get_early_close: could not source early close for %s (%s); "
             "no clamp applied", d, cal_name, exc_info=True,
         )
+        if fail_closed:
+            raise RuntimeError(
+                f"early-close schedule unavailable for {d} / {cal_name}"
+            ) from exc
         return None  # NOT cached — retry on the next tick
 
     # Bound the cache (PR #920 review): a long-running executor would otherwise
