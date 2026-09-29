@@ -13297,21 +13297,38 @@ class StrategyExecutor:
                 with get_db() as db:
                     row = db.execute(
                         text(
-                            "SELECT orphan_quarantined_at, current_position "
+                            "SELECT orphan_quarantined_at, current_position, "
+                            "COALESCE(orphan_recovery_suppressed, FALSE) "
+                            "AS orphan_recovery_suppressed "
                             "FROM live_strategies WHERE id = :id"
                         ),
                         {"id": strategy.id},
                     ).fetchone()
             except Exception as e:
-                # If we cannot reach the DB to re-check, fall back to
-                # in-memory state (best-effort) rather than spinning. A
-                # transient DB outage shouldn't kill recovery on its own.
-                log.warning(
+                # This task can place a counter-market order. Without the
+                # durable suppression/quarantine state, it must not infer
+                # permission from an older in-memory snapshot.
+                log.critical(
                     "orphan_recovery_db_recheck_failed: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
-                row = None
+                return
 
+            if row is None:
+                log.critical(
+                    "orphan_recovery_db_recheck_missing: strategy_id=%d — "
+                    "no cancel/close mutation",
+                    strategy.id,
+                )
+                return
+            if bool(getattr(row, "orphan_recovery_suppressed", False)):
+                strategy.orphan_recovery_suppressed = True
+                log.critical(
+                    "orphan_recovery_suppressed_db: strategy_id=%d instrument=%s — "
+                    "no cancel/close mutation",
+                    strategy.id, ct_instrument,
+                )
+                return
             if row is not None:
                 db_quarantined = row.orphan_quarantined_at
                 db_position = row.current_position or 0
@@ -14153,6 +14170,7 @@ class StrategyExecutor:
         from sqlalchemy import text
 
         day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
+        refreshed_runtime_state = {}
         with get_db() as db:
             rows = db.execute(
                 text("""
@@ -14201,10 +14219,87 @@ class StrategyExecutor:
                     },
                 )
                 if getattr(result, "rowcount", 0) != 1:
-                    raise RuntimeError(
-                        f"daily reset strategy state changed concurrently: strategy_id={strategy.id}"
+                    # A separate close/clear path may have committed between
+                    # load and reset. Re-read the authoritative mutable state,
+                    # refresh realized P&L, then retry this daily-only write
+                    # once under a fresh CAS. In-memory state is staged until
+                    # the transaction exits successfully below.
+                    refreshed_pnl = db.execute(
+                        text("""
+                            SELECT COALESCE(SUM(realized_pnl), 0) AS daily_pnl,
+                                   COUNT(*) AS closed_count
+                            FROM live_positions
+                            WHERE live_strategy_id = :id
+                              AND closed_at IS NOT NULL
+                              AND closed_at >= :day_start_utc
+                              AND closed_at < :next_day_start_utc
+                        """),
+                        {
+                            "id": strategy.id,
+                            "day_start_utc": day_start_utc,
+                            "next_day_start_utc": next_day_start_utc,
+                        },
+                    ).fetchone()
+                    new_daily_pnl = float(refreshed_pnl.daily_pnl or 0.0)
+                    refreshed_closed_count = int(refreshed_pnl.closed_count or 0)
+                    pnl_by_strategy[strategy.id] = new_daily_pnl
+                    closed_by_strategy[strategy.id] = refreshed_closed_count
+                    current = db.execute(
+                        text("""
+                            SELECT current_position, total_pnl, daily_pnl, last_trade_date
+                            FROM live_strategies WHERE id = :id
+                        """),
+                        {"id": strategy.id},
+                    ).fetchone()
+                    if current is None:
+                        raise RuntimeError(
+                            f"daily reset strategy disappeared: strategy_id={strategy.id}"
+                        )
+                    refreshed_position = int(current.current_position or 0)
+                    refreshed_total = float(current.total_pnl or 0.0)
+                    refreshed_daily = float(current.daily_pnl or 0.0)
+                    refreshed_trade_date = current.last_trade_date
+                    new_trade_date = (
+                        today if closed_by_strategy.get(strategy.id, 0)
+                        else refreshed_trade_date
+                    )
+                    retry = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET daily_pnl = :daily_pnl,
+                                last_trade_date = :last_trade_date,
+                                updated_at = NOW()
+                            WHERE id = :id
+                              AND current_position = :old_position
+                              AND total_pnl = :old_total_pnl
+                              AND daily_pnl = :old_daily_pnl
+                              AND last_trade_date IS NOT DISTINCT FROM :old_trade_date
+                        """),
+                        {
+                            "id": strategy.id,
+                            "daily_pnl": new_daily_pnl,
+                            "last_trade_date": new_trade_date,
+                            "old_position": refreshed_position,
+                            "old_total_pnl": refreshed_total,
+                            "old_daily_pnl": refreshed_daily,
+                            "old_trade_date": refreshed_trade_date,
+                        },
+                    )
+                    if getattr(retry, "rowcount", 0) != 1:
+                        raise RuntimeError(
+                            f"daily reset strategy state changed repeatedly: strategy_id={strategy.id}"
+                        )
+                    refreshed_runtime_state[strategy.id] = (
+                        refreshed_position, refreshed_total, refreshed_trade_date,
                     )
 
+        # Publish any conflict-reload only after the DB context has committed.
+        for strategy in self.strategies:
+            refreshed = refreshed_runtime_state.get(strategy.id)
+            if refreshed is not None:
+                strategy.current_position, strategy.total_pnl, refreshed_trade_date = refreshed
+                if not closed_by_strategy.get(strategy.id, 0):
+                    strategy.last_trade_date = refreshed_trade_date
         self.risk.reset_daily()
         for strategy in self.strategies:
             strategy.daily_pnl = pnl_by_strategy.get(strategy.id, 0.0)

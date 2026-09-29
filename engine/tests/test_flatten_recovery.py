@@ -562,8 +562,7 @@ class _StubDB:
     """Scripted DB stub for the _run_orphan_recovery DB-recheck path.
 
     Each .execute() call pops the next scripted row from `rows`. Empty
-    sequence yields None — matches the production code's fallback to
-    in-memory state on transient DB outages.
+    sequence yields None, matching a missing durable strategy row.
     """
 
     def __init__(self, rows: list) -> None:
@@ -885,6 +884,63 @@ async def test_run_orphan_recovery_resumes_after_cme_reopens_for_globex_seat(mon
 
     attempt.assert_awaited_once()
     assert trader.get_positions_calls == ["SimCT-Apex-1"]
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_honors_durable_suppression_from_db(monkeypatch):
+    """A replacement/stale task object cannot bypass the durable no-retry latch."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    trader = _StubCTTrader()
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+    row = _DBRow(
+        orphan_quarantined_at=datetime.now(), current_position=2,
+        orphan_recovery_suppressed=True,
+    )
+    stub_db = _StubDB(rows=[row])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    await _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)(strategy, "M2K.v.0")
+
+    assert strategy.orphan_recovery_suppressed is True
+    assert trader.get_positions_calls == []
+    assert trader.cancel_calls == []
+    assert trader.place_order_calls == []
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_fails_closed_when_db_recheck_fails(monkeypatch):
+    """A DB outage cannot turn stale quarantine state into a counter-trade."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    class _BrokenDB:
+        def __enter__(self):
+            raise RuntimeError("db unavailable")
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(ex_mod, "get_db", _BrokenDB)
+    trader = _StubCTTrader()
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    await _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)(strategy, "M2K.v.0")
+
+    assert trader.get_positions_calls == []
+    assert trader.cancel_calls == []
+    assert trader.place_order_calls == []
 
 
 @pytest.mark.asyncio

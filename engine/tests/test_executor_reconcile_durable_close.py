@@ -473,15 +473,114 @@ def test_daily_reset_refuses_stale_strategy_state(monkeypatch):
         def execute(self, statement, _params):
             if "GROUP BY live_strategy_id" in str(statement):
                 return _Result(rows=[])
+            if "SELECT current_position, total_pnl, daily_pnl" in str(statement):
+                return _Result(row=None)
+            if "SELECT COALESCE(SUM(realized_pnl)" in str(statement):
+                return _Result(row=SimpleNamespace(daily_pnl=0.0, closed_count=0))
             assert "current_position = :old_position" in str(statement)
             return _Result(rowcount=0)
 
     monkeypatch.setattr(ex_mod, "get_db", StaleLedger)
-    with pytest.raises(RuntimeError, match="changed concurrently"):
+    with pytest.raises(RuntimeError, match="disappeared"):
         ex._reset_daily_state(today)
 
     assert strategy.current_position == 2
     assert strategy.daily_pnl == -10.0
+    ex.risk.reset_daily.assert_not_called()
+
+
+def test_daily_reset_reloads_concurrent_state_and_retries_cas_once(monkeypatch):
+    today = date(2026, 9, 28)
+    strategy = _Strategy(position=2)
+    strategy.daily_pnl = -10.0
+    ex = _executor(strategy, _Trader([]))
+    ex.risk = SimpleNamespace(reset_daily=MagicMock())
+    reset_params = []
+
+    class ConcurrentLedger:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params):
+            sql = str(statement)
+            if "GROUP BY live_strategy_id" in sql:
+                return _Result(rows=[])
+            if "SELECT COALESCE(SUM(realized_pnl)" in sql:
+                return _Result(row=SimpleNamespace(daily_pnl=-40.0, closed_count=1))
+            if "SELECT current_position, total_pnl, daily_pnl" in sql:
+                return _Result(row=SimpleNamespace(
+                    current_position=0, total_pnl=-800.0, daily_pnl=-370.0,
+                    last_trade_date=date(2026, 9, 27),
+                ))
+            reset_params.append(dict(params))
+            return _Result(rowcount=0 if len(reset_params) == 1 else 1)
+
+    monkeypatch.setattr(ex_mod, "get_db", ConcurrentLedger)
+    ex._reset_daily_state(today)
+
+    assert len(reset_params) == 2
+    assert reset_params[0]["old_position"] == 2
+    assert reset_params[1]["old_position"] == 0
+    assert reset_params[1]["old_total_pnl"] == -800.0
+    assert reset_params[1]["old_daily_pnl"] == -370.0
+    assert reset_params[1]["daily_pnl"] == -40.0
+    assert strategy.last_trade_date == today
+    assert strategy.current_position == 0
+    assert strategy.total_pnl == -800.0
+    assert strategy.daily_pnl == -40.0
+    ex.risk.reset_daily.assert_called_once_with()
+
+
+def test_daily_reset_does_not_publish_refreshed_memory_if_later_cas_rolls_back(monkeypatch):
+    today = date(2026, 9, 28)
+    first = _Strategy(position=2)
+    first.total_pnl = 12.0
+    first.daily_pnl = -3.0
+    second = _Strategy(position=1)
+    second.id = 8
+    ex = _executor(first, _Trader([]))
+    ex.strategies.append(second)
+    ex.risk = SimpleNamespace(reset_daily=MagicMock())
+    update_calls = 0
+
+    class RollingBackLedger:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, *_args):
+            return False
+
+        def execute(self, statement, params):
+            nonlocal update_calls
+            sql = str(statement)
+            if "GROUP BY live_strategy_id" in sql:
+                return _Result(rows=[])
+            if "SELECT COALESCE(SUM(realized_pnl)" in sql:
+                return _Result(row=SimpleNamespace(daily_pnl=-20.0, closed_count=1))
+            if "SELECT current_position, total_pnl, daily_pnl" in sql:
+                sid = params["id"]
+                return _Result(row=SimpleNamespace(
+                    current_position=0, total_pnl=100.0 + sid,
+                    daily_pnl=-50.0, last_trade_date=date(2026, 9, 27),
+                ))
+            update_calls += 1
+            # Strategy 7 succeeds on retry; strategy 8 fails both CAS attempts.
+            if params["id"] == 7:
+                return _Result(rowcount=1 if update_calls == 2 else 0)
+            return _Result(rowcount=0)
+
+    monkeypatch.setattr(ex_mod, "get_db", RollingBackLedger)
+    with pytest.raises(RuntimeError, match="changed repeatedly"):
+        ex._reset_daily_state(today)
+
+    # The first update's reloaded state was never committed because the later
+    # strategy CAS failed, so it must not leak into the in-memory object.
+    assert first.current_position == 2
+    assert first.total_pnl == 12.0
+    assert first.daily_pnl == -3.0
     ex.risk.reset_daily.assert_not_called()
 
 
