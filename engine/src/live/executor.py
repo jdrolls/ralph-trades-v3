@@ -11499,7 +11499,9 @@ class StrategyExecutor:
                         raise RuntimeError(f"Telegram returned HTTP {status_code}")
                 delivered = True
             except Exception as exc:  # noqa: BLE001 — failed delivery remains retryable
-                error = str(exc)
+                # httpx exception text can include the request URL, which holds
+                # the Telegram bot token. Keep credentials out of logs.
+                error = type(exc).__name__
                 log.error(
                     "session_close_safety_page_delivery_failed: strategy_id=%d attempt=%d error=%s",
                     strategy.id, attempt, error,
