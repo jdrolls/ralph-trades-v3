@@ -58,6 +58,7 @@ class _ScriptedCT:
         self.flatten_result = flatten_result
         self.flatten_error = flatten_error
         self.executions = []
+        self.orders = []
 
     async def get_positions(self, account_name=None, raise_on_degraded=False):
         self.calls.append(raise_on_degraded)
@@ -88,6 +89,10 @@ class _ScriptedCT:
     async def get_executions(self, account_name=None, *, raise_on_degraded=False):
         assert raise_on_degraded
         return self.executions
+
+    async def get_orders(self, account_name=None, *, raise_on_degraded=False):
+        assert raise_on_degraded
+        return self.orders
 
 
 def _pos(account="SimCT-Apex-1", instrument="MES SEP26", net_pos=2):
@@ -371,6 +376,16 @@ def test_flatten_verify_genuine_flat_reports_success(monkeypatch, tmp_path):
     ct = _ScriptedCT([[]])  # valid empty → confirmed flat
     assert _run_flatten_verify(ct, monkeypatch, tmp_path) is True
     assert ct.calls == [True, True], "both post-fill flat reads must be strict"
+
+
+def test_flatten_verify_rejects_working_exit_after_native_fill(monkeypatch, tmp_path):
+    ct = _ScriptedCT([[]])
+    ct.orders = [{
+        "account": "SimCT-Apex-1", "instrument": "MES SEP26",
+        "orderId": "working-stop", "remainingQuantity": 1,
+    }]
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
+    assert len(ct.flatten_calls) == 1
 
 
 def test_flatten_verify_degraded_read_is_not_success(monkeypatch, tmp_path):

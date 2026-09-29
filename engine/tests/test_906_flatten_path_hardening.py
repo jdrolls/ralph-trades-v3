@@ -87,6 +87,10 @@ class _ScriptedCT:
             self._last_out = []
         return self.flatten_result
 
+    async def get_orders(self, account_name=None, *, raise_on_degraded=False):
+        assert raise_on_degraded
+        return []
+
 
 class _Session:
     def __init__(self, active):

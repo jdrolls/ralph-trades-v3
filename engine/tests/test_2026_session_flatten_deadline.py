@@ -671,7 +671,9 @@ async def test_session_close_requires_native_filled_order_event(monkeypatch) -> 
     assert len(broker.executions) == 1
     assert strategy.current_position == 1
     executor._close_position.assert_not_called()
-    executor._quarantine_orphan.assert_called_once_with(strategy, "NQ.v.0")
+    executor._quarantine_orphan.assert_called_once_with(
+        strategy, "NQ.v.0", suppress_recovery=True,
+    )
 
 
 @pytest.mark.asyncio

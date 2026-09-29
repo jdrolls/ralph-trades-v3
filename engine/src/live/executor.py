@@ -11884,36 +11884,35 @@ class StrategyExecutor:
                             strategy.id, strategy.broker_account_name, ct_instrument,
                         )
                         raise RuntimeError(verify_error)
-                    if require_exit_evidence:
-                        orders = await self.ct_trader.get_orders(raise_on_degraded=True)
-                        account = strategy.broker_account_name.strip().casefold()
-                        scoped_orders = []
-                        for order in orders:
-                            order_account = order.get("account")
-                            normalized_order_account = (
-                                str(order_account).strip().casefold()
-                                if order_account is not None else ""
-                            )
-                            if not normalized_order_account:
-                                raise RuntimeError(
-                                    "working-order snapshot contains blank or missing account identity"
-                                )
-                            if normalized_order_account == account:
-                                scoped_orders.append(order)
-                        # /orders defaults to activeOnly=true. The shared helper
-                        # also drops explicit zero-remaining rows while treating
-                        # unknown quantity as potentially working.
-                        matching_orders = working_orders_with_remaining_qty(
-                            scoped_orders, base_symbol,
+                    orders = await self.ct_trader.get_orders(raise_on_degraded=True)
+                    account = strategy.broker_account_name.strip().casefold()
+                    scoped_orders = []
+                    for order in orders:
+                        order_account = order.get("account")
+                        normalized_order_account = (
+                            str(order_account).strip().casefold()
+                            if order_account is not None else ""
                         )
-                        if matching_orders:
-                            verify_error = "working same-account instrument orders remain"
-                            log.warning(
-                                "session_flatten_working_orders_remain: strategy_id=%d account=%s instrument=%s order_ids=%s",
-                                strategy.id, strategy.broker_account_name, ct_instrument,
-                                matching_orders,
+                        if not normalized_order_account:
+                            raise RuntimeError(
+                                "working-order snapshot contains blank or missing account identity"
                             )
-                            raise RuntimeError(verify_error)
+                        if normalized_order_account == account:
+                            scoped_orders.append(order)
+                    # /orders defaults to activeOnly=true. Unknown remaining
+                    # quantity remains potentially working. This proof is needed
+                    # for every caller before reporting a completed flatten.
+                    matching_orders = working_orders_with_remaining_qty(
+                        scoped_orders, base_symbol,
+                    )
+                    if matching_orders:
+                        verify_error = "working same-account instrument orders remain"
+                        log.warning(
+                            "flatten_working_orders_remain: strategy_id=%d account=%s instrument=%s order_ids=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                            matching_orders,
+                        )
+                        raise RuntimeError(verify_error)
                     # One empty strict read can be a transient account snapshot.
                     # Re-read after native fill/order evidence before accepting
                     # the close on every path, not only the scheduled session path.
