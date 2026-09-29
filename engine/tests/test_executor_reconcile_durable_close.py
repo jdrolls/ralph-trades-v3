@@ -60,7 +60,11 @@ class _Ledger:
         self.strategy = {
             "current_position": 2, "daily_pnl": 0.0, "total_pnl": 0.0,
             "last_trade_date": date(2026, 9, 25),
+            "orphan_quarantined_at": None,
+            "orphan_recovery_suppressed": False,
         }
+        self.statements = []
+        self.executions = []
         self.position_updates = 0
         self.strategy_updates = 0
 
@@ -78,7 +82,9 @@ class _Ledger:
 
     def execute(self, statement, params=None):
         sql = " ".join(str(statement).split())
+        self.statements.append(sql)
         params = params or {}
+        self.executions.append((sql, dict(params)))
         if "live_strategy_id = ANY(:strategy_ids)" in sql:
             if self.probe_error:
                 raise RuntimeError("ledger probe unavailable")
@@ -108,6 +114,9 @@ class _Ledger:
                 daily_pnl=params["dpnl"], total_pnl=params["tpnl"],
                 last_trade_date=params["ltd"],
             )
+            if params.get("clear_close_intent"):
+                self.strategy["orphan_quarantined_at"] = None
+                self.strategy["orphan_recovery_suppressed"] = False
             self.strategy_updates += 1
             return _Result(rowcount=1)
         if "SELECT ls.current_position, ls.daily_pnl, ls.total_pnl," in sql:
@@ -121,10 +130,13 @@ class _Ledger:
             if self.verify_error:
                 raise RuntimeError("verification read unavailable")
             row = next((r for r in self.rows if r["id"] == params["pos_id"]), None)
-            matches = bool(row and row["closed_at"] and self.verify and self.strategy == {
-                "current_position": 0, "daily_pnl": params["dpnl"], "total_pnl": params["tpnl"],
-                "last_trade_date": params["ltd"],
-            })
+            matches = bool(
+                row and row["closed_at"] and self.verify
+                and self.strategy["current_position"] == 0
+                and self.strategy["daily_pnl"] == params["dpnl"]
+                and self.strategy["total_pnl"] == params["tpnl"]
+                and self.strategy["last_trade_date"] == params["ltd"]
+            )
             return _Result((1,) if matches else None)
         return _Result()
 
@@ -325,6 +337,7 @@ def test_reconcile_empty_bars_closes_only_from_matched_broker_fill(monkeypatch):
     assert ledger.strategy == {
         "current_position": 0, "daily_pnl": 50.0, "total_pnl": 50.0,
         "last_trade_date": date(2026, 9, 28),
+        "orphan_quarantined_at": None, "orphan_recovery_suppressed": False,
     }
 
 
@@ -759,6 +772,89 @@ def test_successful_close_is_paired_verified_and_returns_true(monkeypatch):
     assert strategy.daily_pnl == strategy.total_pnl == 40.0
     assert strategy.last_trade_date == date(2026, 9, 28)
     assert ledger.position_updates == ledger.strategy_updates == 1
+
+
+def test_close_position_preserves_latch_when_verified_token_is_from_another_attempt(monkeypatch):
+    strategy = _Strategy(position=2)
+    strategy.orphan_quarantined_at = "claim-time"
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = "current-claim"
+    strategy._close_intent_verified_claimed_at = "stale-prior-claim"
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
+    ledger = _Ledger(rows=[_open_row()])
+    ledger.strategy["orphan_quarantined_at"] = "claim-time"
+    ledger.strategy["orphan_recovery_suppressed"] = True
+    ex = _executor(strategy, _Trader([]))
+    monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
+    ex._resolve_exit_fill_price = lambda *_a, **_k: (104.0, "broker")
+
+    assert ex._close_position(strategy, 0.0, _EXIT_KIND_FLATTEN) is True
+
+    assert strategy.current_position == 0
+    assert strategy.orphan_quarantined_at == "claim-time"
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    assert strategy._close_intent_claimed_at == "current-claim"
+    strategy_update = next(sql for sql in ledger.statements if "SET current_position = 0" in sql)
+    assert "orphan_recovery_suppressed = CASE" in strategy_update
+    assert "orphan_quarantined_at = CASE" in strategy_update
+    assert ledger.strategy["orphan_recovery_suppressed"] is True
+    assert ledger.strategy["orphan_quarantined_at"] == "claim-time"
+    update_params = next(
+        params for sql, params in ledger.executions if "SET current_position = 0" in sql
+    )
+    assert update_params["clear_close_intent"] is False
+
+
+def test_verified_closeposition_receipt_clears_only_its_latch(monkeypatch):
+    strategy = _Strategy(position=2)
+    claim_time = date(2026, 9, 28)
+    strategy.orphan_quarantined_at = claim_time
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim_time
+    strategy._close_intent_verified_claimed_at = claim_time
+    monkeypatch.setattr(ex_mod, "_current_et_trade_date", lambda: date(2026, 9, 28))
+    ledger = _Ledger(rows=[_open_row()])
+    ledger.strategy["orphan_quarantined_at"] = claim_time
+    ledger.strategy["orphan_recovery_suppressed"] = True
+    ex = _executor(strategy, _Trader([]))
+    monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
+    ex._resolve_exit_fill_price = lambda *_a, **_k: (104.0, "broker")
+
+    assert ex._close_position(
+        strategy, 104.0, _EXIT_KIND_FLATTEN, verified_exit_fill_price=104.0,
+    ) is True
+
+    assert strategy.current_position == 0
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert ledger.strategy["orphan_quarantined_at"] is None
+    assert ledger.strategy["orphan_recovery_suppressed"] is False
+    assert not hasattr(strategy, "_close_intent_claimed_at")
+    strategy_update = next(sql for sql in ledger.statements if "SET current_position = 0" in sql)
+    assert "orphan_quarantined_at = :close_intent_claimed_at" in strategy_update
+    update_params = next(
+        params for sql, params in ledger.executions if "SET current_position = 0" in sql
+    )
+    assert update_params["clear_close_intent"] is True
+    assert update_params["close_intent_claimed_at"] == claim_time
+
+
+def test_flat_snapshot_alone_cannot_clear_suppressed_close_intent(monkeypatch):
+    strategy = _Strategy(position=0)
+    strategy.orphan_quarantined_at = "claim-time"
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    ex = _executor(strategy, _Trader([]))
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: pytest.fail("must not clear latch"))
+        assert ex._clear_close_intent_if_no_open_ledger(strategy) is False
+    assert strategy.orphan_quarantined_at == "claim-time"
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
 
 
 def test_strategy_optimistic_guard_rolls_back_position_and_runtime(monkeypatch):
