@@ -11570,9 +11570,10 @@ class StrategyExecutor:
     def _session_position_opened_at(self, strategy: LiveStrategy) -> Optional[datetime]:
         """Return the durable open time for this exact live ledger quantity.
 
-        Known values are cached against both net quantity and last_signal_time,
-        which changes for a new entry even when it reuses the same quantity.
-        An unavailable or mismatched ledger anchor returns None so the monitor
+        Values are cached briefly against both net quantity and
+        last_signal_time. The bounded cache also catches ledger close/reopen
+        changes that happen without an in-memory signal-time update. An
+        unavailable or mismatched ledger anchor returns None so the monitor
         conservatively treats the position as having existed at the early close.
         """
         from sqlalchemy import text
@@ -11584,8 +11585,13 @@ class StrategyExecutor:
             cache = {}
             self._session_position_opened_at_cache = cache
         cached = cache.get(strategy.id)
-        if cached is not None and cached[0] == (quantity, signal_time):
-            return cached[1]
+        now_mono = _time_mod.monotonic()
+        if (
+            cached is not None
+            and cached[0] == (quantity, signal_time)
+            and now_mono - cached[1] < 0.5
+        ):
+            return cached[2]
 
         try:
             with get_db() as db:
@@ -11611,7 +11617,10 @@ class StrategyExecutor:
             )
             return None
 
-        cache[strategy.id] = ((quantity, signal_time), opened_at)
+        # This is a hot monitor path (250 ms cadence), but ledger rows can be
+        # closed/reopened externally without changing the in-memory signal
+        # timestamp. Bound that stale-identity window to two monitor ticks.
+        cache[strategy.id] = ((quantity, signal_time), now_mono, opened_at)
         return opened_at
 
     def _record_session_flatten_calendar_failure(

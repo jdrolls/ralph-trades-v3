@@ -768,6 +768,35 @@ def test_position_opened_after_early_close_keeps_configured_missed_deadline(monk
     assert executor._session_flatten_missed_dates[strategy.id] == date(2026, 11, 27)
 
 
+def test_session_position_open_time_cache_expires_for_external_reopen(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 11, 27, 13, 1, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    strategy.last_signal_time = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+    first_open = datetime(2026, 11, 27, 17, 0, tzinfo=timezone.utc)
+    reopened_at = datetime(2026, 11, 27, 18, 0, 30, tzinfo=timezone.utc)
+    db = MagicMock()
+    db.__enter__.return_value = db
+    db.__exit__.return_value = None
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=first_open,
+    )
+    monkeypatch.setattr(ex_mod, "get_db", lambda: db)
+
+    assert executor._session_position_opened_at(strategy) == first_open.astimezone(ET)
+    cache = executor._session_position_opened_at_cache[strategy.id]
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=reopened_at,
+    )
+    # Simulate a close/reopen in the ledger while quantity and signal time stay
+    # unchanged. Expiry forces a fresh exact ledger identity read.
+    executor._session_position_opened_at_cache[strategy.id] = (
+        cache[0], ex_mod._time_mod.monotonic() - 1.0, cache[2],
+    )
+
+    assert executor._session_position_opened_at(strategy) == reopened_at.astimezone(ET)
+    assert db.execute.call_count == 2
+
+
 @pytest.mark.asyncio
 async def test_session_close_requires_matching_native_exit_and_no_working_orders(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
