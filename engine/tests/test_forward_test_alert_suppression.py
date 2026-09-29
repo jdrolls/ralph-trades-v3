@@ -372,7 +372,9 @@ def test_notify_session_flatten_failure_pages_simralph_safety_case(
     """A session close failure is an exposed-position safety page, even on SimRalph."""
     strat = _full_strat("SimRalph-4")
     fake_post = AsyncMock()
-    fake_post.return_value = SimpleNamespace(raise_for_status=lambda: None)
+    fake_post.return_value = SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"ok": True},
+    )
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None
@@ -574,7 +576,9 @@ def test_notify_flatten_failure_fires_on_copy_trade(
     strat = _full_strat("SimCT-Bulenox-2")
 
     fake_post = AsyncMock()
-    fake_post.return_value = SimpleNamespace(raise_for_status=lambda: None)
+    fake_post.return_value = SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"ok": True},
+    )
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None

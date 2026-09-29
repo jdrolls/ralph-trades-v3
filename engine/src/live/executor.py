@@ -9418,24 +9418,6 @@ class StrategyExecutor:
         except Exception as e:
             return f"unavailable (CT /orders read failed: {type(e).__name__})"
 
-    async def _send_telegram_page(self, token: str, chat_id: str, message: str) -> bool:
-        """Send one audited HTML page and require Telegram's explicit success."""
-        import httpx
-
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.post(
-                url,
-                json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
-            )
-        response.raise_for_status()
-        try:
-            result = response.json()
-        except Exception as exc:
-            log.warning("telegram_page_invalid_response: exception_type=%s", type(exc).__name__)
-            return False
-        return isinstance(result, dict) and result.get("ok") is True
-
     async def _notify_follower_divergence(
         self,
         strategy: "LiveStrategy",
@@ -9538,7 +9520,7 @@ class StrategyExecutor:
         delivered = False
         for attempt in range(3):
             try:
-                delivered = await self._send_telegram_page(token, chat_id, msg)
+                delivered = await self._send_telegram(msg)
                 if delivered:
                     break
                 log.warning("telegram_follower_divergence_not_accepted: attempt=%d", attempt + 1)
@@ -9613,7 +9595,7 @@ class StrategyExecutor:
         delivered = False
         for attempt in range(3):
             try:
-                delivered = await self._send_telegram_page(token, chat_id, msg)
+                delivered = await self._send_telegram(msg)
                 if delivered:
                     break
                 log.warning("telegram_auto_flatten_not_accepted: attempt=%d", attempt + 1)
@@ -11908,7 +11890,12 @@ class StrategyExecutor:
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
                 response.raise_for_status()
-                return True
+                try:
+                    body = response.json()
+                except ValueError:
+                    log.warning("telegram_recovery_alert_invalid_response")
+                    return False
+                return isinstance(body, dict) and body.get("ok") is True
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             # httpx exception strings may contain Telegram's tokenized URL.
             log.warning("telegram_recovery_alert_failed: error_type=%s", type(e).__name__)

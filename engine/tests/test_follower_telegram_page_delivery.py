@@ -43,13 +43,13 @@ async def test_follower_page_escapes_fields_and_retries_until_telegram_accepts(m
     monkeypatch.setattr(executor_module, 'record_fire', fire)
     ex = _executor()
     sends = [False, True]
-    ex._send_telegram_page = AsyncMock(side_effect=lambda *_args: sends.pop(0))
+    ex._send_telegram = AsyncMock(side_effect=lambda *_args: sends.pop(0))
     monkeypatch.setattr(executor_module.asyncio, 'sleep', AsyncMock())
 
     await ex._notify_follower_divergence(_strategy(), 'A<&"', 0, -1)
 
-    assert ex._send_telegram_page.await_count == 2
-    message = ex._send_telegram_page.await_args_list[0].args[2]
+    assert ex._send_telegram.await_count == 2
+    message = ex._send_telegram.await_args_list[0].args[0]
     assert 'Strategy &lt;script &quot;x&quot;&gt;' in message
     assert 'SimCT &lt;master&gt;' in message
     assert 'A&lt;&amp;&quot;' in message
@@ -66,13 +66,13 @@ async def test_follower_page_audits_failure_and_logs_no_exception_text(monkeypat
     fire = MagicMock()
     monkeypatch.setattr(executor_module, 'record_fire', fire)
     ex = _executor()
-    ex._send_telegram_page = AsyncMock(side_effect=httpx.ConnectError('secret-token-url'))
+    ex._send_telegram = AsyncMock(side_effect=httpx.ConnectError('secret-token-url'))
     monkeypatch.setattr(executor_module.asyncio, 'sleep', AsyncMock())
 
     with caplog.at_level(logging.WARNING):
         await ex._notify_follower_divergence(_strategy(), 'funded-account', 0, 1)
 
-    assert ex._send_telegram_page.await_count == 3
+    assert ex._send_telegram.await_count == 3
     assert fire.call_args.kwargs['severity'] == 'CRITICAL'
     assert fire.call_args.kwargs['delivered'] is False
     assert ex._record_rejection_event.call_args.kwargs['action_taken'] == 'telegram_delivery_failed'
@@ -86,7 +86,8 @@ async def test_follower_page_audits_failure_and_logs_no_exception_text(monkeypat
     (200, {'ok': False}, False),
     (200, {'ok': True}, True),
 ])
-async def test_send_page_requires_http_and_telegram_success(monkeypatch, status, payload, expected):
+async def test_shared_safety_transport_requires_http_and_telegram_success(monkeypatch, status, payload, expected):
+    _settings(monkeypatch)
     response = MagicMock()
     response.status_code = status
     response.raise_for_status.side_effect = httpx.HTTPStatusError(
@@ -105,12 +106,31 @@ async def test_send_page_requires_http_and_telegram_success(monkeypatch, status,
             return response
 
     monkeypatch.setattr(httpx, 'AsyncClient', lambda **_kwargs: Client())
-    ex = _executor()
-    if status >= 400:
-        with pytest.raises(httpx.HTTPStatusError):
-            await ex._send_telegram_page('token', 'chat', 'msg')
-    else:
-        assert await ex._send_telegram_page('token', 'chat', 'msg') is expected
+    assert await _executor()._send_telegram('msg') is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('payload,expected', [
+    ({'ok': False}, False),
+    ({'ok': True}, True),
+])
+async def test_shared_safety_transport_requires_telegram_success(monkeypatch, payload, expected):
+    _settings(monkeypatch)
+    response = MagicMock()
+    response.json.return_value = payload
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return response
+
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **_kwargs: Client())
+    assert await _executor()._send_telegram('safety page') is expected
 
 
 @pytest.mark.asyncio
@@ -119,13 +139,13 @@ async def test_deferred_auto_flatten_page_says_no_close_was_sent(monkeypatch):
     fire = MagicMock()
     monkeypatch.setattr(executor_module, 'record_fire', fire)
     ex = _executor()
-    ex._send_telegram_page = AsyncMock(return_value=True)
+    ex._send_telegram = AsyncMock(return_value=True)
 
     await ex._notify_auto_flatten(
         _strategy(), 'A<&', 1, 'follower_close_deferred_native_proof_unavailable',
     )
 
-    message = ex._send_telegram_page.await_args.args[2]
+    message = ex._send_telegram.await_args.args[0]
     assert 'CRITICAL — Follower Close Deferred' in message
     assert 'no close order sent' in message
     assert 'A&lt;&amp;' in message
