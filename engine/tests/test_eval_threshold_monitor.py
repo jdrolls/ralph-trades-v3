@@ -28,7 +28,7 @@ import argparse
 import asyncio
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -266,7 +266,10 @@ def test_post_pass_residual_position_pages_without_account_flatten():
     assert outcome == "passed"
     assert session.committed is True
     assert broker_reads.await_count == 2
-    order_read.assert_awaited_once_with(trader, "APEX2573690000058")
+    assert order_read.await_args_list == [
+        call(trader, "APEX2573690000058"),
+        call(trader, "APEX2573690000058"),
+    ]
     trader.flatten_account.assert_not_awaited()
     assert any("POST-PASS BROKER EXPOSURE" in message for message in sent)
     assert any("no automatic close was sent" in message for message in sent)
@@ -286,6 +289,44 @@ def test_post_pass_working_order_check_is_strict_and_account_scoped():
     trader.get_orders.assert_awaited_once_with(
         account_name="APEX2573690000058", raise_on_degraded=True,
     )
+
+
+def test_eval_pass_gate_defers_when_flat_account_has_working_entry_order():
+    trader = SimpleNamespace(
+        get_positions=AsyncMock(return_value=[]),
+        get_orders=AsyncMock(return_value=[{
+            "account": "APEX2573690000058", "instrument": "NQ JUN26",
+        }]),
+    )
+    session = _FakeSession(strategies=[])
+    row = {
+        "id": 1,
+        "account_name": "APEX2573690000058",
+        "firm": "Apex",
+        "sim_account_id": 7,
+    }
+    sent = []
+
+    with patch.object(etm, "send_telegram", lambda msg, _: sent.append(msg)):
+        outcome = etm.handle_eval_pass(
+            session,
+            row,
+            etm.Decimal("53000"),
+            etm.Decimal("53000"),
+            trader=trader,
+            args=_args(no_crosstrade=False),
+        )
+
+    assert outcome == "deferred_broker_open"
+    assert session.committed is False
+    assert session.rolled_back is False
+    trader.get_positions.assert_awaited_once_with(
+        account_name="APEX2573690000058", raise_on_degraded=True,
+    )
+    trader.get_orders.assert_awaited_once_with(
+        account_name="APEX2573690000058", raise_on_degraded=True,
+    )
+    assert sent and "working broker orders: 1" in sent[0]
 
 
 # ---------------------------------------------------------------------------

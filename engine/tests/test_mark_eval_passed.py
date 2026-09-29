@@ -24,7 +24,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -307,6 +307,34 @@ def test_post_pass_order_check_is_strict_and_account_scoped():
     )
 
 
+def test_manual_gate_defers_flat_account_with_working_entry_order():
+    session = _FakeSession(account_row=_eval_row(), strategies=[])
+    trader = SimpleNamespace(
+        get_positions=AsyncMock(return_value=[]),
+        get_orders=AsyncMock(return_value=[{
+            "account": "BX103090-05", "instrument": "NQ JUN26",
+        }]),
+        client=SimpleNamespace(close=AsyncMock()),
+    )
+    sent = []
+
+    with _patch_session(session), \
+         patch.object(mep, "send_telegram",
+                      lambda msg, no_tg: sent.append(msg) or (True, "OK")), \
+         patch.object(mep, "init_trader", lambda no_ct: trader):
+        exit_code = mep.run(_args(no_crosstrade=False))
+
+    assert exit_code == 3
+    assert session.committed is False
+    trader.get_positions.assert_awaited_once_with(
+        account_name="BX103090-05", raise_on_degraded=True,
+    )
+    trader.get_orders.assert_awaited_once_with(
+        account_name="BX103090-05", raise_on_degraded=True,
+    )
+    assert sent and "working broker orders: 1" in sent[0]
+
+
 def _async_noop():
     """Helper — an awaitable that immediately resolves to None."""
     async def _f():
@@ -429,9 +457,10 @@ def test_manual_pass_rechecks_account_read_only_without_flatten():
     assert exit_code == 0
     assert session.committed is True
     assert trader.get_positions.await_count == 2  # Gate B and post-commit check
-    trader.get_orders.assert_awaited_once_with(
-        account_name="BX103090-05", raise_on_degraded=True,
-    )
+    assert trader.get_orders.await_args_list == [
+        call(account_name="BX103090-05", raise_on_degraded=True),
+        call(account_name="BX103090-05", raise_on_degraded=True),
+    ]
     trader.flatten_account.assert_not_awaited()
     assert any("post-pass verified" in message for message in sent)
 

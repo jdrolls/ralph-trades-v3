@@ -286,6 +286,14 @@ async def confirm_broker_orders_clear(trader, account_name: str) -> tuple[bool, 
     return True, None
 
 
+async def confirm_eval_pass_broker_clear(trader, account_name: str) -> tuple[bool, Optional[str]]:
+    """Gate the pass on no exact-account positions or active orders."""
+    flat, error = await confirm_broker_flat(trader, account_name)
+    if not flat:
+        return False, error
+    return await confirm_broker_orders_clear(trader, account_name)
+
+
 def init_trader(no_crosstrade: bool):
     """Build a CrossTradeTrader, or return None on failure.
 
@@ -535,14 +543,16 @@ def run(args: argparse.Namespace) -> int:
                 send_telegram(msg, args.no_telegram)
                 return 2
 
-            # --- Gate B: confirm broker is flat (skip with --no-crosstrade).
+            # --- Gate B: confirm no broker positions or working orders.
+            # A resting entry may fill after this check and be unmanaged once
+            # the sim strategies are disabled, so degraded order reads refuse.
             if trader is not None and not args.no_crosstrade:
-                flat, err = asyncio.run(
-                    confirm_broker_flat(trader, account_name)
+                broker_clear, err = asyncio.run(
+                    confirm_eval_pass_broker_clear(trader, account_name)
                 )
-                if not flat:
+                if not broker_clear:
                     msg = (
-                        f"⚠️ MANUAL EVAL-PASS REFUSED — broker not flat "
+                        f"⚠️ MANUAL EVAL-PASS REFUSED — broker positions/orders not clear "
                         f"(manual override by operator)\n"
                         f"Account: {account_name} ({firm})\n"
                         f"Peak: {format_money(new_balance)}\n"

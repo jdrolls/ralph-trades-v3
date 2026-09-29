@@ -414,6 +414,16 @@ async def confirm_broker_orders_clear(
     return True, None
 
 
+async def confirm_eval_pass_broker_clear(
+    trader: CrossTradeTrader, account_name: str,
+) -> tuple[bool, Optional[str]]:
+    """Gate eval graduation on no exact-account positions or active orders."""
+    flat, error = await confirm_broker_flat(trader, account_name)
+    if not flat:
+        return False, error
+    return await confirm_broker_orders_clear(trader, account_name)
+
+
 def handle_eval_pass(
     session,
     row: dict,
@@ -462,19 +472,21 @@ def handle_eval_pass(
         send_telegram(msg, args.no_telegram)
         return "refused_open"
 
-    # --- Gate B: confirm broker is flat. Required by the issue spec: only
-    #     trigger on closed-P&L basis. If we can't confirm (open positions
-    #     OR CrossTrade unreachable), defer to next run.
+    # --- Gate B: require a position-flat and working-order-flat broker view.
+    # A resting entry can fill after this transaction and become unmanaged
+    # when the sim strategies are disabled, so order-read failure also defers.
     if trader is not None and not args.no_crosstrade:
-        flat, err = asyncio.run(confirm_broker_flat(trader, account_name))
-        if not flat:
+        broker_clear, err = asyncio.run(
+            confirm_eval_pass_broker_clear(trader, account_name),
+        )
+        if not broker_clear:
             outcome = (
                 "deferred_broker_error"
                 if err and "crosstrade_" in err
                 else "deferred_broker_open"
             )
             msg = (
-                f"⚠️ EVAL-PASS DEFERRED — broker not flat\n"
+                f"⚠️ EVAL-PASS DEFERRED — broker positions/orders not clear\n"
                 f"Account: {account_name} ({firm})\n"
                 f"Balance: {format_money(new_balance)} (target {format_money(target_balance)})\n"
                 f"Reason: {err}\n"
