@@ -474,6 +474,98 @@ async def test_session_safety_page_sends_when_dedup_database_is_down(
     assert record_fire.call_args.kwargs["delivered"] is True
 
 
+@pytest.mark.asyncio
+async def test_session_safety_page_retries_unexpected_settings_failure_without_logging_secret(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    strat = _full_strat("SimRalph-4")
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    record_fire = MagicMock()
+    calls = iter([RuntimeError("secret-value-must-not-be-logged"), _settings_with_telegram()])
+
+    def get_settings_with_initial_failure():
+        result = next(calls)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr("src.config.get_settings", get_settings_with_initial_failure)
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+    monkeypatch.setattr("src.live.executor.asyncio.sleep", AsyncMock())
+    caplog.set_level(logging.CRITICAL, logger="src.live.executor")
+
+    assert await executor._deliver_session_close_safety_page(strat, "MES", 1) is False
+    assert await executor._deliver_session_close_safety_page(strat, "MES", 2) is True
+
+    fake_client.post.assert_awaited_once()
+    assert record_fire.call_count == 2
+    assert record_fire.call_args_list[0].kwargs["delivered"] is False
+    assert record_fire.call_args_list[1].kwargs["delivered"] is True
+    assert "error_type=RuntimeError" in caplog.text
+    assert "secret-value-must-not-be-logged" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_session_safety_page_escapes_untrusted_html_fields(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strat = _full_strat("SimRalph-4")
+    strat.broker_account_name = "<PA & Ops>"
+    executor._strategy_names[strat.strategy_type_id] = "<Strategy & Co>"
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    monkeypatch.setattr("src.live.executor.record_fire", MagicMock())
+
+    assert await executor._deliver_session_close_safety_page(strat, "MES<&", 1) is True
+    text = fake_client.post.await_args.kwargs["json"]["text"]
+    assert "&lt;PA &amp; Ops&gt;" in text
+    assert "&lt;Strategy &amp; Co&gt;" in text
+    assert "MES&lt;&amp;" in text
+
+
+@pytest.mark.asyncio
+async def test_other_session_safety_pages_escape_html_fields(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strat = _full_strat("SimRalph-4")
+    strat.broker_account_name = "<PA & Ops>"
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
+    monkeypatch.setattr("src.live._alert_dedup.should_fire", AsyncMock(return_value=True))
+    monkeypatch.setattr("src.live._alert_dedup.acknowledge", AsyncMock())
+    monkeypatch.setattr("src.live.executor.record_fire", MagicMock())
+
+    assert await executor._notify_flatten_cross_close_blocked(
+        strat, "MES<&", "session_close",
+    ) is True
+    cross_close_text = fake_client.post.await_args.kwargs["json"]["text"]
+    assert "&lt;PA &amp; Ops&gt;" in cross_close_text
+    assert "MES&lt;&amp;" in cross_close_text
+
+    deadline_messages: list[str] = []
+    executor._send_telegram = AsyncMock(side_effect=lambda msg: deadline_messages.append(msg) or True)
+    await executor._notify_flatten_deadline_missed(strat, "MES<&", "bad <reason & detail>")
+    assert "&lt;PA &amp; Ops&gt;" in deadline_messages[0]
+    assert "MES&lt;&amp;" in deadline_messages[0]
+    assert "bad &lt;reason &amp; detail&gt;" in deadline_messages[0]
+
+
 def test_notify_flatten_failure_fires_on_copy_trade(
     executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
 ) -> None:

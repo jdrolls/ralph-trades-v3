@@ -10533,8 +10533,10 @@ class StrategyExecutor:
             return True
         msg = (
             "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
-            f"A <b>{source}</b> safety flatten for strategy {strategy.id} on "
-            f"<b>{strategy.broker_account_name}</b> / {ct_instrument} was REFUSED: "
+            f"A <b>{html.escape(str(source))}</b> safety flatten for strategy "
+            f"{html.escape(str(strategy.id))} on "
+            f"<b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))} was REFUSED: "
             "≥2 loaded seats share this broker account + instrument, so an account-wide "
             "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
             "The position was left as-is and the order kept pending (post-session). "
@@ -10556,7 +10558,11 @@ class StrategyExecutor:
                     )
                 delivered = True
         except Exception as e:
-            log.warning("telegram_flatten_cross_close_blocked_failed: %s", str(e))
+            # Transport exception strings can include the bot-token request URL.
+            log.warning(
+                "telegram_flatten_cross_close_blocked_failed: error_type=%s",
+                type(e).__name__,
+            )
         record_fire(
             "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
@@ -11309,8 +11315,9 @@ class StrategyExecutor:
         subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed"
         msg = (
             "🚨 <b>Ralph session flatten deadline missed</b>\n\n"
-            f"Strategy {getattr(strategy, 'id', 'unknown')} / "
-            f"{getattr(strategy, 'broker_account_name', 'unknown')} / {instrument}: {reason}.\n"
+            f"Strategy {html.escape(str(getattr(strategy, 'id', 'unknown')))} / "
+            f"{html.escape(str(getattr(strategy, 'broker_account_name', 'unknown')))} / "
+            f"{html.escape(str(instrument))}: {html.escape(str(reason))}.\n"
             "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
         )
         # This is a safety-page exception to forward-test/bench alert suppression:
@@ -11436,8 +11443,8 @@ class StrategyExecutor:
                 )
             except Exception as exc:  # noqa: BLE001 — retain audit/log and never mask the close path
                 log.critical(
-                    "session_close_safety_page_retry_failed: strategy_id=%d instrument=%s error=%s",
-                    strategy.id, instrument, exc,
+                    "session_close_safety_page_retry_failed: strategy_id=%d instrument=%s error_type=%s",
+                    strategy.id, instrument, type(exc).__name__,
                 )
             finally:
                 active.discard(key)
@@ -11447,14 +11454,44 @@ class StrategyExecutor:
         except RuntimeError as exc:
             active.discard(key)
             log.critical(
-                "session_close_safety_page_schedule_failed: strategy_id=%d instrument=%s error=%s",
-                strategy.id, instrument, exc,
+                "session_close_safety_page_schedule_failed: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
             )
             return
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
     async def _deliver_session_close_safety_page(
+        self, strategy: LiveStrategy, instrument: str, attempt: int,
+    ) -> bool:
+        try:
+            return await self._deliver_session_close_safety_page_once(
+                strategy, instrument, attempt,
+            )
+        except Exception as exc:  # noqa: BLE001 — retry unexpected config/dedup errors too
+            # Do not log exception text here: unexpected errors may contain
+            # request URLs or settings details. The retry scheduler treats
+            # False as retryable and this audit attempt remains critical.
+            log.critical(
+                "session_close_safety_page_attempt_failed: strategy_id=%d attempt=%d error_type=%s",
+                strategy.id, attempt, type(exc).__name__,
+            )
+            try:
+                record_fire(
+                    "session_close_safety", self._orphan_alert_subject(strategy),
+                    severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP,
+                    delivered=False,
+                    message="Session close safety page attempt failed before delivery; "
+                    "verify broker position, working orders, and Ralph ledger.",
+                )
+            except Exception as audit_exc:  # noqa: BLE001 — preserve log and bounded retry
+                log.critical(
+                    "session_close_safety_page_attempt_audit_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(audit_exc).__name__,
+                )
+            return False
+
+    async def _deliver_session_close_safety_page_once(
         self, strategy: LiveStrategy, instrument: str, attempt: int,
     ) -> bool:
         """Send and audit an operator safety page; dedup is recorded only on success."""
@@ -11478,9 +11515,10 @@ class StrategyExecutor:
         )
         msg = (
             "🚨 <b>Ralph session close needs operator verification</b>\n\n"
-            f"Strategy: {self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)} "
-            f"(id={strategy.id})\n"
-            f"Account: {strategy.broker_account_name}\nInstrument: {instrument}\n\n"
+            f"Strategy: {html.escape(str(self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)))} "
+            f"(id={html.escape(str(strategy.id))})\n"
+            f"Account: {html.escape(str(strategy.broker_account_name or 'unknown'))}\n"
+            f"Instrument: {html.escape(str(instrument))}\n\n"
             "The session close or its ledger update could not be confirmed. "
             f"{recovery_guidance}Verify the live broker "
             "position, working orders, and Ralph ledger before taking manual action.\n"
@@ -11658,7 +11696,8 @@ class StrategyExecutor:
                 response.raise_for_status()
                 return True
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
-            log.warning("telegram_recovery_alert_failed: %s", str(e))
+            # httpx exception strings may contain Telegram's tokenized URL.
+            log.warning("telegram_recovery_alert_failed: error_type=%s", type(e).__name__)
             return False
 
     def _is_heartbeat_time_exit_due(
