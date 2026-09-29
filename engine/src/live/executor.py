@@ -11460,10 +11460,7 @@ class StrategyExecutor:
         now = self._session_flatten_now(session)
         from src.utils.trading_calendar import is_trading_day
 
-        if not is_trading_day(now.date()):
-            if session.is_active(now):
-                return now
-        else:
+        if is_trading_day(now.date()):
             try:
                 early_close = self._session_product_early_close(strategy, now)
             except Exception as exc:  # noqa: BLE001 — page when deadline cannot be sourced
@@ -11471,7 +11468,10 @@ class StrategyExecutor:
                     "session_flatten_missed_close_calendar_unavailable: strategy_id=%d error=%s",
                     strategy.id, exc,
                 )
-                return now
+                # A calendar lookup failure is not evidence that the close
+                # passed. Returning ``now`` would consume the monitor's
+                # per-close alert key and suppress a later real deadline.
+                return None
             if early_close is not None:
                 local_close = early_close.astimezone(now.tzinfo)
                 if local_close <= now:
@@ -11496,12 +11496,12 @@ class StrategyExecutor:
                 )
                 try:
                     product_close = self._session_product_early_close(strategy, close)
-                except Exception as exc:  # noqa: BLE001 — unknown past deadline, page now
+                except Exception as exc:  # noqa: BLE001 — unknown past deadline, retry next monitor tick
                     log.error(
                         "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
                         strategy.id, session_date, exc,
                     )
-                    return now
+                    return None
                 if product_close is not None:
                     close = min(close, product_close.astimezone(close.tzinfo))
                 if close <= now:
@@ -11533,12 +11533,12 @@ class StrategyExecutor:
             )
             try:
                 product_close = self._session_product_early_close(strategy, close)
-            except Exception as exc:  # noqa: BLE001 — unknown past deadline, page now
+            except Exception as exc:  # noqa: BLE001 — unknown past deadline, retry next monitor tick
                 log.error(
                     "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
                     strategy.id, close.date(), exc,
                 )
-                return now
+                return None
             if product_close is not None:
                 close = min(close, product_close.astimezone(close.tzinfo))
             if close <= now:

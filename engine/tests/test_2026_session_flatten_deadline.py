@@ -309,6 +309,55 @@ def test_day_session_missed_close_uses_latest_completed_trading_date() -> None:
     assert executor._session_flatten_missed_close(strategy) is None
 
 
+def test_transient_early_close_failure_does_not_consume_later_missed_close_alert(monkeypatch) -> None:
+    """Calendar uncertainty retries; only an actual product close gets deduped."""
+    clock = FakeClock(datetime(2026, 11, 27, 12, 59, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    close = datetime(2026, 11, 27, 13, 0, tzinfo=ET)
+    calls = 0
+
+    def transient_then_known(_strategy, _now):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("calendar provider temporarily unavailable")
+        return close.astimezone(timezone.utc)
+
+    monkeypatch.setattr(executor, "_session_product_early_close", transient_then_known)
+
+    async def stop_after_one_pass(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_one_pass)
+    awaitable = executor._session_flatten_deadline_monitor()
+    asyncio.run(awaitable)
+    assert executor._session_flatten_missed_dates == {}
+    executor._notify_flatten_deadline_missed.assert_not_awaited()
+
+    clock.now = datetime(2026, 11, 27, 13, 1, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == close
+    executor.running = True
+    asyncio.run(executor._session_flatten_deadline_monitor())
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._session_flatten_missed_dates[strategy.id] == close.date()
+
+
+def test_active_overnight_session_on_nontrading_day_is_not_a_missed_close() -> None:
+    """A Sunday evening reopen can belong to Monday's session, not a stale miss."""
+    clock = FakeClock(datetime(2026, 9, 27, 19, 0, tzinfo=ET))  # Sunday
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    strategy.session = SessionConfig(
+        start_time=time(18), end_time=time(9, 30),
+        # SessionConfig is a wall-clock entry filter and can be configured to
+        # include a weekday that the CME calendar says is closed. The monitor
+        # must not reinterpret its active result as an already-missed close.
+        trading_days=["Sun", "Mon", "Tue", "Wed", "Thu", "Fri"],
+    )
+
+    assert strategy.session.is_active(clock.now) is True
+    assert executor._session_flatten_missed_close(strategy) is None
+
+
 @pytest.mark.asyncio
 async def test_day_session_weekend_miss_pages_once_from_a_saturday_restart(monkeypatch) -> None:
     """A restarted weekend monitor pages Friday's open risk once, never sends."""
