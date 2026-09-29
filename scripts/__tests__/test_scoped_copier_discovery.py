@@ -69,6 +69,9 @@ def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_control
     assert "Optional-Id" in source
     assert "Walk-Bounded" in source
     assert "scrolls.Count -ne 1" in source
+    assert "TreeScope]::Descendants" in source
+    assert "ControlTypeProperty" in source
+    assert "Walk-Bounded $root" not in source
 
 
 def test_child_is_started_without_a_terminal(monkeypatch):

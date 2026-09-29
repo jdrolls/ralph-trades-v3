@@ -65,13 +65,29 @@ try {
    return ,$items
  }
  $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
- $rootItems=Walk-Bounded $root 128
+ $tabItemCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @(
+   [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+   [System.Windows.Automation.ControlType]::TabItem)
+ $tabItems=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabItemCondition)
+ if ($tabItems.Count -gt 32) { throw 'tab_bound' }
  $selected=@()
- foreach ($candidate in $rootItems) {
-   if ($candidate.Current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) {
-     try { $sel=$candidate.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } catch { $sel=$false }
-     if ($sel) { $selected += $candidate }
+ foreach ($candidate in $tabItems) {
+   Assert-Owned $candidate
+   $parent=$walker.GetParent($candidate)
+   if (-not $parent -or $parent.Current.ControlType -ne [System.Windows.Automation.ControlType]::Tab) { continue }
+   Assert-Owned $parent
+   $siblings=$parent.FindAll([System.Windows.Automation.TreeScope]::Children, $tabItemCondition)
+   if ($siblings.Count -gt 32) { throw 'tab_bound' }
+   $groupSelected=@()
+   foreach ($sibling in $siblings) {
+     Assert-Owned $sibling
+     try { $isSelected=$sibling.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } catch { $isSelected=$false }
+     if ($isSelected) { $groupSelected += $sibling }
    }
+   if ($groupSelected.Count -ne 1) { throw 'selected_tab' }
+   $groupId=[string]::Join(',', [int[]]$groupSelected[0].GetRuntimeId())
+   $candidateId=[string]::Join(',', [int[]]$candidate.GetRuntimeId())
+   if ($groupId -ceq $candidateId) { $selected += $candidate }
  }
  if ($selected.Count -ne 1) { throw 'selected_tab' }
  $tab=$selected[0]; $tabItems=Walk-Bounded $tab 64; $apex=@($tabItems | Where-Object { $_.Current.ClassName -ceq 'ApexCopierTab' })
