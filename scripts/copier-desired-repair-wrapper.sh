@@ -5,11 +5,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
 ENV_FILE="$ENGINE_DIR/.env"
-LOG_FILE="$ENGINE_DIR/copier_desired_repair.log"
-LOCK_FILE="/tmp/ralph-copier-desired-repair.lock"
+LOG_FILE="${COPIER_REPAIR_LOG_FILE:-$ENGINE_DIR/copier_desired_repair.log}"
+LOCK_FILE="${COPIER_REPAIR_LOCK_FILE:-/tmp/ralph-copier-desired-repair.lock}"
 EXCLUSIONS_FILE="${COPIER_EXCLUSIONS_FILE:-$ENGINE_DIR/copier_exclusions.json}"
 XML_FILE="${COPIER_XML_FILE:-}"
 APPLY="${COPIER_DESIRED_REPAIR_APPLY:-0}"
+
+if [[ "$APPLY" != "0" && "$APPLY" != "1" ]]; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: invalid COPIER_DESIRED_REPAIR_APPLY; expected 0 or 1" >> "$LOG_FILE"
+    exit 2
+fi
+
+# Applying the XML locally and copying it to NinjaTrader is not an approved
+# copier executor.  Keep the timer useful for read-only drift observation, but
+# fail closed if anyone tries to enable the old direct-SCP path.
+if [[ "$APPLY" == "1" ]]; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: apply mode disabled; typed copier executor required; refusing direct XML publish" >> "$LOG_FILE"
+    exit 2
+fi
 
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
@@ -64,27 +77,10 @@ print(fetch_xml("nt-windows"), end="")
 PY
 fi
 
-OUT_XML="$(mktemp)"
-trap 'rm -f "$SEATS_JSON" "$XML_TMP" "$RUN_OUT" "$OUT_XML"' EXIT
+trap 'rm -f "$SEATS_JSON" "$XML_TMP" "$RUN_OUT"' EXIT
 ARGS=(python3 -u "$SCRIPT_DIR/copier_desired_repair.py" --xml-file "$XML_TMP" --exclusions-file "$EXCLUSIONS_FILE" --seats-json "$SEATS_JSON")
-if [[ "$APPLY" == "1" ]]; then
-    ARGS+=(--apply --write-xml "$OUT_XML")
-fi
 EXIT_CODE=0
 "${ARGS[@]}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
-if [[ "$APPLY" == "1" && "$EXIT_CODE" -eq 0 && -s "$OUT_XML" ]]; then
-    PUBLISH=0
-    python3 - "$OUT_XML" <<'PY' || PUBLISH=$?
-import pathlib, subprocess, sys
-src = pathlib.Path(sys.argv[1])
-if not src.read_bytes().strip():
-    raise SystemExit("refusing to publish empty copier XML")
-dest = r"nt-windows:C:\Users\Administrator\Documents\NinjaTrader 8\workspaces\CopyTrading.xml"
-raise SystemExit(subprocess.run(["scp", str(src), dest], check=False).returncode)
-PY
-    EXIT_CODE="$PUBLISH"
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') published repaired XML to nt-windows exit=$PUBLISH" >> "$LOG_FILE"
-fi
 echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') copier desired repair exit=$EXIT_CODE" >> "$LOG_FILE"
 exit "$EXIT_CODE"

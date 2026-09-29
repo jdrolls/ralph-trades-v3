@@ -1062,8 +1062,13 @@ def load_live_data(db, target_date):
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
         WHERE ls.is_enabled = true
+           OR EXISTS (
+               SELECT 1 FROM live_strategy_operator_events oe
+               WHERE oe.live_strategy_id = ls.id AND oe.action = 'disable'
+                 AND oe.created_at >= :start AND oe.created_at < :end_dt
+           )
         ORDER BY ls.id
-    """)).fetchall()
+    """), {"start": start_dt, "end_dt": end_dt}).fetchall()
     # Carve role into a side-table; keep `strats` shape backward-compatible
     # so the existing loop indices [0]=id, [1]=strategy_type_id, etc. still
     # work without touching every call site.
@@ -1131,6 +1136,47 @@ def load_live_data(db, target_date):
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
     return strats, positions, orders, bench_strategy_ids
+
+
+def hydrate_operator_disable_evidence(db, target_date, log_info):
+    """Read committed operator actions and bound each disable by reactivation.
+
+    The executor journal does not emit the synthetic operator-disable marker
+    historically parsed here. The append-only operator ledger is the durable
+    source, and a missing/failed read must remain a loud audit gap.
+    """
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    rows = db.execute(text("""
+        SELECT live_strategy_id, action, created_at
+        FROM live_strategy_operator_events
+        WHERE created_at >= :start AND created_at < :end_dt
+          AND action IN ('disable', 'activate_normal', 'activate_override')
+        ORDER BY live_strategy_id, created_at, id
+    """), {"start": start, "end_dt": end}).fetchall()
+    windows = defaultdict(list)
+    open_starts = {}
+    for sid_raw, action, created_at in rows:
+        sid = int(sid_raw)
+        when = _ts_naive(created_at)
+        if action == "disable":
+            open_starts.setdefault(sid, when)
+        elif sid in open_starts:
+            windows[sid].append((open_starts.pop(sid), when))
+    for sid, when in open_starts.items():
+        windows[sid].append((when, None))
+    log_info["operator_disable_windows_by_strategy"] = dict(windows)
+    log_info.setdefault("operator_disabled_strategy_ids", set()).update(windows)
+    for sid, spans in windows.items():
+        first = spans[0][0]
+        by_reason = log_info.setdefault(
+            "risk_gate_cutoff_ts_by_strategy_reason", defaultdict(dict)
+        ).setdefault(sid, {})
+        old = by_reason.get("operator_disable")
+        if old is None or first < _ts_naive(old):
+            by_reason["operator_disable"] = first
 
 
 def load_candidate_decision_evidence(
@@ -1919,6 +1965,39 @@ def _risk_gate_cutoff_for_reason(log_info, strategy_id, reason):
     return (log_info.get("risk_gate_cutoff_ts_by_strategy") or {}).get(strategy_id)
 
 
+def _permissible_gate_windows(log_info, strategy_id):
+    """Return every positively evidenced stop window for one strategy.
+
+    Independent stops are a union. A later operator action must not hide an
+    earlier graduation, and a reactivation ends only its own disable window.
+    """
+    windows = []
+    operator_windows = (log_info.get("operator_disable_windows_by_strategy") or {}).get(
+        strategy_id
+    )
+    if operator_windows is not None:
+        windows.extend(("operator_disable", start, end) for start, end in operator_windows)
+    elif strategy_id in log_info.get("operator_disabled_strategy_ids", set()):
+        windows.append((
+            "operator_disable",
+            _risk_gate_cutoff_for_reason(log_info, strategy_id, "operator_disable"),
+            None,
+        ))
+    if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
+        windows.append((
+            "graduation_or_payout_lifecycle_stop",
+            _risk_gate_cutoff_for_reason(log_info, strategy_id, "lifecycle_stop"),
+            None,
+        ))
+    # DLL can recover intraday. A later durable lifecycle/operator stop must
+    # not turn an earlier one-shot DLL marker into an open-ended explanation.
+    if not windows and strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
+        cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit")
+        if cutoff is not None:
+            windows.append(("daily_loss_limit", cutoff, None))
+    return windows
+
+
 def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=None,
                                   timing_tolerance_secs=0):
     """#761 Workstream A (A2 — replay live's logged gate events). Drop BT counterfactual
@@ -1949,34 +2028,8 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     if not entries or not log_info:
         return entries, None
 
-    # The gate window is (cutoff_start, cutoff_end]. cutoff_start=None => session-wide;
-    # cutoff_end=None => OPEN-ended (live stays stopped for the rest of the session).
-    cutoff_start = None
-    cutoff_end = None
-    reason = None
-
-    if strategy_id in log_info.get("operator_disabled_strategy_ids", set()):
-        # Explicit operator disable is a session lifecycle stop. It may lack a
-        # parseable timestamp, in which case only its positively logged
-        # session-wide state is used.
-        cutoff_start = _risk_gate_cutoff_for_reason(
-            log_info, strategy_id, "operator_disable"
-        )
-        reason = "operator_disable"
-    elif strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
-        cutoff_start = _risk_gate_cutoff_for_reason(
-            log_info, strategy_id, "lifecycle_stop"
-        )
-        reason = "graduation_or_payout_lifecycle_stop"
-    elif strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
-        # DLL with no timestamp cannot safely bound a mid-session cutoff.
-        ts = _risk_gate_cutoff_for_reason(
-            log_info, strategy_id, "daily_loss_limit"
-        )
-        if ts is not None:
-            cutoff_start, reason = ts, "daily_loss_limit"
-
-    if reason is None:
+    windows = _permissible_gate_windows(log_info, strategy_id)
+    if not windows:
         return entries, None  # no permissible positive gate evidence -> never suppress
 
     # Proximity guard (anti-masking + accuracy): suppress a post-gate BT entry ONLY if live
@@ -1995,25 +2048,31 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     def _live_near(entry_ts) -> bool:
         return any(abs((entry_ts - lts).total_seconds()) <= timing_tolerance_secs for lts in live_ts)
 
-    def _in_gate_window(et) -> bool:
-        # cutoff_start None => session-wide (every entry in window). Otherwise the gate was
-        # active in (cutoff_start, cutoff_end]; cutoff_end None => open-ended to session end.
-        if cutoff_start is None:
-            return True
-        if et <= cutoff_start:
-            return False
-        return cutoff_end is None or et <= cutoff_end
+    def _matching_window(et):
+        for reason, cutoff_start, cutoff_end in windows:
+            if (cutoff_start is None or et > _ts_naive(cutoff_start)) and (
+                cutoff_end is None or et <= _ts_naive(cutoff_end)
+            ):
+                return reason, cutoff_start, cutoff_end
+        return None
 
     kept, suppressed = [], 0
+    matched_windows = []
     for e in entries:
         et = _ts_naive(e["time"])
-        if _in_gate_window(et) and not _live_near(et):
+        window = _matching_window(et)
+        if window is not None and not _live_near(et):
             suppressed += 1            # live genuinely declined this in-gate-window signal
+            matched_windows.append(window)
         else:
             kept.append(e)
 
     if suppressed <= 0:
         return entries, None
+    reason, cutoff_start, cutoff_end = min(
+        matched_windows,
+        key=lambda window: _ts_naive(window[1]) if window[1] is not None else pd.Timestamp.min,
+    )
     if cutoff_start is None:
         where = "session-wide"
     elif cutoff_end is not None:
@@ -2052,40 +2111,16 @@ def _permissible_stop_assessment(
     if strategy_id is None:
         return None, None
 
-    operator_ids = log_info.get("operator_disabled_strategy_ids") or set()
-    lifecycle_ids = log_info.get("lifecycle_stop_strategy_ids") or set()
-    dll_ids = log_info.get("daily_loss_limit_strategy_ids") or set()
-
-    if strategy_id in operator_ids:
-        reason = "explicit operator disable"
-        cutoff_reason = "operator_disable"
-        session_wide = True
-    elif strategy_id in lifecycle_ids:
-        reason = "configured graduation/payout lifecycle stop"
-        cutoff_reason = "lifecycle_stop"
-        session_wide = True
-    elif strategy_id in dll_ids:
-        reason = "daily_loss_limit"
-        cutoff_reason = "daily_loss_limit"
-        session_wide = False
-    else:
-        return None, None
-
-    cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, cutoff_reason)
-    if cutoff is None:
-        if session_wide:
+    windows = _permissible_gate_windows(log_info, strategy_id)
+    if not windows:
+        if strategy_id in (log_info.get("daily_loss_limit_strategy_ids") or set()):
             return (
-                "D_RISK_GATE",
-                f"{reason} positively logged as a session-wide entry stop",
+                None,
+                "daily_loss_limit was positively logged, but its timestamp is unavailable; "
+                "cannot establish that missing submissions occurred after the gate",
             )
-        return (
-            None,
-            "daily_loss_limit was positively logged, but its timestamp is unavailable; "
-            "cannot establish that missing submissions occurred after the gate",
-        )
-
+        return None, None
     try:
-        cutoff_ts = _ts_naive(cutoff)
         _, _, unmatched_bt, _ = _map_bt_to_live(
             bt_entries, live_trades, timing_tolerance_secs
         )
@@ -2093,22 +2128,65 @@ def _permissible_stop_assessment(
     except (KeyError, TypeError, ValueError):
         return (
             None,
-            f"{reason} was positively logged, but its cutoff or BT evidence is malformed; "
+            "A permissible stop was positively logged, but its BT evidence is malformed; "
             "cannot establish the missing-submission window",
         )
 
-    if unmatched_times and all(entry_time > cutoff_ts for entry_time in unmatched_times):
-        return (
-            "D_RISK_GATE",
-            f"{reason} at {cutoff_ts:%H:%M:%S}Z precedes all "
-            f"{len(unmatched_times)} unmatched BT submission(s)",
+    def _covers(entry_time, window):
+        _, start, end = window
+        return (start is None or entry_time > _ts_naive(start)) and (
+            end is None or entry_time <= _ts_naive(end)
         )
 
-    pre_stop = sum(entry_time <= cutoff_ts for entry_time in unmatched_times)
+    if unmatched_times and all(
+        any(_covers(entry_time, window) for window in windows)
+        for entry_time in unmatched_times
+    ):
+        reasons = {
+            "operator_disable": "explicit operator disable",
+            "graduation_or_payout_lifecycle_stop": "configured graduation/payout lifecycle stop",
+            "daily_loss_limit": "daily_loss_limit",
+        }
+        covering = [
+            window for window in windows
+            if any(_covers(entry_time, window) for entry_time in unmatched_times)
+        ]
+        if len(covering) == 1:
+            reason, cutoff, _ = covering[0]
+            label = reasons[reason]
+            when = (
+                "positively logged as a session-wide entry stop"
+                if cutoff is None else f"at {_ts_naive(cutoff):%H:%M:%S}Z precedes all "
+                f"{len(unmatched_times)} unmatched BT submission(s)"
+            )
+            return "D_RISK_GATE", f"{label} {when}"
+        return (
+            "D_RISK_GATE",
+            "independent permissible stop windows jointly explain all "
+            f"{len(unmatched_times)} unmatched BT submission(s): "
+            + ", ".join(sorted({reasons[window[0]] for window in covering})),
+        )
+
+    uncovered = sum(
+        not any(_covers(entry_time, window) for window in windows)
+        for entry_time in unmatched_times
+    )
+    first = min(
+        windows,
+        key=lambda window: _ts_naive(window[1]) if window[1] is not None else pd.Timestamp.min,
+    )
+    first_reason = {
+        "operator_disable": "explicit operator disable",
+        "graduation_or_payout_lifecycle_stop": "configured graduation/payout lifecycle stop",
+        "daily_loss_limit": "daily_loss_limit",
+    }[first[0]]
+    first_at = (
+        "session-wide" if first[1] is None else f"at {_ts_naive(first[1]):%H:%M:%S}Z"
+    )
     return (
         None,
-        f"{reason} was positively logged at {cutoff_ts:%H:%M:%S}Z, but "
-        f"{pre_stop} unmatched BT submission(s) occurred at or before that stop",
+        f"{first_reason} was positively logged {first_at}, but "
+        f"{uncovered} unmatched BT submission(s) occurred outside every evidenced stop window",
     )
 
 
@@ -3101,7 +3179,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
       the NEXT calendar day and were silently missed.
 
       Post-fix, the log source is the systemd journal (`journalctl -u
-      ralph-live -o cat`, since ralph-live logs to journal not a file as of
+      ralph-live -o json`, since ralph-live logs to journal not a file as of
       2026-04-18 — issue #447). When `target_date` is provided we bound the
       journalctl window to the MT-business-day UTC range via `@epoch` args,
       then Python-filter each line precisely against the UTC range.
@@ -3175,6 +3253,10 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # masking a different missed signal (#2004).
         "signal_emit_bar_events_by_strategy": defaultdict(set),
         "entry_gate_block_markers_by_strategy": defaultdict(list),
+        # The legacy copy-leg latch is process-local.  Keep structured journal
+        # identity for audit receipts, but do not treat PID/boot identity as
+        # lifecycle/config continuity proof for interval attribution.
+        "entry_gate_marker_receipts_by_strategy": defaultdict(list),
         # Issue #581 — per-strategy risk-gate SOFT-BLOCK capture. The
         # unloaded-balance marker is retained as historical forensic telemetry.
         # Under #2022 it cannot explain a missing submission or demote Category
@@ -3245,6 +3327,38 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     if target_date is not None:
         utc_start, utc_end = _mt_business_day_utc_range(target_date)
 
+    def _structured_journal_lines(raw: str):
+        """Preserve journal boot/PID/invocation identity while accepting old text fixtures."""
+        decoded = []
+        for raw_line in (raw or "").splitlines():
+            try:
+                record = json.loads(raw_line)
+            except (TypeError, ValueError):
+                decoded.append((raw_line, {}))
+                continue
+            if not isinstance(record, Mapping) or not isinstance(record.get("MESSAGE"), str):
+                decoded.append((raw_line, {}))
+                continue
+            line = record["MESSAGE"]
+            # journald MESSAGE normally omits the logging formatter's timestamp.
+            # Reconstruct it only from journald's authoritative realtime field;
+            # malformed/missing timestamps stay unparseable and therefore loud.
+            if not _LOG_TIMESTAMP_RE.match(line):
+                try:
+                    realtime = datetime.fromtimestamp(
+                        int(record["__REALTIME_TIMESTAMP"]) / 1_000_000,
+                        tz=timezone.utc,
+                    )
+                    line = f"{realtime:%Y-%m-%d %H:%M:%S},{realtime.microsecond // 1000:03d} {line}"
+                except (KeyError, TypeError, ValueError, OSError):
+                    pass
+            decoded.append((line, {
+                "boot_id": record.get("_BOOT_ID"),
+                "pid": record.get("_PID"),
+                "invocation_id": record.get("_SYSTEMD_INVOCATION_ID"),
+            }))
+        return decoded
+
     candidate_lines = []
     if utc_start is not None and utc_end is not None:
         start_epoch = int(utc_start.timestamp())
@@ -3256,7 +3370,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                     "-u",
                     "ralph-live",
                     "-o",
-                    "cat",
+                    "json",
                     "--since",
                     f"@{start_epoch}",
                     "--until",
@@ -3267,7 +3381,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
             )
             if result.returncode == 0:
                 candidate_lines = [
-                    line for line in result.stdout.splitlines()
+                    (line, identity) for line, identity in _structured_journal_lines(result.stdout)
                     if _line_within_mt_day(line, utc_start, utc_end)
                 ]
             else:
@@ -3302,7 +3416,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                     "-u",
                     "ralph-live",
                     "-o",
-                    "cat",
+                    "json",
                     "--since",
                     "today",
                     "--no-pager",
@@ -3310,7 +3424,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 capture_output=True, text=True, timeout=60,
             )
             if result.returncode == 0:
-                candidate_lines = result.stdout.splitlines()
+                candidate_lines = _structured_journal_lines(result.stdout)
             else:
                 print(
                     f"parse_executor_logs: journalctl exited {result.returncode}: "
@@ -3342,7 +3456,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         patterns["_log_source_empty"] = False
 
     try:
-        for line in candidate_lines:
+        for line, journal_identity in candidate_lines:
             if "risk_block_breakdown" in line:
                 patterns["risk_block_breakdown"].append(line)
             elif "order_rejected" in line:
@@ -3590,9 +3704,14 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                         pass
                     else:
                         reason = reason_match.group(1)
-                        patterns["entry_gate_block_markers_by_strategy"][
-                            int(sid_match.group(1))
-                        ].append((ts, reason))
+                        sid = int(sid_match.group(1))
+                        patterns["entry_gate_block_markers_by_strategy"][sid].append(
+                            (ts, reason)
+                        )
+                        patterns["entry_gate_marker_receipts_by_strategy"][sid].append({
+                            "marker_at": ts.isoformat(), "reason": reason,
+                            "journal_identity": dict(journal_identity),
+                        })
             # Issue #312 — per-strategy suppression-marker counts. Each gate
             # below intercepts a signal-shaped event between emission and
             # execution. When emitted > executed for a strategy, the gate
@@ -3742,6 +3861,300 @@ ENTRY_GATE_EXPLAINABLE_REASONS = frozenset({
     "copy_episode_episode_pending", "copy_leg_halted",
 })
 
+HALT_MARKER_REASONS = frozenset({"copy_episode_route_halted", "copy_leg_halted"})
+
+
+def _audit_timestamp(value):
+    """Parse only real audit timestamp values; never coerce arbitrary objects."""
+    if not isinstance(value, (str, datetime, pd.Timestamp)):
+        raise TypeError("audit timestamp must be str, datetime, or Timestamp")
+    timestamp = pd.Timestamp(value)
+    if pd.isna(timestamp):
+        raise ValueError("missing timestamp")
+    return (
+        timestamp.tz_convert("UTC").tz_localize(None)
+        if timestamp.tzinfo is not None else timestamp
+    )
+
+
+def _audit_cutoff_timestamp(value):
+    """Require the persisted audit boundary to be an explicit UTC instant."""
+    if not isinstance(value, (str, datetime, pd.Timestamp)):
+        raise TypeError("audit cutoff must be str, datetime, or Timestamp")
+    timestamp = pd.Timestamp(value)
+    if pd.isna(timestamp) or timestamp.tzinfo is None:
+        raise ValueError("audit cutoff must be timezone-aware")
+    return timestamp.tz_convert("UTC")
+
+
+def _validated_emitted_bar_labels(emitted_bar_events) -> tuple[set[datetime], bool]:
+    """Return emitted labels only when every emitted event has a usable identity.
+
+    Count parity alone cannot tell which backtest bar emitted.  A malformed
+    event therefore invalidates the whole label set rather than allowing a
+    different bar to receive entry-gate credit.
+    """
+    labels = set()
+    for event in emitted_bar_events or []:
+        if not isinstance(event, (tuple, list)) or len(event) != 2:
+            return set(), False
+        try:
+            labels.add(_audit_timestamp(event[0]).to_pydatetime())
+        except (TypeError, ValueError):
+            return set(), False
+    return labels, True
+
+
+def _entry_gate_bar_attributions(
+    entries, emitted_bar_events, markers, base_tf: str, halt_observation=None,
+    marker_receipts=None,
+) -> list[dict]:
+    """Build auditable exact-marker and unresolved-close receipts per BT bar.
+
+    Joined durable halt/episode rows are only observed context: current mutable
+    routing and policy state cannot prove historical strategy containment.
+    Consequently only an exact marker can be a candidate for applied credit.
+    """
+    bucket = timedelta(minutes=TF_MINUTES.get(base_tf, 1))
+    grace = min(timedelta(minutes=2), bucket)
+    emitted_labels, _emitted_identity_complete = _validated_emitted_bar_labels(
+        emitted_bar_events
+    )
+
+    normalized_markers = []
+    for marker in markers or []:
+        try:
+            marker_ts, reason = marker[0], marker[1]
+            normalized_markers.append((_audit_timestamp(marker_ts), str(reason)))
+        except (IndexError, TypeError, ValueError):
+            continue
+    normalized_markers.sort(key=lambda item: item[0])
+
+    # Join structured journal identity only by this strategy's supplied marker
+    # timestamp *and* reason.  Never correlate an identity merely by nearest
+    # time: concurrent strategy/route markers can share a timestamp.
+    marker_receipts_by_identity = defaultdict(list)
+    for raw_receipt in marker_receipts or []:
+        if not isinstance(raw_receipt, Mapping):
+            continue
+        try:
+            marker_ts = _audit_timestamp(raw_receipt["marker_at"])
+            reason = str(raw_receipt["reason"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        raw_identity = raw_receipt.get("journal_identity")
+        marker_receipts_by_identity[(marker_ts, reason)].append({
+            "marker_at": marker_ts.isoformat(),
+            "reason": reason,
+            # Text-only legacy journal records intentionally carry an empty
+            # identity; this remains diagnostic metadata, never continuity proof.
+            "journal_identity": dict(raw_identity) if isinstance(raw_identity, Mapping) else {},
+        })
+
+    def _marker_receipts_for(marker):
+        if marker is None:
+            return []
+        marker_ts, reason = marker
+        return list(marker_receipts_by_identity.get((marker_ts, reason), []))
+
+    receipts = []
+    seen_labels = set()
+    observed_halt = (halt_observation or {}).get("observed")
+    halt_withholding = (halt_observation or {}).get("withholding_reason")
+    for entry in entries or []:
+        action = entry.get("action") if isinstance(entry, Mapping) else None
+        try:
+            label = _audit_timestamp(entry["time"])
+        except (KeyError, TypeError, ValueError):
+            receipts.append({
+                "action": action, "bar_label": None, "actionable_close": None,
+                "reason": None, "proof_kind": None, "proof_bounds": None,
+                "candidate": False, "applied": False,
+                "entry_gate_marker_receipts": {
+                    "exact": [], "nearest": {"before": [], "after": []},
+                },
+                "withholding_reason": "malformed_bar_timestamp",
+            })
+            continue
+        label_key = label.to_pydatetime()
+        if label_key in seen_labels:
+            continue
+        seen_labels.add(label_key)
+        close = label + pd.Timedelta(bucket)
+        before = [item for item in normalized_markers if item[0] < close]
+        after = [item for item in normalized_markers if item[0] >= close]
+        before_marker = before[-1] if before else None
+        after_marker = after[0] if after else None
+        receipt = {
+            "action": action, "bar_label": label.isoformat(),
+            "actionable_close": close.isoformat(), "reason": None,
+            "proof_kind": None, "proof_bounds": None,
+            "candidate": False, "applied": False,
+            # Neighboring markers diagnose why exact half-open coverage failed;
+            # they are explicitly not interval proof.
+            "nearest_gate_markers": {
+                "before": before_marker[0].isoformat() if before_marker else None,
+                "after": after_marker[0].isoformat() if after_marker else None,
+            },
+            "entry_gate_marker_receipts": {
+                "exact": [],
+                "nearest": {
+                    "before": _marker_receipts_for(before_marker),
+                    "after": _marker_receipts_for(after_marker),
+                },
+            },
+        }
+        if label_key in emitted_labels:
+            receipt["withholding_reason"] = "emitted_bar_excluded"
+            receipts.append(receipt)
+            continue
+
+        exact = [
+            (marker_ts, reason) for marker_ts, reason in normalized_markers
+            if reason in ENTRY_GATE_EXPLAINABLE_REASONS
+            and close <= marker_ts < close + pd.Timedelta(grace)
+        ]
+        if exact:
+            receipt["entry_gate_marker_receipts"]["exact"] = [
+                structured_receipt
+                for marker in exact
+                for structured_receipt in _marker_receipts_for(marker)
+            ]
+            marker_ts, reason = exact[0]
+            receipt.update({
+                "candidate": True, "reason": reason, "proof_kind": "exact_marker",
+                "proof_bounds": {
+                    "start": close.isoformat(),
+                    "end": (close + pd.Timedelta(grace)).isoformat(),
+                    "marker": marker_ts.isoformat(),
+                },
+            })
+        else:
+            observed_reasons = sorted({
+                reason for _marker_ts, reason in normalized_markers
+                if reason in HALT_MARKER_REASONS
+            })
+            if "copy_leg_halted" in observed_reasons:
+                receipt["withholding_reason"] = "legacy_lifecycle_continuity_unproven"
+            elif observed_reasons:
+                receipt["withholding_reason"] = (
+                    halt_withholding or "historical_route_or_policy_continuity_unproven"
+                )
+            else:
+                receipt["withholding_reason"] = "no_covering_entry_gate_evidence"
+            receipt["observed_gate_reasons"] = observed_reasons
+            if observed_halt is not None:
+                receipt["observed_halt"] = observed_halt
+        receipts.append(receipt)
+    return receipts
+
+
+def load_durable_route_halt_interval_evidence(db, strategy, observation_as_of) -> dict:
+    """Observe a durable halt lifetime without claiming historical attribution.
+
+    The tables prove an episode identity but not that this strategy was bound to
+    that follower/contract with containment continuously enabled for later bar
+    closes.  Their lifetime is persisted as candidate context only; no interval
+    is returned and callers cannot use it for expected-miss credit. The
+    observation time is the DB read boundary, which may be later than the
+    historical audit being replayed.
+    """
+    def unavailable(reason, cutoff_value=None):
+        return {
+            "intervals": [], "observed_as_of": cutoff_value,
+            "observed": None, "withholding_reason": reason,
+        }
+
+    try:
+        source_account = str(strategy[4])
+        contract = str(strategy[2])
+        cutoff = _audit_cutoff_timestamp(observation_as_of)
+    except (IndexError, TypeError, ValueError):
+        return unavailable("durable_halt_identity_or_cutoff_unavailable")
+    cutoff_iso = cutoff.isoformat()
+    try:
+        rows = db.execute(text("""
+            SELECT h.source_account, h.follower_account, h.canonical_contract,
+                   h.source_trade_id, h.source_entry_at, h.halted_at, h.rearmed_at,
+                   h.reason,
+                   e.source_account AS episode_source_account,
+                   e.follower_account AS episode_follower_account,
+                   e.canonical_contract AS episode_canonical_contract,
+                   e.source_trade_id AS episode_source_trade_id,
+                   e.source_entry_at AS episode_source_entry_at,
+                   e.state AS episode_state,
+                   e.causal_classification AS episode_causal_classification
+              FROM follower_copy_route_halts h
+              JOIN follower_copy_episodes e
+                ON e.source_account = h.source_account
+               AND e.follower_account = h.follower_account
+               AND e.canonical_contract = h.canonical_contract
+               AND e.source_trade_id = h.source_trade_id
+               AND e.source_entry_at = h.source_entry_at
+             WHERE h.source_account = :source_account
+               AND h.canonical_contract = :canonical_contract
+               AND h.reason = 'follower_exited_while_source_open'
+               AND e.state = 'follower_early_exit'
+               AND h.halted_at <= :observation_as_of
+             ORDER BY h.halted_at ASC
+        """), {
+            "source_account": source_account, "canonical_contract": contract,
+            "observation_as_of": cutoff.to_pydatetime(),
+        }).fetchall()
+    except Exception as exc:
+        return unavailable(_format_reader_error("durable halt evidence unavailable", exc), cutoff_iso)
+    if len(rows) != 1:
+        return unavailable(
+            "durable_halt_binding_ambiguous" if len(rows) > 1
+            else "durable_halt_historical_binding_unavailable", cutoff_iso,
+        )
+    names = (
+        "source_account", "follower_account", "canonical_contract", "source_trade_id",
+        "source_entry_at", "halted_at", "rearmed_at", "reason", "episode_source_account",
+        "episode_follower_account", "episode_canonical_contract", "episode_source_trade_id",
+        "episode_source_entry_at", "episode_state", "episode_causal_classification",
+    )
+    row = rows[0]
+    values = getattr(row, "_mapping", None)
+    data = dict(values) if values is not None else dict(zip(names, row))
+    try:
+        identity = (
+            str(data["source_account"]), str(data["follower_account"]),
+            str(data["canonical_contract"]), str(data["source_trade_id"]),
+            _audit_timestamp(data["source_entry_at"]),
+        )
+        episode_identity = (
+            str(data["episode_source_account"]), str(data["episode_follower_account"]),
+            str(data["episode_canonical_contract"]), str(data["episode_source_trade_id"]),
+            _audit_timestamp(data["episode_source_entry_at"]),
+        )
+        start = _audit_timestamp(data["halted_at"])
+        rearmed = data.get("rearmed_at")
+        rearm_end = _audit_timestamp(rearmed) if rearmed is not None else None
+    except (KeyError, TypeError, ValueError):
+        return unavailable("durable_halt_evidence_malformed", cutoff_iso)
+    if identity[0] != source_account or identity[2] != contract:
+        return unavailable("current_route_identity_mismatch", cutoff_iso)
+    if identity != episode_identity or data.get("episode_state") != "follower_early_exit":
+        return unavailable("durable_halt_historical_binding_mismatch", cutoff_iso)
+    cutoff_naive = cutoff.tz_localize(None)
+    end = min(rearm_end, cutoff_naive) if rearm_end is not None else cutoff_naive
+    if start >= end:
+        return unavailable("durable_halt_activation_lifetime_invalid", cutoff_iso)
+    return {
+        "intervals": [], "observed_as_of": cutoff_iso,
+        "observed": {
+            "proof_status": "observed_candidate_not_applied",
+            "route_identity": {
+                "source_account": identity[0], "follower_account": identity[1],
+                "canonical_contract": identity[2], "source_trade_id": identity[3],
+                "source_entry_at": identity[4].isoformat(),
+            },
+            "halt_lifetime": {"start": start.isoformat(), "end": end.isoformat()},
+        },
+        "withholding_reason": "historical_route_or_policy_continuity_unproven",
+    }
+
 
 def _entry_gate_expected_misses(
     entries, emitted_bar_events, markers, base_tf: str,
@@ -3759,10 +4172,11 @@ def _entry_gate_expected_misses(
         return misses
     bucket = timedelta(minutes=TF_MINUTES.get(base_tf, 1))
     grace = min(timedelta(minutes=2), bucket)
-    emitted_labels = {
-        _ts_naive(bar_time).to_pydatetime()
-        for bar_time, _action in emitted_bar_events
-    }
+    emitted_labels, emitted_identity_complete = _validated_emitted_bar_labels(
+        emitted_bar_events
+    )
+    if not emitted_identity_complete:
+        return misses
     for entry in entries:
         try:
             label = _ts_naive(entry["time"]).to_pydatetime()
@@ -7608,6 +8022,7 @@ def compute_signal_parity(
     bt_entry_counts: dict | None = None,
     bt_entry_map: dict | None = None,
     source_degradation_by_strategy: dict[int, str] | None = None,
+    halt_interval_evidence_by_strategy: dict[int, dict] | None = None,
 ) -> list[dict]:
     """Per-strategy signal-emission parity (issue #312).
 
@@ -7768,28 +8183,64 @@ def compute_signal_parity(
             log_info.get("entry_gate_block_markers_by_strategy", {}).get(sid, [])
             if log_info else []
         )
+        entry_gate_marker_receipts = (
+            log_info.get("entry_gate_marker_receipts_by_strategy", {}).get(sid, [])
+            if log_info else []
+        )
+        emitted_identity_complete = _validated_emitted_bar_labels(
+            emitted_bar_events
+        )[1]
         entry_gate_applied = Counter()
+        halt_observation = (halt_interval_evidence_by_strategy or {}).get(sid) or {
+            "intervals": [], "observed_as_of": None, "observed": None,
+            "withholding_reason": None,
+        }
+        entry_gate_receipts = _entry_gate_bar_attributions(
+            (bt_entry_map or {}).get(sid), emitted_bar_events, entry_gate_markers,
+            _base_timeframe_of_strategy(s), halt_observation,
+            entry_gate_marker_receipts,
+        )
+        entry_gate_candidate_counts = Counter(
+            receipt.get("reason") for receipt in entry_gate_receipts
+            if receipt.get("candidate") and receipt.get("reason")
+        )
         has_loud_config_gate = any(
             int(gate_counts.get(sid, {}).get(name, 0)) > 0
             for name in FIRM_FLOOR_LOUD_CONFIG_GATES
         )
-        if (
+        can_apply_entry_gate = (
             expected_but_not_emitted > 0
+            and emitted_identity_complete
             and len(emitted_bar_events) == emitted
             and not (late_bucket_skips or stale_move_rejects or position_cap_applied)
             and not has_loud_config_gate
-        ):
-            candidates = _entry_gate_expected_misses(
-                (bt_entry_map or {}).get(sid), emitted_bar_events,
-                entry_gate_markers, _base_timeframe_of_strategy(s),
-            )
+        )
+        if can_apply_entry_gate:
             remaining = expected_but_not_emitted
-            for reason, count in sorted(candidates.items()):
-                applied = min(count, remaining)
-                if applied:
-                    entry_gate_applied[reason] = applied
-                    remaining -= applied
+            # Only exact post-close markers are candidates. Observed durable
+            # lifetimes remain receipts because continuity is not historically proven.
+            for receipt in entry_gate_receipts:
+                if not receipt.get("candidate"):
+                    continue
+                if remaining > 0:
+                    receipt["applied"] = True
+                    entry_gate_applied[receipt["reason"]] += 1
+                    remaining -= 1
+                else:
+                    receipt["withholding_reason"] = "residual_gap_exhausted"
             expected_but_not_emitted = remaining
+        else:
+            if not emitted_identity_complete or len(emitted_bar_events) != emitted:
+                withholding_reason = "incomplete_emitted_identity"
+            elif late_bucket_skips or stale_move_rejects or position_cap_applied:
+                withholding_reason = "mixed_deduction_exclusion"
+            elif has_loud_config_gate:
+                withholding_reason = "loud_config_exclusion"
+            else:
+                withholding_reason = "no_residual_expected_gap"
+            for receipt in entry_gate_receipts:
+                if receipt.get("candidate"):
+                    receipt["withholding_reason"] = withholding_reason
 
         gates_raw = gate_counts.get(sid, {}) if gate_counts else {}
         gates = {k: int(v) for k, v in gates_raw.items() if int(v) > 0}
@@ -7953,6 +8404,11 @@ def compute_signal_parity(
             "position_cap_declines": position_cap_declines,
             "position_cap_applied": position_cap_applied,
             "entry_gate_expected_misses": dict(entry_gate_applied),
+            # Exact candidates and per-bar receipts remain distinct from applied
+            # credit; observed halt context can never make a clean zero by itself.
+            "entry_gate_candidate_misses": dict(entry_gate_candidate_counts),
+            "entry_gate_attribution_receipts": entry_gate_receipts,
+            "entry_gate_halt_evidence": halt_observation,
             "broker_rejections": broker_rejections,
             "broker_rejection_reasons": broker_rejection_reasons,
             # Same-day historical Ralph policy-veto telemetry. It is strictly
@@ -8132,6 +8588,28 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             )
         )
 
+    # #2013 — route/legacy halt markers are protective context, not evidence
+    # that a later bar was covered. Make that limitation visible while retaining
+    # Category-I/HARD eligibility for the residual.
+    evidence_gap_rows = []
+    for r in non_bench:
+        unresolved_reasons = sorted({
+            reason
+            for receipt in r.get("entry_gate_attribution_receipts", [])
+            for reason in receipt.get("observed_gate_reasons", [])
+        })
+        if r.get("expected_but_not_emitted", 0) > 0 and unresolved_reasons:
+            evidence_gap_rows.append((r, unresolved_reasons))
+    if evidence_gap_rows:
+        lines.append(
+            "  ⚠ #2013 gate-evidence coverage insufficient: "
+            + "; ".join(
+                f"id={r['strategy_id']}(observed gate(s)={','.join(reasons)}; "
+                "no exact half-open post-close marker proof; Category I/HARD remains eligible)"
+                for r, reasons in evidence_gap_rows
+            )
+        )
+
     # #1308 — show partial coverage too; it remains a Category I finding.
     rejection_rows = [r for r in non_bench if r.get("broker_rejections", 0) > 0]
     if rejection_rows:
@@ -8239,6 +8717,22 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 -float(b.get("span_secs", 0.0)),
                 str(b.get("reason", "")),
             ),
+        )
+
+    def _entry_gate_evidence_gap_detail(r: dict) -> str:
+        observed = sorted({
+            reason
+            for receipt in r.get("entry_gate_attribution_receipts", [])
+            for reason in receipt.get("observed_gate_reasons", [])
+        })
+        if not observed:
+            return ""
+        return (
+            " Verified protective gate marker(s) "
+            f"({', '.join(observed)}) were observed, but gate-evidence coverage "
+            "is insufficient: no exact half-open post-close proof exists for the "
+            "residual. Category I/HARD remains eligible; this is not proven "
+            "suppression or copier recovery."
         )
 
     # Build Category I findings — ONLY for non-bench, non-explainable rows.
@@ -8524,6 +9018,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             f"and executed only {executed}. "
                             f"Bars are fresh ({r['data_fresh_reason']}) — possible "
                             f"market-data feed gap, bar-export issue, or strategy-eval drift."
+                            f"{_entry_gate_evidence_gap_detail(r)}"
                             f"{historical_veto_detail}{loud_config_detail}{startup_forensic_detail}"
                         ),
                     })
@@ -8653,6 +9148,12 @@ def write_signal_parity_jsonl(
                 ),
                 "late_bucket_skips": r.get("late_bucket_skips", 0),
                 "stale_move_rejects": r.get("stale_move_rejects", 0),
+                "position_cap_declines": r.get("position_cap_declines", 0),
+                "position_cap_applied": r.get("position_cap_applied", 0),
+                "entry_gate_expected_misses": r.get("entry_gate_expected_misses") or {},
+                "entry_gate_candidate_misses": r.get("entry_gate_candidate_misses") or {},
+                "entry_gate_attribution_receipts": r.get("entry_gate_attribution_receipts") or [],
+                "entry_gate_halt_evidence": r.get("entry_gate_halt_evidence") or {},
                 # #1503 — transport attribution must be reconstructable from the
                 # sidecar alone: what was observed, what was proven fill-less,
                 # and whether that demoted the emit gap out of Category I.
@@ -9427,6 +9928,17 @@ def main() -> int:
     # filter engages. Without it, signals emitted 21:00-23:59 MT (UTC-stamped
     # NEXT day) are silently missed by the legacy date-substring grep.
     log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
+    db_operator_evidence = SyncSessionLocal()
+    try:
+        hydrate_operator_disable_evidence(db_operator_evidence, target_date, log_info)
+    except Exception as exc:
+        print(
+            f"operator_disable_evidence_unavailable: {exc} — "
+            "leaving missing submissions Category I fail-loud",
+            file=sys.stderr,
+        )
+    finally:
+        db_operator_evidence.close()
     # Persisted operator-reconciled rejections may have no matching journal
     # line. Merge them as broker evidence, deduplicating by strategy against
     # the journal count; expected-gap arithmetic is deliberately unaffected.
@@ -9456,7 +9968,7 @@ def main() -> int:
               "--run-backtests for fast mode)")
 
     print(f"\nSESSION SUMMARY")
-    print(f"  Enabled strategies: {len(strats)}")
+    print(f"  Strategies audited (enabled or disabled during session): {len(strats)}")
     print(f"  Strategies with trades: {len([s for s in strats if pos_map.get(s[0])])}")
     print(f"  Total live trades: {sum(len(v) for v in pos_map.values())}")
     print(f"  Total live P&L: ${sum(t['pnl'] for v in pos_map.values() for t in v):,.2f}")
@@ -9972,6 +10484,46 @@ def main() -> int:
         for item in live_bar_degraded
     }
 
+    # #2013 — observe durable route halt context for receipts only. No current
+    # route row can prove a historical strategy binding/policy continuity, so it
+    # is never interval credit. Read failures remain explicit receipt evidence.
+    halt_interval_evidence_by_strategy = {}
+    halt_candidate_sids = {
+        int(sid) for sid, markers in (
+            log_info.get("entry_gate_block_markers_by_strategy", {}) or {}
+        ).items()
+        if sid in bt_entry_map
+        and any(reason == "copy_episode_route_halted" for _ts, reason in markers)
+    }
+    if halt_candidate_sids:
+        db_halt_evidence = None
+        try:
+            db_halt_evidence = SyncSessionLocal()
+            strategies_by_id = {int(strategy[0]): strategy for strategy in strats}
+            for sid in halt_candidate_sids:
+                strategy = strategies_by_id.get(sid)
+                if strategy is None:
+                    halt_interval_evidence_by_strategy[sid] = {
+                        "intervals": [], "observed_as_of": source_as_of_utc.isoformat(),
+                        "observed": None, "withholding_reason": "strategy_identity_unavailable",
+                    }
+                else:
+                    halt_interval_evidence_by_strategy[sid] = (
+                        load_durable_route_halt_interval_evidence(
+                            db_halt_evidence, strategy, source_as_of_utc
+                        )
+                    )
+        except Exception as exc:
+            failure = _format_reader_error("durable halt evidence unavailable", exc)
+            for sid in halt_candidate_sids:
+                halt_interval_evidence_by_strategy[sid] = {
+                    "intervals": [], "observed_as_of": source_as_of_utc.isoformat(),
+                    "observed": None, "withholding_reason": failure,
+                }
+        finally:
+            if db_halt_evidence is not None:
+                db_halt_evidence.close()
+
     bench_fidelity_observations = extract_bench_fidelity_observations(
         categories, bench_strategy_ids
     )
@@ -9986,6 +10538,7 @@ def main() -> int:
         bt_entry_counts=bt_entry_counts,
         bt_entry_map=bt_entry_map,
         source_degradation_by_strategy=source_degradation_by_strategy,
+        halt_interval_evidence_by_strategy=halt_interval_evidence_by_strategy,
     )
     parity_lines, parity_findings = render_signal_parity(parity_records)
     for line in parity_lines:

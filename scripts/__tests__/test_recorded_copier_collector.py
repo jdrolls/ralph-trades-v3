@@ -70,6 +70,20 @@ def test_real_broker_records_fixed_passive_action_and_releases(harness):
     assert receipt['passive_coverage']=='bounded_prefix'
 
 
+def test_scoped_collection_requests_scoped_acl_preflight(harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(collector, 'native_preflight', lambda identity, scoped=False: calls.append(scoped))
+    monkeypatch.setattr(collector, 'source_digests', lambda *args: {'test-source': 'f' * 64})
+    collector.collect(IDENTITY, extra_source_files=collector.SCOPED_SOURCE_FILES)
+    assert calls == [True]
+
+
+def test_unreviewed_extra_source_manifest_fails_before_preflight(harness, monkeypatch):
+    monkeypatch.setattr(collector, 'native_preflight', lambda *_args, **_kwargs: pytest.fail('preflight must not run'))
+    with pytest.raises(RecordingError, match='reviewed scoped set'):
+        collector.collect(IDENTITY, extra_source_files=('future.py',))
+
+
 def test_wrong_native_session_fails_before_any_lease_call(harness,monkeypatch):
     def refuse(_): raise RecordingError('wrong console')
     monkeypatch.setattr(collector,'native_preflight',refuse)
@@ -161,6 +175,10 @@ def test_preflight_source_has_no_lease_mutation_or_ui_input():
     assert 'GetWindowThreadProcessId' in source
     assert '$rule.IdentityReference.Value -notin $allowed' in source
     assert "'S-1-5-18'" in source
+    assert '[switch]$Scoped' in source
+    assert 'inspect_scoped_copier_discovery.py' in source
+    assert 'Inspect-RalphScopedCopierDiscovery.ps1' in source
+    assert 'collect_scoped_copier_discovery.py' in source
 
 
 def test_native_preflight_uses_only_fixed_passive_script(monkeypatch):
@@ -180,6 +198,20 @@ def test_native_preflight_uses_only_fixed_passive_script(monkeypatch):
     with pytest.raises(ValueError): collector.native_preflight((42,0,IDENTITY[2],123))
     monkeypatch.setattr(collector.subprocess,'run',lambda *a,**k:SimpleNamespace(returncode=0,stdout=b'{"console_and_acl_verified":false}'))
     with pytest.raises(RecordingError): collector.native_preflight(IDENTITY)
+
+
+def test_scoped_preflight_passes_scoped_switch_before_any_lease_probe(monkeypatch):
+    calls = []
+    monkeypatch.setattr(collector, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(collector, 'CODE', collector.SCRIPTS)
+    monkeypatch.setattr(collector, 'assert_protected_root', lambda _: calls.append('root_checked'))
+    def run(argv, **kwargs):
+        calls.append(tuple(argv))
+        return SimpleNamespace(returncode=0, stdout=b'{"console_and_acl_verified":true}')
+    monkeypatch.setattr(collector.subprocess, 'run', run)
+    collector.native_preflight(IDENTITY, scoped=True)
+    assert calls[0][-1] == '-Scoped'
+    assert calls[-1] == 'root_checked'
 
 
 def test_recording_hmac_binds_structure_and_exact_target(harness):

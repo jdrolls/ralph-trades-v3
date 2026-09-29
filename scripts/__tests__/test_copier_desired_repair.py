@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 import inspect
 import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -91,11 +93,47 @@ def test_refuses_funded_repair_in_simulation_mode() -> None:
         run_repair_cycle([funded], xml, evidence, apply=True, now=NOW)
 
 
-def test_wrapper_wires_write_xml_when_apply_enabled() -> None:
+def test_wrapper_rejects_apply_before_any_xml_publish(tmp_path: Path) -> None:
     wrapper = Path(__file__).resolve().parents[1] / "copier-desired-repair-wrapper.sh"
-    text = wrapper.read_text()
-    assert "--write-xml" in text
-    assert "scp" in text
+    text = wrapper.read_text(encoding="utf-8")
+    assert "--write-xml" not in text
+    assert "scp" not in text
+    log = tmp_path / "copier-wrapper-test.log"
+    lock = tmp_path / "copier-wrapper-test.lock"
+    result = subprocess.run(
+        ["bash", str(wrapper)],
+        env={
+            **os.environ,
+            "COPIER_DESIRED_REPAIR_APPLY": "1",
+            "COPIER_REPAIR_LOG_FILE": str(log),
+            "COPIER_REPAIR_LOCK_FILE": str(lock),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "typed copier executor required" in log.read_text(encoding="utf-8")
+
+
+def test_wrapper_rejects_invalid_apply_value(tmp_path: Path) -> None:
+    wrapper = Path(__file__).resolve().parents[1] / "copier-desired-repair-wrapper.sh"
+    log = tmp_path / "copier-wrapper-invalid.log"
+    lock = tmp_path / "copier-wrapper-invalid.lock"
+    result = subprocess.run(
+        ["bash", str(wrapper)],
+        env={
+            **os.environ,
+            "COPIER_DESIRED_REPAIR_APPLY": "yes",
+            "COPIER_REPAIR_LOG_FILE": str(log),
+            "COPIER_REPAIR_LOCK_FILE": str(lock),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "expected 0 or 1" in log.read_text(encoding="utf-8")
 
 
 def test_repair_module_never_calls_global_cancel() -> None:

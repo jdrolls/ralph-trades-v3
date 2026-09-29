@@ -6216,7 +6216,8 @@ class StrategyExecutor:
             with get_db() as db:
                 row = db.execute(
                     text("""
-                        SELECT quantity, opened_at, avg_entry_price
+                        SELECT quantity, opened_at, avg_entry_price,
+                               contract_symbol, effective_account
                         FROM live_positions
                         WHERE live_strategy_id = :sid AND closed_at IS NULL
                         ORDER BY opened_at DESC LIMIT 1
@@ -6225,12 +6226,22 @@ class StrategyExecutor:
                 ).fetchone()
             if row is None or int(row.quantity) != int(strategy.current_position):
                 return 0.0
+            stored_account = str(getattr(row, "effective_account", None) or "").strip()
+            stored_instrument = str(getattr(row, "contract_symbol", None) or "").strip()
+            strategy_account = str(strategy.broker_account_name or "").strip()
+            if not stored_account or not strategy_account:
+                return 0.0
+            if stored_account.casefold() != strategy_account.casefold():
+                return 0.0
+            if not stored_instrument or not instrument_matches(stored_instrument, instrument):
+                return 0.0
             return self._lookup_broker_exit_fill_price(
                 strategy.broker_account_name,
                 instrument.replace(".v.0", ""),
                 int(row.quantity),
                 not_before=row.opened_at,
                 expected_entry_price=row.avg_entry_price,
+                expected_strategy_id=strategy.id,
                 # Bridge delivery and process restarts can delay reconciliation
                 # beyond the routine price-preference window. Lifetime evidence
                 # is still anchored at this durable row's opened_at and the
@@ -6340,6 +6351,23 @@ class StrategyExecutor:
         the entry-bar is the bar AFTER the signal bar, so the overlap concept
         is undefined for that mode — the log block is gated off.
         """
+        # A next-bar signal can wait across ticks after the signal loop checked
+        # risk. Recheck the configured seat DLL at the actual dispatch boundary;
+        # crossing it while pending must not send a broker order.
+        if _unrealized_dll_breached(
+            getattr(strategy, "daily_pnl", 0.0),
+            getattr(strategy, "unrealized_pnl", 0.0),
+            getattr(strategy, "daily_loss_limit", None),
+        ):
+            log.warning(
+                "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s "
+                "source=dispatch:%s",
+                strategy.id,
+                strategy.daily_pnl + strategy.unrealized_pnl,
+                -strategy.daily_loss_limit,
+                mode,
+            )
+            return
         # Deferred dispatch still samples Apex intraday telemetry at the broker
         # chokepoint, but telemetry is diagnostic only.  It cannot resize or veto
         # the configured order, and it cannot authorize a source flatten.
@@ -18687,6 +18715,7 @@ class StrategyExecutor:
     def _lookup_broker_exit_fill_price(
         self, account: str, base_symbol: str, position_qty: int, not_before=None,
         max_lookback_seconds: Optional[int] = 180, expected_entry_price=None,
+        expected_strategy_id: Optional[int] = None,
     ) -> float:
         """Return the broker's REAL exit fill price from nt_executions for a
         just-closed position, or 0.0 if none found. Mirrors the #409
@@ -18868,7 +18897,8 @@ class StrategyExecutor:
                 with get_db() as db:
                     lifetime_activity = db.execute(
                         text("""
-                            SELECT nt_time, instrument, side, price, quantity, order_id
+                        SELECT nt_time, instrument, side, price, quantity, order_id,
+                               matched_order_id, matched_position_id
                             FROM nt_executions
                             WHERE LOWER(BTRIM(account)) = LOWER(:account)
                               AND instrument LIKE :instr_like
@@ -18907,6 +18937,24 @@ class StrategyExecutor:
                 # event, quantity, and price. Any other same-side execution is
                 # an ambiguous scale-in and defers closure.
                 entry_side = "Long" if position_qty > 0 else "Short"
+                near_open_lifetime_activity = [
+                    activity for activity in exact_lifetime_activity
+                    if abs(_fill_nt_epoch(activity) - start_t.timestamp()) <= 2.0
+                    and str(getattr(activity, "order_id", "") or "").strip()
+                        not in {
+                            str(getattr(exit_row, "order_id", "") or "").strip()
+                            for exit_row in cluster
+                        }
+                ]
+                # Activity stamped at this position's open time is its native
+                # entry anchor. If it reports the opposite market-position side,
+                # do not treat the absence of a same-side row as permission to
+                # skip entry proof (including the short-entry `Sell` alias).
+                if any(
+                    getattr(activity, "side", None) != entry_side
+                    for activity in near_open_lifetime_activity
+                ):
+                    return 0.0
                 same_side_lifetime_entries = [
                     activity for activity in exact_lifetime_activity
                     if getattr(activity, "side", None) == entry_side
@@ -18938,7 +18986,14 @@ class StrategyExecutor:
                     )
                     matches_originating_entry = False
                     if matches_entry_values:
-                        entry_actions = ("Buy",) if position_qty > 0 else ("SellShort",)
+                        # NinjaTrader can persist a short-opening execution as
+                        # side=Short while its OrderUpdate action is `Sell`.
+                        # Accept that documented/general sell action only for a
+                        # short entry, and only alongside the exact account,
+                        # native order id, quantity, instrument, price and time
+                        # checks enforced by the SQL predicates and the
+                        # subsequent in-process event validation.
+                        entry_actions = ("Buy",) if position_qty > 0 else ("SellShort", "Sell")
                         entry_event_start = start_t - timedelta(seconds=60)
                         entry_event_end = start_t + timedelta(seconds=60)
                         with get_db() as db:
@@ -18975,6 +19030,28 @@ class StrategyExecutor:
                             and entry_event_start.timestamp() <= entry_event_epoch <= entry_event_end.timestamp()
                         ]
                         matches_originating_entry = len(matching_entry_events) == 1
+                        # OrderAction.Sell is ambiguous in NT: it can represent
+                        # either a short entry or liquidation of a long. Accept
+                        # that alias only when the execution's matched_order_id
+                        # resolves to a unique Filled entry order owned by this
+                        # strategy/account with matching side,
+                        # quantity, price, contract and fill time.
+                        matching_entry_action = (
+                            str(getattr(matching_entry_events[0], "order_action", "") or "")
+                            .replace("_", "").replace(" ", "").strip().casefold()
+                            if matches_originating_entry else ""
+                        )
+                        if matches_originating_entry and matching_entry_action == "sell":
+                            matches_originating_entry = self._short_entry_sell_is_linked(
+                                entry,
+                                account=account,
+                                base_symbol=base_symbol,
+                                expected_strategy_id=expected_strategy_id,
+                                expected_quantity=abs(int(position_qty)),
+                                expected_price=expected_entry_price,
+                                entry_start=entry_event_start,
+                                entry_end=entry_event_end,
+                            )
                     if not matches_originating_entry:
                         return 0.0
                 return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
@@ -18992,6 +19069,113 @@ class StrategyExecutor:
                 account, base_symbol, str(e),
             )
         return 0.0
+
+    def _short_entry_sell_is_linked(
+        self, entry, *, account: str, base_symbol: str,
+        expected_strategy_id: Optional[int],
+        expected_quantity: int, expected_price: float, entry_start, entry_end,
+    ) -> bool:
+        """Disambiguate NT `Sell` using an exact, unique entry-order ledger link."""
+        from sqlalchemy import text
+        if expected_price is None:
+            return False
+        normalized_account = account.strip().casefold()
+
+        def utc_epoch(value):
+            if value is None:
+                return None
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return value.timestamp()
+
+        matched_order_id = getattr(entry, "matched_order_id", None)
+        if (
+            expected_strategy_id is None or matched_order_id is None
+        ):
+            return False
+        # Reproduce the reconciler's 60-second entry-order candidate window,
+        # but fetch every candidate. Its normal nearest-order LIMIT 1 is not
+        # sufficient proof when two strategies can submit same-account orders.
+        entry_time = getattr(entry, "nt_time", None)
+        if entry_time is None:
+            return False
+        if entry_time.tzinfo is not None:
+            entry_time = entry_time.astimezone(timezone.utc).replace(tzinfo=None)
+        db_start = entry_time - timedelta(seconds=60)
+        db_end = entry_time + timedelta(seconds=60)
+        try:
+            with get_db() as db:
+                rows = db.execute(
+                    text("""
+                        SELECT lo.id, lo.live_strategy_id, lo.effective_account,
+                               sa.broker_account_name AS sim_broker_account_name,
+                               sa.name AS sim_account_name,
+                               lo.contract_symbol, lo.action, lo.order_type, lo.status,
+                               lo.quantity, lo.filled_quantity, lo.avg_fill_price,
+                               lo.created_at, lo.filled_at
+                        FROM live_orders lo
+                        JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+                        JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                        WHERE LOWER(COALESCE(NULLIF(BTRIM(lo.effective_account), ''),
+                                             COALESCE(sa.broker_account_name, sa.name))) = :account
+                          AND lo.contract_symbol LIKE :instr_like
+                          AND LOWER(lo.action) = 'sell'
+                          AND lo.quantity >= :quantity
+                          AND lo.created_at >= :start_t AND lo.created_at <= :end_t
+                    """),
+                    {
+                        "account": normalized_account,
+                        "instr_like": base_symbol + "%",
+                        "quantity": expected_quantity,
+                        "start_t": db_start,
+                        "end_t": db_end,
+                    },
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 — no exact link means fail closed
+            log.warning(
+                "short_entry_sell_link_read_failed: strategy_id=%s error_type=%s",
+                expected_strategy_id, type(exc).__name__,
+            )
+            return False
+        rows = [
+            row for row in rows
+            if instrument_matches(getattr(row, "contract_symbol", "") or "", base_symbol)
+        ]
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        try:
+            filled_at_epoch = utc_epoch(getattr(row, "filled_at", None))
+            created_at_epoch = utc_epoch(getattr(row, "created_at", None))
+            order_account = str(
+                getattr(row, "effective_account", None)
+                or getattr(row, "sim_broker_account_name", None)
+                or getattr(row, "sim_account_name", None)
+                or ""
+            ).strip().casefold()
+            return bool(
+                int(row.id) == int(matched_order_id)
+                and int(row.live_strategy_id) == int(expected_strategy_id)
+                and order_account == normalized_account
+                and instrument_matches(row.contract_symbol or "", base_symbol)
+                and str(row.action or "").strip().casefold() == "sell"
+                and str(row.order_type or "").strip().casefold() in {"market", "bracket"}
+                and str(row.status or "").strip().casefold() == "filled"
+                and int(row.quantity) == expected_quantity
+                and int(row.filled_quantity) == expected_quantity
+                and math.isclose(
+                    float(row.avg_fill_price), float(expected_price),
+                    rel_tol=1e-10, abs_tol=1e-8,
+                )
+                and created_at_epoch is not None
+                and db_start.replace(tzinfo=timezone.utc).timestamp()
+                    <= created_at_epoch
+                    <= db_end.replace(tzinfo=timezone.utc).timestamp()
+                and filled_at_epoch is not None
+                and entry_start.timestamp() <= filled_at_epoch <= entry_end.timestamp()
+            )
+        except (AttributeError, TypeError, ValueError):
+            return False
 
     def _lookup_broker_entry_fill_time(
         self, account: str, base_symbol: str, position_qty: int, opened_at_utc=None,
@@ -19576,8 +19760,14 @@ class StrategyExecutor:
         except (TypeError, ValueError):
             price_matches_verified_close = False
         clear_close_intent = bool(
-            exit_kind == _EXIT_KIND_FLATTEN
-            and price_matches_verified_close
+            # `_flatten_with_verify` may be followed by the independent CT
+            # fill poll before the flatten caller books the ledger. The poll
+            # can classify the same verified native close as a bracket exit;
+            # allow the one-call verified receipt to clear its own claim
+            # regardless of that bookkeeping label. Without the exact claim
+            # token + verified fill price, an unrelated TP/SL close cannot
+            # clear this latch.
+            price_matches_verified_close
             and verified_exit_fill_price is not None
             and close_intent_claimed_at is not None
             and verified_claim_token == close_intent_claimed_at

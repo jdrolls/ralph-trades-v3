@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import pandas as pd
 import pytest
 
 
@@ -2882,3 +2883,442 @@ def test_2022_historical_maxdd_operator_label_is_not_live_disable_claim():
     assert "diagnostic-only" in line
     assert "not a live disable" in line
     assert "Emergency-disabled" not in line
+# Issue #2013 — bounded halt attribution.  These tests use only the supplied
+# fixture and a fake SELECT result: no database transport is opened.
+# ────────────────────────────────────────────────────────────────────────
+
+
+def _2013_record(mod, strategy, entries, markers, interval_evidence=None):
+    sid = strategy[0]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        return mod.compute_signal_parity(
+            [tuple(strategy)], {},
+            {
+                "signal_emit_by_strategy": {sid: 0},
+                "signal_emit_bar_events_by_strategy": {sid: set()},
+                "entry_gate_block_markers_by_strategy": {sid: [tuple(x) for x in markers]},
+            },
+            set(), date(2026, 9, 23), True,
+            {sid: len(entries)}, {sid: entries},
+            halt_interval_evidence_by_strategy={sid: interval_evidence or {"intervals": []}},
+        )[0]
+
+
+def test_2013_fixture_exact_baseline_observation_and_legacy_fail_closed(tmp_path, monkeypatch):
+    mod = load_post_market_audit_module()
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "issue_2013_halt_evidence.json").read_text())
+    baseline = fixture["cases"]["route_1308_baseline"]
+    legacy = fixture["cases"]["legacy_1311"]
+
+    baseline_record = _2013_record(
+        mod, baseline["strategy"], baseline["entries"], baseline["markers"],
+    )
+    assert baseline_record["entry_gate_expected_misses"] == {"copy_episode_route_halted": 1}
+    assert baseline_record["expected_but_not_emitted"] == baseline["expected_residual"]
+
+    class _Rows:
+        def __init__(self, row): self.row = row
+        def fetchall(self): return [self.row]
+    class _Db:
+        def execute(self, statement, params):
+            assert "SELECT" in str(statement)
+            assert "follower_copy_episodes" in str(statement)
+            assert params["source_account"] == "SimCT-Bulenox-3"
+            return _Rows(fixture["cases"]["route_1308_durable_interval"]["db_row"])
+
+    evidence = mod.load_durable_route_halt_interval_evidence(
+        _Db(), tuple(baseline["strategy"]), fixture["audit_cutoff"],
+    )
+    positive = _2013_record(
+        mod, baseline["strategy"], baseline["entries"], baseline["markers"], evidence,
+    )
+    # A matching current durable row is observed but cannot establish that this
+    # strategy stayed bound to this route with containment enabled at later bars.
+    assert positive["entry_gate_expected_misses"] == {"copy_episode_route_halted": 1}
+    assert positive["expected_but_not_emitted"] == baseline["expected_residual"]
+    assert evidence["intervals"] == []
+    assert evidence["observed"]["proof_status"] == "observed_candidate_not_applied"
+    assert evidence["withholding_reason"] == "historical_route_or_policy_continuity_unproven"
+
+    legacy_record = _2013_record(
+        mod, legacy["strategy"], legacy["entries"], legacy["markers"],
+        {"intervals": [], "withholding_reason": "legacy_interval_attribution_unavailable: journal identity cannot prove reload/config continuity"},
+    )
+    assert legacy_record["entry_gate_expected_misses"] == {"copy_leg_halted": 6}
+    assert legacy_record["expected_but_not_emitted"] == legacy["expected_residual"]
+    assert any(
+        receipt.get("withholding_reason") == "legacy_lifecycle_continuity_unproven"
+        for receipt in legacy_record["entry_gate_attribution_receipts"]
+    )
+
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    mod.write_signal_parity_jsonl([legacy_record], [], date(2026, 9, 23))
+    persisted = json.loads(path.read_text().strip())["signal_parity"][0]
+    assert persisted["entry_gate_expected_misses"] == {"copy_leg_halted": 6}
+    assert persisted["entry_gate_candidate_misses"] == {"copy_leg_halted": 6}
+    assert any(not receipt["applied"] for receipt in persisted["entry_gate_attribution_receipts"])
+
+
+@pytest.mark.parametrize(("mutation", "expected_reason"), [
+    ("current_source", "current_route_identity_mismatch"),
+    ("wrong_source", "durable_halt_historical_binding_mismatch"),
+    ("wrong_follower", "historical_route_or_policy_continuity_unproven"),
+    ("wrong_contract", "durable_halt_historical_binding_mismatch"),
+    ("wrong_generation", "durable_halt_historical_binding_mismatch"),
+    ("halt_after_close", "durable_halt_activation_lifetime_invalid"),
+    ("rearm_at_close", "durable_halt_activation_lifetime_invalid"),
+    ("malformed", "durable_halt_evidence_malformed"),
+])
+def test_2013_durable_reader_fails_closed_for_bad_binding_or_lifetime(mutation, expected_reason):
+    mod = load_post_market_audit_module()
+    row = [
+        "SimCT-Bulenox-3", "BX103090-09", "CL.v.0", "trade", "2026-09-22T19:00:00Z",
+        "2026-09-23T03:49:38Z", None, "follower_exited_while_source_open",
+        "SimCT-Bulenox-3", "BX103090-09", "CL.v.0", "trade", "2026-09-22T19:00:00Z",
+        "follower_early_exit", "follower_exited_while_source_open",
+    ]
+    if mutation == "current_source": row[0] = "other"
+    elif mutation == "wrong_source": row[8] = "other"
+    elif mutation == "wrong_follower": row[1] = row[9] = "other"
+    elif mutation == "wrong_contract": row[10] = "ES.v.0"
+    elif mutation == "wrong_generation": row[11] = "other-trade"
+    elif mutation == "halt_after_close": row[5] = "2026-09-24T00:00:00Z"
+    elif mutation == "rearm_at_close": row[6] = "2026-09-23T03:49:38Z"
+    elif mutation == "malformed": row[5] = "not-a-time"
+
+    class _Rows:
+        def fetchall(self): return [row]
+    class _Db:
+        def execute(self, *_args): return _Rows()
+    result = mod.load_durable_route_halt_interval_evidence(
+        _Db(), (1308, "bb_squeeze", "CL.v.0", "{}", "SimCT-Bulenox-3"),
+        "2026-09-23T21:05:07Z",
+    )
+    assert result["intervals"] == []
+    assert result["withholding_reason"] == expected_reason
+
+
+def test_2013_reader_error_and_rearm_gap_remain_loud():
+    mod = load_post_market_audit_module()
+
+    class _BrokenDb:
+        def execute(self, *_args): raise RuntimeError("schema unavailable")
+
+    unavailable = mod.load_durable_route_halt_interval_evidence(
+        _BrokenDb(), _strategy_tuple(1308, "CL.v.0"), "2026-09-23T21:05:07Z",
+    )
+    assert unavailable["intervals"] == []
+    assert "unavailable" in unavailable["withholding_reason"]
+
+    # A historical activation that was rearmed before the actionable close
+    # cannot be extended through the later marker or an imagined re-halt.
+    receipts = mod._entry_gate_bar_attributions(
+        [{"time": "2026-09-23T14:00:00Z", "action": "Buy"}], set(),
+        [(datetime(2026, 9, 23, 13, 59), "copy_episode_route_halted")], "1m",
+        {"intervals": [{
+            "reason": "copy_episode_route_halted",
+            "start": "2026-09-23T12:00:00Z", "end": "2026-09-23T14:01:00Z",
+        }]},
+    )
+    assert receipts[0]["candidate"] is False
+    assert receipts[0]["withholding_reason"] == "historical_route_or_policy_continuity_unproven"
+
+
+def test_2013_interval_boundaries_and_mixed_exclusions_do_not_overcredit():
+    mod = load_post_market_audit_module()
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:01:00Z", "action": "Sell"},
+        {"time": "2026-09-23T10:02:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:02:00Z", "action": "Sell"},  # duplicate bar
+    ]
+    evidence = {"intervals": [{
+        "reason": "copy_episode_route_halted",
+        "start": "2026-09-23T10:01:00Z", "end": "2026-09-23T10:02:00Z",
+        "proof_kind": "durable_halt_interval",
+    }]}
+    # Marker presence and a current durable lifetime do not establish historical
+    # route/policy continuity, so neither can widen exact marker coverage.
+    record = _2013_record(
+        mod, _strategy_tuple(2013, "CL.v.0"), entries,
+        [("2026-09-23T09:59:00Z", "copy_episode_route_halted")], evidence,
+    )
+    assert record["entry_gate_expected_misses"] == {}
+    # The duplicate remains loud in the raw BT count; no durable observation can
+    # receive an interval credit.
+    assert record["expected_but_not_emitted"] == 4
+    assert len([r for r in record["entry_gate_attribution_receipts"] if r["bar_label"]]) == 3
+
+    # Even a covering marker cannot hide a residual with incomplete emit identity.
+    mixed = mod.compute_signal_parity(
+        [_strategy_tuple(2014, "CL.v.0")], {},
+        {"signal_emit_by_strategy": {2014: 1}, "signal_emit_bar_events_by_strategy": {2014: set()},
+         "entry_gate_block_markers_by_strategy": {2014: [(datetime(2026, 9, 23, 10, 1, 10), "copy_episode_route_halted")]}},
+        set(), date(2026, 9, 23), True, {2014: 2}, {2014: entries[:2]},
+        halt_interval_evidence_by_strategy={2014: evidence},
+    )[0]
+    assert mixed["expected_but_not_emitted"] == 1
+    assert mixed["entry_gate_expected_misses"] == {}
+    assert mixed["entry_gate_candidate_misses"] == {"copy_episode_route_halted": 1}
+    assert mixed["entry_gate_attribution_receipts"][0]["withholding_reason"] == "incomplete_emitted_identity"
+
+
+def test_2013_structured_journal_identity_is_receipted_but_not_interval_proof(monkeypatch):
+    mod = load_post_market_audit_module()
+    realtime = int(datetime(2026, 9, 23, 14, tzinfo=timezone.utc).timestamp() * 1_000_000)
+    structured = json.dumps({
+        "MESSAGE": "INFO entry_gate_blocked: strategy_id=1311 reason=copy_leg_halted",
+        "__REALTIME_TIMESTAMP": str(realtime),
+        "_BOOT_ID": "boot-a", "_PID": "1359254", "_SYSTEMD_INVOCATION_ID": "invoke-a",
+    })
+
+    def _fake_run(*_args, **_kwargs):
+        class _R:
+            returncode = 0
+            stdout = structured + "\n"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    parsed = mod.parse_executor_logs("2026-09-23", target_date=date(2026, 9, 23))
+    receipt = parsed["entry_gate_marker_receipts_by_strategy"][1311][0]
+    assert receipt["journal_identity"] == {
+        "boot_id": "boot-a", "pid": "1359254", "invocation_id": "invoke-a",
+    }
+    # Identity is retained for audit but does not yield a copy-leg interval.
+    assert mod._entry_gate_bar_attributions(
+        [{"time": "2026-09-23T14:00:00Z", "action": "Buy"}], set(),
+        [(datetime(2026, 9, 23, 13, 59), "copy_leg_halted")], "1m",
+        {"intervals": []},
+    )[0]["candidate"] is False
+
+
+def test_2013_sqlalchemy_sqlite_mapping_aliases_clamp_and_observation():
+    """Exercise the real Row mapping, not a tuple stand-in (#2013)."""
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+    engine = sqlalchemy.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(sqlalchemy.text("""
+            CREATE TABLE follower_copy_route_halts (
+                source_account TEXT, follower_account TEXT, canonical_contract TEXT,
+                source_trade_id TEXT, source_entry_at DATETIME, halted_at DATETIME,
+                rearmed_at DATETIME, reason TEXT)
+        """))
+        conn.execute(sqlalchemy.text("""
+            CREATE TABLE follower_copy_episodes (
+                source_account TEXT, follower_account TEXT, canonical_contract TEXT,
+                source_trade_id TEXT, source_entry_at TEXT, state TEXT,
+                causal_classification TEXT)
+        """))
+        params = {
+            "source": "SimCT-Bulenox-3", "follower": "BX103090-09",
+            "contract": "CL.v.0", "trade": "trade-1", "entry": datetime(2026, 9, 22, 19),
+            "halted": datetime(2026, 9, 23, 3, 49, 38), "rearmed": datetime(2026, 9, 23, 20),
+        }
+        conn.execute(sqlalchemy.text("""
+            INSERT INTO follower_copy_route_halts VALUES
+            (:source, :follower, :contract, :trade, :entry, :halted, :rearmed,
+             'follower_exited_while_source_open')
+        """), params)
+        conn.execute(sqlalchemy.text("""
+            INSERT INTO follower_copy_episodes VALUES
+            (:source, :follower, :contract, :trade, :entry, 'follower_early_exit',
+             'follower_exited_while_source_open')
+        """), params)
+        mod = load_post_market_audit_module()
+        result = mod.load_durable_route_halt_interval_evidence(
+            conn, (1308, "bb_squeeze", "CL.v.0", "{}", "SimCT-Bulenox-3"),
+            "2026-09-23T21:05:07Z",
+        )
+        assert result["intervals"] == []
+        assert result["observed"]["route_identity"]["follower_account"] == "BX103090-09"
+        # Candidate end is clamped to min(rearm, explicit audit cutoff).
+        assert result["observed"]["halt_lifetime"]["end"] == "2026-09-23T20:00:00"
+        assert result["observed_as_of"].endswith("+00:00")
+
+        # A real SQL Row with a mismatched episode identity must fail closed;
+        # this specifically exercises the explicitly aliased episode columns.
+        conn.execute(sqlalchemy.text("UPDATE follower_copy_episodes SET follower_account='other'"))
+        negative = mod.load_durable_route_halt_interval_evidence(
+            conn, (1308, "bb_squeeze", "CL.v.0", "{}", "SimCT-Bulenox-3"),
+            "2026-09-23T21:05:07Z",
+        )
+        assert negative["intervals"] == []
+        assert negative["withholding_reason"] == "durable_halt_historical_binding_unavailable"
+
+
+def test_2013_exact_marker_differential_and_evidence_gap_rendering(tmp_path, monkeypatch):
+    mod = load_post_market_audit_module()
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:02:00Z", "action": "Sell"},
+    ]
+    observation = {
+        "intervals": [], "observed_as_of": "2026-09-23T21:05:07+00:00",
+        "observed": {"proof_status": "observed_candidate_not_applied", "route_identity": {"follower_account": "F"}},
+        "withholding_reason": "historical_route_or_policy_continuity_unproven",
+    }
+    # Positive exact coverage demotes both bars; removing one exact marker leaves
+    # a real residual even with observed durable context.
+    exact = _2013_record(mod, _strategy_tuple(20130, "CL.v.0"), entries,
+                         [("2026-09-23T10:01:10Z", "copy_episode_route_halted"),
+                          ("2026-09-23T10:03:10Z", "copy_episode_route_halted")], observation)
+    assert exact["expected_but_not_emitted"] == 0
+    partial = _2013_record(mod, _strategy_tuple(20131, "CL.v.0"), entries,
+                           [("2026-09-23T10:01:10Z", "copy_episode_route_halted")], observation)
+    assert partial["expected_but_not_emitted"] == 1
+    unresolved = [r for r in partial["entry_gate_attribution_receipts"] if not r["applied"]][0]
+    assert unresolved["withholding_reason"] == "historical_route_or_policy_continuity_unproven"
+    assert unresolved["nearest_gate_markers"]["before"] is not None
+    lines, findings = mod.render_signal_parity([partial])
+    assert any("gate-evidence coverage insufficient" in line for line in lines)
+    assert findings[0]["subkind"] == "expected_but_not_emitted"
+    assert "Verified protective gate marker" in findings[0]["detail"]
+
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    mod.write_signal_parity_jsonl([partial], findings, date(2026, 9, 23))
+    persisted = json.loads(path.read_text().strip())["signal_parity"][0]
+    assert persisted["entry_gate_halt_evidence"]["observed_as_of"].endswith("+00:00")
+    assert persisted["entry_gate_attribution_receipts"][1]["observed_halt"]["proof_status"] == "observed_candidate_not_applied"
+
+
+@pytest.mark.parametrize("emitted_event", [
+    (pd.NaT, "Buy"),
+    ("not-a-timestamp", "Buy"),
+    ("2026-09-23T10:00:00Z",),
+])
+def test_2013_invalid_emitted_identity_withholds_all_entry_gate_credit(emitted_event):
+    """An emitted count without every parsable bar identity cannot pick a BT bar."""
+    mod = load_post_market_audit_module()
+    sid = 2013
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:05:00Z", "action": "Buy"},
+    ]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "CL.v.0")], {},
+            {
+                "signal_emit_by_strategy": {sid: 1},
+                "signal_emit_bar_events_by_strategy": {sid: [emitted_event]},
+                "entry_gate_block_markers_by_strategy": {sid: [
+                    (datetime(2026, 9, 23, 10, 1, 10), "copy_episode_route_halted"),
+                ]},
+            },
+            set(), date(2026, 9, 23), True, {sid: 2}, {sid: entries},
+        )[0]
+
+    assert record["expected_but_not_emitted_raw"] == 1
+    assert record["expected_but_not_emitted"] == 1
+    assert record["entry_gate_expected_misses"] == {}
+    assert any(
+        receipt.get("withholding_reason") == "incomplete_emitted_identity"
+        for receipt in record["entry_gate_attribution_receipts"]
+    )
+
+
+def test_2013_valid_emitted_identity_excludes_its_bar_and_allows_exact_other_bar_credit():
+    mod = load_post_market_audit_module()
+    sid = 2014
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:05:00Z", "action": "Buy"},
+    ]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "CL.v.0")], {},
+            {
+                "signal_emit_by_strategy": {sid: 1},
+                # Label exclusion is action-agnostic: an opposite emitted action
+                # still proves this BT bar was emitted, not gate-suppressed.
+                "signal_emit_bar_events_by_strategy": {
+                    sid: {(datetime(2026, 9, 23, 10, 0), "Sell")}
+                },
+                "entry_gate_block_markers_by_strategy": {sid: [
+                    (datetime(2026, 9, 23, 10, 1, 10), "copy_episode_route_halted"),
+                    (datetime(2026, 9, 23, 10, 6, 10), "copy_episode_route_halted"),
+                ]},
+            },
+            set(), date(2026, 9, 23), True, {sid: 2}, {sid: entries},
+        )[0]
+
+    assert record["expected_but_not_emitted_raw"] == 1
+    assert record["expected_but_not_emitted"] == 0
+    assert record["entry_gate_expected_misses"] == {"copy_episode_route_halted": 1}
+    assert record["entry_gate_attribution_receipts"][0]["withholding_reason"] == "emitted_bar_excluded"
+
+
+def test_2013_structured_marker_identity_survives_parse_compute_and_jsonl(tmp_path, monkeypatch):
+    mod = load_post_market_audit_module()
+    sid = 2015
+    realtime = int(datetime(2026, 9, 23, 10, 6, 10, tzinfo=timezone.utc).timestamp() * 1_000_000)
+    journal_line = json.dumps({
+        "MESSAGE": (
+            "INFO entry_gate_blocked: strategy_id=2015 "
+            "reason=copy_episode_route_halted"
+        ),
+        "__REALTIME_TIMESTAMP": str(realtime),
+        "_BOOT_ID": "boot-2015", "_PID": "2015", "_SYSTEMD_INVOCATION_ID": "invoke-2015",
+    })
+    other_strategy_line = json.dumps({
+        "MESSAGE": (
+            "INFO entry_gate_blocked: strategy_id=2016 "
+            "reason=copy_episode_route_halted"
+        ),
+        "__REALTIME_TIMESTAMP": str(realtime),
+        "_BOOT_ID": "boot-2016", "_PID": "2016", "_SYSTEMD_INVOCATION_ID": "invoke-2016",
+    })
+
+    def _fake_run(*_args, **_kwargs):
+        class _Result:
+            returncode = 0
+            stdout = journal_line + "\n" + other_strategy_line + "\n"
+            stderr = ""
+        return _Result()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    parsed = mod.parse_executor_logs("2026-09-23", target_date=date(2026, 9, 23))
+    entries = [
+        {"time": "2026-09-23T10:00:00Z", "action": "Buy"},
+        {"time": "2026-09-23T10:05:00Z", "action": "Buy"},
+    ]
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "CL.v.0")], {},
+            {
+                **parsed,
+                "signal_emit_by_strategy": {sid: 1},
+                "signal_emit_bar_events_by_strategy": {
+                    sid: {(datetime(2026, 9, 23, 10, 0), "Buy")}
+                },
+            },
+            set(), date(2026, 9, 23), True, {sid: 2}, {sid: entries},
+        )[0]
+    assert record["expected_but_not_emitted"] == 0
+
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    assert mod.write_signal_parity_jsonl([record], [], date(2026, 9, 23))
+    persisted = json.loads(path.read_text().strip())["signal_parity"][0]
+    receipt = next(
+        item for item in persisted["entry_gate_attribution_receipts"]
+        if item["bar_label"] == "2026-09-23T10:05:00"
+    )
+    assert receipt["entry_gate_marker_receipts"]["exact"] == [{
+        "marker_at": "2026-09-23T10:06:10",
+        "reason": "copy_episode_route_halted",
+        "journal_identity": {
+            "boot_id": "boot-2015", "pid": "2015", "invocation_id": "invoke-2015",
+        },
+    }]
+    assert persisted["expected_but_not_emitted"] == 0
+    assert persisted["expected_but_not_emitted_raw"] == 1
+
+
+@pytest.mark.parametrize("cutoff", ["2026-09-23T21:05:07", pd.NaT, 123])
+def test_2013_reader_rejects_naive_nat_and_wrong_type_cutoff(cutoff):
+    mod = load_post_market_audit_module()
+    result = mod.load_durable_route_halt_interval_evidence(
+        object(), (1308, "bb_squeeze", "CL.v.0", "{}", "SimCT-Bulenox-3"), cutoff,
+    )
+    assert result["intervals"] == []
+    assert result["withholding_reason"] == "durable_halt_identity_or_cutoff_unavailable"

@@ -441,8 +441,8 @@ def test_earlier_lifecycle_stop_still_filters_later_dll_entries(monkeypatch):
     assert "after 14:00:00Z" in note
 
 
-def test_operator_priority_uses_its_own_cutoff_over_lifecycle(monkeypatch):
-    """Priority picks operator evidence, but never borrows lifecycle's timestamp."""
+def test_earlier_lifecycle_stop_is_not_hidden_by_later_operator_disable(monkeypatch):
+    """Both evidenced stops count; the earlier lifecycle cutoff explains the gap."""
     log = _parse_gate_logs(monkeypatch, """\
 2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
 2026-06-22 16:00:00 INFO src.live.executor strategy_disabled_by_operator strategy_id=5
@@ -454,9 +454,46 @@ def test_operator_priority_uses_its_own_cutoff_over_lifecycle(monkeypatch):
         (5, "mr", "ES.v.0"), filtered, [], [], 1, log
     )
 
-    assert filtered == entries and note is None
-    assert category == "I_SUPPRESSION_DIVERGENCE", detail
-    assert "explicit operator disable was positively logged at 16:00:00Z" in detail
+    assert filtered == []
+    assert "graduation_or_payout_lifecycle_stop" in note
+    assert category == "A_MATCH", detail
+    stop_category, stop_detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), entries, [], log, 1
+    )
+    assert stop_category == "D_RISK_GATE", stop_detail
+
+
+def test_durable_operator_disable_window_ends_at_reactivation():
+    class DB:
+        def execute(self, query, params):
+            assert "live_strategy_operator_events" in str(query)
+            assert params["start"] < datetime(2026, 6, 22, 14, 0, tzinfo=params["start"].tzinfo)
+            return self
+
+        def fetchall(self):
+            return [
+                (5, "disable", _dt("14:00")),
+                (5, "activate_normal", _dt("15:00")),
+            ]
+
+    log = {}
+    M.hydrate_operator_disable_evidence(DB(), date(2026, 6, 22), log)
+    assert log["operator_disabled_strategy_ids"] == {5}
+    assert log["operator_disable_windows_by_strategy"][5] == [
+        (_dt("14:00"), _dt("15:00"))
+    ]
+    entries = [_e("13:30"), _e("14:30"), _e("15:30")]
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    assert filtered == [entries[0], entries[2]]
+    assert "operator_disable" in note
+    category, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [entries[1]], [], log, 1
+    )
+    assert category == "D_RISK_GATE", detail
+    category, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [entries[2]], [], log, 1
+    )
+    assert category is None and "outside every evidenced stop window" in detail
 
 
 # ── classify_divergence permissible-stop evidence ────────────────────────────
@@ -503,7 +540,7 @@ def test_timestamped_stop_keeps_pre_stop_missing_submission_loud():
     )
 
     assert category == "I_SUPPRESSION_DIVERGENCE"
-    assert "2 unmatched BT submission(s) occurred at or before that stop" in detail
+    assert "2 unmatched BT submission(s) occurred outside every evidenced stop window" in detail
 
 
 @pytest.mark.parametrize(

@@ -27,15 +27,20 @@ SOURCE_FILES = ('inspect_copier_structure.py', 'ninjatrader-provisioning/Inspect
                 'ninjatrader-console/collect_copier_structure.py', 'ninjatrader-console/Test-RalphPassiveCollector.ps1',
                 'ninjatrader-console/nt_ui_lease.py', 'ninjatrader-console/record_computer_use.py',
                 'ninjatrader-console/nt_recovery_drill.py')
+SCOPED_SOURCE_FILES = ('inspect_scoped_copier_discovery.py',
+                       'ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1',
+                       'ninjatrader-console/collect_scoped_copier_discovery.py')
 
 
-def native_preflight(identity):
+def native_preflight(identity, *, scoped=False):
     """Must precede even status(): a session-0 lease probe mutates the latch."""
     inspector.command(*identity)  # Same exact numeric identity validation.
     if sys.platform != 'win32' or SCRIPTS != CODE:
         raise RecordingError('collector requires its protected Windows installation')
     argv = inspector.command(*identity)
     argv[5] = str(PREFLIGHT)
+    if scoped:
+        argv.append('-Scoped')
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -46,9 +51,9 @@ def native_preflight(identity):
     assert_protected_root(SimpleNamespace(lease_root=ROOT, evidence_root=ROOT))
 
 
-def source_digests():
+def source_digests(extra_source_files=()):
     result = {}
-    for relative in SOURCE_FILES:
+    for relative in SOURCE_FILES + tuple(extra_source_files):
         path = SCRIPTS / relative
         if path.is_symlink() or _windows_reparse_point(path) or not path.is_file() or path.stat().st_size > 524288:
             raise RecordingError('collector source provenance unavailable')
@@ -82,15 +87,24 @@ def _save_structure(path, raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _complete(session, digest):
+def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounded_prefix'):
     session._session['passive_structure_sha256'] = digest
-    session._session['passive_result'] = 'diagnostic_sample'
-    session._session['passive_coverage'] = 'bounded_prefix'
+    session._session['passive_result'] = result_kind
+    session._session['passive_coverage'] = coverage
 
 
-def collect(identity):
-    native_preflight(identity)
-    provenance = source_digests()
+def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
+            coverage='bounded_prefix', extra_source_files=()):
+    extras = tuple(extra_source_files)
+    if extras and extras != SCOPED_SOURCE_FILES:
+        raise RecordingError('collector source manifest is not the reviewed scoped set')
+    if extras:
+        native_preflight(identity, scoped=True)
+    else:
+        native_preflight(identity)
+    provenance = source_digests(extras) if extras else source_digests()
+    if inspect_fn is None:
+        inspect_fn = _inspect
     lease = LeaseStore(ROOT)
     # These probes/status calls are only reached in the proven active console.
     assert_console_ready(lease)
@@ -119,7 +133,9 @@ def collect(identity):
         session._session['passive_authoritative_topology'] = False
         session._session['passive_result'] = 'failed'
         try:
-            raw = session.action(_inspect, identity)
+            if focus_fn is not None:
+                session.action(focus_fn, identity)
+            raw = session.action(inspect_fn, identity)
         except inspector.PassiveInspectionError as exc:
             # Signed evidence contains only this fixed classification. Never
             # persist child stderr, exception text, UI text, or partial output.
@@ -131,7 +147,7 @@ def collect(identity):
         digest = session.action(_save_structure, target, raw)
         structure.append(target)
         # Check again after filesystem publication, before marking success.
-        session.action(_complete, session, digest)
+        session.action(_complete, session, digest, result_kind, coverage)
     evidence = session.evidence
     if (not evidence or evidence.get('scrub_verdict') != 'clean' or evidence.get('capture_stopped') is not True
             or evidence.get('artifacts_verified') is not True or evidence.get('passive_structure_sha256') != digest):

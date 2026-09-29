@@ -4,7 +4,8 @@ param(
  [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedProcessId,
  [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedSessionId,
  [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{16,19}$')][string]$ExpectedStartTicks,
- [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle
+ [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle,
+ [switch]$Scoped
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -36,6 +37,11 @@ public static class RalphPassiveConsoleNative {
  $sourceNames=@('inspect_copier_structure.py','ninjatrader-provisioning\Inspect-RalphCopierStructure.ps1',
  'ninjatrader-console\collect_copier_structure.py','ninjatrader-console\Test-RalphPassiveCollector.ps1',
  'ninjatrader-console\nt_ui_lease.py','ninjatrader-console\record_computer_use.py','ninjatrader-console\nt_recovery_drill.py')
+ if ($Scoped) {
+   $sourceNames += @('inspect_scoped_copier_discovery.py',
+     'ninjatrader-provisioning\Inspect-RalphScopedCopierDiscovery.ps1',
+     'ninjatrader-console\collect_scoped_copier_discovery.py')
+ }
  foreach ($name in $sourceNames) { $paths += Join-Path (Join-Path $root 'passive-collector\scripts') $name }
  foreach ($path in $paths) {
    if (-not (Test-Path -LiteralPath $path)) {

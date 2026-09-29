@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("ib_async")
@@ -331,6 +332,59 @@ def test_1315_dispatch_preserves_bracket_through_former_apex_buffer(mode):
     broker_send.assert_awaited_once_with(strategy, "Sell", 1, 20, 106)
     assert executor._pending_orders[0]["quantity"] == 1
     assert executor._pending_orders[0]["broker"] == "tradovate"
+
+
+@pytest.mark.parametrize("mode", ["signal_close", "next_bar_open"])
+def test_1315_dispatch_rechecks_configured_daily_loss_at_broker_boundary(mode, caplog):
+    executor, strategy, broker_send = _dispatch_fixture()
+    strategy.daily_loss_limit = 500.0
+    strategy.daily_pnl = -490.0
+    strategy.unrealized_pnl = -10.0
+    executor._read_intraday_apex_equity = Mock(
+        return_value=(50000.0, 50000.0, datetime.utcnow())
+    )
+
+    with patch("src.live.executor.grain_can_enter", return_value=True):
+        asyncio.run(
+            executor._send_order_now(
+                strategy, {"action": "Sell", "reason": "configured_signal"}, mode=mode
+            )
+        )
+
+    broker_send.assert_not_awaited()
+    assert executor._pending_orders == []
+    assert "daily_loss_limit_hit" in caplog.text
+    assert f"source=dispatch:{mode}" in caplog.text
+
+
+def test_pending_1315_signal_cannot_dispatch_after_daily_loss_crosses(caplog):
+    executor, strategy, broker_send = _dispatch_fixture()
+    strategy.daily_loss_limit = 500.0
+    strategy.daily_pnl = -499.0
+    strategy.unrealized_pnl = 0.0
+    bar_close = pd.Timestamp("2026-09-24 14:00:00")
+    executor._pending_next_bar_entries = {
+        strategy.id: {
+            "strategy": strategy,
+            "signal": {"action": "Sell", "reason": "configured_signal"},
+            "bar_close_ts": bar_close,
+            "timeout_at_monotonic": float("inf"),
+            "timeout_seconds": 90.0,
+        }
+    }
+    executor._eval_pending_sim_accounts = set()
+    executor.md_feed.get_bars.return_value = pd.DataFrame(
+        {"close": [3.0]}, index=[bar_close + pd.Timedelta(minutes=1)]
+    )
+    # The pending signal was admitted at -499; its configured DLL is crossed
+    # while waiting for the next bar.
+    strategy.daily_pnl = -500.0
+    with patch("src.live.executor.grain_can_enter", return_value=True):
+        asyncio.run(executor._process_pending_next_bar_entries())
+
+    broker_send.assert_not_awaited()
+    assert executor._pending_next_bar_entries == {}
+    assert "daily_loss_limit_hit" in caplog.text
 
 
 @pytest.mark.parametrize(
