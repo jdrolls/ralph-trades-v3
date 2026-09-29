@@ -11479,7 +11479,12 @@ class StrategyExecutor:
             if early_close is not None:
                 local_close = early_close.astimezone(now.tzinfo)
                 if local_close <= now:
-                    return local_close
+                    opened_at = self._session_position_opened_at(strategy)
+                    # A position that did not exist at the product halt cannot
+                    # have missed that earlier flatten deadline. Keep it under
+                    # the configured session until its actual end instead.
+                    if opened_at is None or opened_at <= local_close:
+                        return local_close
         # The configured window is the first authority: never call an active
         # position a missed deadline merely because an overnight wall clock is
         # numerically past its morning end time.
@@ -11508,7 +11513,10 @@ class StrategyExecutor:
                     self._record_session_flatten_calendar_failure(strategy, now)
                     return None
                 if product_close is not None:
-                    close = min(close, product_close.astimezone(close.tzinfo))
+                    local_product_close = product_close.astimezone(close.tzinfo)
+                    opened_at = self._session_position_opened_at(strategy)
+                    if opened_at is None or opened_at <= local_product_close:
+                        close = min(close, local_product_close)
                 if close <= now:
                     return close
             return None
@@ -11546,10 +11554,60 @@ class StrategyExecutor:
                 self._record_session_flatten_calendar_failure(strategy, now)
                 return None
             if product_close is not None:
-                close = min(close, product_close.astimezone(close.tzinfo))
+                local_product_close = product_close.astimezone(close.tzinfo)
+                opened_at = self._session_position_opened_at(strategy)
+                if opened_at is None or opened_at <= local_product_close:
+                    close = min(close, local_product_close)
             if close <= now:
                 return close
         return None
+
+    def _session_position_opened_at(self, strategy: LiveStrategy) -> Optional[datetime]:
+        """Return the durable open time for this exact live ledger quantity.
+
+        Known values are cached against both net quantity and last_signal_time,
+        which changes for a new entry even when it reuses the same quantity.
+        An unavailable or mismatched ledger anchor returns None so the monitor
+        conservatively treats the position as having existed at the early close.
+        """
+        from sqlalchemy import text
+
+        quantity = int(getattr(strategy, "current_position", 0) or 0)
+        signal_time = getattr(strategy, "last_signal_time", None)
+        cache = getattr(self, "_session_position_opened_at_cache", None)
+        if cache is None:
+            cache = {}
+            self._session_position_opened_at_cache = cache
+        cached = cache.get(strategy.id)
+        if cached is not None and cached[0] == (quantity, signal_time):
+            return cached[1]
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT quantity, opened_at
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is None or int(row.quantity) != quantity or row.opened_at is None:
+                return None
+            opened_at = row.opened_at
+            if opened_at.tzinfo is None:
+                opened_at = opened_at.replace(tzinfo=timezone.utc)
+            opened_at = opened_at.astimezone(ZoneInfo(strategy.session.timezone))
+        except Exception as exc:  # noqa: BLE001 — unknown anchor errs toward alert
+            log.warning(
+                "session_position_open_time_unavailable: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return None
+
+        cache[strategy.id] = ((quantity, signal_time), opened_at)
+        return opened_at
 
     def _record_session_flatten_calendar_failure(
         self, strategy: LiveStrategy, now: datetime,

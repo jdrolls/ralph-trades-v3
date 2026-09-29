@@ -7,7 +7,7 @@ a slow reconciliation and the monitor run concurrently against one fake clock.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -703,6 +703,51 @@ def test_regular_flatten_deadline_is_unchanged_without_product_early_close(monke
     assert executor._session_flatten_due(strategy) is False
     clock.now = datetime(2026, 9, 28, 16, 59, tzinfo=ET)
     assert executor._session_flatten_due(strategy) is True
+
+
+def test_position_opened_after_early_close_keeps_configured_missed_deadline(monkeypatch) -> None:
+    """A late entry cannot consume the early-close alert key for the real end."""
+    from src.utils import trading_calendar
+
+    early_close_utc = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)  # 13:00 ET
+    monkeypatch.setattr(
+        trading_calendar, "get_early_close",
+        lambda day, root, **_kwargs: early_close_utc
+        if day == early_close_utc.date() and root == "NQ" else None,
+    )
+    opened_at = datetime(2026, 11, 27, 18, 0, 30, tzinfo=timezone.utc)
+    clock = FakeClock(datetime(2026, 11, 27, 13, 1, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    strategy.last_signal_time = opened_at
+    db = MagicMock()
+    db.__enter__.return_value = db
+    db.__exit__.return_value = None
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=opened_at,
+    )
+    monkeypatch.setattr(ex_mod, "get_db", lambda: db)
+
+    assert strategy.session.is_active(clock.now) is True
+    assert executor._session_flatten_missed_close(strategy) is None
+
+    async def stop_after_one_pass(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_one_pass)
+    asyncio.run(executor._session_flatten_deadline_monitor())
+    assert executor._session_flatten_missed_dates == {}
+    executor._notify_flatten_deadline_missed.assert_not_awaited()
+
+    # At the configured 17:00 ET end, the same still-open ledger position has
+    # now actually missed its session deadline. It must receive its own alert.
+    clock.now = datetime(2026, 11, 27, 17, 1, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == datetime(
+        2026, 11, 27, 17, 0, tzinfo=ET,
+    )
+    executor.running = True
+    asyncio.run(executor._session_flatten_deadline_monitor())
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._session_flatten_missed_dates[strategy.id] == date(2026, 11, 27)
 
 
 @pytest.mark.asyncio
