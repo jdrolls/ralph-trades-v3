@@ -2905,7 +2905,7 @@ def test_2013_sqlalchemy_sqlite_mapping_aliases_clamp_and_observation():
         assert result["observed"]["route_identity"]["follower_account"] == "BX103090-09"
         # Candidate end is clamped to min(rearm, explicit audit cutoff).
         assert result["observed"]["halt_lifetime"]["end"] == "2026-09-23T20:00:00"
-        assert result["audit_cutoff"].endswith("+00:00")
+        assert result["observed_as_of"].endswith("+00:00")
 
         # A real SQL Row with a mismatched episode identity must fail closed;
         # this specifically exercises the explicitly aliased episode columns.
@@ -2925,7 +2925,7 @@ def test_2013_exact_marker_differential_and_evidence_gap_rendering(tmp_path, mon
         {"time": "2026-09-23T10:02:00Z", "action": "Sell"},
     ]
     observation = {
-        "intervals": [], "audit_cutoff": "2026-09-23T21:05:07+00:00",
+        "intervals": [], "observed_as_of": "2026-09-23T21:05:07+00:00",
         "observed": {"proof_status": "observed_candidate_not_applied", "route_identity": {"follower_account": "F"}},
         "withholding_reason": "historical_route_or_policy_continuity_unproven",
     }
@@ -2949,7 +2949,7 @@ def test_2013_exact_marker_differential_and_evidence_gap_rendering(tmp_path, mon
     path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
     mod.write_signal_parity_jsonl([partial], findings, date(2026, 9, 23))
     persisted = json.loads(path.read_text().strip())["signal_parity"][0]
-    assert persisted["entry_gate_halt_evidence"]["audit_cutoff"].endswith("+00:00")
+    assert persisted["entry_gate_halt_evidence"]["observed_as_of"].endswith("+00:00")
     assert persisted["entry_gate_attribution_receipts"][1]["observed_halt"]["proof_status"] == "observed_candidate_not_applied"
 
 

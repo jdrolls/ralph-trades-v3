@@ -3577,24 +3577,26 @@ def _entry_gate_bar_attributions(
     return receipts
 
 
-def load_durable_route_halt_interval_evidence(db, strategy, audit_cutoff) -> dict:
+def load_durable_route_halt_interval_evidence(db, strategy, observation_as_of) -> dict:
     """Observe a durable halt lifetime without claiming historical attribution.
 
     The tables prove an episode identity but not that this strategy was bound to
     that follower/contract with containment continuously enabled for later bar
     closes.  Their lifetime is persisted as candidate context only; no interval
-    is returned and callers cannot use it for expected-miss credit.
+    is returned and callers cannot use it for expected-miss credit. The
+    observation time is the DB read boundary, which may be later than the
+    historical audit being replayed.
     """
     def unavailable(reason, cutoff_value=None):
         return {
-            "intervals": [], "audit_cutoff": cutoff_value,
+            "intervals": [], "observed_as_of": cutoff_value,
             "observed": None, "withholding_reason": reason,
         }
 
     try:
         source_account = str(strategy[4])
         contract = str(strategy[2])
-        cutoff = _audit_cutoff_timestamp(audit_cutoff)
+        cutoff = _audit_cutoff_timestamp(observation_as_of)
     except (IndexError, TypeError, ValueError):
         return unavailable("durable_halt_identity_or_cutoff_unavailable")
     cutoff_iso = cutoff.isoformat()
@@ -3621,11 +3623,11 @@ def load_durable_route_halt_interval_evidence(db, strategy, audit_cutoff) -> dic
                AND h.canonical_contract = :canonical_contract
                AND h.reason = 'follower_exited_while_source_open'
                AND e.state = 'follower_early_exit'
-               AND h.halted_at <= :audit_cutoff
+               AND h.halted_at <= :observation_as_of
              ORDER BY h.halted_at ASC
         """), {
             "source_account": source_account, "canonical_contract": contract,
-            "audit_cutoff": cutoff.to_pydatetime(),
+            "observation_as_of": cutoff.to_pydatetime(),
         }).fetchall()
     except Exception as exc:
         return unavailable(_format_reader_error("durable halt evidence unavailable", exc), cutoff_iso)
@@ -3668,7 +3670,7 @@ def load_durable_route_halt_interval_evidence(db, strategy, audit_cutoff) -> dic
     if start >= end:
         return unavailable("durable_halt_activation_lifetime_invalid", cutoff_iso)
     return {
-        "intervals": [], "audit_cutoff": cutoff_iso,
+        "intervals": [], "observed_as_of": cutoff_iso,
         "observed": {
             "proof_status": "observed_candidate_not_applied",
             "route_identity": {
@@ -7691,7 +7693,7 @@ def compute_signal_parity(
         )[1]
         entry_gate_applied = Counter()
         halt_observation = (halt_interval_evidence_by_strategy or {}).get(sid) or {
-            "intervals": [], "audit_cutoff": None, "observed": None,
+            "intervals": [], "observed_as_of": None, "observed": None,
             "withholding_reason": None,
         }
         entry_gate_receipts = _entry_gate_bar_attributions(
@@ -9958,7 +9960,7 @@ def main() -> int:
                 strategy = strategies_by_id.get(sid)
                 if strategy is None:
                     halt_interval_evidence_by_strategy[sid] = {
-                        "intervals": [], "audit_cutoff": source_as_of_utc.isoformat(),
+                        "intervals": [], "observed_as_of": source_as_of_utc.isoformat(),
                         "observed": None, "withholding_reason": "strategy_identity_unavailable",
                     }
                 else:
@@ -9971,7 +9973,7 @@ def main() -> int:
             failure = _format_reader_error("durable halt evidence unavailable", exc)
             for sid in halt_candidate_sids:
                 halt_interval_evidence_by_strategy[sid] = {
-                    "intervals": [], "audit_cutoff": source_as_of_utc.isoformat(),
+                    "intervals": [], "observed_as_of": source_as_of_utc.isoformat(),
                     "observed": None, "withholding_reason": failure,
                 }
         finally:
