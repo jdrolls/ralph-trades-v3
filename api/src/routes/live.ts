@@ -648,6 +648,17 @@ async function activateAssignment(c: Context) {
       if (Number(row.sim_account_id) !== Number(accountScope[0].sim_account_id)) {
         throw Object.assign(new Error('assignment account changed during activation'), { code: 'stale_state' });
       }
+      // Activation preserves these stored literals. A corrupt negative or
+      // non-finite value would silently make the configured DLL inert once the
+      // legacy DB trigger is removed; reject it under this assignment lock.
+      const riskLimits = resolveFastActivationRiskLimits({
+        followers: [],
+        existingDailyLossLimit: row.daily_loss_limit,
+        existingMaxDrawdown: row.max_drawdown,
+      });
+      if (!riskLimits.ok) {
+        throw Object.assign(new Error(riskLimits.detail), { code: riskLimits.code });
+      }
       if (['exec_failed', 'quarantined'].includes(String(row.execution_status))) {
         throw Object.assign(new Error(`execution status ${row.execution_status} cannot be waived`), { code: 'terminal_execution_blocked' });
       }
@@ -761,7 +772,8 @@ async function activateAssignment(c: Context) {
     if (err?.code === 'stale_state' || err?.code === 'idempotency_conflict') return assignmentError(c, 409, err.message, err.code);
     if (err?.code === 'instrument_conflict') return assignmentError(c, 409, err.message, err.code);
     if (String(err?.code) === '23505') return assignmentError(c, 409, 'idempotency key was already used', 'idempotency_conflict');
-    if (err?.code === 'eligibility_blocked' || err?.code === 'gate_confirmation_required' || err?.code === 'gate_confirmation_mismatch' || err?.code === 'unsupported_gate' || err?.code === 'unclassified_gate'
+    if (err?.code === 'existing_risk_limit_negative' || err?.code === 'existing_risk_limit_invalid'
+        || err?.code === 'eligibility_blocked' || err?.code === 'gate_confirmation_required' || err?.code === 'gate_confirmation_mismatch' || err?.code === 'unsupported_gate' || err?.code === 'unclassified_gate'
         || err?.code === 'terminal_execution_blocked') return assignmentError(c, 422, err.message, err.code);
     const message = pgCheckViolationMessage(err);
     if (message) return c.json({ error: message, code: 'check_violation' }, 422);
