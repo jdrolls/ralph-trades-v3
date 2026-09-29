@@ -696,6 +696,14 @@ def test_manual_degraded_postpass_read_uses_verification_alert_type():
     assert captured["subject_id"] == "17"
 
 
+def test_manual_mixed_ct_error_and_working_order_is_classified_as_exposure():
+    mixed = "crosstrade_get_positions_failed: TimeoutError; working broker orders: 1"
+    page = mep.postpass_broker_page("A1", "Apex", mixed)
+
+    assert "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in page
+    assert "No conclusion about flatness or exposure is implied" not in page
+
+
 # ---------------------------------------------------------------------------
 # Invalid peak-balance
 # ---------------------------------------------------------------------------

@@ -343,8 +343,12 @@ def send_postpass_exposure_page(account_id: int, message: str, no_telegram: bool
 
 
 def postpass_broker_nonflat_proven(reason: Optional[str]) -> bool:
-    detail = reason or ""
-    return detail.startswith(("open broker positions:", "working broker orders:"))
+    prefixes = ("open broker positions:", "working broker orders:")
+    return any(
+        segment.strip().startswith(prefix)
+        for segment in (reason or "").split(";")
+        for prefix in prefixes
+    )
 
 
 def postpass_broker_page(account_name: str, firm: str, reason: Optional[str]) -> str:
@@ -390,7 +394,12 @@ def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
                     flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
             except Exception as exc:
                 flat = False
-                reason = f"broker verification raised {type(exc).__name__}; current state is unknown"
+                exception_type = type(exc).__name__
+                reason = f"broker verification raised {exception_type}; current state is unknown"
+                log.critical(
+                    "postpass_broker_verification_exception: account_id=%s exception_type=%s",
+                    account_id, exception_type,
+                )
             if not has_undelivered_page and (flat or bool(row.get("recently_delivered"))):
                 continue
 

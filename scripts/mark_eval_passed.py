@@ -187,7 +187,11 @@ def format_money(value: Decimal) -> str:
 
 def postpass_broker_page(account_name: str, firm: str, reason: Optional[str]) -> str:
     detail = reason or "broker read returned an unknown state"
-    proven_nonflat = detail.startswith(("open broker positions:", "working broker orders:"))
+    proven_nonflat = any(
+        segment.strip().startswith(prefix)
+        for segment in detail.split(";")
+        for prefix in ("open broker positions:", "working broker orders:")
+    )
     if proven_nonflat:
         return (
             f"🚨 MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"

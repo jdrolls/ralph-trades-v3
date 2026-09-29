@@ -1008,6 +1008,38 @@ def test_current_degraded_ct_read_is_not_reported_as_proven_exposure():
     assert "BROKER EXPOSURE NEEDS OPERATOR" not in pages[0]
 
 
+def test_mixed_ct_error_and_working_order_reason_still_proves_nonflat():
+    mixed = "crosstrade_get_positions_failed: TimeoutError; working broker orders: 1"
+    assert etm.postpass_broker_nonflat_proven(mixed)
+    page = etm.postpass_broker_page("A1", "Apex", mixed)
+    assert "BROKER EXPOSURE NEEDS OPERATOR" in page
+    assert "No conclusion about flatness or exposure is implied" not in page
+
+
+def test_broker_exception_is_critically_logged_before_recent_delivery_debounce(caplog):
+    row = SimpleNamespace(_mapping={
+        "id": 35, "account_name": "A35", "firm": "Apex", "status": "eval_passed",
+        "latest_page_delivered": True, "latest_page_at": None,
+        "recently_delivered": True,
+    })
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [row]))
+    pages = []
+
+    async def _raises(_trader, _account):
+        raise TimeoutError("must not log exception contents")
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _raises), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(msg) or True):
+        etm.retry_pending_postpass_pages(session, object(), False)
+
+    assert pages == []  # recent delivered page still suppresses a duplicate
+    assert any(
+        "postpass_broker_verification_exception: account_id=35 exception_type=TimeoutError" in record.message
+        for record in caplog.records
+    )
+    assert all("must not log exception contents" not in record.message for record in caplog.records)
+
+
 def test_retry_row_failure_does_not_block_later_accounts():
     rows = [
         SimpleNamespace(_mapping={"id": 1, "account_name": "BAD", "firm": "Apex", "status": "eval_passed", "latest_page_delivered": None, "latest_page_at": None, "recently_delivered": False}),
