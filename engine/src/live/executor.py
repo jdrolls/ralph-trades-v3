@@ -8292,6 +8292,96 @@ class StrategyExecutor:
             "basis_drift_boundary", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
 
+    def _schedule_ambiguous_reconcile_positions_page(
+        self,
+        strategy: "LiveStrategy",
+        instrument: str,
+        stage: str,
+        matching_rows: int,
+    ) -> None:
+        """Schedule a bounded operator page without blocking reconciliation.
+
+        Reconciliation can run repeatedly. This in-memory gate permits one
+        operator page per strategy per five minutes while leaving each cycle
+        free to retry the broker snapshot; it never claims the ambiguity is
+        resolved and never authorizes an automatic close. Telegram I/O runs in
+        a retained background task so a slow transport cannot starve exits.
+        """
+        if not _should_alert_for_strategy(strategy):
+            log.warning(
+                "reconcile_ambiguous_positions_page_suppressed_forward_test: strategy_id=%d",
+                strategy.id,
+            )
+            return
+        now_mono = _time_mod.monotonic()
+        pages = getattr(self, "_last_ambiguous_reconcile_alert_sent", None)
+        if pages is None:
+            pages = {}
+            self._last_ambiguous_reconcile_alert_sent = pages
+        last_sent = pages.get(strategy.id)
+        if last_sent is not None and now_mono - last_sent < 300.0:
+            log.info(
+                "reconcile_ambiguous_positions_page_deduped: strategy_id=%d stage=%s",
+                strategy.id, stage,
+            )
+            return
+        # Claim before task creation so overlapping sweeps schedule only one
+        # page. The lazy set retains tasks until their done callback consumes
+        # the result and releases them.
+        pages[strategy.id] = now_mono
+        safe_account = html.escape(str(strategy.broker_account_name or "unknown"))
+        safe_instrument = html.escape(str(instrument))
+        msg = (
+            "🚨 <b>Ralph broker position reconciliation is ambiguous</b>\n\n"
+            f"Strategy id: {strategy.id}\nAccount: {safe_account}\n"
+            f"Instrument: {safe_instrument}\nStage: {html.escape(stage)}\n"
+            f"Matching broker rows: {matching_rows}\n\n"
+            "No ledger state was changed and no automatic close was sent. "
+            "Inspect this account and its working orders, then reconcile manually."
+        )
+        tasks = getattr(self, "_ambiguous_reconcile_page_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._ambiguous_reconcile_page_tasks = tasks
+        task = asyncio.create_task(
+            self._deliver_ambiguous_reconcile_positions_page(
+                strategy, stage, msg,
+            ),
+            name=f"ambiguous-reconcile-page-{strategy.id}",
+        )
+        tasks.add(task)
+
+        def _forget_page_task(done_task: "asyncio.Task[None]") -> None:
+            tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            try:
+                done_task.result()
+            except Exception as exc:  # noqa: BLE001 — surface pager bugs loudly
+                log.critical(
+                    "reconcile_ambiguous_positions_page_task_failed: strategy_id=%d stage=%s error=%s",
+                    strategy.id, stage, exc,
+                )
+
+        task.add_done_callback(_forget_page_task)
+
+    async def _deliver_ambiguous_reconcile_positions_page(
+        self, strategy: "LiveStrategy", stage: str, msg: str,
+    ) -> None:
+        delivered = False
+        try:
+            delivered = await self._send_telegram(msg)
+        except Exception as exc:  # noqa: BLE001 — page failure must not mutate ledger
+            log.critical(
+                "reconcile_ambiguous_positions_page_failed: strategy_id=%d stage=%s error=%s",
+                strategy.id, stage, exc,
+            )
+        record_fire(
+            "reconcile_ambiguous_positions", str(strategy.id),
+            severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
+            delivered=delivered, message=msg,
+        )
+
     async def _notify_reconcile_mismatch(
         self,
         strategy: "LiveStrategy",
@@ -19351,6 +19441,9 @@ class StrategyExecutor:
                     strategy.id, strategy.broker_account_name, base_symbol,
                     len(matching_positions),
                 )
+                self._schedule_ambiguous_reconcile_positions_page(
+                    strategy, instrument, "full_snapshot", len(matching_positions),
+                )
                 continue
             if matching_positions:
                 nt_pos = matching_positions[0].net_pos
@@ -19575,6 +19668,9 @@ class StrategyExecutor:
                         "instrument=%s matching_rows=%d — preserving ledger position",
                         strategy.id, strategy.broker_account_name, base_symbol,
                         len(reconfirm_matches),
+                    )
+                    self._schedule_ambiguous_reconcile_positions_page(
+                        strategy, instrument, "flat_reconfirm", len(reconfirm_matches),
                     )
                     continue
                 reconfirm_nt_pos = int(reconfirm_matches[0].net_pos) if reconfirm_matches else 0

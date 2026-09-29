@@ -5,7 +5,7 @@ import asyncio
 import sys
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -172,6 +172,7 @@ def _executor(strategy, trader):
     ex.strategies = [strategy]
     ex.ct_trader = trader
     ex._last_mismatch_alert_sent = {}
+    ex._send_telegram = AsyncMock(return_value=True)
     ex.md_feed = MagicMock()
     bars = MagicMock()
     bars.empty = True
@@ -188,10 +189,20 @@ def _executor(strategy, trader):
 
 def _run_reconcile(ex, monkeypatch, ledger):
     monkeypatch.setattr(ex_mod, "get_db", lambda: ledger)
+    monkeypatch.setattr(ex_mod, "record_fire", lambda *_args, **_kwargs: None)
     async def no_sleep(_):
         return None
     monkeypatch.setattr(ex_mod.asyncio, "sleep", no_sleep)
-    asyncio.run(ex._reconcile_positions())
+
+    async def reconcile_and_flush_test_pages():
+        await ex._reconcile_positions()
+        # Production deliberately does not await page transport. Tests join
+        # retained tasks explicitly so they verify delivery, not scheduling.
+        pending = tuple(getattr(ex, "_ambiguous_reconcile_page_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(reconcile_and_flush_test_pages())
 
 
 def test_reconcile_full_snapshot_keeps_accounts_isolated():
@@ -215,6 +226,32 @@ def test_reconcile_full_snapshot_keeps_accounts_isolated():
     assert left.current_position == 2
     assert right.current_position == -3
     assert trader.calls == [(None, True)]
+
+
+def test_reconcile_full_snapshot_duplicate_root_pages_and_preserves_ledger(monkeypatch):
+    strategy = _Strategy(position=2)
+    ledger = _Ledger(rows=[_open_row()])
+    duplicates = [
+        SimpleNamespace(account_name="SimCT-test", instrument="MES SEP26", net_pos=2, avg_price=100.0),
+        SimpleNamespace(account_name="SimCT-test", instrument="MES DEC26", net_pos=2, avg_price=101.0),
+    ]
+
+    class _FullSnapshotTrader:
+        async def get_positions(self, account_name=None, raise_on_degraded=False):
+            assert account_name is None
+            assert raise_on_degraded is True
+            return duplicates
+
+    ex = _executor(strategy, _FullSnapshotTrader())
+    _run_reconcile(ex, monkeypatch, ledger)
+
+    assert strategy.current_position == 2
+    assert strategy.daily_pnl == strategy.total_pnl == 0.0
+    assert ledger.rows[0]["closed_at"] is None
+    assert ledger.position_updates == ledger.strategy_updates == 0
+    ex._send_telegram.assert_awaited_once()
+    assert "Stage: full_snapshot" in ex._send_telegram.await_args.args[0]
+    assert "no automatic close was sent" in ex._send_telegram.await_args.args[0]
 
 
 def test_reconcile_empty_bars_closes_only_from_matched_broker_fill(monkeypatch):
@@ -273,6 +310,22 @@ def test_reconcile_flat_reconfirm_with_duplicate_same_root_rows_preserves_ledger
     assert strategy.daily_pnl == strategy.total_pnl == 0.0
     assert ledger.rows[0]["closed_at"] is None
     assert ledger.position_updates == ledger.strategy_updates == 0
+    ex._send_telegram.assert_awaited_once()
+    assert "Stage: flat_reconfirm" in ex._send_telegram.await_args.args[0]
+    assert "Matching broker rows: 2" in ex._send_telegram.await_args.args[0]
+
+    # Repeated ambiguity for the same strategy is bounded to one page per
+    # five minutes even if a later reconciliation hits the other branch.
+    async def repeated_ambiguity():
+        ex._schedule_ambiguous_reconcile_positions_page(
+            strategy, "MES.v.0", "full_snapshot", 2,
+        )
+        pending = tuple(getattr(ex, "_ambiguous_reconcile_page_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(repeated_ambiguity())
+    ex._send_telegram.assert_awaited_once()
 
 
 def test_runtime_flat_with_one_open_ledger_row_self_heals(monkeypatch):
