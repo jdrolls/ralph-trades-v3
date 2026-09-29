@@ -132,10 +132,8 @@ class _ExitHarness:
         self.closed_market_alerts: list = []
         self.reconcile_alerts: list = []
         self.fake_market_open = True
-        self.fake_market_open = True
         self.native_exit_fill_price = 0.0
         self.spans_market_closure = False
-        self.fake_market_open = True
 
     def _compute_bracket_exit_price(self, strategy, ibkr_close):
         return (100.0, "test_bracket")  # positive so the booking path is exercised
@@ -156,11 +154,6 @@ class _ExitHarness:
 
     def _is_cme_market_open(self, now=None, instrument=None):
         return self.fake_market_open
-
-    def _is_cme_market_open(self, now=None, instrument=None):
-        return ex_mod.StrategyExecutor._is_cme_market_open(
-            self, now=now or self.fake_now, instrument=instrument,
-        )
 
     async def _notify_flatten_deadline_missed(self, *args):
         self.closed_market_alerts.append(args)
@@ -467,19 +460,16 @@ class _ReconcileHarness:
         empty_bars.empty = True
         self.md_feed.get_bars.return_value = empty_bars
         self.close_position_calls: list = []
-        self.broker = "crosstrade"
         self.running = True
         self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
         self.closed_market_alerts: list = []
         self.reconcile_alerts: list = []
         self.native_exit_fill_price = 0.0
         self.spans_market_closure = False
+        self.fake_market_open = True
 
     def _had_recent_broker_fill(self, account, base_symbol, db_pos):
         return False
-
-    async def _notify_reconcile_mismatch(self, *a, **k):
-        self.reconcile_alerts.append(a)
 
     def _close_position(self, strategy, exit_price, exit_kind, verified_exit_fill_price=None):
         self.close_position_calls.append((strategy.id, exit_price, exit_kind))
@@ -512,11 +502,11 @@ class _ReconcileHarness:
     def _lookup_native_exit_fill_for_open_position(self, strategy, instrument):
         return self.native_exit_fill_price
 
-    def _save_strategy_state(self, strategy):
-        return None
-
     async def _notify_reconcile_mismatch(self, *args, **kwargs):
         self.reconcile_alerts.append(args)
+
+    def _save_strategy_state(self, strategy):
+        return None
 
 
 def test_reconcile_degraded_read_preserves_position(monkeypatch):
@@ -615,6 +605,24 @@ def test_reconcile_market_open_flat_still_closes_position(monkeypatch):
     assert len(harness.close_position_calls) == 1
     assert strategy.current_position == 0
     assert harness.closed_market_alerts == []
+
+
+def test_reconcile_unknown_market_state_does_not_claim_missed_deadline(monkeypatch):
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=1, instrument="NQ.v.0")
+    ct = _ScriptedCT([[], []])
+    harness = _ReconcileHarness(ct, strategy)
+    harness.fake_market_open = None
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 1
+    assert harness.closed_market_alerts == []
+    assert len(harness.reconcile_alerts) == 2
 
 
 def test_reconcile_partial_empty_snapshots_without_native_fill_preserve_open_row(monkeypatch):

@@ -6027,7 +6027,7 @@ class StrategyExecutor:
             alerted = {}
             self._closed_market_flat_alerted_dates = alerted
         try:
-            market_open = bool(self._is_cme_market_open(now=now, instrument=instrument))
+            market_open = self._is_cme_market_open(now=now, instrument=instrument)
         except Exception as exc:  # noqa: BLE001 — unknown calendar is not proof of a missed deadline
             market_open = None
             log.error(
