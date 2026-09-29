@@ -431,6 +431,34 @@ def test_unsafe_flatten_refusal_does_not_claim_or_quarantine(monkeypatch):
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
 
 
+def test_flatten_verification_exception_does_not_log_response_body(monkeypatch, caplog):
+    """CT API exceptions can embed response text; retry logs must stay secret-safe."""
+    import logging
+
+    secret = "Bearer fake-response-secret-do-not-log"
+
+    class _LeakyCT(_ScriptedCT):
+        async def get_positions(self, account=None, raise_on_degraded=False):
+            raise RuntimeError(f"upstream response echoed {secret}")
+
+    strategy = _Strategy(current_position=1)
+    ct = _LeakyCT([])
+    harness = _PendingHarness(ct, _pending(strategy))
+    harness._claim_ambiguous_close_intent = lambda *_args: True
+    forensic = []
+    monkeypatch.setattr(ex_mod, "log_flatten_attempt", lambda **kw: forensic.append(kw))
+    caplog.set_level(logging.WARNING, logger="src.live.executor")
+
+    result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
+        harness, type(harness),
+    )(strategy, "MES.v.0", sleep_s=0))
+
+    assert result is False
+    assert secret not in caplog.text
+    assert forensic and forensic[0]["verify_error"] == "RuntimeError"
+    assert secret not in str(forensic)
+
+
 def test_cross_trade_flatten_booking_uses_verified_native_price():
     strategy = _Strategy()
     strategy._session_close_verified_exit_price = 101.75

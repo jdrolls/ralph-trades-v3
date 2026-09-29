@@ -13056,8 +13056,10 @@ class StrategyExecutor:
             except Exception as e:
                 # If we can't verify, treat as failure rather than silently
                 # assuming success (the V4.1.16 lesson — never trust the
-                # webhook ack alone).
-                verify_error = str(e)
+                # webhook ack alone). REST exception text can contain server
+                # response bodies; log only the type so credentials or other
+                # response data cannot leak into application or retry logs.
+                verify_error = type(e).__name__
                 log.warning(
                     "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
                     strategy.id, attempt + 1, verify_error,
