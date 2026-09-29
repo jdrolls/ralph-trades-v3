@@ -11357,6 +11357,13 @@ class StrategyExecutor:
         before BOTH creds-check and dedup — those rows never alert, so we
         also never mutate dedup state on their behalf.
         """
+        if force_safety_page:
+            # A session close can leave a live position or a mismatched ledger,
+            # and CrossTrade recovery is intentionally suppressed in this path.
+            # Keep its operator alert independent from ordinary orphan alerts.
+            self._schedule_session_close_safety_page(strategy, instrument)
+            return
+
         # V4.1.40 (issue #239): Suppress orphan/flatten-failure alerts on
         # forward-testing rows. SimRalph orphans have zero real-money exposure
         # and the auto-recovery loop / dashboard still surface them.
@@ -11384,8 +11391,7 @@ class StrategyExecutor:
             f"Strategy: {strategy_name} (id={strategy.id})\n"
             f"Instrument: {instrument}\n"
             f"Account: {strategy.broker_account_name}\n"
-            f"{'Session close could not be confirmed' if force_safety_page else 'Session flatten failed 3x'} — "
-            "position may still be open on NinjaTrader!\n"
+            "Session flatten failed 3x — position still open on NinjaTrader!\n"
             f"Strategy is now quarantined; auto-recovery loop running.\n"
             f"If auto-recovery fails you will receive ONE more message with next steps.\n"
             f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
@@ -11397,6 +11403,117 @@ class StrategyExecutor:
         )
         if delivered:
             await record_fired_once("orphan_quarantine", subject)
+
+    def _schedule_session_close_safety_page(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> None:
+        """Retain bounded retries for a critical session-close safety page."""
+        tasks = getattr(self, "_session_close_safety_alert_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._session_close_safety_alert_tasks = tasks
+        active = getattr(self, "_session_close_safety_alert_keys", None)
+        if active is None:
+            active = set()
+            self._session_close_safety_alert_keys = active
+        key = (strategy.id, instrument)
+        if key in active:
+            return
+        active.add(key)
+
+        async def deliver_with_retry() -> None:
+            try:
+                for attempt in range(1, 4):
+                    if await self._deliver_session_close_safety_page(
+                        strategy, instrument, attempt,
+                    ):
+                        return
+                    if attempt < 3:
+                        await asyncio.sleep(5)
+                log.critical(
+                    "session_close_safety_page_retries_exhausted: strategy_id=%d instrument=%s",
+                    strategy.id, instrument,
+                )
+            except Exception as exc:  # noqa: BLE001 — retain audit/log and never mask the close path
+                log.critical(
+                    "session_close_safety_page_retry_failed: strategy_id=%d instrument=%s error=%s",
+                    strategy.id, instrument, exc,
+                )
+            finally:
+                active.discard(key)
+
+        try:
+            task = asyncio.create_task(deliver_with_retry())
+        except RuntimeError as exc:
+            active.discard(key)
+            log.critical(
+                "session_close_safety_page_schedule_failed: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, exc,
+            )
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _deliver_session_close_safety_page(
+        self, strategy: LiveStrategy, instrument: str, attempt: int,
+    ) -> bool:
+        """Send and audit an operator safety page; dedup is recorded only on success."""
+        from src.config import get_settings
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+
+        subject = self._orphan_alert_subject(strategy)
+        if await has_fired_once("session_close_safety", subject):
+            return True
+
+        msg = (
+            "🚨 <b>Ralph session close needs operator verification</b>\n\n"
+            f"Strategy: {self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)} "
+            f"(id={strategy.id})\n"
+            f"Account: {strategy.broker_account_name}\nInstrument: {instrument}\n\n"
+            "The session close or its ledger update could not be confirmed. Automatic recovery "
+            "and counter-orders are suppressed for this session event. Verify the live broker "
+            "position, working orders, and Ralph ledger before taking manual action.\n"
+            f"Alert attempt: {attempt}/3."
+        )
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        delivered = False
+        error = None
+        if not token or not chat_id:
+            error = "Telegram credentials are not configured"
+            log.critical(
+                "session_close_safety_page_missing_credentials: strategy_id=%d instrument=%s",
+                strategy.id, instrument,
+            )
+        else:
+            try:
+                import httpx
+                url = f"https://api.telegram.org/bot{token}/sendMessage"
+                async with httpx.AsyncClient(timeout=10) as client:
+                    response = await client.post(
+                        url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                    )
+                    status_code = getattr(response, "status_code", None)
+                    if isinstance(status_code, int) and status_code >= 400:
+                        raise RuntimeError(f"Telegram returned HTTP {status_code}")
+                delivered = True
+            except Exception as exc:  # noqa: BLE001 — failed delivery remains retryable
+                error = str(exc)
+                log.error(
+                    "session_close_safety_page_delivery_failed: strategy_id=%d attempt=%d error=%s",
+                    strategy.id, attempt, error,
+                )
+
+        record_fire(
+            "session_close_safety", subject,
+            severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
+        )
+        if delivered:
+            await record_fired_once("session_close_safety", subject)
+        return delivered
 
     async def _notify_recovery_suppressed(
         self, strategy: LiveStrategy, instrument: str, reason: str,

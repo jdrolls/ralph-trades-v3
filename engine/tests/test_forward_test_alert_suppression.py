@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -385,6 +385,67 @@ def test_notify_session_flatten_failure_pages_simralph_safety_case(
         ))
 
     fake_post.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_session_safety_page_retries_failure_without_burning_dedup(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strat = _full_strat("SimRalph-4")
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = AsyncMock(side_effect=[OSError("network down"), SimpleNamespace(status_code=200)])
+    has_fired_once = AsyncMock(return_value=False)
+    record_fired_once = AsyncMock()
+    record_fire = MagicMock()
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", has_fired_once)
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", record_fired_once)
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+    monkeypatch.setattr("src.live.executor.asyncio.sleep", AsyncMock())
+
+    await executor._notify_flatten_failure(strat, "MES", force_safety_page=True)
+    tasks = tuple(executor._session_close_safety_alert_tasks)
+    assert len(tasks) == 1
+    await asyncio.gather(*tasks)
+
+    assert fake_client.post.await_count == 2
+    assert record_fired_once.await_count == 1
+    assert record_fire.call_count == 2
+    assert all(call.kwargs["severity"] == "CRITICAL" for call in record_fire.call_args_list)
+    assert [call.kwargs["delivered"] for call in record_fire.call_args_list] == [False, True]
+    assert all("Automatic recovery and counter-orders are suppressed" in call.kwargs["message"]
+               for call in record_fire.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_session_safety_page_audits_missing_credentials_without_dedup_burn(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strat = _full_strat("SimRalph-4")
+    has_fired_once = AsyncMock(return_value=False)
+    record_fired_once = AsyncMock()
+    record_fire = MagicMock()
+    monkeypatch.setattr(
+        "src.config.get_settings",
+        lambda: SimpleNamespace(telegram_bot_token="", telegram_chat_id=""),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", has_fired_once)
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", record_fired_once)
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+    monkeypatch.setattr("src.live.executor.asyncio.sleep", AsyncMock())
+
+    await executor._notify_flatten_failure(strat, "MES", force_safety_page=True)
+    await asyncio.gather(*tuple(executor._session_close_safety_alert_tasks))
+
+    assert has_fired_once.await_count == 3
+    record_fired_once.assert_not_awaited()
+    assert record_fire.call_count == 3
+    assert all(call.kwargs["severity"] == "CRITICAL" for call in record_fire.call_args_list)
+    assert all(call.kwargs["delivered"] is False for call in record_fire.call_args_list)
+    assert all(call.kwargs["delivery_action"] == "drop" for call in record_fire.call_args_list)
 
 
 def test_notify_flatten_failure_fires_on_copy_trade(
