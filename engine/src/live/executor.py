@@ -10586,12 +10586,7 @@ class StrategyExecutor:
                 response = await client.post(
                     url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
-                status_code = getattr(response, "status_code", None)
-                if isinstance(status_code, int) and status_code >= 400:
-                    raise RuntimeError(
-                        f"Telegram returned HTTP {status_code} for cross-close alert",
-                    )
-                delivered = True
+                delivered = self._telegram_delivery_confirmed(response)
         except Exception as e:
             # Transport exception strings can include the bot-token request URL.
             log.warning(

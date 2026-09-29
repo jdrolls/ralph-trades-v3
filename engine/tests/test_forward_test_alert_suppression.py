@@ -753,6 +753,7 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
     mock_should_fire = AsyncMock(return_value=True)
 
     fake_post = AsyncMock()
+    fake_post.return_value = _telegram_response()
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None
@@ -770,6 +771,52 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
     assert "telegram_suppressed_forward_test" not in caplog.text
     fake_post.assert_called_once()
     mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
+
+
+@pytest.mark.asyncio
+async def test_non_session_cross_close_reject_is_audited_retryable_and_redacted(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch, caplog,
+) -> None:
+    """Telegram HTTP 200 with ok=false is failure; release dedup so it can retry."""
+    from src.live import _alert_dedup
+
+    secret_url = "https://api.telegram.org/bot123456:TOP_SECRET/sendMessage"
+    strat = _full_strat("SimCT-Bulenox-2")
+    should_fire = AsyncMock(side_effect=[True, True, True])
+    acknowledge = AsyncMock()
+    audit = MagicMock()
+    post = AsyncMock(side_effect=[
+        _telegram_response(ok=False),
+        RuntimeError(secret_url),
+        _telegram_response(ok=True),
+    ])
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.__aexit__.return_value = None
+    client.post = post
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: client)
+    monkeypatch.setattr(_alert_dedup, "should_fire", should_fire)
+    monkeypatch.setattr(_alert_dedup, "acknowledge", acknowledge)
+    monkeypatch.setattr("src.live.executor.record_fire", audit)
+
+    caplog.set_level(logging.WARNING, logger="src.live.executor")
+    assert await executor._notify_flatten_cross_close_blocked(
+        strat, "MES.v.0", "post_session",
+    ) is False
+    assert await executor._notify_flatten_cross_close_blocked(
+        strat, "MES.v.0", "post_session",
+    ) is False
+    assert await executor._notify_flatten_cross_close_blocked(
+        strat, "MES.v.0", "post_session",
+    ) is True
+
+    assert post.await_count == 3
+    assert should_fire.await_count == 3
+    assert acknowledge.await_count == 2
+    assert [call.kwargs["delivered"] for call in audit.call_args_list] == [False, False, True]
+    assert secret_url not in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
 
 
 @pytest.mark.asyncio
