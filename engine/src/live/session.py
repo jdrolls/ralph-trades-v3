@@ -275,8 +275,8 @@ def cme_exit_send_status(instrument: Optional[str], dt: datetime) -> Optional[bo
         return close is None or et < close - CME_EXIT_SEND_BUFFER
     except Exception as exc:  # noqa: BLE001 — fail closed before canceling OCO legs
         log.error(
-            "cme_exit_send_calendar_unavailable: instrument=%s time=%s error=%s",
-            instrument, et.isoformat(), exc,
+            "cme_exit_send_calendar_unavailable: instrument=%s time=%s error_type=%s",
+            instrument, et.isoformat(), type(exc).__name__,
         )
         return None
 

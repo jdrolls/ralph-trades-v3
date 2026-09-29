@@ -15,6 +15,7 @@ ET-anchored and DST-correct, not a fixed UTC band.
 """
 from __future__ import annotations
 
+import logging
 import sys
 from datetime import date, datetime, time, timezone
 from types import SimpleNamespace
@@ -125,6 +126,20 @@ def test_exit_send_cutoff_uses_a_known_product_early_close(monkeypatch):
     )
     assert cme_exit_send_safe("NQ SEP26", _et(2026, 7, 15, 12, 59, 39)) is True
     assert cme_exit_send_safe("NQ SEP26", _et(2026, 7, 15, 12, 59, 40)) is False
+
+
+def test_exit_send_calendar_failure_redacts_exception_text(monkeypatch, caplog):
+    from src.live.session import cme_exit_send_status
+    from src.utils import trading_calendar
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("credential-bearing provider URL")
+
+    monkeypatch.setattr(trading_calendar, "get_early_close", unavailable)
+    with caplog.at_level(logging.ERROR, logger="src.live.session"):
+        assert cme_exit_send_status("NQ SEP26", _et(2026, 7, 15, 12, 59)) is None
+    assert "RuntimeError" in caplog.text
+    assert "credential-bearing provider URL" not in caplog.text
 
 
 def test_grain_exit_guards_reject_closed_segments_and_allow_the_20_et_reopen():
