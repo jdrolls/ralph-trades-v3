@@ -74,6 +74,9 @@ def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_control
     assert "Walk-Bounded $root" not in source
     assert "if ($copierTabs.Count -ne 1)" in source
     assert "tabItems.Count -gt 128" in source
+    assert "ClassNameProperty" in source
+    assert "Walk-Bounded $candidate" not in source
+    assert "Walk-Bounded $apex[0] 64" in source
 
 
 def test_child_is_started_without_a_terminal(monkeypatch):

@@ -68,6 +68,8 @@ try {
  $tabItemCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @(
    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
    [System.Windows.Automation.ControlType]::TabItem)
+ $apexCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @(
+   [System.Windows.Automation.AutomationElement]::ClassNameProperty, 'ApexCopierTab')
  $tabItems=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabItemCondition)
  if ($tabItems.Count -gt 128) { throw 'tab_bound' }
  $copierTabs=@()
@@ -88,15 +90,14 @@ try {
    $groupId=[string]::Join(',', [int[]]$groupSelected[0].GetRuntimeId())
    $candidateId=[string]::Join(',', [int[]]$candidate.GetRuntimeId())
    if ($groupId -cne $candidateId) { continue }
-   $candidateItems=Walk-Bounded $candidate 64
-   $candidateApex=@($candidateItems | Where-Object { $_.Current.ClassName -ceq 'ApexCopierTab' })
+   $candidateApex=$candidate.FindAll([System.Windows.Automation.TreeScope]::Descendants, $apexCondition)
+   if ($candidateApex.Count -gt 8) { throw 'apex_bound' }
+   foreach ($apexCandidate in $candidateApex) { Assert-Owned $apexCandidate }
    if ($candidateApex.Count -gt 1) { throw 'apex_tab' }
-   if ($candidateApex.Count -eq 1) {
-     $copierTabs += [ordered]@{tab=$candidate;apex=$candidateApex[0];items=$candidateItems}
-   }
+   if ($candidateApex.Count -eq 1) { $copierTabs += [ordered]@{tab=$candidate;apex=$candidateApex[0]} }
  }
  if ($copierTabs.Count -ne 1) { throw 'selected_tab' }
- $tab=$copierTabs[0].tab; $apex=@($copierTabs[0].apex); $apexItems=$copierTabs[0].items
+ $tab=$copierTabs[0].tab; $apex=@($copierTabs[0].apex); $apexItems=Walk-Bounded $apex[0] 64
  $scrolls=@($apexItems | Where-Object { $_.Current.ClassName -ceq 'ScrollViewer' })
  if ($scrolls.Count -ne 1) { throw 'scroll_view' }
  $scroll=$scrolls[0]
