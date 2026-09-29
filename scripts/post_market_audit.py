@@ -1245,6 +1245,27 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
         log_info.setdefault("lifecycle_stop_strategy_ids", set()).add(sid)
 
 
+def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
+    """Read independent ledgers in independent PostgreSQL transactions."""
+    for hydrator, name in (
+        (hydrate_operator_disable_evidence, "operator_disable"),
+        (hydrate_eval_lifecycle_evidence, "eval_lifecycle"),
+    ):
+        db = session_factory()
+        try:
+            hydrator(db, target_date, log_info)
+        except Exception as exc:
+            if name == "eval_lifecycle":
+                log_info["lifecycle_stop_windows_by_strategy"] = {}
+            print(
+                f"{name}_evidence_unavailable: {exc} — "
+                "leaving missing submissions Category I fail-loud",
+                file=sys.stderr,
+            )
+        finally:
+            db.close()
+
+
 def load_candidate_decision_evidence(
     db, target_date: date, linked_fingerprints=None,
 ) -> tuple[dict[int, list[dict]], str | None]:
@@ -10059,26 +10080,7 @@ def main() -> int:
     # filter engages. Without it, signals emitted 21:00-23:59 MT (UTC-stamped
     # NEXT day) are silently missed by the legacy date-substring grep.
     log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
-    db_operator_evidence = SyncSessionLocal()
-    try:
-        hydrate_operator_disable_evidence(db_operator_evidence, target_date, log_info)
-    except Exception as exc:
-        print(
-            f"operator_disable_evidence_unavailable: {exc} — "
-            "leaving missing submissions Category I fail-loud",
-            file=sys.stderr,
-        )
-    try:
-        hydrate_eval_lifecycle_evidence(db_operator_evidence, target_date, log_info)
-    except Exception as exc:
-        log_info["lifecycle_stop_windows_by_strategy"] = {}
-        print(
-            f"eval_lifecycle_evidence_unavailable: {exc} — "
-            "leaving missing submissions Category I fail-loud",
-            file=sys.stderr,
-        )
-    finally:
-        db_operator_evidence.close()
+    hydrate_permissible_stop_evidence(SyncSessionLocal, target_date, log_info)
     # Persisted operator-reconciled rejections may have no matching journal
     # line. Merge them as broker evidence, deduplicating by strategy against
     # the journal count; expected-gap arithmetic is deliberately unaffected.

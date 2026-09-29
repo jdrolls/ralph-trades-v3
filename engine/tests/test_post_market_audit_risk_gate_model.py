@@ -539,6 +539,35 @@ def test_durable_prior_day_eval_hold_ends_at_same_day_release():
     assert filtered == [_e("15:30")]
 
 
+def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
+    class Session:
+        def __init__(self, fail):
+            self.fail = fail
+            self.closed = False
+
+        def execute(self, query, params):
+            if self.fail:
+                assert "FROM live_strategy_operator_events" in str(query)
+                raise RuntimeError("statement timeout; transaction is aborted")
+            assert "FROM eval_auto_transitions" in str(query)
+            return self
+
+        def fetchall(self):
+            return [(5, _dt("14:00"), "released_below_target", _dt("14:05"))]
+
+        def close(self):
+            self.closed = True
+
+    sessions = [Session(True), Session(False)]
+    pending = sessions.copy()
+    log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_permissible_stop_evidence(
+        lambda: pending.pop(0), date(2026, 6, 22), log
+    )
+    assert not pending and all(session.closed for session in sessions)
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
+
+
 @pytest.mark.parametrize("activation_action", ["activate_normal", "activate_direct"])
 def test_durable_operator_disable_window_ends_at_reactivation(activation_action):
     class DB:
