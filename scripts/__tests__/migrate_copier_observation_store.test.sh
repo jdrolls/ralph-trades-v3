@@ -284,8 +284,10 @@ ALTERED_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 ALTERED_INTENT='88888888-8888-8888-8888-888888888888'
 ALTERED_SIG="$(observer_sig claim-d "$ALTERED_INTENT" obs-altered-123 replay-key-423456 "$ALTERED_TIME" "$BAD_DIGEST")"
 ALTERED_RECORD="SELECT public.production_capability_record_copier_observation('obs-altered-123','$ALTERED_INTENT','copier-a','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-423456','claim-d','$ALTERED_SIG',NULL,'$ALTERED_TIME'::timestamptz);"
+ALTERED_MISMATCH="${ALTERED_RECORD/obs-altered-123/obs-altered-mismatch-123}"
+ALTERED_MISMATCH="${ALTERED_MISMATCH/$BAD_DIGEST/$DIGEST}"
+[[ "$(cap -Atq -c "$ALTERED_MISMATCH")" == f ]] || fail 'in-signature altered digest was accepted'
 [[ "$(cap -Atq -c "$ALTERED_RECORD")" == t ]] || fail 'authentic altered observation record'
-[[ "$(cap -Atq -c "${ALTERED_RECORD/$BAD_DIGEST/$DIGEST}")" == f ]] || fail 'in-signature altered digest was accepted'
 pass 'expired and signed altered observations fail closed'
 
 PORT="$(docker port "$C" 5432/tcp | sed -E 's/.*:([0-9]+)$/\1/')"
