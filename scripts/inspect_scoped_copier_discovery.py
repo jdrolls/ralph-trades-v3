@@ -125,15 +125,23 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
 
 def focus_verified_window(window_handle: int, process_id: int) -> None:
     """Focus only the prevalidated root HWND; no child control is addressed."""
-    if os.name != "nt" or type(window_handle) is not int or type(process_id) is not int:
+    if (os.name != "nt" or type(window_handle) is not int or type(process_id) is not int
+            or window_handle < 1 or process_id < 1):
         raise ScopedInspectionError("focus_unavailable")
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
     user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     user32.SetForegroundWindow.restype = ctypes.c_bool
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = ctypes.c_void_p
+    owner = ctypes.c_ulong(0)
+    thread_id = user32.GetWindowThreadProcessId(
+        ctypes.c_void_p(window_handle), ctypes.byref(owner),
+    )
+    if not thread_id or owner.value != process_id:
+        raise ScopedInspectionError("focus_identity")
     if not user32.SetForegroundWindow(ctypes.c_void_p(window_handle)):
         raise ScopedInspectionError("focus_failed")
     if int(user32.GetForegroundWindow() or 0) != window_handle:
         raise ScopedInspectionError("focus_not_custodied")
-

@@ -80,6 +80,42 @@ def test_focus_rejects_non_windows_without_touching_a_window(monkeypatch):
         scoped.focus_verified_window(IDENTITY[3], IDENTITY[0])
 
 
+def test_focus_rejects_mismatched_window_owner_before_foreground_call(monkeypatch):
+    calls = {"foreground": 0}
+
+    class Api:
+        def __init__(self, callback):
+            self.callback = callback
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class User32:
+        def __init__(self):
+            self.GetWindowThreadProcessId = Api(self._get_window_thread_process_id)
+            self.SetForegroundWindow = Api(self._set_foreground_window)
+            self.GetForegroundWindow = Api(self._get_foreground_window)
+
+        def _get_window_thread_process_id(self, _window, owner):
+            owner._obj.value = IDENTITY[0] + 1
+            return 42
+
+        def _set_foreground_window(self, _window):
+            calls["foreground"] += 1
+            return True
+
+        def _get_foreground_window(self):
+            return IDENTITY[3]
+
+    monkeypatch.setattr(scoped.os, "name", "nt")
+    monkeypatch.setattr(scoped.ctypes, "WinDLL", lambda *a, **k: User32(), raising=False)
+    with pytest.raises(scoped.ScopedInspectionError, match="focus_identity"):
+        scoped.focus_verified_window(IDENTITY[3], IDENTITY[0])
+    assert calls["foreground"] == 0
+
+
 def test_rejects_unknown_row_keys():
     with pytest.raises(scoped.ScopedInspectionError, match="validation_schema"):
         scoped.validate(payload(rows=[{"name_token": "c" * 64, "state": "ON",
