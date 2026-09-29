@@ -427,9 +427,9 @@ def execute_typed_capability(
     intent_store: DurableIntentStore,
     risk_gate: RiskGate | None = None,
     executor: TypedOperationalExecutor | None = None,
+    now: datetime | None = None,
     copier_observation_store: CopierObservationStore | None = None,
     copier_observation: Any | None = None,
-    now: datetime | None = None,
 ) -> ExecutionReceipt:
     """Validate one action and return a typed receipt.
 

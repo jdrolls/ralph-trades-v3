@@ -195,9 +195,9 @@ BEGIN
      OR p_observed_at IS NULL THEN RETURN false; END IF;
   SELECT * INTO intent FROM public.production_capability_intents
    WHERE intent_id = p_durable_intent_id FOR SHARE;
-  IF NOT FOUND OR intent.execution_state <> 'claimed'
+  IF NOT FOUND OR intent.execution_state IS DISTINCT FROM 'claimed'
      OR intent.execution_claim_id IS DISTINCT FROM p_execution_claim_id
-     OR intent.operation <> 'copier_repair' OR intent.scope->>'copier_id' IS DISTINCT FROM p_copier_id
+     OR intent.operation IS DISTINCT FROM 'copier_repair' OR intent.scope->>'copier_id' IS DISTINCT FROM p_copier_id
      OR intent.execution_claim_owner IS DISTINCT FROM p_owner_id THEN RETURN false; END IF;
   SELECT * INTO observation FROM public.production_capability_copier_observations
    WHERE observation_id = p_observation_id FOR SHARE;
@@ -273,6 +273,7 @@ BEGIN
      OR i.incident_id IS DISTINCT FROM g.incident_id
      OR i.owner_id IS DISTINCT FROM p_owner_id
      OR i.scope_digest IS DISTINCT FROM g.scope_digest
+     OR i.source_intent_id IS DISTINCT FROM g.source_intent_id
      OR i.scope->>'copier_id' IS NULL
      OR i.execution_state IS DISTINCT FROM 'claimed' OR i.execution_claim_id IS DISTINCT FROM p_execution_claim_id
      OR i.execution_claim_owner IS DISTINCT FROM p_owner_id

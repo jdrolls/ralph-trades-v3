@@ -138,7 +138,8 @@ def test_migration_is_append_only_and_claim_is_atomic():
     assert 'UNIQUE (durable_intent_id)' in sql
     assert 'FOR SHARE' in sql
     assert 'ON CONFLICT DO NOTHING' in sql
-    assert 'operation <> \'copier_repair\'' in sql
+    assert "intent.operation IS DISTINCT FROM 'copier_repair'" in sql
+    assert "intent.execution_state IS DISTINCT FROM 'claimed'" in sql
     assert "p_observation_source <> 'windows_uia'" in sql
     assert 'c.copier_id IS DISTINCT FROM i.scope->>\'copier_id\'' in sql
     assert 'o.copier_id IS DISTINCT FROM i.scope->>\'copier_id\'' in sql
@@ -148,6 +149,7 @@ def test_migration_is_append_only_and_claim_is_atomic():
     assert "i.grant_id IS DISTINCT FROM g.grant_id" in sql
     assert "i.lease_id IS DISTINCT FROM l.lease_id" in sql
     assert "i.scope_digest IS DISTINCT FROM g.scope_digest" in sql
+    assert "i.source_intent_id IS DISTINCT FROM g.source_intent_id" in sql
     assert 'o.observed_at IS NULL' in sql
     assert 'production_capability_copier_claims_no_mutation' in sql
     assert 'BEFORE TRUNCATE' in sql
