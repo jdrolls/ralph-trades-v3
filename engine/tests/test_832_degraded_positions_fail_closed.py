@@ -466,6 +466,7 @@ class _ReconcileHarness:
         self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
         self.closed_market_alerts: list = []
         self.reconcile_alerts: list = []
+        self.ambiguous_position_pages: list = []
         self.native_exit_fill_price = 0.0
         self.spans_market_closure = False
         self.fake_market_open = True
@@ -506,6 +507,9 @@ class _ReconcileHarness:
 
     async def _notify_reconcile_mismatch(self, *args, **kwargs):
         self.reconcile_alerts.append(args)
+
+    def _schedule_ambiguous_reconcile_positions_page(self, *args):
+        self.ambiguous_position_pages.append(args)
 
     def _save_strategy_state(self, strategy):
         return None
@@ -672,6 +676,7 @@ def test_reconcile_defers_duplicate_account_root_rows(monkeypatch):
     assert ct.calls == [True]
     assert harness.close_position_calls == []
     assert strategy.current_position == 2
+    assert harness.ambiguous_position_pages == [(strategy, "MES.v.0", "full_snapshot", 2)]
 
 
 def test_market_reopen_after_restart_requires_durable_native_fill(monkeypatch):
