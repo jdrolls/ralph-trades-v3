@@ -250,6 +250,28 @@ async def test_session_flatten_does_not_resend_an_ack_with_unknown_broker_outcom
 
 
 @pytest.mark.asyncio
+async def test_session_flatten_alert_exception_does_not_log_tokenized_url(monkeypatch, caplog) -> None:
+    """A failed Telegram alert may include its bot-token URL in exception text."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, strategy = _executor(clock, broker)
+    secret_url = "https://api.telegram.org/bot123456:SECRET/sendMessage"
+    executor._notify_flatten_failure = AsyncMock(
+        side_effect=RuntimeError(f"request failed: {secret_url}"),
+    )
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert len(broker.send_times) == 1
+    assert strategy.current_position == 1
+    assert "SECRET" not in caplog.text
+    assert secret_url not in caplog.text
+    assert "session_flatten_exception:" in caplog.text
+    assert "session_flatten_exception_alert_failed:" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_session_cross_close_block_pages_once_and_rechecks_without_starving_later_close(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=True)

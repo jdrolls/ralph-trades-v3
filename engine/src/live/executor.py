@@ -12597,9 +12597,9 @@ class StrategyExecutor:
                 )
         except Exception as exc:  # noqa: BLE001 — a claimed close must always surface its failure
             log.critical(
-                "session_flatten_exception: strategy_id=%d account=%s instrument=%s send_started=%s error=%s",
-                strategy.id, strategy.broker_account_name, ct_instrument, send_started, exc,
-                exc_info=True,
+                "session_flatten_exception: strategy_id=%d account=%s instrument=%s send_started=%s error_type=%s",
+                strategy.id, strategy.broker_account_name, ct_instrument, send_started,
+                type(exc).__name__,
             )
             if send_started:
                 try:
@@ -12609,8 +12609,8 @@ class StrategyExecutor:
                     )
                 except Exception as quarantine_exc:  # noqa: BLE001 — still attempt the page
                     log.critical(
-                        "session_flatten_quarantine_failed: strategy_id=%d error=%s",
-                        strategy.id, quarantine_exc,
+                        "session_flatten_quarantine_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(quarantine_exc).__name__,
                     )
             try:
                 if send_started:
@@ -12624,8 +12624,8 @@ class StrategyExecutor:
                     )
             except Exception as alert_exc:  # noqa: BLE001 — preserve the critical log
                 log.critical(
-                    "session_flatten_exception_alert_failed: strategy_id=%d error=%s",
-                    strategy.id, alert_exc,
+                    "session_flatten_exception_alert_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(alert_exc).__name__,
                 )
         finally:
             if self.broker == "crosstrade":
@@ -17991,7 +17991,10 @@ class StrategyExecutor:
                                 strategy, ct_instrument, "post_session",
                             )
                         except Exception as _e:  # noqa: BLE001 — paging must never break the tick
-                            log.warning("post_session_flatten_cross_close_page_failed: %s", str(_e))
+                            log.warning(
+                                "post_session_flatten_cross_close_page_failed: error_type=%s",
+                                type(_e).__name__,
+                            )
                         # Do NOT resolve — leave pending for operator/next tick.
                         continue
 
