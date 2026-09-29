@@ -14,11 +14,7 @@ import sys
 import collect_copier_structure as recorder
 import inspect_scoped_copier_discovery as scoped
 
-EXTRA_SOURCE_FILES = (
-    "inspect_scoped_copier_discovery.py",
-    "ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1",
-    "ninjatrader-console/collect_scoped_copier_discovery.py",
-)
+EXTRA_SOURCE_FILES = recorder.SCOPED_SOURCE_FILES
 
 
 def _as_passive(exc: scoped.ScopedInspectionError):
