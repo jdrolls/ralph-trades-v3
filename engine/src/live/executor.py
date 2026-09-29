@@ -11560,10 +11560,25 @@ class StrategyExecutor:
         before BOTH creds-check and dedup — those rows never alert, so we
         also never mutate dedup state on their behalf.
         """
-        if force_safety_page:
-            # A session close can leave a live position or a mismatched ledger,
-            # and CrossTrade recovery is intentionally suppressed in this path.
-            # Keep its operator alert independent from ordinary orphan alerts.
+        # CrossTrade ambiguous-close paths durably suppress orphan recovery:
+        # the old generic copy below promises another recovery attempt and a
+        # later escalation, neither of which is true once a closeposition may
+        # have canceled OCO protection. Route these callers to the attended
+        # safety page even when they originate in DLL, heartbeat, Apex, or the
+        # post-session sweep instead of the session-close monitor itself.
+        recovery_suppressed = getattr(self, "broker", None) == "crosstrade" and bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
+        if force_safety_page or recovery_suppressed:
+            # An ambiguous CrossTrade close can leave live exposure or a
+            # mismatched ledger, and recovery is intentionally suppressed.
+            # Keep the operator alert independent from ordinary orphan alerts.
+            if recovery_suppressed and not force_safety_page:
+                log.critical(
+                    "flatten_failure_recovery_suppressed_page: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, instrument,
+                )
             self._schedule_session_close_safety_page(strategy, instrument)
             return
 
@@ -11710,12 +11725,12 @@ class StrategyExecutor:
             else "Do not assume automatic recovery has resolved this session event. "
         )
         msg = (
-            "🚨 <b>Ralph session close needs operator verification</b>\n\n"
+            "🚨 <b>Ralph close needs operator verification</b>\n\n"
             f"Strategy: {html.escape(str(self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)))} "
             f"(id={html.escape(str(strategy.id))})\n"
             f"Account: {html.escape(str(strategy.broker_account_name or 'unknown'))}\n"
             f"Instrument: {html.escape(str(instrument))}\n\n"
-            "The session close or its ledger update could not be confirmed. "
+            "The close attempt or its ledger update could not be confirmed. "
             f"{recovery_guidance}Verify the live broker "
             "position, working orders, and Ralph ledger before taking manual action.\n"
             f"Alert attempt: {attempt}/3."

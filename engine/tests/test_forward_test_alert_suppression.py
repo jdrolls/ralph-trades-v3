@@ -391,6 +391,59 @@ def test_notify_session_flatten_failure_pages_simralph_safety_case(
     fake_post.assert_called_once()
 
 
+@pytest.mark.parametrize("suppression_field", [
+    "orphan_recovery_suppressed", "_session_close_recovery_suppressed",
+])
+def test_cross_trade_suppressed_recovery_uses_attended_close_page(
+    executor: StrategyExecutor, suppression_field: str,
+) -> None:
+    """Non-session callers must not promise recovery that the CT latch disables."""
+    executor.broker = "crosstrade"
+    strat = _full_strat("SimRalph-4")
+    setattr(strat, suppression_field, True)
+    schedule_page = MagicMock()
+    executor._schedule_session_close_safety_page = schedule_page
+
+    with patch("src.live.executor._should_alert_for_strategy", return_value=False), \
+         patch("src.config.get_settings", side_effect=AssertionError("generic notifier used")), \
+         patch("src.live._alert_dedup.has_fired_once", new=AsyncMock(
+             side_effect=AssertionError("orphan dedup used"),
+         )):
+        asyncio.run(executor._notify_flatten_failure(strat, "MES"))
+
+    schedule_page.assert_called_once_with(strat, "MES")
+
+
+def test_cross_trade_failure_with_recovery_enabled_keeps_recovery_notifier(
+    executor: StrategyExecutor,
+) -> None:
+    """The safety-page override is tied to the durable recovery-suppression latch."""
+    executor.broker = "crosstrade"
+    strat = _full_strat("SimCT-Apex-1")
+    strat.orphan_recovery_suppressed = False
+    schedule_page = MagicMock()
+    executor._schedule_session_close_safety_page = schedule_page
+    success = SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"ok": True},
+    )
+    fake_post = AsyncMock(return_value=success)
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = fake_post
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.has_fired_once", new=AsyncMock(return_value=False)), \
+         patch("src.live._alert_dedup.record_fired_once", new=AsyncMock()), \
+         patch("src.live.executor.record_fire", MagicMock()) as audit:
+        asyncio.run(executor._notify_flatten_failure(strat, "MES"))
+
+    schedule_page.assert_not_called()
+    fake_post.assert_awaited_once()
+    assert "auto-recovery loop running" in audit.call_args.kwargs["message"]
+
+
 @pytest.mark.asyncio
 async def test_session_safety_page_retries_failure_without_burning_dedup(
     executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
