@@ -252,6 +252,29 @@ def test_reconcile_empty_bars_without_matched_fill_preserves_retry_state(monkeyp
     assert ledger.rows[0]["closed_at"] is None
 
 
+def test_reconcile_flat_reconfirm_with_duplicate_same_root_rows_preserves_ledger(monkeypatch):
+    """A second snapshot with multiple same-root rows is ambiguous, never flat."""
+    strategy = _Strategy(position=2)
+    ledger = _Ledger(rows=[_open_row()])
+    duplicate_rows = [
+        SimpleNamespace(
+            account_name="SimCT-test", instrument="MES SEP26", net_pos=0, avg_price=100.0,
+        ),
+        SimpleNamespace(
+            account_name="SimCT-test", instrument="MES DEC26", net_pos=2, avg_price=101.0,
+        ),
+    ]
+    ex = _executor(strategy, _Trader([[], duplicate_rows]))
+    ex._lookup_native_exit_fill_for_open_position = lambda *_args, **_kwargs: 105.0
+
+    _run_reconcile(ex, monkeypatch, ledger)
+
+    assert strategy.current_position == 2
+    assert strategy.daily_pnl == strategy.total_pnl == 0.0
+    assert ledger.rows[0]["closed_at"] is None
+    assert ledger.position_updates == ledger.strategy_updates == 0
+
+
 def test_runtime_flat_with_one_open_ledger_row_self_heals(monkeypatch):
     strategy = _Strategy(position=0)
     ledger = _Ledger(rows=[_open_row(quantity=2)])

@@ -6026,17 +6026,36 @@ class StrategyExecutor:
         if alerted is None:
             alerted = {}
             self._closed_market_flat_alerted_dates = alerted
-        if alerted.get(key) != now.date():
-            alerted[key] = now.date()
+        try:
+            market_open = bool(self._is_cme_market_open(now=now, instrument=instrument))
+        except Exception as exc:  # noqa: BLE001 — unknown calendar is not proof of a missed deadline
+            market_open = None
+            log.error(
+                "broker_flat_alert_market_state_unavailable: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, exc,
+            )
+        alert_class = "closed_market" if market_open is False else "in_session_or_unknown"
+        alert_key = (strategy.id, instrument, alert_class)
+        if alerted.get(alert_key) != now.date():
+            alerted[alert_key] = now.date()
             try:
-                await self._notify_flatten_deadline_missed(
-                    strategy, instrument,
-                    f"CrossTrade reported flat ({source}); no exact-quantity native exit fill was confirmed",
-                )
+                if market_open is False:
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument,
+                        f"CrossTrade reported flat ({source}) while the product market was closed; "
+                        "no exact-quantity native exit fill was confirmed",
+                    )
+                else:
+                    # An in-session native bridge lag is a reconciliation
+                    # mismatch, not a missed session deadline. Unknown calendar
+                    # state also avoids asserting that a deadline was missed.
+                    await self._notify_reconcile_mismatch(
+                        strategy, instrument, int(strategy.current_position), 0,
+                    )
             except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
                 log.warning(
-                    "closed_market_flat_alert_failed: strategy_id=%d error=%s",
-                    strategy.id, exc,
+                    "broker_flat_native_exit_alert_failed: strategy_id=%d class=%s error=%s",
+                    strategy.id, alert_class, exc,
                 )
         return (True, None)
 
@@ -19486,11 +19505,19 @@ class StrategyExecutor:
                         self._timing_finish(timing_outcome)
                     if timing_outcome == "partial":
                         mark_parent_partial()
-                reconfirm_nt_pos = 0
-                for _pos in ct_reconfirm:
-                    if _ct_position_matches_symbol(_pos, base_symbol):
-                        reconfirm_nt_pos = _pos.net_pos
-                        break
+                reconfirm_matches = [
+                    _pos for _pos in ct_reconfirm
+                    if _ct_position_matches_symbol(_pos, base_symbol)
+                ]
+                if len(reconfirm_matches) > 1:
+                    log.critical(
+                        "reconcile_ambiguous_flat_reconfirm: strategy_id=%d account=%s "
+                        "instrument=%s matching_rows=%d — preserving ledger position",
+                        strategy.id, strategy.broker_account_name, base_symbol,
+                        len(reconfirm_matches),
+                    )
+                    continue
+                reconfirm_nt_pos = int(reconfirm_matches[0].net_pos) if reconfirm_matches else 0
                 if reconfirm_nt_pos != 0:
                     # Position reappeared — first query was a transient CT lag.
                     log.info(
