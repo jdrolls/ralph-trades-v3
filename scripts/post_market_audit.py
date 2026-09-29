@@ -1150,17 +1150,37 @@ def hydrate_operator_disable_evidence(db, target_date, log_info):
         datetime.combine(target_date + timedelta(days=1), dtime.min)
     ).astimezone(pytz.utc)
     rows = db.execute(text("""
+        WITH opening_action AS (
+            SELECT DISTINCT ON (live_strategy_id)
+                   live_strategy_id, action, created_at, id
+            FROM live_strategy_operator_events
+            WHERE created_at < :start
+              AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
+            ORDER BY live_strategy_id, created_at DESC, id DESC
+        )
         SELECT live_strategy_id, action, created_at
-        FROM live_strategy_operator_events
-        WHERE created_at >= :start AND created_at < :end_dt
-          AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
+        FROM (
+            SELECT live_strategy_id, action, created_at, id FROM opening_action
+            UNION ALL
+            SELECT live_strategy_id, action, created_at, id
+            FROM live_strategy_operator_events
+            WHERE created_at >= :start AND created_at < :end_dt
+              AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
+        ) actions
         ORDER BY live_strategy_id, created_at, id
     """), {"start": start, "end_dt": end}).fetchall()
     windows = defaultdict(list)
     open_starts = {}
+    day_start = _ts_naive(start)
     for sid_raw, action, created_at in rows:
         sid = int(sid_raw)
         when = _ts_naive(created_at)
+        if when < day_start:
+            if action == "disable":
+                # A prior-day stop is active from this session's first instant.
+                # None is the explicit session-start sentinel in the window model.
+                open_starts[sid] = None
+            continue
         if action == "disable":
             open_starts.setdefault(sid, when)
         elif sid in open_starts:
@@ -1171,6 +1191,8 @@ def hydrate_operator_disable_evidence(db, target_date, log_info):
     log_info.setdefault("operator_disabled_strategy_ids", set()).update(windows)
     for sid, spans in windows.items():
         first = spans[0][0]
+        if first is None:
+            continue  # opening state is a session-start window, not a new cutoff
         by_reason = log_info.setdefault(
             "risk_gate_cutoff_ts_by_strategy_reason", defaultdict(dict)
         ).setdefault(sid, {})
@@ -2074,7 +2096,10 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
         key=lambda window: _ts_naive(window[1]) if window[1] is not None else pd.Timestamp.min,
     )
     if cutoff_start is None:
-        where = "session-wide"
+        where = (
+            f"from session start until {_ts_naive(cutoff_end):%H:%M:%S}Z"
+            if cutoff_end is not None else "session-wide"
+        )
     elif cutoff_end is not None:
         where = f"in {cutoff_start:%H:%M:%S}-{cutoff_end:%H:%M:%S}Z"
     else:
@@ -2152,13 +2177,20 @@ def _permissible_stop_assessment(
             if any(_covers(entry_time, window) for entry_time in unmatched_times)
         ]
         if len(covering) == 1:
-            reason, cutoff, _ = covering[0]
+            reason, cutoff, cutoff_end = covering[0]
             label = reasons[reason]
-            when = (
-                "positively logged as a session-wide entry stop"
-                if cutoff is None else f"at {_ts_naive(cutoff):%H:%M:%S}Z precedes all "
-                f"{len(unmatched_times)} unmatched BT submission(s)"
-            )
+            if cutoff is None and cutoff_end is not None:
+                when = (
+                    f"was active from session start until {_ts_naive(cutoff_end):%H:%M:%S}Z "
+                    f"and explains all {len(unmatched_times)} unmatched BT submission(s)"
+                )
+            elif cutoff is None:
+                when = "positively logged as a session-wide entry stop"
+            else:
+                when = (
+                    f"at {_ts_naive(cutoff):%H:%M:%S}Z precedes all "
+                    f"{len(unmatched_times)} unmatched BT submission(s)"
+                )
             return "D_RISK_GATE", f"{label} {when}"
         return (
             "D_RISK_GATE",

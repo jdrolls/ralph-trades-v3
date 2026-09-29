@@ -498,6 +498,38 @@ def test_durable_operator_disable_window_ends_at_reactivation(activation_action)
     assert category is None and "outside every evidenced stop window" in detail
 
 
+def test_prior_day_disable_is_bounded_by_current_day_reactivation():
+    class DB:
+        def execute(self, query, params):
+            sql = str(query)
+            assert "DISTINCT ON (live_strategy_id)" in sql
+            assert "created_at < :start" in sql
+            assert params["start"] < params["end_dt"]
+            return self
+
+        def fetchall(self):
+            return [
+                (5, "disable", datetime(2026, 6, 21, 23, 0)),
+                (5, "activate_normal", _dt("15:00")),
+            ]
+
+    log = {}
+    M.hydrate_operator_disable_evidence(DB(), date(2026, 6, 22), log)
+    assert log["operator_disable_windows_by_strategy"][5] == [(None, _dt("15:00"))]
+    entries = [_e("14:00"), _e("15:30")]
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    assert filtered == [entries[1]]
+    assert "from session start until 15:00:00Z" in note
+    before, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [entries[0]], [], log, 1
+    )
+    assert before == "D_RISK_GATE" and "until 15:00:00Z" in detail
+    after, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [entries[1]], [], log, 1
+    )
+    assert after is None and "outside every evidenced stop window" in detail
+
+
 # ── classify_divergence permissible-stop evidence ────────────────────────────
 def test_timestamped_dll_classifies_only_missing_entries_after_the_gate():
     entries = [_e("14:00"), _e("14:30"), _e("15:00")]
