@@ -141,27 +141,12 @@ CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','1111
 [[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
 pass 'fresh connection claims exact intent'
 
-# Exercise owner and execution-claim predicates on a fresh, unclaimed row.
-# Testing these after the successful claim below would only prove the one-shot
-# conflict path and could mask the predicate under test.
-NEG_OBS='obs-negative-123456'
-NEG_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
-NEG_SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-negative'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('66666666-6666-6666-6666-666666666666'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$NEG_OBS'::text)::text,to_jsonb(to_char('$NEG_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-negative-1'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
-NEG_RECORD="SELECT public.production_capability_record_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);"
-[[ "$(cap -Atq -c "$NEG_RECORD")" == t ]] || fail 'negative observation record'
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','copier-a','spoofed-owner','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
-  fail 'spoofed owner claimed fresh observation'
-fi
-pass 'spoofed owner is rejected on an unclaimed observation'
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','55555555-5555-5555-5555-555555555555','copier-a','owner-2','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
-  fail 'altered execution claim accepted on fresh observation'
-fi
-pass 'altered execution claim is rejected on an unclaimed observation'
-
 REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1','$OBS');"
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
 REVAL_RESULT="$(cap -Atq -c "$REVALIDATE")"
 [[ "$REVAL_RESULT" == t ]] || { admin -c "SELECT public.production_capability_risk_is_current('risk-1','44444444-4444-4444-4444-444444444444','22222222-2222-2222-2222-222222222222','33333333-3333-3333-3333-333333333333','owner-1',public.production_capability_scope_digest('$SCOPE'::jsonb),NULL,'copier_repair','$SCOPE'::jsonb);"; fail "final execution revalidation ($REVAL_RESULT)"; }
+[[ "$(admin -Atq -c "SELECT extract(epoch FROM clock_timestamp() - observed_at) BETWEEN 0 AND 10 FROM public.production_capability_copier_observations WHERE observation_id='$OBS'")" == t ]] || fail 'happy observation was stale before lock test'
+pass 'happy observation is fresh before lock test'
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=true WHERE singleton" >/dev/null
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'kill switch bypassed final execution revalidation'
 pass 'final execution fence rechecks claim and kill switch'
@@ -209,7 +194,25 @@ pass 'post-claim guard resamples kill switch after lock wait'
 # switch left active by the lock-wait scenario.
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
 [[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'healthy post-lock baseline was not restored'
+[[ "$(admin -Atq -c "SELECT extract(epoch FROM clock_timestamp() - observed_at) BETWEEN 0 AND 10 FROM public.production_capability_copier_observations WHERE observation_id='$OBS'")" == t ]] || fail 'happy observation was stale after lock test'
 pass 'healthy post-lock baseline is restored'
+
+# Exercise owner and execution-claim predicates on a fresh, unclaimed row.
+# This block intentionally runs after the lock test so the happy observation
+# remains fresh throughout claim and post-lock revalidation assertions.
+NEG_OBS='obs-negative-123456'
+NEG_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+NEG_SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-negative'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('66666666-6666-6666-6666-666666666666'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$NEG_OBS'::text)::text,to_jsonb(to_char('$NEG_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-negative-1'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
+NEG_RECORD="SELECT public.production_capability_record_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);"
+[[ "$(cap -Atq -c "$NEG_RECORD")" == t ]] || fail 'negative observation record'
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','copier-a','spoofed-owner','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
+  fail 'spoofed owner claimed fresh observation'
+fi
+pass 'spoofed owner is rejected on an unclaimed observation'
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','55555555-5555-5555-5555-555555555555','copier-a','owner-2','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
+  fail 'altered execution claim accepted on fresh observation'
+fi
+pass 'altered execution claim is rejected on an unclaimed observation'
 
 admin -c "UPDATE public.production_capability_grants SET grant_state='revoked',revoked_at=clock_timestamp() WHERE grant_id='22222222-2222-2222-2222-222222222222'" >/dev/null
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'revoked grant bypassed final execution fence'
