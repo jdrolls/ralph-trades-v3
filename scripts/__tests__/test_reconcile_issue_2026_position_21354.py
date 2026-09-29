@@ -27,6 +27,7 @@ def valid_snapshot():
             "current_position": 0, "total_pnl": Decimal("-7115.0"),
             "daily_pnl": Decimal("-370.0"), "last_trade_date": date(2026, 9, 28),
             "monday_position_count": 4, "monday_pnl": Decimal("-370.0"),
+            "current_et_date": date(2026, 9, 28),
             "account_name": "SimRalph-4",
             "broker_account_name": "SimRalph-4", "account_role": "bench",
             "funded_mapping_count": 0,
@@ -71,13 +72,65 @@ def test_build_plan_calculates_actual_pnl_and_fill_time_without_relabeling():
     assert snapshot["exit_fill"]["classification"] == "pre_session_test"
 
 
+def test_build_plan_preserves_intervening_tuesday_trade_and_current_daily_bucket():
+    snapshot = valid_snapshot()
+    strategy = snapshot["strategy"]
+    strategy.update(
+        total_pnl=Decimal("-6115.00"), daily_pnl=Decimal("825.00"),
+        last_trade_date=date(2026, 9, 29), current_et_date=date(2026, 9, 29),
+        # Monday aggregates remain as historical evidence, while Tuesday's
+        # current daily bucket reflects an intervening close.
+    )
+    plan = fix.build_plan(snapshot)
+    assert plan.old_total_pnl == Decimal("-6115.00")
+    assert plan.new_total_pnl == Decimal("-9935.00")
+    assert plan.daily_delta == 0
+    assert plan.old_daily_pnl == plan.new_daily_pnl == Decimal("825.00")
+    assert plan.old_last_trade_date == date(2026, 9, 29)
+
+
+def test_same_monday_reconciles_daily_only_after_current_bucket_matches_ledger():
+    snapshot = valid_snapshot()
+    strategy = snapshot["strategy"]
+    strategy.update(
+        total_pnl=Decimal("-6000.00"), daily_pnl=Decimal("-1000.00"),
+        last_trade_date=date(2026, 9, 28), current_et_date=date(2026, 9, 28),
+        monday_position_count=6, monday_pnl=Decimal("-1000.00"),
+    )
+    plan = fix.build_plan(snapshot)
+    assert plan.new_total_pnl == Decimal("-9820.00")
+    assert plan.daily_delta == Decimal("-3355.00")
+    assert plan.new_daily_pnl == Decimal("-4355.00")
+
+
+def test_same_monday_blocks_if_daily_bucket_does_not_match_ledger():
+    snapshot = valid_snapshot()
+    snapshot["strategy"].update(
+        daily_pnl=Decimal("-900.00"), current_et_date=date(2026, 9, 28),
+    )
+    with pytest.raises(fix.ReconciliationBlocked, match="same-day daily P&L"):
+        fix.build_plan(snapshot)
+
+
+def test_reapplying_after_position_correction_fails_closed_without_double_count():
+    snapshot = valid_snapshot()
+    snapshot["position"].update(
+        closed_at=fix.EXIT_FILL_TIME.replace(tzinfo=None),
+        avg_entry_price=Decimal("30901.5"), current_price=Decimal("30733.75"),
+        realized_pnl=Decimal("-3355.00"), close_reason="flatten",
+    )
+    snapshot["entry_fill"]["matched_position_id"] = fix.POSITION_ID
+    snapshot["exit_fill"]["matched_position_id"] = fix.POSITION_ID
+    with pytest.raises(fix.ReconciliationBlocked, match="precondition mismatch"):
+        fix.build_plan(snapshot)
+
+
 @pytest.mark.parametrize(("path", "key", "value"), [
     ("position", "effective_account", "SimRalph-5"),
     ("position", "closed_at", datetime(2026, 9, 27, 9, 2)),
     ("position", "competing_fill_count", 3),
     ("strategy", "role", "live"),
     ("strategy", "funded_mapping_count", 1),
-    ("strategy", "total_pnl", Decimal("-7000")),
     ("strategy", "monday_pnl", Decimal("-400")),
     ("strategy", "last_trade_date", date(2026, 9, 27)),
     ("exit_fill", "classification", "matched_order"),
@@ -152,15 +205,34 @@ def test_apply_is_single_scope_keeps_fill_provenance_and_adjusts_total_by_delta_
     assert "close_reason='flatten'" in sql[3]
     assert "set total_pnl=total_pnl+:total_delta" in sql[4]
     assert "daily_pnl=daily_pnl+:daily_delta" in sql[4]
-    assert "last_trade_date=:old_last_trade_date" in sql[4]
+    assert "last_trade_date is not distinct from :old_last_trade_date" in sql[4]
     assert "set daily_pnl" not in sql[4] and "set current_position" not in sql[4]
     assert "set_config('application_name'" in sql[0]
     assert "from public.live_strategies_audit" in sql[5]
     assert "nt_rejection_events" not in " ".join(sql)
     assert session.calls[4][1]["total_delta"] == Decimal("-3820.00")
     assert session.calls[4][1]["daily_delta"] == Decimal("-3355.00")
+    assert session.calls[4][1]["old_total"] == Decimal("-7115.0")
+    assert session.calls[4][1]["old_last_trade_date"] == date(2026, 9, 28)
     assert session.calls[1][1]["classification"] == "matched_order"
     assert session.calls[2][1]["classification"] == "pre_session_test"
+
+
+def test_tuesday_audit_does_not_require_daily_column_to_change():
+    snapshot = valid_snapshot()
+    snapshot["strategy"].update(
+        total_pnl=Decimal("-6000"), daily_pnl=Decimal("100"),
+        last_trade_date=date(2026, 9, 29), current_et_date=date(2026, 9, 29),
+    )
+    plan = fix.build_plan(snapshot)
+    session = RecordingSession()
+    fix.apply_plan(session, snapshot, plan)
+    strategy_sql = session.calls[4][0].lower()
+    audit_sql, audit_params = session.calls[5]
+    assert "last_trade_date is not distinct from :old_last_trade_date" in strategy_sql
+    assert audit_params["old_daily"] == audit_params["new_daily"] == Decimal("100")
+    assert audit_params["daily_delta"] == 0
+    assert "(:daily_delta = 0 or changed_columns @> array['daily_pnl']::text[])" in audit_sql.lower()
 
 
 def test_executor_preflight_requires_inactive_unit_no_pid_and_no_process():

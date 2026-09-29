@@ -6,8 +6,10 @@ It is dry-run by default. Applying requires the live executor to be stopped, str
 CrossTrade reads to show SimRalph-4 flat with no working orders, and every stored row
 to still match the reviewed pre-correction values. The transaction links the two
 native fills without changing their classifications or raw payloads, corrects the
-single ledger row, adjusts cumulative and ET close-day P&L, and verifies the established
-live_strategies audit trigger recorded the update. It does not change current_position.
+single ledger row, adds the incident delta to the locked current cumulative P&L, and
+adjusts daily P&L only while the native close's ET-day bucket is still current and
+matches the ledger. It verifies the established live_strategies audit trigger and
+does not change current_position or last_trade_date.
 
 Run on ralph-live from engine/ with its configured environment:
     .venv/bin/python ../scripts/reconcile_issue_2026_position_21354.py
@@ -27,6 +29,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
@@ -47,9 +50,6 @@ OLD_CLOSED_AT = datetime(2026, 9, 27, 9, 1, 45, 935574)
 OLD_POSITION_PNL = Decimal("465.00")
 OLD_ENTRY_PRICE = Decimal("30901.5")
 OLD_EXIT_PRICE = Decimal("30924.75")
-OLD_TOTAL_PNL = Decimal("-7115.0")
-OLD_DAILY_PNL = Decimal("-370.0")
-OLD_LAST_TRADE_DATE = date(2026, 9, 28)
 MONDAY_ET_UTC_START = datetime(2026, 9, 28, 4, 0, 0)
 TUESDAY_ET_UTC_START = datetime(2026, 9, 29, 4, 0, 0)
 ENTRY_FILL_TIME = datetime(2026, 9, 25, 20, 30, 25, 582030, tzinfo=timezone.utc)
@@ -81,6 +81,7 @@ class Plan:
     new_total_pnl: Decimal
     old_daily_pnl: Decimal
     new_daily_pnl: Decimal
+    old_last_trade_date: date | None
 
 
 def _d(value: Any) -> Decimal:
@@ -219,14 +220,9 @@ def build_plan(snapshot: Mapping[str, Any]) -> Plan:
             or strat.get("account_name") != ACCOUNT
             or strat.get("broker_account_name") != ACCOUNT
             or int(strat.get("current_position", -1)) != 0
-            or _d(strat.get("total_pnl")) != OLD_TOTAL_PNL
-            or _d(strat.get("daily_pnl")) != OLD_DAILY_PNL
-            or strat.get("last_trade_date") != OLD_LAST_TRADE_DATE
-            or int(strat.get("monday_position_count", -1)) != 4
-            or _d(strat.get("monday_pnl")) != OLD_DAILY_PNL
             or int(strat.get("funded_mapping_count", -1)) != 0):
         raise ReconciliationBlocked(
-            "strategy/account role, state, ET-day P&L, or no-funded-mapping gate failed"
+            "strategy/account identity, flat state, or no-funded-mapping gate failed"
         )
 
     expected_entry = {
@@ -278,6 +274,24 @@ def build_plan(snapshot: Mapping[str, Any]) -> Plan:
     if calc_pnl != NEW_POSITION_PNL:
         raise ReconciliationBlocked(f"calculated P&L differs from reviewed value: {calc_pnl}")
     exit_utc = _as_utc_naive(exit_fill["nt_time"])
+    exit_et_date = exit_fill["nt_time"].astimezone(ZoneInfo("America/New_York")).date()
+    current_et_date = strat.get("current_et_date")
+    if not isinstance(current_et_date, date):
+        raise ReconciliationBlocked("current ET date is missing from strategy snapshot")
+    daily_delta = Decimal("0")
+    if current_et_date < exit_et_date:
+        raise ReconciliationBlocked("current ET date precedes the reviewed native close")
+    if current_et_date == exit_et_date:
+        # On the close date, daily_pnl is the risk bucket for that date. Prove it
+        # still matches the close-time ledger aggregate before adding this newly
+        # corrected row. Later dates intentionally preserve today's P&L unchanged.
+        if (strat.get("last_trade_date") != exit_et_date
+                or int(strat.get("monday_position_count", -1)) < 4
+                or _d(strat.get("daily_pnl")) != _d(strat.get("monday_pnl"))):
+            raise ReconciliationBlocked(
+                "same-day daily P&L does not match the ET close-day ledger aggregate"
+            )
+        daily_delta = calc_pnl
     return Plan(
         entry_fill_id=ENTRY_FILL_ID,
         exit_fill_id=EXIT_FILL_ID,
@@ -285,14 +299,15 @@ def build_plan(snapshot: Mapping[str, Any]) -> Plan:
         exit_price=_d(exit_fill["price"]),
         realized_pnl=calc_pnl,
         pnl_delta=calc_pnl - _d(pos["realized_pnl"]),
-        # Sunday's false +$465 has already been cleared by Monday's ET daily reset.
-        # Monday's daily bucket receives the full actual close P&L.
-        daily_delta=calc_pnl,
+        # Historical corrections adjust daily risk only while that ET-day bucket
+        # is still current; subsequent days retain their own realized P&L.
+        daily_delta=daily_delta,
         closed_at_utc_naive=exit_utc,
         old_total_pnl=_d(strat["total_pnl"]),
         new_total_pnl=_d(strat["total_pnl"]) + (calc_pnl - _d(pos["realized_pnl"])),
         old_daily_pnl=_d(strat["daily_pnl"]),
-        new_daily_pnl=_d(strat["daily_pnl"]) + calc_pnl,
+        new_daily_pnl=_d(strat["daily_pnl"]) + daily_delta,
+        old_last_trade_date=strat.get("last_trade_date"),
     )
 
 
@@ -345,6 +360,7 @@ def load_snapshot(session: Any) -> dict[str, Any]:
           "tuesday_start": TUESDAY_ET_UTC_START})
     if strategy is None:
         raise ReconciliationBlocked("strategy/account 841/5 missing")
+    strategy["current_et_date"] = datetime.now(ZoneInfo("America/New_York")).date()
     entry = _row(session, """
         SELECT id, execution_id, native_execution_id, order_id, account, instrument,
                side, price, quantity, nt_time, classification, matched_position_id,
@@ -429,12 +445,12 @@ def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
                daily_pnl=daily_pnl+:daily_delta, updated_at=NOW()
          WHERE id=:sid AND sim_account_id=:account_id AND role='bench'
            AND current_position=0 AND total_pnl=:old_total AND daily_pnl=:old_daily
-           AND last_trade_date=:old_last_trade_date
+           AND last_trade_date IS NOT DISTINCT FROM :old_last_trade_date
     """), {"total_delta": plan.pnl_delta, "daily_delta": plan.daily_delta,
           "sid": STRATEGY_ID,
           "account_id": SIM_ACCOUNT_ID, "old_total": plan.old_total_pnl,
           "old_daily": plan.old_daily_pnl,
-          "old_last_trade_date": OLD_LAST_TRADE_DATE})
+          "old_last_trade_date": plan.old_last_trade_date})
     if result.rowcount != 1:
         raise ReconciliationBlocked(f"strategy P&L adjustment affected {result.rowcount} rows")
 
@@ -443,14 +459,16 @@ def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
           FROM public.live_strategies_audit
          WHERE txid=txid_current() AND row_id=:sid AND operation='UPDATE'
            AND application_name=:application_name
-           AND changed_columns @> ARRAY['total_pnl','daily_pnl']::text[]
+           AND changed_columns @> ARRAY['total_pnl']::text[]
+           AND (:daily_delta = 0 OR changed_columns @> ARRAY['daily_pnl']::text[])
            AND (before_state->>'total_pnl')::numeric=:old_total
            AND (after_state->>'total_pnl')::numeric=:new_total
            AND (before_state->>'daily_pnl')::numeric=:old_daily
            AND (after_state->>'daily_pnl')::numeric=:new_daily
     """), {"sid": STRATEGY_ID, "application_name": AUDIT_APPLICATION_NAME,
           "old_total": plan.old_total_pnl, "new_total": plan.new_total_pnl,
-          "old_daily": plan.old_daily_pnl, "new_daily": plan.new_daily_pnl}).scalar_one()
+          "old_daily": plan.old_daily_pnl, "new_daily": plan.new_daily_pnl,
+          "daily_delta": plan.daily_delta}).scalar_one()
     if audit_count != 1:
         raise ReconciliationBlocked(
             f"live_strategies_audit did not record exactly one incident row: {audit_count}"
