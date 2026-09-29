@@ -1022,7 +1022,7 @@ def generate_signals_for_strategy(
 
 
 def load_live_data(db, target_date):
-    """Load enabled strategies, live positions, and orders for the target date.
+    """Load enabled or same-day operator-disabled strategies and their activity.
 
     All time filters use America/Denver (MT) civil-day windows via
     `AT TIME ZONE 'America/Denver'`. Dora postgres runs in UTC, so a naive

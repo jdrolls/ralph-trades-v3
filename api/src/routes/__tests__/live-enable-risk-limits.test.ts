@@ -13,6 +13,7 @@ test('direct enable validates effective upserted risk limits before eligibility 
     let scenario;
     let queries = [];
     let enabledUpdates = 0;
+    let disableWasEnabled = true;
     const sql = Object.assign((strings, ...values) => {
       const query = Array.isArray(strings) ? strings.join('?') : String(strings);
       queries.push({ query, values });
@@ -26,6 +27,12 @@ test('direct enable validates effective upserted risk limits before eligibility 
         return Promise.resolve([]);
       }
       if (query.includes('UPDATE winners SET live_enabled')) return Promise.resolve([]);
+      if (query.includes('SELECT winner_id, updated_at, is_enabled')) return Promise.resolve([{
+        winner_id: winnerId, updated_at: new Date().toISOString(), is_enabled: disableWasEnabled,
+        has_open_position: false, has_pending_order: false,
+      }]);
+      if (query.includes('UPDATE live_strategies SET is_enabled = FALSE')) return Promise.resolve([]);
+      if (query.includes('INSERT INTO live_strategy_operator_events')) return Promise.resolve([]);
       if (query.includes('SELECT EXISTS (')) return Promise.resolve([{ has_prop_farm_account: true }]);
       if (query.includes('FROM live_strategies ls') && query.includes('instrument_sl_floor')) {
         return Promise.resolve([{ sim_account_id: 7, winner_id: winnerId, instrument_id: 'ES.v.0', sl_ticks: 2, floor: 1 }]);
@@ -66,6 +73,7 @@ test('direct enable validates effective upserted risk limits before eligibility 
       assert.equal(result.body.code, 'existing_risk_limit_negative');
       assert.match(result.body.error, /cannot be negative/);
       assert.equal(result.enabledUpdates, 0, field + ' must not reach is_enabled=TRUE');
+      assert.equal(result.queries.some(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')), false);
       assert.equal(result.queries.some(({ query }) => query.includes('live_strategy_activation_eligibility_for_values')), false,
         field + ' must reject before the eligibility lookup');
     }
@@ -79,6 +87,7 @@ test('direct enable validates effective upserted risk limits before eligibility 
       assert.equal(result.body.code, 'existing_risk_limit_invalid');
       assert.match(result.body.error, /must be finite numeric/);
       assert.equal(result.enabledUpdates, 0, field + ' must not reach is_enabled=TRUE');
+      assert.equal(result.queries.some(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')), false);
     }
 
     const repaired = disabled(250, null);
@@ -89,12 +98,38 @@ test('direct enable validates effective upserted risk limits before eligibility 
     assert.equal(repairedResult.response.status, 200);
     assert.equal(repairedResult.body.daily_loss_limit, 250);
     assert.equal(repairedResult.enabledUpdates, 1, 'explicit positive replacement repairs the corrupt literal');
+    assert.equal(repairedResult.queries.filter(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')).length, 1,
+      'committed legacy enable must close a durable disable window');
 
     for (const effective of [disabled(0, 0), disabled(null, null), disabled(25, 50)]) {
       const literalResult = await request({ sim_account_id: 7 }, { existing: effective, effective });
       assert.equal(literalResult.response.status, 200, 'zero, null, and positive effective literals remain valid');
       assert.equal(literalResult.enabledUpdates, 1);
+      assert.equal(literalResult.queries.filter(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')).length, 1);
     }
+
+    queries = [];
+    const disable = await router.request('/api/live/strategies/9/disable', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-internal-secret', 'content-type': 'application/json' },
+      body: JSON.stringify({ reason: 'explicit legacy disable' }),
+    });
+    assert.equal(disable.status, 200);
+    const disableEvents = queries.filter(({ query }) => query.includes('INSERT INTO live_strategy_operator_events'));
+    assert.equal(disableEvents.length, 1, 'enabled-to-disabled transition must write an event');
+    assert.ok(disableEvents[0].values.includes('legacy_api_bearer'), 'bearer provenance must remain explicit');
+    assert.ok(disableEvents[0].values.includes('explicit legacy disable'));
+
+    disableWasEnabled = false;
+    queries = [];
+    const repeatDisable = await router.request('/api/live/strategies/9/disable', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-internal-secret', 'content-type': 'application/json' },
+      body: JSON.stringify({ reason: 'repeat disable' }),
+    });
+    assert.equal(repeatDisable.status, 200);
+    assert.equal(queries.some(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')), false,
+      'a row already disabled must not invent a new stop window');
   `], {
     cwd: resolve(import.meta.dir, '../../..'),
     env: { ...process.env, NODE_ENV: 'test', RALPH_API_INTERNAL_SECRET: 'test-internal-secret' },

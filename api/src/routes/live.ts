@@ -1122,6 +1122,16 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
       await q`UPDATE winners SET live_enabled = EXISTS (
         SELECT 1 FROM live_strategies WHERE winner_id = ${winnerId} AND is_enabled = TRUE
       ) WHERE id = ${winnerId}`;
+      // The audit's durable stop windows must close when this retained legacy
+      // endpoint re-enables an assignment. Record the committed transition in
+      // the same transaction; a bearer-only caller has explicit API provenance
+      // rather than a fabricated human identity.
+      const trustedActor = getTrustedOperator(c);
+      await q`INSERT INTO live_strategy_operator_events
+        (live_strategy_id, action, actor, reason, payload)
+        VALUES (${rows[0].id}, 'activate_normal', ${trustedActor?.subject ?? 'legacy_api_bearer'},
+                'Legacy strategy enable endpoint',
+                ${q.json({ source: 'legacy_strategy_enable', identity_source: trustedActor ? 'cloudflare_access' : 'api_bearer' })})`;
       return rows;
     });
     // Diagnostics deliberately run only after the durable activation commits.
@@ -1156,7 +1166,7 @@ router.post('/api/live/strategies/:id/disable', async (c) => {
   try {
   const result = await sql.begin(async (tx) => {
     const q = tx as unknown as typeof sql;
-    const ls = await q`SELECT winner_id, updated_at,
+    const ls = await q`SELECT winner_id, updated_at, is_enabled,
         EXISTS (SELECT 1 FROM live_positions p WHERE p.live_strategy_id = live_strategies.id AND p.closed_at IS NULL) AS has_open_position,
         EXISTS (SELECT 1 FROM live_orders o WHERE o.live_strategy_id = live_strategies.id
                 AND o.status IN ('Sent','Pending','PartiallyFilled','Unknown','Uncertain')) AS has_pending_order
@@ -1172,6 +1182,14 @@ router.post('/api/live/strategies/:id/disable', async (c) => {
     await q`UPDATE winners SET live_enabled = EXISTS (
       SELECT 1 FROM live_strategies WHERE winner_id = ${ls[0].winner_id} AND is_enabled = TRUE
     ) WHERE id = ${ls[0].winner_id}`;
+    if (ls[0].is_enabled === true) {
+      const trustedActor = getTrustedOperator(c);
+      await q`INSERT INTO live_strategy_operator_events
+        (live_strategy_id, action, actor, reason, payload)
+        VALUES (${id}, 'disable', ${trustedActor?.subject ?? 'legacy_api_bearer'},
+                ${parsedBody.value.reason ?? 'Legacy strategy disable endpoint'},
+                ${q.json({ source: 'legacy_strategy_disable', identity_source: trustedActor ? 'cloudflare_access' : 'api_bearer' })})`;
+    }
     return ls[0];
   });
   return c.json({ ok: true, found: result !== null });
