@@ -694,13 +694,43 @@ async def test_bench_deadline_miss_delivers_safety_alert(monkeypatch) -> None:
     executor._send_telegram = AsyncMock(return_value=True)
     strategy = SimpleNamespace(id=841, broker_account_name="SimRalph-4", role="bench")
     recorded: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    monkeypatch.setattr(_alert_dedup, "should_fire", AsyncMock(return_value=True))
+    monkeypatch.setattr(_alert_dedup, "has_fired_once", AsyncMock(return_value=False))
+    monkeypatch.setattr(_alert_dedup, "record_fired_once", AsyncMock())
     monkeypatch.setattr(ex_mod, "record_fire", lambda *args, **kwargs: recorded.append((args, kwargs)))
 
     await executor._notify_flatten_deadline_missed(strategy, "NQ.v.0", "verified position remained open")
 
     executor._send_telegram.assert_awaited_once()
     assert recorded and recorded[0][1]["delivered"] is True
+
+
+@pytest.mark.asyncio
+async def test_deadline_monitor_retries_after_failed_page_before_marking_missed(monkeypatch) -> None:
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = SimpleNamespace(
+        id=841, broker_account_name="SimRalph-4", current_position=1,
+        live_instrument_id="NQ.v.0", instrument_id="NQ.v.0",
+    )
+    close = datetime(2026, 9, 28, 20, 0, tzinfo=timezone.utc)
+    executor.running = True
+    executor.strategies = [strategy]
+    executor._snapshot_session_flatten_candidates = lambda: set()
+    executor._session_flatten_missed_close = lambda _strategy: close
+    executor._session_flatten_missed_dates = {}
+    executor._notify_flatten_deadline_missed = AsyncMock(side_effect=[False, True])
+    passes = 0
+
+    async def stop_after_retry(_seconds: float) -> None:
+        nonlocal passes
+        passes += 1
+        if passes == 2:
+            executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_retry)
+    await executor._session_flatten_deadline_monitor()
+
+    assert executor._notify_flatten_deadline_missed.await_count == 2
+    assert executor._session_flatten_missed_dates[strategy.id] == close
 
 
 @pytest.mark.asyncio

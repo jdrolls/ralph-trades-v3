@@ -10513,6 +10513,12 @@ class StrategyExecutor:
                 strategy.id, strategy.broker_account_name,
             )
             return True
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if source == "session_close":
+            return await self._notify_session_cross_close_safety_page(
+                strategy, ct_instrument, source, acct, base,
+            )
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -10524,8 +10530,6 @@ class StrategyExecutor:
             )
             return False
         from src.live._alert_dedup import acknowledge, should_fire
-        acct = (strategy.broker_account_name or "").strip().lower()
-        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
         if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
             record_fire(
                 "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
@@ -10571,6 +10575,121 @@ class StrategyExecutor:
             # release it on a failed delivery so the in-memory retry can reach
             # Telegram instead of being suppressed for six hours.
             await acknowledge("flatten_cross_close_blocked", f"{acct}:{base}")
+        return delivered
+
+    def _claim_session_safety_page_attempt(self, key: str, *, cooldown_seconds: float = 30.0) -> bool:
+        """Bound retries after failed safety-page delivery without preclaiming success."""
+        now = _time_mod.monotonic()
+        active = getattr(self, "_session_safety_page_attempts_active", None)
+        if active is None:
+            active = set()
+            self._session_safety_page_attempts_active = active
+        retry_after = getattr(self, "_session_safety_page_retry_after", None)
+        if retry_after is None:
+            retry_after = {}
+            self._session_safety_page_retry_after = retry_after
+        if key in active or now < retry_after.get(key, 0.0):
+            return False
+        active.add(key)
+        retry_after[key] = now + cooldown_seconds
+        return True
+
+    def _finish_session_safety_page_attempt(self, key: str, *, delivered: bool) -> None:
+        getattr(self, "_session_safety_page_attempts_active", set()).discard(key)
+        if delivered:
+            getattr(self, "_session_safety_page_retry_after", {}).pop(key, None)
+
+    async def _notify_session_cross_close_safety_page(
+        self, strategy: "LiveStrategy", ct_instrument: str, source: str,
+        account: str, base: str,
+    ) -> bool:
+        """Page session-close cross-close refusal; dedup only confirmed delivery."""
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+
+        session_day = datetime.now(timezone.utc).date().isoformat()
+        alert_type = "session_flatten_cross_close_safety"
+        subject = f"{account}:{base}:{session_day}"
+        attempt_key = f"{alert_type}:{subject}"
+        if not self._claim_session_safety_page_attempt(attempt_key):
+            return False
+        try:
+            if await has_fired_once(alert_type, subject):
+                try:
+                    record_fire(
+                        alert_type, subject, severity=SEVERITY_CRITICAL,
+                        delivery_action=ACTION_DROP, delivered=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 — preserve the dedup result
+                    log.critical(
+                        "session_cross_close_safety_audit_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(exc).__name__,
+                    )
+                self._finish_session_safety_page_attempt(attempt_key, delivered=True)
+                return True
+        except Exception as exc:  # noqa: BLE001 — dedup outage must not suppress the page
+            log.critical(
+                "session_cross_close_safety_dedup_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        delivered = False
+        msg = (
+            "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
+            f"A <b>{html.escape(str(source))}</b> safety flatten for strategy "
+            f"{html.escape(str(strategy.id))} on "
+            f"<b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))} was REFUSED: "
+            "≥2 loaded seats share this broker account + instrument, so an account-wide "
+            "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
+            "The position was left as-is and the order kept pending (post-session). "
+            "Diversification doctrine forbids two seats on one PA account+instrument — "
+            "resolve the shared-account config, then flatten manually if needed."
+        )
+        try:
+            from src.config import get_settings
+            settings = get_settings()
+            token = settings.telegram_bot_token
+            chat_id = settings.telegram_chat_id
+            if not token or not chat_id:
+                log.critical(
+                    "session_cross_close_safety_missing_credentials: strategy_id=%d",
+                    strategy.id,
+                )
+            else:
+                import httpx
+                async with httpx.AsyncClient(timeout=10) as client:
+                    response = await client.post(
+                        f"https://api.telegram.org/bot{token}/sendMessage",
+                        json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                    )
+                    status_code = getattr(response, "status_code", None)
+                    if isinstance(status_code, int) and status_code >= 400:
+                        raise RuntimeError(f"Telegram returned HTTP {status_code}")
+                delivered = True
+        except Exception as exc:  # noqa: BLE001 — failed page remains retryable
+            log.error(
+                "session_cross_close_safety_delivery_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        try:
+            record_fire(
+                alert_type, subject, severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — audit outage cannot undo delivery attempt
+            log.critical(
+                "session_cross_close_safety_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:  # noqa: BLE001 — delivery confirmed; tolerate dedup outage
+                log.critical(
+                    "session_cross_close_safety_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+        self._finish_session_safety_page_attempt(attempt_key, delivered=delivered)
         return delivered
 
     async def _notify_post_session_flatten_stuck(
@@ -11306,13 +11425,17 @@ class StrategyExecutor:
 
     async def _notify_flatten_deadline_missed(
         self, strategy: LiveStrategy, instrument: str, reason: str,
-    ) -> None:
+    ) -> bool:
         """Page a missed session deadline without risking a closed-market order.
 
         ``record_fire`` is unconditional so the audit trail survives missing
         Telegram credentials or a forward-test suppression decision.
         """
-        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed"
+        # A daily subject scopes permanent success-only dedup to one unresolved
+        # session event. Old should_fire reservations use another alert type and
+        # cannot suppress this page after an unsuccessful POST.
+        page_day = datetime.now(timezone.utc).date().isoformat()
+        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed:{page_day}"
         msg = (
             "🚨 <b>Ralph session flatten deadline missed</b>\n\n"
             f"Strategy {html.escape(str(getattr(strategy, 'id', 'unknown')))} / "
@@ -11322,19 +11445,61 @@ class StrategyExecutor:
         )
         # This is a safety-page exception to forward-test/bench alert suppression:
         # a bench deadline miss is evidence that the mechanism protecting funded
-        # seats is degraded too. Dedup keeps it to one operator page per hour.
+        # seats is degraded too. Dedup is stored only after confirmed delivery.
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+        alert_type = "session_flatten_deadline_safety"
+        attempt_key = f"{alert_type}:{subject}"
+        if not self._claim_session_safety_page_attempt(attempt_key):
+            return False
+        try:
+            if await has_fired_once(alert_type, subject):
+                try:
+                    record_fire(
+                        alert_type, subject, severity=SEVERITY_CRITICAL,
+                        delivery_action=ACTION_DROP, delivered=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 — preserve the dedup result
+                    log.critical(
+                        "session_flatten_deadline_audit_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(exc).__name__,
+                    )
+                self._finish_session_safety_page_attempt(attempt_key, delivered=True)
+                return True
+        except Exception as exc:  # noqa: BLE001 — dedup outage must not suppress safety page
+            log.critical(
+                "session_flatten_deadline_dedup_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
         delivered = False
         try:
-            from src.live._alert_dedup import should_fire
-            if await should_fire("session_flatten_deadline_missed", subject, window_minutes=60):
-                delivered = await self._send_telegram(msg)
+            delivered = await self._send_telegram(msg)
         except Exception as exc:  # noqa: BLE001 — alerting must not mask protection
-            log.warning("session_flatten_deadline_alert_failed: strategy_id=%s error=%s", strategy.id, exc)
-        record_fire(
-            "session_flatten_deadline_missed", subject,
-            severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
-            delivered=delivered, message=msg,
-        )
+            log.critical(
+                "session_flatten_deadline_alert_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        try:
+            record_fire(
+                alert_type, subject,
+                severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — audit failure cannot mask safety state
+            log.critical(
+                "session_flatten_deadline_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:  # noqa: BLE001 — confirmed delivery; duplicate safer than suppression
+                log.critical(
+                    "session_flatten_deadline_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+        self._finish_session_safety_page_attempt(attempt_key, delivered=delivered)
+        return delivered
 
     async def _notify_flatten_failure(
         self, strategy: LiveStrategy, instrument: str, *, force_safety_page: bool = False,
@@ -12188,20 +12353,17 @@ class StrategyExecutor:
                     "session_flatten_exit_send_cutoff: strategy_id=%d account=%s instrument=%s now=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
                 )
-                # The monitor's post-close pass must not page this same missed
-                # deadline again. Record the page ownership before awaiting its
-                # delivery so one cutoff-suppressed seat emits one alert only.
-                missed_dates = getattr(self, "_session_flatten_missed_dates", None)
-                if missed_dates is None:
-                    missed_dates = {}
-                    self._session_flatten_missed_dates = missed_dates
                 scheduled_close = self._session_flatten_scheduled_close(strategy, now)
-                if scheduled_close is not None:
-                    missed_dates[strategy.id] = scheduled_close.astimezone(timezone.utc)
-                await self._notify_flatten_deadline_missed(
+                delivered = await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
                     "within conservative exit-send cutoff before a known product close; closeposition suppressed",
                 )
+                if delivered and scheduled_close is not None:
+                    missed_dates = getattr(self, "_session_flatten_missed_dates", None)
+                    if missed_dates is None:
+                        missed_dates = {}
+                        self._session_flatten_missed_dates = missed_dates
+                    missed_dates[strategy.id] = scheduled_close.astimezone(timezone.utc)
                 return
             if self.broker == "crosstrade":
                 if self._flatten_cross_close_risk(strategy.broker_account_name, ct_instrument):
@@ -12395,15 +12557,16 @@ class StrategyExecutor:
                             alerted_dates = {}
                             self._session_flatten_calendar_alerted_dates = alerted_dates
                         if alerted_dates.get(strategy.id) != failure_date:
-                            alerted_dates[strategy.id] = failure_date
-                            log.critical(
-                                "session_flatten_calendar_unavailable: strategy_id=%d account=%s instrument=%s date=%s",
-                                strategy.id, strategy.broker_account_name, instrument, failure_date,
-                            )
-                            await self._notify_flatten_deadline_missed(
+                            delivered = await self._notify_flatten_deadline_missed(
                                 strategy, instrument,
                                 "product calendar unavailable; session close cannot be verified and position remains open",
                             )
+                            if delivered:
+                                alerted_dates[strategy.id] = failure_date
+                                log.critical(
+                                    "session_flatten_calendar_unavailable: strategy_id=%d account=%s instrument=%s date=%s",
+                                    strategy.id, strategy.broker_account_name, instrument, failure_date,
+                                )
 
                     if missed_close is None:
                         continue
@@ -12418,14 +12581,15 @@ class StrategyExecutor:
                     close_key = missed_close.astimezone(timezone.utc)
                     if missed_dates.get(strategy.id) == close_key:
                         continue
-                    missed_dates[strategy.id] = close_key
-                    log.critical(
-                        "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
-                        strategy.id, strategy.broker_account_name, instrument,
-                    )
-                    await self._notify_flatten_deadline_missed(
+                    delivered = await self._notify_flatten_deadline_missed(
                         strategy, instrument, "position remained open after the configured session close",
                     )
+                    if delivered:
+                        missed_dates[strategy.id] = close_key
+                        log.critical(
+                            "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, instrument,
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — one malformed seat cannot kill the timer

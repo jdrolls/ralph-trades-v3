@@ -380,7 +380,8 @@ def test_notify_session_flatten_failure_pages_simralph_safety_case(
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
          patch("httpx.AsyncClient", return_value=fake_client), \
          patch("src.live._alert_dedup.has_fired_once", new=AsyncMock(return_value=False)), \
-         patch("src.live._alert_dedup.record_fired_once", new=AsyncMock()):
+         patch("src.live._alert_dedup.record_fired_once", new=AsyncMock()), \
+         patch("src.live.executor.record_fire", MagicMock()):
         asyncio.run(executor._notify_flatten_failure(
             strat, "MES", force_safety_page=True,
         ))
@@ -547,8 +548,8 @@ async def test_other_session_safety_pages_escape_html_fields(
     fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
     monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
     monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
-    monkeypatch.setattr("src.live._alert_dedup.should_fire", AsyncMock(return_value=True))
-    monkeypatch.setattr("src.live._alert_dedup.acknowledge", AsyncMock())
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
     monkeypatch.setattr("src.live.executor.record_fire", MagicMock())
 
     assert await executor._notify_flatten_cross_close_blocked(
@@ -637,7 +638,9 @@ def test_notify_session_cross_close_blocked_pages_simralph_safety_case(
 
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
          patch("httpx.AsyncClient", return_value=fake_client), \
-         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+         patch("src.live._alert_dedup.has_fired_once", new=AsyncMock(return_value=False)), \
+         patch("src.live._alert_dedup.record_fired_once", new=AsyncMock()), \
+         patch("src.live.executor.record_fire", MagicMock()):
         delivered = asyncio.run(executor._notify_flatten_cross_close_blocked(
             strat, ct_instrument="MES.v.0", source="session_close",
         ))
@@ -679,25 +682,72 @@ async def test_notify_flatten_cross_close_blocked_releases_dedup_after_http_fail
 ) -> None:
     """A Telegram HTTP error leaves the next session monitor eligible to retry."""
     strat = _full_strat("SimCT-Bulenox-2")
-    mock_should_fire = AsyncMock(return_value=True)
-    mock_acknowledge = AsyncMock()
-    fake_post = AsyncMock(return_value=SimpleNamespace(status_code=503))
+    mock_has_fired_once = AsyncMock(return_value=False)
+    mock_record_fired_once = AsyncMock()
+    record_fire = MagicMock()
+    fake_post = AsyncMock(side_effect=[
+        SimpleNamespace(status_code=503), SimpleNamespace(status_code=200),
+    ])
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None
 
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
          patch("httpx.AsyncClient", return_value=fake_client), \
-         patch("src.live._alert_dedup.should_fire", new=mock_should_fire), \
-         patch("src.live._alert_dedup.acknowledge", new=mock_acknowledge):
+         patch("src.live._alert_dedup.has_fired_once", new=mock_has_fired_once), \
+         patch("src.live._alert_dedup.record_fired_once", new=mock_record_fired_once), \
+         patch("src.live.executor.record_fire", record_fire):
         delivered = await executor._notify_flatten_cross_close_blocked(
             strat, ct_instrument="MES.v.0", source="session_close",
         )
 
     assert delivered is False
-    mock_acknowledge.assert_awaited_once_with(
-        "flatten_cross_close_blocked", "simct-bulenox-2:mes",
-    )
+    mock_record_fired_once.assert_not_awaited()
+    # A later monitor retry can send because failure did not create a success row.
+    key = next(iter(executor._session_safety_page_retry_after))
+    executor._session_safety_page_retry_after[key] = 0
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.has_fired_once", new=mock_has_fired_once), \
+         patch("src.live._alert_dedup.record_fired_once", new=mock_record_fired_once), \
+         patch("src.live.executor.record_fire", record_fire):
+        assert await executor._notify_flatten_cross_close_blocked(
+            strat, ct_instrument="MES.v.0", source="session_close",
+        ) is True
+    assert fake_post.await_count == 2  # session source takes dedicated success-only branch
+    assert fake_client.__aenter__.return_value.post.await_count == 2
+    mock_record_fired_once.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_deadline_page_failure_remains_retryable_and_dedup_is_post_success(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.live import _alert_dedup
+
+    strat = _full_strat("SimRalph-4")
+    has_fired_once = AsyncMock(return_value=False)
+    record_fired_once = AsyncMock()
+    record_fire = MagicMock()
+    sends = AsyncMock(side_effect=[False, True])
+    executor._send_telegram = sends
+    monkeypatch.setattr(_alert_dedup, "has_fired_once", has_fired_once)
+    monkeypatch.setattr(_alert_dedup, "record_fired_once", record_fired_once)
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+
+    assert await executor._notify_flatten_deadline_missed(
+        strat, "MES", "position remained open",
+    ) is False
+    assert record_fired_once.await_count == 0
+    assert record_fire.call_args.kwargs["delivered"] is False
+    key = next(iter(executor._session_safety_page_retry_after))
+    executor._session_safety_page_retry_after[key] = 0
+    assert await executor._notify_flatten_deadline_missed(
+        strat, "MES", "position remained open",
+    ) is True
+    assert sends.await_count == 2
+    record_fired_once.assert_awaited_once()
+    assert record_fire.call_args.kwargs["delivered"] is True
 
 
 def test_notify_post_session_flatten_stuck_suppressed_on_simralph(
