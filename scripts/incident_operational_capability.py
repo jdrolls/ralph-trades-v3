@@ -322,6 +322,17 @@ class DurableIntentStore(Protocol):
         """Append a receipt only for the exact durable execution claim."""
 
 
+class CopierObservationStore(Protocol):
+    """Durable observer binding required before a copier writer can run."""
+
+    def claim(self, binding: Any, execution_claim_id: uuid.UUID, owner_id: str) -> None:
+        """Atomically claim the exact observation for the exact capability claim."""
+
+    def revalidate(self, durable_intent_id: uuid.UUID, execution_claim_id: uuid.UUID,
+                   owner_id: str, observation_id: str) -> None:
+        """Recheck the kill switch and exact claim immediately before dispatch."""
+
+
 class RiskGate(Protocol):
     """Trusted live-state verifier for risk, position, and kill-switch evidence."""
 
@@ -417,6 +428,8 @@ def execute_typed_capability(
     risk_gate: RiskGate | None = None,
     executor: TypedOperationalExecutor | None = None,
     now: datetime | None = None,
+    copier_observation_store: CopierObservationStore | None = None,
+    copier_observation: Any | None = None,
 ) -> ExecutionReceipt:
     """Validate one action and return a typed receipt.
 
@@ -453,7 +466,12 @@ def execute_typed_capability(
     # not consume an intent. A reviewed adapter must be installed first.
     if executor is None or isinstance(executor, UnavailableOperationalExecutor):
         return _receipt(request, CapabilityResult.UNAVAILABLE)
-
+    # A durable observation proves what was seen; it cannot hold a database
+    # fence across a NinjaTrader side effect.  Until a reviewed synchronous
+    # adapter supplies that transaction-to-side-effect contract, copier repair
+    # remains unavailable even when a caller supplies an arbitrary executor.
+    if request.operation is CapabilityOperation.COPIER_REPAIR:
+        return _receipt(request, CapabilityResult.UNAVAILABLE)
     # Re-read trusted risk and durable predecessor evidence immediately before
     # consuming the one-shot intent. The store's guarded routine repeats the
     # durable check atomically; this second read closes the local stale window.
@@ -920,6 +938,28 @@ def _grant_valid(grant: CapabilityGrant, secret: bytes | None, now: datetime) ->
 def _fresh_observation(observed_at: Any, now: datetime) -> bool:
     timestamp = _utc(observed_at)
     return timestamp is not None and timestamp <= now and now - timestamp <= timedelta(seconds=60)
+
+
+def _copier_observation_matches_request(observation: Any, request: CapabilityRequest,
+                                        now: datetime | None) -> bool:
+    """Bind the durable observer record to this request immediately before dispatch."""
+    if now is None or observation is None:
+        return False
+    try:
+        observed_at = _utc(observation.observed_at)
+        durable_intent_id = observation.durable_intent_id
+        copier_id = observation.copier_id
+    except AttributeError:
+        return False
+    return (
+        observed_at is not None
+        and observed_at <= now
+        and now - observed_at <= timedelta(seconds=10)
+        and type(durable_intent_id) is str
+        and durable_intent_id == str(request.durable_intent.intent_id)
+        and type(copier_id) is str
+        and copier_id == request.scope.copier_id
+    )
 
 
 def _risk_evidence_matches(request: CapabilityRequest, risk: RiskAttestation, now: datetime) -> bool:

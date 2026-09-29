@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import sys
 
 import pytest
@@ -26,9 +27,12 @@ from copier_repair_preconditions import (
     ObserverKeyBinding,
     bind_copier_repair_precondition,
     desired_topology_digest,
+    exclusion_attestation_digest,
+    plan_digest,
     observed_topology_digest,
     sign_observer_receipt,
     validate_copier_repair_precondition,
+    _observer_payload,
 )
 
 NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
@@ -67,11 +71,25 @@ def verifier() -> HmacObserverReceiptVerifier:
     ),))
 
 
+@pytest.mark.parametrize("observed_at,expected", [
+    (datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc), "2026-09-08T12:00:00.000000+00:00"),
+    (datetime(2026, 9, 8, 12, 0, 0, 123456, tzinfo=timezone.utc), "2026-09-08T12:00:00.123456+00:00"),
+])
+def test_observer_payload_timestamp_matches_postgres_canonical_microseconds(observed_at, expected):
+    item = replace(observation(), observed_at=observed_at)
+    payload = _observer_payload("sim-topology-a", "intent-1617-1", item)
+    assert json.loads(payload)["observed_at"] == expected
+
+
 def observation(intent: str = "intent-1617-1", replay: str = "replay-1") -> CopierObservationProvenance:
+    desired, plan = desired_and_plan()
     unsigned = CopierObservationProvenance(
-        "nt_addon_receipt", "obs-1", NOW - timedelta(seconds=5), observed_topology_digest(tabs()),
+        "windows_uia", "obs-1", NOW - timedelta(seconds=5), observed_topology_digest(tabs()),
         key_id="observer-key-1", observer_id="observer-1", host="nt-windows",
         session_id="session-1", replay_key=replay, claim_id="claim-1",
+        desired_topology_digest=desired_topology_digest(desired),
+        exclusion_attestation_digest=exclusion_attestation_digest(evidence()),
+        repair_plan_digest=plan_digest(plan),
     )
     return replace(unsigned, signature=sign_observer_receipt("sim-topology-a", intent, unsigned, SECRET))
 
@@ -209,12 +227,15 @@ def test_legitimate_excluded_disarm_plan_binds_without_fabricated_route_metadata
     observed_tabs = tabs()
     plan = plan_copier_state(desired, observed_tabs)
     observed = observed_topology_digest(observed_tabs)
+    unsigned = replace(observation(), observed_at=NOW,
+                       desired_topology_digest=desired_topology_digest(desired),
+                       exclusion_attestation_digest=exclusion_attestation_digest(evidence((exclusion,))),
+                       repair_plan_digest=plan_digest(plan))
     binding = bind_copier_repair_precondition(
         copier_id="sim-topology-a", durable_intent_id="intent-1617-1", desired=desired,
         exclusions=evidence((exclusion,)), plan=plan, tabs=observed_tabs,
-        observation=replace(observation(), observed_at=NOW,
-                            signature=sign_observer_receipt("sim-topology-a", "intent-1617-1",
-                                                            replace(observation(), observed_at=NOW), SECRET)),
+            observation=replace(unsigned, signature=sign_observer_receipt(
+                "sim-topology-a", "intent-1617-1", unsigned, SECRET)),
         observer_verifier=verifier(), evidence_id="evidence-disarm", now=NOW,
     )
     assert binding.repair_plan_digest
