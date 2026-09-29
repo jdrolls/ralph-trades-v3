@@ -174,6 +174,16 @@ def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Op
     try:
         if not is_trading_day(et.date()):
             return False
+        if wd < 4 and wall >= time(18, 0):
+            # The evening session belongs to the next trade date. A full
+            # closure tomorrow means there is no proved post-halt reopen;
+            # sending closeposition could cancel a working protective OCO.
+            next_date = et.date() + timedelta(days=1)
+            if not is_trading_day(next_date):
+                return False
+            # A generic trading-day result is insufficient for a mapped
+            # product whose schedule is unavailable or empty.
+            get_early_close(next_date, root, fail_closed=True)
         # A mapped-product calendar outage cannot be interpreted as a normal
         # 17:00 session: the product may already have halted early, and a
         # closeposition can cancel its protective OCO before the market rejects it.

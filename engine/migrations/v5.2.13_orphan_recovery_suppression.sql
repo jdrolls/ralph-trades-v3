@@ -14,6 +14,9 @@ ALTER TABLE live_strategies
 -- Existing quarantines may have originated from an ambiguous one-shot close
 -- before the suppression bit existed. Fail closed for those seats until an
 -- operator verifies and clears them with clear_orphan.py.
+-- The table has no reliable per-row broker selector. Only the CrossTrade
+-- executor starts orphan recovery; on Tradovate this bit does not stop a
+-- recovery task, while the existing quarantine already blocks new entries.
 UPDATE live_strategies
 SET orphan_recovery_suppressed = TRUE
 WHERE orphan_quarantined_at IS NOT NULL;

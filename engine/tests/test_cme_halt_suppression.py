@@ -179,6 +179,18 @@ def test_grain_evening_reopen_respects_next_day_full_closure():
     assert cme_exit_send_safe("ZS MAY28", thursday_before_good_friday) is False
 
 
+def test_index_evening_reopen_requires_next_trading_date():
+    """A Thursday Globex reopen before Good Friday cannot safely send a close."""
+    holiday_eve = _et(2026, 4, 2, 18, 1)
+    assert cme_exit_market_open(holiday_eve, "NQ JUN26") is False
+    assert instrument_market_open("NQ JUN26", holiday_eve) is False
+    assert cme_exit_send_safe("NQ JUN26", holiday_eve) is False
+
+    ordinary_eve = _et(2026, 9, 24, 18, 1)
+    assert cme_exit_market_open(ordinary_eve, "NQ DEC26") is True
+    assert cme_exit_send_safe("NQ DEC26", ordinary_eve) is True
+
+
 def test_grain_early_close_calendar_maps_cbot_products_and_sunday_reopen():
     """The real product calendar supplies grain holiday closes and Sunday has no date row."""
     from src.utils.trading_calendar import get_early_close
