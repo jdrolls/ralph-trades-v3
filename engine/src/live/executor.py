@@ -7332,6 +7332,7 @@ class StrategyExecutor:
         loop (~60s) to catch it as an orphan.
         """
         ok = False
+        pre_send_refused = False
         # Guard concurrent reconcile/session-sweep flattens on the same strategy
         # (matches _flatten_with_verify call sites at lines 4160, 8269, 8359).
         self._flatten_pending.add(strategy.id)
@@ -7359,31 +7360,38 @@ class StrategyExecutor:
                 if self.broker == "crosstrade" and getattr(
                     strategy, "_last_flatten_refused_before_send", False,
                 ):
+                    pre_send_refused = True
                     log.critical(
                         "sl_reject_flatten_refused_before_send: strategy_id=%d instrument=%s; retryable, no orphan quarantine",
                         strategy.id, instrument,
                     )
-                    await self._report_failed_flatten(
-                        strategy, instrument, suppress_recovery=True,
+                    try:
+                        await self._report_failed_flatten(
+                            strategy, instrument, suppress_recovery=True,
+                        )
+                    except Exception as report_exc:  # noqa: BLE001
+                        log.critical(
+                            "sl_reject_pre_send_report_failed: strategy_id=%d instrument=%s error_type=%s",
+                            strategy.id, instrument, type(report_exc).__name__,
+                        )
+                else:
+                    log.error(
+                        "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
+                        " — paging naked-bracket remediation (fail-safe)",
+                        strategy.id, instrument,
                     )
-                    return
-                log.error(
-                    "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
-                    " — paging naked-bracket remediation (fail-safe)",
-                    strategy.id, instrument,
-                )
-                if self.broker == "crosstrade":
-                    self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
-                # #1854 review round-3 MED: this method is now the PRIMARY
-                # handler for post-Sent NT stop rejections (the async watcher
-                # funnels here) — a failed flatten is a naked seat Ralph may
-                # believe is protected. Page + re-attempt via the #575 path
-                # instead of logs-and-hopes for the ~60s reconcile.
-                self._handle_naked_bracket(
-                    strategy, instrument,
-                    reason="sl_reject_flatten failed — protective stop was rejected and the emergency flatten could not verify flat (#1854)",
-                    confirmed_naked=True,
-                )
+                    if self.broker == "crosstrade":
+                        self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
+                    # #1854 review round-3 MED: this method is now the PRIMARY
+                    # handler for post-Sent NT stop rejections (the async watcher
+                    # funnels here) — a failed flatten is a naked seat Ralph may
+                    # believe is protected. Page + re-attempt via the #575 path
+                    # instead of logs-and-hopes for the ~60s reconcile.
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason="sl_reject_flatten failed — protective stop was rejected and the emergency flatten could not verify flat (#1854)",
+                        confirmed_naked=True,
+                    )
         except Exception as e:
             log.error(
                 "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s "
@@ -7411,7 +7419,10 @@ class StrategyExecutor:
         # Telegram notify is outside the flatten try/except so a notify failure
         # cannot mask the flatten outcome in the journal.
         try:
-            await self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
+            await self._notify_sl_reject_flatten(
+                strategy, instrument, error_msg, ok,
+                pre_send_refused=pre_send_refused,
+            )
         except Exception as e:
             log.warning(
                 "sl_reject_flatten_notify_failed: strategy_id=%d instrument=%s error=%s",
@@ -7424,9 +7435,11 @@ class StrategyExecutor:
         instrument: str,
         error_msg: str,
         flatten_ok: bool,
+        *,
+        pre_send_refused: bool = False,
     ) -> None:
         """Issue #658: Telegram alert for stop-through-market SL rejection + emergency flatten."""
-        if not _should_alert_for_strategy(strategy):
+        if not pre_send_refused and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=sl_reject_flatten strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -7445,7 +7458,11 @@ class StrategyExecutor:
             )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
-        status_label = "SENT (verify in NT)" if flatten_ok else "FAILED — manual flatten required"
+        status_label = (
+            "SENT (verify in NT)" if flatten_ok else
+            "NOT SENT — protective stop absent; manual flatten required NOW"
+            if pre_send_refused else "FAILED — manual flatten required"
+        )
         msg = (
             "\U0001f6a8 <b>Ralph SL Rejected → Emergency Flatten</b>\n\n"
             f"Strategy: {strategy_name} (id={strategy.id})\n"
@@ -7453,20 +7470,31 @@ class StrategyExecutor:
             f"Account: {strategy.broker_account_name}\n"
             f"NT error: {error_msg}\n"
             f"Emergency flatten: <b>{status_label}</b>\n\n"
-            "Entry filled but SL leg rejected (stop-through-market). "
-            "Verify position is flat in NinjaTrader."
+            + (
+                "No closeposition was sent by this attempt. "
+                "The entry filled and the SL leg was rejected; the protective stop is absent. "
+                "Verify broker and ledger state, then flatten manually when safe."
+                if pre_send_refused else
+                "Entry filled but SL leg rejected (stop-through-market). "
+                "Verify position is flat in NinjaTrader."
+            )
         )
         delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
+                response = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+                response.raise_for_status()
+                delivered = response.json().get("ok") is True
         except Exception as e:
-            log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
+            log.warning("telegram_sl_reject_flatten_alert_failed: error_type=%s", type(e).__name__)
         record_fire(
-            "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _sl_overlap_flatten_after_fill(
@@ -7621,26 +7649,49 @@ class StrategyExecutor:
                             "sl_overlap_flatten_refused_before_send: strategy_id=%d instrument=%s; retryable, no orphan quarantine",
                             strategy.id, instrument,
                         )
-                        await self._report_failed_flatten(
-                            strategy, instrument, suppress_recovery=True,
+                        try:
+                            await self._report_failed_flatten(
+                                strategy, instrument, suppress_recovery=True,
+                            )
+                        except Exception as report_exc:  # noqa: BLE001
+                            log.critical(
+                                "sl_overlap_pre_send_report_failed: strategy_id=%d instrument=%s error_type=%s",
+                                strategy.id, instrument, type(report_exc).__name__,
+                            )
+                        # Do not pass this proven no-send outcome to the generic
+                        # naked auto-remediation path: that path can issue a
+                        # second closeposition during the same unsafe window.
+                        try:
+                            await self._notify_naked_bracket(
+                                strategy,
+                                instrument,
+                                "SL-overlap entry was dispatched without a protective stop; no closeposition was sent by this attempt",
+                                True,
+                                "NOT SENT — protective stop absent; manual flatten required NOW",
+                                force_safety_page=True,
+                            )
+                        except Exception as notify_exc:  # noqa: BLE001
+                            log.critical(
+                                "sl_overlap_pre_send_safety_page_failed: strategy_id=%d instrument=%s error_type=%s",
+                                strategy.id, instrument, type(notify_exc).__name__,
+                            )
+                    else:
+                        log.error(
+                            "sl_overlap_flatten_failed: strategy_id=%d instrument=%s "
+                            "— position is UNBRACKETED; paging naked-bracket remediation",
+                            strategy.id, instrument,
                         )
-                        return
-                    log.error(
-                        "sl_overlap_flatten_failed: strategy_id=%d instrument=%s "
-                        "— position is UNBRACKETED; paging naked-bracket remediation",
-                        strategy.id, instrument,
-                    )
-                    if self.broker == "crosstrade":
-                        self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
-                    # The flatten failed and there is NO protective stop on this
-                    # position (by design). Escalate to the #575 naked path — it
-                    # pages immediately and re-attempts the flatten when
-                    # ralph_auto_flatten_on_naked_bracket is on.
-                    self._handle_naked_bracket(
-                        strategy, instrument,
-                        reason="sl_overlap_flatten failed — entry was dispatched without a protective stop (#1854)",
-                        confirmed_naked=True,
-                    )
+                        if self.broker == "crosstrade":
+                            self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
+                        # The flatten failed and there is NO protective stop on this
+                        # position (by design). Escalate to the #575 naked path — it
+                        # pages immediately and re-attempts the flatten when
+                        # ralph_auto_flatten_on_naked_bracket is on.
+                        self._handle_naked_bracket(
+                            strategy, instrument,
+                            reason="sl_overlap_flatten failed — entry was dispatched without a protective stop (#1854)",
+                            confirmed_naked=True,
+                        )
             except Exception as e:  # noqa: BLE001
                 # #1854 review HARDEN-2: an exception here must fail LOUD, not
                 # just log — the seat is unbracketed and #1337 was suppressed
@@ -8251,9 +8302,11 @@ class StrategyExecutor:
         reason: str,
         confirmed_naked: bool,
         flatten_label: str,
+        *,
+        force_safety_page: bool = False,
     ) -> None:
         """#575: Telegram page for a filled bracket whose protective orders never confirmed."""
-        if not _should_alert_for_strategy(strategy):
+        if not force_safety_page and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=naked_bracket strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -8292,12 +8345,17 @@ class StrategyExecutor:
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
+                response = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+                response.raise_for_status()
+                delivered = response.json().get("ok") is True
         except Exception as e:
-            log.warning("telegram_naked_bracket_alert_failed: %s", str(e))
+            log.warning("telegram_naked_bracket_alert_failed: error_type=%s", type(e).__name__)
         record_fire(
-            "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _notify_basis_drift_boundary(
@@ -11522,21 +11580,31 @@ class StrategyExecutor:
         # session event. Old should_fire reservations use another alert type and
         # cannot suppress this page after an unsuccessful POST.
         page_day = datetime.now(timezone.utc).date().isoformat()
-        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:market_closed:"
+        subject_kind = "pre_send_refusal" if alert_class == "pre_send_refusal" else "market_closed"
+        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:{subject_kind}:"
         if alert_class == "calendar_unavailable":
             subject += "calendar_unavailable:"
+        elif alert_class == "pre_send_refusal":
+            subject += "pre_send_refusal:"
         subject += page_day
         title = (
             "Ralph product calendar unavailable"
             if alert_class == "calendar_unavailable"
+            else "Ralph close not sent — operator verification required"
+            if alert_class == "pre_send_refusal"
             else "Ralph session flatten deadline missed"
+        )
+        footer = (
+            "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
+            if alert_class != "pre_send_refusal" else
+            "This attempt sent no <code>closeposition</code>. Verify broker position and working orders; retry only after checking the cause and safe window."
         )
         msg = (
             f"🚨 <b>{html.escape(title)}</b>\n\n"
             f"Strategy {html.escape(str(getattr(strategy, 'id', 'unknown')))} / "
             f"{html.escape(str(getattr(strategy, 'broker_account_name', 'unknown')))} / "
             f"{html.escape(str(instrument))}: {html.escape(str(reason))}.\n"
-            "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
+            f"{footer}"
         )
         # This is a safety-page exception to forward-test/bench alert suppression:
         # a bench deadline miss is evidence that the mechanism protecting funded
@@ -11545,6 +11613,8 @@ class StrategyExecutor:
         alert_type = (
             "session_flatten_calendar_unavailable"
             if alert_class == "calendar_unavailable"
+            else "close_pre_send_refusal_safety"
+            if alert_class == "pre_send_refusal"
             else "session_flatten_deadline_safety"
         )
         attempt_key = f"{alert_type}:{subject}"
@@ -14174,13 +14244,14 @@ class StrategyExecutor:
         )
         if not quarantined:
             log.critical(
-                "flatten_refused_before_send_retryable: strategy_id=%d account=%s instrument=%s",
+                "flatten_preflight_blocked_no_send: strategy_id=%d account=%s instrument=%s; operator verification required",
                 strategy.id, strategy.broker_account_name, ct_instrument,
             )
             await self._notify_flatten_deadline_missed(
                 strategy, ct_instrument,
-                "closeposition was vetoed before broker send by the exit safety window; "
-                "position state was not changed and the flatten remains retryable",
+                "closeposition was not sent by this attempt; broker and ledger state require "
+                "independent verification; retry only after checking the cause and safe window",
+                alert_class="pre_send_refusal",
             )
             return False
         await self._notify_flatten_failure(

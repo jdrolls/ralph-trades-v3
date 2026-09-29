@@ -303,6 +303,38 @@ async def test_notify_missing_token_returns_early():
     mock_client.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_forced_safety_page_checks_telegram_ok(monkeypatch):
+    """Forced naked-seat page bypasses bench suppression but audits Telegram rejection."""
+    import src.live.executor as executor_mod
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy(broker_account_name="SimRalph-GC-1")
+    stub = _make_stub()
+    response = MagicMock()
+    response.json.return_value = {"ok": False, "description": "chat unavailable"}
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    http_context = MagicMock()
+    http_context.__aenter__ = AsyncMock(return_value=client)
+    http_context.__aexit__ = AsyncMock(return_value=False)
+    record = MagicMock()
+    monkeypatch.setattr(executor_mod, "record_fire", record)
+
+    with patch("src.config.get_settings", return_value=_fake_settings()), patch(
+        "httpx.AsyncClient", return_value=http_context,
+    ):
+        await StrategyExecutor._notify_naked_bracket(
+            stub, strategy, "GC.v.0", "closeposition not sent; protective stop absent",
+            confirmed_naked=True,
+            flatten_label="NOT SENT — manual flatten required NOW",
+            force_safety_page=True,
+        )
+
+    response.raise_for_status.assert_called_once()
+    assert record.call_args.kwargs["delivered"] is False
+
+
 # ---------------------------------------------------------------------------
 # _try_save_bracket_order_ids — naked-detection gate (Forge HIGH: missing STOP)
 # ---------------------------------------------------------------------------

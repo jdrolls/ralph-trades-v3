@@ -120,6 +120,8 @@ def _make_executor(bar_row: dict) -> StrategyExecutor:
     ex._stamp_position_close_reason = MagicMock(return_value=None)
     ex._schedule_follower_reconcile_after_master_flatten = MagicMock(return_value=None)
     ex._handle_naked_bracket = MagicMock(return_value=None)
+    ex._report_failed_flatten = AsyncMock(return_value=False)
+    ex._notify_naked_bracket = AsyncMock(return_value=None)
     ex._sl_reject_emergency_flatten = AsyncMock(return_value=None)
     ex._sl_overlap_flatten_after_fill = AsyncMock(return_value=None)
     ex._watch_async_sl_reject = AsyncMock(return_value=None)
@@ -806,3 +808,58 @@ async def test_sl_reject_flatten_failure_escalates_to_naked(caplog):
     ex._handle_naked_bracket.assert_called_once()
     assert ex._handle_naked_bracket.call_args.kwargs.get("confirmed_naked") is True
     assert "sl_reject_flatten_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sl_reject_pre_send_refusal_pages_and_reconciles_without_second_close():
+    ex = _make_executor(_NO_OVERLAP_BAR)
+    strat = _make_strategy()
+
+    async def refused_before_send(*_args):
+        strat._last_flatten_refused_before_send = True
+        return False
+
+    ex._flatten_with_verify = AsyncMock(side_effect=refused_before_send)
+
+    await StrategyExecutor._sl_reject_emergency_flatten(
+        ex, strat, "SI.v.0", "Buy stop rejected below market"
+    )
+
+    ex._report_failed_flatten.assert_awaited_once_with(
+        strat, "SI.v.0", suppress_recovery=True,
+    )
+    ex._handle_naked_bracket.assert_not_called()
+    ex._schedule_follower_reconcile_after_master_flatten.assert_called_once_with(
+        strat, "SI.v.0", "sl_reject",
+    )
+    ex._notify_sl_reject_flatten.assert_awaited_once()
+    assert ex._notify_sl_reject_flatten.await_args.kwargs["pre_send_refused"] is True
+
+
+@pytest.mark.asyncio
+async def test_overlap_pre_send_refusal_pages_and_reconciles_without_second_close():
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    strat.current_position = -1  # already booked: flatten path runs immediately
+    ex._sl_overlap_flatten_pending.add(strat.id)
+
+    async def refused_before_send(*_args):
+        strat._last_flatten_refused_before_send = True
+        return False
+
+    ex._flatten_with_verify = AsyncMock(side_effect=refused_before_send)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(),
+    )
+
+    ex._report_failed_flatten.assert_awaited_once_with(
+        strat, "SI.v.0", suppress_recovery=True,
+    )
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+    assert "no closeposition was sent" in ex._notify_naked_bracket.await_args.args[2]
+    ex._schedule_follower_reconcile_after_master_flatten.assert_called_once_with(
+        strat, "SI.v.0", "sl_overlap",
+    )

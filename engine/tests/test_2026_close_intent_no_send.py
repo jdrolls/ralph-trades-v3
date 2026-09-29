@@ -156,7 +156,32 @@ def test_proven_pre_send_refusal_gets_retryable_deadline_page_without_orphan_ded
     executor._quarantine_orphan.assert_not_called()
     executor._notify_flatten_failure.assert_not_awaited()
     executor._notify_flatten_deadline_missed.assert_awaited_once()
-    assert "remains retryable" in executor._notify_flatten_deadline_missed.await_args.args[2]
+    assert "not sent by this attempt" in executor._notify_flatten_deadline_missed.await_args.args[2]
+    assert executor._notify_flatten_deadline_missed.await_args.kwargs["alert_class"] == "pre_send_refusal"
     assert strategy._last_flatten_refused_before_send is False
     assert strategy.orphan_quarantined_at is None
     assert strategy.orphan_recovery_suppressed is False
+
+
+def test_close_preflight_refusal_page_uses_neutral_message_and_distinct_dedup(monkeypatch):
+    strategy = _strategy()
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor._send_telegram = AsyncMock(return_value=True)
+    monkeypatch.setattr(ex_mod, "record_fire", MagicMock())
+    monkeypatch.setattr(
+        "src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "src.live._alert_dedup.record_fired_once", AsyncMock(return_value=None),
+    )
+
+    delivered = asyncio.run(StrategyExecutor._notify_flatten_deadline_missed(
+        executor, strategy, "NQ.v.0", "closeposition not sent", alert_class="pre_send_refusal",
+    ))
+
+    assert delivered is True
+    message = executor._send_telegram.await_args.args[0]
+    assert "close not sent" in message.lower()
+    assert "This attempt sent no" in message
+    assert "after-hours" not in message
+    assert "session flatten deadline missed" not in message.lower()
