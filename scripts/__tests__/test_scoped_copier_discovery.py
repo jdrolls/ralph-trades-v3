@@ -63,12 +63,29 @@ def test_rejects_unsupported_state_and_bad_geometry():
     assert scoped.validate(fractional, *IDENTITY)["rows"][0]["bounds"]["width"] == 0.5
 
 
+def test_rejects_nonstructural_clear_identifiers():
+    with pytest.raises(scoped.ScopedInspectionError, match="validation_redaction"):
+        scoped.validate(payload(rows=[{"name_token": "c" * 64, "state": None,
+                                      "class_name": "account-name", "automation_id": None,
+                                      "value_token": None, "bounds": None}]), *IDENTITY)
+
+
+def test_normalizes_signed_or_wide_hwnd_to_native_low_32_bits():
+    assert scoped._normalized_hwnd(0x100000001) == 1
+    assert scoped.command(IDENTITY[0], IDENTITY[1], IDENTITY[2], 0x100000001)[-1] == "1"
+    assert scoped.validate(payload(window_handle=1), IDENTITY[0], IDENTITY[1], IDENTITY[2], 0x100000001)["window_handle"] == 1
+
+
 def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_controls():
     source = (Path(__file__).resolve().parents[1]
               / "ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1").read_text()
     assert "Optional-Id" in source
     assert "Walk-Bounded" in source
-    assert "scrolls.Count -ne 1" in source
+    assert "scrollMatches.Count -ne 1" in source
+    assert "accountMatches.Count -ne 1" in source
+    assert "instrumentMatches.Count -ne 1" in source
+    assert "foreach ($account in $accountMatches)" not in source
+    assert "foreach ($instrumentNode in $instrumentMatches)" not in source
     assert "TreeScope]::Descendants" in source
     assert "ControlTypeProperty" in source
     assert "Walk-Bounded $root" not in source
@@ -76,7 +93,12 @@ def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_control
     assert "tabItems.Count -gt 128" in source
     assert "ClassNameProperty" in source
     assert "Walk-Bounded $candidate" not in source
-    assert "Walk-Bounded $apex[0] 64" in source
+    assert "Walk-Bounded $apex[0] 64" not in source
+    assert "scrollCondition" in source
+    assert "candidateSelected" in source
+    assert "candidate.Current.ClassName" in source
+    assert "nestedApex" in source
+    assert "allowedClasses" in source
 
 
 def test_child_is_started_without_a_terminal(monkeypatch):
@@ -93,48 +115,6 @@ def test_child_is_started_without_a_terminal(monkeypatch):
     assert scoped.read_child(*IDENTITY)
     assert calls["creationflags"] == getattr(scoped.subprocess, "CREATE_NO_WINDOW", 0)
     assert calls["shell"] is False
-
-
-def test_focus_rejects_non_windows_without_touching_a_window(monkeypatch):
-    monkeypatch.setattr(scoped.os, "name", "posix")
-    with pytest.raises(scoped.ScopedInspectionError, match="focus_unavailable"):
-        scoped.focus_verified_window(IDENTITY[3], IDENTITY[0])
-
-
-def test_focus_rejects_mismatched_window_owner_before_foreground_call(monkeypatch):
-    calls = {"foreground": 0}
-
-    class Api:
-        def __init__(self, callback):
-            self.callback = callback
-            self.argtypes = None
-            self.restype = None
-
-        def __call__(self, *args):
-            return self.callback(*args)
-
-    class User32:
-        def __init__(self):
-            self.GetWindowThreadProcessId = Api(self._get_window_thread_process_id)
-            self.SetForegroundWindow = Api(self._set_foreground_window)
-            self.GetForegroundWindow = Api(self._get_foreground_window)
-
-        def _get_window_thread_process_id(self, _window, owner):
-            owner._obj.value = IDENTITY[0] + 1
-            return 42
-
-        def _set_foreground_window(self, _window):
-            calls["foreground"] += 1
-            return True
-
-        def _get_foreground_window(self):
-            return IDENTITY[3]
-
-    monkeypatch.setattr(scoped.os, "name", "nt")
-    monkeypatch.setattr(scoped.ctypes, "WinDLL", lambda *a, **k: User32(), raising=False)
-    with pytest.raises(scoped.ScopedInspectionError, match="focus_identity"):
-        scoped.focus_verified_window(IDENTITY[3], IDENTITY[0])
-    assert calls["foreground"] == 0
 
 
 def test_rejects_unknown_row_keys():

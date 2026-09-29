@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Recorded, attended, read-only discovery of one selected copier tab.
 
-The focus step is deliberately separate from the passive collector.  It only
-raises the already verified root window; no control is clicked or invoked.
+The operator must foreground the already verified root window and selected tab
+before collection. This collector never changes focus or invokes a control.
 """
 from __future__ import annotations
 
@@ -42,15 +42,8 @@ def inspect(identity):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 
-def focus(identity):
-    try:
-        scoped.focus_verified_window(identity[3], identity[0])
-    except scoped.ScopedInspectionError as exc:
-        _as_passive(exc)
-
-
 def collect(identity):
-    result = recorder.collect(identity, inspect_fn=inspect, focus_fn=focus,
+    result = recorder.collect(identity, inspect_fn=inspect,
                               result_kind="scoped_discovery", coverage="bounded_scope",
                               extra_source_files=EXTRA_SOURCE_FILES)
     result["verdict"] = "recorded_scoped_discovery"

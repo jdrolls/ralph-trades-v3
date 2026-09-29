@@ -7,10 +7,8 @@ custody boundary.
 """
 from __future__ import annotations
 
-import ctypes
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -23,12 +21,23 @@ CHILD = Path(__file__).resolve().parent / "ninjatrader-provisioning/Inspect-Ralp
 SAFE = re.compile(r"^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$")
 TOKEN = re.compile(r"^[0-9a-f]{64}$")
 STATES = {None, "ON", "OFF"}
+ALLOWED_CLASSES = frozenset({
+    "ApexCopierTab", "ScrollViewer", "Text", "Grid", "TabItem", "Tab",
+    "DataGrid", "DataGridRow", "Button", "ComboBox", "ListView", "ListBox",
+    "ContentPresenter", "Border",
+})
+ALLOWED_AUTOMATION_IDS = frozenset({"accountSelector", "InstrumentSelector"})
+HWND_MASK = 0xFFFFFFFF
 
 
 class ScopedInspectionError(ValueError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+def _normalized_hwnd(value: int) -> int:
+    return value & HWND_MASK
 
 
 def command(process_id: int, session_id: int, start_ticks: str, window_handle: int) -> list[str]:
@@ -42,7 +51,7 @@ def command(process_id: int, session_id: int, start_ticks: str, window_handle: i
         raise ValueError("invalid process start identity")
     return [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(CHILD),
             "-ExpectedProcessId", str(process_id), "-ExpectedSessionId", str(session_id),
-            "-ExpectedStartTicks", start_ticks, "-WindowHandle", str(window_handle)]
+            "-ExpectedStartTicks", start_ticks, "-WindowHandle", str(_normalized_hwnd(window_handle))]
 
 
 def read_child(*identity: object) -> bytes:
@@ -95,7 +104,7 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             or data["status"] != "scoped_discovery" or data["authoritative_topology"] is not False
             or data["complete"] is not False or data["process_id"] != process_id
             or data["session_id"] != session_id or data["process_start_ticks"] != start_ticks
-            or data["window_handle"] != window_handle or data["selected_tab_class"] != "ApexCopierTab"
+            or data["window_handle"] != _normalized_hwnd(window_handle) or data["selected_tab_class"] != "ApexCopierTab"
             or type(data["master_selection_count"]) is not int or not 0 <= data["master_selection_count"] <= 1):
         raise ScopedInspectionError("validation_identity")
     for key in ("master_selection_token", "instrument_token"):
@@ -117,31 +126,11 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         for key in ("class_name", "automation_id"):
             if row.get(key) is not None and (not isinstance(row[key], str) or not SAFE.fullmatch(row[key])):
                 raise ScopedInspectionError("validation_redaction")
+            if key == "class_name" and row.get(key) is not None and row[key] not in ALLOWED_CLASSES:
+                raise ScopedInspectionError("validation_redaction")
+            if key == "automation_id" and row.get(key) is not None and row[key] not in ALLOWED_AUTOMATION_IDS:
+                raise ScopedInspectionError("validation_redaction")
         if row.get("value_token") is not None and (not isinstance(row["value_token"], str) or not TOKEN.fullmatch(row["value_token"])):
             raise ScopedInspectionError("validation_redaction")
         _bounds(row.get("bounds"))
     return data
-
-
-def focus_verified_window(window_handle: int, process_id: int) -> None:
-    """Focus only the prevalidated root HWND; no child control is addressed."""
-    if (os.name != "nt" or type(window_handle) is not int or type(process_id) is not int
-            or window_handle < 1 or process_id < 1):
-        raise ScopedInspectionError("focus_unavailable")
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
-    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-    user32.SetForegroundWindow.restype = ctypes.c_bool
-    user32.GetForegroundWindow.argtypes = []
-    user32.GetForegroundWindow.restype = ctypes.c_void_p
-    owner = ctypes.c_ulong(0)
-    thread_id = user32.GetWindowThreadProcessId(
-        ctypes.c_void_p(window_handle), ctypes.byref(owner),
-    )
-    if not thread_id or owner.value != process_id:
-        raise ScopedInspectionError("focus_identity")
-    if not user32.SetForegroundWindow(ctypes.c_void_p(window_handle)):
-        raise ScopedInspectionError("focus_failed")
-    if int(user32.GetForegroundWindow() or 0) != window_handle:
-        raise ScopedInspectionError("focus_not_custodied")
