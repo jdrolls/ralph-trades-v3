@@ -8502,7 +8502,8 @@ class StrategyExecutor:
             )
         record_fire(
             "reconcile_ambiguous_positions", str(strategy.id),
-            severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE,
+            severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
             delivered=delivered, message=msg,
         )
 
@@ -9632,7 +9633,10 @@ class StrategyExecutor:
             if attempt < 2:
                 await asyncio.sleep(1 + attempt)
         record_fire(
-            "follower_divergence", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if is_critical else SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "follower_divergence", f"{strategy.id}:{follower_account}",
+            severity=SEVERITY_CRITICAL if is_critical else SEVERITY_WARNING,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
         self._record_rejection_event(
             event_type="follower_divergence",
@@ -9704,7 +9708,10 @@ class StrategyExecutor:
             if attempt < 2:
                 await asyncio.sleep(1 + attempt)
         record_fire(
-            "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "auto_flatten", f"{strategy.id}:{follower_account}",
+            severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _notify_copy_episode_missed_roundtrip(
@@ -12570,6 +12577,7 @@ class StrategyExecutor:
                 await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
                     "product market calendar unavailable at pre-send check; closeposition suppressed and will be retried",
+                    alert_class="calendar_unavailable",
                 )
                 return
             if not market_status:
@@ -12601,6 +12609,7 @@ class StrategyExecutor:
                 await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
                     "product calendar unavailable at exit-send check; closeposition suppressed and will be retried",
+                    alert_class="calendar_unavailable",
                 )
                 return
             if self.broker == "crosstrade" and not send_status:
@@ -12816,6 +12825,7 @@ class StrategyExecutor:
                             delivered = await self._notify_flatten_deadline_missed(
                                 strategy, instrument,
                                 "product calendar unavailable; session close cannot be verified and position remains open",
+                                alert_class="calendar_unavailable",
                             )
                             if delivered:
                                 alerted_dates[strategy.id] = failure_date

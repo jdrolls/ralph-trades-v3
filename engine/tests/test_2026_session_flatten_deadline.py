@@ -480,6 +480,9 @@ def test_calendar_failure_alert_is_deduped_separately_from_actual_missed_close(m
     assert executor._session_flatten_calendar_alerted_dates[strategy.id] == clock.now.date()
     executor._notify_flatten_deadline_missed.assert_awaited_once()
     assert "product calendar unavailable" in executor._notify_flatten_deadline_missed.await_args.args[2]
+    assert executor._notify_flatten_deadline_missed.await_args.kwargs == {
+        "alert_class": "calendar_unavailable",
+    }
 
     # Repeated provider failure on the same monitor date is deduped, while the
     # separate actual-close key remains available after calendar recovery.
@@ -1116,6 +1119,9 @@ async def test_session_close_pages_unknown_calendar_and_retries_before_cutoff(mo
     assert broker.send_times == []
     assert strategy.current_position == 1
     executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._notify_flatten_deadline_missed.await_args.kwargs == {
+        "alert_class": "calendar_unavailable",
+    }
     executor._close_position.assert_not_called()
     assert strategy.id not in executor._session_flatten_attempted_dates
     assert strategy.id not in executor._session_flatten_missed_dates
@@ -1161,6 +1167,9 @@ async def test_session_close_send_calendar_unknown_retries_before_cutoff(monkeyp
     assert strategy.id not in executor._session_flatten_attempted_dates
     assert strategy.id not in executor._session_flatten_missed_dates
     executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._notify_flatten_deadline_missed.await_args.kwargs == {
+        "alert_class": "calendar_unavailable",
+    }
 
     # Calendar data recovers with time remaining before the actual close/cutoff.
     calendar["available"] = True
