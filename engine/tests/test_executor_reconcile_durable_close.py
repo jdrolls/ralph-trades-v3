@@ -315,6 +315,98 @@ def test_close_stamps_et_close_date_for_overnight_position(monkeypatch):
     assert strategy.daily_pnl == 40.0
 
 
+def test_lifetime_exit_lookup_accepts_delayed_fill_but_rejects_later_activity(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    opened_at = now - timedelta(hours=4)
+    exit_time = now - timedelta(hours=2)  # older than the ordinary and old 900s windows
+    fill = SimpleNamespace(
+        price=101.25, quantity=1, nt_time=exit_time,
+        classification="pre_session_test", instrument="MES DEC26",
+        order_id="native-close-1",
+    )
+    event = SimpleNamespace(
+        order_id="native-close-1", order_action="Sell", quantity=1,
+        nt_time=exit_time, instrument="MES DEC26",
+    )
+
+    def resolve(later_rows):
+        calls = []
+        db = MagicMock()
+
+        def execute(statement, params):
+            sql = " ".join(str(statement).split())
+            calls.append((sql, params))
+            result = MagicMock()
+            if "FROM nt_executions" in sql and "SELECT nt_time, instrument" not in sql:
+                result.fetchall.return_value = [fill]
+            elif "FROM nt_order_events" in sql:
+                result.fetchall.return_value = [event]
+            elif "SELECT nt_time, instrument, side" in sql:
+                result.fetchall.return_value = later_rows
+            else:
+                pytest.fail(f"unexpected SQL in closure proof: {sql}")
+            return result
+
+        db.execute.side_effect = execute
+        context = MagicMock()
+        context.__enter__.return_value = db
+        context.__exit__.return_value = False
+        monkeypatch.setattr(ex_mod, "get_db", lambda: context)
+        ex = StrategyExecutor.__new__(StrategyExecutor)
+        ex._exit_attribution_collisions = set()
+        price = ex._lookup_broker_exit_fill_price(
+            "SimCT-test", "MES", 1, not_before=opened_at,
+            max_lookback_seconds=None,
+        )
+        return price, calls
+
+    price, calls = resolve([])
+    assert price == 101.25
+    assert calls[0][1]["start_t"] == opened_at
+    assert calls[0][1]["start_t"] < exit_time - timedelta(seconds=900)
+
+    later_fill = SimpleNamespace(
+        nt_time=now - timedelta(minutes=10), instrument="MES DEC26", side="Long",
+    )
+    price, calls = resolve([later_fill])
+    assert price == 0.0
+    assert "nt_time >= :position_opened_at" in calls[-1][0]
+
+    intervening_entry = SimpleNamespace(
+        nt_time=now - timedelta(hours=3), instrument="MES DEC26", side="Long",
+    )
+    price, _calls = resolve([intervening_entry])
+    assert price == 0.0
+
+
+def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    opened_at = (datetime.now(timezone.utc) - timedelta(hours=3)).replace(tzinfo=None)
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=opened_at,
+    )
+    context = MagicMock()
+    context.__enter__.return_value = db
+    context.__exit__.return_value = False
+    monkeypatch.setattr(ex_mod, "get_db", lambda: context)
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    strategy = SimpleNamespace(id=7, current_position=1, broker_account_name="SimCT-test")
+    received = {}
+
+    def lookup(account, symbol, quantity, **kwargs):
+        received.update(account=account, symbol=symbol, quantity=quantity, **kwargs)
+        return 100.0
+
+    ex._lookup_broker_exit_fill_price = lookup
+    assert ex._lookup_native_exit_fill_for_open_position(strategy, "MES.v.0") == 100.0
+    assert received["not_before"] == opened_at
+    assert received["max_lookback_seconds"] is None
+
+
 def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
     today = date(2026, 9, 28)
     strategy = _Strategy(position=0)

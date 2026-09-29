@@ -6097,13 +6097,12 @@ class StrategyExecutor:
                 instrument.replace(".v.0", ""),
                 int(row.quantity),
                 not_before=row.opened_at,
-                # This is a current broker-flat witness, not lifetime P&L
-                # attribution. A recent bounded window prevents an old exit
-                # from this still-open ledger row from validating a partial
-                # /positions snapshot hours later. Native fills normally land
-                # immediately; if feed evidence is delayed beyond this window,
-                # preserve the row and page rather than book a synthetic close.
-                max_lookback_seconds=900,
+                # Bridge delivery and process restarts can delay reconciliation
+                # beyond the routine price-preference window. Lifetime evidence
+                # is still anchored at this durable row's opened_at and the
+                # closure-proof path requires one exact Filled order plus no
+                # later same-root native activity before accepting broker flat.
+                max_lookback_seconds=None,
             )
         except Exception as exc:  # noqa: BLE001 — never fall back to a synthetic price
             log.warning(
@@ -17112,6 +17111,46 @@ class StrategyExecutor:
                     and event_start.timestamp() <= event_epoch <= event_end.timestamp()
                 ]
                 if len(matching_events) != 1:
+                    return 0.0
+                # A strict positions snapshot can be stale/partial. A completed
+                # exit from earlier in this row's lifetime cannot prove the
+                # account is still flat if NT recorded later same-root activity,
+                # or an additional same-direction entry after this ledger row
+                # opened (which could leave residual net exposure). Treat either
+                # as ambiguous and keep the ledger position retryable.
+                exit_fill_epoch = max(_fill_nt_epoch(row) for row in cluster)
+                with get_db() as db:
+                    lifetime_activity = db.execute(
+                        text("""
+                            SELECT nt_time, instrument, side
+                            FROM nt_executions
+                            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+                              AND instrument LIKE :instr_like
+                              AND nt_time >= :position_opened_at
+                              AND nt_time <= :end_t
+                            ORDER BY nt_time DESC
+                        """),
+                        {
+                            "account": account.strip().lower(),
+                            "instr_like": base_symbol + "%",
+                            "position_opened_at": start_t,
+                            "end_t": end_t,
+                        },
+                    ).fetchall()
+                if any(
+                    instrument_matches(getattr(activity, "instrument", "") or "", base_symbol)
+                    and (activity_epoch := _fill_nt_epoch(activity)) is not None
+                    and (
+                        activity_epoch > exit_fill_epoch
+                        or (
+                            activity_epoch >= start_t.timestamp()
+                            and activity_epoch <= exit_fill_epoch
+                            and getattr(activity, "side", None)
+                                == ("Long" if position_qty > 0 else "Short")
+                        )
+                    )
+                    for activity in lifetime_activity
+                ):
                     return 0.0
                 return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
 
