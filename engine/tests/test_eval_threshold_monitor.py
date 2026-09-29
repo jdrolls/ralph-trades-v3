@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -908,3 +909,143 @@ def test_explicit_no_telegram_still_records_retryable_critical_fire(monkeypatch)
 
     assert delivered is False
     assert captured["suppress_telegram"] is True
+
+
+def test_undelivered_historical_page_is_replayed_when_current_reads_are_flat():
+    page_time = etm.dt.datetime(2026, 9, 28, 12, tzinfo=etm.dt.timezone.utc)
+    row = SimpleNamespace(_mapping={
+        "id": 17, "account_name": "A1", "firm": "Apex", "status": "eval_passed",
+        "latest_page_delivered": False, "latest_page_at": page_time,
+        "recently_delivered": False,
+    })
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [row]))
+    sent = []
+
+    async def _flat(_trader, _account):
+        return True, None
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _flat), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: sent.append((aid, msg)) or True):
+        etm.retry_pending_postpass_pages(session, object(), False)
+
+    assert len(sent) == 1 and sent[0][0] == 17
+    assert "PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED" in sent[0][1]
+    assert "Current strict account reads are flat" in sent[0][1]
+    assert "NEEDS OPERATOR" not in sent[0][1]
+    assert page_time.isoformat() in sent[0][1]
+
+
+def test_ct_unavailable_does_not_false_page_passed_rows_but_replays_historical_failure():
+    def _row(latest_delivered):
+        return SimpleNamespace(_mapping={
+            "id": 21, "account_name": "A2", "firm": "Apex", "status": "eval_passed",
+            "latest_page_delivered": latest_delivered, "latest_page_at": None,
+            "recently_delivered": False,
+        })
+
+    pages = []
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [_row(None)]))
+    with patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(msg) or True):
+        etm.retry_pending_postpass_pages(session, None, False)
+    assert len(pages) == 1
+    assert "BROKER STATE COULD NOT BE VERIFIED" in pages[0]
+    assert "CrossTrade client unavailable" in pages[0]
+    assert "BROKER EXPOSURE NEEDS OPERATOR" not in pages[0]
+    pages.clear()
+
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [_row(False)]))
+    with patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(msg) or True):
+        etm.retry_pending_postpass_pages(session, None, False)
+    assert len(pages) == 1
+    assert "PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED" in pages[0]
+    assert "CrossTrade client unavailable" in pages[0]
+    assert "BROKER EXPOSURE NEEDS OPERATOR" not in pages[0]
+
+
+def test_later_active_trade_with_old_undelivered_page_is_historical_not_postpass_exposure():
+    row = SimpleNamespace(_mapping={
+        "id": 29, "account_name": "PA-ACTIVE", "firm": "Apex", "status": "pa_active",
+        "latest_page_delivered": False,
+        "latest_page_at": etm.dt.datetime(2026, 9, 27, tzinfo=etm.dt.timezone.utc),
+        "recently_delivered": False,
+    })
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [row]))
+    pages = []
+
+    async def _later_trade(_trader, _account):
+        return False, "open broker positions: ES net=1"
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _later_trade), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(msg) or True):
+        etm.retry_pending_postpass_pages(session, object(), False)
+
+    assert len(pages) == 1
+    assert "PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED" in pages[0]
+    assert "Current account status: pa_active" in pages[0]
+    assert "may reflect later trading" in pages[0]
+    assert "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" not in pages[0]
+
+
+def test_current_degraded_ct_read_is_not_reported_as_proven_exposure():
+    row = SimpleNamespace(_mapping={
+        "id": 30, "account_name": "A3", "firm": "Apex", "status": "eval_passed",
+        "latest_page_delivered": None, "latest_page_at": None,
+        "recently_delivered": False,
+    })
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: [row]))
+    pages = []
+
+    async def _degraded(_trader, _account):
+        return False, "crosstrade_get_positions_failed: TimeoutError"
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _degraded), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(msg) or True):
+        etm.retry_pending_postpass_pages(session, object(), False)
+
+    assert len(pages) == 1
+    assert "BROKER STATE COULD NOT BE VERIFIED" in pages[0]
+    assert "No conclusion about flatness or exposure is implied" in pages[0]
+    assert "BROKER EXPOSURE NEEDS OPERATOR" not in pages[0]
+
+
+def test_retry_row_failure_does_not_block_later_accounts():
+    rows = [
+        SimpleNamespace(_mapping={"id": 1, "account_name": "BAD", "firm": "Apex", "status": "eval_passed", "latest_page_delivered": None, "latest_page_at": None, "recently_delivered": False}),
+        SimpleNamespace(_mapping={"id": 2, "account_name": "GOOD", "firm": "Apex", "status": "eval_passed", "latest_page_delivered": None, "latest_page_at": None, "recently_delivered": False}),
+    ]
+    session = SimpleNamespace(execute=lambda _stmt: SimpleNamespace(fetchall=lambda: rows))
+    pages = []
+
+    async def _verify(_trader, account_name):
+        if account_name == "BAD":
+            raise RuntimeError("test")
+        return False, "working broker orders: 1"
+
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _verify), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, quiet: pages.append(aid) or True):
+        assert etm.retry_pending_postpass_pages(session, object(), False) == 2
+    assert pages == [2]
+
+
+def test_retry_query_failure_rolls_back_before_threshold_fetch():
+    class _BrokenSession:
+        def __init__(self):
+            self.statements = []
+            self.did_rollback = False
+
+        def execute(self, stmt, _params=None):
+            sql = str(stmt)
+            self.statements.append(sql)
+            if "LEFT JOIN LATERAL" in sql and "alert_fires" in sql:
+                raise RuntimeError("query unavailable")
+            return SimpleNamespace(fetchall=lambda: [])
+
+        def rollback(self):
+            self.did_rollback = True
+
+    session = _BrokenSession()
+    with patch.object(etm, "get_db", lambda: contextlib.nullcontext(session)):
+        assert etm.run(_args(no_crosstrade=True)) == 1
+
+    assert session.did_rollback
+    assert any("FROM prop_farm_accounts pfa" in sql for sql in session.statements)

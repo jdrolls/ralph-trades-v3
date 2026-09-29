@@ -177,7 +177,9 @@ RECONCILE_CANDIDATES_QUERY = text(
 # alert limits repeat pages to one per hour after confirmed delivery.
 PENDING_POSTPASS_EXPOSURE_PAGES_QUERY = text(
     """
-    SELECT pfa.id, pfa.account_name, pfa.firm,
+    SELECT pfa.id, pfa.account_name, pfa.firm, pfa.status,
+           latest.delivered AS latest_page_delivered,
+           latest.fired_at AS latest_page_at,
            COALESCE(latest.delivered AND latest.fired_at >= NOW() - INTERVAL '1 hour', FALSE)
                AS recently_delivered
       FROM prop_farm_accounts pfa
@@ -340,6 +342,29 @@ def send_postpass_exposure_page(account_id: int, message: str, no_telegram: bool
     return delivered
 
 
+def postpass_broker_nonflat_proven(reason: Optional[str]) -> bool:
+    detail = reason or ""
+    return detail.startswith(("open broker positions:", "working broker orders:"))
+
+
+def postpass_broker_page(account_name: str, firm: str, reason: Optional[str]) -> str:
+    """Describe only what strict broker reads actually established."""
+    detail = reason or "broker read returned an unknown state"
+    proven_nonflat = postpass_broker_nonflat_proven(detail)
+    if proven_nonflat:
+        return (
+            f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+            f"Account: {account_name} ({firm})\nReason: {detail}\n"
+            "Action: no automatic close was sent; inspect the account and its protective orders."
+        )
+    return (
+        f"⚠️ EVAL PASS APPLIED — POST-PASS BROKER STATE COULD NOT BE VERIFIED\n"
+        f"Account: {account_name} ({firm})\nReason: {detail}\n"
+        "No conclusion about flatness or exposure is implied. No automatic close was sent; "
+        "verify positions and protective orders manually."
+    )
+
+
 def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
     """Recheck passed accounts and retry pages whose audit insert may fail.
 
@@ -355,20 +380,54 @@ def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
         account_id = int(row["id"])
         account_name = str(row["account_name"])
         firm = str(row["firm"])
-        if trader is None:
-            flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
-        else:
-            flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
+        has_undelivered_page = row.get("latest_page_delivered") is False
         attempts += 1
-        if flat or bool(row.get("recently_delivered")):
-            continue
-        message = (
-            f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
-            f"Account: {account_name} ({firm})\nReason: {reason}\n"
-            "Action: no automatic close was sent; inspect the account and its protective orders."
-        )
-        if not send_postpass_exposure_page(account_id, message, no_telegram):
-            log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
+        try:
+            if trader is None:
+                flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
+            else:
+                flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
+            if not has_undelivered_page and (flat or bool(row.get("recently_delivered"))):
+                continue
+
+            if has_undelivered_page:
+                page_time = row.get("latest_page_at")
+                page_time_text = page_time.isoformat() if page_time is not None else "time unavailable"
+                if flat:
+                    message = (
+                        f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                        f"Original alert time: {page_time_text}. Current strict account reads are flat "
+                        "with no working orders. This resolves current exposure; review the missed "
+                        "historical alert if needed. No automatic close was sent."
+                    )
+                elif postpass_broker_nonflat_proven(reason):
+                    message = (
+                        f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                        f"Original alert time: {page_time_text}. Current verification: {reason}. "
+                        f"Current account status: {row.get('status')}. Current non-flat state may "
+                        "reflect later trading; verify broker orders and position history manually."
+                    )
+                else:
+                    message = (
+                        f"⚠️ PRIOR EVAL-PASS SAFETY PAGE WAS NOT DELIVERED — {account_name} ({firm})\n"
+                        f"Original alert time: {page_time_text}. Current broker verification is unavailable: "
+                        f"{reason}. Current exposure is unknown. Verify positions and protective orders manually."
+                    )
+            elif trader is None:
+                message = postpass_broker_page(
+                    account_name,
+                    firm,
+                    "CrossTrade client unavailable; broker state was not reverified",
+                )
+            else:
+                message = postpass_broker_page(account_name, firm, reason)
+            if not send_postpass_exposure_page(account_id, message, no_telegram):
+                log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
+        except Exception as exc:
+            log.critical(
+                "postpass_exposure_account_retry_failed: account_id=%s error_type=%s",
+                account_id, type(exc).__name__,
+            )
     return attempts
 
 
@@ -829,10 +888,7 @@ def handle_eval_pass(
             )
             page_delivered = send_postpass_exposure_page(
                 int(account_id),
-                f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
-                f"Account: {account_name} ({firm})\n"
-                f"Reason: {residual_error}\n"
-                "Action: no automatic close was sent; inspect the account and its protective orders.",
+                postpass_broker_page(account_name, firm, residual_error),
                 args.no_telegram,
             )
             if not page_delivered:
@@ -1269,6 +1325,13 @@ def run(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     counters["errors"] += 1
                     log.error("postpass_exposure_page_retry_failed: %s", type(exc).__name__)
+                    try:
+                        session.rollback()
+                    except Exception as rollback_exc:
+                        log.critical(
+                            "postpass_retry_query_rollback_failed: %s",
+                            type(rollback_exc).__name__,
+                        )
             try:
                 rows = fetch_eval_accounts(session)
             except Exception as exc:
