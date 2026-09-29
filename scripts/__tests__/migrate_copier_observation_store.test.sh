@@ -128,16 +128,18 @@ OBS='obs-123456789'
 OBS_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-a'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('11111111-1111-1111-1111-111111111111'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$OBS'::text)::text,to_jsonb(to_char('$OBS_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-key-123456'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
 RECORD="SELECT public.production_capability_record_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
-REC_RESULT="$(cap -Atq -c "$RECORD")"
-[[ "$REC_RESULT" == t ]] || fail "authenticated observation record ($REC_RESULT)"
-pass 'authenticated capability role records observation'
-
 if runtime -c "$RECORD" >/dev/null 2>&1; then
   fail 'untrusted runtime role invoked protected record function'
 fi
 pass 'untrusted runtime role cannot record observation'
+REC_RESULT="$(cap -Atq -c "$RECORD")"
+[[ "$REC_RESULT" == t ]] || fail "authenticated observation record ($REC_RESULT)"
+pass 'authenticated capability role records observation'
 
 CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','copier-a','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
+
+[[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
+pass 'fresh connection claims exact intent'
 
 # Exercise owner and execution-claim predicates on a fresh, unclaimed row.
 # Testing these after the successful claim below would only prove the one-shot
@@ -155,9 +157,6 @@ if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$N
   fail 'altered execution claim accepted on fresh observation'
 fi
 pass 'altered execution claim is rejected on an unclaimed observation'
-
-[[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
-pass 'fresh connection claims exact intent'
 
 REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1','$OBS');"
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
@@ -193,6 +192,15 @@ done
 [[ "$LOCK_READY" == 1 ]] || fail 'lock holder did not acquire deterministic synchronization lock'
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=true WHERE singleton" >/dev/null &
 KILL_UPDATER=$!
+UPDATER_BLOCKED=0
+for _ in $(seq 1 40); do
+  if admin -Atq -c "SELECT 1 FROM pg_stat_activity WHERE state='active' AND wait_event_type='Lock' AND query LIKE '%UPDATE public.production_capability_kill_switch SET is_active=true%'" | grep -qx 1; then
+    UPDATER_BLOCKED=1
+    break
+  fi
+  sleep 0.05
+done
+[[ "$UPDATER_BLOCKED" == 1 ]] || fail 'kill-switch updater was not observed waiting on the locked row'
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'post-claim guard accepted stale kill-switch state after lock wait'
 wait "$KILL_UPDATER"; wait "$KILL_LOCKER"
 pass 'post-claim guard resamples kill switch after lock wait'
