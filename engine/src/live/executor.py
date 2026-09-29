@@ -6038,7 +6038,7 @@ class StrategyExecutor:
             with get_db() as db:
                 row = db.execute(
                     text("""
-                        SELECT quantity, opened_at
+                        SELECT quantity, opened_at, avg_entry_price
                         FROM live_positions
                         WHERE live_strategy_id = :sid AND closed_at IS NULL
                         ORDER BY opened_at DESC LIMIT 1
@@ -6097,6 +6097,7 @@ class StrategyExecutor:
                 instrument.replace(".v.0", ""),
                 int(row.quantity),
                 not_before=row.opened_at,
+                expected_entry_price=row.avg_entry_price,
                 # Bridge delivery and process restarts can delay reconciliation
                 # beyond the routine price-preference window. Lifetime evidence
                 # is still anchored at this durable row's opened_at and the
@@ -16971,7 +16972,7 @@ class StrategyExecutor:
 
     def _lookup_broker_exit_fill_price(
         self, account: str, base_symbol: str, position_qty: int, not_before=None,
-        max_lookback_seconds: Optional[int] = 180,
+        max_lookback_seconds: Optional[int] = 180, expected_entry_price=None,
     ) -> float:
         """Return the broker's REAL exit fill price from nt_executions for a
         just-closed position, or 0.0 if none found. Mirrors the #409
@@ -17153,7 +17154,7 @@ class StrategyExecutor:
                 with get_db() as db:
                     lifetime_activity = db.execute(
                         text("""
-                            SELECT nt_time, instrument, side
+                            SELECT nt_time, instrument, side, price, quantity
                             FROM nt_executions
                             WHERE LOWER(BTRIM(account)) = LOWER(:account)
                               AND instrument LIKE :instr_like
@@ -17168,21 +17169,43 @@ class StrategyExecutor:
                             "end_t": end_t,
                         },
                     ).fetchall()
-                if any(
-                    instrument_matches(getattr(activity, "instrument", "") or "", base_symbol)
-                    and (activity_epoch := _fill_nt_epoch(activity)) is not None
-                    and (
-                        activity_epoch > exit_fill_epoch
-                        or (
-                            activity_epoch >= start_t.timestamp()
-                            and activity_epoch <= exit_fill_epoch
-                            and getattr(activity, "side", None)
-                                == ("Long" if position_qty > 0 else "Short")
-                        )
+                exact_lifetime_activity = [
+                    activity for activity in lifetime_activity
+                    if instrument_matches(
+                        getattr(activity, "instrument", "") or "", base_symbol
                     )
-                    for activity in lifetime_activity
+                    and _fill_nt_epoch(activity) is not None
+                ]
+                if any(
+                    _fill_nt_epoch(activity) > exit_fill_epoch
+                    for activity in exact_lifetime_activity
                 ):
                     return 0.0
+                # The originating entry can share opened_at's exact timestamp
+                # because the ledger row is inserted from that fill. Allow only
+                # one such row, and only when its full quantity and price match
+                # the durable position entry. Any later same-side execution is
+                # an ambiguous scale-in and defers closure.
+                entry_side = "Long" if position_qty > 0 else "Short"
+                in_lifetime_entry_rows = [
+                    activity for activity in exact_lifetime_activity
+                    if getattr(activity, "side", None) == entry_side
+                    and start_t.timestamp() <= _fill_nt_epoch(activity) <= exit_fill_epoch
+                ]
+                if in_lifetime_entry_rows:
+                    matches_originating_entry = (
+                        len(in_lifetime_entry_rows) == 1
+                        and _fill_nt_epoch(in_lifetime_entry_rows[0]) == start_t.timestamp()
+                        and _exit_fill_qty(in_lifetime_entry_rows[0]) == abs(int(position_qty))
+                        and expected_entry_price is not None
+                        and getattr(in_lifetime_entry_rows[0], "price", None) is not None
+                        and math.isclose(
+                            float(in_lifetime_entry_rows[0].price),
+                            float(expected_entry_price), rel_tol=1e-10, abs_tol=1e-8,
+                        )
+                    )
+                    if not matches_originating_entry:
+                        return 0.0
                 return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
 
             # #584: tighten the generous candidacy window to the just-happened exit

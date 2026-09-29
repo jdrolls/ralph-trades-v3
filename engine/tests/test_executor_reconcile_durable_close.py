@@ -359,10 +359,15 @@ def test_lifetime_exit_lookup_accepts_delayed_fill_but_rejects_later_activity(mo
         price = ex._lookup_broker_exit_fill_price(
             "SimCT-test", "MES", 1, not_before=opened_at,
             max_lookback_seconds=None,
+            expected_entry_price=100.0,
         )
         return price, calls
 
-    price, calls = resolve([])
+    original_entry = SimpleNamespace(
+        nt_time=opened_at, instrument="MES DEC26", side="Long",
+        price=100.0, quantity=1,
+    )
+    price, calls = resolve([original_entry])
     assert price == 101.25
     assert calls[0][1]["start_t"] == opened_at
     assert calls[0][1]["start_t"] < exit_time - timedelta(seconds=900)
@@ -387,7 +392,7 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     opened_at = (datetime.now(timezone.utc) - timedelta(hours=3)).replace(tzinfo=None)
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = SimpleNamespace(
-        quantity=1, opened_at=opened_at,
+        quantity=1, opened_at=opened_at, avg_entry_price=100.0,
     )
     context = MagicMock()
     context.__enter__.return_value = db
@@ -405,6 +410,7 @@ def test_native_reconcile_uses_position_lifetime_not_900_second_cap(monkeypatch)
     assert ex._lookup_native_exit_fill_for_open_position(strategy, "MES.v.0") == 100.0
     assert received["not_before"] == opened_at
     assert received["max_lookback_seconds"] is None
+    assert received["expected_entry_price"] == 100.0
 
 
 def test_daily_reset_retains_realized_closes_already_booked_today(monkeypatch):
