@@ -27,15 +27,20 @@ SOURCE_FILES = ('inspect_copier_structure.py', 'ninjatrader-provisioning/Inspect
                 'ninjatrader-console/collect_copier_structure.py', 'ninjatrader-console/Test-RalphPassiveCollector.ps1',
                 'ninjatrader-console/nt_ui_lease.py', 'ninjatrader-console/record_computer_use.py',
                 'ninjatrader-console/nt_recovery_drill.py')
+SCOPED_SOURCE_FILES = ('inspect_scoped_copier_discovery.py',
+                       'ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1',
+                       'ninjatrader-console/collect_scoped_copier_discovery.py')
 
 
-def native_preflight(identity):
+def native_preflight(identity, *, scoped=False):
     """Must precede even status(): a session-0 lease probe mutates the latch."""
     inspector.command(*identity)  # Same exact numeric identity validation.
     if sys.platform != 'win32' or SCRIPTS != CODE:
         raise RecordingError('collector requires its protected Windows installation')
     argv = inspector.command(*identity)
     argv[5] = str(PREFLIGHT)
+    if scoped:
+        argv.append('-Scoped')
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -90,8 +95,14 @@ def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounde
 
 def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
             coverage='bounded_prefix', extra_source_files=()):
-    native_preflight(identity)
-    provenance = source_digests(extra_source_files) if extra_source_files else source_digests()
+    extras = tuple(extra_source_files)
+    if extras and extras != SCOPED_SOURCE_FILES:
+        raise RecordingError('collector source manifest is not the reviewed scoped set')
+    if extras:
+        native_preflight(identity, scoped=True)
+    else:
+        native_preflight(identity)
+    provenance = source_digests(extras) if extras else source_digests()
     if inspect_fn is None:
         inspect_fn = _inspect
     lease = LeaseStore(ROOT)
