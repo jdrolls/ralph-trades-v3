@@ -3721,7 +3721,10 @@ class StrategyExecutor:
                 if flattened:
                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                    if self._close_position(
+                        strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                    ):
                         strategy._last_entry_bar_time = None
                 else:
                     log.error(
@@ -11641,10 +11644,10 @@ class StrategyExecutor:
                 # session-close ledger transition additionally needs native fill
                 # evidence and a clean working-order snapshot.
                 strategy._session_close_verified_exit_price = None
-                send_started = True
                 flatten_success = await self._flatten_with_verify(
                     strategy, ct_instrument, retries=1, require_exit_evidence=True,
                 )
+                send_started = not getattr(strategy, "_last_flatten_refused_before_send", False)
             else:
                 send_started = True
                 flatten_success = bool(await self.trader.flatten_position(
@@ -11685,6 +11688,12 @@ class StrategyExecutor:
                     )
                     await self._notify_flatten_failure(strategy, ct_instrument)
             else:
+                if self.broker == "crosstrade" and getattr(
+                    strategy, "_last_flatten_refused_before_send", False,
+                ):
+                    # No webhook was sent and no durable ambiguous-close claim
+                    # exists. Keep the session attempt retryable for a later safe tick.
+                    return
                 log.error(
                     "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
                     strategy.id, ct_instrument,
@@ -11916,6 +11925,9 @@ class StrategyExecutor:
         logs/flatten_retry.log via log_flatten_attempt so 2026-05-13-style
         triple-failure incidents can be diagnosed without journal parsing.
         """
+        # Per-invocation outcome markers must never leak from a prior attempt.
+        strategy._last_flatten_refused_before_send = False
+        strategy._session_close_verified_exit_price = None
         base_symbol = ct_instrument.replace(".v.0", "")
         # CrossTrade's closeposition is account-wide and fire-and-forget. Its
         # boolean only reports webhook acknowledgement, not an order/fill ID.
@@ -11927,6 +11939,7 @@ class StrategyExecutor:
             # broker rejects the market order. Preserve protection and page rather
             # than emitting an after-hours close command (including followers).
             if not self._is_cme_exit_send_safe(instrument=ct_instrument):
+                strategy._last_flatten_refused_before_send = True
                 log.critical(
                     "flatten_exit_window_unsafe_preserving_oco: strategy_id=%d account=%s instrument=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument,
@@ -12094,6 +12107,22 @@ class StrategyExecutor:
             )
             return False
         return False
+
+    def _flatten_booking_price(self, strategy: LiveStrategy, fallback: float) -> tuple[float, Optional[float]]:
+        """Return the verified native CT fill price for a successful flatten.
+
+        Every CT caller books only after `_flatten_with_verify` has proved the
+        exact native exit. Never replace that price with a later market bar.
+        Tradovate retains its existing bar-based fallback.
+        """
+        if self.broker != "crosstrade":
+            return fallback, None
+        verified = getattr(strategy, "_session_close_verified_exit_price", None)
+        if verified is None:
+            raise RuntimeError(
+                f"CrossTrade flatten succeeded without verified exit price: strategy_id={strategy.id}"
+            )
+        return float(verified), float(verified)
 
     async def _session_close_has_native_exit_evidence(
         self, strategy: LiveStrategy, base_symbol: str, attempt_started: datetime,
@@ -12838,7 +12867,10 @@ class StrategyExecutor:
             try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                if self._close_position(
+                    strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                ):
                     strategy._last_entry_bar_time = None
 
             except Exception as exc:  # noqa: BLE001 — broker is flat; keep gate closed
@@ -13037,6 +13069,12 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
+        if getattr(strategy, "_last_flatten_refused_before_send", False):
+            log.warning(
+                "orphan_quarantine_skipped_pre_send_refusal: strategy_id=%d instrument=%s",
+                strategy.id, ct_instrument,
+            )
+            return
         if suppress_recovery:
             # A session closeposition may already have cancelled the seat's
             # OCO while its market close was rejected or its fill proof failed.
@@ -16798,6 +16836,10 @@ class StrategyExecutor:
                         log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
                         flat_ok = False
                     if not flat_ok:
+                        if getattr(strategy, "_last_flatten_refused_before_send", False):
+                            # Unsafe send window is a deliberate no-op, not an
+                            # unknown broker outcome. Leave pending work retryable.
+                            continue
                         # #906 (P1): #846 made the flatten DECISION fail-closed; this
                         # is the EXECUTION half. flatten_position returns False (or
                         # raised) on a failed flatten — the position may still be
@@ -19428,7 +19470,10 @@ class StrategyExecutor:
                             if _flatten_ok:
                                 _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                                 _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
-                                if self._close_position(_s, _exit, _EXIT_KIND_FLATTEN):
+                                _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
+                                if self._close_position(
+                                    _s, _exit, _EXIT_KIND_FLATTEN, _verified_exit,
+                                ):
                                     _s._last_entry_bar_time = None
                             else:
                                 # V4.1.16: DLL-triggered flatten failed at the broker.
@@ -19513,7 +19558,10 @@ class StrategyExecutor:
                                 if not _hb_bars.empty
                                 else 0.0
                             )
-                            if self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN):
+                            _hb_exit, _hb_verified_exit = self._flatten_booking_price(_hb, _hb_exit)
+                            if self._close_position(
+                                _hb, _hb_exit, _EXIT_KIND_FLATTEN, _hb_verified_exit,
+                            ):
                                 _hb._last_entry_bar_time = None
                             else:
                                 log.error(
@@ -19631,7 +19679,10 @@ class StrategyExecutor:
                                     # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
                                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                                    exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                                    if self._close_position(
+                                        strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                                    ):
                                         strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
                                 else:
                                     # V4.1.16: ORPHANED. Do NOT close the DB position.
@@ -20068,7 +20119,10 @@ class StrategyExecutor:
                         if flatten_success:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                            if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                            exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                            if self._close_position(
+                                strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                            ):
                                 strategy._last_entry_bar_time = None
                                 # V4.1.16: Sweep recovered the orphan (broker came back).
                                 # Clear quarantine so the strategy can resume next session.

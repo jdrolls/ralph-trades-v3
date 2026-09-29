@@ -150,6 +150,7 @@ class _PendingHarness:
         # Keep this harness permissive so these tests isolate retry semantics.
         self._is_cme_exit_send_safe = lambda **_kwargs: True
         self._notify_flatten_deadline_missed = _noop_async
+        self.broker = "crosstrade"
 
     async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
         return 100.0
@@ -387,6 +388,58 @@ def test_flatten_cross_close_risk_normalisation():
     # empty / missing inputs → safe False (never guard on garbage)
     assert _RiskProbe([a, b])._flatten_cross_close_risk("", "MES.v.0") is False
     assert _RiskProbe([a, b])._flatten_cross_close_risk("SimCT-Apex-1", "") is False
+
+
+def test_unsafe_flatten_refusal_does_not_claim_or_quarantine(monkeypatch):
+    strategy = _Strategy(current_position=1)
+    ct = _ScriptedCT([])
+    harness = _PendingHarness(ct, _pending(strategy))
+    safe = {"value": False}
+    harness._is_cme_exit_send_safe = lambda **_kwargs: safe["value"]
+    harness._notify_flatten_deadline_missed = _noop_async
+    # Use the production quarantine implementation to verify it does not persist
+    # durable recovery suppression for a known no-send result.
+    harness._quarantine_orphan = ex_mod.StrategyExecutor._quarantine_orphan.__get__(
+        harness, type(harness),
+    )
+
+    result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
+        harness, type(harness),
+    )(strategy, "MES.v.0"))
+    assert result is False
+    assert strategy._last_flatten_refused_before_send is True
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert ct.flatten_calls == []
+    # The subsequent caller's generic failure handling must remain harmless.
+    harness._quarantine_orphan(strategy, "MES.v.0", suppress_recovery=True)
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+
+    # A later safe tick remains eligible and performs one verified send.
+    safe["value"] = True
+    result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
+        harness, type(harness),
+    )(strategy, "MES.v.0"))
+    assert result is True
+    assert strategy._last_flatten_refused_before_send is False
+    assert strategy._session_close_verified_exit_price == 100.0
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+
+
+def test_cross_trade_flatten_booking_uses_verified_native_price():
+    strategy = _Strategy()
+    strategy._session_close_verified_exit_price = 101.75
+    harness = type("PriceProbe", (), {"broker": "crosstrade"})()
+    price_fn = ex_mod.StrategyExecutor._flatten_booking_price.__get__(harness, type(harness))
+    assert price_fn(strategy, 99.0) == (101.75, 101.75)
+
+
+def test_flatten_booking_price_keeps_tradovate_bar_fallback():
+    strategy = _Strategy()
+    harness = type("PriceProbe", (), {"broker": "tradovate"})()
+    price_fn = ex_mod.StrategyExecutor._flatten_booking_price.__get__(harness, type(harness))
+    assert price_fn(strategy, 99.0) == (99.0, None)
 
 
 if __name__ == "__main__":
