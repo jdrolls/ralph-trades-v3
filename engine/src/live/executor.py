@@ -11465,13 +11465,18 @@ class StrategyExecutor:
         if await has_fired_once("session_close_safety", subject):
             return True
 
+        recovery_guidance = (
+            "Automatic recovery and counter-orders are suppressed for this session event. "
+            if self.broker == "crosstrade"
+            else "Do not assume automatic recovery has resolved this session event. "
+        )
         msg = (
             "🚨 <b>Ralph session close needs operator verification</b>\n\n"
             f"Strategy: {self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)} "
             f"(id={strategy.id})\n"
             f"Account: {strategy.broker_account_name}\nInstrument: {instrument}\n\n"
-            "The session close or its ledger update could not be confirmed. Automatic recovery "
-            "and counter-orders are suppressed for this session event. Verify the live broker "
+            "The session close or its ledger update could not be confirmed. "
+            f"{recovery_guidance}Verify the live broker "
             "position, working orders, and Ralph ledger before taking manual action.\n"
             f"Alert attempt: {attempt}/3."
         )
