@@ -365,6 +365,28 @@ def test_notify_flatten_failure_suppressed_on_simralph(
     mock_client.assert_not_called()
 
 
+def test_notify_session_flatten_failure_pages_simralph_safety_case(
+    executor: StrategyExecutor,
+) -> None:
+    """A session close failure is an exposed-position safety page, even on SimRalph."""
+    strat = _full_strat("SimRalph-4")
+    fake_post = AsyncMock()
+    fake_post.return_value = SimpleNamespace(raise_for_status=lambda: None)
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.has_fired_once", new=AsyncMock(return_value=False)), \
+         patch("src.live._alert_dedup.record_fired_once", new=AsyncMock()):
+        asyncio.run(executor._notify_flatten_failure(
+            strat, "MES", force_safety_page=True,
+        ))
+
+    fake_post.assert_called_once()
+
+
 def test_notify_flatten_failure_fires_on_copy_trade(
     executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -372,6 +394,7 @@ def test_notify_flatten_failure_fires_on_copy_trade(
     strat = _full_strat("SimCT-Bulenox-2")
 
     fake_post = AsyncMock()
+    fake_post.return_value = SimpleNamespace(raise_for_status=lambda: None)
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None
@@ -421,6 +444,27 @@ def test_notify_flatten_cross_close_blocked_suppressed_on_simralph(
     assert "alert=flatten_cross_close_blocked" in caplog.text
     mock_client.assert_not_called()
     mock_should_fire.assert_not_awaited()  # #239: never mutate dedup state on a suppressed row
+
+
+def test_notify_session_cross_close_blocked_pages_simralph_safety_case(
+    executor: StrategyExecutor,
+) -> None:
+    """A session-close collision can leave a seat open; page even for SimRalph."""
+    strat = _full_strat("SimRalph-4")
+    fake_post = AsyncMock()
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+        delivered = asyncio.run(executor._notify_flatten_cross_close_blocked(
+            strat, ct_instrument="MES.v.0", source="session_close",
+        ))
+
+    assert delivered is True
+    fake_post.assert_called_once()
 
 
 def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(

@@ -10503,7 +10503,11 @@ class StrategyExecutor:
         doctrine: SimRalph has zero real-money exposure; the CRITICAL log at the
         call site is the durable record), and the creds-check runs before dedup
         (#231 M2) so a silent no-op run can never burn the dedup window."""
-        if not _should_alert_for_strategy(strategy):
+        # Session-close cross-close risk can leave a real position open past its
+        # deadline, so retain the safety-page exception used by the deadline
+        # notifier even for SimRalph bench accounts. Other diagnostic sources
+        # remain suppressed on forward-test rows.
+        if source != "session_close" and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=flatten_cross_close_blocked strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -11325,7 +11329,9 @@ class StrategyExecutor:
             delivered=delivered, message=msg,
         )
 
-    async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
+    async def _notify_flatten_failure(
+        self, strategy: LiveStrategy, instrument: str, *, force_safety_page: bool = False,
+    ) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
 
         V4.1.38 / issue #224 and #1011: deduped via Postgres-backed
@@ -11354,7 +11360,7 @@ class StrategyExecutor:
         # V4.1.40 (issue #239): Suppress orphan/flatten-failure alerts on
         # forward-testing rows. SimRalph orphans have zero real-money exposure
         # and the auto-recovery loop / dashboard still surface them.
-        if not _should_alert_for_strategy(strategy):
+        if not force_safety_page and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=flatten_failure strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -11378,7 +11384,8 @@ class StrategyExecutor:
             f"Strategy: {strategy_name} (id={strategy.id})\n"
             f"Instrument: {instrument}\n"
             f"Account: {strategy.broker_account_name}\n"
-            f"Session flatten failed 3x — position still open on NinjaTrader!\n"
+            f"{'Session close could not be confirmed' if force_safety_page else 'Session flatten failed 3x'} — "
+            "position may still be open on NinjaTrader!\n"
             f"Strategy is now quarantined; auto-recovery loop running.\n"
             f"If auto-recovery fails you will receive ONE more message with next steps.\n"
             f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
@@ -12078,7 +12085,9 @@ class StrategyExecutor:
                             strategy, ct_instrument,
                             suppress_recovery=self.broker == "crosstrade",
                         )
-                        await self._notify_flatten_failure(strategy, ct_instrument)
+                        await self._notify_flatten_failure(
+                            strategy, ct_instrument, force_safety_page=True,
+                        )
                         return
                     close_ok = self._close_position(
                         strategy, verified_price, _EXIT_KIND_FLATTEN, verified_price,
@@ -12098,7 +12107,9 @@ class StrategyExecutor:
                         strategy, ct_instrument,
                         suppress_recovery=self.broker == "crosstrade",
                     )
-                    await self._notify_flatten_failure(strategy, ct_instrument)
+                    await self._notify_flatten_failure(
+                        strategy, ct_instrument, force_safety_page=True,
+                    )
             else:
                 if self.broker == "crosstrade" and getattr(
                     strategy, "_last_flatten_refused_before_send", False,
@@ -12115,7 +12126,9 @@ class StrategyExecutor:
                     strategy, ct_instrument,
                     suppress_recovery=self.broker == "crosstrade",
                 )
-                await self._notify_flatten_failure(strategy, ct_instrument)
+                await self._notify_flatten_failure(
+                    strategy, ct_instrument, force_safety_page=True,
+                )
         except Exception as exc:  # noqa: BLE001 — a claimed close must always surface its failure
             log.critical(
                 "session_flatten_exception: strategy_id=%d account=%s instrument=%s send_started=%s error=%s",
@@ -12135,7 +12148,9 @@ class StrategyExecutor:
                     )
             try:
                 if send_started:
-                    await self._notify_flatten_failure(strategy, ct_instrument)
+                    await self._notify_flatten_failure(
+                        strategy, ct_instrument, force_safety_page=True,
+                    )
                 else:
                     await self._notify_flatten_deadline_missed(
                         strategy, ct_instrument,

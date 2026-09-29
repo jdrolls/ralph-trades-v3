@@ -234,7 +234,9 @@ async def test_session_flatten_does_not_resend_an_ack_with_unknown_broker_outcom
 
     assert len(broker.send_times) == 1
     assert broker.open is True
-    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+    executor._notify_flatten_failure.assert_awaited_once_with(
+        strategy, "NQ.v.0", force_safety_page=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -640,7 +642,9 @@ async def test_ack_without_fill_sends_once_then_pages_without_a_retry_after_cuto
     assert broker.open is True
     assert strategy.current_position == 1
     assert broker.reads == [("SimRalph-4", True)]
-    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+    executor._notify_flatten_failure.assert_awaited_once_with(
+        strategy, "NQ.v.0", force_safety_page=True,
+    )
 
     # The per-seat claim owns the unknown result on every later in-window pass.
     await executor._flatten_session_strategy(strategy)
@@ -742,7 +746,9 @@ async def test_session_close_empty_snapshot_and_ack_without_native_fill_keeps_le
     executor._quarantine_orphan.assert_called_once_with(
         strategy, "NQ.v.0", suppress_recovery=True,
     )
-    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+    executor._notify_flatten_failure.assert_awaited_once_with(
+        strategy, "NQ.v.0", force_safety_page=True,
+    )
 
 
 def test_early_close_moves_flatten_deadline_and_reconcile_guard_forward(monkeypatch) -> None:
@@ -1091,7 +1097,9 @@ async def test_session_close_quarantines_when_broker_fill_cannot_be_committed(mo
     executor._quarantine_orphan.assert_called_once_with(
         strategy, "NQ.v.0", suppress_recovery=True,
     )
-    executor._notify_flatten_failure.assert_awaited_once_with(strategy, "NQ.v.0")
+    executor._notify_flatten_failure.assert_awaited_once_with(
+        strategy, "NQ.v.0", force_safety_page=True,
+    )
 
 
 @pytest.mark.asyncio
