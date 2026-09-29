@@ -124,6 +124,47 @@ def validate_broker_flat(positions: Sequence[Mapping[str, Any]],
             )
 
 
+def validate_account_scoped_flat(
+    positions: Sequence[Mapping[str, Any]],
+    orders: Sequence[Mapping[str, Any]],
+    account: str,
+) -> None:
+    """Require exact-account NT8 reads to return only the requested flat account."""
+    expected = _normalize_account(account)
+    for item in positions:
+        if not isinstance(item, Mapping) or not item.get("account"):
+            raise ReconciliationBlocked(
+                "account-scoped broker positions contain a row without account identity"
+            )
+        if _normalize_account(item["account"]) != expected:
+            raise ReconciliationBlocked(
+                "account-scoped broker positions returned a different account"
+            )
+        try:
+            nonzero = Decimal(str(item.get("quantity"))) != 0
+        except Exception as exc:  # noqa: BLE001
+            raise ReconciliationBlocked(
+                "account-scoped broker position quantity is malformed"
+            ) from exc
+        if nonzero:
+            raise ReconciliationBlocked(
+                f"broker still reports {account} position: {item.get('instrument')}"
+            )
+    for item in orders:
+        if not isinstance(item, Mapping) or not item.get("account"):
+            raise ReconciliationBlocked(
+                "account-scoped broker orders contain a row without account identity"
+            )
+        if _normalize_account(item["account"]) != expected:
+            raise ReconciliationBlocked(
+                "account-scoped broker orders returned a different account"
+            )
+        raise ReconciliationBlocked(
+            f"broker still reports a working {account} order: "
+            f"{item.get('instrument')} id={item.get('id') or item.get('orderId')}"
+        )
+
+
 def _normalize_account(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ReconciliationBlocked("broker account identity is blank or malformed")
@@ -478,14 +519,19 @@ def apply_plan(session: Any, snapshot: Mapping[str, Any], plan: Plan) -> None:
 async def _broker_snapshot() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from src.crosstrade.client import CrossTradeClient
 
-    # The client supplies CrossTradeAuth from its environment when omitted;
-    # both raw endpoints below raise on degraded/error responses in strict mode.
+    # The client supplies CrossTradeAuth from its environment when omitted.
+    # Global NT8 reads validate success/count completeness; exact-account routes
+    # independently cross-check the target account using their documented
+    # no-count envelopes. The legacy ?account= query filter is not trustworthy.
     client = CrossTradeClient()
     try:
         positions = await client.get_positions(raise_on_degraded=True)
         orders = await client.get_orders(raise_on_degraded=True)
+        account_positions = await client.get_positions(ACCOUNT, raise_on_degraded=True)
+        account_orders = await client.get_orders(ACCOUNT, raise_on_degraded=True)
         if not isinstance(positions, list) or not isinstance(orders, list):
             raise ReconciliationBlocked("CrossTrade strict reads returned malformed collections")
+        validate_account_scoped_flat(account_positions, account_orders, ACCOUNT)
         return positions, orders
     finally:
         await client.close()

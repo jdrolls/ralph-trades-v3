@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import sys
 from pathlib import Path
+import asyncio
 
 import pytest
 
@@ -169,6 +170,76 @@ def test_broker_preflight_normalizes_account_case_and_whitespace():
         fix.validate_broker_flat(
             [{"account": " simralph-4 ", "instrument": "NQ DEC26", "quantity": 1}], []
         )
+
+
+def test_account_scoped_preflight_requires_matching_identity_and_flatness():
+    fix.validate_account_scoped_flat([], [], "SimRalph-4")
+    with pytest.raises(fix.ReconciliationBlocked, match="without account identity"):
+        fix.validate_account_scoped_flat(
+            [{"instrument": "NQ DEC26", "quantity": 0}], [], "SimRalph-4",
+        )
+    with pytest.raises(fix.ReconciliationBlocked, match="different account"):
+        fix.validate_account_scoped_flat(
+            [{"account": "SimRalph-3", "instrument": "NQ DEC26", "quantity": 0}],
+            [], "SimRalph-4",
+        )
+    with pytest.raises(fix.ReconciliationBlocked, match="position"):
+        fix.validate_account_scoped_flat(
+            [{"account": "simralph-4", "instrument": "NQ DEC26", "quantity": 1}],
+            [], "SimRalph-4",
+        )
+    with pytest.raises(fix.ReconciliationBlocked, match="working"):
+        fix.validate_account_scoped_flat(
+            [], [{"account": "SimRalph-4", "instrument": "NQ DEC26", "id": "o-1"}],
+            "SimRalph-4",
+        )
+
+
+def test_broker_snapshot_uses_global_and_exact_account_strict_reads(monkeypatch):
+    calls = []
+
+    class Client:
+        async def get_positions(self, account=None, *, raise_on_degraded=False):
+            calls.append(("positions", account, raise_on_degraded))
+            return []
+
+        async def get_orders(self, account=None, *, raise_on_degraded=False):
+            calls.append(("orders", account, raise_on_degraded))
+            return []
+
+        async def close(self):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules, "src.crosstrade.client",
+        type("ClientModule", (), {"CrossTradeClient": Client}),
+    )
+    assert asyncio.run(fix._broker_snapshot()) == ([], [])
+    assert calls == [
+        ("positions", None, True), ("orders", None, True),
+        ("positions", "SimRalph-4", True), ("orders", "SimRalph-4", True),
+    ]
+
+
+def test_broker_snapshot_blocks_account_scoped_row_without_identity(monkeypatch):
+    class Client:
+        async def get_positions(self, account=None, *, raise_on_degraded=False):
+            if account is None:
+                return []
+            return [{"instrument": "NQ DEC26", "quantity": 0}]
+
+        async def get_orders(self, account=None, *, raise_on_degraded=False):
+            return []
+
+        async def close(self):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules, "src.crosstrade.client",
+        type("ClientModule", (), {"CrossTradeClient": Client}),
+    )
+    with pytest.raises(fix.ReconciliationBlocked, match="without account identity"):
+        asyncio.run(fix._broker_snapshot())
 
 
 class FakeResult:
