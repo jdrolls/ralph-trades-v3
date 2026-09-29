@@ -64,7 +64,7 @@ class CrossTradeClient:
             if self._client and not self._client.is_closed:
                 await self._client.aclose()
         except Exception as e:
-            log.warning("crosstrade_client_recycle_error: %s", str(e))
+            log.warning("crosstrade_client_recycle_error: error_type=%s", type(e).__name__)
         finally:
             self._client = None
 
@@ -138,13 +138,9 @@ class CrossTradeClient:
                 return resp.json()
 
             except httpx.HTTPStatusError as e:
-                try:
-                    body = e.response.text[:500]
-                except Exception:
-                    body = "<unreadable>"
                 log.error(
-                    "crosstrade_api_error: status=%d path=%s body=%s",
-                    e.response.status_code, path, body,
+                    "crosstrade_api_error: status=%d path=%s",
+                    e.response.status_code, path,
                 )
                 if attempt < max_retries - 1 and e.response.status_code >= 500:
                     wait = 2 ** (attempt + 1)
@@ -155,7 +151,7 @@ class CrossTradeClient:
                     await asyncio.sleep(wait)
                     continue
                 raise CrossTradeAPIError(
-                    f"CrossTrade API error {e.response.status_code}: {body}"
+                    f"CrossTrade API error {e.response.status_code} for {method} {path}"
                 )
 
             except (
@@ -173,12 +169,14 @@ class CrossTradeClient:
                 if attempt < max_retries - 1:
                     wait = 2 ** (attempt + 1)
                     log.warning(
-                        "crosstrade_connection_error: error=%s wait=%d attempt=%d",
-                        str(e), wait, attempt,
+                        "crosstrade_connection_error: error_type=%s wait=%d attempt=%d",
+                        type(e).__name__, wait, attempt,
                     )
                     await asyncio.sleep(wait)
                     continue
-                raise CrossTradeAPIError(f"Connection failed after {max_retries} retries: {str(e)}")
+                raise CrossTradeAPIError(
+                    f"Connection failed after {max_retries} retries ({type(e).__name__})"
+                )
 
         raise CrossTradeAPIError(f"Request failed after {max_retries} retries: {path}")
 
@@ -417,7 +415,7 @@ class CrossTradeClient:
             raise CrossTradeAPIError(
                 f"degraded {endpoint} response ('{key}' was not a list)"
             )
-        if require_count:
+        if require_count or "count" in result:
             count = result.get("count")
             if (
                 isinstance(count, bool)
@@ -453,8 +451,10 @@ class CrossTradeClient:
             result = await self.get(f"/executions?account={account}")
         else:
             result = await self.get("/executions")
-        if raise_on_degraded and isinstance(result, dict) and result.get("success") is False:
-            raise CrossTradeAPIError(f"failed /executions response: {str(result)[:200]}")
+        if raise_on_degraded:
+            return self._strict_read_rows(
+                result, key="executions", endpoint="/executions", require_count=False,
+            )
         if isinstance(result, dict) and "executions" in result:
             executions = result["executions"]
             if isinstance(executions, list):
