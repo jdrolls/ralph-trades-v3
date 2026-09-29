@@ -428,6 +428,7 @@ async def test_critical_alert_reports_working_orders_without_guessed_cause(monke
 
         async def post(self, _url, json):
             messages.append(json["text"])
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"ok": True})
 
     monkeypatch.setattr(config_module, "get_settings", lambda: _settings())
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: FakeHttpClient())
