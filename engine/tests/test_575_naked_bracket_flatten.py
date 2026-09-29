@@ -38,6 +38,10 @@ def _make_strategy(
     s.winner_name = "donchian_breakout"
     s.current_position = 1
     s.follower_accounts = []
+    # Production LiveStrategy rows hydrate this durable safety flag as a bool.
+    # An unset MagicMock attribute is truthy, which would make the response
+    # path treat the fixture as already quarantined and skip the flatten.
+    s.orphan_recovery_suppressed = False
     # Real dict so int(parameters.get("tp_ticks", 0) or 0) works (a MagicMock
     # would raise in int()). Bracket-intent = both tick counts positive.
     s.parameters = {"tp_ticks": tp_ticks, "sl_ticks": sl_ticks}
