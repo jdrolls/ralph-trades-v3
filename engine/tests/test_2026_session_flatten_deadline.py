@@ -309,17 +309,15 @@ def test_day_session_missed_close_uses_latest_completed_trading_date() -> None:
     assert executor._session_flatten_missed_close(strategy) is None
 
 
-def test_transient_early_close_failure_does_not_consume_later_missed_close_alert(monkeypatch) -> None:
-    """Calendar uncertainty retries; only an actual product close gets deduped."""
+def test_calendar_failure_alert_is_deduped_separately_from_actual_missed_close(monkeypatch) -> None:
+    """Unknown deadline pages once but leaves the eventual real-close alert free."""
     clock = FakeClock(datetime(2026, 11, 27, 12, 59, tzinfo=ET))
     executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
     close = datetime(2026, 11, 27, 13, 0, tzinfo=ET)
-    calls = 0
+    calendar_available = False
 
     def transient_then_known(_strategy, _now):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        if not calendar_available:
             raise RuntimeError("calendar provider temporarily unavailable")
         return close.astimezone(timezone.utc)
 
@@ -332,13 +330,22 @@ def test_transient_early_close_failure_does_not_consume_later_missed_close_alert
     awaitable = executor._session_flatten_deadline_monitor()
     asyncio.run(awaitable)
     assert executor._session_flatten_missed_dates == {}
-    executor._notify_flatten_deadline_missed.assert_not_awaited()
+    assert executor._session_flatten_calendar_alerted_dates[strategy.id] == clock.now.date()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert "product calendar unavailable" in executor._notify_flatten_deadline_missed.await_args.args[2]
 
+    # Repeated provider failure on the same monitor date is deduped, while the
+    # separate actual-close key remains available after calendar recovery.
+    executor.running = True
+    asyncio.run(executor._session_flatten_deadline_monitor())
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+    calendar_available = True
     clock.now = datetime(2026, 11, 27, 13, 1, tzinfo=ET)
     assert executor._session_flatten_missed_close(strategy) == close
     executor.running = True
     asyncio.run(executor._session_flatten_deadline_monitor())
-    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._notify_flatten_deadline_missed.await_count == 2
     assert executor._session_flatten_missed_dates[strategy.id] == close.date()
 
 

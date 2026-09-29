@@ -11467,6 +11467,7 @@ class StrategyExecutor:
                     "session_flatten_missed_close_calendar_unavailable: strategy_id=%d error=%s",
                     strategy.id, exc,
                 )
+                self._record_session_flatten_calendar_failure(strategy, now)
                 # A calendar lookup failure is not evidence that the close
                 # passed. Returning ``now`` would consume the monitor's
                 # per-close alert key and suppress a later real deadline.
@@ -11500,6 +11501,7 @@ class StrategyExecutor:
                         "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
                         strategy.id, session_date, exc,
                     )
+                    self._record_session_flatten_calendar_failure(strategy, now)
                     return None
                 if product_close is not None:
                     close = min(close, product_close.astimezone(close.tzinfo))
@@ -11537,12 +11539,23 @@ class StrategyExecutor:
                     "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
                     strategy.id, close.date(), exc,
                 )
+                self._record_session_flatten_calendar_failure(strategy, now)
                 return None
             if product_close is not None:
                 close = min(close, product_close.astimezone(close.tzinfo))
             if close <= now:
                 return close
         return None
+
+    def _record_session_flatten_calendar_failure(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> None:
+        """Record a separately deduped alert signal without claiming a close date."""
+        failures = getattr(self, "_session_flatten_calendar_failure_dates", None)
+        if failures is None:
+            failures = {}
+            self._session_flatten_calendar_failure_dates = failures
+        failures[strategy.id] = now.date()
 
     def _session_flatten_deadline_passed(self, strategy: LiveStrategy) -> bool:
         """Return whether a configured session close is overdue and unflattened."""
@@ -11750,31 +11763,49 @@ class StrategyExecutor:
                 due = self._snapshot_session_flatten_candidates()
                 if due:
                     await self._flatten_session_snapshot(due)
-                else:
-                    for strategy in tuple(self.strategies):
-                        missed_close = self._session_flatten_missed_close(strategy)
-                        if missed_close is None:
-                            continue
-                        missed_dates = getattr(self, "_session_flatten_missed_dates", None)
-                        if missed_dates is None:
-                            missed_dates = {}
-                            self._session_flatten_missed_dates = missed_dates
-                        # Deduplicate by the actual session close, not the
-                        # monitor's calendar date. A Friday-started overnight
-                        # session closes Saturday and remains one miss through
-                        # the weekend gap.
-                        session_date = missed_close.date()
-                        if missed_dates.get(strategy.id) == session_date:
-                            continue
-                        missed_dates[strategy.id] = session_date
-                        instrument = strategy.live_instrument_id or strategy.instrument_id
-                        log.critical(
-                            "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
-                            strategy.id, strategy.broker_account_name, instrument,
-                        )
-                        await self._notify_flatten_deadline_missed(
-                            strategy, instrument, "position remained open after the configured session close",
-                        )
+                for strategy in tuple(self.strategies):
+                    missed_close = self._session_flatten_missed_close(strategy)
+                    instrument = strategy.live_instrument_id or strategy.instrument_id
+
+                    failure_dates = getattr(self, "_session_flatten_calendar_failure_dates", {})
+                    failure_date = failure_dates.get(strategy.id)
+                    if failure_date is not None and getattr(strategy, "current_position", 0) != 0:
+                        alerted_dates = getattr(self, "_session_flatten_calendar_alerted_dates", None)
+                        if alerted_dates is None:
+                            alerted_dates = {}
+                            self._session_flatten_calendar_alerted_dates = alerted_dates
+                        if alerted_dates.get(strategy.id) != failure_date:
+                            alerted_dates[strategy.id] = failure_date
+                            log.critical(
+                                "session_flatten_calendar_unavailable: strategy_id=%d account=%s instrument=%s date=%s",
+                                strategy.id, strategy.broker_account_name, instrument, failure_date,
+                            )
+                            await self._notify_flatten_deadline_missed(
+                                strategy, instrument,
+                                "product calendar unavailable; session close cannot be verified and position remains open",
+                            )
+
+                    if missed_close is None:
+                        continue
+                    missed_dates = getattr(self, "_session_flatten_missed_dates", None)
+                    if missed_dates is None:
+                        missed_dates = {}
+                        self._session_flatten_missed_dates = missed_dates
+                    # Deduplicate by the actual session close, not the
+                    # monitor's calendar date. A Friday-started overnight
+                    # session closes Saturday and remains one miss through
+                    # the weekend gap.
+                    session_date = missed_close.date()
+                    if missed_dates.get(strategy.id) == session_date:
+                        continue
+                    missed_dates[strategy.id] = session_date
+                    log.critical(
+                        "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, instrument,
+                    )
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument, "position remained open after the configured session close",
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — one malformed seat cannot kill the timer
