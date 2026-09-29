@@ -56,6 +56,19 @@ def test_rejects_unsupported_state_and_bad_geometry():
                                       "class_name": "Text", "automation_id": None,
                                       "value_token": None,
                                       "bounds": {"x": 0, "y": 0, "width": 0, "height": 2}}]), *IDENTITY)
+    fractional = payload(rows=[{"name_token": "c" * 64, "state": None,
+                                "class_name": None, "automation_id": None,
+                                "value_token": None,
+                                "bounds": {"x": 0.5, "y": -1.25, "width": 0.5, "height": 2.25}}])
+    assert scoped.validate(fractional, *IDENTITY)["rows"][0]["bounds"]["width"] == 0.5
+
+
+def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_controls():
+    source = (Path(__file__).resolve().parents[1]
+              / "ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1").read_text()
+    assert "Optional-Id" in source
+    assert "Walk-Bounded" in source
+    assert "scrolls.Count -ne 1" in source
 
 
 def test_child_is_started_without_a_terminal(monkeypatch):

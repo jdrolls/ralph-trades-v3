@@ -42,35 +42,59 @@ try {
      automation_id=$aid; name_token=Token ([string]$e.Current.Name); bounds=$bounds; enabled=[bool]$e.Current.IsEnabled;
      offscreen=[bool]$e.Current.IsOffscreen; patterns=@($e.GetSupportedPatterns()|ForEach-Object {$_.ProgrammaticName})}
  }
- $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
- $tabControl=$walker.GetFirstChild($root)
- $selected=@()
- while ($tabControl) {
-   if ($tabControl.Current.ControlType -eq [System.Windows.Automation.ControlType]::Tab) {
-     $tab=$walker.GetFirstChild($tabControl)
-     while ($tab) {
-       if ($tab.Current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) {
-         try { $sel=$tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } catch { $sel=$false }
-         if ($sel) { $selected += $tab }
-       }
-       $tab=$walker.GetNextSibling($tab)
-     }
+ function Optional-Id([string]$value) {
+   if ([string]::IsNullOrEmpty($value)) { return $null }
+   if ($value -notmatch $safeId) { return $null }
+   return $value
+ }
+ function Assert-Owned($e) {
+   if (-not $e -or $e.Current.ProcessId -ne $ExpectedProcessId) { throw 'foreign' }
+ }
+ function Walk-Bounded($start, [int]$limit) {
+   $q=New-Object 'System.Collections.Generic.Queue[object]'; $q.Enqueue($start)
+   $seen=@{}; $items=New-Object 'System.Collections.Generic.List[object]'
+   while ($q.Count -gt 0) {
+     if ($items.Count -ge $limit) { throw 'bound' }
+     $e=$q.Dequeue(); Assert-Owned $e
+     $id=[string]::Join(',', [int[]]$e.GetRuntimeId())
+     if ($seen.ContainsKey($id)) { throw 'repeat' }
+     $seen[$id]=$true; $items.Add($e)
+     $c=$walker.GetFirstChild($e)
+     while ($c) { $q.Enqueue($c); $c=$walker.GetNextSibling($c) }
    }
-   $tabControl=$walker.GetNextSibling($tabControl)
+   return ,$items
+ }
+ $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+ $rootItems=Walk-Bounded $root 128
+ $selected=@()
+ foreach ($candidate in $rootItems) {
+   if ($candidate.Current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) {
+     try { $sel=$candidate.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } catch { $sel=$false }
+     if ($sel) { $selected += $candidate }
+   }
  }
  if ($selected.Count -ne 1) { throw 'selected_tab' }
- $tab=$selected[0]; $q=New-Object 'System.Collections.Generic.Queue[object]'; $q.Enqueue($tab); $seen=@{}; $apex=@()
- while ($q.Count -gt 0) {
-   if ($seen.Count -ge 64) { throw 'bound' }; $e=$q.Dequeue(); $id=[string]::Join(',',[int[]]$e.GetRuntimeId()); if ($seen.ContainsKey($id)) { throw 'repeat' }; $seen[$id]=$true
-   if ($e.Current.ClassName -eq 'ApexCopierTab') { $apex += $e }
-   $c=$walker.GetFirstChild($e); while ($c) { $q.Enqueue($c); $c=$walker.GetNextSibling($c) }
- }
+ $tab=$selected[0]; $tabItems=Walk-Bounded $tab 64; $apex=@($tabItems | Where-Object { $_.Current.ClassName -ceq 'ApexCopierTab' })
  if ($apex.Count -ne 1) { throw 'apex_tab' }
- $scroll=$null; $q=New-Object 'System.Collections.Generic.Queue[object]'; $q.Enqueue($apex[0]); $seen=@{}
- while ($q.Count -gt 0) { if ($seen.Count -ge 64) { throw 'bound' }; $e=$q.Dequeue(); $id=[string]::Join(',',[int[]]$e.GetRuntimeId()); if ($seen.ContainsKey($id)) { throw 'repeat' }; $seen[$id]=$true; if ($e.Current.ClassName -eq 'ScrollViewer') { $scroll=$e; break }; $c=$walker.GetFirstChild($e); while ($c) { $q.Enqueue($c); $c=$walker.GetNextSibling($c) } }
- if (-not $scroll) { throw 'scroll_view' }
- $master=$null; $masterCount=0; $instrument=$null; $c=$walker.GetFirstChild($apex[0]); while ($c) { if ($c.Current.AutomationId -eq 'accountSelector') { try { $sel=$c.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.Selection; $masterCount=$sel.Count; if ($sel.Count -eq 1) { $master=Token ([string]$sel[0].Current.Name) } } catch { $master=$null; $masterCount=0 } }; if ($c.Current.AutomationId -eq 'InstrumentSelector') { try { $instrument=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { $instrument=$null } }; $c=$walker.GetNextSibling($c) }
- $rows=@(); $c=$walker.GetFirstChild($scroll); while ($c) { if ($rows.Count -ge 96) { throw 'bound' }; $label=$c.Current.Name; $state=$null; if ($label -ceq 'ON' -or $label -ceq 'OFF') { $state=$label }; $value=$null; try { $value=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch {}; $class=$c.Current.ClassName; $aid=$c.Current.AutomationId; if ($class -and $class -notmatch $safeId) { $class=$null }; if ($aid -and $aid -notmatch $safeId) { $aid=$null }; $r=$c.Current.BoundingRectangle; $b=@([double]$r.X,[double]$r.Y,[double]$r.Width,[double]$r.Height); $bounds=$null; if (-not $c.Current.IsOffscreen -and $b[2] -gt 0 -and $b[3] -gt 0) { if ($b[0] -lt -10000 -or $b[0] -gt 10000 -or $b[1] -lt -10000 -or $b[1] -gt 10000 -or $b[2] -gt 10000 -or $b[3] -gt 10000) { throw 'bounds' }; $bounds=[ordered]@{x=$b[0];y=$b[1];width=$b[2];height=$b[3]} }; $rows += [ordered]@{name_token=(Token $label); state=$state; class_name=$class; automation_id=$aid; value_token=if ($null -eq $value) {$null} else {Token $value}; bounds=$bounds}; $c=$walker.GetNextSibling($c) }
+ $apexItems=Walk-Bounded $apex[0] 64; $scrolls=@($apexItems | Where-Object { $_.Current.ClassName -ceq 'ScrollViewer' })
+ if ($scrolls.Count -ne 1) { throw 'scroll_view' }
+ $scroll=$scrolls[0]
+ $master=$null; $masterCount=0; $instrument=$null
+ foreach ($c in $apexItems) {
+   if ((Optional-Id ([string]$c.Current.AutomationId)) -ceq 'accountSelector') { try { $sel=$c.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.Selection; $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $master=Token ([string]$sel[0].Current.Name) } } catch { $master=$null; $masterCount=0 } }
+   if ((Optional-Id ([string]$c.Current.AutomationId)) -ceq 'InstrumentSelector') { try { $instrument=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { $instrument=$null } }
+ }
+ $rows=@(); $rowItems=Walk-Bounded $scroll 96
+ foreach ($c in $rowItems) {
+   if ($c -eq $scroll) { continue }
+   if ($rows.Count -ge 96) { throw 'bound' }
+   $label=[string]$c.Current.Name; $state=$null; if ($label -ceq 'ON' -or $label -ceq 'OFF') { $state=$label }
+   $value=$null; try { $value=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch {}
+   $class=Optional-Id ([string]$c.Current.ClassName); $aid=Optional-Id ([string]$c.Current.AutomationId)
+   $r=$c.Current.BoundingRectangle; $b=@([double]$r.X,[double]$r.Y,[double]$r.Width,[double]$r.Height); $bounds=$null
+   if (-not $c.Current.IsOffscreen -and $b[2] -gt 0 -and $b[3] -gt 0) { if ($b[0] -lt -10000 -or $b[0] -gt 10000 -or $b[1] -lt -10000 -or $b[1] -gt 10000 -or $b[2] -gt 10000 -or $b[3] -gt 10000) { throw 'bounds' }; $bounds=[ordered]@{x=$b[0];y=$b[1];width=$b[2];height=$b[3]} }
+   $rows += [ordered]@{name_token=(Token $label); state=$state; class_name=$class; automation_id=$aid; value_token=if ($null -eq $value) {$null} else {Token $value}; bounds=$bounds}
+ }
  Assert-Target; if ($root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window' }
  $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);captured_at=[DateTime]::UtcNow.ToString('o')}
  $json=$out|ConvertTo-Json -Depth 8 -Compress; if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 131072) { throw 'output' }; [Console]::Out.Write($json)

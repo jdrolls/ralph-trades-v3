@@ -79,7 +79,7 @@ def _bounds(value: object) -> None:
     if (type(value) is not dict or set(value) != {"x", "y", "width", "height"}
             or any(type(value[k]) not in (int, float) or not math.isfinite(value[k]) for k in value)
             or not -10000 <= value["x"] <= 10000 or not -10000 <= value["y"] <= 10000
-            or not 1 <= value["width"] <= 10000 or not 1 <= value["height"] <= 10000):
+            or not 0 < value["width"] <= 10000 or not 0 < value["height"] <= 10000):
         raise ScopedInspectionError("validation_bounds")
 
 
