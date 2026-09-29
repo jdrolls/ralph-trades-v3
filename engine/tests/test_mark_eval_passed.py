@@ -657,6 +657,25 @@ def test_postpass_page_is_audited_even_without_credentials_and_uses_account_subj
     }
 
 
+def test_no_telegram_postpass_page_is_undelivered_and_audited_for_retry():
+    captured = {}
+
+    def _notify(alert_type, subject_id, severity, message, **kwargs):
+        captured.update(alert_type=alert_type, subject_id=subject_id, kwargs=kwargs)
+        return False
+
+    with patch.object(mep, "notify", _notify):
+        delivered, reason = mep.send_telegram(
+            "MANUAL EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR",
+            no_telegram=True,
+            subject_id="241",
+        )
+
+    assert not delivered and reason == "FAILED:delivery"
+    assert captured["subject_id"] == "241"
+    assert captured["kwargs"]["suppress_telegram"] is True
+
+
 # ---------------------------------------------------------------------------
 # Invalid peak-balance
 # ---------------------------------------------------------------------------

@@ -872,7 +872,7 @@ def test_pending_postpass_page_retries_and_resolves_from_append_only_audit():
         attempts = etm.retry_pending_postpass_pages(session, object(), False)
 
     assert attempts == 1
-    assert "alert_fires" in session.sql and "pfa.status = 'eval_passed'" in session.sql
+    assert "alert_fires" in session.sql and "pfa.status = 'eval_passed'" not in session.sql
     assert "ORDER BY af.fired_at DESC, af.id DESC" in session.sql
     assert sent[0][0] == 17 and "NEEDS OPERATOR" in sent[0][1]
 
@@ -883,3 +883,14 @@ def test_pending_postpass_page_retries_and_resolves_from_append_only_audit():
          patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, no_tg: sent.append((aid, msg)) or True):
         assert etm.retry_pending_postpass_pages(session, object(), False) == 1
     assert "EXPOSURE CLEARED" in sent[-1][1]
+
+
+def test_explicit_no_telegram_still_records_retryable_critical_fire(monkeypatch):
+    captured = {}
+    fake_notify = lambda *args, **kwargs: captured.update(kwargs) or False
+    fake_module = SimpleNamespace(notify=fake_notify)
+    with patch.dict(sys.modules, {"notify": fake_module}):
+        delivered = etm.send_postpass_exposure_page(17, "critical", no_telegram=True)
+
+    assert delivered is False
+    assert captured["suppress_telegram"] is True

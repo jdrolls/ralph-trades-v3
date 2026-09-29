@@ -188,7 +188,6 @@ PENDING_POSTPASS_EXPOSURE_PAGES_QUERY = text(
            ORDER BY af.fired_at DESC, af.id DESC
            LIMIT 1
       ) latest ON NOT latest.delivered
-     WHERE pfa.status = 'eval_passed'
      ORDER BY pfa.id
     """
 )
@@ -316,27 +315,28 @@ def send_telegram(message: str, no_telegram: bool) -> None:
 
 def send_postpass_exposure_page(account_id: int, message: str, no_telegram: bool) -> bool:
     """Send and audit a retryable critical page, including missing credentials."""
-    if no_telegram:
-        log.error("postpass_exposure_page_suppressed: account_id=%s --no-telegram", account_id)
-        return False
     scripts_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../scripts"))
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     from notify import notify
 
-    return bool(notify(
-        "eval_pass_postcommit_broker_exposure",
-        str(account_id),
-        "CRITICAL",
-        message,
-        source="engine/src/jobs/eval_threshold_monitor.py",
-        parse_mode=None,
-        timeout=TELEGRAM_HTTP_TIMEOUT,
-    ))
+    delivered = bool(notify(
+            "eval_pass_postcommit_broker_exposure",
+            str(account_id),
+            "CRITICAL",
+            message,
+            source="engine/src/jobs/eval_threshold_monitor.py",
+            parse_mode=None,
+            timeout=TELEGRAM_HTTP_TIMEOUT,
+            suppress_telegram=no_telegram,
+        ))
+    if no_telegram:
+        log.error("postpass_exposure_page_suppressed: account_id=%s --no-telegram", account_id)
+    return delivered
 
 
 def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
-    """Retry latest failed post-pass page for each still-passed account.
+    """Retry latest failed post-pass page for each existing account.
 
     A recovered account gets an explicit delivered resolution page, so the
     append-only latest-fire selector stops retrying without deleting evidence.

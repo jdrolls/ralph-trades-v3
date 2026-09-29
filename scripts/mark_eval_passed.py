@@ -63,6 +63,7 @@ Exit codes:
     4  — gotcha-83 trigger raised during disable loop (TOCTOU)
     5  — user declined the confirmation prompt
     6  — unexpected DB / runtime error
+    7  — pass committed, but post-pass critical exposure page was not delivered
 
 Refs:
     - Parent: #336 (Phase 3)
@@ -190,11 +191,11 @@ def send_telegram(message: str, no_telegram: bool, *, subject_id: str = "-") -> 
     Per eval_threshold_monitor M3 (issue #340): we do NOT set parse_mode.
     A stray '<' in a Telegram message body otherwise causes 400.
     """
-    if no_telegram:
+    critical_postpass_page = "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message
+    if no_telegram and not critical_postpass_page:
         log.info("telegram_send: SKIPPED:--no-telegram")
         return True, "SKIPPED:--no-telegram"
-    critical_postpass_page = "POST-PASS BROKER EXPOSURE NEEDS OPERATOR" in message
-    if (not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID) and not critical_postpass_page:
+    if (not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID) and not critical_postpass_page and not no_telegram:
         log.warning(
             "telegram_send: SKIPPED — TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing"
         )
@@ -227,6 +228,7 @@ def send_telegram(message: str, no_telegram: bool, *, subject_id: str = "-") -> 
             source="scripts/mark_eval_passed.py",
             parse_mode=None,
             timeout=TELEGRAM_HTTP_TIMEOUT,
+            suppress_telegram=no_telegram and critical_postpass_page,
         )
         if not delivered:
             log.error("telegram_send: FAILED:delivery")

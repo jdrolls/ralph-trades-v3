@@ -338,8 +338,13 @@ def notify(
     decision=None,
     outcome: str = DEFAULT_OUTCOME,
     dry_run: bool = False,
+    suppress_telegram: bool = False,
 ) -> bool:
-    """Apply policy/dedup, attempt transport, then append one audit row."""
+    """Apply policy/dedup, attempt transport, then append one audit row.
+
+    ``suppress_telegram`` is for explicit no-push operation modes that still
+    need a durable undelivered audit row for critical retry workflows.
+    """
     outcome = validate_outcome(outcome)
     policy_decision = decision or decide_delivery(
         severity,
@@ -380,18 +385,21 @@ def notify(
         if dedup_minutes is not None:
             fire_now = should_fire(alert_type, subject_id, dedup_minutes)
         if fire_now and not dry_run:
-            _load_telegram_environment()
-            if not os.environ.get("TELEGRAM_BOT_TOKEN") or not os.environ.get(
-                "TELEGRAM_CHAT_ID"
-            ):
-                log.warning("Telegram creds missing — alert NOT sent: %s", alert_type)
+            if suppress_telegram:
+                log.warning("Telegram delivery explicitly suppressed: %s", alert_type)
             else:
-                delivered = send_telegram(
-                    message,
-                    parse_mode=parse_mode,
-                    disable_web_page_preview=disable_web_page_preview,
-                    timeout=timeout,
-                )
+                _load_telegram_environment()
+                if not os.environ.get("TELEGRAM_BOT_TOKEN") or not os.environ.get(
+                    "TELEGRAM_CHAT_ID"
+                ):
+                    log.warning("Telegram creds missing — alert NOT sent: %s", alert_type)
+                else:
+                    delivered = send_telegram(
+                        message,
+                        parse_mode=parse_mode,
+                        disable_web_page_preview=disable_web_page_preview,
+                        timeout=timeout,
+                    )
 
     if fire_now and not dry_run:
         try:
