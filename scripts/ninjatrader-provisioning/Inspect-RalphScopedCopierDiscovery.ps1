@@ -69,15 +69,15 @@ try {
    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
    [System.Windows.Automation.ControlType]::TabItem)
  $tabItems=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabItemCondition)
- if ($tabItems.Count -gt 32) { throw 'tab_bound' }
- $selected=@()
+ if ($tabItems.Count -gt 128) { throw 'tab_bound' }
+ $copierTabs=@()
  foreach ($candidate in $tabItems) {
    Assert-Owned $candidate
    $parent=$walker.GetParent($candidate)
    if (-not $parent -or $parent.Current.ControlType -ne [System.Windows.Automation.ControlType]::Tab) { continue }
    Assert-Owned $parent
    $siblings=$parent.FindAll([System.Windows.Automation.TreeScope]::Children, $tabItemCondition)
-   if ($siblings.Count -gt 32) { throw 'tab_bound' }
+   if ($siblings.Count -gt 128) { throw 'tab_bound' }
    $groupSelected=@()
    foreach ($sibling in $siblings) {
      Assert-Owned $sibling
@@ -87,12 +87,17 @@ try {
    if ($groupSelected.Count -ne 1) { throw 'selected_tab' }
    $groupId=[string]::Join(',', [int[]]$groupSelected[0].GetRuntimeId())
    $candidateId=[string]::Join(',', [int[]]$candidate.GetRuntimeId())
-   if ($groupId -ceq $candidateId) { $selected += $candidate }
+   if ($groupId -cne $candidateId) { continue }
+   $candidateItems=Walk-Bounded $candidate 64
+   $candidateApex=@($candidateItems | Where-Object { $_.Current.ClassName -ceq 'ApexCopierTab' })
+   if ($candidateApex.Count -gt 1) { throw 'apex_tab' }
+   if ($candidateApex.Count -eq 1) {
+     $copierTabs += [ordered]@{tab=$candidate;apex=$candidateApex[0];items=$candidateItems}
+   }
  }
- if ($selected.Count -ne 1) { throw 'selected_tab' }
- $tab=$selected[0]; $tabItems=Walk-Bounded $tab 64; $apex=@($tabItems | Where-Object { $_.Current.ClassName -ceq 'ApexCopierTab' })
- if ($apex.Count -ne 1) { throw 'apex_tab' }
- $apexItems=Walk-Bounded $apex[0] 64; $scrolls=@($apexItems | Where-Object { $_.Current.ClassName -ceq 'ScrollViewer' })
+ if ($copierTabs.Count -ne 1) { throw 'selected_tab' }
+ $tab=$copierTabs[0].tab; $apex=@($copierTabs[0].apex); $apexItems=$copierTabs[0].items
+ $scrolls=@($apexItems | Where-Object { $_.Current.ClassName -ceq 'ScrollViewer' })
  if ($scrolls.Count -ne 1) { throw 'scroll_view' }
  $scroll=$scrolls[0]
  $master=$null; $masterCount=0; $instrument=$null

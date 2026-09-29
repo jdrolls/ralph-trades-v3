@@ -72,6 +72,8 @@ def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_control
     assert "TreeScope]::Descendants" in source
     assert "ControlTypeProperty" in source
     assert "Walk-Bounded $root" not in source
+    assert "if ($copierTabs.Count -ne 1)" in source
+    assert "tabItems.Count -gt 128" in source
 
 
 def test_child_is_started_without_a_terminal(monkeypatch):
