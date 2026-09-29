@@ -254,6 +254,58 @@ def test_reconcile_full_snapshot_duplicate_root_pages_and_preserves_ledger(monke
     assert "no automatic close was sent" in ex._send_telegram.await_args.args[0]
 
 
+def test_ambiguous_simralph_bench_position_still_pages(monkeypatch):
+    strategy = _Strategy(position=2)
+    strategy.broker_account_name = "SimRalph-4"
+    ledger = _Ledger(rows=[_open_row()])
+    duplicates = [
+        SimpleNamespace(account_name="SimRalph-4", instrument="MES SEP26", net_pos=2, avg_price=100.0),
+        SimpleNamespace(account_name="SimRalph-4", instrument="MES DEC26", net_pos=2, avg_price=101.0),
+    ]
+
+    class _FullSnapshotTrader:
+        async def get_positions(self, account_name=None, raise_on_degraded=False):
+            assert account_name is None
+            assert raise_on_degraded is True
+            return duplicates
+
+    ex = _executor(strategy, _FullSnapshotTrader())
+    _run_reconcile(ex, monkeypatch, ledger)
+
+    ex._send_telegram.assert_awaited_once()
+    assert "Account: SimRalph-4" in ex._send_telegram.await_args.args[0]
+    assert strategy.current_position == 2
+    assert ledger.rows[0]["closed_at"] is None
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_ambiguous_page_failure_releases_dedupe_for_next_cycle(monkeypatch, raises):
+    strategy = _Strategy(position=2)
+    ex = _executor(strategy, _Trader([]))
+    monkeypatch.setattr(ex_mod, "record_fire", lambda *_args, **_kwargs: None)
+    ex._send_telegram = AsyncMock(
+        side_effect=RuntimeError("telegram unavailable") if raises else None,
+        return_value=None if raises else False,
+    )
+
+    async def schedule_and_drain():
+        ex._schedule_ambiguous_reconcile_positions_page(
+            strategy, "MES.v.0", "full_snapshot", 2,
+        )
+        pending = tuple(getattr(ex, "_ambiguous_reconcile_page_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(schedule_and_drain())
+    assert strategy.id not in ex._last_ambiguous_reconcile_alert_sent
+
+    ex._send_telegram.side_effect = None
+    ex._send_telegram.return_value = True
+    asyncio.run(schedule_and_drain())
+    assert ex._send_telegram.await_count == 2
+    assert strategy.id in ex._last_ambiguous_reconcile_alert_sent
+
+
 def test_reconcile_empty_bars_closes_only_from_matched_broker_fill(monkeypatch):
     strategy = _Strategy(position=2)
     ledger = _Ledger(rows=[_open_row()])

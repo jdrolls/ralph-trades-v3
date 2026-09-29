@@ -8307,12 +8307,6 @@ class StrategyExecutor:
         resolved and never authorizes an automatic close. Telegram I/O runs in
         a retained background task so a slow transport cannot starve exits.
         """
-        if not _should_alert_for_strategy(strategy):
-            log.warning(
-                "reconcile_ambiguous_positions_page_suppressed_forward_test: strategy_id=%d",
-                strategy.id,
-            )
-            return
         now_mono = _time_mod.monotonic()
         pages = getattr(self, "_last_ambiguous_reconcile_alert_sent", None)
         if pages is None:
@@ -8345,7 +8339,7 @@ class StrategyExecutor:
             self._ambiguous_reconcile_page_tasks = tasks
         task = asyncio.create_task(
             self._deliver_ambiguous_reconcile_positions_page(
-                strategy, stage, msg,
+                strategy, stage, msg, now_mono,
             ),
             name=f"ambiguous-reconcile-page-{strategy.id}",
         )
@@ -8367,6 +8361,7 @@ class StrategyExecutor:
 
     async def _deliver_ambiguous_reconcile_positions_page(
         self, strategy: "LiveStrategy", stage: str, msg: str,
+        claim_mono: float,
     ) -> None:
         delivered = False
         try:
@@ -8375,6 +8370,14 @@ class StrategyExecutor:
             log.critical(
                 "reconcile_ambiguous_positions_page_failed: strategy_id=%d stage=%s error=%s",
                 strategy.id, stage, exc,
+            )
+        if not delivered:
+            pages = getattr(self, "_last_ambiguous_reconcile_alert_sent", {})
+            if pages.get(strategy.id) == claim_mono:
+                pages.pop(strategy.id, None)
+            log.warning(
+                "reconcile_ambiguous_positions_page_retry_armed: strategy_id=%d stage=%s",
+                strategy.id, stage,
             )
         record_fire(
             "reconcile_ambiguous_positions", str(strategy.id),
