@@ -202,6 +202,16 @@ admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WH
 [[ "$(admin -Atq -c "SELECT extract(epoch FROM clock_timestamp() - observed_at) BETWEEN 0 AND 10 FROM public.production_capability_copier_observations WHERE observation_id='$OBS'")" == t ]] || fail 'happy observation was stale after lock test'
 pass 'healthy post-lock baseline is restored'
 
+# Force nullable legacy rows in a disposable database and prove the guarded
+# revalidation treats every NULL authorization predecessor as a refusal.
+admin -c "ALTER TABLE public.production_capability_grants ALTER COLUMN grant_state DROP NOT NULL; UPDATE public.production_capability_grants SET grant_state=NULL WHERE grant_id='22222222-2222-2222-2222-222222222222';" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'NULL grant state was accepted'
+admin -c "UPDATE public.production_capability_grants SET grant_state='active' WHERE grant_id='22222222-2222-2222-2222-222222222222'; ALTER TABLE public.production_capability_grants ALTER COLUMN grant_state SET NOT NULL" >/dev/null
+admin -c "ALTER TABLE public.production_capability_leases ALTER COLUMN lease_state DROP NOT NULL; UPDATE public.production_capability_leases SET lease_state=NULL WHERE lease_id='33333333-3333-3333-3333-333333333333';" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'NULL lease state was accepted'
+admin -c "UPDATE public.production_capability_leases SET lease_state='active' WHERE lease_id='33333333-3333-3333-3333-333333333333'; ALTER TABLE public.production_capability_leases ALTER COLUMN lease_state SET NOT NULL" >/dev/null
+pass 'NULL grant and lease predecessors fail closed'
+
 # Exercise owner and execution-claim predicates on a fresh, unclaimed row.
 # This block intentionally runs after the lock test so the happy observation
 # remains fresh throughout claim and post-lock revalidation assertions.

@@ -256,20 +256,27 @@ BEGIN
   IF NOT FOUND THEN RETURN false; END IF;
   SELECT * INTO g FROM public.production_capability_grants WHERE grant_id = i.grant_id FOR SHARE;
   now_at := clock_timestamp();
-  IF NOT FOUND OR g.grant_state <> 'active' OR g.expires_at <= now_at
-     OR g.incident_id <> i.incident_id OR g.owner_id <> p_owner_id
-     OR g.operation <> 'copier_repair' OR g.scope_digest <> i.scope_digest
-     OR NOT public.production_capability_scope_matches_operation(g.operation, g.scope)
+  IF NOT FOUND OR g.grant_state IS DISTINCT FROM 'active'
+     OR g.expires_at IS NULL OR g.expires_at <= now_at
+     OR g.incident_id IS DISTINCT FROM i.incident_id OR g.owner_id IS DISTINCT FROM p_owner_id
+     OR g.operation IS DISTINCT FROM 'copier_repair' OR g.scope_digest IS DISTINCT FROM i.scope_digest
+     OR public.production_capability_scope_matches_operation(g.operation, g.scope) IS NOT TRUE
      OR g.source_intent_id IS DISTINCT FROM i.source_intent_id THEN RETURN false; END IF;
   SELECT * INTO l FROM public.production_capability_leases WHERE lease_id = i.lease_id FOR SHARE;
   now_at := clock_timestamp();
-  IF NOT FOUND OR l.grant_id <> g.grant_id OR l.incident_id <> g.incident_id
-     OR l.owner_id <> p_owner_id OR l.lease_state <> 'active' OR l.expires_at <= now_at THEN RETURN false; END IF;
+  IF NOT FOUND OR l.grant_id IS DISTINCT FROM g.grant_id OR l.incident_id IS DISTINCT FROM g.incident_id
+     OR l.owner_id IS DISTINCT FROM p_owner_id OR l.lease_state IS DISTINCT FROM 'active'
+     OR l.expires_at IS NULL OR l.expires_at <= now_at THEN RETURN false; END IF;
   SELECT * INTO i FROM public.production_capability_intents WHERE intent_id = p_durable_intent_id FOR SHARE;
   IF NOT FOUND THEN RETURN false; END IF;
-  IF i.execution_state <> 'claimed' OR i.execution_claim_id IS DISTINCT FROM p_execution_claim_id
+  IF i.grant_id IS DISTINCT FROM g.grant_id OR i.lease_id IS DISTINCT FROM l.lease_id
+     OR i.incident_id IS DISTINCT FROM g.incident_id
+     OR i.owner_id IS DISTINCT FROM p_owner_id
+     OR i.scope_digest IS DISTINCT FROM g.scope_digest
+     OR i.scope->>'copier_id' IS NULL
+     OR i.execution_state IS DISTINCT FROM 'claimed' OR i.execution_claim_id IS DISTINCT FROM p_execution_claim_id
      OR i.execution_claim_owner IS DISTINCT FROM p_owner_id
-     OR i.operation <> 'copier_repair'
+     OR i.operation IS DISTINCT FROM 'copier_repair'
      OR EXISTS (SELECT 1 FROM public.production_capability_receipts WHERE intent_id = i.intent_id)
      OR NOT EXISTS (SELECT 1 FROM public.production_capability_receipt_outbox WHERE intent_id = i.intent_id)
      OR COALESCE(public.production_capability_risk_is_current(
@@ -288,7 +295,7 @@ BEGIN
   IF NOT FOUND OR o.durable_intent_id IS DISTINCT FROM i.intent_id
      OR o.copier_id IS DISTINCT FROM i.scope->>'copier_id'
      OR o.observation_source IS DISTINCT FROM 'windows_uia'
-     OR o.observed_at > now_at OR o.observed_at < now_at - interval '10 seconds'
+     OR o.observed_at IS NULL OR o.observed_at > now_at OR o.observed_at < now_at - interval '10 seconds'
      OR COALESCE((NOT EXISTS (
        SELECT 1 FROM public.production_capability_copier_observer_keys k
         WHERE k.key_id = o.observer_key_id AND k.active

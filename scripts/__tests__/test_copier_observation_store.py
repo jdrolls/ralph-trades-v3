@@ -143,6 +143,12 @@ def test_migration_is_append_only_and_claim_is_atomic():
     assert 'c.copier_id IS DISTINCT FROM i.scope->>\'copier_id\'' in sql
     assert 'o.copier_id IS DISTINCT FROM i.scope->>\'copier_id\'' in sql
     assert 'COALESCE(public.production_capability_risk_is_current' in sql
+    assert "g.grant_state IS DISTINCT FROM 'active'" in sql
+    assert "l.lease_state IS DISTINCT FROM 'active'" in sql
+    assert "i.grant_id IS DISTINCT FROM g.grant_id" in sql
+    assert "i.lease_id IS DISTINCT FROM l.lease_id" in sql
+    assert "i.scope_digest IS DISTINCT FROM g.scope_digest" in sql
+    assert 'o.observed_at IS NULL' in sql
     assert 'production_capability_copier_claims_no_mutation' in sql
     assert 'BEFORE TRUNCATE' in sql
     assert 'production_capability_copier_observer_keys' in sql
