@@ -6053,8 +6053,8 @@ class StrategyExecutor:
         except Exception as exc:  # noqa: BLE001 — unknown calendar is not proof of a missed deadline
             market_open = None
             log.error(
-                "broker_flat_alert_market_state_unavailable: strategy_id=%d instrument=%s error=%s",
-                strategy.id, instrument, exc,
+                "broker_flat_alert_market_state_unavailable: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
             )
         alert_class = (
             "closed_market" if market_open is False
@@ -6101,8 +6101,8 @@ class StrategyExecutor:
                         )
             except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
                 log.warning(
-                    "broker_flat_native_exit_alert_failed: strategy_id=%d class=%s error=%s",
-                    strategy.id, alert_class, exc,
+                    "broker_flat_native_exit_alert_failed: strategy_id=%d class=%s error_type=%s",
+                    strategy.id, alert_class, type(exc).__name__,
                 )
         return (True, None)
 
@@ -6147,8 +6147,8 @@ class StrategyExecutor:
             return False
         except Exception as exc:  # noqa: BLE001 — uncertainty requires native fill proof
             log.warning(
-                "position_market_closure_probe_failed: strategy_id=%d error=%s — requiring native exit fill",
-                strategy.id, exc,
+                "position_market_closure_probe_failed: strategy_id=%d error_type=%s — requiring native exit fill",
+                strategy.id, type(exc).__name__,
             )
             return True
 
@@ -6186,8 +6186,8 @@ class StrategyExecutor:
             )
         except Exception as exc:  # noqa: BLE001 — never fall back to a synthetic price
             log.warning(
-                "native_exit_fill_position_anchor_failed: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "native_exit_fill_position_anchor_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return 0.0
 
