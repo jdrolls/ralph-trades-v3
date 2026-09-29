@@ -80,6 +80,27 @@ def test_claim_cas_miss_is_proven_no_send_and_restores_memory(monkeypatch):
     assert strategy._last_flatten_refused_before_send is False
 
 
+def test_unknown_exit_calendar_preserves_missed_close_alert_key(monkeypatch):
+    strategy = _strategy()
+    client = MagicMock()
+    client.send_webhook = AsyncMock(return_value={"ok": True})
+    executor = _executor(CrossTradeTrader(client), strategy, _Clock())
+    executor._is_cme_exit_send_safe = StrategyExecutor._is_cme_exit_send_safe.__get__(
+        executor, type(executor),
+    )
+    executor._notify_flatten_deadline_missed = AsyncMock(return_value=True)
+    monkeypatch.setattr(ex_mod, "cme_exit_send_status", lambda *_args: None)
+
+    result = asyncio.run(executor._flatten_with_verify(strategy, "NQ.v.0"))
+
+    assert result is False
+    client.send_webhook.assert_not_awaited()
+    assert strategy._last_flatten_refused_before_send is True
+    assert executor._notify_flatten_deadline_missed.await_args.kwargs == {
+        "alert_class": "calendar_unavailable",
+    }
+
+
 
 def test_second_send_cutoff_veto_releases_just_claimed_intent(monkeypatch):
     """A DB claim delay crossing the cutoff causes no webhook and no sticky latch."""

@@ -71,7 +71,6 @@ from src.live.session import (
     cme_globex_open,
     cme_exit_market_status,
     cme_exit_send_status,
-    cme_exit_send_safe,
     grain_can_enter,
     get_session_config,
     instrument_market_open,
@@ -5982,12 +5981,12 @@ class StrategyExecutor:
 
     def _is_cme_exit_send_safe(
         self, now: Optional[datetime] = None, instrument: Optional[str] = None,
-    ) -> bool:
-        """Use the conservative segment-close buffer before any close mutation."""
+    ) -> Optional[bool]:
+        """Use the conservative buffer; preserve unknown status for alert routing."""
         now = now or datetime.now(_SESSION_ET)
         if now.tzinfo is None:
             now = now.replace(tzinfo=_SESSION_ET)
-        return cme_exit_send_safe(instrument, now.astimezone(_SESSION_ET))
+        return cme_exit_send_status(instrument, now.astimezone(_SESSION_ET))
 
     def _cme_exit_send_status(
         self, now: Optional[datetime] = None, instrument: Optional[str] = None,
@@ -13062,7 +13061,8 @@ class StrategyExecutor:
             # A closed-market closeposition can cancel the working OCO before the
             # broker rejects the market order. Preserve protection and page rather
             # than emitting an after-hours close command (including followers).
-            if not self._is_cme_exit_send_safe(instrument=ct_instrument):
+            send_status = self._is_cme_exit_send_safe(instrument=ct_instrument)
+            if send_status is not True:
                 strategy._last_flatten_refused_before_send = True
                 log.critical(
                     "flatten_exit_window_unsafe_preserving_oco: strategy_id=%d account=%s instrument=%s",
@@ -13070,7 +13070,14 @@ class StrategyExecutor:
                 )
                 await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
-                    "exit window closed or within halt buffer; no additional cancel attempted; verify broker order state independently",
+                    (
+                        "product calendar unavailable; no closeposition or additional cancel attempted; "
+                        "verify broker order state independently"
+                        if send_status is None else
+                        "exit window closed or within halt buffer; no additional cancel attempted; "
+                        "verify broker order state independently"
+                    ),
+                    alert_class="calendar_unavailable" if send_status is None else "deadline",
                 )
                 return False
             if not self._claim_ambiguous_close_intent(strategy, ct_instrument):
