@@ -111,6 +111,7 @@ class _Strategy:
         self.session = session
         self.follower_accounts = None
         self.orphan_quarantined_at = None
+        self.orphan_recovery_suppressed = False
 
 
 async def _noop_async(*_args, **_kwargs):
@@ -174,6 +175,8 @@ class _PendingHarness:
 
     def _quarantine_orphan(self, strategy, ct_instrument, *, suppress_recovery=False):
         strategy.orphan_quarantined_at = datetime.utcnow()
+        if suppress_recovery:
+            strategy.orphan_recovery_suppressed = True
         self.quarantines.append((strategy.id, ct_instrument, suppress_recovery))
 
 
@@ -281,6 +284,7 @@ def test_post_session_restart_quarantine_blocks_second_close(monkeypatch):
     _run_check(first, monkeypatch)
     assert len(ct.flatten_calls) == 1
     assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is True
 
     restarted = _PendingHarness(ct, pending)
     _run_check(restarted, monkeypatch)

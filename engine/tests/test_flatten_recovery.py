@@ -464,6 +464,7 @@ class _LiveStrategyLike:
         self.broker_account_name = account
         self.instrument_id = "M2K.v.0"
         self.orphan_quarantined_at = None
+        self.orphan_recovery_suppressed = False
         self._last_entry_bar_time = None
 
 
@@ -1130,8 +1131,32 @@ def test_session_close_quarantine_suppresses_automatic_counter_recovery(monkeypa
     quarantine(strategy, "M2K.v.0")  # later sweep/re-entry must keep the page-only marker
 
     assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is True
     assert strategy._session_close_recovery_suppressed is True
     spawn.assert_not_called()
+
+
+def test_startup_hydration_skips_durably_suppressed_recovery():
+    """Restarted executors must not cancel/close after an ambiguous close send."""
+    from src.live import executor as ex_mod
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    strategy = _LiveStrategyLike(strategy_id=91, position=1, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime(2026, 9, 27)
+    # Represents load_strategies hydrating the new persisted suppression column.
+    strategy.orphan_recovery_suppressed = True
+    spawned = []
+    executor = SimpleNamespace(
+        broker="crosstrade",
+        strategies=[strategy],
+        _recovery_tasks={},
+        _spawn_orphan_recovery=lambda _strategy, instrument: spawned.append(instrument),
+    )
+
+    ex_mod.StrategyExecutor._hydrate_recovery_tasks_on_startup(executor)
+
+    assert spawned == []
 
 
 # ---------------------------------------------------------------------------

@@ -1371,6 +1371,10 @@ class LiveStrategy:
     # only by clear_orphan CLI after operator verifies broker is flat. While
     # set, risk.disable_strategy keeps new entries blocked.
     orphan_quarantined_at: Optional[datetime] = None
+    # Durable fail-closed latch for an ambiguous CrossTrade close send. Unlike
+    # the in-memory recovery flag, this survives restart and prevents recovery
+    # from canceling protection or issuing a second account-wide close.
+    orphan_recovery_suppressed: bool = False
 
     # V4.1.28 (issue #102): Copy-trade follower account names that mirror this
     # strategy's sim master via CrossTrade copy-trade. Populated from the
@@ -2671,6 +2675,7 @@ class StrategyExecutor:
                            ls.total_pnl, ls.last_signal_time, ls.last_trade_date, i.point_value,
                            i.tick_value, st.name as strategy_name,
                            ls.orphan_quarantined_at,
+                           COALESCE(ls.orphan_recovery_suppressed, FALSE) AS orphan_recovery_suppressed,
                            -- V4.1.44 (issue #313): per-strategy entry-timing A/B flag.
                            -- DB column is TEXT NOT NULL DEFAULT 'signal_close' with a CHECK
                            -- constraint enforcing IN ('signal_close', 'next_bar_open').
@@ -2921,6 +2926,7 @@ class StrategyExecutor:
                 # PnL reset logic above can compare against the right date.
                 last_trade_date=row.last_trade_date,
                 orphan_quarantined_at=row.orphan_quarantined_at,
+                orphan_recovery_suppressed=bool(row.orphan_recovery_suppressed),
                 # V4.1.28 (issue #102): copy-trade followers for divergence detection
                 follower_accounts=list(row.follower_accounts or []),
                 # V4.1.33 (issue #186): distinct follower firms for news-lockout gate
@@ -3191,6 +3197,7 @@ class StrategyExecutor:
             s.session.end_time if s.session else _default_end,
             ",".join(s.session.trading_days) if s.session else _default_days,
             s.orphan_quarantined_at is not None,
+            bool(getattr(s, "orphan_recovery_suppressed", False)),
             # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so an
             # operator flip via DB UPDATE picks up within the 60s reload tick
             # instead of waiting for an executor restart. Without this entry
@@ -3372,7 +3379,9 @@ class StrategyExecutor:
                 text("""
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
                            ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
-                           ls.orphan_quarantined_at, ls.entry_timing_mode,
+                           ls.orphan_quarantined_at,
+                           COALESCE(ls.orphan_recovery_suppressed, FALSE) AS orphan_recovery_suppressed,
+                           ls.entry_timing_mode,
                            ls.role, ls.executor_revision,
                            COALESCE((live_strategy_entry_eligibility(ls.id)->>'authorization_revision')::bigint, 0)
                                AS authorization_revision,
@@ -3427,6 +3436,7 @@ class StrategyExecutor:
                 # writes orphan_quarantined_at = NULL) actually triggers a reload
                 # within 60s instead of waiting for an executor restart.
                 row.orphan_quarantined_at is not None,
+                bool(row.orphan_recovery_suppressed),
                 # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so
                 # an operator UPDATE flips the in-memory strategy mode within
                 # the next 60s reload tick. Order matches
@@ -3718,7 +3728,7 @@ class StrategyExecutor:
                         "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                         strategy.id, instrument,
                     )
-                    self._quarantine_orphan(strategy, instrument)
+                    self._quarantine_orphan(strategy, instrument, suppress_recovery=self.broker == "crosstrade")
                     await self._notify_flatten_failure(strategy, instrument)
             except Exception as exc:
                 log.error(
@@ -7284,6 +7294,8 @@ class StrategyExecutor:
                     " — paging naked-bracket remediation (fail-safe)",
                     strategy.id, instrument,
                 )
+                if self.broker == "crosstrade":
+                    self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
                 # #1854 review round-3 MED: this method is now the PRIMARY
                 # handler for post-Sent NT stop rejections (the async watcher
                 # funnels here) — a failed flatten is a naked seat Ralph may
@@ -7529,6 +7541,8 @@ class StrategyExecutor:
                         "— position is UNBRACKETED; paging naked-bracket remediation",
                         strategy.id, instrument,
                     )
+                    if self.broker == "crosstrade":
+                        self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
                     # The flatten failed and there is NO protective stop on this
                     # position (by design). Escalate to the #575 naked path — it
                     # pages immediately and re-attempts the flatten when
@@ -8065,6 +8079,7 @@ class StrategyExecutor:
         settings = get_settings()
         do_flatten = bool(
             confirmed_naked and getattr(settings, "ralph_auto_flatten_on_naked_bracket", False)
+            and not getattr(strategy, "orphan_recovery_suppressed", False)
         )
 
         if confirmed_naked:
@@ -8120,6 +8135,8 @@ class StrategyExecutor:
         #    needs a second escalation. Success is captured by the log above and
         #    the initial DISPATCHING page.
         if not ok:
+            if self.broker == "crosstrade":
+                self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
             try:
                 await self._notify_naked_bracket(
                     strategy, instrument, reason, confirmed_naked,
@@ -8974,6 +8991,43 @@ class StrategyExecutor:
                 strategy.id, follower, instrument, str(e),
             )
 
+    async def _flatten_follower_once_with_durable_latch(
+        self, strategy: "LiveStrategy", follower: str, instrument: str,
+    ) -> str:
+        """Send one follower close and durably suppress retries on unknown outcome."""
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            log.critical(
+                "follower_close_suppressed_durable_unknown: strategy_id=%d follower=%s instrument=%s",
+                strategy.id, follower, instrument,
+            )
+            return "durable_unknown_close_suppressed"
+        if not self._is_cme_exit_send_safe(instrument=instrument):
+            log.critical(
+                "follower_close_suppressed_exit_window: strategy_id=%d follower=%s instrument=%s",
+                strategy.id, follower, instrument,
+            )
+            return "exit_window_suppressed"
+        try:
+            acknowledged = await self.ct_trader.flatten_position(follower, instrument)
+            if acknowledged is not True:
+                raise RuntimeError("closeposition returned no positive acknowledgement")
+            positions = await self.ct_trader.get_positions(follower, raise_on_degraded=True)
+            root = instrument.replace(".v.0", "")
+            still_open = any(instrument_matches(p.instrument, root) for p in positions)
+            if still_open:
+                raise RuntimeError("strict follower snapshot still shows position open")
+            return "ct_closeposition_verified_flat"
+        except Exception as exc:
+            log.critical(
+                "follower_close_outcome_unknown_latched: strategy_id=%d follower=%s instrument=%s error=%s",
+                strategy.id, follower, instrument, exc,
+            )
+            self._quarantine_orphan(strategy, instrument, suppress_recovery=True)
+            return f"ct_closeposition_unknown:{type(exc).__name__}"
+
     async def _settle_reconfirm_and_flatten_follower(
         self,
         strategy: "LiveStrategy",
@@ -9043,7 +9097,7 @@ class StrategyExecutor:
                 "follower_emergency_flatten: strategy_id=%d follower=%s instrument=%s follower_pos=%d",
                 strategy.id, follower, instrument, follower_pos,
             )
-            if not self._is_cme_market_open(instrument=instrument):
+            if not self._is_cme_exit_send_safe(instrument=instrument):
                 log.critical(
                     "follower_emergency_flatten_market_closed_preserving_oco: strategy_id=%d follower=%s instrument=%s",
                     strategy.id, follower, instrument,
@@ -9053,17 +9107,9 @@ class StrategyExecutor:
                 )
                 record("market_closed_preserved_oco")
                 return
-            action = "ct_closeposition_sent"
-            try:
-                ok = await self.ct_trader.flatten_position(follower, instrument)
-                if not ok:
-                    action = "ct_closeposition_failed"
-            except Exception as e:
-                log.error(
-                    "follower_emergency_flatten_error: strategy_id=%d follower=%s error=%s",
-                    strategy.id, follower, str(e),
-                )
-                action = f"ct_closeposition_exception:{type(e).__name__}"
+            action = await self._flatten_follower_once_with_durable_latch(
+                strategy, follower, instrument,
+            )
             record(action)
             asyncio.ensure_future(
                 self._notify_auto_flatten(strategy, follower, follower_pos, action)
@@ -9189,7 +9235,7 @@ class StrategyExecutor:
                     return
 
                 action_taken = "copy_aware_flatten_disabled"
-                if not self._is_cme_market_open(instrument=instrument):
+                if not self._is_cme_exit_send_safe(instrument=instrument):
                     action_taken = "market_closed_preserved_oco"
                     log.critical(
                         "follower_reconcile_market_closed_preserving_oco: strategy_id=%d follower=%s instrument=%s",
@@ -9199,35 +9245,9 @@ class StrategyExecutor:
                         strategy, instrument, f"market closed; funded follower {follower} closeposition suppressed",
                     )
                 elif getattr(settings, "ralph_copy_aware_emergency_flatten", True):
-                    try:
-                        ok = await self.ct_trader.flatten_position(follower, instrument)
-                        if not getattr(self, "running", True):
-                            log.info(
-                                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
-                                strategy.id,
-                            )
-                            return
-                        if not ok:
-                            action_taken = "ct_closeposition_failed"
-                        else:
-                            positions = await self.ct_trader.get_positions(
-                                follower, raise_on_degraded=True,
-                            )
-                            still_open = any(
-                                p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                                for p in positions
-                            )
-                            action_taken = (
-                                "ct_closeposition_unverified" if still_open
-                                else "ct_closeposition_verified_flat"
-                            )
-                    except Exception as e:
-                        action_taken = f"ct_closeposition_exception:{type(e).__name__}"
-                        log.error(
-                            "follower_orphan_after_master_flatten_error: strategy_id=%d "
-                            "follower=%s error=%s",
-                            strategy.id, follower, str(e), exc_info=True,
-                        )
+                    action_taken = await self._flatten_follower_once_with_durable_latch(
+                        strategy, follower, instrument,
+                    )
                 self._record_rejection_event(
                     event_type="auto_flatten_attempt",
                     strategy_id=strategy.id,
@@ -11997,11 +12017,7 @@ class StrategyExecutor:
                 verify_error=verify_error,
                 still_open_after=still_open,
             )
-            # A session close is a single-shot account-wide mutation. If its
-            # outcome cannot be proven, retain/quarantine the position instead
-            # of issuing another close while a prior order may still be live.
-            if require_exit_evidence:
-                return False
+            return False
         return False
 
     async def _session_close_has_native_exit_evidence(
@@ -12395,7 +12411,7 @@ class StrategyExecutor:
             snapshot_id, cash_value, _received_at = snapshot
             if cash_value < target_balance:
                 with get_db() as db:
-                    db.execute(
+                    result = db.execute(
                         text(
                             """
                             UPDATE eval_auto_transitions
@@ -12716,7 +12732,10 @@ class StrategyExecutor:
                     strategy.id,
                     ct_instrument,
                 )
-                self._quarantine_orphan(strategy, ct_instrument)
+                self._quarantine_orphan(
+                    strategy, ct_instrument,
+                    suppress_recovery=self.broker == "crosstrade",
+                )
                 await self._notify_flatten_failure(strategy, ct_instrument)
                 return
 
@@ -12842,6 +12861,13 @@ class StrategyExecutor:
         for s in self.strategies:
             if s.orphan_quarantined_at is None:
                 continue
+            if getattr(s, "orphan_recovery_suppressed", False):
+                log.critical(
+                    "orphan_hydrate_recovery_suppressed: strategy_id=%d quarantined_at=%s "
+                    "— ambiguous close requires broker/operator resolution; no cancel/close recovery",
+                    s.id, s.orphan_quarantined_at,
+                )
+                continue
             if s.current_position == 0:
                 # A zero ledger position can still hide an unknown prior
                 # close send or an unbooked broker orphan. Keep the durable
@@ -12942,8 +12968,10 @@ class StrategyExecutor:
             # Do not follow that ambiguous state with cancelallorders or a
             # counter-market order. Keep the seat quarantined and page-only.
             strategy._session_close_recovery_suppressed = True
+            strategy.orphan_recovery_suppressed = True
         recovery_suppressed = bool(
-            getattr(strategy, "_session_close_recovery_suppressed", False)
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
         )
         first_quarantine = strategy.orphan_quarantined_at is None
         if first_quarantine:
@@ -12954,25 +12982,53 @@ class StrategyExecutor:
                     db.execute(
                         text("""
                             UPDATE live_strategies
-                            SET orphan_quarantined_at = :ts
-                            WHERE id = :id AND orphan_quarantined_at IS NULL
+                            SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                                orphan_recovery_suppressed =
+                                    orphan_recovery_suppressed OR :recovery_suppressed
+                            WHERE id = :id
                         """),
-                        {"id": strategy.id, "ts": now},
+                        {"id": strategy.id, "ts": now,
+                         "recovery_suppressed": recovery_suppressed},
+                    )
+                if getattr(result, "rowcount", 0) != 1:
+                    log.critical(
+                        "orphan_quarantine_persist_not_confirmed: strategy_id=%d suppressed=%s",
+                        strategy.id, recovery_suppressed,
                     )
             except Exception as e:
-                log.error(
-                    "orphan_quarantine_persist_failed: strategy_id=%d error=%s",
+                log.critical(
+                    "orphan_quarantine_persist_failed: strategy_id=%d suppressed=%s error=%s",
+                    strategy.id, recovery_suppressed, str(e),
+                )
+        elif suppress_recovery:
+            # An earlier non-suppressed quarantine may predate an ambiguous
+            # close. Upgrade the durable gate even when quarantine already exists.
+            try:
+                with get_db() as db:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_recovery_suppressed = TRUE
+                            WHERE id = :id AND orphan_quarantined_at IS NOT NULL
+                        """),
+                        {"id": strategy.id},
+                    )
+                if getattr(result, "rowcount", 0) != 1:
+                    log.critical(
+                        "orphan_recovery_suppression_persist_not_confirmed: strategy_id=%d",
+                        strategy.id,
+                    )
+            except Exception as e:
+                log.critical(
+                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
+        if first_quarantine:
             log.error(
                 "orphan_quarantined: strategy_id=%d instrument=%s position=%d — manual clear required",
                 strategy.id, ct_instrument, strategy.current_position,
             )
-
-            # V4.1.37 (issue #221): spawn second-path recovery loop in the
-            # background. Only on first-transition so re-quarantine calls
-            # (which happen on every post-session sweep retry that fails)
-            # don't accumulate parallel recovery tasks.
+            # Only start recovery when the quarantine has no ambiguous close.
             if self.broker == "crosstrade" and not recovery_suppressed:
                 self._spawn_orphan_recovery(strategy, ct_instrument)
         elif self.broker == "crosstrade" and not recovery_suppressed:
@@ -13088,9 +13144,22 @@ class StrategyExecutor:
 
         from sqlalchemy import text
 
+        if getattr(strategy, "orphan_recovery_suppressed", False):
+            log.critical(
+                "orphan_recovery_suppressed_durable: strategy_id=%d instrument=%s — manual broker verification required",
+                strategy.id, ct_instrument,
+            )
+            return
         await _wait_for_safe_exit_window()
         for delay in delays:
             await asyncio.sleep(delay)
+
+            if getattr(strategy, "orphan_recovery_suppressed", False):
+                log.critical(
+                    "orphan_recovery_suppressed_durable: strategy_id=%d instrument=%s — no cancel/close mutation",
+                    strategy.id, ct_instrument,
+                )
+                return
 
             # The market may enter its pre-halt send buffer while waiting.
             # Park without any cancel/order call, then resume after a safe reopen.
@@ -13228,6 +13297,12 @@ class StrategyExecutor:
             if not self._is_cme_exit_send_safe(instrument=ct_instrument):
                 last_detail = {"precheck_error": "exit send window became unsafe"}
                 continue
+            if getattr(strategy, "orphan_recovery_suppressed", False):
+                log.critical(
+                    "orphan_recovery_suppressed_before_send: strategy_id=%d instrument=%s",
+                    strategy.id, ct_instrument,
+                )
+                return
 
             recovery_attempts += 1
 
@@ -13760,6 +13835,7 @@ class StrategyExecutor:
         from sqlalchemy import text
 
         strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
         if hasattr(strategy, "_session_close_recovery_suppressed"):
             delattr(strategy, "_session_close_recovery_suppressed")
         if hasattr(self, "_orphan_retry_state"):
@@ -13769,7 +13845,12 @@ class StrategyExecutor:
         try:
             with get_db() as db:
                 db.execute(
-                    text("UPDATE live_strategies SET orphan_quarantined_at = NULL WHERE id = :id"),
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE
+                        WHERE id = :id
+                    """),
                     {"id": strategy.id},
                 )
         except Exception as e:
@@ -16609,7 +16690,11 @@ class StrategyExecutor:
                     # it, but must not emit another account-wide mutation while
                     # the broker still reports the position open.
                     prior_failures = self._post_session_flatten_failures.get(strategy.id, 0)
-                    if prior_failures or strategy.orphan_quarantined_at is not None:
+                    if (
+                        prior_failures
+                        or strategy.orphan_quarantined_at is not None
+                        or getattr(strategy, "orphan_recovery_suppressed", False)
+                    ):
                         fails = prior_failures + 1
                         self._post_session_flatten_failures[strategy.id] = fails
                         log.critical(
@@ -18560,6 +18645,7 @@ class StrategyExecutor:
                 if (
                     getattr(self, "_post_session_flatten_failures", {}).get(strategy.id, 0)
                     or getattr(strategy, "orphan_quarantined_at", None) is not None
+                    or getattr(strategy, "orphan_recovery_suppressed", False)
                 ):
                     log.critical(
                         "reconcile_orphan_flatten_suppressed_unresolved_quarantine: "
@@ -18747,6 +18833,13 @@ class StrategyExecutor:
                     log.critical(
                         "reconcile_orphan_flatten_unverified: strategy_id=%d account=%s instrument=%s",
                         strategy.id, strategy.broker_account_name, instrument,
+                    )
+                    # Ledger-flat orphan reconciliation has no durable entry
+                    # anchor for native fill proof. Latch the unknown attempt so
+                    # the next 300s sweep and a process restart cannot resend.
+                    self._quarantine_orphan(
+                        strategy, instrument,
+                        suppress_recovery=self.broker == "crosstrade",
                     )
 
             elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
@@ -19274,7 +19367,10 @@ class StrategyExecutor:
                                     "daily_loss_limit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                                     _s.id, _ct_instr,
                                 )
-                                self._quarantine_orphan(_s, _ct_instr)
+                                self._quarantine_orphan(
+                                    _s, _ct_instr,
+                                    suppress_recovery=self.broker == "crosstrade",
+                                )
                                 await self._notify_flatten_failure(_s, _ct_instr)
                         except Exception as _e:
                             log.error(
@@ -19362,7 +19458,10 @@ class StrategyExecutor:
                                 "heartbeat_time_exit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                                 _hb.id, _hb_instr,
                             )
-                            self._quarantine_orphan(_hb, _hb_instr)
+                            self._quarantine_orphan(
+                                _hb, _hb_instr,
+                                suppress_recovery=self.broker == "crosstrade",
+                            )
                             await self._notify_flatten_failure(_hb, _hb_instr)
                     except Exception as _hb_e:  # noqa: BLE001 — log + continue, never break the tick
                         log.error(
@@ -19472,7 +19571,10 @@ class StrategyExecutor:
                                         "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
                                         strategy.id, ct_instrument,
                                     )
-                                    self._quarantine_orphan(strategy, ct_instrument)
+                                    self._quarantine_orphan(
+                                        strategy, ct_instrument,
+                                        suppress_recovery=self.broker == "crosstrade",
+                                    )
                                     await self._notify_flatten_failure(strategy, ct_instrument)
                             finally:
                                 self._flatten_pending.discard(strategy.id)
@@ -19912,7 +20014,10 @@ class StrategyExecutor:
                                 "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
                                 strategy.id, ct_instrument,
                             )
-                            self._quarantine_orphan(strategy, ct_instrument)
+                            self._quarantine_orphan(
+                                strategy, ct_instrument,
+                                suppress_recovery=self.broker == "crosstrade",
+                            )
                             await self._notify_flatten_failure(strategy, ct_instrument)
                     finally:
                         self._flatten_pending.discard(strategy.id)

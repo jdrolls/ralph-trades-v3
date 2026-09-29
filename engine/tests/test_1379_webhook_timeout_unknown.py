@@ -200,6 +200,8 @@ def _follower_executor():
     executor.broker = "crosstrade"
     executor._record_rejection_event = MagicMock()
     executor._notify_follower_divergence = AsyncMock()
+    executor._is_cme_exit_send_safe = lambda **kwargs: executor._is_cme_market_open(**kwargs)
+    executor._quarantine_orphan = MagicMock()
     return executor
 
 
@@ -244,6 +246,39 @@ async def test_copy_aware_reconcile_flattens_only_naked_follower(monkeypatch):
     executor._check_follower_divergence.return_value = [("APEX2573690000058", -1, -1)]
     await executor._reconcile_followers_after_master_flatten(strategy, "NQ SEP26", "test")
     executor._record_rejection_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_follower_unknown_close_durably_suppresses_retry():
+    executor = _follower_executor()
+    executor._is_cme_market_open = lambda **kwargs: True
+    strategy = SimpleNamespace(
+        id=1379, broker_account_name="SimCT-Apex-1",
+        orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+    )
+    executor._quarantine_orphan.side_effect = lambda s, _instrument, **_kwargs: setattr(
+        s, "orphan_recovery_suppressed", True,
+    )
+    executor.ct_trader = SimpleNamespace(
+        flatten_position=AsyncMock(return_value=False),
+        get_positions=AsyncMock(return_value=[]),
+    )
+
+    first = await executor._flatten_follower_once_with_durable_latch(
+        strategy, "APEX2573690000058", "NQ SEP26",
+    )
+    second = await executor._flatten_follower_once_with_durable_latch(
+        strategy, "APEX2573690000058", "NQ SEP26",
+    )
+
+    assert first.startswith("ct_closeposition_unknown:")
+    assert second == "durable_unknown_close_suppressed"
+    executor.ct_trader.flatten_position.assert_awaited_once_with(
+        "APEX2573690000058", "NQ SEP26",
+    )
+    executor._quarantine_orphan.assert_called_once_with(
+        strategy, "NQ SEP26", suppress_recovery=True,
+    )
 
 
 @pytest.mark.asyncio
