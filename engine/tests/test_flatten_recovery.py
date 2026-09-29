@@ -31,7 +31,7 @@ import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 
@@ -972,7 +972,7 @@ async def test_cross_trade_recovery_db_failure_still_pages_without_broker_mutati
     assert audit.call_args.kwargs["delivered"] is True
 
 
-def test_close_intent_claim_requires_committed_row_before_send(monkeypatch):
+def test_close_intent_cas_miss_restores_in_memory_state_for_retry(monkeypatch):
     from src.live import executor as ex_mod
     from types import SimpleNamespace
 
@@ -992,9 +992,14 @@ def test_close_intent_claim_requires_committed_row_before_send(monkeypatch):
         orphan_quarantined_at=None, orphan_recovery_suppressed=False,
     )
     assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
-    assert strategy.orphan_recovery_suppressed is True
+    # A definite CAS miss proves this process did not acquire the durable
+    # no-resend intent and therefore could not have emitted the close. Restore
+    # the prior in-memory state so the caller can retry on a later pass.
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert strategy._last_flatten_refused_before_send is True
     assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
-    db.execute.assert_called_once()
+    db.execute.assert_has_calls([call(ANY, ANY), call(ANY, ANY)])
 
 
 # ---------------------------------------------------------------------------
