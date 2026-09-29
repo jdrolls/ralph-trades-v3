@@ -172,22 +172,25 @@ RECONCILE_CANDIDATES_QUERY = text(
     """
 )
 
-# Failed post-pass exposure pages are durable retry work. alert_fires is
-# append-only; the indexed latest row tells the hourly monitor whether the
-# last attempt reached Telegram. Account status covers both automatic and
-# manual eval passes.
+# Scan passed accounts from the account table so a failed or missing
+# best-effort alert_fires insert cannot erase retry work. The indexed latest
+# alert limits repeat pages to one per hour after confirmed delivery.
 PENDING_POSTPASS_EXPOSURE_PAGES_QUERY = text(
     """
-    SELECT pfa.id, pfa.account_name, pfa.firm
+    SELECT pfa.id, pfa.account_name, pfa.firm,
+           COALESCE(latest.delivered AND latest.fired_at >= NOW() - INTERVAL '1 hour', FALSE)
+               AS recently_delivered
       FROM prop_farm_accounts pfa
-      JOIN LATERAL (
-          SELECT af.delivered
+      LEFT JOIN LATERAL (
+          SELECT af.delivered, af.fired_at
             FROM alert_fires af
            WHERE af.alert_type = 'eval_pass_postcommit_broker_exposure'
              AND af.subject_id = pfa.id::text
            ORDER BY af.fired_at DESC, af.id DESC
            LIMIT 1
-      ) latest ON NOT latest.delivered
+      ) latest ON TRUE
+     WHERE pfa.status = 'eval_passed'
+        OR (latest.fired_at IS NOT NULL AND NOT latest.delivered)
      ORDER BY pfa.id
     """
 )
@@ -336,11 +339,12 @@ def send_postpass_exposure_page(account_id: int, message: str, no_telegram: bool
 
 
 def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
-    """Retry latest failed post-pass page for each existing account.
+    """Recheck passed accounts and retry pages whose audit insert may fail.
 
-    A recovered account gets an explicit delivered resolution page, so the
-    append-only latest-fire selector stops retrying without deleting evidence.
-    This is read-only with respect to trading state.
+    All eval-passed accounts are scanned, so account state remains the durable
+    retry source even when both Telegram and best-effort audit writes fail.
+    Undelivered fires remain selected across status changes; successful pages
+    are rate-limited to one per hour while exposure remains. Read-only broker.
     """
     rows = session.execute(PENDING_POSTPASS_EXPOSURE_PAGES_QUERY).fetchall()
     attempts = 0
@@ -353,19 +357,14 @@ def retry_pending_postpass_pages(session, trader, no_telegram: bool) -> int:
             flat, reason = False, "CrossTrade client unavailable; broker state was not reverified"
         else:
             flat, reason = asyncio.run(confirm_eval_pass_broker_clear(trader, account_name))
-        if flat:
-            message = (
-                f"✅ EVAL PASS BROKER EXPOSURE CLEARED — {account_name} ({firm})\n"
-                "Strict account positions and working-order reads are clear. "
-                "No automatic close was sent."
-            )
-        else:
-            message = (
-                f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
-                f"Account: {account_name} ({firm})\nReason: {reason}\n"
-                "Action: no automatic close was sent; inspect the account and its protective orders."
-            )
         attempts += 1
+        if flat or bool(row.get("recently_delivered")):
+            continue
+        message = (
+            f"🚨 EVAL PASS APPLIED — POST-PASS BROKER EXPOSURE NEEDS OPERATOR\n"
+            f"Account: {account_name} ({firm})\nReason: {reason}\n"
+            "Action: no automatic close was sent; inspect the account and its protective orders."
+        )
         if not send_postpass_exposure_page(account_id, message, no_telegram):
             log.critical("postpass_exposure_page_retry_undelivered: account_id=%s", account_id)
     return attempts

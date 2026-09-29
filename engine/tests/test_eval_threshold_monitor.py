@@ -850,8 +850,9 @@ def test_m3_send_telegram_drops_parse_mode():
     assert "<oops>" in payload["text"][0]
 
 
-def test_pending_postpass_page_retries_and_resolves_from_append_only_audit():
-    row = SimpleNamespace(_mapping={"id": 17, "account_name": "A<1>", "firm": "F"})
+def test_passed_account_scan_retries_missing_audit_and_rate_limits_delivered_pages():
+    row_data = {"id": 17, "account_name": "A<1>", "firm": "F", "recently_delivered": False}
+    row = SimpleNamespace(_mapping=row_data)
 
     class _PendingSession:
         def __init__(self):
@@ -872,8 +873,9 @@ def test_pending_postpass_page_retries_and_resolves_from_append_only_audit():
         attempts = etm.retry_pending_postpass_pages(session, object(), False)
 
     assert attempts == 1
-    assert "alert_fires" in session.sql and "pfa.status = 'eval_passed'" not in session.sql
+    assert "alert_fires" in session.sql and "pfa.status = 'eval_passed'" in session.sql
     assert "ORDER BY af.fired_at DESC, af.id DESC" in session.sql
+    assert "latest.delivered AND latest.fired_at >= NOW() - INTERVAL '1 hour'" in session.sql
     assert sent[0][0] == 17 and "NEEDS OPERATOR" in sent[0][1]
 
     async def _clear(_trader, _account):
@@ -882,7 +884,16 @@ def test_pending_postpass_page_retries_and_resolves_from_append_only_audit():
     with patch.object(etm, "confirm_eval_pass_broker_clear", _clear), \
          patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, no_tg: sent.append((aid, msg)) or True):
         assert etm.retry_pending_postpass_pages(session, object(), False) == 1
-    assert "EXPOSURE CLEARED" in sent[-1][1]
+    assert len(sent) == 1  # flat strict reads resolve without requiring another page
+
+    async def _unclear(_trader, _account):
+        return False, "working broker orders: 1"
+
+    row_data["recently_delivered"] = True
+    with patch.object(etm, "confirm_eval_pass_broker_clear", _unclear), \
+         patch.object(etm, "send_postpass_exposure_page", lambda aid, msg, no_tg: sent.append((aid, msg)) or True):
+        assert etm.retry_pending_postpass_pages(session, object(), False) == 1
+    assert len(sent) == 1  # confirmed delivery rate-limits another page for one hour
 
 
 def test_explicit_no_telegram_still_records_retryable_critical_fire(monkeypatch):
