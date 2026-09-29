@@ -38,6 +38,8 @@ CONFIRMATION = "REPAIR NATIVE-PROVEN FLAT LEDGER ROWS"
 APPLICATION_NAME = "offline-flat-native-ledger-repair"
 CLOSE_REASON = "manual_native_flat_repair"
 BROKER_SNAPSHOT_MAX_AGE_S = 20.0
+STOPPED_SETTLE_SECONDS = 60.0
+STOPPED_SETTLE_POLL_SECONDS = 1.0
 EXECUTOR_SERVICE = "ralph-live.service"
 EXECUTOR_WATCHDOG_TIMER = "ralph-live-heartbeat.timer"
 
@@ -298,6 +300,47 @@ def _service_is_inactive() -> bool:
         and main_pid.returncode == 0 and main_pid.stdout.strip() == "0"
         and watchdog.stdout.strip() in {"inactive", "failed", "dead"}
         and not _live_executor_process_present()
+    )
+
+
+def _inactive_enter_monotonic_us(unit: str) -> Optional[int]:
+    """Read systemd's monotonic timestamp for the unit's latest inactive transition."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", "--property=InactiveEnterTimestampMonotonic", "--value", unit],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
+        value = int(result.stdout.strip())
+    except Exception:
+        return None
+    if result.returncode != 0 or value <= 0:
+        return None
+    return value
+
+
+def _wait_for_stopped_settle() -> bool:
+    """Require a full monotonic drain interval with every stop check still true."""
+    if not _service_is_inactive():
+        return False
+    stopped_since = {
+        EXECUTOR_SERVICE: _inactive_enter_monotonic_us(EXECUTOR_SERVICE),
+        EXECUTOR_WATCHDOG_TIMER: _inactive_enter_monotonic_us(EXECUTOR_WATCHDOG_TIMER),
+    }
+    if any(value is None for value in stopped_since.values()):
+        return False
+    started = time.monotonic()
+    while True:
+        remaining = STOPPED_SETTLE_SECONDS - (time.monotonic() - started)
+        if remaining <= 0:
+            break
+        time.sleep(min(STOPPED_SETTLE_POLL_SECONDS, remaining))
+        if not _service_is_inactive():
+            return False
+    if time.monotonic() - started < STOPPED_SETTLE_SECONDS or not _service_is_inactive():
+        return False
+    return all(
+        _inactive_enter_monotonic_us(unit) == timestamp
+        for unit, timestamp in stopped_since.items()
     )
 
 
@@ -575,8 +618,8 @@ async def _main(args: argparse.Namespace) -> int:
     client = CrossTradeClient()
     failed = False
     try:
-        if args.apply and not _service_is_inactive():
-            log.critical("repair_apply_refused_executor_or_watchdog_active")
+        if args.apply and not _wait_for_stopped_settle():
+            log.critical("repair_apply_refused_executor_watchdog_not_stopped_or_drain_incomplete")
             return 2
         flat, reason = await _two_strict_flat_snapshots(
             client, interval_s=args.snapshot_interval_seconds,
@@ -588,8 +631,8 @@ async def _main(args: argparse.Namespace) -> int:
         for strategy_id in args.strategy_id:
             try:
                 if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
-                    if args.apply and not _service_is_inactive():
-                        log.critical("repair_apply_refused_executor_or_watchdog_active")
+                    if args.apply and not _wait_for_stopped_settle():
+                        log.critical("repair_apply_refused_executor_watchdog_not_stopped_or_drain_incomplete")
                         return 2
                     flat, reason = await _two_strict_flat_snapshots(
                         client, interval_s=args.snapshot_interval_seconds,

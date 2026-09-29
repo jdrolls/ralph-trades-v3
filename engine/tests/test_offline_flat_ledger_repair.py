@@ -294,6 +294,56 @@ def test_executor_process_scan_detects_module_and_fails_closed_on_unreadable_pro
     assert repair._live_executor_process_present(str(proc))
 
 
+def test_stopped_settle_waits_full_monotonic_interval_and_rechecks_after(monkeypatch):
+    now = [100.0]
+    checks = []
+    monkeypatch.setattr(repair, "STOPPED_SETTLE_SECONDS", 60.0)
+    monkeypatch.setattr(repair, "STOPPED_SETTLE_POLL_SECONDS", 15.0)
+    monkeypatch.setattr(repair.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(repair.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(repair, "_service_is_inactive", lambda: checks.append(now[0]) is None)
+    monkeypatch.setattr(repair, "_inactive_enter_monotonic_us", lambda _unit: 1_000_000)
+
+    assert repair._wait_for_stopped_settle()
+    assert now[0] == 160.0
+    assert checks == [100.0, 115.0, 130.0, 145.0, 160.0, 160.0]
+
+
+def test_stopped_settle_aborts_if_any_stop_check_changes(monkeypatch):
+    now = [0.0]
+    calls = [0]
+    monkeypatch.setattr(repair, "STOPPED_SETTLE_SECONDS", 60.0)
+    monkeypatch.setattr(repair, "STOPPED_SETTLE_POLL_SECONDS", 15.0)
+    monkeypatch.setattr(repair.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(repair.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(repair, "_inactive_enter_monotonic_us", lambda _unit: 1_000_000)
+
+    def service_check():
+        calls[0] += 1
+        return calls[0] < 3
+
+    monkeypatch.setattr(repair, "_service_is_inactive", service_check)
+    assert not repair._wait_for_stopped_settle()
+    assert now[0] == 30.0
+
+
+def test_stopped_settle_fails_closed_if_systemd_inactive_timestamp_changes(monkeypatch):
+    now = [0.0]
+    reads = [0]
+    monkeypatch.setattr(repair, "STOPPED_SETTLE_SECONDS", 60.0)
+    monkeypatch.setattr(repair, "STOPPED_SETTLE_POLL_SECONDS", 60.0)
+    monkeypatch.setattr(repair.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(repair.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(repair, "_service_is_inactive", lambda: True)
+
+    def timestamp(_unit):
+        reads[0] += 1
+        return 1_000_000 if reads[0] <= 2 else 2_000_000
+
+    monkeypatch.setattr(repair, "_inactive_enter_monotonic_us", timestamp)
+    assert not repair._wait_for_stopped_settle()
+
+
 def test_dry_run_reports_historical_receipt_without_touching_commit(monkeypatch):
     from datetime import date, datetime, timezone
 
