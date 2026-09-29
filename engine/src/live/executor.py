@@ -18,7 +18,7 @@ import signal
 import time as _time_mod
 from dataclasses import dataclass, field
 from datetime import datetime, date, time, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -8374,8 +8374,8 @@ class StrategyExecutor:
                 done_task.result()
             except Exception as exc:  # noqa: BLE001 — surface pager bugs loudly
                 log.critical(
-                    "reconcile_ambiguous_positions_page_task_failed: strategy_id=%d stage=%s error=%s",
-                    strategy.id, stage, exc,
+                    "reconcile_ambiguous_positions_page_task_failed: strategy_id=%d stage=%s error_type=%s",
+                    strategy.id, stage, type(exc).__name__,
                 )
 
         task.add_done_callback(_forget_page_task)
@@ -8389,8 +8389,8 @@ class StrategyExecutor:
             delivered = await self._send_telegram(msg)
         except Exception as exc:  # noqa: BLE001 — page failure must not mutate ledger
             log.critical(
-                "reconcile_ambiguous_positions_page_failed: strategy_id=%d stage=%s error=%s",
-                strategy.id, stage, exc,
+                "reconcile_ambiguous_positions_page_failed: strategy_id=%d stage=%s error_type=%s",
+                strategy.id, stage, type(exc).__name__,
             )
         if not delivered:
             pages = getattr(self, "_last_ambiguous_reconcile_alert_sent", {})
@@ -10692,10 +10692,7 @@ class StrategyExecutor:
                         f"https://api.telegram.org/bot{token}/sendMessage",
                         json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                     )
-                    status_code = getattr(response, "status_code", None)
-                    if isinstance(status_code, int) and status_code >= 400:
-                        raise RuntimeError(f"Telegram returned HTTP {status_code}")
-                delivered = True
+                    delivered = self._telegram_delivery_confirmed(response)
         except Exception as exc:  # noqa: BLE001 — failed page remains retryable
             log.error(
                 "session_cross_close_safety_delivery_failed: strategy_id=%d error_type=%s",
@@ -11754,10 +11751,7 @@ class StrategyExecutor:
                     response = await client.post(
                         url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                     )
-                    status_code = getattr(response, "status_code", None)
-                    if isinstance(status_code, int) and status_code >= 400:
-                        raise RuntimeError(f"Telegram returned HTTP {status_code}")
-                delivered = True
+                    delivered = self._telegram_delivery_confirmed(response)
             except Exception as exc:  # noqa: BLE001 — failed delivery remains retryable
                 # httpx exception text can include the request URL, which holds
                 # the Telegram bot token. Keep credentials out of logs.
@@ -11878,6 +11872,16 @@ class StrategyExecutor:
 
         task.add_done_callback(_forget)
 
+    @staticmethod
+    def _telegram_delivery_confirmed(response: Any) -> bool:
+        """Require Telegram's response body to confirm that a safety page was accepted."""
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and payload.get("ok") is True
+
     async def _send_telegram(self, msg: str) -> bool:
         """V4.1.37 (issue #221): minimal Telegram helper for recovery outcome alerts.
 
@@ -11904,13 +11908,7 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
-                response.raise_for_status()
-                try:
-                    body = response.json()
-                except ValueError:
-                    log.warning("telegram_recovery_alert_invalid_response")
-                    return False
-                return isinstance(body, dict) and body.get("ok") is True
+                return self._telegram_delivery_confirmed(response)
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             # httpx exception strings may contain Telegram's tokenized URL.
             log.warning("telegram_recovery_alert_failed: error_type=%s", type(e).__name__)

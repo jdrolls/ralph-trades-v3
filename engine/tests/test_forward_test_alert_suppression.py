@@ -34,6 +34,18 @@ from src.live.executor import (  # noqa: E402
 )
 
 
+def _telegram_response(status_code: int = 200, *, ok: bool = True) -> SimpleNamespace:
+    def raise_for_status() -> None:
+        if status_code >= 400:
+            raise RuntimeError(f"HTTP {status_code}")
+
+    return SimpleNamespace(
+        status_code=status_code,
+        raise_for_status=raise_for_status,
+        json=lambda: {"ok": ok},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pure-logic helper tests
 # ---------------------------------------------------------------------------
@@ -452,7 +464,7 @@ async def test_session_safety_page_retries_failure_without_burning_dedup(
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = None
-    fake_client.post = AsyncMock(side_effect=[OSError("network down"), SimpleNamespace(status_code=200)])
+    fake_client.post = AsyncMock(side_effect=[OSError("network down"), _telegram_response()])
     has_fired_once = AsyncMock(return_value=False)
     record_fired_once = AsyncMock()
     record_fire = MagicMock()
@@ -514,7 +526,7 @@ async def test_session_safety_page_sends_when_dedup_database_is_down(
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = None
-    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    fake_client.post = AsyncMock(return_value=_telegram_response())
     record_fire = MagicMock()
     monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
     monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
@@ -531,6 +543,32 @@ async def test_session_safety_page_sends_when_dedup_database_is_down(
 
 
 @pytest.mark.asyncio
+async def test_session_safety_page_retries_telegram_ok_false(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strat = _full_strat("SimRalph-4")
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = AsyncMock(side_effect=[
+        _telegram_response(ok=False), _telegram_response(),
+    ])
+    record_fire = MagicMock()
+    record_fired_once = AsyncMock()
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
+    monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", record_fired_once)
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+
+    assert await executor._deliver_session_close_safety_page(strat, "MES", 1) is False
+    record_fired_once.assert_not_awaited()
+    assert await executor._deliver_session_close_safety_page(strat, "MES", 2) is True
+    assert [call.kwargs["delivered"] for call in record_fire.call_args_list] == [False, True]
+    record_fired_once.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_session_safety_page_retries_unexpected_settings_failure_without_logging_secret(
     executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -538,7 +576,7 @@ async def test_session_safety_page_retries_unexpected_settings_failure_without_l
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = None
-    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    fake_client.post = AsyncMock(return_value=_telegram_response())
     record_fire = MagicMock()
     calls = iter([RuntimeError("secret-value-must-not-be-logged"), _settings_with_telegram()])
 
@@ -577,7 +615,7 @@ async def test_session_safety_page_escapes_untrusted_html_fields(
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = None
-    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    fake_client.post = AsyncMock(return_value=_telegram_response())
     monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
     monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
     monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
@@ -600,7 +638,7 @@ async def test_other_session_safety_pages_escape_html_fields(
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = None
-    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    fake_client.post = AsyncMock(return_value=_telegram_response())
     monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
     monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
     monkeypatch.setattr("src.live._alert_dedup.has_fired_once", AsyncMock(return_value=False))
@@ -689,6 +727,7 @@ def test_notify_session_cross_close_blocked_pages_simralph_safety_case(
     """A session-close collision can leave a seat open; page even for SimRalph."""
     strat = _full_strat("SimRalph-4")
     fake_post = AsyncMock()
+    fake_post.return_value = _telegram_response()
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post
     fake_client.__aexit__.return_value = None
@@ -734,16 +773,17 @@ def test_notify_flatten_cross_close_blocked_fires_on_copy_trade(
 
 
 @pytest.mark.asyncio
-async def test_notify_flatten_cross_close_blocked_releases_dedup_after_http_failure(
-    executor: StrategyExecutor,
+@pytest.mark.parametrize("first_response", [_telegram_response(503), _telegram_response(ok=False)])
+async def test_notify_flatten_cross_close_blocked_releases_dedup_after_delivery_failure(
+    executor: StrategyExecutor, first_response: SimpleNamespace,
 ) -> None:
-    """A Telegram HTTP error leaves the next session monitor eligible to retry."""
+    """An HTTP error or Telegram rejection leaves the monitor eligible to retry."""
     strat = _full_strat("SimCT-Bulenox-2")
     mock_has_fired_once = AsyncMock(return_value=False)
     mock_record_fired_once = AsyncMock()
     record_fire = MagicMock()
     fake_post = AsyncMock(side_effect=[
-        SimpleNamespace(status_code=503), SimpleNamespace(status_code=200),
+        first_response, _telegram_response(),
     ])
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value.post = fake_post

@@ -279,12 +279,12 @@ def test_ambiguous_simralph_bench_position_still_pages(monkeypatch):
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_ambiguous_page_failure_releases_dedupe_for_next_cycle(monkeypatch, raises):
+def test_ambiguous_page_failure_releases_dedupe_for_next_cycle(monkeypatch, caplog, raises):
     strategy = _Strategy(position=2)
     ex = _executor(strategy, _Trader([]))
     monkeypatch.setattr(ex_mod, "record_fire", lambda *_args, **_kwargs: None)
     ex._send_telegram = AsyncMock(
-        side_effect=RuntimeError("telegram unavailable") if raises else None,
+        side_effect=RuntimeError("https://api.telegram.org/botsecret-token/sendMessage") if raises else None,
         return_value=None if raises else False,
     )
 
@@ -298,6 +298,7 @@ def test_ambiguous_page_failure_releases_dedupe_for_next_cycle(monkeypatch, rais
 
     asyncio.run(schedule_and_drain())
     assert strategy.id not in ex._last_ambiguous_reconcile_alert_sent
+    assert "secret-token" not in caplog.text
 
     ex._send_telegram.side_effect = None
     ex._send_telegram.return_value = True
