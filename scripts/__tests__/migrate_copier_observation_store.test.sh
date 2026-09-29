@@ -127,8 +127,8 @@ DIGEST=$(printf 'a%.0s' {1..64})
 OBS='obs-123456789'
 OBS_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 observer_sig() {
-  local claim="$1" intent="$2" obs="$3" replay="$4" observed="$5"
-  admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"desired_topology_digest\":%s,\"durable_intent_id\":%s,\"exclusion_attestation_digest\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observation_source\":%s,\"observed_at\":%s,\"observer_id\":%s,\"repair_plan_digest\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('$claim'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('$DIGEST'::text)::text,to_jsonb('$intent'::text)::text,to_jsonb('$DIGEST'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$obs'::text)::text,to_jsonb('windows_uia'::text)::text,to_jsonb(to_char('$observed'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('$DIGEST'::text)::text,to_jsonb('$replay'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')"
+  local claim="$1" intent="$2" obs="$3" replay="$4" observed="$5" digest="${6:-$DIGEST}"
+  admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"desired_topology_digest\":%s,\"durable_intent_id\":%s,\"exclusion_attestation_digest\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observation_source\":%s,\"observed_at\":%s,\"observer_id\":%s,\"repair_plan_digest\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('$claim'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$intent'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$obs'::text)::text,to_jsonb('windows_uia'::text)::text,to_jsonb(to_char('$observed'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$replay'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$digest'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')"
 }
 SIG=$(admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"durable_intent_id\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observed_at\":%s,\"observer_id\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('claim-a'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('11111111-1111-1111-1111-111111111111'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$OBS'::text)::text,to_jsonb(to_char('$OBS_TIME'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('replay-key-123456'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$DIGEST'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')")
 SIG="$(observer_sig claim-a 11111111-1111-1111-1111-111111111111 "$OBS" replay-key-123456 "$OBS_TIME")"
@@ -274,10 +274,19 @@ pass 'concurrent sessions permit exactly one claim'
 # Expired observations and altered digests never become claimable. An old row
 # is rejected at record time; digest alteration is rejected by the database
 # check even before a caller could reach a claim.
-OLDRECORD="SELECT public.production_capability_record_copier_observation('obs-expired-123','11111111-1111-1111-1111-111111111111','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-323456','claim-c','$SIG',NULL,clock_timestamp()-interval '11 seconds');"
+OLD_TIME="$(date -u -d '11 seconds ago' +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+OLD_INTENT='77777777-7777-7777-7777-777777777777'
+OLD_SIG="$(observer_sig claim-c "$OLD_INTENT" obs-expired-123 replay-key-323456 "$OLD_TIME")"
+OLDRECORD="SELECT public.production_capability_record_copier_observation('obs-expired-123','$OLD_INTENT','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-323456','claim-c','$OLD_SIG',NULL,'$OLD_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$OLDRECORD")" == f ]] || fail 'expired observation was recorded'
-[[ "$(cap -Atq -c "SELECT public.production_capability_record_copier_observation('obs-altered-123','11111111-1111-1111-1111-111111111111','copier-a','bad','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-423456','claim-d','$SIG',NULL,clock_timestamp());")" == f ]] || fail 'altered digest was accepted'
-pass 'expired and altered observations fail closed'
+BAD_DIGEST=$(printf 'b%.0s' {1..64})
+ALTERED_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+ALTERED_INTENT='88888888-8888-8888-8888-888888888888'
+ALTERED_SIG="$(observer_sig claim-d "$ALTERED_INTENT" obs-altered-123 replay-key-423456 "$ALTERED_TIME" "$BAD_DIGEST")"
+ALTERED_RECORD="SELECT public.production_capability_record_copier_observation('obs-altered-123','$ALTERED_INTENT','copier-a','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-423456','claim-d','$ALTERED_SIG',NULL,'$ALTERED_TIME'::timestamptz);"
+[[ "$(cap -Atq -c "$ALTERED_RECORD")" == t ]] || fail 'authentic altered observation record'
+[[ "$(cap -Atq -c "${ALTERED_RECORD/$BAD_DIGEST/$DIGEST}")" == f ]] || fail 'in-signature altered digest was accepted'
+pass 'expired and signed altered observations fail closed'
 
 PORT="$(docker port "$C" 5432/tcp | sed -E 's/.*:([0-9]+)$/\1/')"
 [[ "$PORT" =~ ^[0-9]+$ ]] || fail 'disposable postgres loopback port'
