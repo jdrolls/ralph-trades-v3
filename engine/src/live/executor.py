@@ -13230,11 +13230,20 @@ class StrategyExecutor:
                             )
                         if normalized_order_account == account:
                             scoped_orders.append(order)
+                    # The all-account count check establishes a complete global
+                    # envelope, but still cannot prove a particular account's rows
+                    # were not omitted. Require the documented exact-account route
+                    # as an independent check. Treat either snapshot's working
+                    # order as present so disagreement always defers closure.
+                    account_orders = await self.ct_trader.get_orders(
+                        strategy.broker_account_name,
+                        raise_on_degraded=True,
+                    )
                     # /orders defaults to activeOnly=true. Unknown remaining
                     # quantity remains potentially working. This proof is needed
                     # for every caller before reporting a completed flatten.
                     matching_orders = working_orders_with_remaining_qty(
-                        scoped_orders, base_symbol,
+                        scoped_orders + account_orders, base_symbol,
                     )
                     if matching_orders:
                         verify_error = "working same-account instrument orders remain"

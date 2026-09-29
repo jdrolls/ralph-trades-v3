@@ -642,9 +642,9 @@ class CrossTradeTrader:
                             raise_on_degraded: bool = False) -> list[PositionInfo]:
         """Get current positions via REST API.
 
-        IMPORTANT: CrossTrade's ?account= filter is broken — it returns ALL
-        positions regardless of the account parameter. We fetch unfiltered
-        and filter client-side by the 'account' field in each response object.
+        Strict account-scoped reads use NT8's documented per-account route and
+        reject blank or contradictory row identities. Nonstrict reads preserve
+        the legacy global snapshot plus client-side filtering behavior.
 
         raise_on_degraded (#677): forwarded to client.get_positions — when True a
         malformed/204/error body RAISES instead of normalizing to [] (so a degraded
@@ -665,13 +665,30 @@ class CrossTradeTrader:
         from "confirmed flat". All callers already have try/except around this call.
         V4.1.19: removed internal exception swallowing (issue #100).
         """
-        # Always fetch ALL positions (unfiltered) — the ?account= param is broken
-        raw = await self.client.get_positions(raise_on_degraded=raise_on_degraded)
+        if raise_on_degraded and account_name is not None:
+            if not _normalize_account_identity(account_name):
+                raise CrossTradeAPIError("strict position read requires a nonblank account")
+            # Strict account-scoped reads use the documented exact-account route;
+            # filtering a possibly incomplete global snapshot cannot prove flat.
+            raw = await self.client.get_positions(
+                account_name.strip(), raise_on_degraded=True,
+            )
+        else:
+            # Preserve legacy global/client-side filtering for nonstrict callers.
+            raw = await self.client.get_positions(raise_on_degraded=raise_on_degraded)
         if not isinstance(raw, list):
             raw = [raw] if raw else []
 
         positions = []
         for p in raw:
+            if raise_on_degraded and account_name is not None:
+                if not isinstance(p, dict):
+                    raise CrossTradeAPIError("malformed account-scoped position row")
+                reported_account = _normalize_account_identity(p.get("account"))
+                if not reported_account:
+                    raise CrossTradeAPIError("account-scoped position row omitted account identity")
+                if reported_account != _normalize_account_identity(account_name):
+                    raise CrossTradeAPIError("account-scoped position row names another account")
             # Client-side account filtering (CrossTrade API doesn't filter server-side)
             if account_name:
                 reported_account = _normalize_account_identity(p.get("account"))
@@ -707,7 +724,9 @@ class CrossTradeTrader:
         """Get active/working orders via CrossTrade REST API.
 
         Returns raw order dicts — structure is pass-through since the CrossTrade
-        orders schema is not fully documented. Filter client-side by account_name.
+        orders schema is not fully documented. Strict account reads use the
+        documented account-scoped endpoint and validate every returned identity;
+        nonstrict account reads keep legacy local filtering.
         Raises on network/parse failure (let callers handle).
 
         raise_on_degraded (#841): forwarded to client.get_orders — when True a
@@ -715,12 +734,29 @@ class CrossTradeTrader:
         read fail-CLOSES rather than reporting 'no working orders'). Default False
         preserves every existing caller.
         """
-        raw = await self.client.get_orders(raise_on_degraded=raise_on_degraded)
+        if raise_on_degraded and account_name is not None:
+            if not _normalize_account_identity(account_name):
+                raise CrossTradeAPIError("strict order read requires a nonblank account")
+            # Use NT8's documented account route. The global endpoint can omit a
+            # seat's rows while still returning a syntactically valid envelope.
+            raw = await self.client.get_orders(
+                account_name.strip(), raise_on_degraded=True,
+            )
+        else:
+            raw = await self.client.get_orders(raise_on_degraded=raise_on_degraded)
         if not isinstance(raw, list):
             raw = [raw] if raw else []
         if account_name:
             matching = []
             for order in raw:
+                if raise_on_degraded:
+                    if not isinstance(order, dict):
+                        raise CrossTradeAPIError("malformed account-scoped order row")
+                    reported_account = _normalize_account_identity(order.get("account"))
+                    if not reported_account:
+                        raise CrossTradeAPIError("account-scoped order row omitted account identity")
+                    if reported_account != _normalize_account_identity(account_name):
+                        raise CrossTradeAPIError("account-scoped order row names another account")
                 reported_account = _normalize_account_identity(order.get("account"))
                 if reported_account == _normalize_account_identity(account_name):
                     matching.append(order)

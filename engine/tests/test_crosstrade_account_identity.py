@@ -40,6 +40,61 @@ def test_strict_unfiltered_rows_without_account_fail_closed(method):
         asyncio.run(getattr(trader, method)("SimRalph-4", raise_on_degraded=True))
 
 
+@pytest.mark.parametrize("method, rows", [
+    ("get_positions", [{"account": "OtherAcct", "instrument": "MES JUN26",
+                        "marketPosition": "Long", "quantity": 1}]),
+    ("get_orders", [{"account": "OtherAcct", "id": "o-1"}]),
+])
+def test_strict_account_route_rejects_contradictory_identity(method, rows):
+    trader = _trader(positions=rows, orders=rows)
+    with pytest.raises(CrossTradeAPIError, match="another account"):
+        asyncio.run(getattr(trader, method)("SimRalph-4", raise_on_degraded=True))
+
+
+@pytest.mark.parametrize("method", ["get_positions", "get_orders"])
+def test_strict_account_route_rejects_blank_identity(method):
+    trader = _trader(
+        positions=[{"account": "  ", "instrument": "MES JUN26",
+                    "marketPosition": "Long", "quantity": 1}],
+        orders=[{"account": "  ", "id": "o-1"}],
+    )
+    with pytest.raises(CrossTradeAPIError, match="omitted account"):
+        asyncio.run(getattr(trader, method)("SimRalph-4", raise_on_degraded=True))
+
+
+def test_strict_account_reads_forward_exact_account_to_client():
+    calls = []
+
+    class Client:
+        async def get_positions(self, account=None, *, raise_on_degraded=False):
+            calls.append(("positions", account, raise_on_degraded))
+            return [{"account": "SimRalph-4", "instrument": "MES JUN26",
+                     "marketPosition": "Long", "quantity": 1}]
+
+        async def get_orders(self, account=None, *, raise_on_degraded=False):
+            calls.append(("orders", account, raise_on_degraded))
+            return [{"account": "SimRalph-4", "id": "o-1"}]
+
+    trader = CrossTradeTrader(Client())
+    assert asyncio.run(trader.get_positions(" SimRalph-4 ", raise_on_degraded=True))
+    assert asyncio.run(trader.get_orders(" SimRalph-4 ", raise_on_degraded=True))
+    assert calls == [
+        ("positions", "SimRalph-4", True),
+        ("orders", "SimRalph-4", True),
+    ]
+
+
+@pytest.mark.parametrize("method", ["get_positions", "get_orders"])
+def test_nonstrict_account_reads_keep_legacy_local_filtering(method):
+    trader = _trader(
+        positions=[{"account": "OtherAcct", "instrument": "MES JUN26",
+                    "marketPosition": "Long", "quantity": 1}],
+        orders=[{"account": "OtherAcct", "id": "o-1"}],
+    )
+    result = asyncio.run(getattr(trader, method)("SimRalph-4"))
+    assert result == []
+
+
 def test_strict_scoped_execution_rejects_blank_present_account():
     trader = _trader(executions=[{"account": "  ", "id": "fill-1"}])
     with pytest.raises(CrossTradeAPIError):

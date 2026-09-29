@@ -62,7 +62,8 @@ class _ScriptedCT:
     (True on success mirrors the real bool contract), or raises if flatten_raises.
     """
 
-    def __init__(self, outcomes, flatten_result=True, flatten_raises=False, repeat=False):
+    def __init__(self, outcomes, flatten_result=True, flatten_raises=False, repeat=False,
+                 global_orders=None, account_orders=None):
         self.outcomes = list(outcomes)
         self.flatten_result = flatten_result
         self.flatten_raises = flatten_raises
@@ -70,6 +71,9 @@ class _ScriptedCT:
         self.repeat = repeat
         self._last_out = [] if not outcomes else outcomes[-1]
         self.flatten_calls: list[tuple[str, str]] = []
+        self.global_orders = [] if global_orders is None else global_orders
+        self.account_orders = [] if account_orders is None else account_orders
+        self.order_reads: list[str | None] = []
 
     async def get_positions(self, account=None, raise_on_degraded=False):
         assert raise_on_degraded, "flatten verification must use a strict position read"
@@ -89,7 +93,8 @@ class _ScriptedCT:
 
     async def get_orders(self, account_name=None, *, raise_on_degraded=False):
         assert raise_on_degraded
-        return []
+        self.order_reads.append(account_name)
+        return self.global_orders if account_name is None else self.account_orders
 
 
 class _Session:
@@ -481,6 +486,27 @@ def test_flatten_verification_exception_does_not_log_response_body(monkeypatch, 
     assert secret not in caplog.text
     assert forensic and forensic[0]["verify_error"] == "RuntimeError"
     assert secret not in str(forensic)
+
+
+def test_flatten_requires_both_global_and_exact_account_orders_to_be_empty(monkeypatch):
+    """A global omission cannot hide an active order on the exact account route."""
+    strategy = _Strategy(current_position=1)
+    ct = _ScriptedCT(
+        [], global_orders=[],
+        account_orders=[{
+            "account": "SimCT-Apex-1", "instrument": "MES SEP26",
+            "orderId": "working-bracket-1", "remainingQuantity": 1,
+        }],
+    )
+    harness = _PendingHarness(ct, _pending(strategy))
+
+    result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
+        harness, type(harness),
+    )(strategy, "MES.v.0", retries=1, sleep_s=0))
+
+    assert result is False
+    assert ct.order_reads == [None, "SimCT-Apex-1"]
+    assert strategy._session_close_verified_exit_price is None
 
 
 def test_cross_trade_flatten_booking_uses_verified_native_price():
