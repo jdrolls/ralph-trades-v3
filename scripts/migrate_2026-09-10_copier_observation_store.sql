@@ -6,7 +6,7 @@
 SET search_path TO public;
 BEGIN;
 
-CREATE TABLE public.production_capability_copier_observations (
+CREATE TABLE IF NOT EXISTS public.production_capability_copier_observations (
   observation_id text PRIMARY KEY CHECK (observation_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
   durable_intent_id uuid NOT NULL,
   copier_id text NOT NULL CHECK (copier_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
@@ -31,7 +31,7 @@ CREATE TABLE public.production_capability_copier_observations (
 
 -- Keys are provisioned by the migration owner out of band. The capability
 -- runtime can verify a receipt but cannot add, replace, or read key material.
-CREATE TABLE public.production_capability_copier_observer_keys (
+CREATE TABLE IF NOT EXISTS public.production_capability_copier_observer_keys (
   key_id text PRIMARY KEY CHECK (key_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
   observer_id text NOT NULL CHECK (observer_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
   observer_host text NOT NULL CHECK (observer_host ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
@@ -43,7 +43,7 @@ CREATE TABLE public.production_capability_copier_observer_keys (
 -- A claim is a separate immutable fact. Recording an observation never marks a
 -- capability intent executable; claim insertion requires the exact claimed
 -- capability intent and execution claim in the guarded function below.
-CREATE TABLE public.production_capability_copier_observation_claims (
+CREATE TABLE IF NOT EXISTS public.production_capability_copier_observation_claims (
   observation_id text PRIMARY KEY REFERENCES public.production_capability_copier_observations(observation_id),
   durable_intent_id uuid NOT NULL,
   execution_claim_id uuid NOT NULL UNIQUE,
@@ -55,18 +55,33 @@ CREATE TABLE public.production_capability_copier_observation_claims (
 CREATE OR REPLACE FUNCTION public.production_capability_copier_append_only() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN RAISE EXCEPTION 'copier observation records are append-only'; END $$;
-CREATE TRIGGER production_capability_copier_observations_no_mutation
-  BEFORE UPDATE OR DELETE ON public.production_capability_copier_observations
-  FOR EACH ROW EXECUTE FUNCTION public.production_capability_copier_append_only();
-CREATE TRIGGER production_capability_copier_claims_no_mutation
-  BEFORE UPDATE OR DELETE ON public.production_capability_copier_observation_claims
-  FOR EACH ROW EXECUTE FUNCTION public.production_capability_copier_append_only();
-CREATE TRIGGER production_capability_copier_observations_no_truncate
-  BEFORE TRUNCATE ON public.production_capability_copier_observations
-  FOR EACH STATEMENT EXECUTE FUNCTION public.production_capability_copier_append_only();
-CREATE TRIGGER production_capability_copier_claims_no_truncate
-  BEFORE TRUNCATE ON public.production_capability_copier_observation_claims
-  FOR EACH STATEMENT EXECUTE FUNCTION public.production_capability_copier_append_only();
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'production_capability_copier_observations_no_mutation'
+                 AND tgrelid = 'public.production_capability_copier_observations'::regclass) THEN
+    CREATE TRIGGER production_capability_copier_observations_no_mutation
+      BEFORE UPDATE OR DELETE ON public.production_capability_copier_observations
+      FOR EACH ROW EXECUTE FUNCTION public.production_capability_copier_append_only();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'production_capability_copier_claims_no_mutation'
+                 AND tgrelid = 'public.production_capability_copier_observation_claims'::regclass) THEN
+    CREATE TRIGGER production_capability_copier_claims_no_mutation
+      BEFORE UPDATE OR DELETE ON public.production_capability_copier_observation_claims
+      FOR EACH ROW EXECUTE FUNCTION public.production_capability_copier_append_only();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'production_capability_copier_observations_no_truncate'
+                 AND tgrelid = 'public.production_capability_copier_observations'::regclass) THEN
+    CREATE TRIGGER production_capability_copier_observations_no_truncate
+      BEFORE TRUNCATE ON public.production_capability_copier_observations
+      FOR EACH STATEMENT EXECUTE FUNCTION public.production_capability_copier_append_only();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'production_capability_copier_claims_no_truncate'
+                 AND tgrelid = 'public.production_capability_copier_observation_claims'::regclass) THEN
+    CREATE TRIGGER production_capability_copier_claims_no_truncate
+      BEFORE TRUNCATE ON public.production_capability_copier_observation_claims
+      FOR EACH STATEMENT EXECUTE FUNCTION public.production_capability_copier_append_only();
+  END IF;
+END $$;
 
 CREATE OR REPLACE FUNCTION public.production_capability_record_copier_observation(
   p_observation_id text, p_durable_intent_id uuid, p_copier_id text,

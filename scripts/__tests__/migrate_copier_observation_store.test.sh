@@ -37,6 +37,10 @@ docker exec -e PGPASSWORD="$PW" "$C" psql -X -v ON_ERROR_STOP=1 -U postgres -d p
 admin -v expected_database="$DB" -v capability_owner_role=postgres -v runtime_role=ralph \
   < "$ROOT/scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql" >/dev/null
 admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/null
+# The migration is intentionally rerun before any fixture rows are inserted;
+# additive production migrations must be safe after an interrupted/duplicate
+# operator invocation.
+admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/null
 admin -c "ALTER ROLE ralph_production_capability LOGIN PASSWORD '$CAP_PW';" >/dev/null
 admin -c "INSERT INTO public.production_capability_copier_observer_keys(key_id,observer_id,observer_host,observer_session_id,secret) VALUES ('observer-key-1','observer-a','host-a','session-a',decode(repeat('11',32),'hex'));" >/dev/null
 
