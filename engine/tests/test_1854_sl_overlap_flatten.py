@@ -60,6 +60,12 @@ def _make_strategy(sl_ticks: int = 10, tp_ticks: int = 200) -> SimpleNamespace:
         live_instrument_id=None,
         broker_account_name="SimRalph-24",
         follower_accounts=[],
+        # Keep the production account-shape helpers on the intended sim-only
+        # path while exercising the signal dispatch behavior below.
+        has_real_prop_account=False,
+        real_firm=None,
+        real_account_status=None,
+        real_apex_trail_type=None,
         tick_size=1.0,
         contract_size=1,
         live_quantity=None,
