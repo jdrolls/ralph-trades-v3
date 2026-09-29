@@ -572,6 +572,14 @@ def test_durable_operator_disable_window_ends_at_reactivation(activation_action)
         (5, "mr", "ES.v.0"), [entries[2]], [], log, 1
     )
     assert category is None and "outside every evidenced stop window" in detail
+    suspect_after_reactivation = [{
+        "opened_at": _dt("16:00"), "pnl": 0, "duration_secs": 30,
+        "entry_suspect": True,
+    }]
+    category, detail = M.classify_strategy_log_based(
+        5, "mr", "ES.v.0", suspect_after_reactivation, [], log
+    )
+    assert category == "B_DATA_SOURCE" and "entry_suspect" in detail
 
 
 def test_prior_day_disable_is_bounded_by_current_day_reactivation():

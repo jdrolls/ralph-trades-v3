@@ -2930,7 +2930,11 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
     # D: only explicit operator/lifecycle stops and configured DLL remain
     # permissible under the activation contract. Historical maxDD markers are
     # handled below as deprecated policy evidence, never as D_RISK_GATE.
-    if strategy_id in log_info.get("operator_disabled_strategy_ids", set()):
+    operator_windows = log_info.get("operator_disable_windows_by_strategy")
+    operator_still_disabled = operator_windows is None or any(
+        end is None for _, end in operator_windows.get(strategy_id, [])
+    )
+    if strategy_id in log_info.get("operator_disabled_strategy_ids", set()) and operator_still_disabled:
         return _apply_historical_policy_veto_context(
             "D_RISK_GATE", "explicit operator disable — entry stop is permitted",
             (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
