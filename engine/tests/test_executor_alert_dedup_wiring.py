@@ -139,6 +139,7 @@ async def test_notify_flatten_failure_calls_should_fire_with_correct_args():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(return_value=response)
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -172,6 +173,7 @@ async def test_notify_flatten_failure_suppresses_when_dedup_returns_false():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(return_value=response)
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -200,6 +202,7 @@ async def test_notify_flatten_failure_is_single_shot_until_orphan_is_cleared():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(return_value=response)
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
@@ -229,6 +232,7 @@ async def test_notify_flatten_failure_records_only_after_confirmed_delivery():
     mock_client.__aexit__ = AsyncMock(return_value=False)
     response = MagicMock()
     response.raise_for_status.return_value = None
+    response.json.return_value = {"ok": True}
     mock_client.post = AsyncMock(side_effect=[OSError("telegram unavailable"), response])
 
     with patch("src.live._alert_dedup.has_fired_once", fake_has_fired_once), patch(
