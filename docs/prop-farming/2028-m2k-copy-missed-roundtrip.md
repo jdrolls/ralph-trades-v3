@@ -7,9 +7,9 @@ The reciprocal MNQ source route from `SimCT-Tradeify-1` copied to
 `TDFYSL50948981871` instead of its configured `TDFYSL50820595056` (#2029).
 This is a crossed live copier binding, not an absent copy.
 
-The saved `CopyTrading.xml` has empty follower lists and has produced
-`follower_off` alarms since September 14 despite native mirror fills through
-September 25. It does not attest the live NinjaTrader copier topology. The
+Before the attended repair, saved `CopyTrading.xml` had empty follower lists
+and produced `follower_off` alarms since September 14 despite native mirror
+fills through September 25. That stale file did not attest runtime topology. The
 `follower_missed_roundtrip` episode is valid for the configured follower, but
 its durable entry halt does not repair the crossed bindings. PR #2031 added
 `SimCT-Tradeify-3` to the source halt allowlist and inserted one exact route
@@ -18,22 +18,28 @@ activation policy in #2023. The follow-up release removes the Tradeify-3
 allowlist addition. The historical halt row remains audit evidence and must
 not be mistaken for proof of copier repair.
 
-Keep #2028 and #2029 open until both exact bindings are corrected through the
-attended, reviewed NinjaTrader capability path (#1617) and fresh native fills
-prove each source maps to its configured follower. Verify no stale crossed
-route remains and account positions/orders are reconciled before and after.
+The operator corrected both exact tabs in the attended NinjaTrader UI and
+saved the `CopyTrading` workspace on September 29. Screenshots show M2K from
+`SimCT-Tradeify-3` ON only for `TDFYSL50948981871` and MNQ from
+`SimCT-Tradeify-1` ON only for `TDFYSL50820595056`. Both crossed followers
+are OFF. The newly saved file passes both exact copier coverage checks with
+zero critical findings; the full coverage check also has zero critical
+findings. DB positions and strict CrossTrade positions/orders were flat before
+the attended rearm. The exact M2K halt row was durably rearmed at 02:05:50 UTC
+and the live executor restarted at 02:05:58 UTC. This is configuration proof,
+not new mirrored-fill proof. Keep #2028 and #2029 open until native fills prove
+each source reaches only its configured follower and firm-side recent trades
+agree.
 
-## Release gate for the Tradeify-3 allowlist rollback
+## Tradeify-3 allowlist rollback
 
-Do not install the revised unit while either crossed route can create new
-orders. The operator chose to keep strategies 561 and 407 enabled. First use
-the attended NinjaTrader UI to remove both crossed follower assignments and
-set the two exact configured bindings, then save and re-read the running tabs.
-Independently read all four accounts' DB positions and strict CrossTrade
-positions and working orders immediately before the change and again before
-restarting the executor. A webhook acknowledgment is not a fill. Record these
-results and the two exact UI tab views. The saved `CopyTrading.xml` alone is
-not sufficient runtime proof.
+The operator chose to keep strategies 561 and 407 enabled. The exact route
+halt is already rearmed, so this release removes the mistaken Tradeify-3
+legacy auto-veto source allowlist entry rather than rearming it again. Before
+the service restart, independently recheck global DB positions and strict
+CrossTrade positions and working orders, as well as both corrected copier
+tabs. A webhook acknowledgment is not a fill. Do not restart on unresolved
+exposure or a degraded broker read.
 
 The live unit is a system service. A git pull alone does not change its
 effective environment. After the gate passes, install the reviewed unit at
@@ -41,13 +47,14 @@ effective environment. After the gate passes, install the reviewed unit at
 inspect `systemctl cat ralph-live` including any drop-ins to confirm the
 effective source allowlist no longer contains `SimCT-Tradeify-3`. Restart the
 service and inspect its live process environment and an exact-route read-only
-gate probe. The historical halt row remains unrearmed in the database; adding
-Tradeify-3 back to the allowlist would reactivate it.
+gate probe. The historical halt row is rearmed in the database. A future new
+legacy copy episode could halt Tradeify-3 again if it is restored to the
+allowlist; the independent broker-rejected-entry gate from #2020 remains in
+force after this release.
 
-Only after the corrected UI topology and flat/order checks pass can the
-Tradeify-3 veto be removed. Then observe the next natural strategy entries;
+After the reviewed release, observe the next natural strategy entries;
 require native source and intended-follower executions, absence of fills on
 the former wrong followers, and firm-side recent-trade confirmation before
 closing #2028/#2029. Do not place a manual order into a funded copy route just
-to create proof. A new live M2K mirror fill cannot precede this rollback while
-the current exact-route entry veto remains active.
+to create proof. No new live fill was present at the time of the attended
+rearm, so the issues remain open.
