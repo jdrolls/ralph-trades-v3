@@ -71,7 +71,7 @@ def is_grain_instrument(instrument: Optional[str]) -> bool:
     return root in CBOT_GRAIN_ROOTS
 
 
-def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool:
+def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Optional[bool]:
     """Return whether a non-grain CME product is tradable for an exit.
 
     This intentionally differs from :func:`cme_globex_open`, which is the
@@ -90,53 +90,47 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
     """
     from src.utils.trading_calendar import get_early_close, is_trading_day
 
-    wd = et.weekday()  # Mon=0 .. Sat=5, Sun=6
+    wd = et.weekday()  # Mon=0 .. Sat=5 .. Sun=6
     wall = et.time()
     root = (instrument or "").split(".")[0].split(" ")[0].upper()
     if wd == 5:  # Saturday
         return False
     if wd == 6:  # Sunday
-        # Sunday 18:00 normally begins Monday's session. A known full Monday
-        # closure is authoritative evidence that it does not; do not cancel an
-        # OCO on an assumed reopen. Early-close Mondays retain the ordinary
-        # reopen because the product calendar still proves a session exists.
-        if wall < time(18, 0) or not is_trading_day(et.date() + timedelta(days=1)):
+        if wall < time(18, 0):
             return False
         try:
+            if not is_trading_day(et.date() + timedelta(days=1)):
+                return False
             # The broad CME calendar can say Monday is a trading day while a
-            # mapped product has no scheduled session. The mapped schedule read
-            # is cached by date/calendar and fails closed on provider errors or
-            # an empty product schedule.
-            get_early_close(
-                et.date() + timedelta(days=1), root, fail_closed=True,
-            )
+            # mapped product has no scheduled session. Unknown remains distinct
+            # from a known closure so the session monitor can retry before cutoff.
+            get_early_close(et.date() + timedelta(days=1), root, fail_closed=True)
+            return True
         except Exception as exc:  # noqa: BLE001 — no proven product reopen
             log.error(
-                "cme_exit_sunday_reopen_schedule_unavailable: root=%s date=%s error=%s",
+                "cme_exit_market_calendar_unavailable: root=%s date=%s error=%s",
                 root, et.date() + timedelta(days=1), exc,
             )
-            return False
-        return True
+            return None
     if wd == 4 and wall >= time(17, 0):  # Friday weekly close
         return False
     # The actual Mon–Thu maintenance halt is 17:00–18:00. The wider
     # 16:55–18:05 band remains exclusively in cme_globex_open for entry/feed.
     if wd < 4 and time(17, 0) <= wall < time(18, 0):
         return False
-
-    if not is_trading_day(et.date()):
-        return False
     try:
+        if not is_trading_day(et.date()):
+            return False
         # A mapped-product calendar outage cannot be interpreted as a normal
         # 17:00 session: the product may already have halted early, and a
         # closeposition can cancel its protective OCO before the market rejects it.
         early_close = get_early_close(et.date(), root, fail_closed=True)
     except Exception as exc:  # noqa: BLE001 — an unknown close means no safe send
         log.error(
-            "cme_exit_early_close_calendar_unavailable: root=%s date=%s error=%s",
+            "cme_exit_market_calendar_unavailable: root=%s date=%s error=%s",
             root, et.date(), exc,
         )
-        return False
+        return None
     if early_close is not None:
         # An authoritative same-date early close does not establish that the
         # product reopens at 18:00. Refuse the exit after that boundary rather
@@ -146,6 +140,11 @@ def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool
         if et >= early_close.astimezone(ET):
             return False
     return True
+
+
+def cme_exit_market_open(et: datetime, instrument: Optional[str] = None) -> bool:
+    """Boolean fail-closed compatibility wrapper for exit-market checks."""
+    return cme_exit_market_status(et, instrument) is True
 
 
 def instrument_market_open(instrument: Optional[str], dt: datetime) -> bool:
@@ -194,7 +193,7 @@ def cme_exit_segment_close(instrument: Optional[str], dt: datetime) -> Optional[
     return close
 
 
-def cme_exit_send_safe(instrument: Optional[str], dt: datetime) -> bool:
+def cme_exit_send_status(instrument: Optional[str], dt: datetime) -> Optional[bool]:
     """Whether a session-flatten close can be sent before the known segment close.
 
     The buffer covers CrossTrade's 15-second webhook timeout plus scheduler
@@ -203,7 +202,10 @@ def cme_exit_send_safe(instrument: Optional[str], dt: datetime) -> bool:
     """
     et = dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
     try:
-        if not instrument_market_open(instrument, et):
+        market_status = cme_exit_market_status(et, instrument)
+        if market_status is None:
+            return None
+        if not market_status:
             return False
         close = cme_exit_segment_close(instrument, et)
         return close is None or et < close - CME_EXIT_SEND_BUFFER
@@ -212,7 +214,12 @@ def cme_exit_send_safe(instrument: Optional[str], dt: datetime) -> bool:
             "cme_exit_send_calendar_unavailable: instrument=%s time=%s error=%s",
             instrument, et.isoformat(), exc,
         )
-        return False
+        return None
+
+
+def cme_exit_send_safe(instrument: Optional[str], dt: datetime) -> bool:
+    """Boolean fail-closed compatibility wrapper for session-close sends."""
+    return cme_exit_send_status(instrument, dt) is True
 
 
 def grain_can_enter(instrument: Optional[str], dt: datetime, cutoff_minutes: int = 5) -> bool:

@@ -69,6 +69,8 @@ from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
     cme_globex_open,
+    cme_exit_market_status,
+    cme_exit_send_status,
     cme_exit_send_safe,
     grain_can_enter,
     get_session_config,
@@ -523,6 +525,7 @@ _SESSION_FLATTEN_CONCURRENCY = 10
 # This task is deliberately independent of the main loop: a broker/DB await in
 # fills, reload, or reconciliation must not consume the final close minute.
 _SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS = 0.25
+_SESSION_FLATTEN_CALENDAR_RETRY_SECONDS = 5.0
 
 # PR #623: how long _feed_recovery_loop may go without completing a cycle before
 # _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
@@ -5970,6 +5973,15 @@ class StrategyExecutor:
             now = now.replace(tzinfo=_SESSION_ET)
         return instrument_market_open(instrument, now.astimezone(_SESSION_ET))
 
+    def _cme_market_open_status(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> Optional[bool]:
+        """Distinguish a known market closure from an unavailable product calendar."""
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_exit_market_status(now.astimezone(_SESSION_ET), instrument)
+
     def _is_cme_exit_send_safe(
         self, now: Optional[datetime] = None, instrument: Optional[str] = None,
     ) -> bool:
@@ -5978,6 +5990,15 @@ class StrategyExecutor:
         if now.tzinfo is None:
             now = now.replace(tzinfo=_SESSION_ET)
         return cme_exit_send_safe(instrument, now.astimezone(_SESSION_ET))
+
+    def _cme_exit_send_status(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> Optional[bool]:
+        """Distinguish a known unsafe send window from calendar uncertainty."""
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_exit_send_status(instrument, now.astimezone(_SESSION_ET))
 
     def _market_safety_now(self) -> datetime:
         """Clock seam for broker-flat safety decisions (ET-aware)."""
@@ -12256,7 +12277,15 @@ class StrategyExecutor:
         session = getattr(strategy, "session", None)
         if session is None or strategy.id in self._flatten_pending:
             return False
-        session_date = self._session_flatten_now(session).date()
+        now = self._session_flatten_now(session)
+        retries = getattr(self, "_session_flatten_calendar_retry_at", None)
+        if retries is not None:
+            retry_at = retries.get(strategy.id)
+            if retry_at is not None:
+                if now < retry_at:
+                    return False
+                retries.pop(strategy.id, None)
+        session_date = now.date()
         attempts = getattr(self, "_session_flatten_attempted_dates", None)
         if attempts is None:
             attempts = {}
@@ -12273,6 +12302,18 @@ class StrategyExecutor:
         attempts[strategy.id] = session_date
         self._flatten_pending.add(strategy.id)
         return True
+
+    def _defer_session_flatten_for_calendar_retry(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> None:
+        """Pace transient product-calendar retries without claiming a send."""
+        retries = getattr(self, "_session_flatten_calendar_retry_at", None)
+        if retries is None:
+            retries = {}
+            self._session_flatten_calendar_retry_at = retries
+        retries[strategy.id] = now + timedelta(
+            seconds=_SESSION_FLATTEN_CALENDAR_RETRY_SECONDS,
+        )
 
     def _schedule_session_cross_close_alert(
         self, strategy: LiveStrategy, ct_instrument: str, session_date: date,
@@ -12332,7 +12373,22 @@ class StrategyExecutor:
             # Re-check immediately before entering either broker path. A monitor
             # can awaken precisely at the boundary; a close webhook after closure
             # can remove an OCO before the broker rejects the market order.
-            if not self._is_cme_market_open(instrument=ct_instrument):
+            market_status = self._cme_market_open_status(instrument=ct_instrument)
+            if market_status is None:
+                self._defer_session_flatten_for_calendar_retry(
+                    strategy, self._session_flatten_now(strategy.session),
+                )
+                log.critical(
+                    "session_flatten_market_calendar_unavailable: strategy_id=%d account=%s instrument=%s; "
+                    "no send, retrying before cutoff",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "product market calendar unavailable at pre-send check; closeposition suppressed and will be retried",
+                )
+                return
+            if not market_status:
                 terminal_pre_send = True
                 log.critical(
                     "session_flatten_deadline_missed_market_closed: strategy_id=%d account=%s instrument=%s",
@@ -12347,7 +12403,23 @@ class StrategyExecutor:
             # session-owned send with enough room for its 15s webhook timeout.
             # Other emergency exit paths intentionally retain their own policy.
             now = self._session_flatten_now(strategy.session)
-            if self.broker == "crosstrade" and not cme_exit_send_safe(ct_instrument, now):
+            send_status = (
+                self._cme_exit_send_status(now=now, instrument=ct_instrument)
+                if self.broker == "crosstrade" else True
+            )
+            if send_status is None:
+                self._defer_session_flatten_for_calendar_retry(strategy, now)
+                log.critical(
+                    "session_flatten_send_calendar_unavailable: strategy_id=%d account=%s instrument=%s "
+                    "now=%s; no send, retrying before cutoff",
+                    strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "product calendar unavailable at exit-send check; closeposition suppressed and will be retried",
+                )
+                return
+            if self.broker == "crosstrade" and not send_status:
                 terminal_pre_send = True
                 log.critical(
                     "session_flatten_exit_send_cutoff: strategy_id=%d account=%s instrument=%s now=%s",

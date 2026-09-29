@@ -17,7 +17,10 @@ pytest.importorskip("ib_async")
 
 from src.live import executor as ex_mod
 from src.live.executor import StrategyExecutor
-from src.live.session import ET, SessionConfig, cme_exit_market_open, cme_globex_open
+from src.live.session import (
+    ET, SessionConfig, cme_exit_market_open, cme_exit_market_status,
+    cme_exit_send_status, cme_globex_open,
+)
 
 
 class FakeClock:
@@ -122,11 +125,18 @@ def _executor(clock: FakeClock, broker: StrictBroker) -> tuple[StrategyExecutor,
     executor._flatten_pending = set()
     executor._session_flatten_attempted_dates = {}
     executor._session_flatten_missed_dates = {}
+    executor._session_flatten_calendar_retry_at = {}
     executor._session_flatten_now = lambda _session: clock.now
     # Drive the real exit-hours policy with the deterministic session clock;
     # do not make the test pass with an unconditional open market stub.
     executor._is_cme_market_open = lambda **_kwargs: cme_exit_market_open(clock.now)
     executor._is_cme_exit_send_safe = lambda **_kwargs: True
+    executor._cme_market_open_status = lambda **_kwargs: cme_exit_market_status(
+        clock.now, "NQ.v.0",
+    )
+    executor._cme_exit_send_status = lambda **_kwargs: cme_exit_send_status(
+        "NQ.v.0", clock.now,
+    )
     executor._flatten_cross_close_risk = lambda *_args: False
 
     def close_position(strategy: SimpleNamespace, *_args: object) -> bool:
@@ -1042,15 +1052,25 @@ async def test_session_close_accepts_path_scoped_fill_without_repeated_account(m
 
 
 @pytest.mark.asyncio
-async def test_session_close_pages_pre_send_exception_after_claim() -> None:
+async def test_session_close_pages_unknown_calendar_and_retries_before_cutoff(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 25, 16, 59, tzinfo=ET))
-    broker = StrictBroker(clock, fill_on_send=False)
+    broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
+    from src.utils import trading_calendar
 
-    def fail_market_probe(**_kwargs):
-        raise RuntimeError("market calendar unavailable")
+    calendar = {"available": False}
 
-    executor._is_cme_market_open = fail_market_probe
+    def early_close(_day, _root, *, fail_closed):
+        assert fail_closed is True
+        if not calendar["available"]:
+            raise RuntimeError("transient product calendar outage")
+        return None
+
+    monkeypatch.setattr(trading_calendar, "get_early_close", early_close)
+    executor._cme_market_open_status = lambda **_kwargs: cme_exit_market_status(
+        clock.now, "NQ.v.0",
+    )
     await executor._flatten_session_strategy(strategy)
 
     assert broker.send_times == []
@@ -1058,10 +1078,59 @@ async def test_session_close_pages_pre_send_exception_after_claim() -> None:
     executor._notify_flatten_deadline_missed.assert_awaited_once()
     executor._close_position.assert_not_called()
     assert strategy.id not in executor._session_flatten_attempted_dates
+    assert strategy.id not in executor._session_flatten_missed_dates
+    assert executor._session_flatten_calendar_retry_at[strategy.id] == clock.now + timedelta(seconds=5)
 
-    executor._is_cme_market_open = lambda **_kwargs: True
+    calendar["available"] = True
+    await executor._flatten_session_strategy(strategy)
+    assert broker.send_times == []  # bounded backoff prevents a hot retry loop
+    clock.advance(5)
     await executor._flatten_session_strategy(strategy)
     assert len(broker.send_times) == 1
+    assert strategy.current_position == 0
+
+
+@pytest.mark.asyncio
+async def test_session_close_send_calendar_unknown_retries_before_cutoff(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=True)
+    _stub_nt_filled_order_events(monkeypatch, broker)
+    executor, strategy = _executor(clock, broker)
+    from src.utils import trading_calendar
+
+    calendar = {"available": False}
+
+    def early_close(_day, _root, *, fail_closed):
+        assert fail_closed is True
+        if not calendar["available"]:
+            raise RuntimeError("transient product calendar outage")
+        return None
+
+    monkeypatch.setattr(trading_calendar, "get_early_close", early_close)
+    # The initial open-market read already succeeded; only the final send-safe
+    # calendar refresh is unknown on the first pass.
+    executor._cme_market_open_status = lambda **_kwargs: True
+    executor._cme_exit_send_status = lambda **_kwargs: cme_exit_send_status(
+        "NQ.v.0", clock.now,
+    )
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    assert strategy.id not in executor._session_flatten_attempted_dates
+    assert strategy.id not in executor._session_flatten_missed_dates
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+
+    # Calendar data recovers with time remaining before the actual close/cutoff.
+    calendar["available"] = True
+    await executor._flatten_session_strategy(strategy)
+    assert broker.send_times == []  # retry is paced at 5s, not every monitor tick
+    clock.advance(5)
+    await executor._flatten_session_strategy(strategy)
+    assert len(broker.send_times) == 1
+    assert broker.send_times[0] == clock.now
+    assert strategy.current_position == 0
 
 
 @pytest.mark.asyncio
