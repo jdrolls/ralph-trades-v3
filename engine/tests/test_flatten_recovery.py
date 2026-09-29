@@ -637,16 +637,16 @@ class _DriveExecutor:
             self, strategy, instrument, reason,
         )
 
-    def _schedule_recovery_suppressed_page(self, strategy, instrument, reason) -> None:
+    def _schedule_recovery_suppressed_page(self, strategy, instrument, reason, **kwargs) -> None:
         from src.live.executor import StrategyExecutor
         StrategyExecutor._schedule_recovery_suppressed_page(
-            self, strategy, instrument, reason,
+            self, strategy, instrument, reason, **kwargs,
         )
 
-    async def _retry_recovery_suppressed_page(self, strategy, instrument, reason) -> None:
+    async def _retry_recovery_suppressed_page(self, strategy, instrument, reason, **kwargs) -> None:
         from src.live.executor import StrategyExecutor
         await StrategyExecutor._retry_recovery_suppressed_page(
-            self, strategy, instrument, reason,
+            self, strategy, instrument, reason, **kwargs,
         )
 
     def _clear_orphan_state(self, strategy) -> None:
@@ -1005,6 +1005,25 @@ async def test_suppressed_retry_loop_retries_until_page_delivered(monkeypatch):
     assert [item.args[0] for item in ex_mod.asyncio.sleep.await_args_list] == [
         2.0, 5.0, 15.0, 30.0, 60.0, 60.0,
     ]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_suppression_pages_without_a_quarantine_marker(monkeypatch):
+    from src.live import executor as ex_mod
+
+    strategy = _LiveStrategyLike(strategy_id=59, position=1, account="SimRalph-4")
+    strategy.orphan_quarantined_at = None
+    strategy.orphan_recovery_suppressed = True
+    harness = _DriveExecutor(_StubCTTrader())
+    harness._notify_recovery_suppressed = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", AsyncMock())
+
+    await _bind(ex_mod.StrategyExecutor._retry_recovery_suppressed_page, harness)(
+        strategy, "M2K.v.0", "durable suppression unconfirmed", require_delivery=True,
+    )
+
+    assert harness._notify_recovery_suppressed.await_count == 2
+    ex_mod.asyncio.sleep.assert_awaited_once_with(2.0)
 
 
 @pytest.mark.asyncio

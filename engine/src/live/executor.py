@@ -12015,14 +12015,17 @@ class StrategyExecutor:
 
     async def _retry_recovery_suppressed_page(
         self, strategy: LiveStrategy, instrument: str, reason: str,
+        *, require_delivery: bool = False,
     ) -> None:
-        """Retry the attended-review page at a capped cadence until delivered or cleared."""
+        """Retry the safety page, even without a durable latch on the first attempt."""
         retry_delays = (2.0, 5.0, 15.0, 30.0, 60.0)
         attempt = 0
-        while (
-            getattr(strategy, "orphan_quarantined_at", None) is not None
-            and getattr(strategy, "orphan_recovery_suppressed", False)
-        ):
+        while True:
+            if attempt and not require_delivery and not (
+                getattr(strategy, "orphan_quarantined_at", None) is not None
+                and getattr(strategy, "orphan_recovery_suppressed", False)
+            ):
+                return
             try:
                 if await self._notify_recovery_suppressed(strategy, instrument, reason):
                     return
@@ -12037,6 +12040,7 @@ class StrategyExecutor:
 
     def _schedule_recovery_suppressed_page(
         self, strategy: LiveStrategy, instrument: str, reason: str,
+        *, require_delivery: bool = False,
     ) -> None:
         """Schedule one attended-review page per strategy while delivery runs."""
         if not hasattr(self, "_recovery_suppressed_page_tasks"):
@@ -12044,7 +12048,9 @@ class StrategyExecutor:
         current = self._recovery_suppressed_page_tasks.get(strategy.id)
         if current is not None and not current.done():
             return
-        page_coro = self._retry_recovery_suppressed_page(strategy, instrument, reason)
+        page_coro = self._retry_recovery_suppressed_page(
+            strategy, instrument, reason, require_delivery=require_delivery,
+        )
         try:
             task = asyncio.create_task(page_coro)
         except RuntimeError as exc:
@@ -14546,7 +14552,9 @@ class StrategyExecutor:
                     "Durable suppression could not be confirmed; no broker mutation was sent."
                 )
             )
-            self._schedule_recovery_suppressed_page(strategy, ct_instrument, reason)
+            self._schedule_recovery_suppressed_page(
+                strategy, ct_instrument, reason, require_delivery=not durable,
+            )
             return
 
         window_minutes = int(settings.ralph_flatten_recovery_minutes or 0)
