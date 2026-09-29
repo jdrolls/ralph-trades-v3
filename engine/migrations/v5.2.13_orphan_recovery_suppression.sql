@@ -1,6 +1,10 @@
 -- Durable fail-closed gate for ambiguous CrossTrade closeposition outcomes.
 -- A false/timeout/insufficiently verified close must not restart into automatic
 -- cancelallorders/counter-market recovery or another account-wide close.
+-- Apply after market close and before deploying the selecting/writing code.
+SET lock_timeout = '3s';
+SET statement_timeout = '30s';
+
 ALTER TABLE live_strategies
     ADD COLUMN IF NOT EXISTS orphan_recovery_suppressed BOOLEAN NOT NULL DEFAULT FALSE;
 
