@@ -10,8 +10,8 @@ Two money-path gaps in the CrossTrade safety-flatten paths:
      flatten, so a flatten that FAILED still resolved/discarded the pending order —
      the position could stay open outside RTH with the order silently dropped.
      #846 made the flatten DECISION fail-closed; this is the EXECUTION half.
-     Fix: gate the resolve on the bool — on False/raise, keep the order pending so
-     the next 5s tick retries (backstopped by the 300s reconcile orphan-flatten).
+     Fix: gate the resolve on verified broker outcome. On False/raise, retain
+     the pending order and quarantine the seat for manual resolution.
 
   P2 (MED) — `closeposition`/`flatten_position` scoped by (account, instrument),
      not strategy. A broker `closeposition` closes the whole netted account+
@@ -110,6 +110,7 @@ class _Strategy:
         self.instrument_id = instrument
         self.session = session
         self.follower_accounts = None
+        self.orphan_quarantined_at = None
 
 
 async def _noop_async(*_args, **_kwargs):
@@ -135,6 +136,7 @@ class _PendingHarness:
         self.discarded_ids: list = []
         self.cross_close_pages: list[tuple[int, str, str]] = []
         self.stuck_pages: list[tuple[int, str, int]] = []
+        self.quarantines: list[tuple[int, str, bool]] = []
         # Bind the REAL guard (it reads only self.strategies) so the production
         # collision logic is under test, not a reimplementation.
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
@@ -169,6 +171,10 @@ class _PendingHarness:
 
     async def _notify_post_session_flatten_stuck(self, strategy, ct_instrument, consecutive_failures):
         self.stuck_pages.append((strategy.id, ct_instrument, consecutive_failures))
+
+    def _quarantine_orphan(self, strategy, ct_instrument, *, suppress_recovery=False):
+        strategy.orphan_quarantined_at = datetime.utcnow()
+        self.quarantines.append((strategy.id, ct_instrument, suppress_recovery))
 
 
 def _run_check(harness, monkeypatch):
@@ -220,6 +226,7 @@ def test_post_session_flatten_false_keeps_pending(monkeypatch):
         "a FAILED flatten (False) must keep the order pending, not resolve/discard it"
     )
     assert harness.discarded_ids == [], "no discard on a failed flatten"
+    assert harness.quarantines == [(56, "MES.v.0", True)]
 
 
 def test_post_session_flatten_raises_keeps_pending(monkeypatch):
@@ -263,6 +270,22 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     assert pending not in harness._pending_orders, "a successful flatten resolves the order"
     assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
     assert len(ct.flatten_calls) == 1
+
+
+def test_post_session_restart_quarantine_blocks_second_close(monkeypatch):
+    """A reloaded quarantine outlives the volatile per-tick send latch."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
+    pending = _pending(strategy)
+    first = _PendingHarness(ct, pending)
+    _run_check(first, monkeypatch)
+    assert len(ct.flatten_calls) == 1
+    assert strategy.orphan_quarantined_at is not None
+
+    restarted = _PendingHarness(ct, pending)
+    _run_check(restarted, monkeypatch)
+    assert len(ct.flatten_calls) == 1
+    assert pending in restarted._pending_orders
 
 
 def test_post_session_no_position_still_resolves(monkeypatch):

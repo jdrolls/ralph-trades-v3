@@ -12812,13 +12812,12 @@ class StrategyExecutor:
             if s.orphan_quarantined_at is None:
                 continue
             if s.current_position == 0:
-                # Quarantine flag is stale (operator hand-flattened but
-                # forgot to run clear_orphan). The post-session sweep /
-                # operator workflow handles this — no need to spawn
-                # recovery for a position that's already flat.
+                # A zero ledger position can still hide an unknown prior
+                # close send or an unbooked broker orphan. Keep the durable
+                # quarantine for operator verification; do not auto-recover.
                 log.info(
-                    "orphan_hydrate_skip_flat: strategy_id=%d quarantined_at=%s "
-                    "current_position=0 — stale quarantine flag",
+                    "orphan_hydrate_skip_zero_ledger: strategy_id=%d quarantined_at=%s "
+                    "current_position=0 — broker outcome requires manual verification",
                     s.id, s.orphan_quarantined_at,
                 )
                 continue
@@ -16579,11 +16578,11 @@ class StrategyExecutor:
                     # it, but must not emit another account-wide mutation while
                     # the broker still reports the position open.
                     prior_failures = self._post_session_flatten_failures.get(strategy.id, 0)
-                    if prior_failures:
+                    if prior_failures or strategy.orphan_quarantined_at is not None:
                         fails = prior_failures + 1
                         self._post_session_flatten_failures[strategy.id] = fails
                         log.critical(
-                            "post_session_flatten_retry_suppressed_unknown_prior_send: "
+                            "post_session_flatten_retry_suppressed_unresolved_quarantine: "
                             "strategy_id=%d instrument=%s consecutive_checks=%d — "
                             "position remains pending; no duplicate closeposition sent",
                             strategy.id, instrument, fails,
@@ -16611,14 +16610,17 @@ class StrategyExecutor:
                         # #906 (P1): #846 made the flatten DECISION fail-closed; this
                         # is the EXECUTION half. flatten_position returns False (or
                         # raised) on a failed flatten — the position may still be
-                        # open outside RTH. Do NOT resolve/discard the pending order:
-                        # keep it pending so the next 5s tick retries, backstopped by
-                        # the 300s reconcile db_pos==0/nt_pos!=0 orphan-flatten branch.
+                        # open outside RTH. Persist a quarantine so a process
+                        # restart cannot turn an unknown prior send into another
+                        # account-wide close from orphan reconciliation.
+                        self._quarantine_orphan(
+                            strategy, ct_instrument, suppress_recovery=True,
+                        )
                         fails = self._post_session_flatten_failures.get(strategy.id, 0) + 1
                         self._post_session_flatten_failures[strategy.id] = fails
                         log.error(
                             "post_session_flatten_unconfirmed: strategy_id=%d instrument=%s "
-                            "consecutive_failures=%d — flatten returned False/failed; keeping order pending for retry",
+                            "consecutive_failures=%d — flatten returned False/failed; keeping order pending and quarantined",
                             strategy.id, instrument, fails,
                         )
                         # #906/PR#916 review: a persistent flatten failure (broker/
@@ -18462,12 +18464,18 @@ class StrategyExecutor:
                         canary_lease["expires_at"].isoformat(),
                     )
                     continue
-                if getattr(self, "_post_session_flatten_failures", {}).get(strategy.id, 0):
+                if (
+                    getattr(self, "_post_session_flatten_failures", {}).get(strategy.id, 0)
+                    or getattr(strategy, "orphan_quarantined_at", None) is not None
+                ):
                     log.critical(
-                        "reconcile_orphan_flatten_suppressed_unknown_prior_send: "
+                        "reconcile_orphan_flatten_suppressed_unresolved_quarantine: "
                         "strategy_id=%d account=%s instrument=%s nt_pos=%d — "
                         "awaiting broker resolution; no duplicate closeposition sent",
                         strategy.id, strategy.broker_account_name, instrument, nt_pos,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
                     )
                     continue
             # Issue #783: the dominant false positive is the benign DB-close lag —
