@@ -60,6 +60,24 @@ def _patched_db(fetchone_return):
     return cm, db
 
 
+def _patched_closure_proof_db(fill_rows, order_events):
+    """Return distinct execution and native Filled-order event result sets."""
+    db = MagicMock()
+
+    def execute(statement, _params):
+        result = MagicMock()
+        result.fetchall.return_value = (
+            order_events if "FROM nt_order_events" in str(statement) else fill_rows
+        )
+        return result
+
+    db.execute.side_effect = execute
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    return cm, db
+
+
 def _gold_strategy(sl_ticks=63, tp_ticks=0):
     return SimpleNamespace(
         id=243,
@@ -310,6 +328,159 @@ def test_lookup_old_not_before_does_not_widen_window():
     params = db.execute.call_args.args[1]
     assert params["start_t"] is not old           # not floored to the stale value
     assert params["start_t"] > old                # stayed at ~now-180s
+
+
+def test_market_closure_lookup_is_open_anchored_and_keeps_fill_classification():
+    """Weekend proof can use an exact native fill regardless of its classification."""
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    opened_at = datetime.now(timezone.utc) - timedelta(days=2)
+    now = datetime.now(timezone.utc)
+    fill = SimpleNamespace(
+        price=4323.3, quantity=1, nt_time=now,
+        classification="pre_session_test", instrument="GC DEC26", order_id="nt-47983",
+    )
+    event = SimpleNamespace(
+        order_id="nt-47983", order_action="Buy to Cover", quantity=1,
+        nt_time=now, instrument="GC DEC26",
+    )
+    cm, db = _patched_closure_proof_db([fill], [event])
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1, not_before=opened_at,
+            max_lookback_seconds=None,
+        )
+    assert out == 4323.3
+    sql = str(db.execute.call_args_list[0].args[0])
+    params = db.execute.call_args_list[0].args[1]
+    assert params["start_t"] == opened_at
+    assert params["account"] == "simct-apex3"
+    assert params["instr_like"] == "GC%"
+    assert params["side"] == "Long"
+    assert "LIMIT 50" not in sql
+    assert "order_id" in sql
+    assert "classification" in sql
+    assert "NOT IN" not in sql
+
+
+def test_market_closure_lookup_rejects_multiple_execution_clusters():
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    now = datetime.now(timezone.utc)
+    rows = [
+        SimpleNamespace(price=4323.3, quantity=1, nt_time=now,
+                        instrument="GC DEC26", classification="pre_session_test", order_id="nt-1"),
+        SimpleNamespace(price=4320.0, quantity=1, nt_time=now - timedelta(minutes=10),
+                        instrument="GC DEC26", classification=None, order_id="nt-2"),
+    ]
+    cm, _db = _patched_closure_proof_db(rows, [])
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1,
+            not_before=now - timedelta(days=2), max_lookback_seconds=None,
+        )
+    assert out == 0.0
+
+
+def test_market_closure_proof_rejects_execution_without_native_order_anchor():
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    now = datetime.now(timezone.utc)
+    fill = SimpleNamespace(
+        price=4323.3, quantity=1, nt_time=now,
+        instrument="GC DEC26", classification="pre_session_test", order_id="",
+    )
+    cm, _db = _patched_closure_proof_db([fill], [])
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1,
+            not_before=now - timedelta(days=2), max_lookback_seconds=None,
+        )
+    assert out == 0.0
+
+
+def test_market_closure_proof_requires_matching_filled_closing_event():
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    now = datetime.now(timezone.utc)
+    fill = SimpleNamespace(
+        price=4323.3, quantity=1, nt_time=now,
+        instrument="GC DEC26", classification="pre_session_test", order_id="nt-47983",
+    )
+    # Same order id is insufficient when the lifecycle event is an entry action.
+    entry_event = SimpleNamespace(
+        order_id="nt-47983", order_action="Buy", quantity=1,
+        nt_time=now, instrument="GC DEC26",
+    )
+    cm, _db = _patched_closure_proof_db([fill], [entry_event])
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1,
+            not_before=now - timedelta(days=2), max_lookback_seconds=None,
+        )
+    assert out == 0.0
+
+
+def test_market_closure_proof_accepts_unique_durable_position_lifetime_fill():
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    now = datetime.now(timezone.utc)
+    old_fill = now - timedelta(days=1)
+    fill = SimpleNamespace(
+        price=4323.3, quantity=1, nt_time=old_fill,
+        instrument="GC DEC26", classification="pre_session_test", order_id="nt-old",
+    )
+    event = SimpleNamespace(
+        order_id="nt-old", order_action="BuyToCover", quantity=1,
+        nt_time=old_fill, instrument="GC DEC26",
+    )
+    cm, db = _patched_closure_proof_db([fill], [event])
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price(
+            "SimCT-Apex3", "GC", -1,
+            not_before=now - timedelta(days=2), max_lookback_seconds=None,
+        )
+    assert out == 4323.3
+    assert db.execute.call_args_list[0].args[1]["start_t"] < old_fill
+
+
+def test_open_position_closure_crossing_is_rederived_from_durable_open_time():
+    """A Monday restart still recognizes a Friday position crossed the weekend."""
+    from datetime import datetime, timezone
+    ex = _executor()
+    strategy = SimpleNamespace(id=841, current_position=1)
+    opened_at = datetime(2026, 9, 25, 18, 30)  # UTC-naive DB timestamp
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=opened_at,
+    )
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    with patch("src.live.executor.get_db", return_value=cm):
+        spans = ex._open_position_spans_market_closure(
+            strategy, "NQ.v.0", datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc),
+        )
+    assert spans is True
+
+
+def test_open_position_entered_after_reopen_does_not_require_old_fill():
+    from datetime import datetime, timezone
+    ex = _executor()
+    strategy = SimpleNamespace(id=841, current_position=1)
+    opened_at = datetime(2026, 9, 27, 22, 5)  # Sunday 18:05 ET, after reopen
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=opened_at,
+    )
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    with patch("src.live.executor.get_db", return_value=cm):
+        spans = ex._open_position_spans_market_closure(
+            strategy, "NQ.v.0", datetime(2026, 9, 27, 22, 30, tzinfo=timezone.utc),
+        )
+    assert spans is False
 
 
 def test_lookup_naive_not_before_normalized_not_swallowed():

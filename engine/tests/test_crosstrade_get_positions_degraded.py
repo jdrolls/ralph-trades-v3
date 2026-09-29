@@ -18,10 +18,12 @@ from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeClient, CrossTradeAPIError
 
 
-def _client_returning(body):
+def _client_returning(body, calls=None):
     c = CrossTradeClient(CrossTradeAuth())
 
     async def _fake_get(path):   # replace the HTTP layer; get_positions calls self.get
+        if calls is not None:
+            calls.append(path)
         return body
     c.get = _fake_get
     return c
@@ -32,7 +34,10 @@ def _get_positions(body, **kw):
 
 
 def test_degraded_body_raises_when_strict():
-    for bad in ({}, {"success": False, "error": "down"}, {"count": 0}, None, 0, "oops"):
+    for bad in ({}, {"success": False, "error": "down"}, {"count": 0},
+                {"positions": [], "count": 0, "success": 1},
+                {"positions": [], "count": 0, "success": "true"},
+                None, 0, "oops"):
         raised = False
         try:
             _get_positions(bad, raise_on_degraded=True)
@@ -63,14 +68,55 @@ def test_explicit_failure_with_empty_positions_raises_when_strict():
 def test_dict_with_positions_returned_when_strict():
     body = {"positions": [{"account": "A", "instrument": "MES JUN26",
                            "marketPosition": "Long", "quantity": 1}],
-            "success": True}
+            "count": 1, "success": True}
     assert _get_positions(body, raise_on_degraded=True) == body["positions"]
 
 
-def test_bare_list_returned_when_strict():
+def test_global_bare_list_fails_strict_because_completeness_is_unproven():
     body = [{"account": "A", "instrument": "MES JUN26", "marketPosition": "Long",
              "quantity": 1}]
-    assert _get_positions(body, raise_on_degraded=True) == body
+    try:
+        _get_positions(body, raise_on_degraded=True)
+    except CrossTradeAPIError:
+        pass
+    else:
+        raise AssertionError("global bare list lacks success/count completeness metadata")
+
+
+def test_global_count_must_be_exact_integer_and_match_rows():
+    rows = [{"account": "A", "instrument": "MES JUN26"}]
+    bodies = [{"positions": rows, "success": True}]
+    bodies.extend(
+        {"positions": rows, "count": count, "success": True}
+        for count in (None, 0, 2, -1, 1.0, True, "1")
+    )
+    for body in bodies:
+        try:
+            _get_positions(body, raise_on_degraded=True)
+        except CrossTradeAPIError:
+            pass
+        else:
+            raise AssertionError(f"invalid positions count accepted: {body.get('count')!r}")
+
+
+def test_account_scoped_positions_follow_documented_envelope_without_count():
+    rows = [{"account": "A", "instrument": "MES JUN26"}]
+    calls = []
+    client = _client_returning({"positions": rows, "success": True}, calls)
+    assert asyncio.run(client.get_positions("A / B", raise_on_degraded=True)) == rows
+    assert calls == ["/accounts/A%20%2F%20B/positions"]
+
+
+def test_account_scoped_positions_require_documented_success_flag():
+    for body in ({"positions": []}, {"positions": [], "success": False},
+                 {"positions": [], "success": "true"}):
+        client = _client_returning(body)
+        try:
+            asyncio.run(client.get_positions("SimRalph-4", raise_on_degraded=True))
+        except CrossTradeAPIError:
+            pass
+        else:
+            raise AssertionError(f"malformed account-scoped response accepted: {body!r}")
 
 
 def test_keyed_but_non_list_raises_when_strict():

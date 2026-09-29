@@ -16,12 +16,17 @@ Key difference from Tradovate:
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Literal, Optional
 
-from src.crosstrade.client import CrossTradeClient, CrossTradeTimeoutError
+from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient, CrossTradeTimeoutError
 
 log = logging.getLogger(__name__)
+
+
+def _normalize_account_identity(value: object) -> str:
+    """Canonical comparison key for account names returned by CrossTrade."""
+    return str(value or "").strip().casefold()
 
 # NinjaTrader front-month resolution: month code to 2-digit month
 _MONTH_CODES = {
@@ -210,6 +215,9 @@ class CrossTradeTrader:
 
     def __init__(self, client: CrossTradeClient):
         self.client = client
+        # Per-call reason flag consumed by the executor to distinguish a known
+        # pre-send veto from an unknown webhook outcome.
+        self._last_flatten_refused_before_send = False
 
     def _instrument_for_nt(self, instrument_id: str) -> str:
         """Convert a Ralph instrument ID to a NinjaTrader contract string."""
@@ -427,7 +435,31 @@ class CrossTradeTrader:
             return OrderResult(order_id=0, status="Rejected", error=str(e))
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
-        """Close all positions for an instrument."""
+        """Close all positions for an instrument (legacy bool contract)."""
+        acknowledged, _refused_before_send = await self.flatten_position_with_status(
+            account_name, instrument_id,
+        )
+        return acknowledged
+
+    async def flatten_position_with_status(
+        self, account_name: str, instrument_id: str,
+    ) -> tuple[bool, bool]:
+        """Return (acknowledged, refused_before_send) for one close attempt.
+
+        A tuple keeps the no-send reason scoped to this call, even when callers
+        concurrently use one trader instance. Existing callers retain the bool
+        contract through `flatten_position`.
+        """
+        from src.live.session import cme_exit_send_safe
+
+        self._last_flatten_refused_before_send = False
+        if not cme_exit_send_safe(instrument_id, datetime.now(timezone.utc)):
+            self._last_flatten_refused_before_send = True
+            log.critical(
+                "flatten_suppressed_exit_send_cutoff_preserving_oco: account=%s instrument=%s",
+                account_name, instrument_id,
+            )
+            return False, True
         instrument = self._instrument_for_nt(instrument_id)
         signal = self._build_signal(
             command="closeposition",
@@ -441,12 +473,15 @@ class CrossTradeTrader:
             result = await self.client.send_webhook(signal, throttle=False)
             if isinstance(result, dict) and result.get("error"):
                 log.error("flatten_error: %s", result["error"])
-                return False
+                return False, False
             log.info("position_flattened: account=%s instrument=%s", account_name, instrument)
-            return True
+            return True, False
         except Exception as e:
-            log.error("flatten_failed: account=%s instrument=%s error=%s", account_name, instrument, str(e))
-            return False
+            log.error(
+                "flatten_failed: account=%s instrument=%s error_type=%s",
+                account_name, instrument, type(e).__name__,
+            )
+            return False, False
 
     async def flatten_account(
         self,
@@ -514,6 +549,7 @@ class CrossTradeTrader:
         #    helper expects Ralph IDs (ES.v.0). Build the signal directly.
         flattened = 0
         failed = 0
+        market_closed_suppressed = False
         positions_log = []
         for pos in positions:
             if before_each_flatten is not None:
@@ -524,6 +560,16 @@ class CrossTradeTrader:
                 "net_pos": pos.net_pos,
                 "avg_price": pos.avg_price,
             })
+            from src.live.session import cme_exit_send_safe
+
+            if not cme_exit_send_safe(instrument_str, datetime.now(timezone.utc)):
+                log.critical(
+                    "flatten_account_suppressed_exit_send_cutoff_preserving_oco: account=%s instrument=%s",
+                    account_name, instrument_str,
+                )
+                market_closed_suppressed = True
+                failed += 1
+                continue
             signal = self._build_signal(
                 command="closeposition",
                 account=account_name,
@@ -557,7 +603,14 @@ class CrossTradeTrader:
             "flattened": flattened,
             "failed": failed,
             "positions": positions_log,
-            "error": None if ok else f"{failed}/{flattened + failed} flatten signals failed",
+            "error": (
+                None if ok else (
+                    f"market closed or inside exit-send safety buffer; closeposition suppressed to preserve OCO; "
+                    f"{failed}/{flattened + failed} flatten signals failed"
+                    if market_closed_suppressed else
+                    f"{failed}/{flattened + failed} flatten signals failed"
+                )
+            ),
         }
 
     async def cancel_all_orders(self, account_name: str, instrument_id: str) -> bool:
@@ -589,9 +642,9 @@ class CrossTradeTrader:
                             raise_on_degraded: bool = False) -> list[PositionInfo]:
         """Get current positions via REST API.
 
-        IMPORTANT: CrossTrade's ?account= filter is broken — it returns ALL
-        positions regardless of the account parameter. We fetch unfiltered
-        and filter client-side by the 'account' field in each response object.
+        Strict account-scoped reads use NT8's documented per-account route and
+        reject blank or contradictory row identities. Nonstrict reads preserve
+        the legacy global snapshot plus client-side filtering behavior.
 
         raise_on_degraded (#677): forwarded to client.get_positions — when True a
         malformed/204/error body RAISES instead of normalizing to [] (so a degraded
@@ -612,16 +665,37 @@ class CrossTradeTrader:
         from "confirmed flat". All callers already have try/except around this call.
         V4.1.19: removed internal exception swallowing (issue #100).
         """
-        # Always fetch ALL positions (unfiltered) — the ?account= param is broken
-        raw = await self.client.get_positions(raise_on_degraded=raise_on_degraded)
+        if raise_on_degraded and account_name is not None:
+            if not _normalize_account_identity(account_name):
+                raise CrossTradeAPIError("strict position read requires a nonblank account")
+            # Strict account-scoped reads use the documented exact-account route;
+            # filtering a possibly incomplete global snapshot cannot prove flat.
+            raw = await self.client.get_positions(
+                account_name.strip(), raise_on_degraded=True,
+            )
+        else:
+            # Preserve legacy global/client-side filtering for nonstrict callers.
+            raw = await self.client.get_positions(raise_on_degraded=raise_on_degraded)
         if not isinstance(raw, list):
             raw = [raw] if raw else []
 
         positions = []
         for p in raw:
+            if raise_on_degraded and account_name is not None:
+                if not isinstance(p, dict):
+                    raise CrossTradeAPIError("malformed account-scoped position row")
+                reported_account = _normalize_account_identity(p.get("account"))
+                if not reported_account:
+                    raise CrossTradeAPIError("account-scoped position row omitted account identity")
+                if reported_account != _normalize_account_identity(account_name):
+                    raise CrossTradeAPIError("account-scoped position row names another account")
             # Client-side account filtering (CrossTrade API doesn't filter server-side)
-            if account_name and p.get("account", "") != account_name:
-                continue
+            if account_name:
+                reported_account = _normalize_account_identity(p.get("account"))
+                if reported_account != _normalize_account_identity(account_name):
+                    if raise_on_degraded and not reported_account:
+                        raise CrossTradeAPIError("position row omitted account identity")
+                    continue
 
             qty = p.get("quantity", 0)
             if qty == 0:
@@ -650,7 +724,9 @@ class CrossTradeTrader:
         """Get active/working orders via CrossTrade REST API.
 
         Returns raw order dicts — structure is pass-through since the CrossTrade
-        orders schema is not fully documented. Filter client-side by account_name.
+        orders schema is not fully documented. Strict account reads use the
+        documented account-scoped endpoint and validate every returned identity;
+        nonstrict account reads keep legacy local filtering.
         Raises on network/parse failure (let callers handle).
 
         raise_on_degraded (#841): forwarded to client.get_orders — when True a
@@ -658,20 +734,69 @@ class CrossTradeTrader:
         read fail-CLOSES rather than reporting 'no working orders'). Default False
         preserves every existing caller.
         """
-        raw = await self.client.get_orders(raise_on_degraded=raise_on_degraded)
+        if raise_on_degraded and account_name is not None:
+            if not _normalize_account_identity(account_name):
+                raise CrossTradeAPIError("strict order read requires a nonblank account")
+            # Use NT8's documented account route. The global endpoint can omit a
+            # seat's rows while still returning a syntactically valid envelope.
+            raw = await self.client.get_orders(
+                account_name.strip(), raise_on_degraded=True,
+            )
+        else:
+            raw = await self.client.get_orders(raise_on_degraded=raise_on_degraded)
         if not isinstance(raw, list):
             raw = [raw] if raw else []
         if account_name:
-            raw = [o for o in raw if o.get("account", "") == account_name]
+            matching = []
+            for order in raw:
+                if raise_on_degraded:
+                    if not isinstance(order, dict):
+                        raise CrossTradeAPIError("malformed account-scoped order row")
+                    reported_account = _normalize_account_identity(order.get("account"))
+                    if not reported_account:
+                        raise CrossTradeAPIError("account-scoped order row omitted account identity")
+                    if reported_account != _normalize_account_identity(account_name):
+                        raise CrossTradeAPIError("account-scoped order row names another account")
+                reported_account = _normalize_account_identity(order.get("account"))
+                if reported_account == _normalize_account_identity(account_name):
+                    matching.append(order)
+                elif not reported_account and raise_on_degraded:
+                    raise CrossTradeAPIError("order row omitted account identity")
+            raw = matching
         return raw
 
-    async def get_executions(self, account_name: Optional[str] = None) -> list[dict]:
-        """Get recent executions (fills) via REST API."""
+    async def get_executions(
+        self, account_name: Optional[str] = None, *, raise_on_degraded: bool = False,
+    ) -> list[dict]:
+        """Get recent executions (fills) via REST API.
+
+        Strict callers propagate degraded reads so a malformed response cannot
+        masquerade as a valid empty execution set.
+        """
         try:
-            return await self.client.get_executions(account_name)
+            executions = await self.client.get_executions(
+                account_name, raise_on_degraded=raise_on_degraded,
+            )
         except Exception as e:
+            if raise_on_degraded:
+                raise
             log.warning("get_executions_failed: %s", str(e))
             return []
+        if account_name and raise_on_degraded:
+            # The strict client route is already scoped by account in its URL.
+            # NT8 normally repeats the identity in each row, but a row that
+            # omits it is still scoped by that route. An explicit contradiction
+            # means the server response is unsafe to use as fill evidence.
+            for execution in executions:
+                if not isinstance(execution, dict):
+                    raise CrossTradeAPIError("malformed account-scoped execution row")
+                reported = execution.get("account")
+                # The executions endpoint is account-scoped. Omitted account is
+                # therefore acceptable, but a present blank or contradictory
+                # identity is not safe evidence for a strict money-path caller.
+                if reported is not None and _normalize_account_identity(reported) != _normalize_account_identity(account_name):
+                    raise CrossTradeAPIError("account-scoped execution row names another account")
+        return executions
 
     async def get_accounts(self) -> list[dict]:
         """Get all NinjaTrader accounts visible to CrossTrade."""

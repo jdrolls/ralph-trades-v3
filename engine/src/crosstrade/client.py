@@ -13,6 +13,7 @@ import logging
 import random
 import time
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -63,7 +64,7 @@ class CrossTradeClient:
             if self._client and not self._client.is_closed:
                 await self._client.aclose()
         except Exception as e:
-            log.warning("crosstrade_client_recycle_error: %s", str(e))
+            log.warning("crosstrade_client_recycle_error: error_type=%s", type(e).__name__)
         finally:
             self._client = None
 
@@ -137,13 +138,9 @@ class CrossTradeClient:
                 return resp.json()
 
             except httpx.HTTPStatusError as e:
-                try:
-                    body = e.response.text[:500]
-                except Exception:
-                    body = "<unreadable>"
                 log.error(
-                    "crosstrade_api_error: status=%d path=%s body=%s",
-                    e.response.status_code, path, body,
+                    "crosstrade_api_error: status=%d path=%s",
+                    e.response.status_code, path,
                 )
                 if attempt < max_retries - 1 and e.response.status_code >= 500:
                     wait = 2 ** (attempt + 1)
@@ -154,7 +151,7 @@ class CrossTradeClient:
                     await asyncio.sleep(wait)
                     continue
                 raise CrossTradeAPIError(
-                    f"CrossTrade API error {e.response.status_code}: {body}"
+                    f"CrossTrade API error {e.response.status_code} for {method} {path}"
                 )
 
             except (
@@ -172,12 +169,14 @@ class CrossTradeClient:
                 if attempt < max_retries - 1:
                     wait = 2 ** (attempt + 1)
                     log.warning(
-                        "crosstrade_connection_error: error=%s wait=%d attempt=%d",
-                        str(e), wait, attempt,
+                        "crosstrade_connection_error: error_type=%s wait=%d attempt=%d",
+                        type(e).__name__, wait, attempt,
                     )
                     await asyncio.sleep(wait)
                     continue
-                raise CrossTradeAPIError(f"Connection failed after {max_retries} retries: {str(e)}")
+                raise CrossTradeAPIError(
+                    f"Connection failed after {max_retries} retries ({type(e).__name__})"
+                )
 
         raise CrossTradeAPIError(f"Request failed after {max_retries} retries: {path}")
 
@@ -266,8 +265,9 @@ class CrossTradeClient:
                     "outcome UNKNOWN, order may have reached the broker"
                 )
             except Exception as e:
-                log.error("crosstrade_webhook_error: %s", str(e))
-                raise CrossTradeAPIError(f"Webhook send failed: {type(e).__name__}: {e}")
+                # httpx exception text may include the credential-bearing webhook URL.
+                log.error("crosstrade_webhook_error: error_type=%s", type(e).__name__)
+                raise CrossTradeAPIError(f"Webhook send failed: {type(e).__name__}")
 
         if not throttle:
             return await _do_send()
@@ -304,8 +304,10 @@ class CrossTradeClient:
         CrossTradeAPIError instead of normalizing to []. Without this a degraded
         read masquerades as 'no open positions', so a consumer that treats [] as
         'confirmed flat' (the follower-liveness heartbeat) silently fails OPEN.
-        An explicit success=false is degraded even if positions is a list. Default
-        False preserves every existing caller byte-for-byte.
+        Strict calls require success=true. The global NT8 route additionally
+        requires a nonnegative integer count exactly matching the returned rows;
+        the documented account route has no count field. Default False preserves
+        every existing caller's degraded-to-empty behavior.
 
         #898 gap-4: a body that CARRIES the 'positions' key but whose value is not a
         list — {'positions': null} or an error envelope like
@@ -315,13 +317,20 @@ class CrossTradeClient:
         non-list value RAISES in strict mode and normalizes to [] otherwise (this
         function is typed -> list[dict] and must never return a non-list)."""
         if account:
-            result = await self.get(f"/positions?account={account}")
+            # NT8 documents the account-scoped route separately; the query
+            # filter on the global endpoint is not reliable for account
+            # identity. Its envelope intentionally has no `count` field.
+            result = await self.get(
+                f"/accounts/{quote(account, safe='')}/positions"
+            )
         else:
             result = await self.get("/positions")
-        # Response format: {"positions": [...], "count": N, "success": true}
-        if raise_on_degraded and isinstance(result, dict) and result.get("success") is False:
-            raise CrossTradeAPIError(
-                f"failed /positions response: {str(result)[:200]}"
+        # NT8 global response: {"positions": [...], "count": N, "success": true}.
+        # The account route has the same collection + success fields but omits count.
+        if raise_on_degraded:
+            return self._strict_read_rows(
+                result, key="positions", endpoint="/positions",
+                require_count=not bool(account),
             )
         if isinstance(result, dict) and "positions" in result:
             val = result["positions"]
@@ -351,8 +360,10 @@ class CrossTradeClient:
         /orders read masquerades as 'no working orders', so a consumer that treats
         [] as 'no resting bracket legs' (the #841 recovered-seat leftover-leg net)
         silently fails OPEN and leaves a resting leg uncleared. Default False
-        preserves every existing caller byte-for-byte. An explicit success=false
-        is degraded even if orders is a list.
+        leaves every existing caller's degraded-to-empty behavior intact. Strict
+        calls require success=true; the global NT8 route additionally requires a
+        nonnegative integer count exactly matching the rows, while the documented
+        account route has no count field.
 
         #898 gap-4: a body that CARRIES the 'orders' key but whose value is not a
         list — {'orders': null} or an error envelope like
@@ -361,12 +372,17 @@ class CrossTradeClient:
         even in strict mode, so a keyed-but-degraded read never raised. Now a
         non-list value RAISES in strict mode and normalizes to [] otherwise."""
         if account:
-            result = await self.get(f"/orders?account={account}")
+            # NT8's documented per-account route has a success/orders envelope
+            # without the global endpoint's count field.
+            result = await self.get(
+                f"/accounts/{quote(account, safe='')}/orders"
+            )
         else:
             result = await self.get("/orders")
-        if raise_on_degraded and isinstance(result, dict) and result.get("success") is False:
-            raise CrossTradeAPIError(
-                f"failed /orders response: {str(result)[:200]}"
+        if raise_on_degraded:
+            return self._strict_read_rows(
+                result, key="orders", endpoint="/orders",
+                require_count=not bool(account),
             )
         if isinstance(result, dict) and "orders" in result:
             val = result["orders"]
@@ -385,19 +401,76 @@ class CrossTradeClient:
                 f"{type(result).__name__} {str(result)[:200]}")
         return []
 
+    @staticmethod
+    def _strict_read_rows(
+        result: Any, *, key: str, endpoint: str, require_count: bool,
+    ) -> list[dict]:
+        """Validate documented NT8 read envelopes before treating rows as complete."""
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise CrossTradeAPIError(
+                f"degraded {endpoint} response (success was not true)"
+            )
+        rows = result.get(key)
+        if not isinstance(rows, list):
+            raise CrossTradeAPIError(
+                f"degraded {endpoint} response ('{key}' was not a list)"
+            )
+        if require_count or "count" in result:
+            count = result.get("count")
+            if (
+                isinstance(count, bool)
+                or not isinstance(count, int)
+                or count < 0
+                or count != len(rows)
+            ):
+                raise CrossTradeAPIError(
+                    f"degraded {endpoint} response (count did not match returned rows)"
+                )
+        return rows
+
     async def get_order_status(self, order_id: str) -> dict:
         """Get status of a specific order."""
         return await self.get(f"/orders/{order_id}/status")
 
-    async def get_executions(self, account: Optional[str] = None) -> list[dict]:
-        """Get recent executions (fills)."""
-        if account:
+    async def get_executions(
+        self, account: Optional[str] = None, *, raise_on_degraded: bool = False,
+    ) -> list[dict]:
+        """Get recent executions (fills).
+
+        Strict callers fail closed on malformed/error envelopes instead of
+        treating them as an empty fill set.
+        """
+        if raise_on_degraded and account:
+            # The supported NT8 route is account-scoped in the path. The older
+            # /executions?account= query is not implemented by current CrossTrade
+            # and returns 404; fail-closed verification must use the native route.
+            result = await self.get(
+                f"/accounts/{quote(account, safe='')}/executions?lookbackTime=900"
+            )
+        elif account:
             result = await self.get(f"/executions?account={account}")
         else:
             result = await self.get("/executions")
+        if raise_on_degraded:
+            return self._strict_read_rows(
+                result, key="executions", endpoint="/executions", require_count=False,
+            )
         if isinstance(result, dict) and "executions" in result:
-            return result["executions"]
-        return result if isinstance(result, list) else []
+            executions = result["executions"]
+            if isinstance(executions, list):
+                return executions
+            if raise_on_degraded:
+                raise CrossTradeAPIError(
+                    f"degraded /executions response ('executions' is not a list): {str(result)[:200]}"
+                )
+            return []
+        if isinstance(result, list):
+            return result
+        if raise_on_degraded:
+            raise CrossTradeAPIError(
+                f"malformed /executions response (no 'executions' list): {str(result)[:200]}"
+            )
+        return []
 
 
 class CrossTradeAPIError(Exception):

@@ -134,10 +134,14 @@ async def test_actual_reconciliation_source_read_is_slow_and_background_follower
     executor._last_mismatch_alert_sent = {}
 
     async def source_read(*args, **kwargs):
-        assert args == ("SimCT-B",)
-        assert kwargs == {"raise_on_degraded": True}
+        # #2026 reconciles from one strict account-aware unfiltered snapshot,
+        # rather than one broken ?account= read per loaded strategy.
+        assert args == ()
+        assert kwargs == {"account_name": None, "raise_on_degraded": True}
         clock.advance(120)
-        return [SimpleNamespace(instrument="NQ SEP26", net_pos=1, avg_price=0.0)]
+        return [SimpleNamespace(
+            account_name="SimCT-B", instrument="NQ SEP26", net_pos=1, avg_price=0.0,
+        )]
 
     executor.ct_trader = SimpleNamespace(get_positions=source_read)
     executor._timing_begin_pass()

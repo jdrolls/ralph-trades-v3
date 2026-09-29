@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -258,6 +258,37 @@ async def test_notify_failure_does_not_mask_flatten_result(caplog):
     # Flatten succeeded (logged at ERROR level) and notify failure is logged at WARNING
     assert any("sl_reject_flatten_success" in r.message for r in caplog.records)
     assert any("sl_reject_flatten_notify_failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_pre_send_safety_page_requires_telegram_ok_true(monkeypatch):
+    """A 200 response carrying ok:false is not a delivered critical safety page."""
+    import src.live.executor as executor_mod
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy(broker_account_name="SimRalph-4")
+    stub = _make_stub()
+    response = MagicMock()
+    response.json.return_value = {"ok": False, "description": "chat unavailable"}
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    http_context = MagicMock()
+    http_context.__aenter__ = AsyncMock(return_value=client)
+    http_context.__aexit__ = AsyncMock(return_value=False)
+    settings = MagicMock(telegram_bot_token="token", telegram_chat_id="chat")
+    record = MagicMock()
+    monkeypatch.setattr(executor_mod, "record_fire", record)
+
+    with patch("src.config.get_settings", return_value=settings), patch(
+        "httpx.AsyncClient", return_value=http_context,
+    ):
+        await StrategyExecutor._notify_sl_reject_flatten(
+            stub, strategy, "NQ", "Buy stop rejected", False,
+            pre_send_refused=True,
+        )
+
+    response.raise_for_status.assert_called_once()
+    assert record.call_args.kwargs["delivered"] is False
 
 
 # ---------------------------------------------------------------------------

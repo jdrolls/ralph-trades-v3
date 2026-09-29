@@ -18,7 +18,7 @@ import signal
 import time as _time_mod
 from dataclasses import dataclass, field
 from datetime import datetime, date, time, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -69,6 +69,8 @@ from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
     cme_globex_open,
+    cme_exit_market_status,
+    cme_exit_send_status,
     grain_can_enter,
     get_session_config,
     instrument_market_open,
@@ -122,6 +124,31 @@ CANDIDATE_EVIDENCE_MAX_IN_FLIGHT = 2
 
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
+
+
+def _et_day_utc_bounds(day: date) -> tuple[datetime, datetime]:
+    """UTC-naive bounds for one ET calendar day in timestamp-without-time-zone ledgers."""
+    start_et = datetime.combine(day, datetime.min.time(), tzinfo=ET)
+    end_et = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=ET)
+    return (
+        start_et.astimezone(timezone.utc).replace(tzinfo=None),
+        end_et.astimezone(timezone.utc).replace(tzinfo=None),
+    )
+
+
+def _current_et_trade_date() -> date:
+    """ET date used by close-time daily P&L attribution."""
+    return datetime.now(ET).date()
+
+
+def _daily_pnl_after_close(
+    current_daily_pnl: float, prior_trade_date: Optional[date],
+    close_trade_date: date, realized_pnl: float,
+) -> float:
+    """Start a new ET daily bucket at close when the entry belonged to an older day."""
+    if prior_trade_date != close_trade_date:
+        return realized_pnl
+    return current_daily_pnl + realized_pnl
 
 # #599: backstop mirror of firm_news_calendar._NEWS_ENFORCED_FIRMS, consulted by
 # _check_firm_news_lockout ONLY on the except path (when the calendar registry
@@ -486,6 +513,18 @@ _ENSURE_SUB_ESCALATE_AFTER = 3
 # retry escalates to a Telegram page (a persistent broker/webhook outage leaving a
 # real position open outside RTH). 3 ticks ≈ 15s of the 5s pending loop.
 _POST_SESSION_FLATTEN_ALERT_AFTER = 3
+
+# #2026: A reconciliation started in the final two minutes can consume the
+# one-minute session-flatten window.  It is observational work, so defer it;
+# the next tick owns the risk-reducing flatten attempt.
+_SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
+# Emergency close webhooks are bounded so a large fleet is not serially delayed
+# past the session deadline while still avoiding an unbounded broker burst.
+_SESSION_FLATTEN_CONCURRENCY = 10
+# This task is deliberately independent of the main loop: a broker/DB await in
+# fills, reload, or reconciliation must not consume the final close minute.
+_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS = 0.25
+_SESSION_FLATTEN_CALENDAR_RETRY_SECONDS = 5.0
 
 # PR #623: how long _feed_recovery_loop may go without completing a cycle before
 # _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
@@ -1334,6 +1373,10 @@ class LiveStrategy:
     # only by clear_orphan CLI after operator verifies broker is flat. While
     # set, risk.disable_strategy keeps new entries blocked.
     orphan_quarantined_at: Optional[datetime] = None
+    # Durable fail-closed latch for an ambiguous CrossTrade close send. Unlike
+    # the in-memory recovery flag, this survives restart and prevents recovery
+    # from canceling protection or issuing a second account-wide close.
+    orphan_recovery_suppressed: bool = False
 
     # V4.1.28 (issue #102): Copy-trade follower account names that mirror this
     # strategy's sim master via CrossTrade copy-trade. Populated from the
@@ -2256,6 +2299,13 @@ class StrategyExecutor:
         # recovery await (IB socket OR DB) can ever freeze it.
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._feed_recovery_task: Optional[asyncio.Task] = None
+        # #2026: independently scheduled session-close monitor. It owns the
+        # deadline while the main loop is awaiting observational I/O.
+        self._session_flatten_deadline_task: Optional[asyncio.Task] = None
+        # One bounded marker per loaded strategy prevents monitor/main-loop
+        # races and retry storms in one session-close window.
+        self._session_flatten_attempted_dates: dict[int, date] = {}
+        self._session_flatten_missed_dates: dict[int, datetime] = {}
         # Stamped at the top of every feed-recovery cycle; the heartbeat loop
         # surfaces (log only, non-fatal) a recovery loop that has itself hung,
         # since a stuck recovery loop no longer restarts the executor.
@@ -2383,6 +2433,7 @@ class StrategyExecutor:
         self._last_reconcile_check: float = 0.0
         # Dedup: don't send a reconcile-mismatch Telegram more than once per 5 min per strategy
         self._last_mismatch_alert_sent: dict[int, float] = {}
+        self._session_cross_close_alert_tasks: set["asyncio.Task[None]"] = set()
 
         # #571 Ask #2 / #904: NT tick clocks currently suspected FROZEN.
         # Populated by _check_stale_ticks each recovery cycle. Roots are kept for
@@ -2627,6 +2678,7 @@ class StrategyExecutor:
                            ls.total_pnl, ls.last_signal_time, ls.last_trade_date, i.point_value,
                            i.tick_value, st.name as strategy_name,
                            ls.orphan_quarantined_at,
+                           COALESCE(ls.orphan_recovery_suppressed, FALSE) AS orphan_recovery_suppressed,
                            -- V4.1.44 (issue #313): per-strategy entry-timing A/B flag.
                            -- DB column is TEXT NOT NULL DEFAULT 'signal_close' with a CHECK
                            -- constraint enforcing IN ('signal_close', 'next_bar_open').
@@ -2787,8 +2839,11 @@ class StrategyExecutor:
             elif row.last_trade_date and row.last_trade_date == today and daily_pnl != 0:
                 # V4.1.7: Same-day restart — reconcile daily_pnl against actual
                 # closed positions in DB rather than trusting stale in-memory values.
-                # Prevents global_daily_loss_limit from blocking all strategies on restart.
+                # Attribute by ET close date, not entry date: an overnight position
+                # that exits today contributes its realized loss to today's risk budget.
+                # UTC-naive bounds preserve the timestamp convention and remain indexable.
                 try:
+                    day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
                     with get_db() as db2:
                         reconciled = db2.execute(
                             text("""
@@ -2796,9 +2851,11 @@ class StrategyExecutor:
                                 FROM live_positions
                                 WHERE live_strategy_id = :sid
                                   AND closed_at IS NOT NULL
-                                  AND opened_at::date = :today
+                                  AND closed_at >= :day_start_utc
+                                  AND closed_at < :next_day_start_utc
                             """),
-                            {"sid": row.id, "today": today},
+                            {"sid": row.id, "day_start_utc": day_start_utc,
+                             "next_day_start_utc": next_day_start_utc},
                         ).fetchone()
                         actual_pnl = float(reconciled[0]) if reconciled else 0.0
                         if abs(actual_pnl - daily_pnl) > 0.01:
@@ -2872,6 +2929,7 @@ class StrategyExecutor:
                 # PnL reset logic above can compare against the right date.
                 last_trade_date=row.last_trade_date,
                 orphan_quarantined_at=row.orphan_quarantined_at,
+                orphan_recovery_suppressed=bool(row.orphan_recovery_suppressed),
                 # V4.1.28 (issue #102): copy-trade followers for divergence detection
                 follower_accounts=list(row.follower_accounts or []),
                 # V4.1.33 (issue #186): distinct follower firms for news-lockout gate
@@ -3142,6 +3200,7 @@ class StrategyExecutor:
             s.session.end_time if s.session else _default_end,
             ",".join(s.session.trading_days) if s.session else _default_days,
             s.orphan_quarantined_at is not None,
+            bool(getattr(s, "orphan_recovery_suppressed", False)),
             # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so an
             # operator flip via DB UPDATE picks up within the 60s reload tick
             # instead of waiting for an executor restart. Without this entry
@@ -3323,7 +3382,9 @@ class StrategyExecutor:
                 text("""
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
                            ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
-                           ls.orphan_quarantined_at, ls.entry_timing_mode,
+                           ls.orphan_quarantined_at,
+                           COALESCE(ls.orphan_recovery_suppressed, FALSE) AS orphan_recovery_suppressed,
+                           ls.entry_timing_mode,
                            ls.role, ls.executor_revision,
                            COALESCE((live_strategy_entry_eligibility(ls.id)->>'authorization_revision')::bigint, 0)
                                AS authorization_revision,
@@ -3378,6 +3439,7 @@ class StrategyExecutor:
                 # writes orphan_quarantined_at = NULL) actually triggers a reload
                 # within 60s instead of waiting for an executor restart.
                 row.orphan_quarantined_at is not None,
+                bool(row.orphan_recovery_suppressed),
                 # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so
                 # an operator UPDATE flips the in-memory strategy mode within
                 # the next 60s reload tick. Order matches
@@ -3662,15 +3724,16 @@ class StrategyExecutor:
                 if flattened:
                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                    exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                    if self._close_position(
+                        strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                    ):
                         strategy._last_entry_bar_time = None
                 else:
-                    log.error(
-                        "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
-                        strategy.id, instrument,
+                    await self._report_failed_flatten(
+                        strategy, instrument,
+                        suppress_recovery=self.broker == "crosstrade",
                     )
-                    self._quarantine_orphan(strategy, instrument)
-                    await self._notify_flatten_failure(strategy, instrument)
             except Exception as exc:
                 log.error(
                     "intraday_apex_flatten_error: strategy_id=%d error=%s",
@@ -4162,8 +4225,12 @@ class StrategyExecutor:
             sorted(to_remove) if to_remove else "none",
         )
 
-        # Reconcile positions after reload
-        await self._reconcile_positions()
+        # Reload reconciliation is observational too; it must not consume the
+        # final pre-close guard and starve the next session-flatten snapshot.
+        if self._reconcile_deferred_for_session_flatten():
+            log.warning("reload_reconcile_deferred_for_session_flatten")
+        else:
+            await self._reconcile_positions()
 
     def _get_strategy_module(self, strategy_type_id: str):
         """Lazy-load a strategy module."""
@@ -5891,17 +5958,235 @@ class StrategyExecutor:
     def _is_cme_market_open(
         self, now: Optional[datetime] = None, instrument: Optional[str] = None,
     ) -> bool:
-        """Standard CME market-open seam for safety recovery paths (#1011).
+        """CME EXIT-market seam for every guarded ``closeposition`` path.
 
-        Uses product trading hours, not the strategy's entry window: an RTH
-        strategy can need an exit at the evening reopen. Grains close at
-        14:20 ET and reopen at 20:00 ET, outside the global Globex envelope.
-        Other products retain the existing weekend/maintenance semantics.
+        This uses actual product exit hours, not the conservative 16:55–18:05
+        ET entry/feed buffer: NQ is still tradable at Friday 16:59 ET. Grains
+        retain their product-specific hours; regular weekend cutoffs apply and
+        holidays are intentionally not inferred.
         """
         now = now or datetime.now(_SESSION_ET)
         if now.tzinfo is None:
             now = now.replace(tzinfo=_SESSION_ET)
         return instrument_market_open(instrument, now.astimezone(_SESSION_ET))
+
+    def _cme_market_open_status(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> Optional[bool]:
+        """Distinguish a known market closure from an unavailable product calendar."""
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_exit_market_status(now.astimezone(_SESSION_ET), instrument)
+
+    def _is_cme_exit_send_safe(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> Optional[bool]:
+        """Use the conservative buffer; preserve unknown status for alert routing."""
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_exit_send_status(instrument, now.astimezone(_SESSION_ET))
+
+    def _cme_exit_send_status(
+        self, now: Optional[datetime] = None, instrument: Optional[str] = None,
+    ) -> Optional[bool]:
+        """Distinguish a known unsafe send window from calendar uncertainty."""
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return cme_exit_send_status(instrument, now.astimezone(_SESSION_ET))
+
+    def _market_safety_now(self) -> datetime:
+        """Clock seam for broker-flat safety decisions (ET-aware)."""
+        return datetime.now(_SESSION_ET)
+
+    async def _defer_flat_confirmation_when_market_closed(
+        self, strategy: LiveStrategy, instrument: str, source: str,
+    ) -> tuple[bool, Optional[float]]:
+        """Require exact native exit-fill proof before any broker-flat ledger close.
+
+        Even two well-formed empty /positions snapshots can be partial or omit
+        an account. A matching exact-quantity NT fill anchored to the durable
+        open row permits closure at that fill price. Missing/degraded native
+        evidence preserves the open ledger row for a later retry. Returns
+        (defer, verified_fill_price).
+        """
+        from datetime import timedelta
+
+        now = self._market_safety_now()
+        lookup_attempts = getattr(self, "_closed_market_exit_lookup_at", None)
+        if lookup_attempts is None:
+            lookup_attempts = {}
+            self._closed_market_exit_lookup_at = lookup_attempts
+        key = (strategy.id, instrument)
+        last_lookup = lookup_attempts.get(key)
+        if last_lookup is not None and now - last_lookup < timedelta(seconds=30):
+            return (True, None)
+        lookup_attempts[key] = now
+        fill_price = self._lookup_native_exit_fill_for_open_position(
+            strategy, instrument,
+        )
+        if fill_price > 0:
+            log.warning(
+                "broker_flat_native_exit_verified: strategy_id=%d account=%s instrument=%s "
+                "source=%s exit_price=%.8f now=%s",
+                strategy.id, strategy.broker_account_name, instrument, source,
+                fill_price, now.isoformat(),
+            )
+            return (False, fill_price)
+
+        log.critical(
+            "broker_flat_without_native_exit: strategy_id=%d account=%s instrument=%s "
+            "source=%s now=%s — preserving open ledger position",
+            strategy.id, strategy.broker_account_name, instrument, source, now.isoformat(),
+        )
+        alerted = getattr(self, "_closed_market_flat_alerted_dates", None)
+        if alerted is None:
+            alerted = {}
+            self._closed_market_flat_alerted_dates = alerted
+        try:
+            market_open = self._cme_market_open_status(now=now, instrument=instrument)
+        except Exception as exc:  # noqa: BLE001 — unknown calendar is not proof of a missed deadline
+            market_open = None
+            log.error(
+                "broker_flat_alert_market_state_unavailable: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
+            )
+        alert_class = (
+            "closed_market" if market_open is False
+            else "calendar_unavailable" if market_open is None
+            else "in_session_or_unknown"
+        )
+        alert_key = (strategy.id, instrument, alert_class)
+        if alerted.get(alert_key) != now.date():
+            alerted[alert_key] = now.date()
+            try:
+                if market_open is False:
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument,
+                        f"CrossTrade reported flat ({source}) while the product market was closed; "
+                        "no exact-quantity native exit fill was confirmed",
+                    )
+                elif market_open is None:
+                    # A failed calendar lookup cannot consume the durable
+                    # missed-deadline alert key. Keep calendar uncertainty in
+                    # its own dedup namespace so a later known-closed result
+                    # still emits the real missed-deadline page.
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument,
+                        f"CrossTrade reported flat ({source}) without exact native exit evidence; "
+                        "product market status is unavailable, so verify the position and orders",
+                        alert_class="calendar_unavailable",
+                    )
+                else:
+                    # An in-session native bridge lag is a reconciliation
+                    # mismatch, not a missed session deadline. Unknown calendar
+                    # state was already paged under its own dedup key above.
+                    now_monotonic = _time_mod.monotonic()
+                    mismatch_pages = getattr(self, "_last_mismatch_alert_sent", None)
+                    if mismatch_pages is None:
+                        mismatch_pages = {}
+                        self._last_mismatch_alert_sent = mismatch_pages
+                    last_page = mismatch_pages.get(
+                        strategy.id, 0.0,
+                    )
+                    if now_monotonic - last_page > 300:
+                        mismatch_pages[strategy.id] = now_monotonic
+                        await self._notify_reconcile_mismatch(
+                            strategy, instrument, int(strategy.current_position), 0,
+                        )
+            except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
+                log.warning(
+                    "broker_flat_native_exit_alert_failed: strategy_id=%d class=%s error_type=%s",
+                    strategy.id, alert_class, type(exc).__name__,
+                )
+        return (True, None)
+
+    def _open_position_spans_market_closure(
+        self, strategy: LiveStrategy, instrument: str, now: datetime,
+    ) -> bool:
+        """Derive closure crossing from the durable open row, including after restart."""
+        from datetime import timedelta, timezone
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT quantity, opened_at
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is None or int(row.quantity) != int(strategy.current_position):
+                return True
+            opened_at = row.opened_at
+            if opened_at is None:
+                return True
+            if opened_at.tzinfo is None:
+                opened_at = opened_at.replace(tzinfo=timezone.utc)
+            opened_at = opened_at.astimezone(_SESSION_ET)
+            now = now.astimezone(_SESSION_ET) if now.tzinfo else now.replace(tzinfo=_SESSION_ET)
+            if opened_at >= now:
+                return True
+            # Positions older than a week necessarily crossed a regular CME
+            # closure. Recent positions are checked on a bounded five-minute grid.
+            if now - opened_at > timedelta(days=7):
+                return True
+            sample = opened_at
+            while sample < now:
+                if not self._is_cme_market_open(now=sample, instrument=instrument):
+                    return True
+                sample += timedelta(minutes=5)
+            return False
+        except Exception as exc:  # noqa: BLE001 — uncertainty requires native fill proof
+            log.warning(
+                "position_market_closure_probe_failed: strategy_id=%d error_type=%s — requiring native exit fill",
+                strategy.id, type(exc).__name__,
+            )
+            return True
+
+    def _lookup_native_exit_fill_for_open_position(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> float:
+        """Find an exact-quantity exit execution anchored to this durable position."""
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT quantity, opened_at, avg_entry_price
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is None or int(row.quantity) != int(strategy.current_position):
+                return 0.0
+            return self._lookup_broker_exit_fill_price(
+                strategy.broker_account_name,
+                instrument.replace(".v.0", ""),
+                int(row.quantity),
+                not_before=row.opened_at,
+                expected_entry_price=row.avg_entry_price,
+                # Bridge delivery and process restarts can delay reconciliation
+                # beyond the routine price-preference window. Lifetime evidence
+                # is still anchored at this durable row's opened_at and the
+                # closure-proof path requires one exact Filled order plus no
+                # later same-root native activity before accepting broker flat.
+                max_lookback_seconds=None,
+            )
+        except Exception as exc:  # noqa: BLE001 — never fall back to a synthetic price
+            log.warning(
+                "native_exit_fill_position_anchor_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return 0.0
 
     @staticmethod
     def _orphan_alert_subject(strategy: LiveStrategy) -> str:
@@ -7046,6 +7331,7 @@ class StrategyExecutor:
         loop (~60s) to catch it as an orphan.
         """
         ok = False
+        pre_send_refused = False
         # Guard concurrent reconcile/session-sweep flattens on the same strategy
         # (matches _flatten_with_verify call sites at lines 4160, 8269, 8359).
         self._flatten_pending.add(strategy.id)
@@ -7070,21 +7356,41 @@ class StrategyExecutor:
                     strategy.id, instrument,
                 )
             else:
-                log.error(
-                    "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
-                    " — paging naked-bracket remediation (fail-safe)",
-                    strategy.id, instrument,
-                )
-                # #1854 review round-3 MED: this method is now the PRIMARY
-                # handler for post-Sent NT stop rejections (the async watcher
-                # funnels here) — a failed flatten is a naked seat Ralph may
-                # believe is protected. Page + re-attempt via the #575 path
-                # instead of logs-and-hopes for the ~60s reconcile.
-                self._handle_naked_bracket(
-                    strategy, instrument,
-                    reason="sl_reject_flatten failed — protective stop was rejected and the emergency flatten could not verify flat (#1854)",
-                    confirmed_naked=True,
-                )
+                if self.broker == "crosstrade" and getattr(
+                    strategy, "_last_flatten_refused_before_send", False,
+                ):
+                    pre_send_refused = True
+                    log.critical(
+                        "sl_reject_flatten_refused_before_send: strategy_id=%d instrument=%s; retryable, no orphan quarantine",
+                        strategy.id, instrument,
+                    )
+                    try:
+                        await self._report_failed_flatten(
+                            strategy, instrument, suppress_recovery=True,
+                        )
+                    except Exception as report_exc:  # noqa: BLE001
+                        log.critical(
+                            "sl_reject_pre_send_report_failed: strategy_id=%d instrument=%s error_type=%s",
+                            strategy.id, instrument, type(report_exc).__name__,
+                        )
+                else:
+                    log.error(
+                        "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
+                        " — paging naked-bracket remediation (fail-safe)",
+                        strategy.id, instrument,
+                    )
+                    if self.broker == "crosstrade":
+                        self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
+                    # #1854 review round-3 MED: this method is now the PRIMARY
+                    # handler for post-Sent NT stop rejections (the async watcher
+                    # funnels here) — a failed flatten is a naked seat Ralph may
+                    # believe is protected. Page + re-attempt via the #575 path
+                    # instead of logs-and-hopes for the ~60s reconcile.
+                    self._handle_naked_bracket(
+                        strategy, instrument,
+                        reason="sl_reject_flatten failed — protective stop was rejected and the emergency flatten could not verify flat (#1854)",
+                        confirmed_naked=True,
+                    )
         except Exception as e:
             log.error(
                 "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s "
@@ -7112,7 +7418,10 @@ class StrategyExecutor:
         # Telegram notify is outside the flatten try/except so a notify failure
         # cannot mask the flatten outcome in the journal.
         try:
-            await self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
+            await self._notify_sl_reject_flatten(
+                strategy, instrument, error_msg, ok,
+                pre_send_refused=pre_send_refused,
+            )
         except Exception as e:
             log.warning(
                 "sl_reject_flatten_notify_failed: strategy_id=%d instrument=%s error=%s",
@@ -7125,9 +7434,11 @@ class StrategyExecutor:
         instrument: str,
         error_msg: str,
         flatten_ok: bool,
+        *,
+        pre_send_refused: bool = False,
     ) -> None:
         """Issue #658: Telegram alert for stop-through-market SL rejection + emergency flatten."""
-        if not _should_alert_for_strategy(strategy):
+        if not pre_send_refused and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=sl_reject_flatten strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -7146,28 +7457,43 @@ class StrategyExecutor:
             )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
-        status_label = "SENT (verify in NT)" if flatten_ok else "FAILED — manual flatten required"
+        status_label = (
+            "SENT (verify in NT)" if flatten_ok else
+            "NOT SENT — protective stop absent; manual flatten required NOW"
+            if pre_send_refused else "FAILED — manual flatten required"
+        )
         msg = (
             "\U0001f6a8 <b>Ralph SL Rejected → Emergency Flatten</b>\n\n"
-            f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Instrument: {instrument}\n"
-            f"Account: {strategy.broker_account_name}\n"
-            f"NT error: {error_msg}\n"
+            f"Strategy: {html.escape(str(strategy_name))} (id={strategy.id})\n"
+            f"Instrument: {html.escape(str(instrument))}\n"
+            f"Account: {html.escape(str(strategy.broker_account_name))}\n"
+            f"NT error: {html.escape(str(error_msg))}\n"
             f"Emergency flatten: <b>{status_label}</b>\n\n"
-            "Entry filled but SL leg rejected (stop-through-market). "
-            "Verify position is flat in NinjaTrader."
+            + (
+                "No closeposition was sent by this attempt. "
+                "The entry filled and the SL leg was rejected; the protective stop is absent. "
+                "Verify broker and ledger state, then flatten manually when safe."
+                if pre_send_refused else
+                "Entry filled but SL leg rejected (stop-through-market). "
+                "Verify position is flat in NinjaTrader."
+            )
         )
         delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
+                response = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+                response.raise_for_status()
+                delivered = response.json().get("ok") is True
         except Exception as e:
-            log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
+            log.warning("telegram_sl_reject_flatten_alert_failed: error_type=%s", type(e).__name__)
         record_fire(
-            "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "sl_reject_flatten", str(strategy.id), severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _sl_overlap_flatten_after_fill(
@@ -7315,20 +7641,56 @@ class StrategyExecutor:
                         strategy.id, instrument,
                     )
                 else:
-                    log.error(
-                        "sl_overlap_flatten_failed: strategy_id=%d instrument=%s "
-                        "— position is UNBRACKETED; paging naked-bracket remediation",
-                        strategy.id, instrument,
-                    )
-                    # The flatten failed and there is NO protective stop on this
-                    # position (by design). Escalate to the #575 naked path — it
-                    # pages immediately and re-attempts the flatten when
-                    # ralph_auto_flatten_on_naked_bracket is on.
-                    self._handle_naked_bracket(
-                        strategy, instrument,
-                        reason="sl_overlap_flatten failed — entry was dispatched without a protective stop (#1854)",
-                        confirmed_naked=True,
-                    )
+                    if self.broker == "crosstrade" and getattr(
+                        strategy, "_last_flatten_refused_before_send", False,
+                    ):
+                        log.critical(
+                            "sl_overlap_flatten_refused_before_send: strategy_id=%d instrument=%s; retryable, no orphan quarantine",
+                            strategy.id, instrument,
+                        )
+                        try:
+                            await self._report_failed_flatten(
+                                strategy, instrument, suppress_recovery=True,
+                            )
+                        except Exception as report_exc:  # noqa: BLE001
+                            log.critical(
+                                "sl_overlap_pre_send_report_failed: strategy_id=%d instrument=%s error_type=%s",
+                                strategy.id, instrument, type(report_exc).__name__,
+                            )
+                        # Do not pass this proven no-send outcome to the generic
+                        # naked auto-remediation path: that path can issue a
+                        # second closeposition during the same unsafe window.
+                        try:
+                            await self._notify_naked_bracket(
+                                strategy,
+                                instrument,
+                                "SL-overlap entry was dispatched without a protective stop; no closeposition was sent by this attempt",
+                                True,
+                                "NOT SENT — protective stop absent; manual flatten required NOW",
+                                force_safety_page=True,
+                            )
+                        except Exception as notify_exc:  # noqa: BLE001
+                            log.critical(
+                                "sl_overlap_pre_send_safety_page_failed: strategy_id=%d instrument=%s error_type=%s",
+                                strategy.id, instrument, type(notify_exc).__name__,
+                            )
+                    else:
+                        log.error(
+                            "sl_overlap_flatten_failed: strategy_id=%d instrument=%s "
+                            "— position is UNBRACKETED; paging naked-bracket remediation",
+                            strategy.id, instrument,
+                        )
+                        if self.broker == "crosstrade":
+                            self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
+                        # The flatten failed and there is NO protective stop on this
+                        # position (by design). Escalate to the #575 naked path — it
+                        # pages immediately and re-attempts the flatten when
+                        # ralph_auto_flatten_on_naked_bracket is on.
+                        self._handle_naked_bracket(
+                            strategy, instrument,
+                            reason="sl_overlap_flatten failed — entry was dispatched without a protective stop (#1854)",
+                            confirmed_naked=True,
+                        )
             except Exception as e:  # noqa: BLE001
                 # #1854 review HARDEN-2: an exception here must fail LOUD, not
                 # just log — the seat is unbracketed and #1337 was suppressed
@@ -7856,6 +8218,7 @@ class StrategyExecutor:
         settings = get_settings()
         do_flatten = bool(
             confirmed_naked and getattr(settings, "ralph_auto_flatten_on_naked_bracket", False)
+            and not getattr(strategy, "orphan_recovery_suppressed", False)
         )
 
         if confirmed_naked:
@@ -7911,6 +8274,15 @@ class StrategyExecutor:
         #    needs a second escalation. Success is captured by the log above and
         #    the initial DISPATCHING page.
         if not ok:
+            if self.broker == "crosstrade" and getattr(
+                strategy, "_last_flatten_refused_before_send", False,
+            ):
+                await self._report_failed_flatten(
+                    strategy, instrument, suppress_recovery=True,
+                )
+                return
+            if self.broker == "crosstrade":
+                self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
             try:
                 await self._notify_naked_bracket(
                     strategy, instrument, reason, confirmed_naked,
@@ -7929,9 +8301,11 @@ class StrategyExecutor:
         reason: str,
         confirmed_naked: bool,
         flatten_label: str,
+        *,
+        force_safety_page: bool = False,
     ) -> None:
         """#575: Telegram page for a filled bracket whose protective orders never confirmed."""
-        if not _should_alert_for_strategy(strategy):
+        if not force_safety_page and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=naked_bracket strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -7957,10 +8331,10 @@ class StrategyExecutor:
         )
         msg = (
             f"\U0001f6a8 <b>Ralph {headline}</b>\n\n"
-            f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Instrument: {instrument}\n"
-            f"Account: {strategy.broker_account_name}\n"
-            f"Detail: {reason}\n"
+            f"Strategy: {html.escape(str(strategy_name))} (id={strategy.id})\n"
+            f"Instrument: {html.escape(str(instrument))}\n"
+            f"Account: {html.escape(str(strategy.broker_account_name))}\n"
+            f"Detail: {html.escape(str(reason))}\n"
             f"Auto-flatten: <b>{flatten_label}</b>\n\n"
             "Bracket entry filled but TP/SL never became Working orders. "
             "Confirm the position is flat/protected in NinjaTrader."
@@ -7970,12 +8344,17 @@ class StrategyExecutor:
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
+                response = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+                response.raise_for_status()
+                delivered = response.json().get("ok") is True
         except Exception as e:
-            log.warning("telegram_naked_bracket_alert_failed: %s", str(e))
+            log.warning("telegram_naked_bracket_alert_failed: error_type=%s", type(e).__name__)
         record_fire(
-            "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "naked_bracket", f"{strategy.id}:{instrument}", severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _notify_basis_drift_boundary(
@@ -8031,6 +8410,100 @@ class StrategyExecutor:
             log.warning("telegram_basis_drift_boundary_alert_failed: %s", str(e))
         record_fire(
             "basis_drift_boundary", str(strategy.id), severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+        )
+
+    def _schedule_ambiguous_reconcile_positions_page(
+        self,
+        strategy: "LiveStrategy",
+        instrument: str,
+        stage: str,
+        matching_rows: int,
+    ) -> None:
+        """Schedule a bounded operator page without blocking reconciliation.
+
+        Reconciliation can run repeatedly. This in-memory gate permits one
+        operator page per strategy per five minutes while leaving each cycle
+        free to retry the broker snapshot; it never claims the ambiguity is
+        resolved and never authorizes an automatic close. Telegram I/O runs in
+        a retained background task so a slow transport cannot starve exits.
+        """
+        now_mono = _time_mod.monotonic()
+        pages = getattr(self, "_last_ambiguous_reconcile_alert_sent", None)
+        if pages is None:
+            pages = {}
+            self._last_ambiguous_reconcile_alert_sent = pages
+        last_sent = pages.get(strategy.id)
+        if last_sent is not None and now_mono - last_sent < 300.0:
+            log.info(
+                "reconcile_ambiguous_positions_page_deduped: strategy_id=%d stage=%s",
+                strategy.id, stage,
+            )
+            return
+        # Claim before task creation so overlapping sweeps schedule only one
+        # page. The lazy set retains tasks until their done callback consumes
+        # the result and releases them.
+        pages[strategy.id] = now_mono
+        safe_account = html.escape(str(strategy.broker_account_name or "unknown"))
+        safe_instrument = html.escape(str(instrument))
+        msg = (
+            "🚨 <b>Ralph broker position reconciliation is ambiguous</b>\n\n"
+            f"Strategy id: {strategy.id}\nAccount: {safe_account}\n"
+            f"Instrument: {safe_instrument}\nStage: {html.escape(stage)}\n"
+            f"Matching broker rows: {matching_rows}\n\n"
+            "No ledger state was changed and no automatic close was sent. "
+            "Inspect this account and its working orders, then reconcile manually."
+        )
+        tasks = getattr(self, "_ambiguous_reconcile_page_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._ambiguous_reconcile_page_tasks = tasks
+        task = asyncio.create_task(
+            self._deliver_ambiguous_reconcile_positions_page(
+                strategy, stage, msg, now_mono,
+            ),
+            name=f"ambiguous-reconcile-page-{strategy.id}",
+        )
+        tasks.add(task)
+
+        def _forget_page_task(done_task: "asyncio.Task[None]") -> None:
+            tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            try:
+                done_task.result()
+            except Exception as exc:  # noqa: BLE001 — surface pager bugs loudly
+                log.critical(
+                    "reconcile_ambiguous_positions_page_task_failed: strategy_id=%d stage=%s error_type=%s",
+                    strategy.id, stage, type(exc).__name__,
+                )
+
+        task.add_done_callback(_forget_page_task)
+
+    async def _deliver_ambiguous_reconcile_positions_page(
+        self, strategy: "LiveStrategy", stage: str, msg: str,
+        claim_mono: float,
+    ) -> None:
+        delivered = False
+        try:
+            delivered = await self._send_telegram(msg)
+        except Exception as exc:  # noqa: BLE001 — page failure must not mutate ledger
+            log.critical(
+                "reconcile_ambiguous_positions_page_failed: strategy_id=%d stage=%s error_type=%s",
+                strategy.id, stage, type(exc).__name__,
+            )
+        if not delivered:
+            pages = getattr(self, "_last_ambiguous_reconcile_alert_sent", {})
+            if pages.get(strategy.id) == claim_mono:
+                pages.pop(strategy.id, None)
+            log.warning(
+                "reconcile_ambiguous_positions_page_retry_armed: strategy_id=%d stage=%s",
+                strategy.id, stage,
+            )
+        record_fire(
+            "reconcile_ambiguous_positions", str(strategy.id),
+            severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _notify_reconcile_mismatch(
@@ -8765,6 +9238,23 @@ class StrategyExecutor:
                 strategy.id, follower, instrument, str(e),
             )
 
+    async def _flatten_follower_once_with_durable_latch(
+        self, strategy: "LiveStrategy", follower: str, instrument: str,
+    ) -> str:
+        """Fail closed when a follower-scoped durable native-fill proof is absent.
+
+        The master strategy's close-intent bit is not a valid per-follower key:
+        one follower's unknown result must not silently suppress another's
+        independent remediation. CrossTrade also exposes no native order ID that
+        currently binds a follower close to its NT Filled event. Page each
+        account/instrument mismatch for manual handling until that proof exists.
+        """
+        log.critical(
+            "follower_close_deferred_native_proof_unavailable: strategy_id=%d follower=%s instrument=%s",
+            strategy.id, follower, instrument,
+        )
+        return "follower_close_deferred_native_proof_unavailable"
+
     async def _settle_reconfirm_and_flatten_follower(
         self,
         strategy: "LiveStrategy",
@@ -8834,17 +9324,19 @@ class StrategyExecutor:
                 "follower_emergency_flatten: strategy_id=%d follower=%s instrument=%s follower_pos=%d",
                 strategy.id, follower, instrument, follower_pos,
             )
-            action = "ct_closeposition_sent"
-            try:
-                ok = await self.ct_trader.flatten_position(follower, instrument)
-                if not ok:
-                    action = "ct_closeposition_failed"
-            except Exception as e:
-                log.error(
-                    "follower_emergency_flatten_error: strategy_id=%d follower=%s error=%s",
-                    strategy.id, follower, str(e),
+            if not self._is_cme_exit_send_safe(instrument=instrument):
+                log.critical(
+                    "follower_emergency_flatten_market_closed_preserving_oco: strategy_id=%d follower=%s instrument=%s",
+                    strategy.id, follower, instrument,
                 )
-                action = f"ct_closeposition_exception:{type(e).__name__}"
+                await self._notify_flatten_deadline_missed(
+                    strategy, instrument, f"market closed; funded follower {follower} closeposition suppressed",
+                )
+                record("market_closed_preserved_oco")
+                return
+            action = await self._flatten_follower_once_with_durable_latch(
+                strategy, follower, instrument,
+            )
             record(action)
             asyncio.ensure_future(
                 self._notify_auto_flatten(strategy, follower, follower_pos, action)
@@ -8970,36 +9462,19 @@ class StrategyExecutor:
                     return
 
                 action_taken = "copy_aware_flatten_disabled"
-                if getattr(settings, "ralph_copy_aware_emergency_flatten", True):
-                    try:
-                        ok = await self.ct_trader.flatten_position(follower, instrument)
-                        if not getattr(self, "running", True):
-                            log.info(
-                                "follower_reconcile_after_flatten_skipped_shutdown: strategy_id=%d",
-                                strategy.id,
-                            )
-                            return
-                        if not ok:
-                            action_taken = "ct_closeposition_failed"
-                        else:
-                            positions = await self.ct_trader.get_positions(
-                                follower, raise_on_degraded=True,
-                            )
-                            still_open = any(
-                                p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                                for p in positions
-                            )
-                            action_taken = (
-                                "ct_closeposition_unverified" if still_open
-                                else "ct_closeposition_verified_flat"
-                            )
-                    except Exception as e:
-                        action_taken = f"ct_closeposition_exception:{type(e).__name__}"
-                        log.error(
-                            "follower_orphan_after_master_flatten_error: strategy_id=%d "
-                            "follower=%s error=%s",
-                            strategy.id, follower, str(e), exc_info=True,
-                        )
+                if not self._is_cme_exit_send_safe(instrument=instrument):
+                    action_taken = "market_closed_preserved_oco"
+                    log.critical(
+                        "follower_reconcile_market_closed_preserving_oco: strategy_id=%d follower=%s instrument=%s",
+                        strategy.id, follower, instrument,
+                    )
+                    await self._notify_flatten_deadline_missed(
+                        strategy, instrument, f"market closed; funded follower {follower} closeposition suppressed",
+                    )
+                elif getattr(settings, "ralph_copy_aware_emergency_flatten", True):
+                    action_taken = await self._flatten_follower_once_with_durable_latch(
+                        strategy, follower, instrument,
+                    )
                 self._record_rejection_event(
                     event_type="auto_flatten_attempt",
                     strategy_id=strategy.id,
@@ -9041,7 +9516,7 @@ class StrategyExecutor:
                 return "no protective STOP or TP; other working order(s): " + ", ".join(other_ids)
             return "NO working orders on this instrument — position is NAKED"
         except Exception as e:
-            return f"unavailable (CT /orders read failed: {type(e).__name__}: {e})"
+            return f"unavailable (CT /orders read failed: {type(e).__name__})"
 
     async def _notify_follower_divergence(
         self,
@@ -9110,7 +9585,12 @@ class StrategyExecutor:
                 follower_account, instrument,
             )
         except Exception as e:  # noqa: BLE001 — order-state detail must not block paging
-            observed = f"unavailable (working-order description failed: {type(e).__name__}: {e})"
+            observed = f"unavailable (working-order description failed: {type(e).__name__})"
+        strategy_name = html.escape(str(strategy_name), quote=True)
+        sim_account = html.escape(str(strategy.broker_account_name), quote=True)
+        escaped_follower = html.escape(str(follower_account), quote=True)
+        escaped_instrument = html.escape(str(instrument), quote=True)
+        observed = html.escape(str(observed), quote=True)
         is_critical = sim_pos == 0 and follower_pos != 0
         severity = "\U0001f6a8 <b>CRITICAL — Follower Open While Sim Flat</b>" if is_critical else (
             "⚠️ <b>Ralph Follower Divergence</b>"
@@ -9129,28 +9609,33 @@ class StrategyExecutor:
         msg = (
             f"{severity}\n\n"
             f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Sim account: {strategy.broker_account_name}\n"
-            f"Follower account: {follower_account}\n"
-            f"Instrument: {instrument}\n"
+            f"Sim account: {sim_account}\n"
+            f"Follower account: {escaped_follower}\n"
+            f"Instrument: {escaped_instrument}\n"
             f"Sim position: {sim_pos:+d}\n"
             f"Follower position: {follower_pos:+d}\n"
             f"Working orders: {observed}\n\n"
             f"{recommend}"
         )
         delivered = False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    url,
-                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+        for attempt in range(3):
+            try:
+                delivered = await self._send_telegram(msg)
+                if delivered:
+                    break
+                log.warning("telegram_follower_divergence_not_accepted: attempt=%d", attempt + 1)
+            except Exception as e:
+                log.warning(
+                    "telegram_follower_divergence_alert_failed: attempt=%d exception_type=%s",
+                    attempt + 1, type(e).__name__,
                 )
-                delivered = True
-        except Exception as e:
-            log.warning("telegram_follower_divergence_alert_failed: %s", str(e))
+            if attempt < 2:
+                await asyncio.sleep(1 + attempt)
         record_fire(
-            "follower_divergence", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if is_critical else SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "follower_divergence", f"{strategy.id}:{follower_account}",
+            severity=SEVERITY_CRITICAL if is_critical else SEVERITY_WARNING,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
         self._record_rejection_event(
             event_type="follower_divergence",
@@ -9161,7 +9646,7 @@ class StrategyExecutor:
             sim_pos=sim_pos,
             follower_pos=follower_pos,
             reason="sim_vs_follower_disagreement",
-            action_taken="telegram_sent",
+            action_taken="telegram_delivered" if delivered else "telegram_delivery_failed",
         )
 
     async def _notify_auto_flatten(
@@ -9196,30 +9681,36 @@ class StrategyExecutor:
             )
             return
         instrument = strategy.live_instrument_id or strategy.instrument_id
-        result_label = "SENT" if action == "ct_closeposition_sent" else action.upper()
+        is_deferred = action == "follower_close_deferred_native_proof_unavailable"
+        result_label = "DEFERRED — no close order sent; native close proof unavailable" if is_deferred else (
+            "CLOSE REQUEST SENT — broker fill not yet confirmed" if action == "ct_closeposition_sent" else action.upper()
+        )
+        title = "🚨 <b>CRITICAL — Follower Close Deferred</b>" if is_deferred else "🚨 <b>Ralph Auto-Flatten Status</b>"
         msg = (
-            "\U0001f6a8 <b>Ralph Auto-Flatten Triggered</b>\n\n"
-            f"Strategy id: {strategy.id}\n"
-            f"Follower account: {follower_account}\n"
-            f"Instrument: {instrument}\n"
+            f"{title}\n\n"
+            f"Strategy id: {html.escape(str(strategy.id), quote=True)}\n"
+            f"Follower account: {html.escape(str(follower_account), quote=True)}\n"
+            f"Instrument: {html.escape(str(instrument), quote=True)}\n"
             f"Follower position: {follower_pos:+d}\n"
-            f"Action: {result_label}\n\n"
-            "Verify the follower account on broker UI — closeposition is fire-and-forget."
+            f"Action: {html.escape(result_label, quote=True)}\n\n"
+            "Verify the follower account and working orders in the broker UI; a close request is not fill confirmation."
         )
         delivered = False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    url,
-                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
-                )
-                delivered = True
-        except Exception as e:
-            log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
+        for attempt in range(3):
+            try:
+                delivered = await self._send_telegram(msg)
+                if delivered:
+                    break
+                log.warning("telegram_auto_flatten_not_accepted: attempt=%d", attempt + 1)
+            except Exception as e:
+                log.warning("telegram_auto_flatten_alert_failed: attempt=%d exception_type=%s", attempt + 1, type(e).__name__)
+            if attempt < 2:
+                await asyncio.sleep(1 + attempt)
         record_fire(
-            "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            "auto_flatten", f"{strategy.id}:{follower_account}",
+            severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
 
     async def _notify_copy_episode_missed_roundtrip(
@@ -10138,7 +10629,7 @@ class StrategyExecutor:
 
     async def _notify_flatten_cross_close_blocked(
         self, strategy: "LiveStrategy", ct_instrument: str, source: str
-    ) -> None:
+    ) -> bool:
         """#906 (P2): page when a safety flatten was REFUSED because ≥2 seats share
         the broker account + base instrument, so an account-wide `closeposition`
         would cross-close a sibling's live position. Deduped (per account+base key)
@@ -10149,30 +10640,44 @@ class StrategyExecutor:
         doctrine: SimRalph has zero real-money exposure; the CRITICAL log at the
         call site is the durable record), and the creds-check runs before dedup
         (#231 M2) so a silent no-op run can never burn the dedup window."""
-        if not _should_alert_for_strategy(strategy):
+        # Session-close cross-close risk can leave a real position open past its
+        # deadline, so retain the safety-page exception used by the deadline
+        # notifier even for SimRalph bench accounts. Other diagnostic sources
+        # remain suppressed on forward-test rows.
+        if source != "session_close" and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=flatten_cross_close_blocked strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
             )
-            return
+            return True
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if source == "session_close":
+            return await self._notify_session_cross_close_safety_page(
+                strategy, ct_instrument, source, acct, base,
+            )
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
-            return
-        from src.live._alert_dedup import should_fire
-        acct = (strategy.broker_account_name or "").strip().lower()
-        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+            log.error(
+                "telegram_flatten_cross_close_blocked_missing_credentials: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+        from src.live._alert_dedup import acknowledge, should_fire
         if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
             record_fire(
                 "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
             )
-            return
+            return True
         msg = (
             "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
-            f"A <b>{source}</b> safety flatten for strategy {strategy.id} on "
-            f"<b>{strategy.broker_account_name}</b> / {ct_instrument} was REFUSED: "
+            f"A <b>{html.escape(str(source))}</b> safety flatten for strategy "
+            f"{html.escape(str(strategy.id))} on "
+            f"<b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))} was REFUSED: "
             "≥2 loaded seats share this broker account + instrument, so an account-wide "
             "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
             "The position was left as-is and the order kept pending (post-session). "
@@ -10184,27 +10689,161 @@ class StrategyExecutor:
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
+                response = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+                delivered = self._telegram_delivery_confirmed(response)
         except Exception as e:
-            log.warning("telegram_flatten_cross_close_blocked_failed: %s", str(e))
+            # Transport exception strings can include the bot-token request URL.
+            log.warning(
+                "telegram_flatten_cross_close_blocked_failed: error_type=%s",
+                type(e).__name__,
+            )
         record_fire(
             "flatten_cross_close_blocked", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
+        if not delivered:
+            # should_fire reserves the dedupe row before the transport attempt;
+            # release it on a failed delivery so the in-memory retry can reach
+            # Telegram instead of being suppressed for six hours.
+            await acknowledge("flatten_cross_close_blocked", f"{acct}:{base}")
+        return delivered
+
+    def _claim_session_safety_page_attempt(self, key: str, *, cooldown_seconds: float = 30.0) -> bool:
+        """Bound retries after failed safety-page delivery without preclaiming success."""
+        now = _time_mod.monotonic()
+        active = getattr(self, "_session_safety_page_attempts_active", None)
+        if active is None:
+            active = set()
+            self._session_safety_page_attempts_active = active
+        retry_after = getattr(self, "_session_safety_page_retry_after", None)
+        if retry_after is None:
+            retry_after = {}
+            self._session_safety_page_retry_after = retry_after
+        if key in active or now < retry_after.get(key, 0.0):
+            return False
+        active.add(key)
+        retry_after[key] = now + cooldown_seconds
+        return True
+
+    def _finish_session_safety_page_attempt(self, key: str, *, delivered: bool) -> None:
+        getattr(self, "_session_safety_page_attempts_active", set()).discard(key)
+        if delivered:
+            getattr(self, "_session_safety_page_retry_after", {}).pop(key, None)
+
+    async def _notify_session_cross_close_safety_page(
+        self, strategy: "LiveStrategy", ct_instrument: str, source: str,
+        account: str, base: str,
+    ) -> bool:
+        """Page session-close cross-close refusal; dedup only confirmed delivery."""
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+
+        session_day = datetime.now(timezone.utc).date().isoformat()
+        alert_type = "session_flatten_cross_close_safety"
+        subject = f"{account}:{base}:{session_day}"
+        attempt_key = f"{alert_type}:{subject}"
+        if not self._claim_session_safety_page_attempt(attempt_key):
+            return False
+        try:
+            if await has_fired_once(alert_type, subject):
+                try:
+                    record_fire(
+                        alert_type, subject, severity=SEVERITY_CRITICAL,
+                        delivery_action=ACTION_DROP, delivered=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 — preserve the dedup result
+                    log.critical(
+                        "session_cross_close_safety_audit_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(exc).__name__,
+                    )
+                self._finish_session_safety_page_attempt(attempt_key, delivered=True)
+                return True
+        except Exception as exc:  # noqa: BLE001 — dedup outage must not suppress the page
+            log.critical(
+                "session_cross_close_safety_dedup_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        delivered = False
+        msg = (
+            "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
+            f"A <b>{html.escape(str(source))}</b> safety flatten for strategy "
+            f"{html.escape(str(strategy.id))} on "
+            f"<b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))} was REFUSED: "
+            "≥2 loaded seats share this broker account + instrument, so an account-wide "
+            "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
+            "The position was left as-is and the order kept pending (post-session). "
+            "Diversification doctrine forbids two seats on one PA account+instrument — "
+            "resolve the shared-account config, then flatten manually if needed."
+        )
+        try:
+            from src.config import get_settings
+            settings = get_settings()
+            token = settings.telegram_bot_token
+            chat_id = settings.telegram_chat_id
+            if not token or not chat_id:
+                log.critical(
+                    "session_cross_close_safety_missing_credentials: strategy_id=%d",
+                    strategy.id,
+                )
+            else:
+                import httpx
+                async with httpx.AsyncClient(timeout=10) as client:
+                    response = await client.post(
+                        f"https://api.telegram.org/bot{token}/sendMessage",
+                        json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                    )
+                    delivered = self._telegram_delivery_confirmed(response)
+        except Exception as exc:  # noqa: BLE001 — failed page remains retryable
+            log.error(
+                "session_cross_close_safety_delivery_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        try:
+            record_fire(
+                alert_type, subject, severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — audit outage cannot undo delivery attempt
+            log.critical(
+                "session_cross_close_safety_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:  # noqa: BLE001 — delivery confirmed; tolerate dedup outage
+                log.critical(
+                    "session_cross_close_safety_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+        self._finish_session_safety_page_attempt(attempt_key, delivered=delivered)
+        return delivered
 
     async def _notify_post_session_flatten_stuck(
         self, strategy: "LiveStrategy", ct_instrument: str, consecutive_failures: int
     ) -> None:
-        """#906/PR#916: page when a post-session safety flatten has FAILED
-        `_POST_SESSION_FLATTEN_ALERT_AFTER`+ consecutive ticks. The order is kept
-        pending and retried every 5s, but a persistent broker/webhook outage would
-        otherwise retry silently while a real position stays open outside RTH.
+        """#906/PR#916: page when a post-session safety flatten remains unresolved.
+        Normal transient failures remain pending and retry every 5s. An ambiguous
+        CrossTrade close is page-only because it may already have canceled OCO legs;
+        that case routes to the strict manual-verification safety pager.
         Deduped (per account+base key) so the 5s retry loop doesn't spam.
 
         #1871: same #239/#231 M2 ordering as `_notify_flatten_cross_close_blocked`
         — forward-test (SimRalph-*) rows suppress before creds-check and dedup,
         and the creds-check runs before dedup so a silent no-op run can never
         burn the dedup window."""
+        recovery_suppressed = self.broker == "crosstrade" and bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
+        if recovery_suppressed:
+            # This path cannot retry: a possible earlier closeposition may
+            # already have canceled OCO protection. Use the retained, strict
+            # safety pager with manual-verification wording.
+            self._schedule_session_close_safety_page(strategy, ct_instrument)
+            return
         if not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=post_session_flatten_stuck strategy_id=%d account=%s",
@@ -10217,34 +10856,45 @@ class StrategyExecutor:
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
             return
-        from src.live._alert_dedup import should_fire
+        from src.live._alert_dedup import has_fired_once, record_fired_once
         acct = (strategy.broker_account_name or "").strip().lower()
         base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
-        if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
-            record_fire(
-                "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+        subject = f"{acct}:{base}"
+        alert_type = "post_session_flatten_stuck"
+        try:
+            if await has_fired_once(alert_type, subject):
+                record_fire(
+                    alert_type, subject, severity=SEVERITY_CRITICAL,
+                    delivery_action=ACTION_DROP, delivered=False,
+                )
+                return
+        except Exception as exc:  # noqa: BLE001 — dedup outage must not suppress a safety page
+            log.critical(
+                "post_session_flatten_stuck_dedup_read_failed: error_type=%s",
+                type(exc).__name__,
             )
-            return
         msg = (
             "🚨 <b>Post-session flatten STUCK (#906)</b>\n\n"
-            f"Strategy {strategy.id} on <b>{strategy.broker_account_name}</b> / {ct_instrument}: "
-            f"the post-session safety flatten has failed <b>{consecutive_failures}</b> consecutive "
-            "ticks. The order is kept pending and retried every 5s, but a real position may be "
+            f"Strategy {html.escape(str(strategy.id))} on <b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))}: the post-session safety flatten has failed "
+            f"<b>{int(consecutive_failures)}</b> consecutive ticks. The order is kept pending and retried every 5s, but a real position may be "
             "open outside RTH.\n\n"
             "Check CrossTrade/NinjaTrader connectivity and flatten manually if the position is live."
         )
-        delivered = False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
-        except Exception as e:
-            log.warning("telegram_post_session_flatten_stuck_failed: %s", str(e))
+        delivered = await self._send_telegram(msg)
         record_fire(
-            "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            alert_type, subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:  # noqa: BLE001 — confirmed page is safer than duplicate suppression
+                log.critical(
+                    "post_session_flatten_stuck_dedup_write_failed: error_type=%s",
+                    type(exc).__name__,
+                )
 
     async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
         """PR #623: deduped page when _feed_recovery_loop has stopped completing
@@ -10923,7 +11573,112 @@ class StrategyExecutor:
             "bar_export_failed", root, severity=SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
 
-    async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
+    async def _notify_flatten_deadline_missed(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+        *, alert_class: str = "deadline",
+    ) -> bool:
+        """Page a missed session deadline without risking a closed-market order.
+
+        ``record_fire`` is unconditional so the audit trail survives missing
+        Telegram credentials or a forward-test suppression decision.
+        """
+        # A daily subject scopes permanent success-only dedup to one unresolved
+        # session event. Old should_fire reservations use another alert type and
+        # cannot suppress this page after an unsuccessful POST.
+        page_day = datetime.now(timezone.utc).date().isoformat()
+        subject_kind = "pre_send_refusal" if alert_class == "pre_send_refusal" else "market_closed"
+        subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:{subject_kind}:"
+        if alert_class == "calendar_unavailable":
+            subject += "calendar_unavailable:"
+        elif alert_class == "pre_send_refusal":
+            subject += "pre_send_refusal:"
+        subject += page_day
+        title = (
+            "Ralph product calendar unavailable"
+            if alert_class == "calendar_unavailable"
+            else "Ralph close not sent — operator verification required"
+            if alert_class == "pre_send_refusal"
+            else "Ralph session flatten deadline missed"
+        )
+        footer = (
+            "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
+            if alert_class != "pre_send_refusal" else
+            "This attempt sent no <code>closeposition</code>. Verify broker position and working orders; retry only after checking the cause and safe window."
+        )
+        msg = (
+            f"🚨 <b>{html.escape(title)}</b>\n\n"
+            f"Strategy {html.escape(str(getattr(strategy, 'id', 'unknown')))} / "
+            f"{html.escape(str(getattr(strategy, 'broker_account_name', 'unknown')))} / "
+            f"{html.escape(str(instrument))}: {html.escape(str(reason))}.\n"
+            f"{footer}"
+        )
+        # This is a safety-page exception to forward-test/bench alert suppression:
+        # a bench deadline miss is evidence that the mechanism protecting funded
+        # seats is degraded too. Dedup is stored only after confirmed delivery.
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+        alert_type = (
+            "session_flatten_calendar_unavailable"
+            if alert_class == "calendar_unavailable"
+            else "close_pre_send_refusal_safety"
+            if alert_class == "pre_send_refusal"
+            else "session_flatten_deadline_safety"
+        )
+        attempt_key = f"{alert_type}:{subject}"
+        if not self._claim_session_safety_page_attempt(attempt_key):
+            return False
+        try:
+            if await has_fired_once(alert_type, subject):
+                try:
+                    record_fire(
+                        alert_type, subject, severity=SEVERITY_CRITICAL,
+                        delivery_action=ACTION_DROP, delivered=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 — preserve the dedup result
+                    log.critical(
+                        "session_flatten_deadline_audit_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(exc).__name__,
+                    )
+                self._finish_session_safety_page_attempt(attempt_key, delivered=True)
+                return True
+        except Exception as exc:  # noqa: BLE001 — dedup outage must not suppress safety page
+            log.critical(
+                "session_flatten_deadline_dedup_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        delivered = False
+        try:
+            delivered = await self._send_telegram(msg)
+        except Exception as exc:  # noqa: BLE001 — alerting must not mask protection
+            log.critical(
+                "session_flatten_deadline_alert_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        try:
+            record_fire(
+                alert_type, subject,
+                severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — audit failure cannot mask safety state
+            log.critical(
+                "session_flatten_deadline_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:  # noqa: BLE001 — confirmed delivery; duplicate safer than suppression
+                log.critical(
+                    "session_flatten_deadline_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+        self._finish_session_safety_page_attempt(attempt_key, delivered=delivered)
+        return delivered
+
+    async def _notify_flatten_failure(
+        self, strategy: LiveStrategy, instrument: str, *, force_safety_page: bool = False,
+    ) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
 
         V4.1.38 / issue #224 and #1011: deduped via Postgres-backed
@@ -10949,10 +11704,32 @@ class StrategyExecutor:
         before BOTH creds-check and dedup — those rows never alert, so we
         also never mutate dedup state on their behalf.
         """
+        # CrossTrade ambiguous-close paths durably suppress orphan recovery:
+        # the old generic copy below promises another recovery attempt and a
+        # later escalation, neither of which is true once a closeposition may
+        # have canceled OCO protection. Route these callers to the attended
+        # safety page even when they originate in DLL, heartbeat, Apex, or the
+        # post-session sweep instead of the session-close monitor itself.
+        recovery_suppressed = getattr(self, "broker", None) == "crosstrade" and bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
+        if force_safety_page or recovery_suppressed:
+            # An ambiguous CrossTrade close can leave live exposure or a
+            # mismatched ledger, and recovery is intentionally suppressed.
+            # Keep the operator alert independent from ordinary orphan alerts.
+            if recovery_suppressed and not force_safety_page:
+                log.critical(
+                    "flatten_failure_recovery_suppressed_page: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, instrument,
+                )
+            self._schedule_session_close_safety_page(strategy, instrument)
+            return
+
         # V4.1.40 (issue #239): Suppress orphan/flatten-failure alerts on
         # forward-testing rows. SimRalph orphans have zero real-money exposure
         # and the auto-recovery loop / dashboard still surface them.
-        if not _should_alert_for_strategy(strategy):
+        if not force_safety_page and not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=flatten_failure strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
@@ -10976,7 +11753,7 @@ class StrategyExecutor:
             f"Strategy: {strategy_name} (id={strategy.id})\n"
             f"Instrument: {instrument}\n"
             f"Account: {strategy.broker_account_name}\n"
-            f"Session flatten failed 3x — position still open on NinjaTrader!\n"
+            "Session flatten failed 3x — position still open on NinjaTrader!\n"
             f"Strategy is now quarantined; auto-recovery loop running.\n"
             f"If auto-recovery fails you will receive ONE more message with next steps.\n"
             f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
@@ -10988,6 +11765,325 @@ class StrategyExecutor:
         )
         if delivered:
             await record_fired_once("orphan_quarantine", subject)
+
+    def _schedule_session_close_safety_page(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> None:
+        """Retain bounded retries for a critical session-close safety page."""
+        tasks = getattr(self, "_session_close_safety_alert_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._session_close_safety_alert_tasks = tasks
+        active = getattr(self, "_session_close_safety_alert_keys", None)
+        if active is None:
+            active = set()
+            self._session_close_safety_alert_keys = active
+        key = (strategy.id, instrument)
+        if key in active:
+            return
+        active.add(key)
+
+        async def deliver_with_retry() -> None:
+            try:
+                for attempt in range(1, 4):
+                    if await self._deliver_session_close_safety_page(
+                        strategy, instrument, attempt,
+                    ):
+                        return
+                    if attempt < 3:
+                        await asyncio.sleep(5)
+                log.critical(
+                    "session_close_safety_page_retries_exhausted: strategy_id=%d instrument=%s",
+                    strategy.id, instrument,
+                )
+            except Exception as exc:  # noqa: BLE001 — retain audit/log and never mask the close path
+                log.critical(
+                    "session_close_safety_page_retry_failed: strategy_id=%d instrument=%s error_type=%s",
+                    strategy.id, instrument, type(exc).__name__,
+                )
+            finally:
+                active.discard(key)
+
+        try:
+            task = asyncio.create_task(deliver_with_retry())
+        except RuntimeError as exc:
+            active.discard(key)
+            log.critical(
+                "session_close_safety_page_schedule_failed: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
+            )
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _deliver_session_close_safety_page(
+        self, strategy: LiveStrategy, instrument: str, attempt: int,
+    ) -> bool:
+        try:
+            return await self._deliver_session_close_safety_page_once(
+                strategy, instrument, attempt,
+            )
+        except Exception as exc:  # noqa: BLE001 — retry unexpected config/dedup errors too
+            # Do not log exception text here: unexpected errors may contain
+            # request URLs or settings details. The retry scheduler treats
+            # False as retryable and this audit attempt remains critical.
+            log.critical(
+                "session_close_safety_page_attempt_failed: strategy_id=%d attempt=%d error_type=%s",
+                strategy.id, attempt, type(exc).__name__,
+            )
+            try:
+                record_fire(
+                    "session_close_safety", self._orphan_alert_subject(strategy),
+                    severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP,
+                    delivered=False,
+                    message="Session close safety page attempt failed before delivery; "
+                    "verify broker position, working orders, and Ralph ledger.",
+                )
+            except Exception as audit_exc:  # noqa: BLE001 — preserve log and bounded retry
+                log.critical(
+                    "session_close_safety_page_attempt_audit_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(audit_exc).__name__,
+                )
+            return False
+
+    async def _deliver_session_close_safety_page_once(
+        self, strategy: LiveStrategy, instrument: str, attempt: int,
+    ) -> bool:
+        """Send and audit an operator safety page; dedup is recorded only on success."""
+        from src.config import get_settings
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+
+        subject = self._orphan_alert_subject(strategy)
+        try:
+            if await has_fired_once("session_close_safety", subject):
+                return True
+        except Exception as exc:  # noqa: BLE001 — a DB outage cannot suppress the safety page
+            log.critical(
+                "session_close_safety_page_dedup_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+
+        recovery_guidance = (
+            "Automatic recovery and counter-orders are suppressed for this session event. "
+            if self.broker == "crosstrade"
+            else "Do not assume automatic recovery has resolved this session event. "
+        )
+        msg = (
+            "🚨 <b>Ralph close needs operator verification</b>\n\n"
+            f"Strategy: {html.escape(str(self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)))} "
+            f"(id={html.escape(str(strategy.id))})\n"
+            f"Account: {html.escape(str(strategy.broker_account_name or 'unknown'))}\n"
+            f"Instrument: {html.escape(str(instrument))}\n\n"
+            "The close attempt or its ledger update could not be confirmed. "
+            f"{recovery_guidance}Verify the live broker "
+            "position, working orders, and Ralph ledger before taking manual action.\n"
+            f"Alert attempt: {attempt}/3."
+        )
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        delivered = False
+        error = None
+        if not token or not chat_id:
+            error = "Telegram credentials are not configured"
+            log.critical(
+                "session_close_safety_page_missing_credentials: strategy_id=%d instrument=%s",
+                strategy.id, instrument,
+            )
+        else:
+            try:
+                import httpx
+                url = f"https://api.telegram.org/bot{token}/sendMessage"
+                async with httpx.AsyncClient(timeout=10) as client:
+                    response = await client.post(
+                        url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                    )
+                    delivered = self._telegram_delivery_confirmed(response)
+            except Exception as exc:  # noqa: BLE001 — failed delivery remains retryable
+                # httpx exception text can include the request URL, which holds
+                # the Telegram bot token. Keep credentials out of logs.
+                error = type(exc).__name__
+                log.error(
+                    "session_close_safety_page_delivery_failed: strategy_id=%d attempt=%d error=%s",
+                    strategy.id, attempt, error,
+                )
+
+        try:
+            record_fire(
+                "session_close_safety", subject,
+                severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — audit outage cannot undo an operator page
+            log.critical(
+                "session_close_safety_page_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if delivered:
+            try:
+                await record_fired_once("session_close_safety", subject)
+            except Exception as exc:  # noqa: BLE001 — the page was delivered; avoid a duplicate
+                log.critical(
+                    "session_close_safety_page_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+        return delivered
+
+    async def _notify_recovery_suppressed(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+    ) -> bool:
+        """Page when durable state requires attended broker verification.
+
+        Retry boundedly until Telegram confirms acceptance. Durable dedup is
+        written only after that confirmation, so a failed POST cannot burn the
+        restart page while the account may still be exposed.
+        """
+        log.critical(
+            "orphan_recovery_suppressed_manual_review: strategy_id=%d account=%s "
+            "instrument=%s reason=%s",
+            strategy.id, strategy.broker_account_name, instrument, reason,
+        )
+        msg = (
+            "🚨 <b>Ralph orphan: automatic recovery suppressed</b>\n\n"
+            f"Strategy id: {html.escape(str(strategy.id))}\n"
+            f"Instrument: {html.escape(str(instrument))}\n"
+            f"Account: {html.escape(str(strategy.broker_account_name or 'unknown'))}\n\n"
+            f"Reason: {html.escape(str(reason))}\n\n"
+            "No recovery cancel or counter-order was sent. Verify the live position "
+            "and working orders in NinjaTrader. If the account is exposed, flatten it "
+            "manually; reconcile the ledger, and clear quarantine only after broker "
+            "flatness and order cleanup are confirmed."
+        )
+        from src.config import get_settings
+        settings = get_settings()
+        if not settings.telegram_bot_token or not settings.telegram_chat_id:
+            record_fire(
+                "orphan_recovery_suppressed", self._orphan_alert_subject(strategy),
+                severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP,
+                delivered=False, message=msg,
+            )
+            log.critical(
+                "orphan_recovery_manual_review_page_unavailable: strategy_id=%d "
+                "Telegram credentials are missing",
+                strategy.id,
+            )
+            return False
+        from src.live._alert_dedup import has_fired_once, record_fired_once
+        subject = self._orphan_alert_subject(strategy)
+        alert_type = "orphan_recovery_suppressed"
+        try:
+            already_sent = await has_fired_once(alert_type, subject)
+        except Exception as exc:
+            log.critical(
+                "orphan_recovery_page_dedup_read_failed: strategy_id=%d error_type=%s; attempting page",
+                strategy.id, type(exc).__name__,
+            )
+            # This is a critical page-only recovery state. A dedup outage must
+            # not suppress the only operator notification.
+            already_sent = False
+        if already_sent:
+            return True
+        try:
+            delivered = await self._send_telegram(msg)
+        except Exception as exc:
+            delivered = False
+            log.critical(
+                "orphan_recovery_manual_review_page_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        try:
+            record_fire(
+                alert_type, subject, severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — log audit failure without suppressing retries
+            log.critical(
+                "orphan_recovery_manual_review_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:
+                log.critical(
+                    "orphan_recovery_page_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+        return delivered
+
+    async def _retry_recovery_suppressed_page(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+        *, require_delivery: bool = False,
+    ) -> None:
+        """Retry the safety page, even without a durable latch on the first attempt."""
+        retry_delays = (2.0, 5.0, 15.0, 30.0, 60.0)
+        attempt = 0
+        while True:
+            if attempt and not require_delivery and not (
+                getattr(strategy, "orphan_quarantined_at", None) is not None
+                and getattr(strategy, "orphan_recovery_suppressed", False)
+            ):
+                return
+            try:
+                if await self._notify_recovery_suppressed(strategy, instrument, reason):
+                    return
+            except Exception as exc:  # noqa: BLE001 — keep retrying an undelivered safety page
+                log.critical(
+                    "orphan_recovery_manual_review_page_attempt_error: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+            delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+            attempt += 1
+            await asyncio.sleep(delay)
+
+    def _schedule_recovery_suppressed_page(
+        self, strategy: LiveStrategy, instrument: str, reason: str,
+        *, require_delivery: bool = False,
+    ) -> None:
+        """Schedule one attended-review page per strategy while delivery runs."""
+        if not hasattr(self, "_recovery_suppressed_page_tasks"):
+            self._recovery_suppressed_page_tasks: dict[int, asyncio.Task] = {}
+        current = self._recovery_suppressed_page_tasks.get(strategy.id)
+        if current is not None and not current.done():
+            return
+        page_coro = self._retry_recovery_suppressed_page(
+            strategy, instrument, reason, require_delivery=require_delivery,
+        )
+        try:
+            task = asyncio.create_task(page_coro)
+        except RuntimeError as exc:
+            page_coro.close()
+            log.critical(
+                "orphan_recovery_manual_review_task_not_scheduled: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return
+        self._recovery_suppressed_page_tasks[strategy.id] = task
+
+        def _forget(done_task):
+            if self._recovery_suppressed_page_tasks.get(strategy.id) is done_task:
+                self._recovery_suppressed_page_tasks.pop(strategy.id, None)
+            try:
+                done_task.result()
+            except Exception as exc:  # noqa: BLE001 — the critical helper already logs
+                log.critical(
+                    "orphan_recovery_manual_review_task_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+
+        task.add_done_callback(_forget)
+
+    @staticmethod
+    def _telegram_delivery_confirmed(response: Any) -> bool:
+        """Require Telegram's response body to confirm that a safety page was accepted."""
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and payload.get("ok") is True
 
     async def _send_telegram(self, msg: str) -> bool:
         """V4.1.37 (issue #221): minimal Telegram helper for recovery outcome alerts.
@@ -11015,10 +12111,10 @@ class StrategyExecutor:
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
-                response.raise_for_status()
-                return True
+                return self._telegram_delivery_confirmed(response)
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
-            log.warning("telegram_recovery_alert_failed: %s", str(e))
+            # httpx exception strings may contain Telegram's tokenized URL.
+            log.warning("telegram_recovery_alert_failed: error_type=%s", type(e).__name__)
             return False
 
     def _is_heartbeat_time_exit_due(
@@ -11083,8 +12179,8 @@ class StrategyExecutor:
                 opened_at = row.opened_at
         except Exception as e:  # noqa: BLE001 — DB read failure must not throw into the tick
             log.warning(
-                "heartbeat_open_time_db_read_failed: strategy_id=%d error=%s — using in-memory fallback",
-                strategy.id, str(e),
+                "heartbeat_open_time_db_read_failed: strategy_id=%d error_type=%s — using in-memory fallback",
+                strategy.id, type(e).__name__,
             )
 
         if opened_at is None:
@@ -11107,35 +12203,997 @@ class StrategyExecutor:
         held = now_utc - opened_at_utc
         return held >= timedelta(minutes=max_hold_minutes)
 
+    def _reconcile_deferred_for_session_flatten(self) -> bool:
+        """Return whether an in-session reconcile would consume a close deadline.
+
+        Reconciliation is observational and retryable; a session flatten is a
+        time-bounded risk exit.  Never start the former when a held position is
+        in the final two-minute guard (``minutes_until_close() <= 1``).
+        """
+        for strategy in self.strategies:
+            session = getattr(strategy, "session", None)
+            if getattr(strategy, "current_position", 0) == 0 or session is None:
+                continue
+            now = self._session_flatten_now(session)
+            if not session.is_active(now):
+                continue
+            try:
+                early_close = self._session_product_early_close(strategy, now)
+            except Exception as exc:
+                # A broken product calendar must not stall fleet-wide
+                # reconciliation hours before the configured session end.
+                # The configured close remains a known fallback deadline; the
+                # independent monitor handles product-calendar failure.
+                log.warning(
+                    "session_reconcile_product_calendar_unavailable: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+                early_close = None
+            if early_close is not None:
+                minutes_to_product_close = (
+                    early_close.astimezone(now.tzinfo) - now
+                ).total_seconds() / 60.0
+                if 0 <= minutes_to_product_close <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
+                    return True
+            if session.minutes_until_close(now) <= _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES:
+                return True
+        return False
+
+    def _session_flatten_now(self, session: SessionConfig) -> datetime:
+        """Deadline-monitor clock seam; SessionConfig owns timezone conversion."""
+        return datetime.now(ZoneInfo(session.timezone))
+
+    def _session_product_early_close(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> Optional[datetime]:
+        """Return the mapped product's early close for ``now``'s local date."""
+        from src.utils.trading_calendar import get_early_close
+
+        instrument = (
+            getattr(strategy, "live_instrument_id", None)
+            or getattr(strategy, "instrument_id", None)
+        )
+        root = instrument_root(instrument or "")
+        et_date = now.astimezone(_SESSION_ET).date()
+        from src.utils.trading_calendar import is_trading_day
+        if not is_trading_day(et_date):
+            return None
+        return get_early_close(et_date, root, fail_closed=True)
+
+    def _session_flatten_due(self, strategy: LiveStrategy) -> bool:
+        """Return whether this seat is inside its active pre-close window."""
+        session = getattr(strategy, "session", None)
+        if session is None or getattr(strategy, "current_position", 0) == 0:
+            return False
+        now = self._session_flatten_now(session)
+        if not session.is_active(now):
+            return False
+        try:
+            early_close = self._session_product_early_close(strategy, now)
+        except Exception as exc:  # noqa: BLE001 — unsafe schedule is page-only
+            log.error(
+                "session_flatten_deadline_calendar_unavailable: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False
+        if early_close is not None:
+            local_close = early_close.astimezone(now.tzinfo)
+            flatten_at = local_close - timedelta(
+                minutes=max(0, int(session.flatten_minutes_before_close or 0)),
+            )
+            if flatten_at <= now < local_close:
+                return True
+        return session.should_flatten(now)
+
+    def _session_flatten_scheduled_close(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> Optional[datetime]:
+        """Resolve the upcoming session's actual close for alert deduplication."""
+        session = getattr(strategy, "session", None)
+        if session is None:
+            return None
+        if session.start_time < session.end_time:
+            close_date = now.date()
+        elif now.time() >= session.start_time:
+            close_date = now.date() + timedelta(days=1)
+        else:
+            close_date = now.date()
+        close = datetime.combine(close_date, session.end_time, tzinfo=now.tzinfo)
+        try:
+            product_close = self._session_product_early_close(strategy, close)
+        except Exception as exc:  # noqa: BLE001 — don't invent a dedup deadline
+            log.warning(
+                "session_flatten_dedup_deadline_unavailable: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return None
+        if product_close is not None:
+            product_close = product_close.astimezone(close.tzinfo)
+            if product_close <= close:
+                close = product_close
+        return close
+
+    def _session_flatten_missed_close(
+        self, strategy: LiveStrategy,
+    ) -> Optional[datetime]:
+        """Return the overdue close owned by ``strategy``, if any.
+
+        Once a configured session is inactive, locate its latest *completed*
+        close rather than treating the current weekday as its close date. This
+        keeps a Friday day-session close owned by Friday throughout the weekend
+        and a Friday-started overnight session's close owned by Saturday, giving
+        the monitor a stable dedup key in either intersession gap.
+        """
+        session = getattr(strategy, "session", None)
+        if session is None or getattr(strategy, "current_position", 0) == 0:
+            return None
+        now = self._session_flatten_now(session)
+        from src.utils.trading_calendar import is_trading_day
+
+        if is_trading_day(now.date()):
+            try:
+                early_close = self._session_product_early_close(strategy, now)
+            except Exception as exc:  # noqa: BLE001 — page when deadline cannot be sourced
+                log.error(
+                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+                self._record_session_flatten_calendar_failure(strategy, now)
+                # A calendar lookup failure is not evidence that the close
+                # passed. Returning ``now`` would consume the monitor's
+                # per-close alert key and suppress a later real deadline.
+                return None
+            if early_close is not None:
+                local_close = early_close.astimezone(now.tzinfo)
+                if local_close <= now:
+                    opened_at = self._session_position_opened_at(strategy)
+                    # A position that did not exist at the product halt cannot
+                    # have missed that earlier flatten deadline. Keep it under
+                    # the configured session until its actual end instead.
+                    if opened_at is None or opened_at <= local_close:
+                        return local_close
+        # The configured window is the first authority: never call an active
+        # position a missed deadline merely because an overnight wall clock is
+        # numerically past its morning end time.
+        if session.is_active(now):
+            return None
+        if session.start_time < session.end_time:
+            # A day session owns the close on its configured trading date. If
+            # the monitor begins on Saturday or Sunday, the current date is not
+            # a trading day but a Friday position is still an overdue safety
+            # condition. Walk the same bounded week as overnight sessions to
+            # find its actual completed close.
+            for days_ago in range(8):
+                session_date = now.date() - timedelta(days=days_ago)
+                if session_date.strftime("%a") not in session.trading_days:
+                    continue
+                close = datetime.combine(
+                    session_date, session.end_time, tzinfo=now.tzinfo,
+                )
+                try:
+                    product_close = self._session_product_early_close(strategy, close)
+                except Exception as exc:  # noqa: BLE001 — unknown past deadline, retry next monitor tick
+                    log.error(
+                        "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error_type=%s",
+                        strategy.id, session_date, type(exc).__name__,
+                    )
+                    self._record_session_flatten_calendar_failure(strategy, now)
+                    return None
+                if product_close is not None:
+                    local_product_close = product_close.astimezone(close.tzinfo)
+                    opened_at = self._session_position_opened_at(strategy)
+                    if opened_at is None or opened_at <= local_product_close:
+                        close = min(close, local_product_close)
+                if close <= now:
+                    return close
+            return None
+
+        # Check both portions of an overnight session against its actual start
+        # date. SessionConfig.is_active intentionally retains its historical
+        # wall-clock day semantics for entry filtering; deadline ownership must
+        # instead follow the close that a started session actually reaches.
+        for start_date in (now.date(), now.date() - timedelta(days=1)):
+            if start_date.strftime("%a") not in session.trading_days:
+                continue
+            start = datetime.combine(start_date, session.start_time, tzinfo=now.tzinfo)
+            close = datetime.combine(
+                start_date + timedelta(days=1), session.end_time, tzinfo=now.tzinfo,
+            )
+            if start <= now < close:
+                return None
+
+        # We are in an intersession gap. Walk no further than one complete week
+        # to find the latest configured start whose close has actually passed.
+        for days_ago in range(8):
+            start_date = now.date() - timedelta(days=days_ago)
+            if start_date.strftime("%a") not in session.trading_days:
+                continue
+            close = datetime.combine(
+                start_date + timedelta(days=1), session.end_time, tzinfo=now.tzinfo,
+            )
+            try:
+                product_close = self._session_product_early_close(strategy, close)
+            except Exception as exc:  # noqa: BLE001 — unknown past deadline, retry next monitor tick
+                log.error(
+                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error_type=%s",
+                    strategy.id, close.date(), type(exc).__name__,
+                )
+                self._record_session_flatten_calendar_failure(strategy, now)
+                return None
+            if product_close is not None:
+                local_product_close = product_close.astimezone(close.tzinfo)
+                opened_at = self._session_position_opened_at(strategy)
+                if opened_at is None or opened_at <= local_product_close:
+                    close = min(close, local_product_close)
+            if close <= now:
+                return close
+        return None
+
+    def _session_position_opened_at(self, strategy: LiveStrategy) -> Optional[datetime]:
+        """Return the durable open time for this exact live ledger quantity.
+
+        Values are cached briefly against both net quantity and
+        last_signal_time. The bounded cache also catches ledger close/reopen
+        changes that happen without an in-memory signal-time update. An
+        unavailable or mismatched ledger anchor returns None so the monitor
+        conservatively treats the position as having existed at the early close.
+        """
+        from sqlalchemy import text
+
+        quantity = int(getattr(strategy, "current_position", 0) or 0)
+        signal_time = getattr(strategy, "last_signal_time", None)
+        cache = getattr(self, "_session_position_opened_at_cache", None)
+        if cache is None:
+            cache = {}
+            self._session_position_opened_at_cache = cache
+        cached = cache.get(strategy.id)
+        now_mono = _time_mod.monotonic()
+        if (
+            cached is not None
+            and cached[0] == (quantity, signal_time)
+            and now_mono - cached[1] < 0.5
+        ):
+            return cached[2]
+
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT quantity, opened_at
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is None or int(row.quantity) != quantity or row.opened_at is None:
+                return None
+            opened_at = row.opened_at
+            if opened_at.tzinfo is None:
+                opened_at = opened_at.replace(tzinfo=timezone.utc)
+            opened_at = opened_at.astimezone(ZoneInfo(strategy.session.timezone))
+        except Exception as exc:  # noqa: BLE001 — unknown anchor errs toward alert
+            log.warning(
+                "session_position_open_time_unavailable: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return None
+
+        # This is a hot monitor path (250 ms cadence), but ledger rows can be
+        # closed/reopened externally without changing the in-memory signal
+        # timestamp. Bound that stale-identity window to two monitor ticks.
+        cache[strategy.id] = ((quantity, signal_time), now_mono, opened_at)
+        return opened_at
+
+    def _record_session_flatten_calendar_failure(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> None:
+        """Record a separately deduped alert signal without claiming a close date."""
+        failures = getattr(self, "_session_flatten_calendar_failure_dates", None)
+        if failures is None:
+            failures = {}
+            self._session_flatten_calendar_failure_dates = failures
+        failures[strategy.id] = now.date()
+
+    def _session_flatten_deadline_passed(self, strategy: LiveStrategy) -> bool:
+        """Return whether a configured session close is overdue and unflattened."""
+        return self._session_flatten_missed_close(strategy) is not None
+
+    def _snapshot_session_flatten_candidates(self) -> set[int]:
+        """Take a time-independent pre-close ownership snapshot."""
+        return {strategy.id for strategy in self.strategies if self._session_flatten_due(strategy)}
+
+    def _claim_session_flatten_attempt(self, strategy: LiveStrategy) -> bool:
+        """Atomically claim one strategy's close attempt for its local session day."""
+        session = getattr(strategy, "session", None)
+        if session is None or strategy.id in self._flatten_pending:
+            return False
+        now = self._session_flatten_now(session)
+        retries = getattr(self, "_session_flatten_calendar_retry_at", None)
+        if retries is not None:
+            retry_at = retries.get(strategy.id)
+            if retry_at is not None:
+                if now < retry_at:
+                    return False
+                retries.pop(strategy.id, None)
+        session_date = now.date()
+        attempts = getattr(self, "_session_flatten_attempted_dates", None)
+        if attempts is None:
+            attempts = {}
+            self._session_flatten_attempted_dates = attempts
+        if attempts.get(strategy.id) == session_date:
+            blocked_dates = getattr(self, "_session_flatten_cross_close_blocked_dates", {})
+            retry_at = getattr(self, "_session_flatten_cross_close_retry_at", {}).get(strategy.id)
+            if (
+                blocked_dates.get(strategy.id) != session_date
+                or retry_at is None
+                or self._session_flatten_now(session) < retry_at
+            ):
+                return False
+        attempts[strategy.id] = session_date
+        self._flatten_pending.add(strategy.id)
+        return True
+
+    def _defer_session_flatten_for_calendar_retry(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> None:
+        """Pace transient product-calendar retries without claiming a send."""
+        retries = getattr(self, "_session_flatten_calendar_retry_at", None)
+        if retries is None:
+            retries = {}
+            self._session_flatten_calendar_retry_at = retries
+        retries[strategy.id] = now + timedelta(
+            seconds=_SESSION_FLATTEN_CALENDAR_RETRY_SECONDS,
+        )
+
+    def _schedule_session_cross_close_alert(
+        self, strategy: LiveStrategy, ct_instrument: str, session_date: date,
+    ) -> None:
+        """Page a blocked session close without holding the single monitor loop."""
+        alerted_dates = getattr(self, "_session_flatten_cross_close_alerted_dates", None)
+        if alerted_dates is None:
+            alerted_dates = {}
+            self._session_flatten_cross_close_alerted_dates = alerted_dates
+
+        def release_dedupe() -> None:
+            if alerted_dates.get(strategy.id) == session_date:
+                alerted_dates.pop(strategy.id, None)
+
+        async def deliver() -> None:
+            try:
+                delivered = await self._notify_flatten_cross_close_blocked(
+                    strategy, ct_instrument, "session_close",
+                )
+                if delivered is False:
+                    release_dedupe()
+                    log.error(
+                        "session_flatten_cross_close_page_not_delivered: strategy_id=%d; eligible for retry",
+                        strategy.id,
+                    )
+            except Exception as exc:  # noqa: BLE001 — alert delivery cannot stall other seats
+                release_dedupe()
+                log.error(
+                    "session_flatten_cross_close_page_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
+
+        tasks = getattr(self, "_session_cross_close_alert_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._session_cross_close_alert_tasks = tasks
+        try:
+            task = asyncio.create_task(deliver())
+        except RuntimeError as exc:
+            release_dedupe()
+            log.error(
+                "session_flatten_cross_close_page_schedule_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _flatten_session_strategy(self, strategy: LiveStrategy) -> None:
+        """Attempt one snapshotted session flatten without fabricating a close."""
+        if not self._claim_session_flatten_attempt(strategy):
+            return
+        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+        send_started = False
+        terminal_pre_send = False
+        try:
+            # Re-check immediately before entering either broker path. A monitor
+            # can awaken precisely at the boundary; a close webhook after closure
+            # can remove an OCO before the broker rejects the market order.
+            market_status = self._cme_market_open_status(instrument=ct_instrument)
+            if market_status is None:
+                self._defer_session_flatten_for_calendar_retry(
+                    strategy, self._session_flatten_now(strategy.session),
+                )
+                log.critical(
+                    "session_flatten_market_calendar_unavailable: strategy_id=%d account=%s instrument=%s; "
+                    "no send, retrying before cutoff",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "product market calendar unavailable at pre-send check; closeposition suppressed and will be retried",
+                    alert_class="calendar_unavailable",
+                )
+                return
+            if not market_status:
+                terminal_pre_send = True
+                log.critical(
+                    "session_flatten_deadline_missed_market_closed: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument, "deadline monitor reached the market-closed boundary before send",
+                )
+                return
+            # CrossTrade may accept a closeposition's OCO cancellation but only
+            # reject its market close after the exchange boundary. Refuse this
+            # session-owned send with enough room for its 15s webhook timeout.
+            # Other emergency exit paths intentionally retain their own policy.
+            now = self._session_flatten_now(strategy.session)
+            send_status = (
+                self._cme_exit_send_status(now=now, instrument=ct_instrument)
+                if self.broker == "crosstrade" else True
+            )
+            if send_status is None:
+                self._defer_session_flatten_for_calendar_retry(strategy, now)
+                log.critical(
+                    "session_flatten_send_calendar_unavailable: strategy_id=%d account=%s instrument=%s "
+                    "now=%s; no send, retrying before cutoff",
+                    strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "product calendar unavailable at exit-send check; closeposition suppressed and will be retried",
+                    alert_class="calendar_unavailable",
+                )
+                return
+            if self.broker == "crosstrade" and not send_status:
+                terminal_pre_send = True
+                log.critical(
+                    "session_flatten_exit_send_cutoff: strategy_id=%d account=%s instrument=%s now=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument, now.isoformat(),
+                )
+                scheduled_close = self._session_flatten_scheduled_close(strategy, now)
+                delivered = await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    "within conservative exit-send cutoff before a known product close; closeposition suppressed",
+                )
+                if delivered and scheduled_close is not None:
+                    missed_dates = getattr(self, "_session_flatten_missed_dates", None)
+                    if missed_dates is None:
+                        missed_dates = {}
+                        self._session_flatten_missed_dates = missed_dates
+                    missed_dates[strategy.id] = scheduled_close.astimezone(timezone.utc)
+                return
+            if self.broker == "crosstrade":
+                if self._flatten_cross_close_risk(strategy.broker_account_name, ct_instrument):
+                    session_date = self._session_flatten_now(strategy.session).date()
+                    blocked_dates = getattr(self, "_session_flatten_cross_close_blocked_dates", None)
+                    if blocked_dates is None:
+                        blocked_dates = {}
+                        self._session_flatten_cross_close_blocked_dates = blocked_dates
+                    blocked_dates[strategy.id] = session_date
+                    retry_at = getattr(self, "_session_flatten_cross_close_retry_at", None)
+                    if retry_at is None:
+                        retry_at = {}
+                        self._session_flatten_cross_close_retry_at = retry_at
+                    retry_at[strategy.id] = self._session_flatten_now(strategy.session) + timedelta(seconds=5)
+                    alerted_dates = getattr(self, "_session_flatten_cross_close_alerted_dates", None)
+                    if alerted_dates is None:
+                        alerted_dates = {}
+                        self._session_flatten_cross_close_alerted_dates = alerted_dates
+                    should_alert = alerted_dates.get(strategy.id) != session_date
+                    if should_alert:
+                        # Claim page ownership before scheduling delivery. Keep the
+                        # close attempt pending for bounded rechecks without
+                        # repeatedly blocking the single session dispatcher.
+                        alerted_dates[strategy.id] = session_date
+                    terminal_pre_send = True
+                    log.critical(
+                        "session_flatten_cross_close_blocked: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
+                    if should_alert:
+                        self._schedule_session_cross_close_alert(
+                            strategy, ct_instrument, session_date,
+                        )
+                    return
+                getattr(self, "_session_flatten_cross_close_blocked_dates", {}).pop(strategy.id, None)
+                getattr(self, "_session_flatten_cross_close_retry_at", {}).pop(strategy.id, None)
+                # A closeposition ACK only proves webhook receipt. Do not send a
+                # second account-wide close when the broker-side outcome is still
+                # unknown; strict verification records the unresolved risk. The
+                # session-close ledger transition additionally needs native fill
+                # evidence and a clean working-order snapshot.
+                strategy._session_close_verified_exit_price = None
+                flatten_success = await self._flatten_with_verify(
+                    strategy, ct_instrument, retries=1, require_exit_evidence=True,
+                )
+                send_started = not getattr(strategy, "_last_flatten_refused_before_send", False)
+            else:
+                send_started = True
+                flatten_success = bool(await self.trader.flatten_position(
+                    strategy.tradovate_account_id, strategy.contract_id,
+                ))
+
+            if flatten_success:
+                if self.broker == "crosstrade":
+                    verified_price = getattr(strategy, "_session_close_verified_exit_price", None)
+                    if verified_price is None:
+                        log.critical(
+                            "session_flatten_missing_verified_price: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                        )
+                        self._quarantine_failed_flatten(
+                            strategy, ct_instrument,
+                            suppress_recovery=self.broker == "crosstrade",
+                        )
+                        await self._notify_flatten_failure(
+                            strategy, ct_instrument, force_safety_page=True,
+                        )
+                        return
+                    close_ok = self._close_position(
+                        strategy, verified_price, _EXIT_KIND_FLATTEN, verified_price,
+                    )
+                else:
+                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                    close_ok = self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                if close_ok:
+                    strategy._last_entry_bar_time = None
+                else:
+                    log.critical(
+                        "session_flatten_ledger_close_failed: strategy_id=%d account=%s instrument=%s",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
+                    self._quarantine_failed_flatten(
+                        strategy, ct_instrument,
+                        suppress_recovery=self.broker == "crosstrade",
+                    )
+                    await self._notify_flatten_failure(
+                        strategy, ct_instrument, force_safety_page=True,
+                    )
+            else:
+                if self.broker == "crosstrade" and getattr(
+                    strategy, "_last_flatten_refused_before_send", False,
+                ):
+                    # No webhook was sent and no durable ambiguous-close claim
+                    # exists. Keep the session attempt retryable for a later safe tick.
+                    strategy._last_flatten_refused_before_send = False
+                    return
+                log.error(
+                    "session_flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                    strategy.id, ct_instrument,
+                )
+                self._quarantine_failed_flatten(
+                    strategy, ct_instrument,
+                    suppress_recovery=self.broker == "crosstrade",
+                )
+                await self._notify_flatten_failure(
+                    strategy, ct_instrument, force_safety_page=True,
+                )
+        except Exception as exc:  # noqa: BLE001 — a claimed close must always surface its failure
+            log.critical(
+                "session_flatten_exception: strategy_id=%d account=%s instrument=%s send_started=%s error_type=%s",
+                strategy.id, strategy.broker_account_name, ct_instrument, send_started,
+                type(exc).__name__,
+            )
+            if send_started:
+                try:
+                    self._quarantine_failed_flatten(
+                        strategy, ct_instrument,
+                        suppress_recovery=self.broker == "crosstrade",
+                    )
+                except Exception as quarantine_exc:  # noqa: BLE001 — still attempt the page
+                    log.critical(
+                        "session_flatten_quarantine_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(quarantine_exc).__name__,
+                    )
+            try:
+                if send_started:
+                    await self._notify_flatten_failure(
+                        strategy, ct_instrument, force_safety_page=True,
+                    )
+                else:
+                    await self._notify_flatten_deadline_missed(
+                        strategy, ct_instrument,
+                        f"session close failed before broker send: {type(exc).__name__}",
+                    )
+            except Exception as alert_exc:  # noqa: BLE001 — preserve the critical log
+                log.critical(
+                    "session_flatten_exception_alert_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(alert_exc).__name__,
+                )
+        finally:
+            if self.broker == "crosstrade":
+                strategy._session_close_verified_exit_price = None
+            if not send_started and not terminal_pre_send:
+                # A transient calendar/collision exception before any broker
+                # mutation must not consume the only close attempt for this
+                # session. The next monitor tick rechecks market hours and the
+                # conservative send cutoff before it can send. A known collision
+                # retains ownership under its explicit cooldown state above.
+                attempts = getattr(self, "_session_flatten_attempted_dates", None)
+                if attempts is not None:
+                    attempts.pop(strategy.id, None)
+            self._flatten_pending.discard(strategy.id)
+
+    async def _flatten_session_snapshot(self, strategy_ids: set[int]) -> None:
+        """Dispatch snapshotted close attempts with a bounded concurrency limit."""
+        if not strategy_ids:
+            return
+        by_id = {strategy.id: strategy for strategy in self.strategies}
+        semaphore = asyncio.Semaphore(_SESSION_FLATTEN_CONCURRENCY)
+
+        async def flatten_one(strategy: LiveStrategy) -> None:
+            async with semaphore:
+                await self._flatten_session_strategy(strategy)
+
+        await asyncio.gather(
+            *(flatten_one(by_id[strategy_id]) for strategy_id in strategy_ids if strategy_id in by_id),
+        )
+
+    async def _session_flatten_deadline_monitor(self) -> None:
+        """Independently own pre-close exits while the main loop awaits I/O.
+
+        It dispatches at most ``_SESSION_FLATTEN_CONCURRENCY`` verified close
+        flows and shares the per-seat claim with the main loop. Once a market is
+        closed it only pages; it never emits a late closeposition webhook.
+        """
+        while self.running:
+            try:
+                due = self._snapshot_session_flatten_candidates()
+                if due:
+                    await self._flatten_session_snapshot(due)
+                for strategy in tuple(self.strategies):
+                    missed_close = self._session_flatten_missed_close(strategy)
+                    instrument = strategy.live_instrument_id or strategy.instrument_id
+
+                    failure_dates = getattr(self, "_session_flatten_calendar_failure_dates", {})
+                    failure_date = failure_dates.get(strategy.id)
+                    if failure_date is not None and getattr(strategy, "current_position", 0) != 0:
+                        alerted_dates = getattr(self, "_session_flatten_calendar_alerted_dates", None)
+                        if alerted_dates is None:
+                            alerted_dates = {}
+                            self._session_flatten_calendar_alerted_dates = alerted_dates
+                        if alerted_dates.get(strategy.id) != failure_date:
+                            delivered = await self._notify_flatten_deadline_missed(
+                                strategy, instrument,
+                                "product calendar unavailable; session close cannot be verified and position remains open",
+                                alert_class="calendar_unavailable",
+                            )
+                            if delivered:
+                                alerted_dates[strategy.id] = failure_date
+                                log.critical(
+                                    "session_flatten_calendar_unavailable: strategy_id=%d account=%s instrument=%s date=%s",
+                                    strategy.id, strategy.broker_account_name, instrument, failure_date,
+                                )
+
+                    if missed_close is None:
+                        continue
+                    missed_dates = getattr(self, "_session_flatten_missed_dates", None)
+                    if missed_dates is None:
+                        missed_dates = {}
+                        self._session_flatten_missed_dates = missed_dates
+                    # Deduplicate by the actual session close, not the
+                    # monitor's calendar date. A Friday-started overnight
+                    # session closes Saturday and remains one miss through
+                    # the weekend gap.
+                    close_key = missed_close.astimezone(timezone.utc)
+                    if missed_dates.get(strategy.id) == close_key:
+                        continue
+                    delivered = await self._notify_flatten_deadline_missed(
+                        strategy, instrument, "position remained open after the configured session close",
+                    )
+                    if delivered:
+                        missed_dates[strategy.id] = close_key
+                        log.critical(
+                            "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, instrument,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — one malformed seat cannot kill the timer
+                log.error(
+                    "session_flatten_deadline_monitor_error: error_type=%s",
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
+
+    def _claim_ambiguous_close_intent(
+        self, strategy: LiveStrategy, instrument: str,
+    ) -> bool:
+        """Commit a no-recovery latch before any account-wide closeposition send."""
+        from sqlalchemy import text
+
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+            or getattr(strategy, "orphan_quarantined_at", None) is not None
+        ):
+            log.critical(
+                "close_intent_already_claimed_no_resend: strategy_id=%d instrument=%s",
+                strategy.id, instrument,
+            )
+            return False
+        # Fail closed in this process even when the DB claim itself fails.
+        strategy.orphan_recovery_suppressed = True
+        strategy._session_close_recovery_suppressed = True
+        now = datetime.utcnow()
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                            orphan_recovery_suppressed = TRUE,
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND orphan_quarantined_at IS NULL
+                          AND orphan_recovery_suppressed = FALSE
+                          AND current_position = :expected_position
+                    """),
+                    {"id": strategy.id, "ts": now,
+                     "expected_position": int(strategy.current_position)},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                log.critical(
+                    "close_intent_claim_not_confirmed: strategy_id=%d instrument=%s",
+                    strategy.id, instrument,
+                )
+                # A definite CAS miss means this transaction did not acquire
+                # the durable intent, so no close webhook can have been sent.
+                # Restore the prior in-memory state and let the caller retry or
+                # observe the new position state on its next pass.
+                if getattr(result, "rowcount", None) == 0:
+                    strategy.orphan_recovery_suppressed = False
+                    if hasattr(strategy, "_session_close_recovery_suppressed"):
+                        delattr(strategy, "_session_close_recovery_suppressed")
+                    strategy._last_flatten_refused_before_send = True
+                return False
+        except Exception as exc:
+            log.critical(
+                "close_intent_claim_failed: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
+            )
+            return False
+        strategy.orphan_quarantined_at = strategy.orphan_quarantined_at or now
+        strategy._close_intent_claimed_at = now
+        return True
+
+    def _release_unexecuted_close_intent(self, strategy: LiveStrategy) -> bool:
+        """Clear a durable close claim after the transport proves no send occurred.
+
+        This is used only for the transport's explicit pre-send safety veto.
+        A DB exception or failed CAS leaves the intent suppressed because its
+        durable state is then unknown.
+        """
+        from sqlalchemy import text
+
+        claimed_at = getattr(strategy, "_close_intent_claimed_at", None)
+        if claimed_at is None:
+            log.critical(
+                "unexecuted_close_intent_release_missing_claim: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND orphan_quarantined_at = :claimed_at
+                          AND orphan_recovery_suppressed = TRUE
+                          AND current_position = :expected_position
+                    """),
+                    {"id": strategy.id, "claimed_at": claimed_at,
+                     "expected_position": int(strategy.current_position)},
+                )
+            if getattr(result, "rowcount", None) != 1:
+                log.critical(
+                    "unexecuted_close_intent_release_not_confirmed: strategy_id=%d",
+                    strategy.id,
+                )
+                return False
+        except Exception as exc:  # noqa: BLE001 — a failed release must keep the safety latch
+            log.critical(
+                "unexecuted_close_intent_release_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        delattr(strategy, "_close_intent_claimed_at")
+        strategy._last_flatten_refused_before_send = True
+        return True
+
+    def _clear_close_intent_if_no_open_ledger(self, strategy: LiveStrategy) -> bool:
+        """Clear a claimed close only after native proof and with no open ledger row."""
+        from sqlalchemy import text
+
+        # A broker-flat snapshot can precede a durable close ledger commit. Keep
+        # ambiguous-close quarantine until the exact close intent is paired with
+        # its ledger receipt (or an operator explicitly clears it).
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            log.critical(
+                "close_intent_clear_deferred_until_ledger_receipt: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+
+        try:
+            with get_db_bounded() as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies ls
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
+                        WHERE ls.id = :id
+                          AND ls.orphan_recovery_suppressed = FALSE
+                          AND NOT EXISTS (
+                              SELECT 1 FROM live_positions lp
+                              WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL
+                          )
+                    """),
+                    {"id": strategy.id},
+                )
+            if getattr(result, "rowcount", 0) != 1:
+                return False
+        except Exception as exc:
+            log.critical(
+                "close_intent_clear_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        return True
+
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
+        *, require_exit_evidence: bool = False,
     ) -> bool:
         """V4.1.16: Flatten + verify the broker actually closed the position.
 
-        Returns True only if a follow-up CT /positions check shows the position
-        gone. Webhook success is fire-and-forget on CrossTrade — verification is
-        the only way to know it actually executed.
+        Every CrossTrade caller requires an exact native Filled execution,
+        no working order on the account/instrument, and two strict flat broker
+        reads. ``require_exit_evidence`` selects the session-clock timestamp
+        anchor; it does not make exit evidence optional. An empty position
+        snapshot alone is never proof that closeposition filled.
 
         V4.1.37 (issue #221): every attempt also writes a forensic record to
         logs/flatten_retry.log via log_flatten_attempt so 2026-05-13-style
         triple-failure incidents can be diagnosed without journal parsing.
         """
+        # Per-invocation outcome markers must never leak from a prior attempt.
+        strategy._last_flatten_refused_before_send = False
+        strategy._session_close_verified_exit_price = None
+        strategy._close_intent_verified_claimed_at = None
         base_symbol = ct_instrument.replace(".v.0", "")
-        for attempt in range(retries):
+        # CrossTrade's closeposition is account-wide and fire-and-forget. Its
+        # boolean only reports webhook acknowledgement, not an order/fill ID.
+        # Therefore one invocation may emit at most one mutating close; an
+        # unacknowledged/timeout result is outcome-unknown and must be surfaced
+        # to the caller for quarantine/alerting rather than resent here.
+        for attempt in range(1):
+            # A closed-market closeposition can cancel the working OCO before the
+            # broker rejects the market order. Preserve protection and page rather
+            # than emitting an after-hours close command (including followers).
+            send_status = self._is_cme_exit_send_safe(instrument=ct_instrument)
+            if send_status is not True:
+                strategy._last_flatten_refused_before_send = True
+                log.critical(
+                    "flatten_exit_window_unsafe_preserving_oco: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                await self._notify_flatten_deadline_missed(
+                    strategy, ct_instrument,
+                    (
+                        "product calendar unavailable; no closeposition or additional cancel attempted; "
+                        "verify broker order state independently"
+                        if send_status is None else
+                        "exit window closed or within halt buffer; no additional cancel attempted; "
+                        "verify broker order state independently"
+                    ),
+                    alert_class="calendar_unavailable" if send_status is None else "deadline",
+                )
+                return False
+            if not self._claim_ambiguous_close_intent(strategy, ct_instrument):
+                log.critical(
+                    "flatten_send_blocked_intent_not_durable: strategy_id=%d account=%s instrument=%s",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                return False
             t0 = _time_mod.monotonic()
+            attempt_started = (
+                self._session_flatten_now(strategy.session).astimezone(timezone.utc)
+                if require_exit_evidence and getattr(strategy, "session", None) is not None
+                else datetime.now(timezone.utc)
+            )
             send_error: Optional[str] = None
             verify_error: Optional[str] = None
             still_open: Optional[bool] = None
             try:
-                await self.ct_trader.flatten_position(
-                    strategy.broker_account_name, ct_instrument,
+                refused_before_send = False
+                flatten_with_status = getattr(
+                    self.ct_trader, "flatten_position_with_status", None,
                 )
+                if flatten_with_status is not None:
+                    send_acknowledged, refused_before_send = await flatten_with_status(
+                        strategy.broker_account_name, ct_instrument,
+                    )
+                else:
+                    # Compatibility with lightweight trader adapters. Production
+                    # CrossTradeTrader returns a per-call status above.
+                    send_acknowledged = await self.ct_trader.flatten_position(
+                        strategy.broker_account_name, ct_instrument,
+                    )
+                if send_acknowledged is not True:
+                    if refused_before_send:
+                        # The transport's second cutoff check is authoritative:
+                        # it proves no webhook was emitted after the durable
+                        # claim. Release only with a confirmed matching CAS;
+                        # otherwise leave the latch intact and fail closed.
+                        if self._release_unexecuted_close_intent(strategy):
+                            log.warning(
+                                "flatten_refused_before_webhook_claim_released: strategy_id=%d instrument=%s",
+                                strategy.id, ct_instrument,
+                            )
+                        else:
+                            log.critical(
+                                "flatten_refused_before_webhook_claim_release_unknown: strategy_id=%d instrument=%s",
+                                strategy.id, ct_instrument,
+                            )
+                        return False
+                    send_error = "closeposition webhook returned no positive acknowledgement"
             except Exception as e:
-                send_error = str(e)
+                # Broker transport errors can embed a tokenized webhook URL.
+                send_error = type(e).__name__
                 log.warning(
-                    "flatten_send_error: strategy_id=%d attempt=%d error=%s",
+                    "flatten_send_outcome_unknown: strategy_id=%d attempt=%d error=%s — no retry",
                     strategy.id, attempt + 1, send_error,
                 )
+            if send_error is not None:
+                log.critical(
+                    "flatten_send_unacknowledged_preserving_position: strategy_id=%d account=%s "
+                    "instrument=%s — outcome unknown, refusing resend or flat-snapshot booking",
+                    strategy.id, strategy.broker_account_name, ct_instrument,
+                )
+                log_flatten_attempt(
+                    strategy_id=strategy.id,
+                    instrument=ct_instrument,
+                    method="closeposition",
+                    attempt=attempt + 1,
+                    success=False,
+                    elapsed_ms=int((_time_mod.monotonic() - t0) * 1000),
+                    send_error=send_error,
+                    verify_error="not verified after unacknowledged send",
+                    still_open_after=None,
+                )
+                return False
             await asyncio.sleep(sleep_s)
             try:
                 # #832 (H1): a silently-degraded /positions body (204/empty/
@@ -11149,10 +13207,81 @@ class StrategyExecutor:
                     raise_on_degraded=True,
                 )
                 still_open = any(
-                    p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                    instrument_matches(p.instrument, base_symbol)
                     for p in ct_positions
                 )
                 if not still_open:
+                    verified_exit_price = await self._session_close_has_native_exit_evidence(
+                        strategy, base_symbol, attempt_started,
+                    )
+                    if verified_exit_price is None:
+                        verify_error = "no exact native exit execution and Filled order event for this close attempt"
+                        log.warning(
+                            "flatten_native_exit_unverified: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                        )
+                        raise RuntimeError(verify_error)
+                    orders = await self.ct_trader.get_orders(raise_on_degraded=True)
+                    account = strategy.broker_account_name.strip().casefold()
+                    scoped_orders = []
+                    for order in orders:
+                        order_account = order.get("account")
+                        normalized_order_account = (
+                            str(order_account).strip().casefold()
+                            if order_account is not None else ""
+                        )
+                        if not normalized_order_account:
+                            raise RuntimeError(
+                                "working-order snapshot contains blank or missing account identity"
+                            )
+                        if normalized_order_account == account:
+                            scoped_orders.append(order)
+                    # The all-account count check establishes a complete global
+                    # envelope, but still cannot prove a particular account's rows
+                    # were not omitted. Require the documented exact-account route
+                    # as an independent check. Treat either snapshot's working
+                    # order as present so disagreement always defers closure.
+                    account_orders = await self.ct_trader.get_orders(
+                        strategy.broker_account_name,
+                        raise_on_degraded=True,
+                    )
+                    # /orders defaults to activeOnly=true. Unknown remaining
+                    # quantity remains potentially working. This proof is needed
+                    # for every caller before reporting a completed flatten.
+                    matching_orders = working_orders_with_remaining_qty(
+                        scoped_orders + account_orders, base_symbol,
+                    )
+                    if matching_orders:
+                        verify_error = "working same-account instrument orders remain"
+                        log.warning(
+                            "flatten_working_orders_remain: strategy_id=%d account=%s instrument=%s order_ids=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                            matching_orders,
+                        )
+                        raise RuntimeError(verify_error)
+                    # One empty strict read can be a transient account snapshot.
+                    # Re-read after native fill/order evidence before accepting
+                    # the close on every path, not only the scheduled session path.
+                    final_positions = await self.ct_trader.get_positions(
+                        strategy.broker_account_name,
+                        raise_on_degraded=True,
+                    )
+                    if any(
+                        instrument_matches(p.instrument, base_symbol)
+                        for p in final_positions
+                    ):
+                        verify_error = "position reappeared on final strict broker snapshot"
+                        log.warning(
+                            "flatten_final_position_reappeared: strategy_id=%d account=%s instrument=%s",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                        )
+                        raise RuntimeError(verify_error)
+                    strategy._session_close_verified_exit_price = verified_exit_price
+                    strategy._close_intent_verified_claimed_at = getattr(
+                        strategy, "_close_intent_claimed_at", None,
+                    )
+                    if not strategy.current_position:
+                        self._clear_close_intent_if_no_open_ledger(strategy)
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,
@@ -11171,8 +13300,10 @@ class StrategyExecutor:
             except Exception as e:
                 # If we can't verify, treat as failure rather than silently
                 # assuming success (the V4.1.16 lesson — never trust the
-                # webhook ack alone).
-                verify_error = str(e)
+                # webhook ack alone). REST exception text can contain server
+                # response bodies; log only the type so credentials or other
+                # response data cannot leak into application or retry logs.
+                verify_error = type(e).__name__
                 log.warning(
                     "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
                     strategy.id, attempt + 1, verify_error,
@@ -11188,7 +13319,140 @@ class StrategyExecutor:
                 verify_error=verify_error,
                 still_open_after=still_open,
             )
+            return False
         return False
+
+    def _flatten_booking_price(self, strategy: LiveStrategy, fallback: float) -> tuple[float, Optional[float]]:
+        """Return the verified native CT fill price for a successful flatten.
+
+        Every CT caller books only after `_flatten_with_verify` has proved the
+        exact native exit. Never replace that price with a later market bar.
+        Tradovate retains its existing bar-based fallback.
+        """
+        if self.broker != "crosstrade":
+            return fallback, None
+        verified = getattr(strategy, "_session_close_verified_exit_price", None)
+        if verified is None:
+            raise RuntimeError(
+                f"CrossTrade flatten succeeded without verified exit price: strategy_id={strategy.id}"
+            )
+        return float(verified), float(verified)
+
+    async def _session_close_has_native_exit_evidence(
+        self, strategy: LiveStrategy, base_symbol: str, attempt_started: datetime,
+    ) -> Optional[float]:
+        """Return a verified native exit VWAP after send, or None.
+
+        CrossTrade's execution endpoint reports NinjaTrader executions. A webhook
+        ACK or an empty position snapshot cannot substitute for an execution.
+        Requiring one native order id whose closing-side executions sum to the
+        strategy's pre-close net size avoids combining unrelated partial orders.
+        """
+        position_qty = int(getattr(strategy, "current_position", 0) or 0)
+        if position_qty == 0:
+            return None
+        expected_side = "Short" if position_qty > 0 else "Long"
+        expected_qty = abs(position_qty)
+        account = strategy.broker_account_name.strip().casefold()
+        # NT timestamps and executor timestamps can differ slightly. The small
+        # two-second lower-bound allowance handles clock skew; a finite upper
+        # bound rejects future-dated execution rows and keeps candidates tied to
+        # this one close attempt.
+        earliest_epoch = attempt_started.timestamp() - 2.0
+        latest_epoch = attempt_started.timestamp() + 30.0
+        executions = await self.ct_trader.get_executions(
+            strategy.broker_account_name, raise_on_degraded=True,
+        )
+        by_order: dict[str, list[tuple[int, float]]] = {}
+        for execution in executions:
+            reported_account = execution.get("account")
+            if reported_account is not None and not str(reported_account).strip():
+                return None
+            if reported_account is not None and str(reported_account).strip().casefold() != account:
+                continue
+            if not instrument_matches(execution.get("instrument", "") or "", base_symbol):
+                continue
+            if execution.get("isExit") is not True:
+                continue
+            if str(execution.get("marketPosition", "")).strip().casefold() != expected_side.casefold():
+                continue
+            try:
+                execution_epoch = float(execution.get("epoch")) / 1000.0
+                quantity = int(execution.get("quantity"))
+            except (TypeError, ValueError):
+                continue
+            order_id = execution.get("orderId")
+            if (
+                not math.isfinite(execution_epoch)
+                or execution_epoch < earliest_epoch
+                or execution_epoch > latest_epoch
+                or quantity <= 0
+                or not order_id
+            ):
+                continue
+            try:
+                price = float(execution.get("price"))
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(price) or price <= 0:
+                return None
+            key = str(order_id)
+            by_order.setdefault(key, []).append((quantity, price))
+        if len(by_order) != 1:
+            return None
+        order_id, fills = next(iter(by_order.items()))
+        if sum(quantity for quantity, _price in fills) != expected_qty:
+            return None
+        # REST execution identity alone does not establish the order's native
+        # lifecycle. Require the same NT order to have a Filled event for the
+        # expected account, instrument root, closing action, quantity and this
+        # close attempt's time window. Missing bridge evidence defers ledger
+        # closure; it never substitutes a bar price.
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                native_events = db.execute(
+                    text("""
+                        SELECT order_id, order_action, quantity, nt_time, instrument
+                        FROM nt_order_events
+                        WHERE LOWER(BTRIM(account)) = :account
+                          AND order_id = :order_id
+                          AND LOWER(order_state) = 'filled'
+                          AND nt_time >= :start_t AND nt_time <= :end_t
+                    """),
+                    {
+                        "account": account,
+                        "order_id": order_id,
+                        "start_t": datetime.fromtimestamp(earliest_epoch, tz=timezone.utc),
+                        "end_t": datetime.fromtimestamp(latest_epoch, tz=timezone.utc),
+                    },
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 — no event evidence means no ledger close
+            log.warning(
+                "session_flatten_native_order_event_read_failed: strategy_id=%d order_id=%s error_type=%s",
+                strategy.id, order_id, type(exc).__name__,
+            )
+            return None
+        expected_action = "sell" if position_qty > 0 else "buytocover"
+        matching_events = [
+            event for event in native_events
+            if str(getattr(event, "order_id", "") or "").strip() == str(order_id).strip()
+            and str(getattr(event, "order_action", "") or "")
+                .replace("_", "").replace(" ", "").strip().casefold() == expected_action
+            and getattr(event, "quantity", None) is not None
+            and int(event.quantity) == expected_qty
+            and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
+            and (event_epoch := _fill_nt_epoch(event)) is not None
+            and earliest_epoch <= event_epoch <= latest_epoch
+        ]
+        if len(matching_events) != 1:
+            log.warning(
+                "session_flatten_native_order_event_unverified: strategy_id=%d order_id=%s matches=%d",
+                strategy.id, order_id, len(matching_events),
+            )
+            return None
+        return sum(quantity * price for quantity, price in fills) / expected_qty
 
     def _eval_profit_target_reached(
         self,
@@ -11786,8 +14050,10 @@ class StrategyExecutor:
                     strategy.id,
                     ct_instrument,
                 )
-                self._quarantine_orphan(strategy, ct_instrument)
-                await self._notify_flatten_failure(strategy, ct_instrument)
+                await self._report_failed_flatten(
+                    strategy, ct_instrument,
+                    suppress_recovery=self.broker == "crosstrade",
+                )
                 return
 
             # Broker flatness is the safety boundary. Persist it before local
@@ -11814,7 +14080,10 @@ class StrategyExecutor:
             try:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                if self._close_position(
+                    strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                ):
                     strategy._last_entry_bar_time = None
 
             except Exception as exc:  # noqa: BLE001 — broker is flat; keep gate closed
@@ -11912,15 +14181,33 @@ class StrategyExecutor:
         for s in self.strategies:
             if s.orphan_quarantined_at is None:
                 continue
-            if s.current_position == 0:
-                # Quarantine flag is stale (operator hand-flattened but
-                # forgot to run clear_orphan). The post-session sweep /
-                # operator workflow handles this — no need to spawn
-                # recovery for a position that's already flat.
-                log.info(
-                    "orphan_hydrate_skip_flat: strategy_id=%d quarantined_at=%s "
-                    "current_position=0 — stale quarantine flag",
+            if getattr(s, "orphan_recovery_suppressed", False):
+                log.critical(
+                    "orphan_hydrate_recovery_suppressed: strategy_id=%d quarantined_at=%s "
+                    "— ambiguous close requires broker/operator resolution; no cancel/close recovery",
                     s.id, s.orphan_quarantined_at,
+                )
+                reason = (
+                    "a prior CrossTrade close has an ambiguous outcome; verify broker position and working orders"
+                    if s.current_position != 0 else
+                    "the ledger is flat but a prior CrossTrade close remains quarantined; verify broker position and working orders before clearing it"
+                )
+                self._schedule_recovery_suppressed_page(
+                    s, getattr(s, "live_instrument_id", None) or s.instrument_id, reason,
+                )
+                continue
+            if s.current_position == 0:
+                # A zero ledger position can still hide an unknown prior
+                # close send or an unbooked broker orphan. Keep the durable
+                # quarantine for operator verification; do not auto-recover.
+                log.info(
+                    "orphan_hydrate_skip_zero_ledger: strategy_id=%d quarantined_at=%s "
+                    "current_position=0 — broker outcome requires manual verification",
+                    s.id, s.orphan_quarantined_at,
+                )
+                self._schedule_recovery_suppressed_page(
+                    s, getattr(s, "live_instrument_id", None) or s.instrument_id,
+                    "the ledger is flat but the CrossTrade orphan remains quarantined; verify broker position and working orders before clearing it",
                 )
                 continue
             existing = self._recovery_tasks.get(s.id)
@@ -11973,8 +14260,8 @@ class StrategyExecutor:
                 return False
         except Exception as error:
             log.critical(
-                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error=%s",
-                strategy.id, order_db_id, str(error), exc_info=True,
+                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error_type=%s",
+                strategy.id, order_db_id, type(error).__name__,
             )
             return False
 
@@ -11987,7 +14274,63 @@ class StrategyExecutor:
         )
         return True
 
-    def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
+    def _quarantine_failed_flatten(
+        self, strategy: LiveStrategy, ct_instrument: str, *,
+        suppress_recovery: bool = False,
+    ) -> bool:
+        """Quarantine a failed close, except when the send was refused pre-mutation.
+
+        Consume the refusal marker here so it cannot suppress a later,
+        independent orphan quarantine for this strategy.
+        """
+        if self.broker == "crosstrade" and getattr(
+            strategy, "_last_flatten_refused_before_send", False,
+        ):
+            strategy._last_flatten_refused_before_send = False
+            log.warning(
+                "orphan_quarantine_skipped_pre_send_refusal: strategy_id=%d instrument=%s",
+                strategy.id, ct_instrument,
+            )
+            return False
+        self._quarantine_orphan(
+            strategy, ct_instrument, suppress_recovery=suppress_recovery,
+        )
+        return True
+
+    async def _report_failed_flatten(
+        self, strategy: LiveStrategy, ct_instrument: str, *,
+        suppress_recovery: bool = False, force_safety_page: bool = False,
+    ) -> bool:
+        """Report a failed flatten accurately; return whether it was quarantined.
+
+        A positive no-send marker is consumed by `_quarantine_failed_flatten`.
+        That result chooses a deadline safety page without orphan messaging or
+        dedup; the strategy remains unquarantined and retryable.
+        """
+        quarantined = self._quarantine_failed_flatten(
+            strategy, ct_instrument, suppress_recovery=suppress_recovery,
+        )
+        if not quarantined:
+            log.critical(
+                "flatten_preflight_blocked_no_send: strategy_id=%d account=%s instrument=%s; operator verification required",
+                strategy.id, strategy.broker_account_name, ct_instrument,
+            )
+            await self._notify_flatten_deadline_missed(
+                strategy, ct_instrument,
+                "closeposition was not sent by this attempt; broker and ledger state require "
+                "independent verification; retry only after checking the cause and safe window",
+                alert_class="pre_send_refusal",
+            )
+            return False
+        await self._notify_flatten_failure(
+            strategy, ct_instrument, force_safety_page=force_safety_page,
+        )
+        return True
+
+    def _quarantine_orphan(
+        self, strategy: LiveStrategy, ct_instrument: str, *,
+        suppress_recovery: bool = False,
+    ) -> None:
         """V4.1.16: Mark a strategy orphaned after a failed flatten.
 
         Idempotent. Sets orphan_quarantined_at in DB + on the in-memory object.
@@ -12004,37 +14347,76 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
+        if suppress_recovery:
+            # A session closeposition may already have cancelled the seat's
+            # OCO while its market close was rejected or its fill proof failed.
+            # Do not follow that ambiguous state with cancelallorders or a
+            # counter-market order. Keep the seat quarantined and page-only.
+            strategy._session_close_recovery_suppressed = True
+            strategy.orphan_recovery_suppressed = True
+        recovery_suppressed = bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
         first_quarantine = strategy.orphan_quarantined_at is None
         if first_quarantine:
             now = datetime.utcnow()
             strategy.orphan_quarantined_at = now
             try:
                 with get_db() as db:
-                    db.execute(
+                    result = db.execute(
                         text("""
                             UPDATE live_strategies
-                            SET orphan_quarantined_at = :ts
-                            WHERE id = :id AND orphan_quarantined_at IS NULL
+                            SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                                orphan_recovery_suppressed =
+                                    orphan_recovery_suppressed OR :recovery_suppressed
+                            WHERE id = :id
                         """),
-                        {"id": strategy.id, "ts": now},
+                        {"id": strategy.id, "ts": now,
+                         "recovery_suppressed": recovery_suppressed},
+                    )
+                if getattr(result, "rowcount", 0) != 1:
+                    log.critical(
+                        "orphan_quarantine_persist_not_confirmed: strategy_id=%d suppressed=%s",
+                        strategy.id, recovery_suppressed,
                     )
             except Exception as e:
-                log.error(
-                    "orphan_quarantine_persist_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                log.critical(
+                    "orphan_quarantine_persist_failed: strategy_id=%d suppressed=%s error_type=%s",
+                    strategy.id, recovery_suppressed, type(e).__name__,
                 )
+        elif suppress_recovery:
+            # An earlier non-suppressed quarantine may predate an ambiguous
+            # close. Upgrade the durable gate even when quarantine already exists.
+            try:
+                with get_db() as db:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_recovery_suppressed = TRUE
+                            WHERE id = :id AND orphan_quarantined_at IS NOT NULL
+                        """),
+                        {"id": strategy.id},
+                    )
+                if getattr(result, "rowcount", 0) != 1:
+                    log.critical(
+                        "orphan_recovery_suppression_persist_not_confirmed: strategy_id=%d",
+                        strategy.id,
+                    )
+            except Exception as e:
+                log.critical(
+                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
+                )
+        if first_quarantine:
             log.error(
                 "orphan_quarantined: strategy_id=%d instrument=%s position=%d — manual clear required",
                 strategy.id, ct_instrument, strategy.current_position,
             )
-
-            # V4.1.37 (issue #221): spawn second-path recovery loop in the
-            # background. Only on first-transition so re-quarantine calls
-            # (which happen on every post-session sweep retry that fails)
-            # don't accumulate parallel recovery tasks.
-            if self.broker == "crosstrade":
+            # Only start recovery when the quarantine has no ambiguous close.
+            if self.broker == "crosstrade" and not recovery_suppressed:
                 self._spawn_orphan_recovery(strategy, ct_instrument)
-        elif self.broker == "crosstrade":
+        elif self.broker == "crosstrade" and not recovery_suppressed:
             # V4.1.37 hardening (PR #228 review, CRITICAL #1): re-entry from
             # restart. DB says quarantined but the in-memory _recovery_tasks
             # dict was wiped when the process restarted. Without this branch
@@ -12048,6 +14430,15 @@ class StrategyExecutor:
             # safe even when a recovery is already running on the same id.
             if strategy.current_position != 0:
                 self._spawn_orphan_recovery(strategy, ct_instrument)
+        if self.broker == "crosstrade" and recovery_suppressed:
+            reason = (
+                "a prior CrossTrade close has an ambiguous outcome; verify broker position and working orders"
+                if strategy.current_position != 0 else
+                "the ledger is flat but a prior CrossTrade close remains quarantined; verify broker position and working orders before clearing it"
+            )
+            self._schedule_recovery_suppressed_page(
+                strategy, ct_instrument, reason,
+            )
 
     def _spawn_orphan_recovery(
         self, strategy: LiveStrategy, ct_instrument: str,
@@ -12091,6 +14482,81 @@ class StrategyExecutor:
         """
         from src.config import get_settings
         settings = get_settings()
+        if self.broker == "crosstrade":
+            # CrossTrade's available second path is account-wide cancelallorders
+            # followed by a counter-market entry. That can remove protective
+            # orders before any exit fill, and its broker-flat verification does
+            # not provide the exact native close fill needed for ledger P&L.
+            # Keep every CrossTrade orphan page-only until attended reconciliation.
+            from sqlalchemy import text
+
+            strategy.orphan_recovery_suppressed = True
+            durable = False
+            persistence_error = None
+            try:
+                with get_db_bounded(
+                    statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                    lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+                ) as db:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_recovery_suppressed = TRUE,
+                                updated_at = NOW()
+                            WHERE id = :id
+                              AND orphan_quarantined_at IS NOT NULL
+                              AND COALESCE(orphan_recovery_suppressed, FALSE) = FALSE
+                              AND current_position = :expected_position
+                        """),
+                        {
+                            "id": strategy.id,
+                            "expected_position": int(strategy.current_position),
+                        },
+                    )
+                durable = getattr(result, "rowcount", 0) == 1
+                if not durable:
+                    # Idempotent restart: an existing suppression latch counts
+                    # as durable only when its quarantine and quantity still match.
+                    with get_db_bounded(
+                        statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                        lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+                    ) as db:
+                        row = db.execute(
+                            text("""
+                                SELECT orphan_quarantined_at, current_position,
+                                       COALESCE(orphan_recovery_suppressed, FALSE)
+                                           AS orphan_recovery_suppressed
+                                FROM live_strategies WHERE id = :id
+                            """),
+                            {"id": strategy.id},
+                        ).fetchone()
+                    durable = bool(
+                        row is not None
+                        and row.orphan_quarantined_at is not None
+                        and int(row.current_position or 0) == int(strategy.current_position)
+                        and bool(row.orphan_recovery_suppressed)
+                    )
+            except Exception as exc:
+                persistence_error = type(exc).__name__
+                log.critical(
+                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error_type=%s",
+                    strategy.id, persistence_error,
+                )
+            reason = (
+                "CrossTrade orphan recovery is page-only: the available recovery "
+                "path can cancel protective orders before a fill and cannot prove "
+                "an exact native exit price. "
+                + (
+                    "Durable suppression is recorded."
+                    if durable else
+                    "Durable suppression could not be confirmed; no broker mutation was sent."
+                )
+            )
+            self._schedule_recovery_suppressed_page(
+                strategy, ct_instrument, reason, require_delivery=not durable,
+            )
+            return
+
         window_minutes = int(settings.ralph_flatten_recovery_minutes or 0)
         if window_minutes <= 0:
             log.info(
@@ -12117,18 +14583,18 @@ class StrategyExecutor:
         # block below only covers the recover-here path.
         cancel_skipped = False
 
-        async def _wait_for_market_open() -> None:
+        async def _wait_for_safe_exit_window() -> None:
             parked = False
-            while not self._is_cme_market_open(instrument=ct_instrument):
+            while not self._is_cme_exit_send_safe(instrument=ct_instrument):
                 if not parked:
                     parked = True
                     log.info(
-                        "orphan_recovery_parked_market_closed: strategy_id=%d instrument=%s",
+                        "orphan_recovery_parked_exit_window_unsafe: strategy_id=%d instrument=%s",
                         strategy.id, ct_instrument,
                     )
-                # Keep this task alive through the closure so GLOBEX/None-session
-                # seats resume at reopen; the post-session sweep only owns
-                # windowed sessions.
+                # No global cancel or counter-order near/after a segment halt:
+                # closeposition can strip OCO legs, and cancelallorders is fleet-wide.
+                # Keep the task alive until the product has a safe exit window.
                 await asyncio.sleep(60)
 
         async def _clear_leftover_before_flat_exit() -> None:
@@ -12141,20 +14607,32 @@ class StrategyExecutor:
                 await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
             except Exception as e:  # noqa: BLE001
                 log.error(
-                    "recovered_seat_leftover_leg_net_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "recovered_seat_leftover_leg_net_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
 
         from sqlalchemy import text
 
-        await _wait_for_market_open()
+        if getattr(strategy, "orphan_recovery_suppressed", False):
+            log.critical(
+                "orphan_recovery_suppressed_durable: strategy_id=%d instrument=%s — manual broker verification required",
+                strategy.id, ct_instrument,
+            )
+            return
+        await _wait_for_safe_exit_window()
         for delay in delays:
             await asyncio.sleep(delay)
 
-            # The market may close while waiting for a later backoff slot.
-            # Park without a broker call or terminal alert, then resume this
-            # same task when CME reopens.
-            await _wait_for_market_open()
+            if getattr(strategy, "orphan_recovery_suppressed", False):
+                log.critical(
+                    "orphan_recovery_suppressed_durable: strategy_id=%d instrument=%s — no cancel/close mutation",
+                    strategy.id, ct_instrument,
+                )
+                return
+
+            # The market may enter its pre-halt send buffer while waiting.
+            # Park without any cancel/order call, then resume after a safe reopen.
+            await _wait_for_safe_exit_window()
 
             # Early-exit conditions: quarantine cleared from under us, or
             # position became flat via some other path (e.g., NT auto-flat
@@ -12175,21 +14653,38 @@ class StrategyExecutor:
                 with get_db() as db:
                     row = db.execute(
                         text(
-                            "SELECT orphan_quarantined_at, current_position "
+                            "SELECT orphan_quarantined_at, current_position, "
+                            "COALESCE(orphan_recovery_suppressed, FALSE) "
+                            "AS orphan_recovery_suppressed "
                             "FROM live_strategies WHERE id = :id"
                         ),
                         {"id": strategy.id},
                     ).fetchone()
             except Exception as e:
-                # If we cannot reach the DB to re-check, fall back to
-                # in-memory state (best-effort) rather than spinning. A
-                # transient DB outage shouldn't kill recovery on its own.
-                log.warning(
-                    "orphan_recovery_db_recheck_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                # This task can place a counter-market order. Without the
+                # durable suppression/quarantine state, it must not infer
+                # permission from an older in-memory snapshot.
+                log.critical(
+                    "orphan_recovery_db_recheck_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
-                row = None
+                return
 
+            if row is None:
+                log.critical(
+                    "orphan_recovery_db_recheck_missing: strategy_id=%d — "
+                    "no cancel/close mutation",
+                    strategy.id,
+                )
+                return
+            if bool(getattr(row, "orphan_recovery_suppressed", False)):
+                strategy.orphan_recovery_suppressed = True
+                log.critical(
+                    "orphan_recovery_suppressed_db: strategy_id=%d instrument=%s — "
+                    "no cancel/close mutation",
+                    strategy.id, ct_instrument,
+                )
+                return
             if row is not None:
                 db_quarantined = row.orphan_quarantined_at
                 db_position = row.current_position or 0
@@ -12233,37 +14728,67 @@ class StrategyExecutor:
             # open a fresh OPPOSITE position. Abort instead of trading.
             base_symbol = ct_instrument.replace(".v.0", "")
             try:
-                # #841: fail-CLOSED — a degraded /positions read must NOT be treated
-                # as 'broker flat' (it would abandon a real orphan on a false-flat,
-                # contradicting the V4.1.16 lesson the except-branch below cites).
-                # raise_on_degraded=True → a degraded read RAISES → the except falls
-                # through to the recovery attempt instead of aborting. Mirrors the
-                # strict mode threaded into the #841 sibling-count broker reads.
+                # Counter-market recovery is a fresh entry if the broker is
+                # already flat or has a different quantity. Require one strict,
+                # exact-account/root net snapshot matching the durable strategy
+                # quantity before *any* global cancel or counter-order.
                 broker_positions = await self.ct_trader.get_positions(
                     strategy.broker_account_name, raise_on_degraded=True,
                 )
-                broker_open = False
+                broker_net = 0
                 for p in broker_positions:
-                    instr_token = (p.instrument or "").replace(" ", "").split(" ")[0]
-                    if instr_token.startswith(base_symbol) and getattr(p, "net_pos", 0) != 0:
-                        broker_open = True
-                        break
-                if not broker_open:
+                    if not instrument_matches(p.instrument or "", base_symbol):
+                        continue
+                    position_account = getattr(p, "account_name", None)
+                    if (
+                        not position_account
+                        or str(position_account).strip().casefold()
+                        != strategy.broker_account_name.strip().casefold()
+                    ):
+                        raise RuntimeError("position snapshot has missing or mismatched account")
+                    broker_net += int(getattr(p, "net_pos", 0) or 0)
+                if broker_net != int(strategy.current_position):
                     log.info(
-                        "orphan_recovery_aborted_broker_flat: strategy_id=%d "
-                        "account=%s instrument=%s — broker shows no open position",
+                        "orphan_recovery_aborted_position_mismatch: strategy_id=%d "
+                        "account=%s instrument=%s ledger_qty=%d broker_qty=%d",
                         strategy.id, strategy.broker_account_name, ct_instrument,
+                        strategy.current_position, broker_net,
                     )
-                    await _clear_leftover_before_flat_exit()
-                    return
+                    last_detail = {
+                        "precheck_error": "strict broker net did not match ledger quantity",
+                        "ledger_qty": int(strategy.current_position),
+                        "broker_qty": broker_net,
+                    }
+                    if broker_net == 0:
+                        # Never counter-trade a broker-flat seat. If a prior
+                        # recovery iteration skipped its global cancel, run its
+                        # existing sibling-aware leftover-order net, which pages
+                        # instead of cancelling when another seat is exposed.
+                        await _clear_leftover_before_flat_exit()
+                        return
+                    continue
             except Exception as e:
-                # If we cannot query the broker, fall through to the
-                # primary path — failing to verify must not be silently
-                # treated as flat (V4.1.16 lesson). Logged for forensics.
+                # A degraded or unscoped read is not permission to cancel
+                # protective orders or place a market order.
                 log.warning(
-                    "orphan_recovery_broker_precheck_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "orphan_recovery_broker_precheck_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
+                last_detail = {"precheck_error": type(e).__name__}
+                continue
+
+            # Recheck the halt buffer after the REST read and immediately before
+            # the first mutation. If the product entered its unsafe window,
+            # defer without canceling any working OCO/order.
+            if not self._is_cme_exit_send_safe(instrument=ct_instrument):
+                last_detail = {"precheck_error": "exit send window became unsafe"}
+                continue
+            if getattr(strategy, "orphan_recovery_suppressed", False):
+                log.critical(
+                    "orphan_recovery_suppressed_before_send: strategy_id=%d instrument=%s",
+                    strategy.id, ct_instrument,
+                )
+                return
 
             recovery_attempts += 1
 
@@ -12288,6 +14813,9 @@ class StrategyExecutor:
             # and SHORT as -N; counter is Sell for long, Buy for short.
             counter_action = "Sell" if strategy.current_position > 0 else "Buy"
             counter_qty = abs(strategy.current_position)
+            if not self._is_cme_exit_send_safe(instrument=ct_instrument):
+                last_detail = {"precheck_error": "exit send window became unsafe before recovery mutation"}
+                continue
             try:
                 ok, detail = await attempt_second_path_flatten(
                     ct_trader=self.ct_trader,
@@ -12299,10 +14827,10 @@ class StrategyExecutor:
                 )
             except Exception as e:
                 log.error(
-                    "orphan_recovery_exception: strategy_id=%d attempt=%d error=%s",
-                    strategy.id, recovery_attempts, str(e),
+                    "orphan_recovery_exception: strategy_id=%d attempt=%d error_type=%s",
+                    strategy.id, recovery_attempts, type(e).__name__,
                 )
-                detail = {"unexpected_error": str(e)}
+                detail = {"unexpected_error": type(e).__name__}
                 ok = False
 
             # #841 HIGH-1: once any attempt SKIPS the global cancel, the seat's own
@@ -12322,8 +14850,8 @@ class StrategyExecutor:
                     await self._reverify_fleet_brackets_after_global_cancel(strategy.id)
                 except Exception as e:  # noqa: BLE001
                     log.error(
-                        "fleet_bracket_reverify_failed: strategy_id=%d error=%s",
-                        strategy.id, str(e),
+                        "fleet_bracket_reverify_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(e).__name__,
                     )
 
             last_detail = detail
@@ -12344,8 +14872,8 @@ class StrategyExecutor:
                     strategy._last_entry_bar_time = None
             except Exception as e:
                 log.warning(
-                    "orphan_recovery_close_position_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "orphan_recovery_close_position_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
             if not close_durable:
                 log.error(
@@ -12374,8 +14902,8 @@ class StrategyExecutor:
                     await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
                 except Exception as e:  # noqa: BLE001
                     log.error(
-                        "recovered_seat_leftover_leg_net_failed: strategy_id=%d error=%s",
-                        strategy.id, str(e),
+                        "recovered_seat_leftover_leg_net_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(e).__name__,
                     )
             # V4.1.40 (issue #239): Suppress orphan-recovery success alert on
             # forward-testing rows. The log line above is the audit trail.
@@ -12476,9 +15004,9 @@ class StrategyExecutor:
             return int(row.n) if row is not None else 0
         except Exception as e:  # noqa: BLE001
             log.warning(
-                "count_open_sibling_positions_failed: exclude=%d error=%s — "
+                "count_open_sibling_positions_failed: exclude=%d error_type=%s — "
                 "assuming siblings exposed (skip global cancel) (#831)",
-                exclude_strategy_id, str(e),
+                exclude_strategy_id, type(e).__name__,
             )
             return 1
 
@@ -12520,9 +15048,9 @@ class StrategyExecutor:
             positions = await self.ct_trader.get_positions(None, raise_on_degraded=True)
         except Exception as e:  # noqa: BLE001
             log.warning(
-                "count_open_sibling_positions_broker_failed: exclude_account=%s error=%s — "
+                "count_open_sibling_positions_broker_failed: exclude_account=%s error_type=%s — "
                 "assuming siblings exposed (skip global cancel) (#841)",
-                exclude_account_name, str(e),
+                exclude_account_name, type(e).__name__,
             )
             return 1
         exclude_root = instrument_root(exclude_instrument)
@@ -12571,8 +15099,8 @@ class StrategyExecutor:
             open_ids = {r.live_strategy_id for r in rows}
         except Exception as e:  # noqa: BLE001
             log.error(
-                "fleet_bracket_reverify_query_failed: exclude=%d error=%s",
-                exclude_strategy_id, str(e),
+                "fleet_bracket_reverify_query_failed: exclude=%d error_type=%s",
+                exclude_strategy_id, type(e).__name__,
             )
             return
 
@@ -12593,9 +15121,9 @@ class StrategyExecutor:
             broker_open = [p for p in positions if getattr(p, "net_pos", 0) != 0]
         except Exception as e:  # noqa: BLE001
             log.warning(
-                "fleet_bracket_reverify_broker_query_failed: exclude=%d error=%s — "
+                "fleet_bracket_reverify_broker_query_failed: exclude=%d error_type=%s — "
                 "re-verifying DB-booked siblings only (#841)",
-                exclude_strategy_id, str(e),
+                exclude_strategy_id, type(e).__name__,
             )
 
         def _broker_has_open(seat) -> bool:
@@ -12751,8 +15279,8 @@ class StrategyExecutor:
             # No running loop (sync unit-test context). The ERROR log above is the
             # durable record; the telegram is best-effort.
             log.warning(
-                "leftover_legs_page_schedule_failed: strategy_id=%d error=%s",
-                strategy.id, str(e),
+                "leftover_legs_page_schedule_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(e).__name__,
             )
 
     def _orphan_retry_due(self, strategy_id: int) -> bool:
@@ -12792,22 +15320,49 @@ class StrategyExecutor:
         """
         from sqlalchemy import text
 
+        if (
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            log.critical(
+                "orphan_clear_deferred_ambiguous_close_requires_operator: strategy_id=%d",
+                strategy.id,
+            )
+            return
+
+        try:
+            with get_db() as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE
+                        WHERE id = :id
+                          AND orphan_recovery_suppressed = FALSE
+                    """),
+                    {"id": strategy.id},
+                )
+            if getattr(result, "rowcount", None) != 1:
+                log.critical(
+                    "orphan_clear_not_confirmed: strategy_id=%d; runtime latch retained",
+                    strategy.id,
+                )
+                return
+        except Exception as e:
+            log.error(
+                "orphan_clear_persist_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(e).__name__,
+            )
+            return
         strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
         if hasattr(self, "_orphan_retry_state"):
             self._orphan_retry_state.pop(strategy.id, None)
         if hasattr(self, "_recovery_tasks"):
             self._recovery_tasks.pop(strategy.id, None)
-        try:
-            with get_db() as db:
-                db.execute(
-                    text("UPDATE live_strategies SET orphan_quarantined_at = NULL WHERE id = :id"),
-                    {"id": strategy.id},
-                )
-        except Exception as e:
-            log.error(
-                "orphan_clear_persist_failed: strategy_id=%d error=%s",
-                strategy.id, str(e),
-            )
+
         # PR #230 review CRITICAL #3: do the ack DELETE SYNCHRONOUSLY here,
         # not via asyncio.ensure_future. The fire-and-forget version had a
         # real race: if _clear_orphan_state was called during shutdown, the
@@ -12830,8 +15385,8 @@ class StrategyExecutor:
                 )
         except Exception as e:
             log.warning(
-                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error=%s",
-                strategy.id, str(e),
+                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(e).__name__,
             )
 
     @staticmethod
@@ -12984,6 +15539,150 @@ class StrategyExecutor:
                 quantity=quantity,
                 symbol=strategy.contract_symbol,
             )
+
+    def _reset_daily_state(self, today: date) -> None:
+        """Reset daily counters while retaining ledger closes already booked today."""
+        from sqlalchemy import text
+
+        day_start_utc, next_day_start_utc = _et_day_utc_bounds(today)
+        refreshed_runtime_state = {}
+        with get_db() as db:
+            rows = db.execute(
+                text("""
+                    SELECT live_strategy_id, COALESCE(SUM(realized_pnl), 0) AS daily_pnl,
+                           COUNT(*) AS closed_count
+                    FROM live_positions
+                    WHERE closed_at IS NOT NULL
+                      AND closed_at >= :day_start_utc
+                      AND closed_at < :next_day_start_utc
+                    GROUP BY live_strategy_id
+                """),
+                {"day_start_utc": day_start_utc, "next_day_start_utc": next_day_start_utc},
+            ).fetchall()
+            pnl_by_strategy = {int(row.live_strategy_id): float(row.daily_pnl) for row in rows}
+            closed_by_strategy = {int(row.live_strategy_id): int(row.closed_count) for row in rows}
+            # The deadline monitor can close a position independently of the
+            # main loop. Persist only the daily fields, and roll back the whole
+            # reset if any strategy changed since it was loaded. In particular,
+            # never write an old in-memory current_position or total_pnl here.
+            for strategy in self.strategies:
+                new_daily_pnl = pnl_by_strategy.get(strategy.id, 0.0)
+                new_trade_date = (
+                    today if closed_by_strategy.get(strategy.id, 0)
+                    else strategy.last_trade_date
+                )
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET daily_pnl = :daily_pnl,
+                            last_trade_date = :last_trade_date,
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND current_position = :old_position
+                          AND total_pnl = :old_total_pnl
+                          AND daily_pnl = :old_daily_pnl
+                          AND last_trade_date IS NOT DISTINCT FROM :old_trade_date
+                    """),
+                    {
+                        "id": strategy.id,
+                        "daily_pnl": new_daily_pnl,
+                        "last_trade_date": new_trade_date,
+                        "old_position": strategy.current_position,
+                        "old_total_pnl": strategy.total_pnl,
+                        "old_daily_pnl": strategy.daily_pnl,
+                        "old_trade_date": strategy.last_trade_date,
+                    },
+                )
+                if getattr(result, "rowcount", 0) != 1:
+                    # A separate close/clear path may have committed between
+                    # load and reset. Re-read the authoritative mutable state,
+                    # refresh realized P&L, then retry this daily-only write
+                    # once under a fresh CAS. In-memory state is staged until
+                    # the transaction exits successfully below.
+                    refreshed_pnl = db.execute(
+                        text("""
+                            SELECT COALESCE(SUM(realized_pnl), 0) AS daily_pnl,
+                                   COUNT(*) AS closed_count
+                            FROM live_positions
+                            WHERE live_strategy_id = :id
+                              AND closed_at IS NOT NULL
+                              AND closed_at >= :day_start_utc
+                              AND closed_at < :next_day_start_utc
+                        """),
+                        {
+                            "id": strategy.id,
+                            "day_start_utc": day_start_utc,
+                            "next_day_start_utc": next_day_start_utc,
+                        },
+                    ).fetchone()
+                    new_daily_pnl = float(refreshed_pnl.daily_pnl or 0.0)
+                    refreshed_closed_count = int(refreshed_pnl.closed_count or 0)
+                    pnl_by_strategy[strategy.id] = new_daily_pnl
+                    closed_by_strategy[strategy.id] = refreshed_closed_count
+                    current = db.execute(
+                        text("""
+                            SELECT current_position, total_pnl, daily_pnl, last_trade_date
+                            FROM live_strategies WHERE id = :id
+                        """),
+                        {"id": strategy.id},
+                    ).fetchone()
+                    if current is None:
+                        raise RuntimeError(
+                            f"daily reset strategy disappeared: strategy_id={strategy.id}"
+                        )
+                    refreshed_position = int(current.current_position or 0)
+                    refreshed_total = float(current.total_pnl or 0.0)
+                    refreshed_daily = float(current.daily_pnl or 0.0)
+                    refreshed_trade_date = current.last_trade_date
+                    new_trade_date = (
+                        today if closed_by_strategy.get(strategy.id, 0)
+                        else refreshed_trade_date
+                    )
+                    retry = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET daily_pnl = :daily_pnl,
+                                last_trade_date = :last_trade_date,
+                                updated_at = NOW()
+                            WHERE id = :id
+                              AND current_position = :old_position
+                              AND total_pnl = :old_total_pnl
+                              AND daily_pnl = :old_daily_pnl
+                              AND last_trade_date IS NOT DISTINCT FROM :old_trade_date
+                        """),
+                        {
+                            "id": strategy.id,
+                            "daily_pnl": new_daily_pnl,
+                            "last_trade_date": new_trade_date,
+                            "old_position": refreshed_position,
+                            "old_total_pnl": refreshed_total,
+                            "old_daily_pnl": refreshed_daily,
+                            "old_trade_date": refreshed_trade_date,
+                        },
+                    )
+                    if getattr(retry, "rowcount", 0) != 1:
+                        raise RuntimeError(
+                            f"daily reset strategy state changed repeatedly: strategy_id={strategy.id}"
+                        )
+                    refreshed_runtime_state[strategy.id] = (
+                        refreshed_position, refreshed_total, refreshed_trade_date,
+                    )
+
+        # Publish any conflict-reload only after the DB context has committed.
+        for strategy in self.strategies:
+            refreshed = refreshed_runtime_state.get(strategy.id)
+            if refreshed is not None:
+                strategy.current_position, strategy.total_pnl, refreshed_trade_date = refreshed
+                if not closed_by_strategy.get(strategy.id, 0):
+                    strategy.last_trade_date = refreshed_trade_date
+        self.risk.reset_daily()
+        for strategy in self.strategies:
+            strategy.daily_pnl = pnl_by_strategy.get(strategy.id, 0.0)
+            strategy.entries_today = 0
+            strategy._last_entry_bar_time = None
+            strategy._last_evaluated_bar_time = None
+            if closed_by_strategy.get(strategy.id, 0):
+                strategy.last_trade_date = today
 
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
         """Persist strategy runtime state to database."""
@@ -15520,8 +18219,7 @@ class StrategyExecutor:
                         strategy.broker_account_name, raise_on_degraded=True,
                     )
                     post_session_ct_pos = any(
-                        p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                        or base_symbol.startswith(p.instrument.replace(" ", "").split(" ")[0])
+                        instrument_matches(p.instrument, base_symbol)
                         for p in ct_check
                     )
                 except Exception as e:
@@ -15564,8 +18262,40 @@ class StrategyExecutor:
                                 strategy, ct_instrument, "post_session",
                             )
                         except Exception as _e:  # noqa: BLE001 — paging must never break the tick
-                            log.warning("post_session_flatten_cross_close_page_failed: %s", str(_e))
+                            log.warning(
+                                "post_session_flatten_cross_close_page_failed: error_type=%s",
+                                type(_e).__name__,
+                            )
                         # Do NOT resolve — leave pending for operator/next tick.
+                        continue
+
+                    # One closeposition may still be executing even when the
+                    # webhook ACK is missing or CrossTrade's position snapshot
+                    # is lagging. The first failed/ambiguous attempt latches this
+                    # pending order: subsequent ticks may observe flat and resolve
+                    # it, but must not emit another account-wide mutation while
+                    # the broker still reports the position open.
+                    prior_failures = self._post_session_flatten_failures.get(strategy.id, 0)
+                    if (
+                        prior_failures
+                        or strategy.orphan_quarantined_at is not None
+                        or getattr(strategy, "orphan_recovery_suppressed", False)
+                    ):
+                        fails = prior_failures + 1
+                        self._post_session_flatten_failures[strategy.id] = fails
+                        log.critical(
+                            "post_session_flatten_retry_suppressed_unresolved_quarantine: "
+                            "strategy_id=%d instrument=%s consecutive_checks=%d — "
+                            "position remains pending; no duplicate closeposition sent",
+                            strategy.id, instrument, fails,
+                        )
+                        if fails >= _POST_SESSION_FLATTEN_ALERT_AFTER:
+                            try:
+                                await self._notify_post_session_flatten_stuck(
+                                    strategy, ct_instrument, fails,
+                                )
+                            except Exception as _e:  # noqa: BLE001 — paging must not break the tick
+                                log.warning("post_session_flatten_stuck_page_failed: error_type=%s", type(_e).__name__)
                         continue
 
                     log.warning(
@@ -15574,22 +18304,39 @@ class StrategyExecutor:
                     )
                     flat_ok = False
                     try:
-                        flat_ok = await self.ct_trader.flatten_position(strategy.broker_account_name, ct_instrument)
+                        flat_ok = await self._flatten_with_verify(strategy, ct_instrument)
                     except Exception as e:
                         log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
                         flat_ok = False
                     if not flat_ok:
+                        if getattr(strategy, "_last_flatten_refused_before_send", False):
+                            # Unsafe send window is a deliberate no-op, not an
+                            # unknown broker outcome. Leave pending work retryable.
+                            strategy._last_flatten_refused_before_send = False
+                            log.critical(
+                                "post_session_flatten_refused_before_send_retryable: strategy_id=%d instrument=%s",
+                                strategy.id, instrument,
+                            )
+                            await self._notify_flatten_deadline_missed(
+                                strategy, ct_instrument,
+                                "closeposition was vetoed before broker send by the exit safety window; "
+                                "the position remains pending and retryable",
+                            )
+                            continue
                         # #906 (P1): #846 made the flatten DECISION fail-closed; this
                         # is the EXECUTION half. flatten_position returns False (or
                         # raised) on a failed flatten — the position may still be
-                        # open outside RTH. Do NOT resolve/discard the pending order:
-                        # keep it pending so the next 5s tick retries, backstopped by
-                        # the 300s reconcile db_pos==0/nt_pos!=0 orphan-flatten branch.
+                        # open outside RTH. Persist a quarantine so a process
+                        # restart cannot turn an unknown prior send into another
+                        # account-wide close from orphan reconciliation.
+                        self._quarantine_failed_flatten(
+                            strategy, ct_instrument, suppress_recovery=True,
+                        )
                         fails = self._post_session_flatten_failures.get(strategy.id, 0) + 1
                         self._post_session_flatten_failures[strategy.id] = fails
                         log.error(
                             "post_session_flatten_unconfirmed: strategy_id=%d instrument=%s "
-                            "consecutive_failures=%d — flatten returned False/failed; keeping order pending for retry",
+                            "consecutive_failures=%d — flatten returned False/failed; keeping order pending and quarantined",
                             strategy.id, instrument, fails,
                         )
                         # #906/PR#916 review: a persistent flatten failure (broker/
@@ -15602,7 +18349,7 @@ class StrategyExecutor:
                                     strategy, ct_instrument, fails,
                                 )
                             except Exception as _e:  # noqa: BLE001 — paging must never break the tick
-                                log.warning("post_session_flatten_stuck_page_failed: %s", str(_e))
+                                log.warning("post_session_flatten_stuck_page_failed: error_type=%s", type(_e).__name__)
                         continue
                     # Flatten confirmed — clear the consecutive-failure counter.
                     self._post_session_flatten_failures.pop(strategy.id, None)
@@ -15855,6 +18602,12 @@ class StrategyExecutor:
                     )
                     continue
 
+                defer_close, verified_exit_fill = await self._defer_flat_confirmation_when_market_closed(
+                    strategy, instrument, "check_fills_crosstrade",
+                )
+                if defer_close:
+                    continue
+
                 # Both reads confirmed flat — TP or SL hit.
                 # V4.1.2: Compute exit price from known bracket levels instead of
                 # using IBKR bar close (which can be 2-15 ticks off).
@@ -15874,15 +18627,25 @@ class StrategyExecutor:
                 # between the two reads, booking one price while logging another.
                 # Compute only the frame-consistent .v.0 fallback; _close_position
                 # prefers the real fill over it when one exists.
-                exit_price, source = self._compute_bracket_exit_price(
-                    strategy, ibkr_close,
-                )
+                if verified_exit_fill is not None:
+                    exit_price, source = verified_exit_fill, "native_exit_fill"
+                else:
+                    exit_price, source = self._compute_bracket_exit_price(
+                        strategy, ibkr_close,
+                    )
 
                 log.info(
                     "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d fallback_exit=%.4f fallback_source=%s ibkr_close=%.4f",
                     strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
-                if not self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET):
+                if verified_exit_fill is not None:
+                    close_ok = self._close_position(
+                        strategy, exit_price, _EXIT_KIND_BRACKET,
+                        verified_exit_fill_price=verified_exit_fill,
+                    )
+                else:
+                    close_ok = self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
+                if not close_ok:
                     log.error(
                         "ct_tp_sl_exit_close_not_durable: strategy_id=%d "
                         "exit_price=%.4f — preserving retryable state",
@@ -15894,6 +18657,7 @@ class StrategyExecutor:
 
     def _lookup_broker_exit_fill_price(
         self, account: str, base_symbol: str, position_qty: int, not_before=None,
+        max_lookback_seconds: Optional[int] = 180, expected_entry_price=None,
     ) -> float:
         """Return the broker's REAL exit fill price from nt_executions for a
         just-closed position, or 0.0 if none found. Mirrors the #409
@@ -15952,9 +18716,20 @@ class StrategyExecutor:
             )
             return 0.0
         exit_side = "Short" if position_qty > 0 else "Long"
+        is_closure_proof = max_lookback_seconds is None
+        row_limit = "" if is_closure_proof else "LIMIT 50"
         try:
             now = datetime.now(timezone.utc)
-            start_t = now - timedelta(seconds=180)
+            # Ordinary price preference is recent. Durable closure proof may
+            # arrive after a halt or a delayed bridge read, so search from the
+            # exact open row instead; unique native-order/event checks below
+            # reject unrelated same-side fills from that wider lifetime.
+            if is_closure_proof and not_before is None:
+                return 0.0
+            start_t = (
+                now - timedelta(seconds=max_lookback_seconds)
+                if not is_closure_proof else None
+            )
             # #473: never look before the position opened — excludes a prior
             # round-trip's exit fill on a fast-flipping seat. live_positions.opened_at
             # is a tz-NAIVE column (DateTime, read via raw SQL → naive); treat it as
@@ -15965,30 +18740,216 @@ class StrategyExecutor:
             if not_before is not None:
                 if getattr(not_before, "tzinfo", None) is None:
                     not_before = not_before.replace(tzinfo=timezone.utc)
-                if not_before > start_t:
+                if start_t is None or not_before > start_t:
                     start_t = not_before
             end_t = now + timedelta(seconds=30)
             with get_db() as db:
                 rows = db.execute(
-                    text("""
-                        SELECT price, quantity, nt_time
+                    text(f"""
+                        SELECT price, quantity, nt_time, classification, instrument, order_id
                         FROM nt_executions
-                        WHERE LOWER(account) = LOWER(:account)
+                        WHERE LOWER(BTRIM(account)) = LOWER(:account)
                           AND instrument LIKE :instr_like
                           AND side = :side
                           AND nt_time >= :start_t
                           AND nt_time <= :end_t
                         ORDER BY nt_time DESC
-                        LIMIT 50
+                          {row_limit}
                     """),
                     {
-                        "account": account,
+                        "account": account.strip().lower(),
                         "instr_like": base_symbol + "%",
                         "side": exit_side,
                         "start_t": start_t,
                         "end_t": end_t,
                     },
                 ).fetchall()
+            # Closure proof accepts only one unambiguous native-order
+            # cluster that composes the exact open quantity. `order_id` is the
+            # native NT order anchor; classification remains provenance and does
+            # not erase a genuine execution such as a pre-session test close.
+            if is_closure_proof:
+                rows = [
+                    row for row in rows
+                    if instrument_matches(getattr(row, "instrument", "") or "", base_symbol)
+                ]
+                start_epoch = start_t.timestamp()
+                end_epoch = end_t.timestamp()
+                rows = [
+                    row for row in rows
+                    if (epoch := _fill_nt_epoch(row)) is not None
+                    and start_epoch <= epoch <= end_epoch
+                ]
+                order_ids = {str(getattr(row, "order_id", "") or "").strip() for row in rows}
+                if not rows or "" in order_ids or len(order_ids) != 1:
+                    return 0.0
+                if any(_fill_nt_epoch(row) is None for row in rows):
+                    return 0.0
+                cluster = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
+                if len(cluster) != len(rows):
+                    return 0.0
+                # An execution's order_id alone is not enough to exclude an
+                # unrelated/reused native order. Require a persisted NT Filled
+                # lifecycle event for the same order, account, instrument,
+                # direction-specific closing action, exact quantity, and time.
+                # If the event bridge is late or the evidence is ambiguous,
+                # retain the durable position and retry on a later tick.
+                native_order_id = next(iter(order_ids))
+                close_actions = ("Sell",) if position_qty > 0 else ("BuyToCover",)
+                event_start = start_t - timedelta(seconds=60)
+                event_end = end_t + timedelta(seconds=60)
+                with get_db() as db:
+                    order_events = db.execute(
+                        text("""
+                            SELECT order_id, order_action, quantity, nt_time, instrument
+                            FROM nt_order_events
+                            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+                              AND order_id = :order_id
+                              AND LOWER(order_state) = 'filled'
+                              AND nt_time >= :start_t AND nt_time <= :end_t
+                        """),
+                        {
+                            "account": account.strip().lower(),
+                            "order_id": native_order_id,
+                            "start_t": event_start,
+                            "end_t": event_end,
+                        },
+                    ).fetchall()
+                matching_events = [
+                    event for event in order_events
+                    if str(getattr(event, "order_id", "") or "").strip() == native_order_id
+                    and str(getattr(event, "order_action", "") or "")
+                        .replace("_", "").replace(" ", "").strip().lower()
+                        in {action.replace("_", "").replace(" ", "").lower() for action in close_actions}
+                    and getattr(event, "quantity", None) is not None
+                    and int(event.quantity) == abs(int(position_qty))
+                    and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
+                    and (event_epoch := _fill_nt_epoch(event)) is not None
+                    and event_start.timestamp() <= event_epoch <= event_end.timestamp()
+                ]
+                if len(matching_events) != 1:
+                    return 0.0
+                # A strict positions snapshot can be stale/partial. A completed
+                # exit from earlier in this row's lifetime cannot prove the
+                # account is still flat if NT recorded later same-root activity,
+                # or an additional same-direction entry after this ledger row
+                # opened (which could leave residual net exposure). Treat either
+                # as ambiguous and keep the ledger position retryable.
+                exit_fill_epoch = max(_fill_nt_epoch(row) for row in cluster)
+                with get_db() as db:
+                    lifetime_activity = db.execute(
+                        text("""
+                            SELECT nt_time, instrument, side, price, quantity, order_id
+                            FROM nt_executions
+                            WHERE LOWER(BTRIM(account)) = LOWER(:account)
+                              AND instrument LIKE :instr_like
+                              AND nt_time >= :position_opened_at
+                              AND nt_time <= :end_t
+                            ORDER BY nt_time DESC
+                        """),
+                        {
+                            "account": account.strip().lower(),
+                            "instr_like": base_symbol + "%",
+                            # DB opened_at is stamped from the application path,
+                            # while NT's native execution carries millisecond
+                            # precision. Include a small clock/precision window
+                            # before that stamp, then prove the exact originating
+                            # native order independently below.
+                            "position_opened_at": start_t - timedelta(seconds=2),
+                            "end_t": end_t,
+                        },
+                    ).fetchall()
+                exact_lifetime_activity = [
+                    activity for activity in lifetime_activity
+                    if instrument_matches(
+                        getattr(activity, "instrument", "") or "", base_symbol
+                    )
+                    and _fill_nt_epoch(activity) is not None
+                ]
+                if any(
+                    _fill_nt_epoch(activity) > exit_fill_epoch
+                    for activity in exact_lifetime_activity
+                ):
+                    return 0.0
+                # The originating entry can differ from opened_at by a small
+                # timestamp precision/clock offset because the ledger row is
+                # stamped by the application path. Allow only one nearby row
+                # when its exact native order has a matching Filled lifecycle
+                # event, quantity, and price. Any other same-side execution is
+                # an ambiguous scale-in and defers closure.
+                entry_side = "Long" if position_qty > 0 else "Short"
+                same_side_lifetime_entries = [
+                    activity for activity in exact_lifetime_activity
+                    if getattr(activity, "side", None) == entry_side
+                    and _fill_nt_epoch(activity) <= exit_fill_epoch
+                ]
+                if same_side_lifetime_entries:
+                    originating_candidates = [
+                        activity for activity in same_side_lifetime_entries
+                        if abs(_fill_nt_epoch(activity) - start_t.timestamp()) <= 2.0
+                    ]
+                    # Any other same-side execution in the open-position lifetime
+                    # could be an untracked scale-in. Do not let a nearby candidate
+                    # excuse the remaining ambiguous activity.
+                    entry = originating_candidates[0] if (
+                        len(same_side_lifetime_entries) == 1
+                        and len(originating_candidates) == 1
+                    ) else None
+                    entry_order_id = str(getattr(entry, "order_id", "") or "").strip() if entry else ""
+                    matches_entry_values = bool(
+                        entry is not None
+                        and entry_order_id
+                        and _exit_fill_qty(entry) == abs(int(position_qty))
+                        and expected_entry_price is not None
+                        and getattr(entry, "price", None) is not None
+                        and math.isclose(
+                            float(entry.price), float(expected_entry_price),
+                            rel_tol=1e-10, abs_tol=1e-8,
+                        )
+                    )
+                    matches_originating_entry = False
+                    if matches_entry_values:
+                        entry_actions = ("Buy",) if position_qty > 0 else ("SellShort",)
+                        entry_event_start = start_t - timedelta(seconds=60)
+                        entry_event_end = start_t + timedelta(seconds=60)
+                        with get_db() as db:
+                            entry_events = db.execute(
+                                text("""
+                                    SELECT order_id, order_action, quantity, nt_time, instrument
+                                    FROM nt_order_events
+                                    WHERE LOWER(BTRIM(account)) = LOWER(:account)
+                                      AND order_id = :order_id
+                                      AND LOWER(order_state) = 'filled'
+                                      AND nt_time >= :start_t AND nt_time <= :end_t
+                                """),
+                                {
+                                    "account": account.strip().lower(),
+                                    "order_id": entry_order_id,
+                                    "start_t": entry_event_start,
+                                    "end_t": entry_event_end,
+                                },
+                            ).fetchall()
+                        normalized_entry_actions = {
+                            action.replace("_", "").replace(" ", "").lower()
+                            for action in entry_actions
+                        }
+                        matching_entry_events = [
+                            event for event in entry_events
+                            if str(getattr(event, "order_id", "") or "").strip() == entry_order_id
+                            and str(getattr(event, "order_action", "") or "")
+                                .replace("_", "").replace(" ", "").strip().lower()
+                                in normalized_entry_actions
+                            and getattr(event, "quantity", None) is not None
+                            and int(event.quantity) == abs(int(position_qty))
+                            and instrument_matches(getattr(event, "instrument", "") or "", base_symbol)
+                            and (entry_event_epoch := _fill_nt_epoch(event)) is not None
+                            and entry_event_start.timestamp() <= entry_event_epoch <= entry_event_end.timestamp()
+                        ]
+                        matches_originating_entry = len(matching_entry_events) == 1
+                    if not matches_originating_entry:
+                        return 0.0
+                return _assemble_exit_fill_price(cluster, abs(int(position_qty)))
+
             # #584: tighten the generous candidacy window to the just-happened exit
             # burst (#508 acceptance-proximity gate) so a same-account neighbor's
             # earlier closing-side fills cannot enter the set, then book the
@@ -16393,12 +19354,18 @@ class StrategyExecutor:
     def _close_position(
         self, strategy: LiveStrategy, exit_price: float,
         exit_kind: str = _EXIT_KIND_FLATTEN,
+        verified_exit_fill_price: Optional[float] = None,
     ) -> bool:
         """Durably close one open position and its matching strategy state.
 
         Returns ``True`` only after the position row and strategy P&L/flat state
         commit together and the committed rows are verified.  Callers must leave
         their runtime state retryable when this returns ``False``.
+
+        A page-only CrossTrade close latch is preserved by generic ledger closes.
+        It is released in this transaction only when `_flatten_with_verify`
+        supplied the exact native fill price and its verified claim timestamp,
+        binding the latch release to that same strict broker-flat proof.
 
         #570 (M1): ``exit_kind`` is ``_EXIT_KIND_BRACKET`` only for a TP/SL bracket
         exit (``tp_sl_exit_detected`` / ``ct_tp_sl_exit_detected``); every other
@@ -16423,6 +19390,18 @@ class StrategyExecutor:
         close.
         """
         from sqlalchemy import text
+
+        # A verified close receipt is a one-call capability. Consume it before
+        # any DB work so an exception or early return cannot authorize a later,
+        # unrelated ledger close with stale proof.
+        verified_claim_token = getattr(
+            strategy, "_close_intent_verified_claimed_at", None,
+        )
+        verified_close_price = getattr(
+            strategy, "_session_close_verified_exit_price", None,
+        )
+        strategy._close_intent_verified_claimed_at = None
+        strategy._session_close_verified_exit_price = None
 
         # Read the open position first — the signed quantity is needed to resolve
         # the exit-fill side. Done in its own txn so the exit-fill lookup below is
@@ -16454,11 +19433,14 @@ class StrategyExecutor:
         # the lookup to this position's real entry-fill time (#577) so a fast
         # round-trip can still match its exit fill when the fill beat the DB row
         # write, while preserving the #473 prior-trip exclusion.
-        exit_price, exit_source = self._resolve_exit_fill_price(
-            strategy, exit_price, quantity,
-            opened_at=getattr(pos, "opened_at", None),
-            entry_price=entry_price,
-        )
+        if verified_exit_fill_price is not None:
+            exit_price, exit_source = verified_exit_fill_price, "broker"
+        else:
+            exit_price, exit_source = self._resolve_exit_fill_price(
+                strategy, exit_price, quantity,
+                opened_at=getattr(pos, "opened_at", None),
+                entry_price=entry_price,
+            )
         try:
             exit_price = float(exit_price)
         except (TypeError, ValueError):
@@ -16544,8 +19526,37 @@ class StrategyExecutor:
         # Calculate all persisted values before entering the transaction, but do
         # not publish them to the runtime object until the commit is verified.
         realized_pnl = round(realized_pnl, 2)
-        next_daily_pnl = strategy.daily_pnl + realized_pnl
         next_total_pnl = strategy.total_pnl + realized_pnl
+        close_trade_date = _current_et_trade_date()
+        next_daily_pnl = _daily_pnl_after_close(
+            strategy.daily_pnl, getattr(strategy, "last_trade_date", None),
+            close_trade_date, realized_pnl,
+        )
+        close_intent_claimed_at = getattr(strategy, "_close_intent_claimed_at", None)
+        try:
+            price_matches_verified_close = (
+                verified_exit_fill_price is not None
+                and verified_close_price is not None
+                and math.isfinite(float(verified_exit_fill_price))
+                and math.isfinite(float(verified_close_price))
+                and math.isclose(
+                    float(verified_exit_fill_price), float(verified_close_price),
+                    rel_tol=0.0, abs_tol=1e-9,
+                )
+            )
+        except (TypeError, ValueError):
+            price_matches_verified_close = False
+        clear_close_intent = bool(
+            exit_kind == _EXIT_KIND_FLATTEN
+            and price_matches_verified_close
+            and verified_exit_fill_price is not None
+            and close_intent_claimed_at is not None
+            and verified_claim_token == close_intent_claimed_at
+            and (
+                getattr(strategy, "orphan_recovery_suppressed", False)
+                or getattr(strategy, "_session_close_recovery_suppressed", False)
+            )
+        )
         try:
             with get_db() as db:
                 position_result = db.execute(
@@ -16565,19 +19576,41 @@ class StrategyExecutor:
                         UPDATE live_strategies
                         SET current_position = 0, daily_pnl = :dpnl,
                             total_pnl = :tpnl, last_signal_time = :lst,
-                            last_trade_date = :ltd, updated_at = NOW()
+                            last_trade_date = :ltd,
+                            orphan_quarantined_at = CASE
+                                WHEN :clear_close_intent THEN NULL
+                                ELSE orphan_quarantined_at
+                            END,
+                            orphan_recovery_suppressed = CASE
+                                WHEN :clear_close_intent THEN FALSE
+                                ELSE orphan_recovery_suppressed
+                            END,
+                            updated_at = NOW()
                         WHERE id = :id
+                          AND current_position = :old_pos
                           AND daily_pnl = :old_dpnl
                           AND total_pnl = :old_tpnl
+                          AND last_trade_date IS NOT DISTINCT FROM :old_ltd
+                          AND (
+                              NOT :clear_close_intent
+                              OR (
+                                  orphan_recovery_suppressed = TRUE
+                                  AND orphan_quarantined_at = :close_intent_claimed_at
+                              )
+                          )
                     """),
                     {
                         "id": strategy.id,
+                        "old_pos": quantity,
                         "dpnl": next_daily_pnl,
                         "tpnl": next_total_pnl,
                         "old_dpnl": strategy.daily_pnl,
                         "old_tpnl": strategy.total_pnl,
                         "lst": getattr(strategy, "last_signal_time", None),
-                        "ltd": getattr(strategy, "last_trade_date", None),
+                        "ltd": close_trade_date,
+                        "old_ltd": getattr(strategy, "last_trade_date", None),
+                        "clear_close_intent": clear_close_intent,
+                        "close_intent_claimed_at": close_intent_claimed_at,
                     },
                 )
                 if getattr(strategy_result, "rowcount", 0) != 1:
@@ -16609,6 +19642,7 @@ class StrategyExecutor:
                           AND ls.current_position = 0
                           AND ls.daily_pnl = :dpnl
                           AND ls.total_pnl = :tpnl
+                          AND ls.last_trade_date = :ltd
                     """),
                     {
                         "pos_id": pos.id,
@@ -16617,6 +19651,7 @@ class StrategyExecutor:
                         "eprice": exit_price,
                         "dpnl": next_daily_pnl,
                         "tpnl": next_total_pnl,
+                        "ltd": close_trade_date,
                     },
                 ).fetchone()
         except Exception as verify_error:
@@ -16635,7 +19670,8 @@ class StrategyExecutor:
                 with get_db() as db:
                     superseded = db.execute(
                         text("""
-                            SELECT ls.current_position, ls.daily_pnl, ls.total_pnl
+                            SELECT ls.current_position, ls.daily_pnl, ls.total_pnl,
+                                   ls.last_trade_date
                             FROM live_positions AS lp
                             JOIN live_strategies AS ls ON ls.id = lp.live_strategy_id
                             WHERE lp.id = :pos_id
@@ -16679,6 +19715,9 @@ class StrategyExecutor:
             settled_total = getattr(
                 superseded, "total_pnl", mapping.get("total_pnl")
             )
+            settled_trade_date = getattr(
+                superseded, "last_trade_date", mapping.get("last_trade_date")
+            )
             try:
                 settled_position = int(settled_position)
                 settled_daily = float(settled_daily)
@@ -16698,6 +19737,7 @@ class StrategyExecutor:
                 return False
             next_daily_pnl = settled_daily
             next_total_pnl = settled_total
+            close_trade_date = settled_trade_date
             log.warning(
                 "position_close_receipt_superseded: strategy_id=%d pos_id=%d "
                 "— later durable P&L update observed; publishing authoritative flat state",
@@ -16707,6 +19747,15 @@ class StrategyExecutor:
         strategy.daily_pnl = next_daily_pnl
         strategy.total_pnl = next_total_pnl
         strategy.current_position = 0
+        if clear_close_intent:
+            strategy.orphan_quarantined_at = None
+            strategy.orphan_recovery_suppressed = False
+            if hasattr(strategy, "_session_close_recovery_suppressed"):
+                delattr(strategy, "_session_close_recovery_suppressed")
+            if hasattr(strategy, "_close_intent_claimed_at"):
+                delattr(strategy, "_close_intent_claimed_at")
+        strategy._close_intent_verified_claimed_at = None
+        strategy.last_trade_date = close_trade_date
         log.info(
             "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
             strategy.id, entry_price, exit_price, realized_pnl, exit_source,
@@ -17006,8 +20055,10 @@ class StrategyExecutor:
         a seat that had not traded. `copy_path_canary_leases` is the shared
         ownership protocol the two components lacked.
 
-        EVERY uncertain path returns None, which restores the pre-#1538 orphan
-        behaviour exactly:
+        EVERY uncertain path returns None, so no lease is allowed to defer the
+        mismatch. The reconciler pages and quarantines an unledgered broker
+        position; it does not issue an account-wide close without durable
+        position quantity/entry evidence:
 
           * no row, a released row, or an expired row — nothing to defer to;
           * a different account or a different symbol root — a lease is never
@@ -17037,9 +20088,9 @@ class StrategyExecutor:
                 """), {"account": account, "symbol": symbol_root.upper()}).fetchone()
         except Exception as e:
             log.warning(
-                "canary_lease_lookup_failed: account=%s symbol=%s error=%s "
+                "canary_lease_lookup_failed: account=%s symbol=%s error_type=%s "
                 "— treating as UNLEASED (orphan handling proceeds)",
-                account, symbol_root, str(e),
+                account, symbol_root, type(e).__name__,
             )
             return None
 
@@ -17131,11 +20182,58 @@ class StrategyExecutor:
                         open_ledger_rows.setdefault(int(sid), []).append(row)
             except Exception as ledger_error:
                 log.critical(
-                    "reconcile_open_ledger_query_failed: strategy_ids=%s error=%s "
+                    "reconcile_open_ledger_query_failed: strategy_ids=%s error_type=%s "
                     "— refusing equality-based flat confirmation for this cycle",
-                    flat_strategy_ids, str(ledger_error), exc_info=True,
+                    flat_strategy_ids, type(ledger_error).__name__,
                 )
                 ledger_probe_failed = True
+
+        # CrossTrade's account query parameter is broken, and the account-aware
+        # trader already obtains the same unfiltered endpoint before filtering.
+        # Fetch it ONCE per reconcile cycle, then partition locally. This removes
+        # the 113 serial strict reads that consumed the Friday close window while
+        # retaining strict validation and independent account/instrument evidence.
+        timing = getattr(self, "_loop_timing", None)
+        try:
+            timing_source_read = bool(timing and timing.is_active("reconciliation"))
+        except Exception:
+            timing_source_read = False
+        timing_source_read = (
+            self._timing_start("reconciliation.source_position_read", context="all_accounts")
+            if timing_source_read else False
+        )
+        timing_outcome = "success"
+        try:
+            # Explicit ``account_name=None`` is the strict full-snapshot
+            # contract; never fall back to a per-seat, potentially incomplete read.
+            all_ct_positions = await self.ct_trader.get_positions(
+                account_name=None, raise_on_degraded=True,
+            )
+        except asyncio.CancelledError:
+            timing_outcome = "cancelled"
+            raise
+        except Exception as exc:
+            timing_outcome = "error"
+            log.critical(
+                "reconcile_unfiltered_positions_read_failed: error_type=%s — preserving every position this cycle",
+                type(exc).__name__,
+            )
+            return
+        finally:
+            if timing_source_read:
+                self._timing_finish(timing_outcome)
+
+        positions_by_account: dict[str, list[object]] = {}
+        for position in all_ct_positions:
+            account = getattr(position, "account_name", None)
+            if not isinstance(account, str) or not account.strip():
+                log.critical(
+                    "reconcile_full_snapshot_missing_account: position=%r — preserving every position this cycle",
+                    position,
+                )
+                return
+            account_key = account.strip().casefold()
+            positions_by_account.setdefault(account_key, []).append(position)
 
         for strategy in self.strategies:
             if not getattr(self, "running", True):
@@ -17144,56 +20242,41 @@ class StrategyExecutor:
                 return
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "")
-
-            timing = getattr(self, "_loop_timing", None)
-            try:
-                timing_source_read = bool(timing and timing.is_active("reconciliation"))
-            except Exception:
-                timing_source_read = False
-            timing_source_read = (
-                self._timing_start("reconciliation.source_position_read", context=strategy.id)
-                if timing_source_read
-                else False
+            strategy_account_key = (
+                str(strategy.broker_account_name).strip().casefold()
+                if strategy.broker_account_name is not None else ""
             )
-            timing_outcome = "success"
-            try:
-                # #832 (H1): raise_on_degraded so a malformed/empty body raises
-                # (→ warn + continue, position preserved) rather than reading as
-                # flat and driving the db_pos!=0 / nt_pos==0 phantom-close branch
-                # below on a degraded read. Fail-closed.
-                ct_positions = await self.ct_trader.get_positions(
-                    strategy.broker_account_name, raise_on_degraded=True,
+            if not strategy_account_key:
+                log.critical(
+                    "reconcile_strategy_missing_account: strategy_id=%d — preserving position this cycle",
+                    strategy.id,
                 )
-                if not getattr(self, "running", True):
-                    timing_outcome = "partial"
-                    log.info(
-                        "position_reconciliation_shutdown_interrupted: "
-                        "phase=after_position_read strategy_id=%d",
-                        strategy.id,
-                    )
-                    return
-            except asyncio.CancelledError:
-                timing_outcome = "cancelled"
-                raise
-            except Exception as e:
-                timing_outcome = "error"
-                log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
                 continue
-            finally:
-                if timing_source_read:
-                    self._timing_finish(timing_outcome)
-                if timing_outcome == "partial":
-                    mark_parent_partial()
+            # Missing account means this strict, validated full snapshot observed
+            # that account flat; do not confuse it with a failed/degraded read.
+            ct_positions = positions_by_account.get(strategy_account_key, [])
 
             # Find matching position on NinjaTrader
             nt_pos = 0
             nt_price = 0.0
-            for pos in ct_positions:
-                pos_inst = pos.instrument.replace(" ", "").split(" ")[0]
-                if pos_inst.startswith(base_symbol) or base_symbol.startswith(pos_inst):
-                    nt_pos = pos.net_pos
-                    nt_price = pos.avg_price
-                    break
+            matching_positions = [
+                pos for pos in ct_positions
+                if _ct_position_matches_symbol(pos, base_symbol)
+            ]
+            if len(matching_positions) > 1:
+                log.critical(
+                    "reconcile_ambiguous_account_instrument_positions: strategy_id=%d account=%s "
+                    "instrument=%s matching_rows=%d — preserving position this cycle",
+                    strategy.id, strategy.broker_account_name, base_symbol,
+                    len(matching_positions),
+                )
+                self._schedule_ambiguous_reconcile_positions_page(
+                    strategy, instrument, "full_snapshot", len(matching_positions),
+                )
+                continue
+            if matching_positions:
+                nt_pos = matching_positions[0].net_pos
+                nt_price = matching_positions[0].avg_price
 
             db_pos = strategy.current_position
             restored_from_ledger = False
@@ -17252,13 +20335,20 @@ class StrategyExecutor:
                     except Exception as save_error:
                         log.critical(
                             "reconcile_ledger_state_restore_save_failed: strategy_id=%d "
-                            "error=%s — runtime remains non-flat for retry",
-                            strategy.id, str(save_error), exc_info=True,
+                            "error_type=%s — runtime remains non-flat for retry",
+                            strategy.id, type(save_error).__name__,
                         )
                         continue
                 # Positions in sync — clear any pending mismatch alert dedup state
                 self._last_mismatch_alert_sent.pop(strategy.id, None)
                 continue  # In sync
+
+            # A DB-flat/broker-open row has no durable quantity/entry anchor
+            # that lets a close be tied to this strategy's own position. The
+            # CrossTrade closeposition webhook can cancel an OCO before fill
+            # proof exists, so this orphan must be paged and quarantined for
+            # operator resolution rather than automatically flattened.
+            orphan_without_ledger_evidence = db_pos == 0 and nt_pos != 0
 
             log.warning(
                 "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
@@ -17269,8 +20359,9 @@ class StrategyExecutor:
             # position that looks exactly like an orphan from here. Defer ONLY on
             # the orphan direction (db flat, broker open) and ONLY for an exact,
             # unreleased, unexpired lease on this account + symbol root; every
-            # other state fails closed through _active_canary_lease(). Deferring
-            # also suppresses the page, because attributing a canary hold to this
+            # other state is paged and quarantined, never flattened without
+            # ledger evidence. Deferring also suppresses the page, because
+            # attributing a canary hold to this
             # strategy is what made the 2026-08-10 alert misleading — it named
             # strategy 913 for a trade 913 never placed.
             if db_pos == 0 and nt_pos != 0:
@@ -17287,6 +20378,21 @@ class StrategyExecutor:
                         strategy.id, strategy.broker_account_name, base_symbol,
                         nt_pos, canary_lease["run_id"],
                         canary_lease["expires_at"].isoformat(),
+                    )
+                    continue
+                if (
+                    getattr(self, "_post_session_flatten_failures", {}).get(strategy.id, 0)
+                    or getattr(strategy, "orphan_quarantined_at", None) is not None
+                    or getattr(strategy, "orphan_recovery_suppressed", False)
+                ):
+                    log.critical(
+                        "reconcile_orphan_flatten_suppressed_unresolved_quarantine: "
+                        "strategy_id=%d account=%s instrument=%s nt_pos=%d — "
+                        "awaiting broker resolution; no duplicate closeposition sent",
+                        strategy.id, strategy.broker_account_name, instrument, nt_pos,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
                     )
                     continue
             # Issue #783: the dominant false positive is the benign DB-close lag —
@@ -17320,9 +20426,10 @@ class StrategyExecutor:
                 _now_t = _time_mod.monotonic()
                 if _now_t - self._last_mismatch_alert_sent.get(strategy.id, 0.0) > 300:
                     self._last_mismatch_alert_sent[strategy.id] = _now_t
-                    asyncio.ensure_future(
-                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
-                    )
+                    if not orphan_without_ledger_evidence:
+                        asyncio.ensure_future(
+                            self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                        )
 
             if db_pos != 0 and nt_pos == 0:
                 # DB thinks we have a position but NinjaTrader appears flat.
@@ -17371,8 +20478,8 @@ class StrategyExecutor:
                 except Exception as _e:
                     timing_outcome = "error"
                     log.warning(
-                        "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
-                        strategy.id, str(_e),
+                        "reconcile_confirm_failed: strategy_id=%d error_type=%s — preserving position",
+                        strategy.id, type(_e).__name__,
                     )
                     continue
                 finally:
@@ -17380,12 +20487,22 @@ class StrategyExecutor:
                         self._timing_finish(timing_outcome)
                     if timing_outcome == "partial":
                         mark_parent_partial()
-                reconfirm_nt_pos = 0
-                for _pos in ct_reconfirm:
-                    _pos_inst = _pos.instrument.replace(" ", "").split(" ")[0]
-                    if _pos_inst.startswith(base_symbol) or base_symbol.startswith(_pos_inst):
-                        reconfirm_nt_pos = _pos.net_pos
-                        break
+                reconfirm_matches = [
+                    _pos for _pos in ct_reconfirm
+                    if _ct_position_matches_symbol(_pos, base_symbol)
+                ]
+                if len(reconfirm_matches) > 1:
+                    log.critical(
+                        "reconcile_ambiguous_flat_reconfirm: strategy_id=%d account=%s "
+                        "instrument=%s matching_rows=%d — preserving ledger position",
+                        strategy.id, strategy.broker_account_name, base_symbol,
+                        len(reconfirm_matches),
+                    )
+                    self._schedule_ambiguous_reconcile_positions_page(
+                        strategy, instrument, "flat_reconfirm", len(reconfirm_matches),
+                    )
+                    continue
+                reconfirm_nt_pos = int(reconfirm_matches[0].net_pos) if reconfirm_matches else 0
                 if reconfirm_nt_pos != 0:
                     # Position reappeared — first query was a transient CT lag.
                     log.info(
@@ -17395,6 +20512,11 @@ class StrategyExecutor:
                     if reconfirm_nt_pos != db_pos:
                         strategy.current_position = reconfirm_nt_pos
                         self._save_strategy_state(strategy)
+                    continue
+                defer_close, verified_exit_fill = await self._defer_flat_confirmation_when_market_closed(
+                    strategy, instrument, "reconcile_positions",
+                )
+                if defer_close:
                     continue
                 # Both queries confirmed flat — close the DB position.
                 log.info(
@@ -17406,7 +20528,14 @@ class StrategyExecutor:
                 # With no bar fallback, _close_position may still close from a
                 # uniquely matched broker exit fill.  It alone publishes flat
                 # runtime state after the paired DB commit is verified.
-                if not self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                if verified_exit_fill is not None:
+                    close_ok = self._close_position(
+                        strategy, verified_exit_fill, _EXIT_KIND_FLATTEN,
+                        verified_exit_fill_price=verified_exit_fill,
+                    )
+                else:
+                    close_ok = self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+                if not close_ok:
                     log.error(
                         "reconcile_close_not_durable: strategy_id=%d db_pos=%d "
                         "exit_price=%.4f — preserving retryable non-flat state",
@@ -17414,38 +20543,28 @@ class StrategyExecutor:
                     )
 
             elif db_pos == 0 and nt_pos != 0:
-                # NinjaTrader has a position but DB thinks we're flat
-                # This is an orphan position — flatten it on NinjaTrader
-                # #906 (P2): same account-wide cross-close guard as the post-session
-                # flatten — an orphan flatten of (account, instrument) would also
-                # cross-close a sibling seat's live position when ≥2 seats share the
-                # account+instrument. Doctrine forbids that config; PAGE + skip the
-                # ambiguous flatten rather than cross-close a sibling.
-                if self._flatten_cross_close_risk(strategy.broker_account_name, instrument):
-                    log.critical(
-                        "reconcile_orphan_flatten_cross_close_blocked: strategy_id=%d account=%s "
-                        "instrument=%s nt_pos=%d — ≥2 seats share this account+instrument; refusing "
-                        "account-wide orphan flatten (would cross-close a sibling).",
-                        strategy.id, strategy.broker_account_name, instrument, nt_pos,
-                    )
-                    try:
-                        await self._notify_flatten_cross_close_blocked(
-                            strategy, instrument, "reconcile_orphan",
-                        )
-                    except Exception as _e:  # noqa: BLE001 — paging must never break the sweep
-                        log.warning("reconcile_orphan_flatten_cross_close_page_failed: %s", str(_e))
-                    continue
-                log.warning(
-                    "reconcile_flattening_orphan: strategy_id=%d account=%s nt_pos=%d",
-                    strategy.id, strategy.broker_account_name, nt_pos,
+                # NinjaTrader has a position but there is no durable ledger
+                # quantity/entry anchor to authorize an account-wide close.
+                # Quarantine and page only; the broker may still have a live
+                # protective OCO that closeposition could cancel.
+                log.critical(
+                    "reconcile_orphan_flatten_refused_missing_ledger_evidence: strategy_id=%d "
+                    "account=%s instrument=%s broker_qty=%d — no automatic close",
+                    strategy.id, strategy.broker_account_name, instrument, nt_pos,
+                )
+                self._quarantine_orphan(
+                    strategy, instrument, suppress_recovery=True,
                 )
                 try:
-                    await self.ct_trader.flatten_position(strategy.broker_account_name, instrument)
-                except Exception as e:
-                    log.error("reconcile_flatten_failed: %s", str(e))
-                self._schedule_follower_reconcile_after_master_flatten(
-                    strategy, instrument, "reconcile_orphan",
-                )
+                    await self._notify_reconcile_mismatch(
+                        strategy, instrument, db_pos, nt_pos,
+                    )
+                except Exception as page_error:  # noqa: BLE001 — surface alert failure explicitly
+                    log.critical(
+                        "reconcile_orphan_quarantine_page_failed: strategy_id=%d account=%s error_type=%s",
+                        strategy.id, strategy.broker_account_name, type(page_error).__name__,
+                    )
+                continue
 
             elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
                 # Both have positions but they disagree — trust NinjaTrader
@@ -17495,8 +20614,8 @@ class StrategyExecutor:
                 except Exception as e:
                     timing_outcome = "partial"
                     log.warning(
-                        "follower_reconcile_error: strategy_id=%d error=%s",
-                        strategy.id, str(e),
+                        "follower_reconcile_error: strategy_id=%d error_type=%s",
+                        strategy.id, type(e).__name__,
                     )
                 finally:
                     self._timing_reconcile_follower_task = None
@@ -17718,6 +20837,15 @@ class StrategyExecutor:
             log.warning("no_live_strategies_enabled")
             return
 
+        # #2026: start before any startup/reload/reconcile await. The dedicated
+        # monitor is the deadline owner when the main loop is await-bound.
+        self._session_flatten_deadline_task = asyncio.create_task(
+            self._session_flatten_deadline_monitor(),
+        )
+        self._session_flatten_deadline_task.add_done_callback(
+            lambda t: self._on_critical_task_done("session_flatten_deadline", t)
+        )
+
         # V4.1.37 hardening (PR #228 review, CRITICAL #1): restart hydration
         # for already-quarantined strategies. If the executor died/restarted
         # while a recovery loop was in flight, the asyncio.Task was killed
@@ -17806,13 +20934,7 @@ class StrategyExecutor:
                 # Daily reset check
                 today = datetime.now(ET).date()
                 if today != last_daily_reset:
-                    self.risk.reset_daily()
-                    for s in self.strategies:
-                        s.daily_pnl = 0.0
-                        s.entries_today = 0  # V4.1.9: Reset daily entry counter
-                        s._last_entry_bar_time = None  # V4.1.12: Reset signal dedup
-                        s._last_evaluated_bar_time = None  # V4.1.42 (issues #270, #271): Reset evaluation watermark
-                        self._save_strategy_state(s)
+                    self._reset_daily_state(today)
                     last_daily_reset = today
                     # Issue #262 — write session_events row per enabled strategy
                     # at the day-boundary. This is the per-market-open writer
@@ -17859,15 +20981,26 @@ class StrategyExecutor:
                     else:
                         self._timing_finish()
 
+                # #2026: Snapshot and launch session flattens BEFORE optional
+                # reconciliation. Reconcile is retryable observation; a close
+                # deadline is not. The bounded helper makes all seats attempt a
+                # close without serially consuming the one-minute window.
+                _preclose_flatten_attempted = self._snapshot_session_flatten_candidates()
+                if _preclose_flatten_attempted:
+                    log.info("session_flatten_snapshot: strategies=%s", sorted(_preclose_flatten_attempted))
+                    await self._flatten_session_snapshot(_preclose_flatten_attempted)
+
                 # V4.1.18 (issue #102): Periodic position reconciliation during session hours.
-                # Runs every 5 min only while at least one strategy is in session — detects
-                # silent NT order rejections (entry or exit) that CrossTrade accepted at the
-                # webhook layer but NinjaTrader refused downstream.
-                if (
+                # Do not begin a potentially slow cycle in the final guard minute:
+                # the next tick owns the session flatten snapshot above.
+                _reconcile_due = (
                     self.broker == "crosstrade"
                     and now - self._last_reconcile_check > 300
                     and any(s.session and s.session.is_active() for s in self.strategies)
-                ):
+                )
+                if _reconcile_due and self._reconcile_deferred_for_session_flatten():
+                    log.warning("periodic_reconcile_deferred_for_session_flatten")
+                elif _reconcile_due:
                     self._last_reconcile_check = now
                     self._timing_start("reconciliation")
                     try:
@@ -17899,20 +21032,21 @@ class StrategyExecutor:
                 # with verification. With 14+ strategies, the loop can blow past 16:00,
                 # causing is_active()/should_flatten() to return False for later strategies.
                 # Snapshot once so the decision is time-independent.
-                _strategies_to_flatten = set()
-                for s in self.strategies:
-                    if (
-                        s.session
-                        and s.session.is_active()
-                        and s.session.should_flatten()
-                        and s.current_position != 0
-                    ):
-                        _strategies_to_flatten.add(s.id)
+                # Keep the legacy late-pass snapshot as a fallback for a close
+                # window entered during other tick work, but never re-send a
+                # closeposition already attempted by the pre-reconcile snapshot.
+                _strategies_to_flatten = (
+                    self._snapshot_session_flatten_candidates() - _preclose_flatten_attempted
+                )
                 if _strategies_to_flatten:
                     log.info(
                         "session_flatten_snapshot: strategies=%s",
                         sorted(_strategies_to_flatten),
                     )
+                    await self._flatten_session_snapshot(_strategies_to_flatten)
+                    # The shared dispatcher already completed/claimed these seats;
+                    # the legacy per-strategy loop below must not issue a second send.
+                    _strategies_to_flatten = set()
 
                 self._timing_start("protective_flatten")
                 # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
@@ -17947,18 +21081,23 @@ class StrategyExecutor:
                             if _flatten_ok:
                                 _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                                 _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
-                                if self._close_position(_s, _exit, _EXIT_KIND_FLATTEN):
+                                _exit, _verified_exit = self._flatten_booking_price(_s, _exit)
+                                if self._close_position(
+                                    _s, _exit, _EXIT_KIND_FLATTEN, _verified_exit,
+                                ):
                                     _s._last_entry_bar_time = None
                             else:
                                 # V4.1.16: DLL-triggered flatten failed at the broker.
                                 # Quarantine — DO NOT zero current_position or write
                                 # phantom close. Sweep will retry with backoff.
                                 log.error(
-                                    "daily_loss_limit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                    "daily_loss_limit_flatten_unconfirmed: strategy_id=%d instrument=%s",
                                     _s.id, _ct_instr,
                                 )
-                                self._quarantine_orphan(_s, _ct_instr)
-                                await self._notify_flatten_failure(_s, _ct_instr)
+                                await self._report_failed_flatten(
+                                    _s, _ct_instr,
+                                    suppress_recovery=self.broker == "crosstrade",
+                                )
                         except Exception as _e:
                             log.error(
                                 "daily_loss_limit_flatten_error: strategy_id=%d error=%s",
@@ -18029,7 +21168,10 @@ class StrategyExecutor:
                                 if not _hb_bars.empty
                                 else 0.0
                             )
-                            if self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN):
+                            _hb_exit, _hb_verified_exit = self._flatten_booking_price(_hb, _hb_exit)
+                            if self._close_position(
+                                _hb, _hb_exit, _EXIT_KIND_FLATTEN, _hb_verified_exit,
+                            ):
                                 _hb._last_entry_bar_time = None
                             else:
                                 log.error(
@@ -18042,11 +21184,13 @@ class StrategyExecutor:
                             # do NOT zero current_position or book a phantom close —
                             # the broker still holds it. Quarantine + page the operator.
                             log.error(
-                                "heartbeat_time_exit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                "heartbeat_time_exit_flatten_unconfirmed: strategy_id=%d instrument=%s",
                                 _hb.id, _hb_instr,
                             )
-                            self._quarantine_orphan(_hb, _hb_instr)
-                            await self._notify_flatten_failure(_hb, _hb_instr)
+                            await self._report_failed_flatten(
+                                _hb, _hb_instr,
+                                suppress_recovery=self.broker == "crosstrade",
+                            )
                     except Exception as _hb_e:  # noqa: BLE001 — log + continue, never break the tick
                         log.error(
                             "heartbeat_time_exit_error: strategy_id=%d error=%s",
@@ -18144,7 +21288,10 @@ class StrategyExecutor:
                                     # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
                                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                                    if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                                    exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                                    if self._close_position(
+                                        strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                                    ):
                                         strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
                                 else:
                                     # V4.1.16: ORPHANED. Do NOT close the DB position.
@@ -18152,11 +21299,13 @@ class StrategyExecutor:
                                     # the position; lying to ourselves causes the daily
                                     # phantom-exit incident from 2026-04-22.
                                     log.error(
-                                        "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                                        "flatten_unconfirmed: strategy_id=%d instrument=%s",
                                         strategy.id, ct_instrument,
                                     )
-                                    self._quarantine_orphan(strategy, ct_instrument)
-                                    await self._notify_flatten_failure(strategy, ct_instrument)
+                                    await self._report_failed_flatten(
+                                        strategy, ct_instrument,
+                                        suppress_recovery=self.broker == "crosstrade",
+                                    )
                             finally:
                                 self._flatten_pending.discard(strategy.id)
                         _dbg_session_blocked += 1
@@ -18578,7 +21727,10 @@ class StrategyExecutor:
                         if flatten_success:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                            if self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN):
+                            exit_price, verified_price = self._flatten_booking_price(strategy, exit_price)
+                            if self._close_position(
+                                strategy, exit_price, _EXIT_KIND_FLATTEN, verified_price,
+                            ):
                                 strategy._last_entry_bar_time = None
                                 # V4.1.16: Sweep recovered the orphan (broker came back).
                                 # Clear quarantine so the strategy can resume next session.
@@ -18592,11 +21744,13 @@ class StrategyExecutor:
                             # V4.1.16: Sweep also failed. Quarantine (idempotent)
                             # and keep retrying with backoff.
                             log.error(
-                                "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                "post_sweep_flatten_unconfirmed: strategy_id=%d instrument=%s",
                                 strategy.id, ct_instrument,
                             )
-                            self._quarantine_orphan(strategy, ct_instrument)
-                            await self._notify_flatten_failure(strategy, ct_instrument)
+                            await self._report_failed_flatten(
+                                strategy, ct_instrument,
+                                suppress_recovery=self.broker == "crosstrade",
+                            )
                     finally:
                         self._flatten_pending.discard(strategy.id)
 
@@ -19284,6 +22438,8 @@ class StrategyExecutor:
             self._heartbeat_task.cancel()
         if self._feed_recovery_task:
             self._feed_recovery_task.cancel()
+        if self._session_flatten_deadline_task:
+            self._session_flatten_deadline_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
         for task in list(getattr(self, "_copy_reconcile_tasks", set())):
