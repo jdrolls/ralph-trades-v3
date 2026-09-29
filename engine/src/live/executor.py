@@ -9416,7 +9416,25 @@ class StrategyExecutor:
                 return "no protective STOP or TP; other working order(s): " + ", ".join(other_ids)
             return "NO working orders on this instrument — position is NAKED"
         except Exception as e:
-            return f"unavailable (CT /orders read failed: {type(e).__name__}: {e})"
+            return f"unavailable (CT /orders read failed: {type(e).__name__})"
+
+    async def _send_telegram_page(self, token: str, chat_id: str, message: str) -> bool:
+        """Send one audited HTML page and require Telegram's explicit success."""
+        import httpx
+
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                url,
+                json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
+            )
+        response.raise_for_status()
+        try:
+            result = response.json()
+        except Exception as exc:
+            log.warning("telegram_page_invalid_response: exception_type=%s", type(exc).__name__)
+            return False
+        return isinstance(result, dict) and result.get("ok") is True
 
     async def _notify_follower_divergence(
         self,
@@ -9485,7 +9503,12 @@ class StrategyExecutor:
                 follower_account, instrument,
             )
         except Exception as e:  # noqa: BLE001 — order-state detail must not block paging
-            observed = f"unavailable (working-order description failed: {type(e).__name__}: {e})"
+            observed = f"unavailable (working-order description failed: {type(e).__name__})"
+        strategy_name = html.escape(str(strategy_name), quote=True)
+        sim_account = html.escape(str(strategy.broker_account_name), quote=True)
+        escaped_follower = html.escape(str(follower_account), quote=True)
+        escaped_instrument = html.escape(str(instrument), quote=True)
+        observed = html.escape(str(observed), quote=True)
         is_critical = sim_pos == 0 and follower_pos != 0
         severity = "\U0001f6a8 <b>CRITICAL — Follower Open While Sim Flat</b>" if is_critical else (
             "⚠️ <b>Ralph Follower Divergence</b>"
@@ -9504,26 +9527,28 @@ class StrategyExecutor:
         msg = (
             f"{severity}\n\n"
             f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Sim account: {strategy.broker_account_name}\n"
-            f"Follower account: {follower_account}\n"
-            f"Instrument: {instrument}\n"
+            f"Sim account: {sim_account}\n"
+            f"Follower account: {escaped_follower}\n"
+            f"Instrument: {escaped_instrument}\n"
             f"Sim position: {sim_pos:+d}\n"
             f"Follower position: {follower_pos:+d}\n"
             f"Working orders: {observed}\n\n"
             f"{recommend}"
         )
         delivered = False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    url,
-                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+        for attempt in range(3):
+            try:
+                delivered = await self._send_telegram_page(token, chat_id, msg)
+                if delivered:
+                    break
+                log.warning("telegram_follower_divergence_not_accepted: attempt=%d", attempt + 1)
+            except Exception as e:
+                log.warning(
+                    "telegram_follower_divergence_alert_failed: attempt=%d exception_type=%s",
+                    attempt + 1, type(e).__name__,
                 )
-                delivered = True
-        except Exception as e:
-            log.warning("telegram_follower_divergence_alert_failed: %s", str(e))
+            if attempt < 2:
+                await asyncio.sleep(1 + attempt)
         record_fire(
             "follower_divergence", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL if is_critical else SEVERITY_WARNING, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )
@@ -9536,7 +9561,7 @@ class StrategyExecutor:
             sim_pos=sim_pos,
             follower_pos=follower_pos,
             reason="sim_vs_follower_disagreement",
-            action_taken="telegram_sent",
+            action_taken="telegram_delivered" if delivered else "telegram_delivery_failed",
         )
 
     async def _notify_auto_flatten(
@@ -9571,28 +9596,31 @@ class StrategyExecutor:
             )
             return
         instrument = strategy.live_instrument_id or strategy.instrument_id
-        result_label = "SENT" if action == "ct_closeposition_sent" else action.upper()
+        is_deferred = action == "follower_close_deferred_native_proof_unavailable"
+        result_label = "DEFERRED — no close order sent; native close proof unavailable" if is_deferred else (
+            "CLOSE REQUEST SENT — broker fill not yet confirmed" if action == "ct_closeposition_sent" else action.upper()
+        )
+        title = "🚨 <b>CRITICAL — Follower Close Deferred</b>" if is_deferred else "🚨 <b>Ralph Auto-Flatten Status</b>"
         msg = (
-            "\U0001f6a8 <b>Ralph Auto-Flatten Triggered</b>\n\n"
-            f"Strategy id: {strategy.id}\n"
-            f"Follower account: {follower_account}\n"
-            f"Instrument: {instrument}\n"
+            f"{title}\n\n"
+            f"Strategy id: {html.escape(str(strategy.id), quote=True)}\n"
+            f"Follower account: {html.escape(str(follower_account), quote=True)}\n"
+            f"Instrument: {html.escape(str(instrument), quote=True)}\n"
             f"Follower position: {follower_pos:+d}\n"
-            f"Action: {result_label}\n\n"
-            "Verify the follower account on broker UI — closeposition is fire-and-forget."
+            f"Action: {html.escape(result_label, quote=True)}\n\n"
+            "Verify the follower account and working orders in the broker UI; a close request is not fill confirmation."
         )
         delivered = False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    url,
-                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
-                )
-                delivered = True
-        except Exception as e:
-            log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
+        for attempt in range(3):
+            try:
+                delivered = await self._send_telegram_page(token, chat_id, msg)
+                if delivered:
+                    break
+                log.warning("telegram_auto_flatten_not_accepted: attempt=%d", attempt + 1)
+            except Exception as e:
+                log.warning("telegram_auto_flatten_alert_failed: attempt=%d exception_type=%s", attempt + 1, type(e).__name__)
+            if attempt < 2:
+                await asyncio.sleep(1 + attempt)
         record_fire(
             "auto_flatten", f"{strategy.id}:{follower_account}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
         )

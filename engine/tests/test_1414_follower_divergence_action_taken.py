@@ -102,6 +102,10 @@ async def test_action_taken_never_empty_on_recorded_divergence(monkeypatch):
 
         async def post(self, _url, json):
             assert json["chat_id"] == "chat"
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True},
+            )
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: FakeHttpClient())
     strategy = _strategy()
