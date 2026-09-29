@@ -39,6 +39,9 @@ class StrictBroker:
         self.fill_on_send = fill_on_send
         self.open = True
         self.hide_positions = False
+        self.hide_after_send = False
+        self.close_on_send = False
+        self.net_pos = 1
         self.reopen_after_first_empty = False
         self.send_times: list[datetime] = []
         self.reads: list[tuple[str | None, bool]] = []
@@ -48,8 +51,11 @@ class StrictBroker:
 
     async def flatten_position(self, account_name: str, instrument: str) -> bool:
         self.send_times.append(self.clock.now)
-        if self.fill_on_send:
+        if self.fill_on_send or self.close_on_send:
             self.open = False
+        if self.hide_after_send:
+            self.hide_positions = True
+        if self.fill_on_send:
             self.executions.append({
                 "account": account_name,
                 "instrument": "NQ SEP26",
@@ -70,13 +76,13 @@ class StrictBroker:
         assert raise_on_degraded, "all flatten verification reads must be strict"
         if self.reopen_after_first_empty and self.position_reads > 1:
             return [SimpleNamespace(
-                account_name="SimRalph-4", instrument="NQ DEC26", net_pos=1,
+                account_name="SimRalph-4", instrument="NQ DEC26", net_pos=self.net_pos,
                 avg_price=21000.0,
             )]
         if not self.open or self.hide_positions:
             return []
         return [SimpleNamespace(
-            account_name="SimRalph-4", instrument="NQ SEP26", net_pos=1,
+            account_name="SimRalph-4", instrument="NQ SEP26", net_pos=self.net_pos,
             avg_price=21000.0,
         )]
 
@@ -228,6 +234,129 @@ async def test_session_flatten_refuses_cross_trade_send_inside_closeposition_tim
     executor._notify_flatten_deadline_missed.assert_awaited_once()
     reason = executor._notify_flatten_deadline_missed.await_args.args[2]
     assert "exit-send cutoff" in reason
+
+
+@pytest.mark.asyncio
+async def test_broker_flat_ledger_candidate_never_sends_or_closes_ledger() -> None:
+    """Stale DB-open seats must not consume a closeposition send/verify cycle."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    broker.open = False
+    executor, strategy = _executor(clock, broker)
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert broker.position_reads == 1
+    assert strategy.current_position == 1
+    assert strategy.orphan_recovery_suppressed is False
+    executor._close_position.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    alert_args = executor._notify_flatten_deadline_missed.await_args
+    assert alert_args.kwargs["alert_class"] == "pre_send_refusal"
+    assert "no target instrument position" in alert_args.args[2]
+    assert "ledger remains open" in alert_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_broker_preflight_degraded_read_defers_without_sending_or_quarantining() -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+
+    async def degraded_positions(*_args, **_kwargs):
+        broker.position_reads += 1
+        raise RuntimeError("strict broker read unavailable")
+
+    broker.get_positions = degraded_positions
+    executor, strategy = _executor(clock, broker)
+
+    await executor._flatten_session_strategy(strategy)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    assert strategy.orphan_recovery_suppressed is False
+    assert strategy.id in executor._session_flatten_calendar_retry_at
+    executor._close_position.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert executor._notify_flatten_deadline_missed.await_args.kwargs["alert_class"] == "pre_send_refusal"
+
+
+@pytest.mark.asyncio
+async def test_broker_preflight_timeout_is_bounded_and_never_sends(monkeypatch) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+
+    async def stalled_positions(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    broker.get_positions = stalled_positions
+    executor, strategy = _executor(clock, broker)
+    monkeypatch.setattr(ex_mod, "_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS", 0.001)
+
+    await asyncio.wait_for(executor._flatten_session_strategy(strategy), timeout=1.0)
+
+    assert broker.send_times == []
+    assert strategy.current_position == 1
+    assert strategy.orphan_recovery_suppressed is False
+    assert strategy.id in executor._session_flatten_calendar_retry_at
+    executor._close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_many_broker_flat_seats_do_not_consume_real_close_send_budget() -> None:
+    """The bounded dispatcher skips 42 stale rows and still reaches a live seat."""
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, 0, tzinfo=ET))
+    broker = StrictBroker(clock, fill_on_send=False)
+    executor, first = _executor(clock, broker)
+    strategies = [first]
+    for strategy_id in range(2, 43):
+        strategies.append(SimpleNamespace(
+            id=strategy_id, current_position=1, session=_session(),
+            broker_account_name=f"SimRalph-{strategy_id}",
+            live_instrument_id="NQ.v.0", instrument_id="NQ.v.0",
+            orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+        ))
+    live = SimpleNamespace(
+        id=999, current_position=1, session=_session(),
+        broker_account_name="SimRalph-live", live_instrument_id="NQ.v.0",
+        instrument_id="NQ.v.0", orphan_quarantined_at=None,
+        orphan_recovery_suppressed=False,
+    )
+    strategies.append(live)
+    executor.strategies = strategies
+    executor._notify_flatten_deadline_missed = AsyncMock()
+    open_ids = []
+    send_times = []
+
+    async def positions(account_name, raise_on_degraded=False):
+        assert raise_on_degraded
+        clock.advance(0.25)
+        await asyncio.sleep(0)
+        if account_name == live.broker_account_name:
+            return [SimpleNamespace(
+                account_name=account_name, instrument="NQ SEP26", net_pos=1,
+                avg_price=21000.0,
+            )]
+        return []
+
+    executor.ct_trader.get_positions = positions
+
+    async def verified_flatten(strategy, instrument, **_kwargs):
+        assert strategy is live
+        assert executor._claim_ambiguous_close_intent(strategy, instrument)
+        open_ids.append(strategy.id)
+        send_times.append(clock.now)
+        strategy._session_close_verified_exit_price = 21004.25
+        return True
+
+    executor._flatten_with_verify = verified_flatten
+    await executor._flatten_session_snapshot({strategy.id for strategy in strategies})
+
+    assert open_ids == [live.id]
+    assert len(send_times) == 1
+    assert send_times[0] < datetime(2026, 9, 25, 17, 0, tzinfo=ET)
+    assert all(strategy.current_position == 1 for strategy in strategies[:-1])
+    assert live.current_position == 0
 
 
 @pytest.mark.asyncio
@@ -594,7 +723,7 @@ async def test_deadline_monitor_beats_112_878_second_await_bound_reconcile(monke
     assert len(broker.send_times) == 1, "per-seat claim prevents duplicate close webhooks"
     assert broker.open is False, "ACK alone is insufficient: fake broker only became flat on fill"
     assert strategy.current_position == 0
-    assert broker.reads.count(("SimRalph-4", True)) == 2, "both flat snapshots are strict and account-scoped"
+    assert broker.reads.count(("SimRalph-4", True)) == 3, "preflight and both verification snapshots are strict"
     executor._notify_flatten_deadline_missed.assert_not_awaited()
 
 
@@ -649,7 +778,7 @@ async def test_real_run_startup_reconcile_cannot_starve_deadline_monitor(monkeyp
     )
     assert broker.open is False
     assert strategy.current_position == 0
-    assert broker.reads.count(("SimRalph-4", True)) == 2
+    assert broker.reads.count(("SimRalph-4", True)) == 3
     assert broker.reads.count((None, True)) == 1
 
 
@@ -694,7 +823,7 @@ async def test_ack_without_fill_sends_once_then_pages_without_a_retry_after_cuto
     assert len(broker.send_times) == 1
     assert broker.open is True
     assert strategy.current_position == 1
-    assert broker.reads == [("SimRalph-4", True)]
+    assert broker.reads == [("SimRalph-4", True), ("SimRalph-4", True)]
     executor._notify_flatten_failure.assert_awaited_once_with(
         strategy, "NQ.v.0", force_safety_page=True,
     )
@@ -814,7 +943,7 @@ async def test_sunday_reopen_allows_one_strictly_verified_close(monkeypatch) -> 
 async def test_session_close_empty_snapshot_and_ack_without_native_fill_keeps_ledger_open(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=False)
-    broker.hide_positions = True  # valid-looking transient empty snapshot
+    broker.hide_after_send = True  # valid-looking transient empty verification snapshot
     executor, strategy = _executor(clock, broker)
 
     async def no_sleep(_seconds: float) -> None:
@@ -1205,7 +1334,7 @@ async def test_tradovate_session_close_false_result_preserves_ledger() -> None:
 async def test_session_close_uses_exact_native_partial_fill_vwap(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=False)
-    broker.hide_positions = True
+    broker.close_on_send = True
     stamp = int(clock.now.astimezone(timezone.utc).timestamp() * 1000)
     broker.executions = [
         {"account": "SimRalph-4", "instrument": "NQ SEP26", "marketPosition": "Short",
@@ -1216,6 +1345,7 @@ async def test_session_close_uses_exact_native_partial_fill_vwap(monkeypatch) ->
     _stub_nt_filled_order_events(monkeypatch, broker)
     executor, strategy = _executor(clock, broker)
     strategy.current_position = 2
+    broker.net_pos = 2
 
     async def no_sleep(_seconds: float) -> None:
         return None
@@ -1265,7 +1395,7 @@ async def test_session_close_quarantines_when_broker_fill_cannot_be_committed(mo
 async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatch, override) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=False)
-    broker.hide_positions = True
+    broker.close_on_send = True
     broker.executions = [{
         "account": "SimRalph-4",
         "instrument": "NQ SEP26",
@@ -1293,7 +1423,7 @@ async def test_session_close_rejects_nonmatching_native_exit_evidence(monkeypatc
 async def test_session_close_rejects_future_dated_native_execution(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 27, 18, 1, tzinfo=ET))
     broker = StrictBroker(clock, fill_on_send=False)
-    broker.hide_positions = True
+    broker.close_on_send = True
     future_epoch = int((clock.now + timedelta(seconds=31)).astimezone(timezone.utc).timestamp() * 1000)
     broker.executions = [{
         "account": "SimRalph-4", "instrument": "NQ SEP26", "marketPosition": "Short",
