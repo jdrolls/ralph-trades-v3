@@ -2303,7 +2303,7 @@ class StrategyExecutor:
         # One bounded marker per loaded strategy prevents monitor/main-loop
         # races and retry storms in one session-close window.
         self._session_flatten_attempted_dates: dict[int, date] = {}
-        self._session_flatten_missed_dates: dict[int, date] = {}
+        self._session_flatten_missed_dates: dict[int, datetime] = {}
         # Stamped at the top of every feed-recovery cycle; the heartbeat loop
         # surfaces (log only, non-fatal) a recovery loop that has itself hung,
         # since a stuck recovery loop no longer restarts the executor.
@@ -11451,6 +11451,34 @@ class StrategyExecutor:
                 return True
         return session.should_flatten(now)
 
+    def _session_flatten_scheduled_close(
+        self, strategy: LiveStrategy, now: datetime,
+    ) -> Optional[datetime]:
+        """Resolve the upcoming session's actual close for alert deduplication."""
+        session = getattr(strategy, "session", None)
+        if session is None:
+            return None
+        if session.start_time < session.end_time:
+            close_date = now.date()
+        elif now.time() >= session.start_time:
+            close_date = now.date() + timedelta(days=1)
+        else:
+            close_date = now.date()
+        close = datetime.combine(close_date, session.end_time, tzinfo=now.tzinfo)
+        try:
+            product_close = self._session_product_early_close(strategy, close)
+        except Exception as exc:  # noqa: BLE001 — don't invent a dedup deadline
+            log.warning(
+                "session_flatten_dedup_deadline_unavailable: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return None
+        if product_close is not None:
+            product_close = product_close.astimezone(close.tzinfo)
+            if product_close <= close:
+                close = product_close
+        return close
+
     def _session_flatten_missed_close(
         self, strategy: LiveStrategy,
     ) -> Optional[datetime]:
@@ -11696,7 +11724,9 @@ class StrategyExecutor:
                 if missed_dates is None:
                     missed_dates = {}
                     self._session_flatten_missed_dates = missed_dates
-                missed_dates[strategy.id] = now.date()
+                scheduled_close = self._session_flatten_scheduled_close(strategy, now)
+                if scheduled_close is not None:
+                    missed_dates[strategy.id] = scheduled_close.astimezone(timezone.utc)
                 await self._notify_flatten_deadline_missed(
                     strategy, ct_instrument,
                     "within conservative exit-send cutoff before a known product close; closeposition suppressed",
@@ -11877,10 +11907,10 @@ class StrategyExecutor:
                     # monitor's calendar date. A Friday-started overnight
                     # session closes Saturday and remains one miss through
                     # the weekend gap.
-                    session_date = missed_close.date()
-                    if missed_dates.get(strategy.id) == session_date:
+                    close_key = missed_close.astimezone(timezone.utc)
+                    if missed_dates.get(strategy.id) == close_key:
                         continue
-                    missed_dates[strategy.id] = session_date
+                    missed_dates[strategy.id] = close_key
                     log.critical(
                         "session_flatten_deadline_missed: strategy_id=%d account=%s instrument=%s",
                         strategy.id, strategy.broker_account_name, instrument,

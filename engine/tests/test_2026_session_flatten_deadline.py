@@ -284,7 +284,9 @@ async def test_overnight_deadline_uses_the_completed_friday_session_once(monkeyp
     executor.running = True
     await executor._session_flatten_deadline_monitor()
     executor._notify_flatten_deadline_missed.assert_awaited_once()
-    assert executor._session_flatten_missed_dates[strategy.id].isoformat() == "2026-09-26"
+    assert executor._session_flatten_missed_dates[strategy.id] == datetime(
+        2026, 9, 26, 13, 30, tzinfo=timezone.utc,
+    )
 
     # The same Friday/Saturday closure cannot page again later in the gap.
     executor.running = True
@@ -358,7 +360,9 @@ def test_calendar_failure_alert_is_deduped_separately_from_actual_missed_close(m
     executor.running = True
     asyncio.run(executor._session_flatten_deadline_monitor())
     assert executor._notify_flatten_deadline_missed.await_count == 2
-    assert executor._session_flatten_missed_dates[strategy.id] == close.date()
+    assert executor._session_flatten_missed_dates[strategy.id] == close.astimezone(
+        timezone.utc,
+    )
 
 
 def test_active_overnight_session_on_nontrading_day_is_not_a_missed_close() -> None:
@@ -396,7 +400,7 @@ async def test_day_session_weekend_miss_pages_once_from_a_saturday_restart(monke
     executor._notify_flatten_deadline_missed.assert_awaited_once()
     assert executor._session_flatten_missed_dates[strategy.id] == datetime(
         2026, 9, 25, 17, 0, tzinfo=ET,
-    ).date()
+    ).astimezone(timezone.utc)
     assert broker.send_times == []
 
     # The same completed close remains deduplicated through Sunday pre-open.
@@ -765,7 +769,59 @@ def test_position_opened_after_early_close_keeps_configured_missed_deadline(monk
     executor.running = True
     asyncio.run(executor._session_flatten_deadline_monitor())
     executor._notify_flatten_deadline_missed.assert_awaited_once()
-    assert executor._session_flatten_missed_dates[strategy.id] == date(2026, 11, 27)
+    assert executor._session_flatten_missed_dates[strategy.id] == datetime(
+        2026, 11, 27, 22, 0, tzinfo=timezone.utc,
+    )
+
+
+def test_early_close_alert_does_not_dedupe_later_configured_close_after_reopen(monkeypatch) -> None:
+    from src.utils import trading_calendar
+
+    early_close = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)  # 13:00 ET
+    monkeypatch.setattr(
+        trading_calendar, "get_early_close",
+        lambda day, root, **_kwargs: early_close
+        if day == early_close.date() and root == "NQ" else None,
+    )
+    clock = FakeClock(datetime(2026, 11, 27, 13, 1, tzinfo=ET))
+    executor, strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    strategy.last_signal_time = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+    db = MagicMock()
+    db.__enter__.return_value = db
+    db.__exit__.return_value = None
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=datetime(2026, 11, 27, 17, 0, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(ex_mod, "get_db", lambda: db)
+
+    async def stop_after_one_pass(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_one_pass)
+    asyncio.run(executor._session_flatten_deadline_monitor())
+    assert executor._notify_flatten_deadline_missed.await_count == 1
+    assert executor._session_flatten_missed_dates[strategy.id] == early_close
+
+    # Model an external same-quantity reopen with unchanged in-memory signal
+    # time after the early close. Its actual configured-session miss is a
+    # distinct deadline and therefore gets a distinct alert key.
+    db.execute.return_value.fetchone.return_value = SimpleNamespace(
+        quantity=1, opened_at=datetime(2026, 11, 27, 18, 0, 30, tzinfo=timezone.utc),
+    )
+    cache = executor._session_position_opened_at_cache[strategy.id]
+    executor._session_position_opened_at_cache[strategy.id] = (
+        cache[0], ex_mod._time_mod.monotonic() - 1.0, cache[2],
+    )
+    clock.now = datetime(2026, 11, 27, 17, 1, tzinfo=ET)
+    assert executor._session_flatten_missed_close(strategy) == datetime(
+        2026, 11, 27, 17, 0, tzinfo=ET,
+    )
+    executor.running = True
+    asyncio.run(executor._session_flatten_deadline_monitor())
+    assert executor._notify_flatten_deadline_missed.await_count == 2
+    assert executor._session_flatten_missed_dates[strategy.id] == datetime(
+        2026, 11, 27, 22, 0, tzinfo=timezone.utc,
+    )
 
 
 def test_session_position_open_time_cache_expires_for_external_reopen(monkeypatch) -> None:
