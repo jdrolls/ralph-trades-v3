@@ -138,6 +138,7 @@ class _PendingHarness:
         self.cross_close_pages: list[tuple[int, str, str]] = []
         self.stuck_pages: list[tuple[int, str, int]] = []
         self.quarantines: list[tuple[int, str, bool]] = []
+        self.deadline_pages: list[tuple[int, str, str]] = []
         # Bind the REAL guard (it reads only self.strategies) so the production
         # collision logic is under test, not a reimplementation.
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
@@ -152,7 +153,7 @@ class _PendingHarness:
         # Workflow integration adds the stronger pre-close send-safety guard.
         # Keep this harness permissive so these tests isolate retry semantics.
         self._is_cme_exit_send_safe = lambda **_kwargs: True
-        self._notify_flatten_deadline_missed = _noop_async
+        self._notify_flatten_deadline_missed = self._record_deadline_page
         self.broker = "crosstrade"
 
     async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
@@ -173,6 +174,9 @@ class _PendingHarness:
     async def _notify_flatten_cross_close_blocked(self, strategy, ct_instrument, source):
         # Record the page attempt; do not touch real settings/telegram in the test.
         self.cross_close_pages.append((strategy.id, ct_instrument, source))
+
+    async def _record_deadline_page(self, strategy, ct_instrument, reason):
+        self.deadline_pages.append((strategy.id, ct_instrument, reason))
 
     async def _notify_post_session_flatten_stuck(self, strategy, ct_instrument, consecutive_failures):
         self.stuck_pages.append((strategy.id, ct_instrument, consecutive_failures))
@@ -289,6 +293,26 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     assert pending not in harness._pending_orders, "a successful flatten resolves the order"
     assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
     assert len(ct.flatten_calls) == 1
+
+
+def test_post_session_pre_send_veto_pages_without_quarantine_or_orphan_retry(monkeypatch):
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=True, repeat=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+    harness._is_cme_exit_send_safe = lambda **_kwargs: False
+
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == []
+    assert pending in harness._pending_orders
+    assert harness.quarantines == []
+    assert harness._post_session_flatten_failures == {}
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert harness.deadline_pages
+    assert all("retryable" in page[2] or "unsafe" in page[2] or "window" in page[2]
+               for page in harness.deadline_pages)
 
 
 def test_post_session_restart_quarantine_blocks_second_close(monkeypatch):

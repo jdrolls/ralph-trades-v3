@@ -3731,12 +3731,10 @@ class StrategyExecutor:
                     ):
                         strategy._last_entry_bar_time = None
                 else:
-                    log.error(
-                        "intraday_apex_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
-                        strategy.id, instrument,
+                    await self._report_failed_flatten(
+                        strategy, instrument,
+                        suppress_recovery=self.broker == "crosstrade",
                     )
-                    self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=self.broker == "crosstrade")
-                    await self._notify_flatten_failure(strategy, instrument)
             except Exception as exc:
                 log.error(
                     "intraday_apex_flatten_error: strategy_id=%d error=%s",
@@ -7358,6 +7356,17 @@ class StrategyExecutor:
                     strategy.id, instrument,
                 )
             else:
+                if self.broker == "crosstrade" and getattr(
+                    strategy, "_last_flatten_refused_before_send", False,
+                ):
+                    log.critical(
+                        "sl_reject_flatten_refused_before_send: strategy_id=%d instrument=%s; retryable, no orphan quarantine",
+                        strategy.id, instrument,
+                    )
+                    await self._report_failed_flatten(
+                        strategy, instrument, suppress_recovery=True,
+                    )
+                    return
                 log.error(
                     "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
                     " — paging naked-bracket remediation (fail-safe)",
@@ -7605,6 +7614,17 @@ class StrategyExecutor:
                         strategy.id, instrument,
                     )
                 else:
+                    if self.broker == "crosstrade" and getattr(
+                        strategy, "_last_flatten_refused_before_send", False,
+                    ):
+                        log.critical(
+                            "sl_overlap_flatten_refused_before_send: strategy_id=%d instrument=%s; retryable, no orphan quarantine",
+                            strategy.id, instrument,
+                        )
+                        await self._report_failed_flatten(
+                            strategy, instrument, suppress_recovery=True,
+                        )
+                        return
                     log.error(
                         "sl_overlap_flatten_failed: strategy_id=%d instrument=%s "
                         "— position is UNBRACKETED; paging naked-bracket remediation",
@@ -8204,6 +8224,13 @@ class StrategyExecutor:
         #    needs a second escalation. Success is captured by the log above and
         #    the initial DISPATCHING page.
         if not ok:
+            if self.broker == "crosstrade" and getattr(
+                strategy, "_last_flatten_refused_before_send", False,
+            ):
+                await self._report_failed_flatten(
+                    strategy, instrument, suppress_recovery=True,
+                )
+                return
             if self.broker == "crosstrade":
                 self._quarantine_failed_flatten(strategy, instrument, suppress_recovery=True)
             try:
@@ -13885,11 +13912,10 @@ class StrategyExecutor:
                     strategy.id,
                     ct_instrument,
                 )
-                self._quarantine_failed_flatten(
+                await self._report_failed_flatten(
                     strategy, ct_instrument,
                     suppress_recovery=self.broker == "crosstrade",
                 )
-                await self._notify_flatten_failure(strategy, ct_instrument)
                 return
 
             # Broker flatness is the safety boundary. Persist it before local
@@ -14130,6 +14156,35 @@ class StrategyExecutor:
             return False
         self._quarantine_orphan(
             strategy, ct_instrument, suppress_recovery=suppress_recovery,
+        )
+        return True
+
+    async def _report_failed_flatten(
+        self, strategy: LiveStrategy, ct_instrument: str, *,
+        suppress_recovery: bool = False, force_safety_page: bool = False,
+    ) -> bool:
+        """Report a failed flatten accurately; return whether it was quarantined.
+
+        A positive no-send marker is consumed by `_quarantine_failed_flatten`.
+        That result chooses a deadline safety page without orphan messaging or
+        dedup; the strategy remains unquarantined and retryable.
+        """
+        quarantined = self._quarantine_failed_flatten(
+            strategy, ct_instrument, suppress_recovery=suppress_recovery,
+        )
+        if not quarantined:
+            log.critical(
+                "flatten_refused_before_send_retryable: strategy_id=%d account=%s instrument=%s",
+                strategy.id, strategy.broker_account_name, ct_instrument,
+            )
+            await self._notify_flatten_deadline_missed(
+                strategy, ct_instrument,
+                "closeposition was vetoed before broker send by the exit safety window; "
+                "position state was not changed and the flatten remains retryable",
+            )
+            return False
+        await self._notify_flatten_failure(
+            strategy, ct_instrument, force_safety_page=force_safety_page,
         )
         return True
 
@@ -18117,6 +18172,15 @@ class StrategyExecutor:
                             # Unsafe send window is a deliberate no-op, not an
                             # unknown broker outcome. Leave pending work retryable.
                             strategy._last_flatten_refused_before_send = False
+                            log.critical(
+                                "post_session_flatten_refused_before_send_retryable: strategy_id=%d instrument=%s",
+                                strategy.id, instrument,
+                            )
+                            await self._notify_flatten_deadline_missed(
+                                strategy, ct_instrument,
+                                "closeposition was vetoed before broker send by the exit safety window; "
+                                "the position remains pending and retryable",
+                            )
                             continue
                         # #906 (P1): #846 made the flatten DECISION fail-closed; this
                         # is the EXECUTION half. flatten_position returns False (or
@@ -20886,14 +20950,13 @@ class StrategyExecutor:
                                 # Quarantine — DO NOT zero current_position or write
                                 # phantom close. Sweep will retry with backoff.
                                 log.error(
-                                    "daily_loss_limit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                    "daily_loss_limit_flatten_unconfirmed: strategy_id=%d instrument=%s",
                                     _s.id, _ct_instr,
                                 )
-                                self._quarantine_failed_flatten(
+                                await self._report_failed_flatten(
                                     _s, _ct_instr,
                                     suppress_recovery=self.broker == "crosstrade",
                                 )
-                                await self._notify_flatten_failure(_s, _ct_instr)
                         except Exception as _e:
                             log.error(
                                 "daily_loss_limit_flatten_error: strategy_id=%d error=%s",
@@ -20980,14 +21043,13 @@ class StrategyExecutor:
                             # do NOT zero current_position or book a phantom close —
                             # the broker still holds it. Quarantine + page the operator.
                             log.error(
-                                "heartbeat_time_exit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                "heartbeat_time_exit_flatten_unconfirmed: strategy_id=%d instrument=%s",
                                 _hb.id, _hb_instr,
                             )
-                            self._quarantine_failed_flatten(
+                            await self._report_failed_flatten(
                                 _hb, _hb_instr,
                                 suppress_recovery=self.broker == "crosstrade",
                             )
-                            await self._notify_flatten_failure(_hb, _hb_instr)
                     except Exception as _hb_e:  # noqa: BLE001 — log + continue, never break the tick
                         log.error(
                             "heartbeat_time_exit_error: strategy_id=%d error=%s",
@@ -21096,14 +21158,13 @@ class StrategyExecutor:
                                     # the position; lying to ourselves causes the daily
                                     # phantom-exit incident from 2026-04-22.
                                     log.error(
-                                        "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                                        "flatten_unconfirmed: strategy_id=%d instrument=%s",
                                         strategy.id, ct_instrument,
                                     )
-                                    self._quarantine_failed_flatten(
+                                    await self._report_failed_flatten(
                                         strategy, ct_instrument,
                                         suppress_recovery=self.broker == "crosstrade",
                                     )
-                                    await self._notify_flatten_failure(strategy, ct_instrument)
                             finally:
                                 self._flatten_pending.discard(strategy.id)
                         _dbg_session_blocked += 1
@@ -21542,14 +21603,13 @@ class StrategyExecutor:
                             # V4.1.16: Sweep also failed. Quarantine (idempotent)
                             # and keep retrying with backoff.
                             log.error(
-                                "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                "post_sweep_flatten_unconfirmed: strategy_id=%d instrument=%s",
                                 strategy.id, ct_instrument,
                             )
-                            self._quarantine_failed_flatten(
+                            await self._report_failed_flatten(
                                 strategy, ct_instrument,
                                 suppress_recovery=self.broker == "crosstrade",
                             )
-                            await self._notify_flatten_failure(strategy, ct_instrument)
                     finally:
                         self._flatten_pending.discard(strategy.id)
 

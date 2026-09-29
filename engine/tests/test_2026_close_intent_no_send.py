@@ -134,3 +134,29 @@ def test_release_cas_miss_keeps_intent_suppressed(monkeypatch):
     assert strategy.orphan_recovery_suppressed is True
     assert strategy.orphan_quarantined_at is not None
     assert not getattr(strategy, "_last_flatten_refused_before_send", False)
+
+
+def test_proven_pre_send_refusal_gets_retryable_deadline_page_without_orphan_dedup():
+    strategy = _strategy()
+    strategy._last_flatten_refused_before_send = True
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor._quarantine_orphan = MagicMock()
+    executor._notify_flatten_deadline_missed = AsyncMock(return_value=True)
+    executor._notify_flatten_failure = AsyncMock()
+    executor._quarantine_failed_flatten = StrategyExecutor._quarantine_failed_flatten.__get__(
+        executor, type(executor),
+    )
+
+    quarantined = asyncio.run(executor._report_failed_flatten(
+        strategy, "NQ.v.0", suppress_recovery=True,
+    ))
+
+    assert quarantined is False
+    executor._quarantine_orphan.assert_not_called()
+    executor._notify_flatten_failure.assert_not_awaited()
+    executor._notify_flatten_deadline_missed.assert_awaited_once()
+    assert "remains retryable" in executor._notify_flatten_deadline_missed.await_args.args[2]
+    assert strategy._last_flatten_refused_before_send is False
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
