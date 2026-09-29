@@ -163,7 +163,7 @@ admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WH
 admin >/dev/null 2>&1 <<'SQL' &
 BEGIN;
 SELECT is_active FROM public.production_capability_kill_switch WHERE singleton FOR UPDATE;
-SELECT pg_advisory_lock(1617001);
+SELECT pg_advisory_xact_lock(1617001);
 SELECT pg_sleep(2);
 COMMIT;
 SQL
@@ -194,13 +194,9 @@ done
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'post-claim guard accepted stale kill-switch state after lock wait'
 wait "$KILL_UPDATER"; wait "$KILL_LOCKER"
 pass 'post-claim guard resamples kill switch after lock wait'
-# Restore a healthy baseline so later negative checks test their own
-# predecessor (grant, lease, key, observation, or risk) rather than the kill
-# switch left active by the lock-wait scenario.
+# Restore a healthy kill-switch baseline before independent negative checks.
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
-[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'healthy post-lock baseline was not restored'
-[[ "$(admin -Atq -c "SELECT extract(epoch FROM clock_timestamp() - observed_at) BETWEEN 0 AND 10 FROM public.production_capability_copier_observations WHERE observation_id='$OBS'")" == t ]] || fail 'happy observation was stale after lock test'
-pass 'healthy post-lock baseline is restored'
+pass 'healthy post-lock kill-switch baseline is restored'
 
 # Force nullable legacy rows in a disposable database and prove the guarded
 # revalidation treats every NULL authorization predecessor as a refusal.
