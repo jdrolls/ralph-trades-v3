@@ -28,6 +28,7 @@ from src.live._alert_audit import (  # noqa: E402
     OUTCOME_BENIGN_CLOSE_LAG,
     OUTCOME_EXPECTED_SUPPRESSED,
 )
+from src.live import executor as executor_module  # noqa: E402
 from src.live.executor import (  # noqa: E402
     StrategyExecutor,
     _should_alert_for_strategy,
@@ -922,16 +923,13 @@ def test_notify_post_session_flatten_stuck_fires_on_copy_trade(
 ) -> None:
     """Sanity check the inverse: a real-account stuck flatten still pages."""
     strat = _full_strat("SimCT-Bulenox-2")
-    mock_should_fire = AsyncMock(return_value=True)
-
-    fake_post = AsyncMock()
-    fake_client = AsyncMock()
-    fake_client.__aenter__.return_value.post = fake_post
-    fake_client.__aexit__.return_value = None
+    mock_has_fired = AsyncMock(return_value=False)
+    mock_record_fired = AsyncMock()
+    executor._send_telegram = AsyncMock(return_value=True)
 
     with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
-         patch("httpx.AsyncClient", return_value=fake_client), \
-         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+         patch("src.live._alert_dedup.has_fired_once", new=mock_has_fired), \
+         patch("src.live._alert_dedup.record_fired_once", new=mock_record_fired):
         caplog.set_level(logging.DEBUG, logger="src.live.executor")
         asyncio.run(
             executor._notify_post_session_flatten_stuck(
@@ -940,8 +938,49 @@ def test_notify_post_session_flatten_stuck_fires_on_copy_trade(
         )
 
     assert "telegram_suppressed_forward_test" not in caplog.text
-    fake_post.assert_called_once()
-    mock_should_fire.assert_awaited_once()  # happy path still goes through dedup
+    executor._send_telegram.assert_awaited_once()
+    mock_has_fired.assert_awaited_once()
+    mock_record_fired.assert_awaited_once()
+
+
+def test_post_session_stuck_page_retries_after_delivery_failure(
+    executor: StrategyExecutor,
+) -> None:
+    strat = _full_strat("SimCT-Apex-1")
+    has_fired = AsyncMock(return_value=False)
+    record_fired = AsyncMock()
+    record = MagicMock()
+    executor._send_telegram = AsyncMock(return_value=False)
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("src.live._alert_dedup.has_fired_once", new=has_fired), \
+         patch("src.live._alert_dedup.record_fired_once", new=record_fired), \
+         patch.object(executor_module, "record_fire", new=record):
+        for _ in range(2):
+            asyncio.run(executor._notify_post_session_flatten_stuck(
+                strat, ct_instrument="MES.v.0", consecutive_failures=3,
+            ))
+
+    assert executor._send_telegram.await_count == 2
+    assert has_fired.await_count == 2
+    record_fired.assert_not_awaited()
+    assert [call.kwargs["delivered"] for call in record.call_args_list] == [False, False]
+
+
+def test_suppressed_crosstrade_stuck_page_routes_to_manual_safety_pager(
+    executor: StrategyExecutor,
+) -> None:
+    strat = _full_strat("SimCT-Apex-1")
+    strat.orphan_recovery_suppressed = True
+    executor._schedule_session_close_safety_page = MagicMock()
+
+    asyncio.run(executor._notify_post_session_flatten_stuck(
+        strat, ct_instrument="MES.v.0", consecutive_failures=3,
+    ))
+
+    executor._schedule_session_close_safety_page.assert_called_once_with(
+        strat, "MES.v.0",
+    )
 
 
 @pytest.mark.parametrize(
@@ -962,10 +1001,10 @@ def test_notify_flatten_guards_no_creds_skips_dedup(
     """#231 M2 ordering: missing Telegram creds returns BEFORE dedup, so a
     silent no-op run can never burn the dedup window for #1871's guards."""
     strat = _full_strat("BX-M103090052061")
-    mock_should_fire = AsyncMock(return_value=True)
+    mock_has_fired = AsyncMock(return_value=False)
 
     with patch("src.config.get_settings", return_value=SimpleNamespace(telegram_bot_token=None, telegram_chat_id=None)), \
-         patch("src.live._alert_dedup.should_fire", new=mock_should_fire):
+         patch("src.live._alert_dedup.has_fired_once", new=mock_has_fired):
         asyncio.run(notify_call(executor, strat))
 
-    mock_should_fire.assert_not_awaited()
+    mock_has_fired.assert_not_awaited()

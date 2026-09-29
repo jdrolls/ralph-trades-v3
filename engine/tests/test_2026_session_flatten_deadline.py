@@ -271,6 +271,24 @@ async def test_session_flatten_alert_exception_does_not_log_tokenized_url(monkey
     assert "error_type=RuntimeError" in caplog.text
 
 
+def test_deadline_monitor_logs_only_exception_type(monkeypatch, caplog) -> None:
+    clock = FakeClock(datetime(2026, 9, 25, 16, 59, tzinfo=ET))
+    executor, _strategy = _executor(clock, StrictBroker(clock, fill_on_send=False))
+    secret = "https://broker.invalid/monitor?token=do-not-log"
+    executor._snapshot_session_flatten_candidates = MagicMock(
+        side_effect=RuntimeError(secret),
+    )
+
+    async def stop_after_one_pass(_seconds: float) -> None:
+        executor.running = False
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", stop_after_one_pass)
+    asyncio.run(executor._session_flatten_deadline_monitor())
+
+    assert secret not in caplog.text
+    assert "session_flatten_deadline_monitor_error: error_type=RuntimeError" in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_session_cross_close_block_pages_once_and_rechecks_without_starving_later_close(monkeypatch) -> None:
     clock = FakeClock(datetime(2026, 9, 25, 16, 58, 0, tzinfo=ET))

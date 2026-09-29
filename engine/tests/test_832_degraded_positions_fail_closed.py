@@ -28,6 +28,7 @@ Run:  python3 -m pytest engine/tests/test_832_degraded_positions_fail_closed.py
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -511,6 +512,31 @@ def test_flatten_verify_ack_with_still_open_snapshot_never_resends(monkeypatch, 
     assert ct.calls == [True]
 
 
+def test_close_intent_and_quarantine_logs_redact_exception_payload(monkeypatch, caplog):
+    secret = "https://broker.invalid/webhook?token=do-not-log"
+
+    @contextmanager
+    def failing_db(**_kwargs):
+        raise RuntimeError(secret)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ex_mod, "get_db_bounded", failing_db)
+    monkeypatch.setattr(ex_mod, "get_db", failing_db)
+    strategy = _Strategy(position=1)
+    strategy.orphan_quarantined_at = None
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+    executor._schedule_recovery_suppressed_page = MagicMock()
+
+    assert executor._claim_ambiguous_close_intent(strategy, "NQ.v.0") is False
+    executor.broker = "crosstrade"
+    executor._quarantine_orphan(strategy, "NQ.v.0", suppress_recovery=True)
+
+    assert secret not in caplog.text
+    assert "close_intent_claim_failed" in caplog.text
+    assert "orphan_quarantine_persist_failed" in caplog.text
+    assert caplog.text.count("error_type=RuntimeError") == 2
+
+
 # ---------------------------------------------------------------------------
 # Reconcile first read: degraded body must preserve the position
 # ---------------------------------------------------------------------------
@@ -599,6 +625,23 @@ def test_reconcile_degraded_read_preserves_position(monkeypatch):
     assert harness.close_position_calls == [], "degraded reconcile read must not close the position"
     assert strategy.current_position == 2
     assert ct.calls[0] is True, "reconcile first read must be strict"
+
+
+def test_reconcile_broker_read_log_redacts_exception_payload(monkeypatch, caplog):
+    secret = "https://broker.invalid/api?token=do-not-log"
+
+    class RaisingBroker:
+        async def get_positions(self, **_kwargs):
+            raise RuntimeError(secret)
+
+    strategy = _Strategy(position=1)
+    harness = _ReconcileHarness(RaisingBroker(), strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert secret not in caplog.text
+    assert "reconcile_unfiltered_positions_read_failed" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
 
 
 def test_reconcile_degraded_confirm_read_preserves_position(monkeypatch):

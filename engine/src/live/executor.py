@@ -10733,16 +10733,26 @@ class StrategyExecutor:
     async def _notify_post_session_flatten_stuck(
         self, strategy: "LiveStrategy", ct_instrument: str, consecutive_failures: int
     ) -> None:
-        """#906/PR#916: page when a post-session safety flatten has FAILED
-        `_POST_SESSION_FLATTEN_ALERT_AFTER`+ consecutive ticks. The order is kept
-        pending and retried every 5s, but a persistent broker/webhook outage would
-        otherwise retry silently while a real position stays open outside RTH.
+        """#906/PR#916: page when a post-session safety flatten remains unresolved.
+        Normal transient failures remain pending and retry every 5s. An ambiguous
+        CrossTrade close is page-only because it may already have canceled OCO legs;
+        that case routes to the strict manual-verification safety pager.
         Deduped (per account+base key) so the 5s retry loop doesn't spam.
 
         #1871: same #239/#231 M2 ordering as `_notify_flatten_cross_close_blocked`
         — forward-test (SimRalph-*) rows suppress before creds-check and dedup,
         and the creds-check runs before dedup so a silent no-op run can never
         burn the dedup window."""
+        recovery_suppressed = self.broker == "crosstrade" and bool(
+            getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
+        )
+        if recovery_suppressed:
+            # This path cannot retry: a possible earlier closeposition may
+            # already have canceled OCO protection. Use the retained, strict
+            # safety pager with manual-verification wording.
+            self._schedule_session_close_safety_page(strategy, ct_instrument)
+            return
         if not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=post_session_flatten_stuck strategy_id=%d account=%s",
@@ -10755,34 +10765,45 @@ class StrategyExecutor:
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
             return
-        from src.live._alert_dedup import should_fire
+        from src.live._alert_dedup import has_fired_once, record_fired_once
         acct = (strategy.broker_account_name or "").strip().lower()
         base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
-        if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
-            record_fire(
-                "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_DROP, delivered=False,
+        subject = f"{acct}:{base}"
+        alert_type = "post_session_flatten_stuck"
+        try:
+            if await has_fired_once(alert_type, subject):
+                record_fire(
+                    alert_type, subject, severity=SEVERITY_CRITICAL,
+                    delivery_action=ACTION_DROP, delivered=False,
+                )
+                return
+        except Exception as exc:  # noqa: BLE001 — dedup outage must not suppress a safety page
+            log.critical(
+                "post_session_flatten_stuck_dedup_read_failed: error_type=%s",
+                type(exc).__name__,
             )
-            return
         msg = (
             "🚨 <b>Post-session flatten STUCK (#906)</b>\n\n"
-            f"Strategy {strategy.id} on <b>{strategy.broker_account_name}</b> / {ct_instrument}: "
-            f"the post-session safety flatten has failed <b>{consecutive_failures}</b> consecutive "
-            "ticks. The order is kept pending and retried every 5s, but a real position may be "
+            f"Strategy {html.escape(str(strategy.id))} on <b>{html.escape(str(strategy.broker_account_name or 'unknown'))}</b> / "
+            f"{html.escape(str(ct_instrument))}: the post-session safety flatten has failed "
+            f"<b>{int(consecutive_failures)}</b> consecutive ticks. The order is kept pending and retried every 5s, but a real position may be "
             "open outside RTH.\n\n"
             "Check CrossTrade/NinjaTrader connectivity and flatten manually if the position is live."
         )
-        delivered = False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-                delivered = True
-        except Exception as e:
-            log.warning("telegram_post_session_flatten_stuck_failed: %s", str(e))
+        delivered = await self._send_telegram(msg)
         record_fire(
-            "post_session_flatten_stuck", f"{acct}:{base}", severity=SEVERITY_CRITICAL, delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            alert_type, subject, severity=SEVERITY_CRITICAL,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
+        if delivered:
+            try:
+                await record_fired_once(alert_type, subject)
+            except Exception as exc:  # noqa: BLE001 — confirmed page is safer than duplicate suppression
+                log.critical(
+                    "post_session_flatten_stuck_dedup_write_failed: error_type=%s",
+                    type(exc).__name__,
+                )
 
     async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
         """PR #623: deduped page when _feed_recovery_loop has stopped completing
@@ -11817,9 +11838,10 @@ class StrategyExecutor:
         )
         msg = (
             "🚨 <b>Ralph orphan: automatic recovery suppressed</b>\n\n"
-            f"Strategy id: {strategy.id}\nInstrument: {instrument}\n"
-            f"Account: {strategy.broker_account_name}\n\n"
-            f"Reason: {reason}\n\n"
+            f"Strategy id: {html.escape(str(strategy.id))}\n"
+            f"Instrument: {html.escape(str(instrument))}\n"
+            f"Account: {html.escape(str(strategy.broker_account_name or 'unknown'))}\n\n"
+            f"Reason: {html.escape(str(reason))}\n\n"
             "No recovery cancel or counter-order was sent. Verify the live position "
             "and working orders in NinjaTrader. If the account is exposed, flatten it "
             "manually; reconcile the ledger, and clear quarantine only after broker "
@@ -11999,8 +12021,8 @@ class StrategyExecutor:
                 opened_at = row.opened_at
         except Exception as e:  # noqa: BLE001 — DB read failure must not throw into the tick
             log.warning(
-                "heartbeat_open_time_db_read_failed: strategy_id=%d error=%s — using in-memory fallback",
-                strategy.id, str(e),
+                "heartbeat_open_time_db_read_failed: strategy_id=%d error_type=%s — using in-memory fallback",
+                strategy.id, type(e).__name__,
             )
 
         if opened_at is None:
@@ -12045,8 +12067,8 @@ class StrategyExecutor:
                 # The configured close remains a known fallback deadline; the
                 # independent monitor handles product-calendar failure.
                 log.warning(
-                    "session_reconcile_product_calendar_unavailable: strategy_id=%d error=%s",
-                    strategy.id, exc,
+                    "session_reconcile_product_calendar_unavailable: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
                 )
                 early_close = None
             if early_close is not None:
@@ -12092,8 +12114,8 @@ class StrategyExecutor:
             early_close = self._session_product_early_close(strategy, now)
         except Exception as exc:  # noqa: BLE001 — unsafe schedule is page-only
             log.error(
-                "session_flatten_deadline_calendar_unavailable: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "session_flatten_deadline_calendar_unavailable: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return False
         if early_close is not None:
@@ -12123,8 +12145,8 @@ class StrategyExecutor:
             product_close = self._session_product_early_close(strategy, close)
         except Exception as exc:  # noqa: BLE001 — don't invent a dedup deadline
             log.warning(
-                "session_flatten_dedup_deadline_unavailable: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "session_flatten_dedup_deadline_unavailable: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return None
         if product_close is not None:
@@ -12155,8 +12177,8 @@ class StrategyExecutor:
                 early_close = self._session_product_early_close(strategy, now)
             except Exception as exc:  # noqa: BLE001 — page when deadline cannot be sourced
                 log.error(
-                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d error=%s",
-                    strategy.id, exc,
+                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
                 )
                 self._record_session_flatten_calendar_failure(strategy, now)
                 # A calendar lookup failure is not evidence that the close
@@ -12194,8 +12216,8 @@ class StrategyExecutor:
                     product_close = self._session_product_early_close(strategy, close)
                 except Exception as exc:  # noqa: BLE001 — unknown past deadline, retry next monitor tick
                     log.error(
-                        "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
-                        strategy.id, session_date, exc,
+                        "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error_type=%s",
+                        strategy.id, session_date, type(exc).__name__,
                     )
                     self._record_session_flatten_calendar_failure(strategy, now)
                     return None
@@ -12235,8 +12257,8 @@ class StrategyExecutor:
                 product_close = self._session_product_early_close(strategy, close)
             except Exception as exc:  # noqa: BLE001 — unknown past deadline, retry next monitor tick
                 log.error(
-                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error=%s",
-                    strategy.id, close.date(), exc,
+                    "session_flatten_missed_close_calendar_unavailable: strategy_id=%d date=%s error_type=%s",
+                    strategy.id, close.date(), type(exc).__name__,
                 )
                 self._record_session_flatten_calendar_failure(strategy, now)
                 return None
@@ -12294,8 +12316,8 @@ class StrategyExecutor:
             opened_at = opened_at.astimezone(ZoneInfo(strategy.session.timezone))
         except Exception as exc:  # noqa: BLE001 — unknown anchor errs toward alert
             log.warning(
-                "session_position_open_time_unavailable: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "session_position_open_time_unavailable: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return None
 
@@ -12716,7 +12738,10 @@ class StrategyExecutor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — one malformed seat cannot kill the timer
-                log.exception("session_flatten_deadline_monitor_error: error=%s", exc)
+                log.error(
+                    "session_flatten_deadline_monitor_error: error_type=%s",
+                    type(exc).__name__,
+                )
             await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
 
     def _claim_ambiguous_close_intent(
@@ -12775,8 +12800,8 @@ class StrategyExecutor:
                 return False
         except Exception as exc:
             log.critical(
-                "close_intent_claim_failed: strategy_id=%d instrument=%s error=%s",
-                strategy.id, instrument, exc,
+                "close_intent_claim_failed: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
             )
             return False
         strategy.orphan_quarantined_at = strategy.orphan_quarantined_at or now
@@ -12826,8 +12851,8 @@ class StrategyExecutor:
                 return False
         except Exception as exc:  # noqa: BLE001 — a failed release must keep the safety latch
             log.critical(
-                "unexecuted_close_intent_release_failed: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "unexecuted_close_intent_release_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return False
         strategy.orphan_quarantined_at = None
@@ -12876,8 +12901,8 @@ class StrategyExecutor:
                 return False
         except Exception as exc:
             log.critical(
-                "close_intent_clear_failed: strategy_id=%d error=%s",
-                strategy.id, exc,
+                "close_intent_clear_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
             )
             return False
         strategy.orphan_quarantined_at = None
@@ -13227,8 +13252,8 @@ class StrategyExecutor:
                 ).fetchall()
         except Exception as exc:  # noqa: BLE001 — no event evidence means no ledger close
             log.warning(
-                "session_flatten_native_order_event_read_failed: strategy_id=%d order_id=%s error=%s",
-                strategy.id, order_id, exc,
+                "session_flatten_native_order_event_read_failed: strategy_id=%d order_id=%s error_type=%s",
+                strategy.id, order_id, type(exc).__name__,
             )
             return None
         expected_action = "sell" if position_qty > 0 else "buytocover"
@@ -14058,8 +14083,8 @@ class StrategyExecutor:
                 return False
         except Exception as error:
             log.critical(
-                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error=%s",
-                strategy.id, order_db_id, str(error), exc_info=True,
+                "unconfirmed_entry_quarantine_persist_failed: strategy_id=%d order_id=%d error_type=%s",
+                strategy.id, order_db_id, type(error).__name__,
             )
             return False
 
@@ -14150,8 +14175,8 @@ class StrategyExecutor:
                     )
             except Exception as e:
                 log.critical(
-                    "orphan_quarantine_persist_failed: strategy_id=%d suppressed=%s error=%s",
-                    strategy.id, recovery_suppressed, str(e),
+                    "orphan_quarantine_persist_failed: strategy_id=%d suppressed=%s error_type=%s",
+                    strategy.id, recovery_suppressed, type(e).__name__,
                 )
         elif suppress_recovery:
             # An earlier non-suppressed quarantine may predate an ambiguous
@@ -14173,8 +14198,8 @@ class StrategyExecutor:
                     )
             except Exception as e:
                 log.critical(
-                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
         if first_quarantine:
             log.error(
@@ -14305,9 +14330,9 @@ class StrategyExecutor:
                         and bool(row.orphan_recovery_suppressed)
                     )
             except Exception as exc:
-                persistence_error = str(exc)
+                persistence_error = type(exc).__name__
                 log.critical(
-                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error=%s",
+                    "orphan_recovery_suppression_persist_failed: strategy_id=%d error_type=%s",
                     strategy.id, persistence_error,
                 )
             reason = (
@@ -14373,8 +14398,8 @@ class StrategyExecutor:
                 await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
             except Exception as e:  # noqa: BLE001
                 log.error(
-                    "recovered_seat_leftover_leg_net_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "recovered_seat_leftover_leg_net_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
 
         from sqlalchemy import text
@@ -14431,8 +14456,8 @@ class StrategyExecutor:
                 # durable suppression/quarantine state, it must not infer
                 # permission from an older in-memory snapshot.
                 log.critical(
-                    "orphan_recovery_db_recheck_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "orphan_recovery_db_recheck_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
                 return
 
@@ -14537,10 +14562,10 @@ class StrategyExecutor:
                 # A degraded or unscoped read is not permission to cancel
                 # protective orders or place a market order.
                 log.warning(
-                    "orphan_recovery_broker_precheck_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "orphan_recovery_broker_precheck_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
-                last_detail = {"precheck_error": str(e)}
+                last_detail = {"precheck_error": type(e).__name__}
                 continue
 
             # Recheck the halt buffer after the REST read and immediately before
@@ -14593,10 +14618,10 @@ class StrategyExecutor:
                 )
             except Exception as e:
                 log.error(
-                    "orphan_recovery_exception: strategy_id=%d attempt=%d error=%s",
-                    strategy.id, recovery_attempts, str(e),
+                    "orphan_recovery_exception: strategy_id=%d attempt=%d error_type=%s",
+                    strategy.id, recovery_attempts, type(e).__name__,
                 )
-                detail = {"unexpected_error": str(e)}
+                detail = {"unexpected_error": type(e).__name__}
                 ok = False
 
             # #841 HIGH-1: once any attempt SKIPS the global cancel, the seat's own
@@ -14616,8 +14641,8 @@ class StrategyExecutor:
                     await self._reverify_fleet_brackets_after_global_cancel(strategy.id)
                 except Exception as e:  # noqa: BLE001
                     log.error(
-                        "fleet_bracket_reverify_failed: strategy_id=%d error=%s",
-                        strategy.id, str(e),
+                        "fleet_bracket_reverify_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(e).__name__,
                     )
 
             last_detail = detail
@@ -14638,8 +14663,8 @@ class StrategyExecutor:
                     strategy._last_entry_bar_time = None
             except Exception as e:
                 log.warning(
-                    "orphan_recovery_close_position_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+                    "orphan_recovery_close_position_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(e).__name__,
                 )
             if not close_durable:
                 log.error(
@@ -14668,8 +14693,8 @@ class StrategyExecutor:
                     await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
                 except Exception as e:  # noqa: BLE001
                     log.error(
-                        "recovered_seat_leftover_leg_net_failed: strategy_id=%d error=%s",
-                        strategy.id, str(e),
+                        "recovered_seat_leftover_leg_net_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(e).__name__,
                     )
             # V4.1.40 (issue #239): Suppress orphan-recovery success alert on
             # forward-testing rows. The log line above is the audit trail.
@@ -14770,9 +14795,9 @@ class StrategyExecutor:
             return int(row.n) if row is not None else 0
         except Exception as e:  # noqa: BLE001
             log.warning(
-                "count_open_sibling_positions_failed: exclude=%d error=%s — "
+                "count_open_sibling_positions_failed: exclude=%d error_type=%s — "
                 "assuming siblings exposed (skip global cancel) (#831)",
-                exclude_strategy_id, str(e),
+                exclude_strategy_id, type(e).__name__,
             )
             return 1
 
@@ -14814,9 +14839,9 @@ class StrategyExecutor:
             positions = await self.ct_trader.get_positions(None, raise_on_degraded=True)
         except Exception as e:  # noqa: BLE001
             log.warning(
-                "count_open_sibling_positions_broker_failed: exclude_account=%s error=%s — "
+                "count_open_sibling_positions_broker_failed: exclude_account=%s error_type=%s — "
                 "assuming siblings exposed (skip global cancel) (#841)",
-                exclude_account_name, str(e),
+                exclude_account_name, type(e).__name__,
             )
             return 1
         exclude_root = instrument_root(exclude_instrument)
@@ -14865,8 +14890,8 @@ class StrategyExecutor:
             open_ids = {r.live_strategy_id for r in rows}
         except Exception as e:  # noqa: BLE001
             log.error(
-                "fleet_bracket_reverify_query_failed: exclude=%d error=%s",
-                exclude_strategy_id, str(e),
+                "fleet_bracket_reverify_query_failed: exclude=%d error_type=%s",
+                exclude_strategy_id, type(e).__name__,
             )
             return
 
@@ -14887,9 +14912,9 @@ class StrategyExecutor:
             broker_open = [p for p in positions if getattr(p, "net_pos", 0) != 0]
         except Exception as e:  # noqa: BLE001
             log.warning(
-                "fleet_bracket_reverify_broker_query_failed: exclude=%d error=%s — "
+                "fleet_bracket_reverify_broker_query_failed: exclude=%d error_type=%s — "
                 "re-verifying DB-booked siblings only (#841)",
-                exclude_strategy_id, str(e),
+                exclude_strategy_id, type(e).__name__,
             )
 
         def _broker_has_open(seat) -> bool:
@@ -15045,8 +15070,8 @@ class StrategyExecutor:
             # No running loop (sync unit-test context). The ERROR log above is the
             # durable record; the telegram is best-effort.
             log.warning(
-                "leftover_legs_page_schedule_failed: strategy_id=%d error=%s",
-                strategy.id, str(e),
+                "leftover_legs_page_schedule_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(e).__name__,
             )
 
     def _orphan_retry_due(self, strategy_id: int) -> bool:
@@ -15116,8 +15141,8 @@ class StrategyExecutor:
                 return
         except Exception as e:
             log.error(
-                "orphan_clear_persist_failed: strategy_id=%d error=%s",
-                strategy.id, str(e),
+                "orphan_clear_persist_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(e).__name__,
             )
             return
         strategy.orphan_quarantined_at = None
@@ -15128,6 +15153,7 @@ class StrategyExecutor:
             self._orphan_retry_state.pop(strategy.id, None)
         if hasattr(self, "_recovery_tasks"):
             self._recovery_tasks.pop(strategy.id, None)
+
         # PR #230 review CRITICAL #3: do the ack DELETE SYNCHRONOUSLY here,
         # not via asyncio.ensure_future. The fire-and-forget version had a
         # real race: if _clear_orphan_state was called during shutdown, the
@@ -15150,8 +15176,8 @@ class StrategyExecutor:
                 )
         except Exception as e:
             log.warning(
-                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error=%s",
-                strategy.id, str(e),
+                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(e).__name__,
             )
 
     @staticmethod
@@ -19844,9 +19870,9 @@ class StrategyExecutor:
                 """), {"account": account, "symbol": symbol_root.upper()}).fetchone()
         except Exception as e:
             log.warning(
-                "canary_lease_lookup_failed: account=%s symbol=%s error=%s "
+                "canary_lease_lookup_failed: account=%s symbol=%s error_type=%s "
                 "— treating as UNLEASED (orphan handling proceeds)",
-                account, symbol_root, str(e),
+                account, symbol_root, type(e).__name__,
             )
             return None
 
@@ -19938,9 +19964,9 @@ class StrategyExecutor:
                         open_ledger_rows.setdefault(int(sid), []).append(row)
             except Exception as ledger_error:
                 log.critical(
-                    "reconcile_open_ledger_query_failed: strategy_ids=%s error=%s "
+                    "reconcile_open_ledger_query_failed: strategy_ids=%s error_type=%s "
                     "— refusing equality-based flat confirmation for this cycle",
-                    flat_strategy_ids, str(ledger_error), exc_info=True,
+                    flat_strategy_ids, type(ledger_error).__name__,
                 )
                 ledger_probe_failed = True
 
@@ -19971,8 +19997,8 @@ class StrategyExecutor:
         except Exception as exc:
             timing_outcome = "error"
             log.critical(
-                "reconcile_unfiltered_positions_read_failed: error=%s — preserving every position this cycle",
-                str(exc),
+                "reconcile_unfiltered_positions_read_failed: error_type=%s — preserving every position this cycle",
+                type(exc).__name__,
             )
             return
         finally:
@@ -20091,8 +20117,8 @@ class StrategyExecutor:
                     except Exception as save_error:
                         log.critical(
                             "reconcile_ledger_state_restore_save_failed: strategy_id=%d "
-                            "error=%s — runtime remains non-flat for retry",
-                            strategy.id, str(save_error), exc_info=True,
+                            "error_type=%s — runtime remains non-flat for retry",
+                            strategy.id, type(save_error).__name__,
                         )
                         continue
                 # Positions in sync — clear any pending mismatch alert dedup state
@@ -20234,8 +20260,8 @@ class StrategyExecutor:
                 except Exception as _e:
                     timing_outcome = "error"
                     log.warning(
-                        "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
-                        strategy.id, str(_e),
+                        "reconcile_confirm_failed: strategy_id=%d error_type=%s — preserving position",
+                        strategy.id, type(_e).__name__,
                     )
                     continue
                 finally:
@@ -20317,8 +20343,8 @@ class StrategyExecutor:
                     )
                 except Exception as page_error:  # noqa: BLE001 — surface alert failure explicitly
                     log.critical(
-                        "reconcile_orphan_quarantine_page_failed: strategy_id=%d account=%s error=%s",
-                        strategy.id, strategy.broker_account_name, page_error,
+                        "reconcile_orphan_quarantine_page_failed: strategy_id=%d account=%s error_type=%s",
+                        strategy.id, strategy.broker_account_name, type(page_error).__name__,
                     )
                 continue
 
@@ -20370,8 +20396,8 @@ class StrategyExecutor:
                 except Exception as e:
                     timing_outcome = "partial"
                     log.warning(
-                        "follower_reconcile_error: strategy_id=%d error=%s",
-                        strategy.id, str(e),
+                        "follower_reconcile_error: strategy_id=%d error_type=%s",
+                        strategy.id, type(e).__name__,
                     )
                 finally:
                     self._timing_reconcile_follower_task = None
