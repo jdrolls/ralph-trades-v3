@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="ralph1617_copier_observation_$$"
 PW='copier_admin_pw'
 CAP_PW='copier_capability_pw'
+CAP_LOGIN_PW='copier_capability_login_pw'
 DB='copier_observation_test'
 cleanup() { docker rm -f "$C" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -22,7 +23,7 @@ done
 docker exec "$C" pg_isready -U postgres >/dev/null 2>&1 || fail 'postgres never became ready'
 
 admin() { docker exec -e PGPASSWORD="$PW" -i "$C" psql -X -v ON_ERROR_STOP=1 -U postgres -d "$DB" "$@"; }
-cap() { docker exec -e PGPASSWORD="$CAP_PW" -i "$C" psql -X -v ON_ERROR_STOP=1 -U ralph_production_capability -d "$DB" "$@"; }
+cap() { docker exec -e PGPASSWORD="$CAP_LOGIN_PW" -e PGOPTIONS='-c role=ralph_production_capability' -i "$C" psql -X -v ON_ERROR_STOP=1 -U ralph_capability_login -d "$DB" "$@"; }
 runtime() { docker exec -e PGPASSWORD=ralph_test_pw -i "$C" psql -X -v ON_ERROR_STOP=1 -U ralph -d "$DB" "$@"; }
 scalar() { admin -Atq -c "$1"; }
 
@@ -41,8 +42,11 @@ admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/nu
 # additive production migrations must be safe after an interrupted/duplicate
 # operator invocation.
 admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/null
-admin -c "ALTER ROLE ralph_production_capability LOGIN PASSWORD '$CAP_PW';" >/dev/null
+admin -c "CREATE ROLE ralph_capability_login LOGIN PASSWORD '$CAP_LOGIN_PW'; GRANT ralph_production_capability TO ralph_capability_login;" >/dev/null
 admin -c "INSERT INTO public.production_capability_copier_observer_keys(key_id,observer_id,observer_host,observer_session_id,secret) VALUES ('observer-key-1','observer-a','host-a','session-a',decode(repeat('11',32),'hex'));" >/dev/null
+
+[[ "$(cap -Atq -c "SELECT session_user || ':' || current_user || ':' || pg_has_role(session_user, 'ralph_production_capability', 'member');")" == 'ralph_capability_login:ralph_production_capability:true' ]] || fail 'NOLOGIN capability member SET ROLE shape'
+pass 'NOLOGIN capability role is reached through a login member'
 
 SCOPE='{"host":null,"account_id":null,"instrument":null,"order_id":null,"copier_id":"copier-a","quantity":null,"feed":null,"side":null,"provider":null}'
 admin >/dev/null <<SQL
@@ -170,14 +174,25 @@ admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WH
 admin >/dev/null 2>&1 <<'SQL' &
 BEGIN;
 SELECT is_active FROM public.production_capability_kill_switch WHERE singleton FOR UPDATE;
+SELECT pg_advisory_lock(1617001);
 SELECT pg_sleep(2);
 COMMIT;
 SQL
 KILL_LOCKER=$!
-sleep 0.2
+# The advisory lock is acquired only after the kill-switch row lock, so this
+# poll is a deterministic signal that the row lock is held before the updater
+# and revalidation race starts.
+LOCK_READY=0
+for _ in $(seq 1 40); do
+  if admin -Atq -c "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=1617001 AND granted" | grep -qx 1; then
+    LOCK_READY=1
+    break
+  fi
+  sleep 0.05
+done
+[[ "$LOCK_READY" == 1 ]] || fail 'lock holder did not acquire deterministic synchronization lock'
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=true WHERE singleton" >/dev/null &
 KILL_UPDATER=$!
-sleep 0.2
 [[ "$(cap -Atq -c "$REVALIDATE")" == f ]] || fail 'post-claim guard accepted stale kill-switch state after lock wait'
 wait "$KILL_UPDATER"; wait "$KILL_LOCKER"
 pass 'post-claim guard resamples kill switch after lock wait'

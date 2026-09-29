@@ -92,7 +92,8 @@ CREATE OR REPLACE FUNCTION public.production_capability_record_copier_observatio
   p_observer_claim_id text, p_observer_signature text, p_xml_sha256 text, p_observed_at timestamptz
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-  IF (session_user <> current_user AND session_user <> 'ralph_production_capability')
+  IF NOT (session_user = current_user
+          OR pg_has_role(session_user, 'ralph_production_capability', 'member'))
      OR p_observation_id IS NULL OR p_observation_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
      OR p_durable_intent_id IS NULL
      OR p_copier_id IS NULL OR p_copier_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'
@@ -153,7 +154,8 @@ CREATE OR REPLACE FUNCTION public.production_capability_claim_copier_observation
 DECLARE observation public.production_capability_copier_observations%ROWTYPE;
 DECLARE intent public.production_capability_intents%ROWTYPE;
 BEGIN
-  IF (session_user <> current_user AND session_user <> 'ralph_production_capability')
+  IF NOT (session_user = current_user
+          OR pg_has_role(session_user, 'ralph_production_capability', 'member'))
      OR p_observation_id IS NULL OR p_durable_intent_id IS NULL
      OR p_execution_claim_id IS NULL OR p_copier_id IS NULL
      OR p_owner_id IS NULL OR p_owner_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
@@ -219,7 +221,8 @@ DECLARE
   killed boolean;
   now_at timestamptz;
 BEGIN
-  IF (session_user <> current_user AND session_user <> 'ralph_production_capability')
+  IF NOT (session_user = current_user
+          OR pg_has_role(session_user, 'ralph_production_capability', 'member'))
      OR p_durable_intent_id IS NULL OR p_execution_claim_id IS NULL
      OR p_owner_id IS NULL OR p_owner_id !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
      OR p_observation_id IS NULL THEN RETURN false; END IF;
