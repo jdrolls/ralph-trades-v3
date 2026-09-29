@@ -128,6 +128,7 @@ class _ExitHarness:
         self.md_feed.get_bars.return_value = empty_bars
         self.close_position_calls: list = []
         self.save_state_calls: list = []
+        self._last_mismatch_alert_sent: dict = {}
         self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
         self.closed_market_alerts: list = []
         self.reconcile_alerts: list = []
@@ -460,6 +461,7 @@ class _ReconcileHarness:
         empty_bars.empty = True
         self.md_feed.get_bars.return_value = empty_bars
         self.close_position_calls: list = []
+        self._last_mismatch_alert_sent: dict = {}
         self.running = True
         self.fake_now = datetime(2026, 9, 28, 12, 20, tzinfo=timezone.utc)
         self.closed_market_alerts: list = []
@@ -622,7 +624,7 @@ def test_reconcile_unknown_market_state_does_not_claim_missed_deadline(monkeypat
     assert harness.close_position_calls == []
     assert strategy.current_position == 1
     assert harness.closed_market_alerts == []
-    assert len(harness.reconcile_alerts) == 2
+    assert len(harness.reconcile_alerts) == 1
 
 
 def test_reconcile_partial_empty_snapshots_without_native_fill_preserve_open_row(monkeypatch):
@@ -640,7 +642,7 @@ def test_reconcile_partial_empty_snapshots_without_native_fill_preserve_open_row
     assert harness.close_position_calls == []
     assert strategy.current_position == 1
     assert harness.closed_market_alerts == []
-    assert len(harness.reconcile_alerts) == 2
+    assert len(harness.reconcile_alerts) == 1
 
 
 def test_reconcile_matches_normalized_account_identity(monkeypatch):
@@ -688,7 +690,7 @@ def test_market_reopen_after_restart_requires_durable_native_fill(monkeypatch):
     assert harness.close_position_calls == []
     assert strategy.current_position == 1
     assert harness.closed_market_alerts == []
-    assert len(harness.reconcile_alerts) == 2
+    assert len(harness.reconcile_alerts) == 1
 
 
 if __name__ == "__main__":

@@ -6049,9 +6049,19 @@ class StrategyExecutor:
                     # An in-session native bridge lag is a reconciliation
                     # mismatch, not a missed session deadline. Unknown calendar
                     # state also avoids asserting that a deadline was missed.
-                    await self._notify_reconcile_mismatch(
-                        strategy, instrument, int(strategy.current_position), 0,
+                    now_monotonic = _time_mod.monotonic()
+                    mismatch_pages = getattr(self, "_last_mismatch_alert_sent", None)
+                    if mismatch_pages is None:
+                        mismatch_pages = {}
+                        self._last_mismatch_alert_sent = mismatch_pages
+                    last_page = mismatch_pages.get(
+                        strategy.id, 0.0,
                     )
+                    if now_monotonic - last_page > 300:
+                        mismatch_pages[strategy.id] = now_monotonic
+                        await self._notify_reconcile_mismatch(
+                            strategy, instrument, int(strategy.current_position), 0,
+                        )
             except Exception as exc:  # noqa: BLE001 — page failure cannot authorize a phantom close
                 log.warning(
                     "broker_flat_native_exit_alert_failed: strategy_id=%d class=%s error=%s",

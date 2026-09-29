@@ -18,6 +18,8 @@ test_follower_account_validation.py). Skipped without ib_async.
 """
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -331,6 +333,12 @@ def _reconcile_executor(positions, *, recent_fill: bool, strat) -> StrategyExecu
     ex._last_mismatch_alert_sent = {}
     ex._notify_reconcile_mismatch = AsyncMock(return_value=None)
     ex._had_recent_broker_fill = MagicMock(return_value=recent_fill)
+    ex._market_safety_now = MagicMock(return_value=datetime(2026, 9, 28, 12, 20))
+    ex._is_cme_market_open = MagicMock(return_value=True)
+    ex._lookup_native_exit_fill_for_open_position = MagicMock(return_value=0.0)
+    ex._closed_market_exit_lookup_at = {}
+    ex._closed_market_flat_alerted_dates = {}
+    ex._notify_flatten_deadline_missed = AsyncMock(return_value=None)
     ex._close_position = MagicMock(return_value=None)
     ex._save_strategy_state = MagicMock(return_value=None)
     ex.md_feed = SimpleNamespace(get_bars=MagicMock(return_value=SimpleNamespace(empty=True)))
@@ -339,15 +347,22 @@ def _reconcile_executor(positions, *, recent_fill: bool, strat) -> StrategyExecu
 
 @pytest.mark.asyncio
 async def test_reconcile_benign_db_lag_suppresses_page():
-    """db_pos=+1, broker flat, recent fill → _notify called with suppress_telegram=True."""
+    """Recent fill suppression stays auditable; missing native proof still pages once."""
     strat = _strategy(db_pos=1, followers=())  # no followers → skip follower sweep
     ex = _reconcile_executor([], recent_fill=True, strat=strat)  # broker flat
-    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+    real_sleep = asyncio.sleep
+
+    async def _yielding_sleep(seconds):
+        await real_sleep(0)
+
+    with patch("src.live.executor.asyncio.sleep", _yielding_sleep):
         await ex._reconcile_positions()
-    ex._notify_reconcile_mismatch.assert_called_once()
-    assert ex._notify_reconcile_mismatch.call_args.kwargs.get("suppress_telegram") is True
-    # dedup timer NOT bumped on a suppressed page
-    assert ex._last_mismatch_alert_sent == {}
+    assert ex._notify_reconcile_mismatch.await_count == 2
+    calls = ex._notify_reconcile_mismatch.await_args_list
+    assert calls[0].kwargs.get("suppress_telegram") is True
+    assert calls[1].kwargs.get("suppress_telegram") in (None, False)
+    # Only the unsuppressed alert bumps the page dedupe timer.
+    assert strat.id in ex._last_mismatch_alert_sent
 
 
 @pytest.mark.asyncio
