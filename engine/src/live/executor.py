@@ -11462,8 +11462,14 @@ class StrategyExecutor:
         from src.live._alert_dedup import has_fired_once, record_fired_once
 
         subject = self._orphan_alert_subject(strategy)
-        if await has_fired_once("session_close_safety", subject):
-            return True
+        try:
+            if await has_fired_once("session_close_safety", subject):
+                return True
+        except Exception as exc:  # noqa: BLE001 — a DB outage cannot suppress the safety page
+            log.critical(
+                "session_close_safety_page_dedup_read_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
 
         recovery_guidance = (
             "Automatic recovery and counter-orders are suppressed for this session event. "
@@ -11512,14 +11518,26 @@ class StrategyExecutor:
                     strategy.id, attempt, error,
                 )
 
-        record_fire(
-            "session_close_safety", subject,
-            severity=SEVERITY_CRITICAL,
-            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
-            delivered=delivered, message=msg,
-        )
+        try:
+            record_fire(
+                "session_close_safety", subject,
+                severity=SEVERITY_CRITICAL,
+                delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+                delivered=delivered, message=msg,
+            )
+        except Exception as exc:  # noqa: BLE001 — audit outage cannot undo an operator page
+            log.critical(
+                "session_close_safety_page_audit_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
         if delivered:
-            await record_fired_once("session_close_safety", subject)
+            try:
+                await record_fired_once("session_close_safety", subject)
+            except Exception as exc:  # noqa: BLE001 — the page was delivered; avoid a duplicate
+                log.critical(
+                    "session_close_safety_page_dedup_write_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
         return delivered
 
     async def _notify_recovery_suppressed(

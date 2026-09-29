@@ -449,6 +449,31 @@ async def test_session_safety_page_audits_missing_credentials_without_dedup_burn
     assert all(call.kwargs["delivery_action"] == "drop" for call in record_fire.call_args_list)
 
 
+@pytest.mark.asyncio
+async def test_session_safety_page_sends_when_dedup_database_is_down(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dedup read outage must not prevent the critical operator page."""
+    strat = _full_strat("SimRalph-4")
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    record_fire = MagicMock()
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings_with_telegram())
+    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
+    monkeypatch.setattr(
+        "src.live._alert_dedup.has_fired_once", AsyncMock(side_effect=OSError("db down")),
+    )
+    monkeypatch.setattr("src.live._alert_dedup.record_fired_once", AsyncMock())
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+
+    assert await executor._deliver_session_close_safety_page(strat, "MES", 1) is True
+    fake_client.post.assert_awaited_once()
+    assert record_fire.call_args.kwargs["severity"] == "CRITICAL"
+    assert record_fire.call_args.kwargs["delivered"] is True
+
+
 def test_notify_flatten_failure_fires_on_copy_trade(
     executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
 ) -> None:
