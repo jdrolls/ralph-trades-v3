@@ -125,7 +125,7 @@ async def test_resolves_during_settle_does_not_flatten():
 
 
 @pytest.mark.asyncio
-async def test_still_naked_after_settle_flattens():
+async def test_still_naked_after_settle_defers_without_native_fill_proof():
     ex = _executor()
     ex.ct_trader = StrictFollowerBroker()
     _use_open_market_seam(ex)
@@ -133,9 +133,9 @@ async def test_still_naked_after_settle_flattens():
 
     await _handle_and_drain(ex, _strategy())
 
-    ex.ct_trader.flatten_position.assert_awaited_once_with(FOLLOWER, INSTRUMENT)
-    assert ex.ct_trader.is_flat(FOLLOWER, INSTRUMENT)
-    assert _auto_flatten_actions(ex) == ["ct_closeposition_sent"]
+    ex.ct_trader.flatten_position.assert_not_awaited()
+    assert not ex.ct_trader.is_flat(FOLLOWER, INSTRUMENT)
+    assert _auto_flatten_actions(ex) == ["follower_close_deferred_native_proof_unavailable"]
     row = next(
         call.kwargs
         for call in ex._record_rejection_event.call_args_list
@@ -143,8 +143,11 @@ async def test_still_naked_after_settle_flattens():
     )
     assert row["follower_account"] == FOLLOWER
     assert row["instrument"] == INSTRUMENT
-    assert row["action_taken"] == "ct_closeposition_sent"
-    ex._notify_auto_flatten.assert_awaited_once()
+    assert row["action_taken"] == "follower_close_deferred_native_proof_unavailable"
+    assert row["follower_pos"] == 1
+    ex._notify_auto_flatten.assert_awaited_once_with(
+        _strategy(), FOLLOWER, 1, "follower_close_deferred_native_proof_unavailable",
+    )
 
 
 @pytest.mark.asyncio
@@ -233,8 +236,8 @@ async def test_audit_row_carries_post_settle_positions():
 
     await _handle_and_drain(ex, _strategy())
 
-    ex.ct_trader.flatten_position.assert_awaited_once_with(FOLLOWER, INSTRUMENT)
-    assert ex.ct_trader.is_flat(FOLLOWER, INSTRUMENT)
+    ex.ct_trader.flatten_position.assert_not_awaited()
+    assert not ex.ct_trader.is_flat(FOLLOWER, INSTRUMENT)
     row = next(
         call.kwargs
         for call in ex._record_rejection_event.call_args_list
@@ -245,7 +248,8 @@ async def test_audit_row_carries_post_settle_positions():
     assert row["sim_pos"] == 0
     assert row["follower_pos"] == 2
     assert row["reason"] == "sim_flat_follower_open"
-    assert row["action_taken"] == "ct_closeposition_sent"
+    assert row["action_taken"] == "follower_close_deferred_native_proof_unavailable"
+    ex._notify_follower_divergence.assert_awaited_once()
 
 
 @pytest.mark.asyncio
