@@ -27,7 +27,13 @@ import {
 } from '../lib/live-strategy-config';
 import { parseBoundedInt } from '../lib/query-params';
 import { parseFastActivation } from '../lib/fast-activation-contract';
-import { activatePropFarm, awaitOptionalTelemetry, POST_COMMIT_TELEMETRY_TIMEOUT_MS, warnStopFloorProxyRisk } from '../lib/fast-activation';
+import {
+  activatePropFarm,
+  awaitOptionalTelemetry,
+  POST_COMMIT_TELEMETRY_TIMEOUT_MS,
+  resolveFastActivationRiskLimits,
+  warnStopFloorProxyRisk,
+} from '../lib/fast-activation';
 import {
   fetchAccountHistory,
   fetchDailyBreakdown,
@@ -1076,6 +1082,19 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
           updated_at = NOW()
         RETURNING *
       `;
+      // Validate the literal values that the upsert actually returned, rather
+      // than request fields or a pre-upsert read. Omitted fields can preserve a
+      // corrupt disabled-row value; an explicit replacement is already present
+      // here and is therefore allowed to repair it. No firm/model limit is
+      // consulted on this direct-enable path.
+      const effectiveRiskLimits = resolveFastActivationRiskLimits({
+        followers: [],
+        existingDailyLossLimit: rows[0]?.daily_loss_limit,
+        existingMaxDrawdown: rows[0]?.max_drawdown,
+      });
+      if (!effectiveRiskLimits.ok) {
+        throw Object.assign(new Error(effectiveRiskLimits.detail), { code: effectiveRiskLimits.code });
+      }
       const eligible = await q`
         SELECT COALESCE((live_strategy_activation_eligibility_for_values(
                  id, jsonb_build_object('is_enabled', TRUE)
@@ -1105,6 +1124,9 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }
     if ((err as any)?.code === 'eligibility_blocked') {
       return c.json({ error: (err as any).message, code: 'eligibility_blocked' }, 422);
+    }
+    if (['existing_risk_limit_negative', 'existing_risk_limit_invalid', 'requested_risk_limit_nonfinite'].includes((err as any)?.code)) {
+      return c.json({ error: (err as any).message, code: (err as any).code }, 422);
     }
     throw err;
   }
