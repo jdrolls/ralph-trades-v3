@@ -101,6 +101,8 @@ def test_cli_requires_explicit_ids_and_typed_apply_confirmation():
     ])
     assert args.apply
     assert args.strategy_id == [491]
+    with pytest.raises(SystemExit):
+        repair._parse_args(["--strategy-id", "491", "--service-unit", "other.service"])
 
 
 class _DbRow:
@@ -118,7 +120,7 @@ def test_candidate_load_requires_account_contract_and_unique_seat(monkeypatch):
         recovery_suppressed=True, broker_account="SimRalph-100",
         instrument_id="YM.v.0", point_value=5.0, position_id=21720,
         contract_symbol="YM DEC26", effective_account="SimRalph-100",
-        quantity=-1, opened_at=object(), avg_entry_price=51795.0,
+        quantity=-1, opened_at=object(), avg_entry_price=51795.0, close_reason=None,
     )
     peer = SimpleNamespace(live_strategy_id=491, contract_symbol="YM DEC26")
     db = MagicMock()
@@ -152,7 +154,7 @@ def test_candidate_load_fails_closed_on_blank_or_mismatched_identity(
         recovery_suppressed=True, broker_account="SimRalph-100",
         instrument_id="YM.v.0", point_value=5.0, position_id=21720,
         contract_symbol=contract, effective_account=account,
-        quantity=-1, opened_at=object(), avg_entry_price=51795.0,
+        quantity=-1, opened_at=object(), avg_entry_price=51795.0, close_reason=None,
     )
     db = MagicMock()
     db.execute.return_value.fetchall.return_value = [candidate]
@@ -180,6 +182,7 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
         contract_symbol="YM DEC26", effective_account="SimRalph-100",
         broker_account="SimRalph-100", instrument_id="YM.v.0",
         orphan_quarantined_at=None, recovery_suppressed=False,
+        close_reason="sl_overlap_flatten",
     )
     locked = SimpleNamespace(
         id=21720, quantity=-1, opened_at=candidate.opened_at,
@@ -190,6 +193,7 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
         broker_account="SimRalph-100",
         strategy_winner_id="winner-1", sim_account_id=100,
         instrument_id="YM.v.0", point_value=5.0,
+        close_reason="sl_overlap_flatten",
     )
     db = MagicMock()
     calls = []
@@ -215,7 +219,7 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
     monkeypatch.setattr(repair, "get_db", lambda: context)
 
     receipt = SimpleNamespace(
-        price=51686.0, exit_day=date(2026, 9, 29),
+        price=51795.0, exit_day=date(2026, 9, 29),
         exit_at=datetime(2026, 9, 29, 13, 34, 4, tzinfo=timezone.utc),
         order_id="native-exit", fill_ids=[48738], event_id=5,
     )
@@ -225,29 +229,69 @@ def test_commit_is_atomic_cas_audited_strategy_update(monkeypatch):
     assert any("FOR UPDATE OF lp, ls" in sql for sql in statements)
     assert any("closed_at IS NULL AND quantity = :qty" in sql for sql in statements)
     pos_update = next((sql, params) for sql, params in calls if sql.startswith("UPDATE live_positions"))
-    assert "close_reason = :close_reason" in pos_update[0]
+    assert "close_reason = COALESCE(close_reason, :close_reason)" in pos_update[0]
     assert pos_update[1]["closed_at"] == datetime(2026, 9, 29, 13, 34, 4)
     assert pos_update[1]["close_reason"] == repair.CLOSE_REASON
+    assert pos_update[1]["old_close_reason"] == "sl_overlap_flatten"
     assert any("current_position = :qty" in sql for sql in statements)
     assert any("manual_flat_native_ledger_repair" in sql for sql in statements)
     audit_call = next((sql, params) for sql, params in calls if "FROM live_strategies_audit" in sql)
     assert "txid = txid_current()" in audit_call[0]
+    assert "changed_columns @> ARRAY['current_position']::text[]" in audit_call[0]
+    assert "before_daily" in audit_call[1] and "after_daily" in audit_call[1]
+    assert audit_call[1]["before_daily"] == audit_call[1]["after_daily"] == -20.0
+    assert audit_call[1]["before_total"] == audit_call[1]["after_total"] == 120.0
     assert "application_name = :application_name" in audit_call[0]
     assert audit_call[1]["application_name"] == repair.APPLICATION_NAME
     assert any("set_config('application_name'" in sql for sql in statements)
 
 
-def test_service_inactive_check_requires_explicit_inactive_state(monkeypatch):
+def test_service_gate_requires_fixed_units_zero_mainpid_and_no_executor(monkeypatch):
+    def all_stopped(command, **_kwargs):
+        if command[:3] == ["systemctl", "is-active", repair.EXECUTOR_SERVICE]:
+            return SimpleNamespace(stdout="inactive\n", returncode=3)
+        if command[:3] == ["systemctl", "show", "--property=MainPID"]:
+            return SimpleNamespace(stdout="0\n", returncode=0)
+        if command[:3] == ["systemctl", "is-active", repair.EXECUTOR_WATCHDOG_TIMER]:
+            return SimpleNamespace(stdout="inactive\n", returncode=3)
+        raise AssertionError(command)
+
+    monkeypatch.setattr(repair.subprocess, "run", all_stopped)
+    monkeypatch.setattr(repair, "_live_executor_process_present", lambda: False)
+    assert repair._service_is_inactive()
+    monkeypatch.setattr(repair, "_live_executor_process_present", lambda: True)
+    assert not repair._service_is_inactive()
+
+    monkeypatch.setattr(repair, "_live_executor_process_present", lambda: False)
     monkeypatch.setattr(
         repair.subprocess, "run",
-        lambda *_a, **_kw: SimpleNamespace(stdout="active\n"),
+        lambda command, **_kwargs: SimpleNamespace(
+            stdout=("active\n" if command[1] == "is-active" and command[-1] == repair.EXECUTOR_WATCHDOG_TIMER
+                    else "inactive\n" if command[1] == "is-active" else "0\n"),
+            returncode=0,
+        ),
     )
-    assert not repair._service_is_inactive("ralph-live.service")
+    assert not repair._service_is_inactive()
+
     monkeypatch.setattr(
         repair.subprocess, "run",
-        lambda *_a, **_kw: SimpleNamespace(stdout="inactive\n"),
+        lambda command, **_kwargs: SimpleNamespace(
+            stdout=("123\n" if command[1] == "show" else "inactive\n"),
+            returncode=0,
+        ),
     )
-    assert repair._service_is_inactive("ralph-live.service")
+    assert not repair._service_is_inactive()
+
+
+def test_executor_process_scan_detects_module_and_fails_closed_on_unreadable_proc(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    (proc / "123").mkdir(parents=True)
+    (proc / "123" / "cmdline").write_bytes(b"/venv/python\0-m\0src.live\0")
+    assert repair._live_executor_process_present(str(proc))
+
+    (proc / "123" / "cmdline").write_bytes(b"/venv/python\0-m\0src.other\0")
+    monkeypatch.setattr(repair.os, "scandir", lambda _root: (_ for _ in ()).throw(PermissionError()))
+    assert repair._live_executor_process_present(str(proc))
 
 
 def test_dry_run_reports_historical_receipt_without_touching_commit(monkeypatch):
@@ -268,7 +312,7 @@ def test_dry_run_reports_historical_receipt_without_touching_commit(monkeypatch)
 
     ok, message = asyncio.run(repair._run_one(
         491, _RawGlobalClient(), apply=False, actor="",
-        snapshot_at=repair.time.monotonic(), service_unit="ralph-live.service",
+        snapshot_at=repair.time.monotonic(),
     ))
     assert ok
     assert "exit_et_date=2026-09-29" in message

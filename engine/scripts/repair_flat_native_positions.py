@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,8 @@ CONFIRMATION = "REPAIR NATIVE-PROVEN FLAT LEDGER ROWS"
 APPLICATION_NAME = "offline-flat-native-ledger-repair"
 CLOSE_REASON = "manual_native_flat_repair"
 BROKER_SNAPSHOT_MAX_AGE_S = 20.0
+EXECUTOR_SERVICE = "ralph-live.service"
+EXECUTOR_WATCHDOG_TIMER = "ralph-live-heartbeat.timer"
 
 
 def _normalize_account(value: object) -> str:
@@ -55,7 +58,7 @@ def _load_candidate(strategy_id: int) -> tuple[Optional[SimpleNamespace], str]:
                    COALESCE(sa.broker_account_name, sa.name) AS broker_account,
                    i.id AS instrument_id, i.point_value,
                    lp.id AS position_id, lp.contract_symbol, lp.effective_account,
-                   lp.quantity, lp.opened_at, lp.avg_entry_price
+                   lp.quantity, lp.opened_at, lp.avg_entry_price, lp.close_reason
             FROM live_strategies ls
             JOIN sim_accounts sa ON sa.id = ls.sim_account_id
             JOIN winners w ON w.id = ls.winner_id
@@ -251,15 +254,51 @@ def _native_exit_receipt(candidate: SimpleNamespace, production_price: float) ->
     )
 
 
-def _service_is_inactive(unit: str) -> bool:
+def _live_executor_process_present(proc_root: str = "/proc") -> bool:
+    """Fail closed unless no process is running the live executor module."""
     try:
-        result = subprocess.run(
-            ["systemctl", "is-active", unit], check=False, capture_output=True,
-            text=True, timeout=5,
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return True
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            with open(os.path.join(entry.path, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except FileNotFoundError:
+            continue  # process exited while /proc was being enumerated
+        except OSError:
+            return True  # unable to prove that an executor process is absent
+        if any(argv[index:index + 2] == [b"-m", b"src.live"]
+               for index in range(max(0, len(argv) - 1))):
+            return True
+    return False
+
+
+def _service_is_inactive() -> bool:
+    """Require service, MainPID, executor process, and watchdog all stopped."""
+    try:
+        service = subprocess.run(
+            ["systemctl", "is-active", EXECUTOR_SERVICE], check=False,
+            capture_output=True, text=True, timeout=5,
+        )
+        main_pid = subprocess.run(
+            ["systemctl", "show", "--property=MainPID", "--value", EXECUTOR_SERVICE],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
+        watchdog = subprocess.run(
+            ["systemctl", "is-active", EXECUTOR_WATCHDOG_TIMER], check=False,
+            capture_output=True, text=True, timeout=5,
         )
     except Exception:
         return False
-    return result.stdout.strip() in {"inactive", "failed", "dead"}
+    return (
+        service.stdout.strip() in {"inactive", "failed", "dead"}
+        and main_pid.returncode == 0 and main_pid.stdout.strip() == "0"
+        and watchdog.stdout.strip() in {"inactive", "failed", "dead"}
+        and not _live_executor_process_present()
+    )
 
 
 def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str) -> None:
@@ -301,7 +340,7 @@ def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str
                    {"name": APPLICATION_NAME})
         locked = db.execute(text("""
             SELECT lp.id, lp.quantity, lp.opened_at, lp.avg_entry_price,
-                   lp.contract_symbol, lp.effective_account,
+                   lp.contract_symbol, lp.effective_account, lp.close_reason,
                    ls.current_position, ls.daily_pnl, ls.total_pnl,
                    ls.last_trade_date, ls.orphan_quarantined_at,
                    COALESCE(ls.orphan_recovery_suppressed, FALSE) AS recovery_suppressed,
@@ -332,6 +371,7 @@ def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str
             and int(locked.sim_account_id) == int(candidate.sim_account_id)
             and str(locked.instrument_id) == str(candidate.instrument_id)
             and float(locked.point_value) == float(candidate.point_value)
+            and locked.close_reason == candidate.close_reason
             and float(locked.daily_pnl or 0.0) == float(candidate.daily_pnl or 0.0)
             and float(locked.total_pnl or 0.0) == float(candidate.total_pnl or 0.0)
             and locked.last_trade_date == candidate.last_trade_date
@@ -345,15 +385,17 @@ def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str
             UPDATE live_positions
             SET closed_at = :closed_at, realized_pnl = :pnl,
                 current_price = :price, unrealized_pnl = 0,
-                close_reason = :close_reason
+                close_reason = COALESCE(close_reason, :close_reason)
             WHERE id = :pid AND live_strategy_id = :sid
               AND closed_at IS NULL AND quantity = :qty
               AND opened_at = :opened_at
               AND effective_account = :account
               AND contract_symbol = :contract
+              AND close_reason IS NOT DISTINCT FROM :old_close_reason
         """), {
             "closed_at": receipt.exit_at.replace(tzinfo=None),
             "pnl": realized, "price": exit_price, "close_reason": CLOSE_REASON,
+            "old_close_reason": candidate.close_reason,
             "pid": pos_id,
             "sid": sid, "qty": qty, "opened_at": candidate.opened_at,
             "account": candidate.effective_account,
@@ -409,7 +451,7 @@ def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str
             WHERE txid = txid_current() AND row_id = :sid
               AND operation = 'UPDATE'
               AND application_name = :application_name
-              AND changed_columns @> ARRAY['current_position', 'daily_pnl', 'total_pnl']::text[]
+              AND changed_columns @> ARRAY['current_position']::text[]
               AND before_state->>'current_position' = :before_position
               AND after_state->>'current_position' = '0'
               AND (before_state->>'daily_pnl')::numeric = :before_daily
@@ -443,7 +485,7 @@ def _commit_one(candidate: SimpleNamespace, receipt: SimpleNamespace, actor: str
 
 async def _run_one(
     strategy_id: int, client, *, apply: bool, actor: str,
-    snapshot_at: float, service_unit: str,
+    snapshot_at: float,
 ) -> tuple[bool, str]:
     candidate, reason = _load_candidate(strategy_id)
     if candidate is None:
@@ -490,8 +532,8 @@ async def _run_one(
         return False, f"pre-commit native fill receipt refused ({type(exc).__name__})"
     if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
         return False, "global broker-flat proof expired before commit"
-    if not _service_is_inactive(service_unit):
-        return False, f"service {service_unit} is not confirmed inactive immediately before commit"
+    if not _service_is_inactive():
+        return False, "executor service/process/watchdog is not confirmed stopped immediately before commit"
     if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
         return False, "global broker-flat proof expired after service check"
     _commit_one(refreshed, receipt, actor)
@@ -514,8 +556,6 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         help="operator identity recorded in the same-transaction audit event")
     parser.add_argument("--snapshot-interval-seconds", type=float, default=1.0,
                         help="pause between the two serial strict global snapshots")
-    parser.add_argument("--service-unit", default="ralph-live.service",
-                        help="executor service that must already be stopped for --apply")
     args = parser.parse_args(argv)
     if len(set(args.strategy_id)) != len(args.strategy_id):
         parser.error("duplicate --strategy-id entries are not allowed")
@@ -535,8 +575,8 @@ async def _main(args: argparse.Namespace) -> int:
     client = CrossTradeClient()
     failed = False
     try:
-        if args.apply and not _service_is_inactive(args.service_unit):
-            log.critical("repair_apply_refused_service_active: service=%s", args.service_unit)
+        if args.apply and not _service_is_inactive():
+            log.critical("repair_apply_refused_executor_or_watchdog_active")
             return 2
         flat, reason = await _two_strict_flat_snapshots(
             client, interval_s=args.snapshot_interval_seconds,
@@ -548,8 +588,8 @@ async def _main(args: argparse.Namespace) -> int:
         for strategy_id in args.strategy_id:
             try:
                 if time.monotonic() - snapshot_at > BROKER_SNAPSHOT_MAX_AGE_S:
-                    if args.apply and not _service_is_inactive(args.service_unit):
-                        log.critical("repair_apply_refused_service_active: service=%s", args.service_unit)
+                    if args.apply and not _service_is_inactive():
+                        log.critical("repair_apply_refused_executor_or_watchdog_active")
                         return 2
                     flat, reason = await _two_strict_flat_snapshots(
                         client, interval_s=args.snapshot_interval_seconds,
@@ -561,7 +601,6 @@ async def _main(args: argparse.Namespace) -> int:
                 ok, message = await _run_one(
                     strategy_id, client, apply=args.apply, actor=args.operator,
                     snapshot_at=snapshot_at,
-                    service_unit=args.service_unit,
                 )
             except Exception as exc:  # audit-safe; continue other explicitly scoped rows
                 ok, message = False, f"refused ({type(exc).__name__})"
