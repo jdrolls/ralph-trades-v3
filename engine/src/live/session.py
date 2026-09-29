@@ -138,8 +138,8 @@ def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Op
             return grain_exit_segment_close(instrument, et) is not None
     except Exception as exc:  # noqa: BLE001 — uncertainty must never authorize a send
         log.error(
-            "cme_exit_market_calendar_unavailable: instrument=%s time=%s error=%s",
-            instrument, et.isoformat(), exc,
+            "cme_exit_market_calendar_unavailable: instrument=%s time=%s error_type=%s",
+            instrument, et.isoformat(), type(exc).__name__,
         )
         return None
 
@@ -161,8 +161,8 @@ def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Op
             return True
         except Exception as exc:  # noqa: BLE001 — no proven product reopen
             log.error(
-                "cme_exit_market_calendar_unavailable: root=%s date=%s error=%s",
-                root, et.date() + timedelta(days=1), exc,
+                "cme_exit_market_calendar_unavailable: root=%s date=%s error_type=%s",
+                root, et.date() + timedelta(days=1), type(exc).__name__,
             )
             return None
     if wd == 4 and wall >= time(17, 0):  # Friday weekly close
@@ -190,8 +190,8 @@ def cme_exit_market_status(et: datetime, instrument: Optional[str] = None) -> Op
         early_close = get_early_close(et.date(), root, fail_closed=True)
     except Exception as exc:  # noqa: BLE001 — an unknown close means no safe send
         log.error(
-            "cme_exit_market_calendar_unavailable: root=%s date=%s error=%s",
-            root, et.date(), exc,
+            "cme_exit_market_calendar_unavailable: root=%s date=%s error_type=%s",
+            root, et.date(), type(exc).__name__,
         )
         return None
     if early_close is not None:

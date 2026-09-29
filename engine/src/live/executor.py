@@ -11982,7 +11982,8 @@ class StrategyExecutor:
             )
         record_fire(
             "orphan_recovery_exhausted", subject, severity=SEVERITY_CRITICAL,
-            delivery_action=ACTION_IMMEDIATE, delivered=delivered, message=msg,
+            delivery_action=ACTION_IMMEDIATE if delivered else ACTION_DROP,
+            delivered=delivered, message=msg,
         )
         if delivered:
             try:
