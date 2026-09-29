@@ -12072,6 +12072,7 @@ class StrategyExecutor:
 
         if (
             getattr(strategy, "orphan_recovery_suppressed", False)
+            or getattr(strategy, "_session_close_recovery_suppressed", False)
             or getattr(strategy, "orphan_quarantined_at", None) is not None
         ):
             log.critical(
@@ -12107,6 +12108,15 @@ class StrategyExecutor:
                     "close_intent_claim_not_confirmed: strategy_id=%d instrument=%s",
                     strategy.id, instrument,
                 )
+                # A definite CAS miss means this transaction did not acquire
+                # the durable intent, so no close webhook can have been sent.
+                # Restore the prior in-memory state and let the caller retry or
+                # observe the new position state on its next pass.
+                if getattr(result, "rowcount", None) == 0:
+                    strategy.orphan_recovery_suppressed = False
+                    if hasattr(strategy, "_session_close_recovery_suppressed"):
+                        delattr(strategy, "_session_close_recovery_suppressed")
+                    strategy._last_flatten_refused_before_send = True
                 return False
         except Exception as exc:
             log.critical(
@@ -12115,6 +12125,62 @@ class StrategyExecutor:
             )
             return False
         strategy.orphan_quarantined_at = strategy.orphan_quarantined_at or now
+        strategy._close_intent_claimed_at = now
+        return True
+
+    def _release_unexecuted_close_intent(self, strategy: LiveStrategy) -> bool:
+        """Clear a durable close claim after the transport proves no send occurred.
+
+        This is used only for the transport's explicit pre-send safety veto.
+        A DB exception or failed CAS leaves the intent suppressed because its
+        durable state is then unknown.
+        """
+        from sqlalchemy import text
+
+        claimed_at = getattr(strategy, "_close_intent_claimed_at", None)
+        if claimed_at is None:
+            log.critical(
+                "unexecuted_close_intent_release_missing_claim: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND orphan_quarantined_at = :claimed_at
+                          AND orphan_recovery_suppressed = TRUE
+                          AND current_position = :expected_position
+                    """),
+                    {"id": strategy.id, "claimed_at": claimed_at,
+                     "expected_position": int(strategy.current_position)},
+                )
+            if getattr(result, "rowcount", None) != 1:
+                log.critical(
+                    "unexecuted_close_intent_release_not_confirmed: strategy_id=%d",
+                    strategy.id,
+                )
+                return False
+        except Exception as exc:  # noqa: BLE001 — a failed release must keep the safety latch
+            log.critical(
+                "unexecuted_close_intent_release_failed: strategy_id=%d error=%s",
+                strategy.id, exc,
+            )
+            return False
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        delattr(strategy, "_close_intent_claimed_at")
+        strategy._last_flatten_refused_before_send = True
         return True
 
     def _clear_close_intent_if_no_open_ledger(self, strategy: LiveStrategy) -> bool:
@@ -12207,10 +12273,37 @@ class StrategyExecutor:
             verify_error: Optional[str] = None
             still_open: Optional[bool] = None
             try:
-                send_acknowledged = await self.ct_trader.flatten_position(
-                    strategy.broker_account_name, ct_instrument,
+                refused_before_send = False
+                flatten_with_status = getattr(
+                    self.ct_trader, "flatten_position_with_status", None,
                 )
+                if flatten_with_status is not None:
+                    send_acknowledged, refused_before_send = await flatten_with_status(
+                        strategy.broker_account_name, ct_instrument,
+                    )
+                else:
+                    # Compatibility with lightweight trader adapters. Production
+                    # CrossTradeTrader returns a per-call status above.
+                    send_acknowledged = await self.ct_trader.flatten_position(
+                        strategy.broker_account_name, ct_instrument,
+                    )
                 if send_acknowledged is not True:
+                    if refused_before_send:
+                        # The transport's second cutoff check is authoritative:
+                        # it proves no webhook was emitted after the durable
+                        # claim. Release only with a confirmed matching CAS;
+                        # otherwise leave the latch intact and fail closed.
+                        if self._release_unexecuted_close_intent(strategy):
+                            log.warning(
+                                "flatten_refused_before_webhook_claim_released: strategy_id=%d instrument=%s",
+                                strategy.id, ct_instrument,
+                            )
+                        else:
+                            log.critical(
+                                "flatten_refused_before_webhook_claim_release_unknown: strategy_id=%d instrument=%s",
+                                strategy.id, ct_instrument,
+                            )
+                        return False
                     send_error = "closeposition webhook returned no positive acknowledgement"
             except Exception as e:
                 send_error = str(e)

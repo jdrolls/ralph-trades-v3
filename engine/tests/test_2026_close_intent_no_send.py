@@ -1,0 +1,136 @@
+"""Regression coverage for proven pre-webhook close refusals (#2026)."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
+
+from src.crosstrade.trading import CrossTradeTrader
+from src.live import executor as ex_mod
+from src.live.executor import StrategyExecutor
+
+
+class _DbContext:
+    def __init__(self, rowcount: int, after_exit=None):
+        self.db = MagicMock()
+        self.db.execute.return_value.rowcount = rowcount
+        self.after_exit = after_exit
+
+    def __enter__(self):
+        return self.db
+
+    def __exit__(self, *_args):
+        if self.after_exit:
+            self.after_exit()
+        return False
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 19.0
+        self.cutoff = 20.0
+
+
+def _strategy():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=93, current_position=1, broker_account_name="SimCT-93",
+        orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+    )
+
+
+def _executor(trader, strategy, clock):
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor.ct_trader = trader
+    executor._is_cme_exit_send_safe = lambda **_kwargs: clock.now < clock.cutoff
+
+    async def no_alert(*_args, **_kwargs):
+        return None
+
+    executor._notify_flatten_deadline_missed = no_alert
+    return executor
+
+
+def test_claim_cas_miss_is_proven_no_send_and_restores_memory(monkeypatch):
+    strategy = _strategy()
+    client = MagicMock()
+    client.send_webhook = AsyncMock(return_value={"ok": True})
+    trader = CrossTradeTrader(client)
+    executor = _executor(trader, strategy, _Clock())
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: _DbContext(0))
+
+    result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
+        executor, type(executor),
+    )(strategy, "NQ.v.0"))
+
+    assert result is False
+    client.send_webhook.assert_not_awaited()
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert strategy.orphan_quarantined_at is None
+    assert strategy._last_flatten_refused_before_send is True
+    quarantine = MagicMock()
+    executor._quarantine_orphan = quarantine
+    assert executor._quarantine_failed_flatten(
+        strategy, "NQ.v.0", suppress_recovery=True,
+    ) is False
+    quarantine.assert_not_called()
+    assert strategy._last_flatten_refused_before_send is False
+
+
+
+def test_second_send_cutoff_veto_releases_just_claimed_intent(monkeypatch):
+    """A DB claim delay crossing the cutoff causes no webhook and no sticky latch."""
+    clock = _Clock()
+    strategy = _strategy()
+    client = MagicMock()
+    client.send_webhook = AsyncMock(return_value={"ok": True})
+    trader = CrossTradeTrader(client)
+    executor = _executor(trader, strategy, clock)
+
+    # The precheck occurs at 19s (safe); the claim transaction completes at 20s
+    # (inside the cutoff), where CrossTradeTrader performs its own final check.
+    def after_claim_commit():
+        clock.now = clock.cutoff
+
+    contexts = iter([
+        _DbContext(1, after_claim_commit),  # durable claim
+        _DbContext(1),                      # exact-CAS release after proven no-send
+    ])
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: next(contexts))
+    monkeypatch.setattr(
+        "src.live.session.cme_exit_send_safe",
+        lambda *_args: clock.now < clock.cutoff,
+    )
+
+    result = asyncio.run(ex_mod.StrategyExecutor._flatten_with_verify.__get__(
+        executor, type(executor),
+    )(strategy, "NQ.v.0"))
+
+    assert result is False
+    client.send_webhook.assert_not_awaited()
+    assert trader._last_flatten_refused_before_send is True
+    assert strategy._last_flatten_refused_before_send is True
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+
+
+def test_release_cas_miss_keeps_intent_suppressed(monkeypatch):
+    """If release persistence is ambiguous, retain the safety latch fail-closed."""
+    strategy = _strategy()
+    strategy.orphan_quarantined_at = datetime.utcnow()
+    strategy.orphan_recovery_suppressed = True
+    strategy._close_intent_claimed_at = strategy.orphan_quarantined_at
+    executor = StrategyExecutor.__new__(StrategyExecutor)
+    executor.broker = "crosstrade"
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: _DbContext(0))
+
+    released = executor._release_unexecuted_close_intent(strategy)
+
+    assert released is False
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy.orphan_quarantined_at is not None
+    assert not getattr(strategy, "_last_flatten_refused_before_send", False)

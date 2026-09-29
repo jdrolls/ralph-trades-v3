@@ -59,6 +59,7 @@ def test_direct_flatten_senders_do_not_emit_closeposition_inside_send_safety_buf
 
     with caplog.at_level(logging.CRITICAL, logger="src.crosstrade.trading"):
         assert asyncio.run(trader.flatten_position("SimRalph-4", "MES.v.0")) is False
+    assert trader._last_flatten_refused_before_send is True
     trader.get_positions = AsyncMock(return_value=[
         PositionInfo("SimRalph-4", "MES SEP26", 1, 5000.0, 0.0)
     ])

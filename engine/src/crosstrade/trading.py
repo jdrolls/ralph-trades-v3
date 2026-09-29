@@ -215,6 +215,9 @@ class CrossTradeTrader:
 
     def __init__(self, client: CrossTradeClient):
         self.client = client
+        # Per-call reason flag consumed by the executor to distinguish a known
+        # pre-send veto from an unknown webhook outcome.
+        self._last_flatten_refused_before_send = False
 
     def _instrument_for_nt(self, instrument_id: str) -> str:
         """Convert a Ralph instrument ID to a NinjaTrader contract string."""
@@ -432,15 +435,31 @@ class CrossTradeTrader:
             return OrderResult(order_id=0, status="Rejected", error=str(e))
 
     async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
-        """Close all positions for an instrument."""
+        """Close all positions for an instrument (legacy bool contract)."""
+        acknowledged, _refused_before_send = await self.flatten_position_with_status(
+            account_name, instrument_id,
+        )
+        return acknowledged
+
+    async def flatten_position_with_status(
+        self, account_name: str, instrument_id: str,
+    ) -> tuple[bool, bool]:
+        """Return (acknowledged, refused_before_send) for one close attempt.
+
+        A tuple keeps the no-send reason scoped to this call, even when callers
+        concurrently use one trader instance. Existing callers retain the bool
+        contract through `flatten_position`.
+        """
         from src.live.session import cme_exit_send_safe
 
+        self._last_flatten_refused_before_send = False
         if not cme_exit_send_safe(instrument_id, datetime.now(timezone.utc)):
+            self._last_flatten_refused_before_send = True
             log.critical(
                 "flatten_suppressed_exit_send_cutoff_preserving_oco: account=%s instrument=%s",
                 account_name, instrument_id,
             )
-            return False
+            return False, True
         instrument = self._instrument_for_nt(instrument_id)
         signal = self._build_signal(
             command="closeposition",
@@ -454,12 +473,12 @@ class CrossTradeTrader:
             result = await self.client.send_webhook(signal, throttle=False)
             if isinstance(result, dict) and result.get("error"):
                 log.error("flatten_error: %s", result["error"])
-                return False
+                return False, False
             log.info("position_flattened: account=%s instrument=%s", account_name, instrument)
-            return True
+            return True, False
         except Exception as e:
             log.error("flatten_failed: account=%s instrument=%s error=%s", account_name, instrument, str(e))
-            return False
+            return False, False
 
     async def flatten_account(
         self,
