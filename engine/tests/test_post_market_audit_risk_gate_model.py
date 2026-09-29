@@ -515,7 +515,8 @@ def test_durable_eval_release_bounds_a_missing_journal_release(monkeypatch):
             return self
 
         def fetchall(self):
-            return [(5, _dt("14:00"), "released_below_target", _dt("14:05"))]
+            return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
+                     "released_below_target", _dt("14:05"))]
 
     M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
     assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
@@ -530,12 +531,49 @@ def test_durable_prior_day_eval_hold_ends_at_same_day_release():
             return self
 
         def fetchall(self):
-            return [(5, datetime(2026, 6, 21, 23), "released_below_target", _dt("15:00"))]
+            return [(5, datetime(2026, 6, 21, 10), datetime(2026, 6, 21, 23),
+                     "released_below_target", _dt("15:00"))]
 
     log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
     M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
     assert log["lifecycle_stop_windows_by_strategy"][5] == [(None, _dt("15:00"))]
     filtered, _ = M.apply_risk_gate_to_bt_entries([_e("14:00"), _e("15:30")], 5, log)
+    assert filtered == [_e("15:30")]
+
+
+def test_durable_eval_hold_projects_to_account_siblings_and_respects_creation():
+    class DB:
+        def execute(self, query, params):
+            sql = str(query)
+            assert "ls.sim_account_id = eat.sim_account_id" in sql
+            assert "ls.created_at AT TIME ZONE 'UTC'" in sql
+            return self
+
+        def fetchall(self):
+            return [
+                (5, datetime(2026, 6, 21, 10), _dt("14:00"),
+                 "released_below_target", _dt("15:00")),
+                (6, datetime(2026, 6, 21, 10), _dt("14:00"),
+                 "released_below_target", _dt("15:00")),
+                (7, _dt("14:15"), _dt("14:00"),
+                 "released_below_target", _dt("15:00")),
+            ]
+
+    log = {"lifecycle_stop_windows_by_strategy": {}, "lifecycle_stop_strategy_ids": set()}
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("15:00"))]
+    assert log["lifecycle_stop_windows_by_strategy"][6] == [(_dt("14:00"), _dt("15:00"))]
+    assert log["lifecycle_stop_windows_by_strategy"][7] == [(_dt("14:15"), _dt("15:00"))]
+    during = [_e("14:10"), _e("14:20"), _e("14:30")]
+    filtered, note = M.apply_risk_gate_to_bt_entries(during, 6, log)
+    assert filtered == [] and "suppressed 3 BT entries" in note
+    category, detail = M._permissible_stop_assessment(
+        (6, "mr", "ES.v.0"), during, [], log, 1
+    )
+    assert category == "D_RISK_GATE" and "until 15:00:00Z" in detail
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("14:10"), _e("14:20")], 7, log)
+    assert filtered == [_e("14:10")]
+    filtered, _ = M.apply_risk_gate_to_bt_entries([_e("14:30"), _e("15:30")], 6, log)
     assert filtered == [_e("15:30")]
 
 
@@ -553,7 +591,8 @@ def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
             return self
 
         def fetchall(self):
-            return [(5, _dt("14:00"), "released_below_target", _dt("14:05"))]
+            return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
+                     "released_below_target", _dt("14:05"))]
 
         def close(self):
             self.closed = True
