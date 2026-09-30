@@ -200,6 +200,18 @@ describe('daily_loss_limit / max_drawdown presence (#565)', () => {
       422,
       'nonpositive_limit',
     );
+    // PATCH is also used for already-enabled rows. A negative literal must
+    // never replace an existing positive per-seat limit while the row trades.
+    expectFail(
+      parsePatchBody({ daily_loss_limit: -10 }),
+      422,
+      'nonpositive_limit',
+    );
+    expectFail(
+      parsePatchBody({ max_drawdown: -25 }),
+      422,
+      'nonpositive_limit',
+    );
     expectFail(
       parseEnableBody({ sim_account_id: 1, daily_loss_limit: 1_000_001 }),
       422,
