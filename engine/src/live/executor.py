@@ -6757,6 +6757,7 @@ class StrategyExecutor:
                 # #750: order-format for the detect-lag A/B (atomic|limit for
                 # CrossTrade; None for tradovate/legacy). Read by _fast_poll_after_send.
                 "order_format": _order_format_used,
+                "_send_outcome_unknown": outcome_unknown,
             })
             # #1854 review round-3 MED: `_placed_at` is the post-ack clock — a
             # reject/fill that NT stamped BETWEEN the actual send and the CT
@@ -7411,13 +7412,24 @@ class StrategyExecutor:
             ):
                 if await exact_entry_owns_open_row():
                     return True
+                if await self._sl_overlap_no_fill_terminal_proven(pending_order):
+                    pending_order["_terminal_no_fill_verified"] = True
+                    if pending_order in self._pending_orders:
+                        self._pending_orders.remove(pending_order)
+                    log.info(
+                        "sl_overlap_terminal_no_fill_verified: strategy_id=%d live_order_id=%s; watcher can exit",
+                        strategy.id, pending_order.get("order_db_id"),
+                    )
+                    return False
+                # In-memory removal alone is not a broker terminal result. Keep
+                # this exact receipt visible to the normal fill poll until a
+                # fingerprint-bound native terminal event and strict CT flat
+                # snapshots prove the source can no longer enter.
                 if pending_order not in self._pending_orders:
-                    # A removed pending object may have been resolved by a
-                    # different poll path. Keep waiting for proof on this same
-                    # source row; current_position alone is never sufficient.
-                    if await exact_entry_owns_open_row():
-                        return True
+                    self._pending_orders.append(pending_order)
                 await asyncio.sleep(_SL_OVERLAP_POLL_INTERVAL_S)
+            if pending_order not in self._pending_orders:
+                self._pending_orders.append(pending_order)
             return await exact_entry_owns_open_row()
 
         try:
@@ -7575,6 +7587,25 @@ class StrategyExecutor:
                         strategy.id, instrument,
                     )
 
+            # CrossTrade closeposition is account+instrument scoped, so even
+            # an exactly booked source may not safely flatten when another
+            # loaded seat shares this account/root.
+            if self._flatten_cross_close_risk(account, instrument):
+                log.critical(
+                    "sl_overlap_flatten_cross_close_blocked: strategy_id=%d account=%s instrument=%s; no close sent",
+                    strategy.id, account, instrument,
+                )
+                try:
+                    await self._notify_flatten_cross_close_blocked(
+                        strategy, instrument, "sl_overlap",
+                    )
+                except Exception as page_error:  # noqa: BLE001 — retain live position and safety state
+                    log.error(
+                        "sl_overlap_cross_close_page_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(page_error).__name__,
+                    )
+                return
+
             ok = False
             broker_flat_verified = False
             self._flatten_pending.add(strategy.id)
@@ -7703,8 +7734,8 @@ class StrategyExecutor:
                     "broker_flat_verified=%s",
                     strategy.id, instrument, type(e).__name__, broker_flat_verified,
                 )
-                try:
-                    if broker_flat_verified:
+                if broker_flat_verified:
+                    try:
                         await self._notify_naked_bracket(
                             strategy, instrument,
                             "SL-overlap broker close was verified but ledger booking raised; no broker resend was made",
@@ -7712,14 +7743,12 @@ class StrategyExecutor:
                             "BROKER FLAT — ledger close requires operator review; suppression retained",
                             force_safety_page=True,
                         )
-                    else:
-                        self._handle_naked_bracket(
-                            strategy, instrument,
-                            reason=f"sl_overlap flatten raised ({type(e).__name__}) before verified close — entry was dispatched without a protective stop (#1854)",
-                            confirmed_naked=True,
-                        )
-                except Exception:  # noqa: BLE001 — scheduling must never mask the log
-                    pass
+                    except Exception:  # noqa: BLE001 — scheduling must never mask the log
+                        pass
+                else:
+                    # Let the outer watcher handler retain the exact pending
+                    # owner and decide whether a same-source retry is safe.
+                    raise
             finally:
                 self._flatten_pending.discard(strategy.id)
                 self._sl_overlap_flatten_pending.discard(strategy.id)
@@ -7762,18 +7791,40 @@ class StrategyExecutor:
                         "sl_overlap_unbooked_page_failed: strategy_id=%d instrument=%s error_type=%s",
                         strategy.id, instrument, type(page_error).__name__,
                     )
-            elif strategy.id in self._sl_overlap_flatten_pending:
-                # A runtime position can be a different trip. Preserve the
-                # exact pending pointer and page; never recurse into automatic
-                # naked-bracket remediation without re-proving ownership.
+            elif pending_order is not None:
+                # A runtime position can be a different trip. If this exact
+                # source still owns the open row and no earlier close claim is
+                # held, preserve the pointer and resume this watcher after a
+                # short delay. An unknown/claimed close stays page-only.
                 if pending_order is not None and pending_order not in self._pending_orders:
                     self._pending_orders.append(pending_order)
+                exact_owned = False
+                try:
+                    exact_owned = await exact_entry_owns_open_row()
+                except Exception:  # noqa: BLE001 — keep the watcher fail-closed
+                    exact_owned = False
+                can_resume = bool(
+                    exact_owned
+                    and not getattr(strategy, "orphan_recovery_suppressed", False)
+                    and not getattr(strategy, "_session_close_recovery_suppressed", False)
+                    and getattr(strategy, "_close_intent_claimed_at", None) is None
+                    and not (pending_order or {}).get("_verified_flatten_ledger_close_failed")
+                    and int((pending_order or {}).get("_sl_overlap_watcher_retry_count", 0)) < 3
+                )
                 try:
                     await self._notify_naked_bracket(
                         strategy, instrument,
-                        "SL-overlap watcher failed; entry ownership is unresolved and no further close was sent",
+                        (
+                            "SL-overlap watcher failed after exact entry booking; retrying under the same source proof"
+                            if can_resume else
+                            "SL-overlap watcher failed; entry ownership or prior close outcome is unresolved and no further close was sent"
+                        ),
                         True,
-                        "NO NEW CLOSE — verify the exact pending entry and broker exposure",
+                        (
+                            "NO NEW CLOSE YET — exact entry is retained and the watcher will retry"
+                            if can_resume else
+                            "NO NEW CLOSE — verify the exact pending entry and broker exposure"
+                        ),
                         force_safety_page=True,
                     )
                 except Exception as page_error:  # noqa: BLE001 — preserve pending state
@@ -7781,6 +7832,39 @@ class StrategyExecutor:
                         "sl_overlap_watcher_error_page_failed: strategy_id=%d error_type=%s",
                         strategy.id, type(page_error).__name__,
                     )
+                if can_resume and pending_order is not None and getattr(self, "running", True):
+                    pending_order["_sl_overlap_watcher_retry_count"] = (
+                        int(pending_order.get("_sl_overlap_watcher_retry_count", 0)) + 1
+                    )
+                    async def _resume_exact_sl_watcher():
+                        await asyncio.sleep(5.0)
+                        if (
+                            not getattr(self, "running", True)
+                            or strategy.id in self._sl_overlap_flatten_pending
+                            or getattr(strategy, "orphan_recovery_suppressed", False)
+                            or getattr(strategy, "_session_close_recovery_suppressed", False)
+                            or getattr(strategy, "_close_intent_claimed_at", None) is not None
+                        ):
+                            return
+                        if not await exact_entry_owns_open_row():
+                            return
+                        self._sl_overlap_flatten_pending.add(strategy.id)
+                        await self._sl_overlap_flatten_after_fill(
+                            strategy, instrument, action, since_ts,
+                            pending_order=pending_order,
+                        )
+
+                    try:
+                        retry_task = asyncio.create_task(_resume_exact_sl_watcher())
+                        tasks = getattr(self, "_sl_overlap_tasks", None)
+                        if tasks is not None:
+                            tasks.add(retry_task)
+                            retry_task.add_done_callback(tasks.discard)
+                    except RuntimeError:
+                        log.error(
+                            "sl_overlap_watcher_retry_schedule_failed: strategy_id=%d; pending entry remains retained",
+                            strategy.id,
+                        )
         finally:
             self._sl_overlap_flatten_pending.discard(strategy.id)
 
@@ -8258,13 +8342,24 @@ class StrategyExecutor:
         """#575: immediate page (always) + gated emergency flatten (confirmed-naked only)."""
         from src.config import get_settings
         settings = get_settings()
+        cross_close_risk = bool(
+            self.broker == "crosstrade"
+            and self._flatten_cross_close_risk(
+                strategy.broker_account_name, instrument,
+            )
+        )
         do_flatten = bool(
             confirmed_naked and getattr(settings, "ralph_auto_flatten_on_naked_bracket", False)
             and not getattr(strategy, "orphan_recovery_suppressed", False)
+            and not cross_close_risk
         )
 
         if confirmed_naked:
-            flatten_label = "DISPATCHING" if do_flatten else "DISABLED — manual flatten required NOW"
+            flatten_label = (
+                "DISPATCHING" if do_flatten else
+                "BLOCKED — shared account/root seat; manual review required" if cross_close_risk else
+                "DISABLED — manual flatten required NOW"
+            )
         else:
             flatten_label = "N/A — bracket state unconfirmed, verify manually"
 
@@ -8280,6 +8375,21 @@ class StrategyExecutor:
                 "naked_bracket_notify_failed: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, str(e),
             )
+
+        if cross_close_risk:
+            log.critical(
+                "naked_bracket_cross_close_blocked: strategy_id=%d account=%s instrument=%s",
+                strategy.id, strategy.broker_account_name, instrument,
+            )
+            try:
+                await self._notify_flatten_cross_close_blocked(
+                    strategy, instrument, "naked_bracket",
+                )
+            except Exception as exc:  # noqa: BLE001 — never let paging authorize a close
+                log.error(
+                    "naked_bracket_cross_close_page_failed: strategy_id=%d error_type=%s",
+                    strategy.id, type(exc).__name__,
+                )
 
         if not do_flatten:
             return
@@ -11594,6 +11704,7 @@ class StrategyExecutor:
         subject_kind = (
             alert_class if alert_class in (
                 "pre_send_refusal", "entry_identity_unresolved", "ledger_booking_failed",
+                "prior_close_unresolved",
             ) else "market_closed"
         )
         subject = f"{getattr(strategy, 'id', 'unknown')}:{instrument}:{subject_kind}:"
@@ -11601,7 +11712,7 @@ class StrategyExecutor:
             subject += "calendar_unavailable:"
         elif alert_class == "pre_send_refusal":
             subject += "pre_send_refusal:"
-        elif alert_class in ("entry_identity_unresolved", "ledger_booking_failed"):
+        elif alert_class in ("entry_identity_unresolved", "ledger_booking_failed", "prior_close_unresolved"):
             subject += f"{alert_class}:"
         subject += page_day
         title = (
@@ -11613,6 +11724,8 @@ class StrategyExecutor:
             if alert_class == "entry_identity_unresolved"
             else "Ralph verified close requires ledger repair"
             if alert_class == "ledger_booking_failed"
+            else "Ralph prior close outcome unresolved — no resend"
+            if alert_class == "prior_close_unresolved"
             else "Ralph session flatten deadline missed"
         )
         footer = (
@@ -11620,6 +11733,8 @@ class StrategyExecutor:
             if alert_class == "entry_identity_unresolved" else
             "The broker close was verified but paired ledger/P&amp;L booking failed. Do not resend; reconcile the native close and open ledger row."
             if alert_class == "ledger_booking_failed" else
+            "A prior close claim has an unresolved outcome. No new close was sent; verify native close evidence before any retry."
+            if alert_class == "prior_close_unresolved" else
             "No after-hours <code>closeposition</code> was sent. Verify the broker position and protective orders immediately."
             if alert_class != "pre_send_refusal" else
             "This attempt sent no <code>closeposition</code>. Verify broker position and working orders; retry only after checking the cause and safe window."
@@ -11644,6 +11759,8 @@ class StrategyExecutor:
             if alert_class == "entry_identity_unresolved"
             else "verified_close_ledger_booking_failed_safety"
             if alert_class == "ledger_booking_failed"
+            else "prior_close_outcome_unresolved_safety"
+            if alert_class == "prior_close_unresolved"
             else "session_flatten_deadline_safety"
         )
         attempt_key = f"{alert_type}:{subject}"
@@ -17933,13 +18050,22 @@ class StrategyExecutor:
                             if pending not in self._pending_orders:
                                 self._pending_orders.append(pending)
                             return
-                        self._update_order_fill(
-                            pending["order_db_id"], fill_price=book_price,
-                            quantity=pending["quantity"], fill_timestamp=_bft,
+                        preflight = self._preflight_ct_entry_booking(
+                            strategy, pending, book_price, _bft,
                         )
-                        self._record_fill(
-                            pending["order_db_id"], book_price, pending["quantity"], _bft,
-                        )
+                        if not preflight.get("ok"):
+                            raise RuntimeError(
+                                f"CrossTrade entry preflight unresolved: {preflight.get('status')}"
+                            )
+                        if not preflight.get("already_owned"):
+                            self._update_order_fill(
+                                pending["order_db_id"], fill_price=book_price,
+                                quantity=pending["quantity"], fill_timestamp=_bft,
+                            )
+                        if not preflight.get("already_recorded"):
+                            self._record_fill(
+                                pending["order_db_id"], book_price, pending["quantity"], _bft,
+                            )
                         self._create_position(strategy, pending, book_price, _bft)
                         await self._try_save_bracket_order_ids(strategy, account)
                         self._consecutive_failures[strategy.id] = 0
@@ -18035,13 +18161,22 @@ class StrategyExecutor:
                     if pending not in self._pending_orders:
                         self._pending_orders.append(pending)
                     return
-                self._update_order_fill(
-                    pending["order_db_id"], fill_price=book_price, quantity=pending["quantity"],
-                    fill_timestamp=_bft,
+                preflight = self._preflight_ct_entry_booking(
+                    strategy, pending, book_price, _bft,
                 )
-                self._record_fill(
-                    pending["order_db_id"], book_price, pending["quantity"], _bft,
-                )
+                if not preflight.get("ok"):
+                    raise RuntimeError(
+                        f"CrossTrade entry preflight unresolved: {preflight.get('status')}"
+                    )
+                if not preflight.get("already_owned"):
+                    self._update_order_fill(
+                        pending["order_db_id"], fill_price=book_price,
+                        quantity=pending["quantity"], fill_timestamp=_bft,
+                    )
+                if not preflight.get("already_recorded"):
+                    self._record_fill(
+                        pending["order_db_id"], book_price, pending["quantity"], _bft,
+                    )
                 self._create_position(strategy, pending, book_price, _bft)
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, account)
@@ -18052,9 +18187,11 @@ class StrategyExecutor:
             except Exception as e:
                 # V4.1.30 (issue #155): exc_info so the callsite is visible in journalctl.
                 log.error(
-                    "fast_poll_record_error: strategy_id=%d error=%s",
-                    strategy.id, str(e), exc_info=True,
+                    "fast_poll_record_error: strategy_id=%d error_type=%s; restoring pending receipt",
+                    strategy.id, type(e).__name__, exc_info=True,
                 )
+                if pending not in self._pending_orders:
+                    self._pending_orders.append(pending)
             # V4.1.28 (issue #102): post-bracket follower divergence check.
             if strategy.follower_accounts:
                 asyncio.create_task(self._post_bracket_follower_check(strategy))
@@ -18607,6 +18744,323 @@ class StrategyExecutor:
             )
             return {"status": "read_error"}
 
+    def _preflight_ct_entry_booking(
+        self, strategy: LiveStrategy, pending: dict, fill_price: float,
+        fill_timestamp: str,
+    ) -> dict:
+        """Prove source identity and existing receipts before any CT write.
+
+        Ordinary entry bookers update ``live_orders`` and append ``live_fills``
+        before `_create_position`; its duplicate-row check is too late to
+        protect an older open trip. This read-only preflight admits only an
+        empty ledger slot or a complete exact receipt/position already owned
+        by this source order, including retry after a partial local write.
+        """
+        from sqlalchemy import text
+
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        action = str(pending.get("action") or "")
+        order_id = pending.get("order_db_id")
+        instrument = str(pending.get("instrument") or strategy.instrument_id)
+        evidence = self._lookup_bound_entry_fills(
+            order_id, account, instrument.replace(".v.0", ""), action,
+            pending.get("quantity"), strategy.id,
+        )
+        if evidence.get("status") != "matched":
+            return {"ok": False, "status": evidence.get("status", "entry_unmatched")}
+        try:
+            caller_price = float(fill_price)
+            native_price = float(evidence["price"])
+            caller_qty = float(pending.get("quantity"))
+            native_qty = float(evidence["quantity"])
+            caller_time = datetime.fromisoformat(fill_timestamp)
+            native_time = evidence["nt_time"]
+            caller_time = (
+                caller_time.replace(tzinfo=timezone.utc)
+                if caller_time.tzinfo is None else caller_time.astimezone(timezone.utc)
+            )
+            native_time = (
+                native_time.replace(tzinfo=timezone.utc)
+                if native_time.tzinfo is None else native_time.astimezone(timezone.utc)
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return {"ok": False, "status": "invalid_fill_economics"}
+        if (
+            not math.isfinite(caller_price) or not math.isfinite(native_price)
+            or not math.isclose(caller_price, native_price, rel_tol=1e-9, abs_tol=1e-8)
+            or not math.isfinite(caller_qty) or not caller_qty.is_integer()
+            or not math.isfinite(native_qty) or not native_qty.is_integer()
+            or int(caller_qty) != int(native_qty)
+            or caller_time != native_time
+        ):
+            return {"ok": False, "status": "fill_economics_mismatch"}
+
+        pending["_allow_flat_runtime_for_ownership_check"] = True
+        try:
+            ownership = self._pending_entry_open_position_match(pending)
+        finally:
+            pending.pop("_allow_flat_runtime_for_ownership_check", None)
+        if ownership.get("matched"):
+            # The ownership helper validates the single durable receipt too.
+            return {"ok": True, "already_recorded": True, "already_owned": True}
+        if ownership.get("status") != "open_position_count_mismatch":
+            return {"ok": False, "status": ownership.get("status", "ownership_unverified")}
+        try:
+            if int(ownership.get("count", -1)) != 0:
+                return {"ok": False, "status": "open_position_ownership_ambiguous"}
+        except (TypeError, ValueError):
+            return {"ok": False, "status": "open_position_ownership_ambiguous"}
+
+        try:
+            with get_db() as db:
+                receipts = db.execute(text("""
+                    SELECT live_order_id, quantity, price, filled_at
+                      FROM live_fills
+                     WHERE live_order_id = :order_id
+                     ORDER BY filled_at ASC, id ASC
+                """), {"order_id": int(order_id)}).fetchall()
+            if len(receipts) > 1:
+                return {"ok": False, "status": "source_receipt_count_mismatch"}
+            if receipts:
+                receipt = receipts[0]
+                receipt_time = receipt.filled_at
+                if receipt_time is None:
+                    return {"ok": False, "status": "source_receipt_time_missing"}
+                receipt_time = (
+                    receipt_time.replace(tzinfo=timezone.utc)
+                    if receipt_time.tzinfo is None else receipt_time.astimezone(timezone.utc)
+                )
+                receipt_price = float(receipt.price)
+                if (
+                    int(receipt.live_order_id) != int(order_id)
+                    or int(receipt.quantity) != int(native_qty)
+                    or not math.isfinite(receipt_price)
+                    or not math.isclose(receipt_price, native_price, rel_tol=1e-9, abs_tol=1e-8)
+                    or receipt_time != native_time
+                ):
+                    return {"ok": False, "status": "source_receipt_mismatch"}
+            with get_db() as db:
+                closed_rows = db.execute(text("""
+                    SELECT id, quantity, avg_entry_price, opened_at, closed_at,
+                           contract_symbol, effective_account
+                      FROM live_positions
+                     WHERE live_strategy_id = :strategy_id
+                       AND closed_at IS NOT NULL
+                       AND opened_at = :native_time
+                     ORDER BY id ASC
+                """), {
+                    "strategy_id": strategy.id,
+                    "native_time": native_time.replace(tzinfo=None),
+                }).fetchall()
+            if closed_rows:
+                if len(closed_rows) != 1 or not receipts:
+                    return {"ok": False, "status": "closed_source_position_ambiguous"}
+                row = closed_rows[0]
+                signed_quantity = int(native_qty) if action == "Buy" else -int(native_qty)
+                row_account = str(row.effective_account or "").strip().casefold()
+                row_contract = str(row.contract_symbol or "").strip()
+                row_price = float(row.avg_entry_price)
+                row_opened = row.opened_at
+                if row_opened.tzinfo is not None:
+                    row_opened = row_opened.astimezone(timezone.utc).replace(tzinfo=None)
+                native_contract = str(evidence.get("native_instrument") or "").strip()
+                if (
+                    int(row.quantity) != signed_quantity
+                    or row_account != account.casefold()
+                    or not instrument_matches(row_contract, instrument)
+                    or not math.isfinite(row_price)
+                    or not math.isclose(row_price, native_price, rel_tol=1e-9, abs_tol=1e-8)
+                    or row_opened != native_time.replace(tzinfo=None)
+                    or (
+                        " " in row_contract and not row_contract.upper().endswith(".V.0")
+                        and " ".join(row_contract.upper().split())
+                            != " ".join(native_contract.upper().split())
+                    )
+                ):
+                    return {"ok": False, "status": "closed_source_position_mismatch"}
+                return {
+                    "ok": False, "status": "already_closed_entry_seen",
+                    "already_recorded": True, "already_owned": False,
+                }
+            return {"ok": True, "already_recorded": bool(receipts), "already_owned": False}
+        except Exception as exc:  # noqa: BLE001 — reads must fail closed
+            log.warning(
+                "ct_entry_booking_preflight_read_error: strategy_id=%s live_order_id=%s error_type=%s",
+                strategy.id, order_id, type(exc).__name__,
+            )
+            return {"ok": False, "status": "read_error"}
+
+    def _sl_overlap_terminal_native_order(self, pending: dict) -> Optional[str]:
+        """Return an exact fingerprint-bound, terminal native order ID, if any.
+
+        A local timeout, a removed Python pending object, or `Discarded` is not
+        a broker terminal result. Only an exact source fingerprint joined to a
+        single native ID whose final NT lifecycle state is Rejected/Cancelled,
+        with no fills anywhere on that native order, may proceed to strict CT
+        flat/order checks in the async caller.
+        """
+        from sqlalchemy import text
+
+        order_id = pending.get("order_db_id")
+        if not order_id or pending.get("_send_outcome_unknown"):
+            return None
+        try:
+            with get_db() as db:
+                source = db.execute(text("""
+                    SELECT decision_fingerprint, status, live_strategy_id,
+                           effective_account, contract_symbol, action, quantity,
+                           created_at
+                      FROM live_orders WHERE id = :order_id
+                """), {"order_id": int(order_id)}).fetchone()
+                if source is None:
+                    return None
+                fingerprint = str(source.decision_fingerprint or "").strip().lower()
+                account = str(pending["strategy"].broker_account_name or "").strip().casefold()
+                action = str(pending.get("action") or "").strip().casefold()
+                expected_event_actions = {action, "sellshort"} if action == "sell" else {action}
+                instrument = str(pending.get("instrument") or "")
+                if (
+                    len(fingerprint) != 64
+                    or not account
+                    or str(source.effective_account or "").strip().casefold() != account
+                    or int(source.live_strategy_id) != int(pending["strategy"].id)
+                    or str(source.action or "").strip().casefold() != action
+                    or int(source.quantity) != int(pending.get("quantity"))
+                    or not instrument_matches(source.contract_symbol or "", instrument)
+                    or str(source.status or "").strip().casefold()
+                        in {"filled", "partiallyfilled", "uncertain", "unknown", "discarded"}
+                ):
+                    return None
+                same_source_fingerprint = db.execute(text("""
+                    SELECT COUNT(*) FROM live_orders
+                     WHERE LOWER(BTRIM(decision_fingerprint)) = :fingerprint
+                       AND LOWER(BTRIM(COALESCE(effective_account, ''))) = :account
+                """), {"fingerprint": fingerprint, "account": account}).fetchone()
+                if not same_source_fingerprint or int(same_source_fingerprint[0]) != 1:
+                    return None
+                bound_events = db.execute(text("""
+                    SELECT order_id, account, instrument, order_action,
+                           order_state, quantity, nt_time, decision_fingerprint
+                      FROM nt_order_events
+                     WHERE LOWER(BTRIM(decision_fingerprint)) = :fingerprint
+                       AND LOWER(BTRIM(account)) = :account
+                     ORDER BY nt_time ASC, id ASC
+                """), {"fingerprint": fingerprint, "account": account}).fetchall()
+                if not bound_events:
+                    return None
+                native_ids = {str(row.order_id or "").strip() for row in bound_events}
+                if len(native_ids) != 1 or "" in native_ids or "0" in native_ids:
+                    return None
+                native_id = next(iter(native_ids))
+                native_contracts = {
+                    " ".join(str(row.instrument or "").strip().upper().split())
+                    for row in bound_events
+                }
+                if len(native_contracts) != 1 or "" in native_contracts:
+                    return None
+                native_contract = next(iter(native_contracts))
+                events = db.execute(text("""
+                    SELECT order_id, account, instrument, order_action,
+                           order_state, quantity, nt_time, decision_fingerprint
+                      FROM nt_order_events
+                     WHERE order_id = :native_id
+                       AND LOWER(BTRIM(account)) = :account
+                     ORDER BY nt_time ASC, id ASC
+                """), {"native_id": native_id, "account": account}).fetchall()
+                if not events:
+                    return None
+                latest = events[-1]
+                state = str(latest.order_state or "").strip().casefold()
+                if state not in {"rejected", "reject", "cancelled", "canceled"}:
+                    return None
+                terminal_count = sum(
+                    str(row.order_state or "").strip().casefold()
+                    in {"rejected", "reject", "cancelled", "canceled"}
+                    for row in events
+                )
+                if terminal_count != 1:
+                    return None
+                if any(
+                    str(row.order_state or "").strip().casefold() in {"filled", "fill"}
+                    or str(row.order_state or "").strip().casefold() in {"unknown", "uncertain"}
+                    or str(row.account or "").strip().casefold() != account
+                    or str(row.order_action or "").strip().casefold() not in expected_event_actions
+                    or " ".join(str(row.instrument or "").strip().upper().split()) != native_contract
+                    or not instrument_matches(row.instrument or "", instrument)
+                    or float(row.quantity) != float(pending.get("quantity"))
+                    or (
+                        str(row.decision_fingerprint or "").strip()
+                        and str(row.decision_fingerprint).strip().lower() != fingerprint
+                    )
+                    for row in events
+                ):
+                    return None
+                placed_at = pending.get("placed_at")
+                terminal_at = latest.nt_time
+                if placed_at is None or terminal_at is None:
+                    return None
+                placed_at = (
+                    placed_at.replace(tzinfo=timezone.utc)
+                    if placed_at.tzinfo is None else placed_at.astimezone(timezone.utc)
+                )
+                terminal_at = (
+                    terminal_at.replace(tzinfo=timezone.utc)
+                    if terminal_at.tzinfo is None else terminal_at.astimezone(timezone.utc)
+                )
+                if terminal_at < placed_at - timedelta(seconds=120):
+                    return None
+                execution = db.execute(text("""
+                    SELECT 1 FROM nt_executions
+                     WHERE order_id = :native_id
+                       AND LOWER(BTRIM(account)) = :account
+                     LIMIT 1
+                """), {"native_id": native_id, "account": account}).fetchone()
+                linked_execution = db.execute(text("""
+                    SELECT 1 FROM nt_executions
+                     WHERE matched_order_id = :order_id
+                     LIMIT 1
+                """), {"order_id": int(order_id)}).fetchone()
+                if execution or linked_execution:
+                    return None
+                return native_id
+        except Exception as exc:  # noqa: BLE001 — no identity on read error
+            log.warning(
+                "sl_overlap_terminal_native_read_error: live_order_id=%s error_type=%s",
+                order_id, type(exc).__name__,
+            )
+            return None
+
+    async def _sl_overlap_no_fill_terminal_proven(self, pending: dict) -> bool:
+        """Require native source terminal proof and fresh strict CT flat snapshots."""
+        native_id = await asyncio.to_thread(self._sl_overlap_terminal_native_order, pending)
+        if not native_id:
+            return False
+        strategy = pending.get("strategy")
+        if strategy is None:
+            return False
+        account = str(strategy.broker_account_name or "").strip()
+        instrument = str(pending.get("instrument") or strategy.instrument_id)
+        try:
+            positions = await self.ct_trader.get_positions(account, raise_on_degraded=True)
+            orders = await self.ct_trader.get_orders(account, raise_on_degraded=True)
+            if not isinstance(positions, list) or not isinstance(orders, list):
+                return False
+            if any(
+                instrument_matches(str(getattr(pos, "instrument", "") or ""), instrument)
+                and int(getattr(pos, "net_pos", 0) or 0) != 0
+                for pos in positions
+            ):
+                return False
+            if working_orders_with_remaining_qty(orders, instrument):
+                return False
+            return True
+        except Exception as exc:  # noqa: BLE001 — degraded snapshots retain the watcher
+            log.warning(
+                "sl_overlap_terminal_broker_snapshot_unavailable: strategy_id=%s error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False
+
     def _try_nt_entry_only_recovery(self, pending: dict) -> bool:
         """Issue #352: NT-execution-backed entry-only recovery for CT-lag misses.
 
@@ -18661,35 +19115,19 @@ class StrategyExecutor:
                 return False
             entry_price = float(evidence["price"])
 
-            # Recovery can run after a process reload with runtime position 0,
-            # while an older trip's ledger row is still open. Never let the
-            # idempotent _create_position duplicate guard adopt that unrelated
-            # row and then publish its quantity as this pending trip. If an open
-            # row already exists, it is reusable only when the source receipt,
-            # native cluster, basis, size, account and exact UTC entry time all
-            # prove ownership. Do this before mutating live_orders or live_fills.
-            pending["_allow_flat_runtime_for_ownership_check"] = True
-            try:
-                ownership = self._pending_entry_open_position_match(pending)
-            finally:
-                pending.pop("_allow_flat_runtime_for_ownership_check", None)
-            if ownership.get("status") == "open_position_count_mismatch":
-                try:
-                    open_count = int(ownership.get("count", -1))
-                except (TypeError, ValueError):
-                    open_count = -1
-                if open_count != 0:
-                    log.critical(
-                        "nt_entry_only_recovery_existing_position_unproven: strategy_id=%d "
-                        "live_order_id=%s reason=%s — no receipt or position write",
-                        strategy.id, pending.get("order_db_id"), ownership.get("status"),
-                    )
-                    return False
-            elif not ownership.get("matched"):
+            fill_timestamp = evidence["nt_time"].isoformat()
+            # Run the same exact pre-write ownership and receipt check as the
+            # fast/regular CT bookers. It admits no row/no receipt, or a single
+            # exact prior receipt from a crash between receipt and position
+            # publication, while refusing duplicate or foreign receipts.
+            preflight = self._preflight_ct_entry_booking(
+                strategy, pending, entry_price, fill_timestamp,
+            )
+            if not preflight.get("ok"):
                 log.critical(
                     "nt_entry_only_recovery_existing_position_unproven: strategy_id=%d "
                     "live_order_id=%s reason=%s — no receipt or position write",
-                    strategy.id, pending.get("order_db_id"), ownership.get("status", "unverified"),
+                    strategy.id, pending.get("order_db_id"), preflight.get("status", "unverified"),
                 )
                 return False
 
@@ -18701,16 +19139,16 @@ class StrategyExecutor:
             return False
 
         try:
-            fill_timestamp = evidence["nt_time"].isoformat()
-            # An already-proven source row has its durable receipt; replaying
-            # _record_fill would append a duplicate receipt on every retry.
-            if not ownership.get("matched"):
+            # Reuse a previously completed receipt/position rather than
+            # appending duplicate live_fills on a recovery retry.
+            if not preflight.get("already_owned"):
                 self._update_order_fill(
                     pending["order_db_id"],
                     fill_price=entry_price,
                     quantity=pending["quantity"],
                     fill_timestamp=fill_timestamp,
                 )
+            if not preflight.get("already_recorded"):
                 self._record_fill(
                     pending["order_db_id"], entry_price, pending["quantity"], fill_timestamp,
                 )
@@ -18887,6 +19325,7 @@ class StrategyExecutor:
                         await self._notify_flatten_deadline_missed(
                             strategy, strategy.live_instrument_id or strategy.instrument_id,
                             "broker is flat but the ledger still has an open position under a prior suppressed close claim",
+                            alert_class="prior_close_unresolved",
                         )
                     except Exception as _page_error:  # noqa: BLE001 — retain pending state
                         log.error(
@@ -19244,16 +19683,32 @@ class StrategyExecutor:
                         strategy.id, pending.get("order_db_id"),
                     )
                     continue
-                self._update_order_fill(
-                    pending["order_db_id"],
-                    fill_price=book_price,
-                    quantity=pending["quantity"],
-                    fill_timestamp=_bft,
-                )
-                self._record_fill(
-                    pending["order_db_id"], book_price, pending["quantity"], _bft,
-                )
-                self._create_position(strategy, pending, book_price, _bft)
+                try:
+                    preflight = self._preflight_ct_entry_booking(
+                        strategy, pending, book_price, _bft,
+                    )
+                    if not preflight.get("ok"):
+                        log.critical(
+                            "ct_entry_booking_preflight_unresolved: strategy_id=%d live_order_id=%s reason=%s",
+                            strategy.id, pending.get("order_db_id"), preflight.get("status"),
+                        )
+                        continue
+                    if not preflight.get("already_owned"):
+                        self._update_order_fill(
+                            pending["order_db_id"], fill_price=book_price,
+                            quantity=pending["quantity"], fill_timestamp=_bft,
+                        )
+                    if not preflight.get("already_recorded"):
+                        self._record_fill(
+                            pending["order_db_id"], book_price, pending["quantity"], _bft,
+                        )
+                    self._create_position(strategy, pending, book_price, _bft)
+                except Exception as exc:  # noqa: BLE001 — keep this receipt pending and continue other seats
+                    log.error(
+                        "ct_entry_booking_failed: strategy_id=%d live_order_id=%s error_type=%s; receipt retained",
+                        strategy.id, pending.get("order_db_id"), type(exc).__name__,
+                    )
+                    continue
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
 
@@ -19331,16 +19786,32 @@ class StrategyExecutor:
                                 strategy.id, pending.get("order_db_id"),
                             )
                             continue
-                        self._update_order_fill(
-                            pending["order_db_id"],
-                            fill_price=book_price,
-                            quantity=pending["quantity"],
-                            fill_timestamp=_bft,
-                        )
-                        self._record_fill(
-                            pending["order_db_id"], book_price, pending["quantity"], _bft,
-                        )
-                        self._create_position(strategy, pending, book_price, _bft)
+                        try:
+                            preflight = self._preflight_ct_entry_booking(
+                                strategy, pending, book_price, _bft,
+                            )
+                            if not preflight.get("ok"):
+                                log.critical(
+                                    "ct_late_entry_booking_preflight_unresolved: strategy_id=%d live_order_id=%s reason=%s",
+                                    strategy.id, pending.get("order_db_id"), preflight.get("status"),
+                                )
+                                continue
+                            if not preflight.get("already_owned"):
+                                self._update_order_fill(
+                                    pending["order_db_id"], fill_price=book_price,
+                                    quantity=pending["quantity"], fill_timestamp=_bft,
+                                )
+                            if not preflight.get("already_recorded"):
+                                self._record_fill(
+                                    pending["order_db_id"], book_price, pending["quantity"], _bft,
+                                )
+                            self._create_position(strategy, pending, book_price, _bft)
+                        except Exception as exc:  # noqa: BLE001 — retain this pending receipt
+                            log.error(
+                                "ct_late_entry_booking_failed: strategy_id=%d live_order_id=%s error_type=%s; receipt retained",
+                                strategy.id, pending.get("order_db_id"), type(exc).__name__,
+                            )
+                            continue
                         # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                         await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                         self._consecutive_failures[strategy.id] = 0

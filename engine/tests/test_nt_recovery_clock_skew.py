@@ -40,6 +40,9 @@ def _make_executor() -> StrategyExecutor:
     ex._pending_entry_open_position_match = MagicMock(return_value={
         "status": "open_position_count_mismatch", "count": 0,
     })
+    ex._preflight_ct_entry_booking = MagicMock(return_value={
+        "ok": True, "already_recorded": False, "already_owned": False,
+    })
     return ex
 
 

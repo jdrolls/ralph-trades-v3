@@ -169,6 +169,9 @@ def _fast_poll_executor(avg_price, mark=4460.0, broker_price=0.0):
     ex._record_fill = MagicMock()
     ex._update_order_fill = MagicMock()
     ex._lookup_broker_fill_time = MagicMock(return_value="2026-06-16T14:00:00")
+    ex._preflight_ct_entry_booking = MagicMock(return_value={
+        "ok": broker_price > 0, "already_recorded": False, "already_owned": False,
+    })
     ex._try_save_bracket_order_ids = AsyncMock()
     ex._notify_suspect_fill_booked = AsyncMock()
     ex._consecutive_failures = {}

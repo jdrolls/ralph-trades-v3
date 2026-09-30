@@ -921,22 +921,28 @@ async def test_entry_identity_and_ledger_failure_pages_have_distinct_subjects_an
         alert_class="ledger_booking_failed",
     )
     assert await executor._notify_flatten_deadline_missed(
+        strat, "MES.v.0", "flat broker snapshot but prior close claim remains unresolved",
+        alert_class="prior_close_unresolved",
+    )
+    assert await executor._notify_flatten_deadline_missed(
         strat, "MES.v.0", "session close deadline reached",
     )
 
     messages = [call.args[0] for call in sends.await_args_list]
     assert "entry identity unresolved" in messages[0].lower()
     assert "ledger repair" in messages[1].lower()
-    assert "deadline missed" in messages[2].lower()
+    assert "prior close outcome unresolved" in messages[2].lower()
+    assert "deadline missed" in messages[3].lower()
     alert_types = [call.args[0] for call in record_fire.call_args_list]
     subjects = [call.args[1] for call in record_fire.call_args_list]
     assert alert_types == [
         "entry_identity_unresolved_safety",
         "verified_close_ledger_booking_failed_safety",
+        "prior_close_outcome_unresolved_safety",
         "session_flatten_deadline_safety",
     ]
-    assert len(set(subjects)) == 3
-    assert record_fired_once.await_count == 3
+    assert len(set(subjects)) == 4
+    assert record_fired_once.await_count == 4
 
 
 def test_notify_post_session_flatten_stuck_suppressed_on_simralph(
