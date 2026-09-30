@@ -1,0 +1,282 @@
+"""PostgreSQL regressions for prior-position exit disambiguation in #2042."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import uuid
+
+import pytest
+
+pytest.importorskip("psycopg2")
+
+ROOT = Path(__file__).resolve().parents[2]
+_SPEC = importlib.util.spec_from_file_location(
+    "_issue_2042_prior_exit_reconciler",
+    ROOT / "services" / "nt-webhook" / "reconciler.py",
+)
+reconciler = importlib.util.module_from_spec(_SPEC)
+assert _SPEC and _SPEC.loader
+sys.modules[_SPEC.name] = reconciler
+_SPEC.loader.exec_module(reconciler)
+
+import psycopg2  # noqa: E402
+import psycopg2.extras  # noqa: E402
+
+UTC = timezone.utc
+SOURCE_CREATED = datetime(2026, 9, 30, 16, 53, 53, 251645, tzinfo=UTC)
+CURRENT_FILLED = datetime(2026, 9, 30, 16, 53, 53, 484882, tzinfo=UTC)
+CURRENT_EXECUTED = datetime(2026, 9, 30, 16, 53, 54, 212695, tzinfo=UTC)
+PRIOR_EXIT_FILLED = datetime(2026, 9, 30, 16, 53, 21, 733274, tzinfo=UTC)
+PRIOR_EXIT_EXECUTED = datetime(2026, 9, 30, 16, 53, 21, 965212, tzinfo=UTC)
+PRIOR_POSITION_CLOSED = datetime(2026, 9, 30, 16, 53, 39, 950982, tzinfo=UTC)
+
+
+@pytest.fixture
+def pg():
+    """Use an isolated schema in the #1335 guarded ephemeral *_test database."""
+    if os.environ.get("RALPH_TEST_PG") != "docker":
+        pytest.skip("set RALPH_TEST_PG=docker for isolated PostgreSQL coverage")
+    schema = "t2042_exit_" + uuid.uuid4().hex
+    conn = psycopg2.connect(
+        dbname=os.environ["POSTGRES_DB"],
+        user=os.environ["POSTGRES_USER"],
+        password=os.environ["POSTGRES_PASSWORD"],
+        host=os.environ["POSTGRES_HOST"],
+        port=int(os.environ["POSTGRES_PORT"]),
+    )
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA "{schema}"')
+            cur.execute(f'SET search_path TO "{schema}", public')
+            cur.execute("""
+                CREATE TABLE sim_accounts (
+                    id integer PRIMARY KEY, name text NOT NULL,
+                    broker_account_name text
+                );
+                CREATE TABLE live_strategies (
+                    id integer PRIMARY KEY, sim_account_id integer NOT NULL
+                );
+                CREATE TABLE live_orders (
+                    id integer PRIMARY KEY,
+                    created_at timestamp without time zone NOT NULL,
+                    live_strategy_id integer NOT NULL,
+                    contract_symbol text NOT NULL,
+                    action text NOT NULL,
+                    quantity integer NOT NULL,
+                    effective_account text,
+                    status text NOT NULL
+                );
+                CREATE TABLE live_positions (
+                    id integer PRIMARY KEY,
+                    live_strategy_id integer NOT NULL,
+                    effective_account text,
+                    contract_symbol text NOT NULL,
+                    opened_at timestamp without time zone NOT NULL,
+                    closed_at timestamp without time zone,
+                    quantity integer NOT NULL,
+                    stop_order_id text,
+                    take_profit_order_id text
+                );
+                CREATE TABLE nt_executions (
+                    id bigserial PRIMARY KEY,
+                    execution_id text NOT NULL,
+                    order_id text,
+                    account text NOT NULL,
+                    instrument text NOT NULL,
+                    side text NOT NULL,
+                    price numeric,
+                    quantity numeric,
+                    nt_time timestamptz NOT NULL,
+                    received_at timestamptz NOT NULL,
+                    matched_order_id integer,
+                    matched_position_id integer
+                );
+                CREATE TABLE nt_order_events (
+                    id bigserial PRIMARY KEY,
+                    order_id text NOT NULL,
+                    account text NOT NULL,
+                    instrument text NOT NULL,
+                    order_action text NOT NULL,
+                    order_state text NOT NULL,
+                    quantity numeric NOT NULL,
+                    nt_time timestamptz NOT NULL
+                );
+            """)
+        conn.autocommit = False
+        yield conn
+    finally:
+        conn.rollback()
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        conn.close()
+
+
+def _insert_source_order(pg, *, order_id=24775, created=SOURCE_CREATED):
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO sim_accounts VALUES (1, 'Sim-Test', 'Sim-Test') ON CONFLICT DO NOTHING")
+        cur.execute("INSERT INTO live_strategies VALUES (10, 1) ON CONFLICT DO NOTHING")
+        cur.execute(
+            "INSERT INTO live_orders VALUES (%s,%s,10,'QM.v.0','Sell',1,'Sim-Test','Uncertain')",
+            (order_id, created.replace(tzinfo=None)),
+        )
+    pg.commit()
+
+
+def _exec(
+    pg, native_id, when, *, execution_id, qty=1, instrument="QM NOV26",
+    account="Sim-Test", side="Short", matched_order=None, matched_position=None,
+    price="91.25", row_id=None,
+):
+    with pg.cursor() as cur:
+        columns = "execution_id,order_id,account,instrument,side,price,quantity,nt_time,received_at,matched_order_id,matched_position_id"
+        values = (execution_id, native_id, account, instrument, side, price, qty, when,
+                  when, matched_order, matched_position)
+        if row_id is not None:
+            columns = "id," + columns
+            values = (row_id,) + values
+        placeholders = ",".join(["%s"] * len(values))
+        cur.execute(f"INSERT INTO nt_executions ({columns}) VALUES ({placeholders})", values)
+    pg.commit()
+
+
+def _filled_event(
+    pg, native_id, when, *, qty=1, instrument="QM NOV26", account="Sim-Test",
+    action="Sell", row_id=None,
+):
+    with pg.cursor() as cur:
+        columns = "order_id,account,instrument,order_action,order_state,quantity,nt_time"
+        values = (native_id, account, instrument, action, "Filled", qty, when)
+        if row_id is not None:
+            columns = "id," + columns
+            values = (row_id,) + values
+        placeholders = ",".join(["%s"] * len(values))
+        cur.execute(f"INSERT INTO nt_order_events ({columns}) VALUES ({placeholders})", values)
+    pg.commit()
+
+
+def _seed_current_entry(pg, *, second_source=False):
+    _insert_source_order(pg)
+    if second_source:
+        _insert_source_order(
+            pg, order_id=24776, created=SOURCE_CREATED + timedelta(seconds=1),
+        )
+    _exec(
+        pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED,
+        execution_id="current-entry-exec", price="91.25", row_id=49275,
+    )
+    _filled_event(pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, row_id=84064)
+
+
+def _seed_prior_exit(
+    pg, *, position_qty=1, position_account="Sim-Test", position_contract="QM",
+    closed_at=PRIOR_POSITION_CLOSED, execution_instrument="QM NOV26",
+    event_instrument="QM NOV26", matched_position=21990,
+    mixed_extra=False, foreign_native_collision=False,
+):
+    with pg.cursor() as cur:
+        cur.execute("""
+            INSERT INTO live_positions
+                (id,live_strategy_id,effective_account,contract_symbol,opened_at,
+                 closed_at,quantity,stop_order_id,take_profit_order_id)
+            VALUES (21990,10,%s,%s,%s,%s,%s,NULL,NULL)
+        """, (
+            position_account, position_contract,
+            (SOURCE_CREATED - timedelta(minutes=43)).replace(tzinfo=None),
+            closed_at.replace(tzinfo=None) if closed_at else None,
+            position_qty,
+        ))
+    pg.commit()
+    _exec(
+        pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_EXECUTED,
+        execution_id="prior-exit-exec", instrument=execution_instrument,
+        matched_position=matched_position, row_id=49273,
+    )
+    if mixed_extra:
+        # The same native ID has a second row linked to a source order. A
+        # position exit cluster with mixed ownership must never be ignored.
+        _exec(
+            pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_EXECUTED + timedelta(milliseconds=5),
+            execution_id="prior-exit-mixed-exec", matched_order=999,
+        )
+    _filled_event(
+        pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_FILLED,
+        qty=1, instrument=event_instrument, row_id=84051,
+    )
+    if foreign_native_collision:
+        _exec(
+            pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_EXECUTED,
+            execution_id="foreign-account-collision", account="Other-Test",
+            matched_position=21990,
+        )
+
+
+def _try_match(pg):
+    with pg.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT id,execution_id,order_id,account,instrument,side,price,quantity,
+                   nt_time,matched_order_id,matched_position_id
+              FROM nt_executions WHERE execution_id='current-entry-exec'
+        """)
+        current = cur.fetchone()
+        return reconciler.try_match_to_order(cur, current)
+
+
+def test_qm_execution_49275_ignores_only_complete_closed_prior_position_exit(pg):
+    """A proven prior long exit no longer masks this uniquely matched short entry."""
+    _seed_current_entry(pg)
+    _seed_prior_exit(pg)
+
+    assert _try_match(pg) == (24775, 1)
+
+
+@pytest.mark.parametrize("case", [
+    "unlinked",
+    "mixed_order_position_links",
+    "position_still_open",
+    "partial_exit_of_larger_position",
+    "wrong_full_contract_in_lifecycle",
+    "wrong_position_expiry",
+    "position_account_mismatch",
+    "reused_native_id_in_foreign_account",
+    "second_unbound_competing_cluster",
+    "prior_close_after_current_source_send",
+    "second_live_source_candidate",
+])
+def test_prior_exit_competitor_negative_cases_remain_ambiguous(pg, case):
+    if case == "second_live_source_candidate":
+        _seed_current_entry(pg, second_source=True)
+        _seed_prior_exit(pg)
+        assert _try_match(pg) == ("ambiguous", None)
+        return
+    _seed_current_entry(pg)
+    if case == "unlinked":
+        _seed_prior_exit(pg, matched_position=None)
+    elif case == "mixed_order_position_links":
+        _seed_prior_exit(pg, mixed_extra=True)
+    elif case == "position_still_open":
+        _seed_prior_exit(pg, closed_at=None)
+    elif case == "partial_exit_of_larger_position":
+        _seed_prior_exit(pg, position_qty=2)
+    elif case == "wrong_full_contract_in_lifecycle":
+        _seed_prior_exit(pg, execution_instrument="QM DEC26", event_instrument="QM NOV26")
+    elif case == "wrong_position_expiry":
+        _seed_prior_exit(pg, position_contract="QM DEC26")
+    elif case == "position_account_mismatch":
+        _seed_prior_exit(pg, position_account="Other-Test")
+    elif case == "reused_native_id_in_foreign_account":
+        _seed_prior_exit(pg, foreign_native_collision=True)
+    elif case == "second_unbound_competing_cluster":
+        _seed_prior_exit(pg)
+        _exec(
+            pg, "NT-QM-UNBOUND", PRIOR_EXIT_EXECUTED + timedelta(seconds=4),
+            execution_id="unbound-competitor",
+        )
+        _filled_event(pg, "NT-QM-UNBOUND", PRIOR_EXIT_FILLED + timedelta(seconds=4))
+    elif case == "prior_close_after_current_source_send":
+        _seed_prior_exit(pg, closed_at=SOURCE_CREATED + timedelta(milliseconds=1))
+    assert _try_match(pg) == ("ambiguous", None)
