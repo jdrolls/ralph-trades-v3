@@ -34,7 +34,10 @@ class Probe:
             result["json"] = getattr(self, "receipt", None)
         return result
     def read_bytes(self, path): return self.files[path]
-    def atomic_replace(self, source, target): self.files[target] = self.files[source]
+    def atomic_replace(self, source, target, *, expected_sha):
+        data = self.files[source]
+        if hashlib.sha256(data).hexdigest() != expected_sha: raise DeployError("source pin mismatch")
+        self.files[target] = data
     def copy_file(self, source, target): self.files[target] = self.files[source]
     def read_user_env(self, name): return self.env.get(name)
     def set_user_env(self, name, value): self.env[name] = value
@@ -172,3 +175,14 @@ def test_verify_accepts_actual_four_field_runtime_receipt():
         p.runtime[key] = value
         with pytest.raises(DeployError): b.verify(s)
         p.runtime[key] = {"ntPid": 99, "ntStartUnixSeconds": 20, "addonVersion": s["version"], "configured": True}[key]
+
+
+def test_native_atomic_replace_rechecks_bytes_before_any_target_write(tmp_path):
+    native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    source, target = tmp_path / "stage", tmp_path / "active"
+    source.write_bytes(b"changed-after-preflight"); target.write_bytes(b"old")
+    with pytest.raises(DeployError):
+        native.atomic_replace(str(source), str(target), expected_sha=hashlib.sha256(b"reviewed").hexdigest())
+    assert target.read_bytes() == b"old"
+    native.atomic_replace(str(source), str(target), expected_sha=hashlib.sha256(source.read_bytes()).hexdigest())
+    assert source.read_bytes() == target.read_bytes() == b"changed-after-preflight"

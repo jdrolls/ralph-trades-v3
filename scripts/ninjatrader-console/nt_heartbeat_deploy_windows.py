@@ -96,7 +96,7 @@ class WindowsProbe(Protocol):
     """Narrow Windows effects used by the backend; implementations are reviewed separately."""
     def inspect_path(self, path: str) -> Mapping[str, Any]: ...
     def read_bytes(self, path: str) -> bytes: ...
-    def atomic_replace(self, source: str, target: str) -> None: ...
+    def atomic_replace(self, source: str, target: str, *, expected_sha: str) -> None: ...
     def copy_file(self, source: str, target: str) -> None: ...
     def read_user_env(self, name: str) -> str | None: ...
     def set_user_env(self, name: str, value: str) -> None: ...
@@ -137,11 +137,13 @@ class NativeWindowsProbe:
         if p.exists(): result["mtime"] = p.stat().st_mtime
         return result
     def read_bytes(self, path: str) -> bytes: return Path(path).read_bytes()
-    def atomic_replace(self, source: str, target: str) -> None:
+    def atomic_replace(self, source: str, target: str, *, expected_sha: str) -> None:
+        data = self.read_bytes(source)
+        if _digest(data) != expected_sha: raise DeployError("source changed before atomic replacement")
         fd, temporary = tempfile.mkstemp(prefix=".heartbeat-", dir=Path(target).parent)
         try:
             with os.fdopen(fd, "wb") as out:
-                out.write(self.read_bytes(source)); out.flush(); os.fsync(out.fileno())
+                out.write(data); out.flush(); os.fsync(out.fileno())
             os.replace(temporary, target)
         finally:
             if os.path.exists(temporary): os.unlink(temporary)
@@ -394,7 +396,7 @@ class Backend:
         active, active_sha = _source(self.p, ACTIVE)
         if staged_sha != s.artifact_sha or active_sha != s.old_source_sha: raise DeployError("source pin changed")
         if VERSION.search(staged.decode("utf-8")).group(1) != s.version: raise DeployError("version changed")
-        self.p.atomic_replace(STAGED, ACTIVE)
+        self.p.atomic_replace(STAGED, ACTIVE, expected_sha=s.artifact_sha)
         _, result = _source(self.p, ACTIVE)
         if result != s.artifact_sha: raise DeployError("atomic source replacement verification failed")
         return MappingProxyType({"sha256": result})
@@ -413,7 +415,7 @@ class Backend:
         _, active_sha = _source(self.p, ACTIVE)
         if backup_sha != s.old_source_sha or active_sha not in {s.old_source_sha, s.artifact_sha}:
             raise DeployError("rollback source pins invalid")
-        self.p.atomic_replace(path, ACTIVE)
+        self.p.atomic_replace(path, ACTIVE, expected_sha=s.old_source_sha)
         if _source(self.p, ACTIVE)[1] != s.old_source_sha: raise DeployError("rollback verification failed")
 
     def compile(self, scope: Mapping[str, Any], session: Any) -> Mapping[str, Any]:
