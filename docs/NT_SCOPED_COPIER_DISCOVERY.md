@@ -219,3 +219,45 @@ per-inventory proven/skipped counts, a fixed failure code, and the restoration
 outcome.
 Such a result is diagnostic only and cannot establish copier coverage,
 authority, or readiness for a route write.
+
+## Recorded known-error inspection
+
+`collect_known_nt_error.py` records one bounded read-only diagnostic using the
+same protected computer-use recorder. The `-ErrorInspection` preflight extends
+the fixed base source manifest by exactly these three files:
+
+```
+inspect_known_nt_error.py
+ninjatrader-provisioning\Inspect-RalphKnownNtError.ps1
+ninjatrader-console\collect_known_nt_error.py
+```
+
+The observer enumerates at most 256 visible top-level windows belonging to the
+freshly identified NinjaTrader PID. It retains each candidate even when UI
+Automation metadata, modal state, or native owner-chain proof is unavailable.
+It recognizes only the two reviewed Apex root titles and `Control Center` as
+fixed scope-root candidates. The supplied HWND may itself be the Error window;
+that produces an unsupported caller-root status while a separately resolved
+unique Apex root is still reported when present. It never treats the supplied
+HWND as authority to dismiss or acknowledge a window. The root metadata reports
+the two reviewed Apex title forms as fixed `compact` or `spaced` enums.
+
+For exact `Error` titles, the observer reads a bounded UI Automation tree and
+reports only fixed classification/availability booleans and ephemeral
+per-capture HMAC tokens. The accepted known-message form is the exact
+administrators-only order text, optionally followed by the exact `affected
+Order: Buy 2 Market` line. It does not emit account names, message text,
+window/class identifiers, or child HWNDs. Traversal is limited to 256 nodes
+with unique runtime IDs and bounded sibling enumeration. It does not invoke
+`OK`, select, focus, scroll, set values, or dismiss windows. The output and recorded result
+are always `authoritative=false` and `complete=false`; an unsupported root or
+unproven modal remains diagnostic evidence, not a safe acknowledgement.
+This observer does not establish acknowledgement eligibility.
+
+The observer itself does not read the recorder signing key. UI tokens use a
+fresh random key for that capture; the recorder alone signs the saved artifact.
+The existing protected recorder still retains its raw pixels/OCR according to
+the current protected retention policy. Those raw records must stay inside that
+protected evidence boundary and must not be exported with the sanitized
+observer result. This inspection is not permission or implementation for any
+button action.

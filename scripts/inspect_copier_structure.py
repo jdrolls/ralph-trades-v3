@@ -51,6 +51,7 @@ class PassiveInspectionError(ValueError):
             'native_step_refused', 'native_step_schema',
             'observation_output_bound',
             'selected_content_unsupported',
+            'child_start', 'validation_dialog', 'validation_owner',
         }:
             code = 'child_failure'
         self.code = code
