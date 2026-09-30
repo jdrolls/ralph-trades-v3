@@ -15,7 +15,8 @@ CLAIM = UUID("55555555-5555-5555-5555-555555555555")
 GRANT = UUID("22222222-2222-2222-2222-222222222222")
 LEASE = UUID("33333333-3333-3333-3333-333333333333")
 NOW = datetime(2026, 9, 30, 10, 0, tzinfo=timezone.utc)
-KEY = native.NativeCaptureKey("native-1", b"k" * 32, "nt-observer", "nt-windows", "admin-console")
+KEY = native.NativeCaptureKey("native-1", b"k" * 32, "nt-observer", "nt-windows", "admin-console",
+                              "a" * 64, "11111111-2222-3333-4444-555555555555", "b" * 64, "c" * 64)
 
 
 def capture(**overrides):
@@ -31,6 +32,10 @@ def capture(**overrides):
         "native_process_start_ticks": 639263650860576173, "native_root_hwnd": 5899850,
         "native_session_id": 3, "captured_at": NOW - timedelta(seconds=1),
         "replay_id": "capture-replay-1", "apex_assembly_sha256": native.APEX_ASSEMBLY_SHA256,
+        "observer_addon_sha256": KEY.expected_addon_sha256,
+        "observer_addon_mvid": KEY.expected_addon_mvid,
+        "observer_source_sha256": KEY.expected_source_sha256,
+        "activation_receipt_digest": KEY.expected_activation_receipt_digest,
         "status": "reserved_master_candidate", "inventory_stable": True,
         "target_master_present": True, "reserved_master_count": 1,
         "target_tab_selected": True, "filter_empty": True, "instrument_exact": True,
@@ -107,11 +112,18 @@ def test_native_capture_rejects_extra_fields_without_echoing_them():
 
 
 def test_native_roster_digest_is_attempt_scoped_stable_and_hides_account_names():
+    import copier_post_action_receipt_v2 as post_action
     digest = native.native_roster_digest(
         ["SimRalph-147", "SimOther"], b"k" * 32,
         durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="a" * 32,
     )
-    assert digest == "2a54f1e58dbcb77be9242b50340fd8f8661b39fff1707596aa938c7b1ebed494"
+    other = native.native_other_identity_hmac(
+        "SimOther", b"k" * 32, durable_intent_id=INTENT,
+        execution_claim_id=CLAIM, nonce="a" * 32)
+    assert digest == post_action.post_action_roster_digest((
+        post_action.NonTargetFollowerState(other),))
+    assert other == "b76efc93d1d09c8cf58f92d7978e5e655827aee00775eecc258c611f8074fe10"
+    assert digest == "c819264e29a804f846c21485152eada0206eaab7a57065fbeb7d70d70eae1bfe"
     assert digest == native.native_roster_digest(
         ["SimOther", "SimRalph-147"], b"k" * 32,
         durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="a" * 32,
@@ -120,6 +132,10 @@ def test_native_roster_digest_is_attempt_scoped_stable_and_hides_account_names()
         ["SimRalph-147", "SimOther"], b"k" * 32,
         durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="b" * 32,
     )
+    target_only = native.native_roster_digest(
+        ["SimRalph-147"], b"k" * 32,
+        durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="a" * 32)
+    assert target_only == post_action.post_action_roster_digest(())
     assert "SimRalph" not in digest
     with pytest.raises(native.NativeCaptureError):
         native.native_roster_digest(

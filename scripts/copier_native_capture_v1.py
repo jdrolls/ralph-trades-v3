@@ -33,11 +33,14 @@ _FIELDS = frozenset({
     "observer_key_id", "observer_id", "observer_host", "observer_session_id",
     "native_pid", "native_process_start_ticks", "native_root_hwnd", "native_session_id",
     "captured_at", "replay_id", "apex_assembly_sha256", "status", "inventory_stable",
+    "observer_addon_sha256", "observer_addon_mvid", "observer_source_sha256",
+    "activation_receipt_digest",
     "target_master_present", "reserved_master_count", "target_tab_selected", "filter_empty",
     "instrument_exact", "expected_source_count", "row_count", "row_source_set_exact",
     "follower_found", "follower_ratio_one", "follower_cross_off", "follower_copy_off",
     "source_roster_digest", "authoritative_topology", "signature",
 })
+_MVID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
 class NativeCaptureError(ValueError):
@@ -84,12 +87,32 @@ def native_roster_digest(native_names: tuple[str, ...] | list[str], secret: byte
             or type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID
             or type(nonce) is not str or not _NONCE.fullmatch(nonce)):
         _fail("roster_input")
-    prefix = ("ralph-copier-native-roster-v1\0" + str(durable_intent_id) + "\0"
+    if FOLLOWER not in native_names:
+        _fail("roster_target")
+    members = [{"identity": FOLLOWER, "kind": "target"}]
+    prefix = ("copier-observer-post-action-v2/other-identity\0" + str(durable_intent_id) + "\0"
               + str(execution_claim_id) + "\0" + nonce + "\0").encode("ascii")
-    tokens = [hmac.new(secret, prefix + name.encode("utf-8"),
-                       hashlib.sha256).hexdigest()
-              for name in sorted(native_names)]
-    return hashlib.sha256("\n".join(tokens).encode("ascii")).hexdigest()
+    members.extend({"identity": hmac.new(secret, prefix + name.encode("ascii"),
+                                           hashlib.sha256).hexdigest(), "kind": "other"}
+                   for name in native_names if name != FOLLOWER)
+    members.sort(key=lambda member: (member["kind"], member["identity"]))
+    payload = {"members": members, "version": "copier-observer-post-action-v2"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def native_other_identity_hmac(native_name: str, secret: bytes, *, durable_intent_id: UUID,
+                                execution_claim_id: UUID, nonce: str) -> str:
+    """Return the exact attempt-scoped opaque member identity used by v2."""
+    if (type(native_name) is not str or not native_name or not native_name.isascii()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in native_name)
+            or type(secret) is not bytes or len(secret) != 32
+            or type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID
+            or type(nonce) is not str or not _NONCE.fullmatch(nonce)):
+        _fail("roster_input")
+    prefix = ("copier-observer-post-action-v2/other-identity\0" + str(durable_intent_id) + "\0"
+              + str(execution_claim_id) + "\0" + nonce + "\0").encode("ascii")
+    return hmac.new(secret, prefix + native_name.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def sanitize_native_capture_for_database(capture: dict[str, Any]) -> dict[str, Any]:
@@ -105,9 +128,17 @@ def sanitize_native_capture_for_database(capture: dict[str, Any]) -> dict[str, A
                  "pre_action_observation_id", "grant_id", "lease_id", "nonce", "action_plan_digest",
                  "desired_topology_digest", "exclusion_attestation_digest", "observer_key_id",
                  "observer_id", "observer_host", "observer_session_id", "captured_at", "replay_id",
-                 "apex_assembly_sha256", "status", "source_roster_digest", "signature"):
+                 "apex_assembly_sha256", "observer_addon_sha256", "observer_addon_mvid",
+                 "observer_source_sha256", "activation_receipt_digest", "status",
+                 "source_roster_digest", "signature"):
         if type(capture[name]) is not str:
             _fail("string_type")
+    for name in ("observer_addon_sha256", "observer_source_sha256", "activation_receipt_digest"):
+        if not _digest(capture[name]):
+            _fail("artifact_digest")
+    if (type(capture["observer_addon_mvid"]) is not str
+            or not _MVID.fullmatch(capture["observer_addon_mvid"])):
+        _fail("artifact_mvid")
     for name in ("lease_generation", "native_pid", "native_process_start_ticks", "native_root_hwnd",
                  "native_session_id", "expected_source_count", "row_count", "reserved_master_count"):
         if type(capture[name]) is not int:
@@ -161,6 +192,10 @@ class NativeCaptureKey:
     observer_id: str
     host: str
     observer_session_id: str
+    expected_addon_sha256: str
+    expected_addon_mvid: str
+    expected_source_sha256: str
+    expected_activation_receipt_digest: str
 
 
 def canonical_native_capture(capture: dict[str, Any]) -> bytes:
@@ -282,7 +317,11 @@ def validate_native_capture(capture: dict[str, Any], *, now: datetime,
     key = matches[0]
     if (type(key.secret) is not bytes or len(key.secret) < 32
             or (capture["observer_id"], capture["observer_host"], capture["observer_session_id"])
-            != (key.observer_id, key.host, key.observer_session_id)):
+            != (key.observer_id, key.host, key.observer_session_id)
+            or capture["observer_addon_sha256"] != key.expected_addon_sha256
+            or capture["observer_addon_mvid"] != key.expected_addon_mvid
+            or capture["observer_source_sha256"] != key.expected_source_sha256
+            or capture["activation_receipt_digest"] != key.expected_activation_receipt_digest):
         _fail("key_binding")
     replay = (key.observer_id, replay_id)
     if replay in used_replays:

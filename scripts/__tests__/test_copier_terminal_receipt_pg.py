@@ -17,6 +17,7 @@ psycopg2 = pytest.importorskip("psycopg2")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import copier_observation_store as store_module
 import copier_post_action_receipt_v2 as v2
+import copier_native_capture_v1 as native_capture
 
 INTENT = UUID("11111111-1111-1111-1111-111111111111")
 CLAIM = UUID("55555555-5555-5555-5555-555555555555")
@@ -63,7 +64,16 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
         if prepared is not None:
             action_at = max(action_at, prepared[0] + timedelta(milliseconds=1),
                             prepared[1] + timedelta(milliseconds=1))
-        other = v2.NonTargetFollowerState("e" * 64)
+        other_identity = native_capture.native_other_identity_hmac(
+            "NativeOther", bytes.fromhex("33" * 32), durable_intent_id=INTENT,
+            execution_claim_id=CLAIM, nonce="1" * 32)
+        other = v2.NonTargetFollowerState(other_identity)
+        with conn.cursor() as cur:
+            cur.execute("""SELECT source_roster_count,source_roster_digest
+                FROM public.production_capability_copier_attempt_context_v2 WHERE intent_id=%s""",
+                        (str(INTENT),))
+            native_context = cur.fetchone()
+        assert native_context == (2, v2.post_action_roster_digest((other,)))
         receipt = v2.CopierPostActionReceiptV2(
             copier_id=v2.COPIER_ID, durable_intent_id=INTENT, execution_claim_id=CLAIM,
             attempt_claimed_at=claimed_at, pre_action_observation_id=observation_id,
@@ -78,7 +88,7 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
             capture_started_at=action_at + timedelta(milliseconds=1),
             capture_completed_at=action_at + timedelta(milliseconds=2),
             other_followers=(other,), source_roster_count=2,
-            source_roster_digest=v2.post_action_roster_digest((other,)),
+            source_roster_digest=native_context[1],
             post_topology_digest=v2.post_action_topology_digest((other,)),
         )
         secret = bytes.fromhex("11" * 32)

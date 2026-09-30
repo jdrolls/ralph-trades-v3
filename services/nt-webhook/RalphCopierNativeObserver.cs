@@ -16,6 +16,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -295,6 +297,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             capture.Add("captured_at", DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff+00:00", CultureInfo.InvariantCulture));
             capture.Add("replay_id", "native-" + nonce);
             capture.Add("apex_assembly_sha256", ApexAssemblySha256);
+            JObject addonProof = RalphNativeCaptureSigner.ReadBuildProof();
+            foreach (JProperty proof in addonProof.Properties()) capture.Add(proof.Name, proof.Value.DeepClone());
             capture.Add("status", status);
             capture.Add("inventory_stable", snapshot.Complete);
             capture.Add("target_master_present", snapshot.ReservedMasterPresent);
@@ -468,7 +472,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                             result.ReservedMasterCount++;
                             if (!Object.ReferenceEquals(ExactTabContent(tabControls[0].SelectedItem, apexAssembly), tab)) { result.Complete = false; continue; }
                             result.TargetTabSelected = true;
-                            InspectTargetTab(tab, tabControls[0], instruments[0].Instrument, result);
+                            InspectTargetTab(tab, tabControls[0], instruments[0].Instrument,
+                                captureRequest, result);
                         }
                     }
                 }
@@ -503,7 +508,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             public bool CopyOn;
         }
 
-        private static void InspectTargetTab(DependencyObject tab, TabControl tabs, Instrument instrument, Snapshot result)
+        private static void InspectTargetTab(DependencyObject tab, TabControl tabs, Instrument instrument,
+                                             JObject captureRequest, Snapshot result)
         {
             List<ScrollViewer> viewers = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<ScrollViewer>().ToList();
             if (viewers.Count != 1 || viewers[0].Content == null) { result.Complete = false; return; }
@@ -768,5 +774,197 @@ namespace NinjaTrader.NinjaScript.AddOns
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsWindowVisible(IntPtr hwnd);
+    }
+
+    internal static class RalphNativeCaptureSigner
+    {
+        internal const string KeyId = "ralph-native-copier-1617-v1";
+        private const string KeyPath = @"C:\ProgramData\RalphSharedConsole\native-observer\native-observer.key";
+        private const string BuildReceiptPath = @"C:\ProgramData\RalphSharedConsole\native-observer\activation-receipt.json";
+        private const int KeyLength = 32;
+
+        internal static JObject ReadBuildProof()
+        {
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            string location = assembly.Location;
+            if (String.IsNullOrEmpty(location) || !File.Exists(location)) throw new InvalidOperationException();
+            FileAttributes binaryAttributes = File.GetAttributes(location);
+            if ((binaryAttributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new InvalidOperationException();
+            string binaryHash;
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream stream = new FileStream(location, FileMode.Open, FileAccess.Read, FileShare.Read))
+                binaryHash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+            string mvid = assembly.ManifestModule.ModuleVersionId.ToString("D");
+            string receiptDirectory = Path.GetDirectoryName(BuildReceiptPath);
+            FileAttributes directoryAttributes = File.GetAttributes(receiptDirectory);
+            if ((directoryAttributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new InvalidOperationException();
+            RequireProtectedAcl(Directory.GetAccessControl(receiptDirectory));
+            FileAttributes receiptAttributes = File.GetAttributes(BuildReceiptPath);
+            if ((receiptAttributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new InvalidOperationException();
+            FileInfo receiptInfo = new FileInfo(BuildReceiptPath);
+            if (receiptInfo.Length < 2 || receiptInfo.Length > 2048) throw new InvalidOperationException();
+            RequireProtectedAcl(File.GetAccessControl(BuildReceiptPath));
+            JObject receipt = JObject.Parse(File.ReadAllText(BuildReceiptPath, Encoding.UTF8));
+            string[] fields = { "observer_addon_sha256", "observer_addon_mvid", "observer_source_sha256" };
+            if (!receipt.Properties().Select(p => p.Name).OrderBy(v => v, StringComparer.Ordinal)
+                    .SequenceEqual(fields.OrderBy(v => v, StringComparer.Ordinal), StringComparer.Ordinal))
+                throw new InvalidOperationException();
+            string receiptBinary = ExactHex(receipt, "observer_addon_sha256");
+            string receiptSource = ExactHex(receipt, "observer_source_sha256");
+            string receiptMvid = receipt["observer_addon_mvid"].Type == JTokenType.String
+                ? (string)receipt["observer_addon_mvid"] : null;
+            Guid parsed;
+            if (receiptBinary != binaryHash || receiptMvid == null ||
+                !Guid.TryParseExact(receiptMvid, "D", out parsed) || parsed.ToString("D") != receiptMvid ||
+                receiptMvid != mvid) throw new InvalidOperationException();
+            string receiptDigest;
+            using (SHA256 sha = SHA256.Create())
+                receiptDigest = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Canonical(receipt))))
+                    .Replace("-", "").ToLowerInvariant();
+            return new JObject {
+                { "observer_addon_sha256", binaryHash },
+                { "observer_addon_mvid", mvid },
+                { "observer_source_sha256", receiptSource },
+                { "activation_receipt_digest", receiptDigest }
+            };
+        }
+
+        private static string ExactHex(JObject value, string field)
+        {
+            JToken token = value[field];
+            string text = token != null && token.Type == JTokenType.String ? (string)token : null;
+            if (text == null || text.Length != 64 || text.Any(ch => !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))))
+                throw new InvalidOperationException();
+            return text;
+        }
+
+        internal static string Sign(JObject payload)
+        {
+            if (payload == null || payload.Property("signature") != null)
+                throw new InvalidOperationException();
+            byte[] key = ReadProtectedKey();
+            try
+            {
+                byte[] data = Encoding.UTF8.GetBytes(Canonical(payload));
+                using (HMACSHA256 hmac = new HMACSHA256(key))
+                    return BitConverter.ToString(hmac.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+            }
+            finally { Array.Clear(key, 0, key.Length); }
+        }
+
+        internal static string DigestRoster(IEnumerable<string> nativeNames, string durableIntentId,
+                                            string executionClaimId, string nonce)
+        {
+            Guid intent;
+            Guid claim;
+            if (nativeNames == null || !Guid.TryParseExact(durableIntentId, "D", out intent) ||
+                !String.Equals(intent.ToString("D"), durableIntentId, StringComparison.Ordinal) ||
+                !Guid.TryParseExact(executionClaimId, "D", out claim) ||
+                !String.Equals(claim.ToString("D"), executionClaimId, StringComparison.Ordinal) ||
+                nonce == null || nonce.Length != 32 || nonce.Any(ch => !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))))
+                throw new InvalidOperationException();
+            byte[] key = ReadProtectedKey();
+            try
+            {
+                string[] names = nativeNames.ToArray();
+                if (names.Length < 1 || names.Length > 1024 ||
+                    names.Any(name => String.IsNullOrEmpty(name) || name.Any(ch => ch < 0x20 || ch > 0x7e)) ||
+                    names.Distinct(StringComparer.Ordinal).Count() != names.Length)
+                    throw new InvalidOperationException();
+                if (!names.Contains("SimRalph-147", StringComparer.Ordinal)) throw new InvalidOperationException();
+                JArray members = new JArray();
+                members.Add(new JObject { { "identity", "SimRalph-147" }, { "kind", "target" } });
+                byte[] prefix = Encoding.ASCII.GetBytes("copier-observer-post-action-v2/other-identity\0" +
+                    durableIntentId + "\0" + executionClaimId + "\0" + nonce + "\0");
+                foreach (string name in names.Where(value => value != "SimRalph-147"))
+                {
+                    byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+                    byte[] input = new byte[prefix.Length + nameBytes.Length];
+                    Buffer.BlockCopy(prefix, 0, input, 0, prefix.Length);
+                    Buffer.BlockCopy(nameBytes, 0, input, prefix.Length, nameBytes.Length);
+                    using (HMACSHA256 hmac = new HMACSHA256(key))
+                        members.Add(new JObject {
+                            { "identity", BitConverter.ToString(hmac.ComputeHash(input)).Replace("-", "").ToLowerInvariant() },
+                            { "kind", "other" }
+                        });
+                }
+                List<JObject> sorted = members.Cast<JObject>().OrderBy(value => (string)value["kind"], StringComparer.Ordinal)
+                    .ThenBy(value => (string)value["identity"], StringComparer.Ordinal).ToList();
+                JArray ordered = new JArray(sorted);
+                JObject payload = new JObject { { "members", ordered }, { "version", "copier-observer-post-action-v2" } };
+                byte[] digestInput = Encoding.UTF8.GetBytes(Canonical(payload));
+                using (SHA256 sha = SHA256.Create())
+                    return BitConverter.ToString(sha.ComputeHash(digestInput)).Replace("-", "").ToLowerInvariant();
+            }
+            finally { Array.Clear(key, 0, key.Length); }
+        }
+
+        internal static string Canonical(JToken token)
+        {
+            JObject obj = token as JObject;
+            if (obj != null)
+                return "{" + String.Join(",", obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal).Select(p =>
+                    JsonConvert.ToString(p.Name) + ":" + Canonical(p.Value))) + "}";
+            JArray array = token as JArray;
+            if (array != null) return "[" + String.Join(",", array.Select(Canonical)) + "]";
+            if (token == null || token.Type == JTokenType.Null) return "null";
+            return token.ToString(Formatting.None);
+        }
+
+        private static byte[] ReadProtectedKey()
+        {
+            string directory = Path.GetDirectoryName(KeyPath);
+            FileAttributes directoryAttributes = File.GetAttributes(directory);
+            if ((directoryAttributes & FileAttributes.Directory) != FileAttributes.Directory ||
+                (directoryAttributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException();
+            RequireProtectedAcl(Directory.GetAccessControl(directory));
+            FileAttributes attributes = File.GetAttributes(KeyPath);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new InvalidOperationException();
+            FileInfo info = new FileInfo(KeyPath);
+            if (info.Length != KeyLength) throw new InvalidOperationException();
+            RequireProtectedAcl(File.GetAccessControl(KeyPath));
+            byte[] value = new byte[KeyLength];
+            using (FileStream stream = new FileStream(KeyPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                int offset = 0;
+                while (offset < value.Length)
+                {
+                    int count = stream.Read(value, offset, value.Length - offset);
+                    if (count <= 0) throw new InvalidOperationException();
+                    offset += count;
+                }
+                if (stream.ReadByte() != -1) throw new InvalidOperationException();
+            }
+            return value;
+        }
+
+        private static void RequireProtectedAcl(FileSystemSecurity security)
+        {
+            SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            SecurityIdentifier owner = (SecurityIdentifier)security.GetOwner(typeof(SecurityIdentifier));
+            if (!owner.Equals(system)) throw new InvalidOperationException();
+            AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
+            HashSet<string> allowed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (FileSystemAccessRule rule in rules)
+            {
+                SecurityIdentifier sid = (SecurityIdentifier)rule.IdentityReference;
+                int required = (int)FileSystemRights.FullControl;
+                if (rule.AccessControlType != AccessControlType.Allow ||
+                    (((int)rule.FileSystemRights & required) != required) ||
+                    (!sid.Equals(system) && !sid.Equals(admins)))
+                    throw new InvalidOperationException();
+                allowed.Add(sid.Value);
+            }
+            if (rules.Count != 2 || allowed.Count != 2 ||
+                !allowed.Contains(system.Value) || !allowed.Contains(admins.Value))
+                throw new InvalidOperationException();
+        }
+
     }
 }

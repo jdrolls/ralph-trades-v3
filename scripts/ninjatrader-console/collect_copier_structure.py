@@ -53,7 +53,6 @@ NATIVE_CAPTURE_SOURCE_FILES = NATIVE_OBSERVER_SOURCE_FILES + (
     'copier_native_capture_v1.py',
     'copier_observation_store.py',
     'migrate_2026-09-30_1617_native_capture_v1.sql',
-    '@addon/RalphNativeCaptureSigner.cs',
 )
 
 

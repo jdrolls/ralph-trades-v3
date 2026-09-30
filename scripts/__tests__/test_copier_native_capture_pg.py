@@ -19,8 +19,10 @@ INTENT = UUID("11111111-1111-1111-1111-111111111111")
 CLAIM = UUID("55555555-5555-5555-5555-555555555555")
 SECRET = bytes.fromhex("33" * 32)
 KEY = native.NativeCaptureKey("native-test-1617", SECRET,
-                              "ralph-native-copier-observer", "nt-windows", "session-1617")
-OTHER = post_action.NonTargetFollowerState("e" * 64)
+                              "ralph-native-copier-observer", "nt-windows", "session-1617",
+                              "a" * 64, "11111111-2222-3333-4444-555555555555", "b" * 64, "c" * 64)
+OTHER = post_action.NonTargetFollowerState(native.native_other_identity_hmac(
+    "NativeOther", SECRET, durable_intent_id=INTENT, execution_claim_id=CLAIM, nonce="1" * 32))
 ROSTER_DIGEST = post_action.post_action_roster_digest((OTHER,))
 
 
@@ -38,9 +40,12 @@ def test_signed_native_capture_is_append_only_exactly_claim_bound_and_capability
     try:
         with admin.cursor() as cur:
             cur.execute("""INSERT INTO public.production_capability_copier_native_observer_keys_v1(
-                key_id,observer_id,observer_host,observer_session_id,secret)
-                VALUES (%s,%s,%s,%s,%s) ON CONFLICT (key_id) DO NOTHING""",
-                        (KEY.key_id, KEY.observer_id, KEY.host, KEY.observer_session_id, SECRET))
+                key_id,observer_id,observer_host,observer_session_id,expected_addon_sha256,
+                expected_addon_mvid,expected_source_sha256,expected_activation_receipt_digest,secret)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (key_id) DO NOTHING""",
+                        (KEY.key_id, KEY.observer_id, KEY.host, KEY.observer_session_id,
+                         KEY.expected_addon_sha256, KEY.expected_addon_mvid, KEY.expected_source_sha256,
+                         KEY.expected_activation_receipt_digest, SECRET))
             cur.execute("""SELECT i.execution_claimed_at,i.grant_id,i.lease_id,i.owner_id,
                        o.observation_id,o.repair_plan_digest,o.desired_topology_digest,
                        o.exclusion_attestation_digest
@@ -63,6 +68,10 @@ def test_signed_native_capture_is_append_only_exactly_claim_bound_and_capability
             "native_process_start_ticks": 639263650860576173, "native_root_hwnd": 5899850,
             "native_session_id": 3, "captured_at": now.isoformat(timespec="microseconds"),
             "replay_id": "pg-native-capture-1617", "apex_assembly_sha256": native.APEX_ASSEMBLY_SHA256,
+            "observer_addon_sha256": KEY.expected_addon_sha256,
+            "observer_addon_mvid": KEY.expected_addon_mvid,
+            "observer_source_sha256": KEY.expected_source_sha256,
+            "activation_receipt_digest": KEY.expected_activation_receipt_digest,
             "status": "reserved_master_candidate", "inventory_stable": True,
             "target_master_present": True, "reserved_master_count": 1, "target_tab_selected": True,
             "filter_empty": True, "instrument_exact": True, "expected_source_count": 2,

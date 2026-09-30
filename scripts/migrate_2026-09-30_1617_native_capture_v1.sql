@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS public.production_capability_copier_native_observer_k
   observer_id text NOT NULL CHECK (observer_id = 'ralph-native-copier-observer'),
   observer_host text NOT NULL CHECK (observer_host = 'nt-windows'),
   observer_session_id text NOT NULL CHECK (observer_session_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'),
+  expected_addon_sha256 text NOT NULL CHECK (expected_addon_sha256 ~ '^[0-9a-f]{64}$'),
+  expected_addon_mvid text NOT NULL CHECK (expected_addon_mvid ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+  expected_source_sha256 text NOT NULL CHECK (expected_source_sha256 ~ '^[0-9a-f]{64}$'),
+  expected_activation_receipt_digest text NOT NULL CHECK (expected_activation_receipt_digest ~ '^[0-9a-f]{64}$'),
   secret bytea NOT NULL CHECK (octet_length(secret) >= 32),
   active boolean NOT NULL DEFAULT true
 );
@@ -57,6 +61,10 @@ CREATE TABLE IF NOT EXISTS public.production_capability_copier_native_captures_v
   captured_at timestamptz NOT NULL,
   replay_id text NOT NULL CHECK (replay_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$'),
   assembly_sha256 text NOT NULL CHECK (assembly_sha256 = '21be78bad0a98aa8622db2f3cf0454bd779ec16bf6cb9a9af58d91bc74ba0a47'),
+  addon_sha256 text NOT NULL CHECK (addon_sha256 ~ '^[0-9a-f]{64}$'),
+  addon_mvid text NOT NULL CHECK (addon_mvid ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+  source_sha256 text NOT NULL CHECK (source_sha256 ~ '^[0-9a-f]{64}$'),
+  activation_receipt_digest text NOT NULL CHECK (activation_receipt_digest ~ '^[0-9a-f]{64}$'),
   capture_payload jsonb NOT NULL CHECK (jsonb_typeof(capture_payload) = 'object'),
   signature text NOT NULL CHECK (signature ~ '^[0-9a-f]{64}$'),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -65,6 +73,12 @@ CREATE TABLE IF NOT EXISTS public.production_capability_copier_native_captures_v
   UNIQUE (observer_id, replay_id),
   UNIQUE (nonce)
 );
+
+ALTER TABLE public.production_capability_copier_attempt_context_v2
+  ADD COLUMN IF NOT EXISTS observer_addon_sha256 text CHECK (observer_addon_sha256 ~ '^[0-9a-f]{64}$'),
+  ADD COLUMN IF NOT EXISTS observer_addon_mvid text CHECK (observer_addon_mvid ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+  ADD COLUMN IF NOT EXISTS observer_source_sha256 text CHECK (observer_source_sha256 ~ '^[0-9a-f]{64}$'),
+  ADD COLUMN IF NOT EXISTS activation_receipt_digest text CHECK (activation_receipt_digest ~ '^[0-9a-f]{64}$');
 
 CREATE OR REPLACE FUNCTION public.production_capability_copier_native_capture_append_only()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
@@ -96,7 +110,8 @@ DECLARE
     'replay_id','apex_assembly_sha256','status','inventory_stable','target_master_present',
     'reserved_master_count','target_tab_selected','filter_empty','instrument_exact','expected_source_count',
     'row_count','row_source_set_exact','follower_found','follower_ratio_one','follower_cross_off',
-    'follower_copy_off','source_roster_digest','authoritative_topology','signature'
+    'follower_copy_off','source_roster_digest','authoritative_topology','signature',
+    'observer_addon_sha256','observer_addon_mvid','observer_source_sha256','activation_receipt_digest'
   ];
   i public.production_capability_intents%ROWTYPE;
   g public.production_capability_grants%ROWTYPE;
@@ -131,6 +146,10 @@ BEGIN
      OR p_capture->>'desired_topology_digest' !~ '^[0-9a-f]{64}$'
      OR p_capture->>'exclusion_attestation_digest' !~ '^[0-9a-f]{64}$'
      OR p_capture->>'source_roster_digest' !~ '^[0-9a-f]{64}$'
+     OR p_capture->>'observer_addon_sha256' !~ '^[0-9a-f]{64}$'
+     OR p_capture->>'observer_addon_mvid' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     OR p_capture->>'observer_source_sha256' !~ '^[0-9a-f]{64}$'
+     OR p_capture->>'activation_receipt_digest' !~ '^[0-9a-f]{64}$'
      OR p_capture->>'observer_key_id' !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
      OR p_capture->>'observer_id' IS DISTINCT FROM 'ralph-native-copier-observer'
      OR p_capture->>'observer_host' IS DISTINCT FROM 'nt-windows'
@@ -183,7 +202,8 @@ BEGIN
        'protocol','phase','copier_id','durable_intent_id','execution_claim_id','pre_action_observation_id',
        'grant_id','lease_id','nonce','action_plan_digest','desired_topology_digest',
        'exclusion_attestation_digest','observer_key_id','observer_id','observer_host','observer_session_id',
-       'captured_at','replay_id','apex_assembly_sha256','status','source_roster_digest','signature'
+       'captured_at','replay_id','apex_assembly_sha256','status','source_roster_digest','signature',
+       'observer_addon_sha256','observer_addon_mvid','observer_source_sha256','activation_receipt_digest'
      ]) AS fields(field_name)
      WHERE jsonb_typeof(p_capture->fields.field_name) IS DISTINCT FROM 'string')
      THEN RETURN false; END IF;
@@ -253,7 +273,11 @@ BEGIN
   IF NOT FOUND OR k.active IS DISTINCT FROM true
      OR k.observer_id IS DISTINCT FROM p_capture->>'observer_id'
      OR k.observer_host IS DISTINCT FROM p_capture->>'observer_host'
-     OR k.observer_session_id IS DISTINCT FROM p_capture->>'observer_session_id' THEN RETURN false; END IF;
+     OR k.observer_session_id IS DISTINCT FROM p_capture->>'observer_session_id'
+     OR k.expected_addon_sha256 IS DISTINCT FROM p_capture->>'observer_addon_sha256'
+     OR k.expected_addon_mvid IS DISTINCT FROM p_capture->>'observer_addon_mvid'
+     OR k.expected_source_sha256 IS DISTINCT FROM p_capture->>'observer_source_sha256'
+     OR k.expected_activation_receipt_digest IS DISTINCT FROM p_capture->>'activation_receipt_digest' THEN RETURN false; END IF;
   canonical := public.production_capability_canonical_json_v2(p_capture - 'signature');
   expected_signature := encode(public.production_capability_crypto_hmac(convert_to(canonical,'UTF8'),k.secret),'hex');
   IF expected_signature IS DISTINCT FROM p_signature THEN RETURN false; END IF;
@@ -275,7 +299,8 @@ BEGIN
     nonce,observer_key_id,observer_id,observer_host,observer_session_id,native_pid,
     native_process_start_ticks,native_root_hwnd,native_session_id,action_plan_digest,
     desired_topology_digest,exclusion_attestation_digest,source_roster_count,source_roster_digest,
-    captured_at,replay_id,assembly_sha256,capture_payload,signature
+    captured_at,replay_id,assembly_sha256,addon_sha256,addon_mvid,source_sha256,
+    activation_receipt_digest,capture_payload,signature
   ) VALUES (
     p_capture->>'replay_id',i.intent_id,i.execution_claim_id,c.observation_id,g.grant_id,l.lease_id,
     (p_capture->>'lease_generation')::bigint,p_capture->>'nonce',k.key_id,k.observer_id,k.observer_host,
@@ -283,7 +308,9 @@ BEGIN
     (p_capture->>'native_root_hwnd')::bigint,(p_capture->>'native_session_id')::integer,
     p_capture->>'action_plan_digest',p_capture->>'desired_topology_digest',p_capture->>'exclusion_attestation_digest',
     (p_capture->>'expected_source_count')::integer,p_capture->>'source_roster_digest',captured,
-    p_capture->>'replay_id',p_capture->>'apex_assembly_sha256',p_capture,p_signature
+    p_capture->>'replay_id',p_capture->>'apex_assembly_sha256',p_capture->>'observer_addon_sha256',
+    p_capture->>'observer_addon_mvid',p_capture->>'observer_source_sha256',
+    p_capture->>'activation_receipt_digest',p_capture,p_signature
   ) ON CONFLICT DO NOTHING;
   IF NOT FOUND THEN RETURN false; END IF;
   -- Attempt context is derived only from the authenticated native capture and
@@ -293,6 +320,7 @@ BEGIN
     lease_generation,nonce,action_plan_digest,desired_topology_digest,
     exclusion_attestation_digest,native_pid,native_process_start_ticks,
     native_root_hwnd,native_session_id,source_roster_count,source_roster_digest,
+    observer_addon_sha256,observer_addon_mvid,observer_source_sha256,activation_receipt_digest,
     prepared_at,recorded_at
   ) VALUES (
     i.intent_id,i.execution_claim_id,c.observation_id,g.grant_id,l.lease_id,
@@ -301,7 +329,9 @@ BEGIN
     p_capture->>'exclusion_attestation_digest',(p_capture->>'native_pid')::integer,
     (p_capture->>'native_process_start_ticks')::bigint,(p_capture->>'native_root_hwnd')::bigint,
     (p_capture->>'native_session_id')::integer,(p_capture->>'expected_source_count')::integer,
-    p_capture->>'source_roster_digest',captured,clock_timestamp()
+    p_capture->>'source_roster_digest',p_capture->>'observer_addon_sha256',
+    p_capture->>'observer_addon_mvid',p_capture->>'observer_source_sha256',
+    p_capture->>'activation_receipt_digest',captured,clock_timestamp()
   );
   RETURN FOUND;
 END $$;

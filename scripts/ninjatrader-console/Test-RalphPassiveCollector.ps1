@@ -83,7 +83,7 @@ public static class RalphPassiveConsoleNative {
      'ninjatrader-provisioning\Invoke-RalphCopierNativeObserver.ps1')
    $paths += @((Join-Path $root 'native-observer'),(Join-Path $root 'passive-collector\addons'))
    $paths += (Join-Path (Join-Path $root 'passive-collector\addons') 'RalphCopierNativeObserver.cs')
-   $paths += (Join-Path (Join-Path $root 'passive-collector\addons') 'RalphNativeCaptureSigner.cs')
+   $paths += (Join-Path (Join-Path $root 'native-observer') 'activation-receipt.json')
  }
  foreach ($name in $sourceNames) { $paths += Join-Path (Join-Path $root 'passive-collector\scripts') $name }
  foreach ($path in $paths) {
