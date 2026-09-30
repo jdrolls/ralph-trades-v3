@@ -92,9 +92,9 @@ def _patched_closure_proof_db(
                     row_order_id = getattr(row, "id", None)
                 if (
                     not (bypass_event_order_time and "FROM nt_order_events" in sql)
-                    and params.get("order_id") is not None
+                    and (params.get("native_order_id") is not None or params.get("order_id") is not None)
                     and str(row_order_id or "").strip() != str(
-                    params["order_id"]
+                    params.get("native_order_id", params.get("order_id"))
                     ).strip()
                 ):
                     continue
@@ -657,9 +657,18 @@ def test_split_native_entry_with_exact_live_order_link_can_close_and_book_pnl():
                 expected_strategy_id=365,
             )
 
-    with patch.object(ex, "_lookup_bound_entry_fills", wraps=ex._lookup_bound_entry_fills) as bind:
+    bound_evidence = []
+    original_binder = ex._lookup_bound_entry_fills
+
+    def capture_bound_evidence(*args):
+        evidence = original_binder(*args)
+        bound_evidence.append(evidence)
+        return evidence
+
+    with patch.object(ex, "_lookup_bound_entry_fills", side_effect=capture_bound_evidence) as bind:
         exit_price = lookup([*entry_rows, exit_fill])
     bind.assert_called_once_with(24458, "SimCT-Apex3", "GC", "Buy", 2, 365)
+    assert bound_evidence[0]["status"] == "matched", bound_evidence
 
     assert exit_price == 103.25
     # A same-contract extra entry from a different native/source order makes

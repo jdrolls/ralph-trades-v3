@@ -200,8 +200,13 @@ class _PendingHarness:
             strategy.orphan_recovery_suppressed = True
         self.quarantines.append((strategy.id, ct_instrument, suppress_recovery))
 
-    def _claim_ambiguous_close_intent(self, strategy, instrument):
-        if strategy.orphan_recovery_suppressed or strategy.orphan_quarantined_at is not None:
+    def _claim_ambiguous_close_intent(
+        self, strategy, instrument, *, allow_unconfirmed_entry_quarantine=False,
+    ):
+        if strategy.orphan_recovery_suppressed or (
+            strategy.orphan_quarantined_at is not None
+            and not allow_unconfirmed_entry_quarantine
+        ):
             return False
         strategy.orphan_recovery_suppressed = True
         strategy.orphan_quarantined_at = datetime.utcnow()
@@ -360,6 +365,73 @@ def test_post_session_no_position_without_entry_identity_stays_quarantined(monke
     assert pending in harness._pending_orders
     assert harness.unconfirmed_entry_quarantines == [(56, "MES.v.0", 777)]
     assert strategy.orphan_quarantined_at is not None
+
+
+def test_late_post_session_exposure_can_be_safely_flattened_after_entry_quarantine(monkeypatch):
+    """Entry-attribution quarantine alone must not block the first needed close."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[], [_Pos()]], flatten_result=True, repeat=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+
+    # The initial clean-flat snapshot cannot prove whether the accepted entry
+    # exists. It stays pending under entry-attribution quarantine.
+    _run_check(harness, monkeypatch)
+    assert ct.flatten_calls == []
+    assert pending in harness._pending_orders
+    assert pending["_unconfirmed_entry_quarantined"] is True
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is False
+
+    # If exposure appears later, the attribution quarantine can transfer into
+    # a close-intent latch and the normal verified flatten path gets one send.
+    _run_check(harness, monkeypatch)
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending in harness._pending_orders
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is False
+
+    # A subsequent flat read still cannot clear pending without native entry
+    # identity, and it cannot cause a duplicate account-wide close.
+    _run_check(harness, monkeypatch)
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending in harness._pending_orders
+
+
+def test_close_intent_can_atomically_transfer_entry_quarantine(monkeypatch):
+    strategy = _Strategy(current_position=0)
+    strategy.orphan_quarantined_at = datetime.utcnow()
+    db = _ScriptedDB(rowcount=1)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: db)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "MES.v.0", allow_unconfirmed_entry_quarantine=True,
+    ) is True
+    assert strategy.orphan_recovery_suppressed is True
+    assert db.params["id"] == strategy.id
+    assert db.params["expected_quarantined_at"] == strategy.orphan_quarantined_at
+    assert db.params["expected_position"] == 0
+    assert "orphan_quarantined_at = :expected_quarantined_at" in db.sql
+    assert "orphan_recovery_suppressed = FALSE" in db.sql
+
+
+class _ScriptedDB:
+    def __init__(self, rowcount):
+        self.rowcount = rowcount
+        self.sql = ""
+        self.params = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, statement, params):
+        self.sql = str(statement)
+        self.params = params
+        return type("Result", (), {"rowcount": self.rowcount})()
 
 
 # ---------------------------------------------------------------------------

@@ -12861,15 +12861,24 @@ class StrategyExecutor:
             await asyncio.sleep(_SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS)
 
     def _claim_ambiguous_close_intent(
-        self, strategy: LiveStrategy, instrument: str,
+        self, strategy: LiveStrategy, instrument: str, *,
+        allow_unconfirmed_entry_quarantine: bool = False,
     ) -> bool:
         """Commit a no-recovery latch before any account-wide closeposition send."""
         from sqlalchemy import text
 
+        transfer_entry_quarantine = bool(
+            allow_unconfirmed_entry_quarantine
+            and getattr(strategy, "orphan_quarantined_at", None) is not None
+            and not getattr(strategy, "orphan_recovery_suppressed", False)
+        )
         if (
             getattr(strategy, "orphan_recovery_suppressed", False)
             or getattr(strategy, "_session_close_recovery_suppressed", False)
-            or getattr(strategy, "orphan_quarantined_at", None) is not None
+            or (
+                getattr(strategy, "orphan_quarantined_at", None) is not None
+                and not transfer_entry_quarantine
+            )
         ):
             log.critical(
                 "close_intent_already_claimed_no_resend: strategy_id=%d instrument=%s",
@@ -12885,20 +12894,35 @@ class StrategyExecutor:
                 statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
                 lock_timeout=PRE_SEND_LOCK_TIMEOUT,
             ) as db:
-                result = db.execute(
-                    text("""
-                        UPDATE live_strategies
-                        SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
-                            orphan_recovery_suppressed = TRUE,
-                            updated_at = NOW()
-                        WHERE id = :id
-                          AND orphan_quarantined_at IS NULL
-                          AND orphan_recovery_suppressed = FALSE
-                          AND current_position = :expected_position
-                    """),
-                    {"id": strategy.id, "ts": now,
-                     "expected_position": int(strategy.current_position)},
-                )
+                if transfer_entry_quarantine:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_recovery_suppressed = TRUE, updated_at = NOW()
+                            WHERE id = :id
+                              AND orphan_quarantined_at = :expected_quarantined_at
+                              AND orphan_recovery_suppressed = FALSE
+                              AND current_position = :expected_position
+                        """),
+                        {"id": strategy.id,
+                         "expected_quarantined_at": strategy.orphan_quarantined_at,
+                         "expected_position": int(strategy.current_position)},
+                    )
+                else:
+                    result = db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_quarantined_at = COALESCE(orphan_quarantined_at, :ts),
+                                orphan_recovery_suppressed = TRUE,
+                                updated_at = NOW()
+                            WHERE id = :id
+                              AND orphan_quarantined_at IS NULL
+                              AND orphan_recovery_suppressed = FALSE
+                              AND current_position = :expected_position
+                        """),
+                        {"id": strategy.id, "ts": now,
+                         "expected_position": int(strategy.current_position)},
+                    )
             if getattr(result, "rowcount", 0) != 1:
                 log.critical(
                     "close_intent_claim_not_confirmed: strategy_id=%d instrument=%s",
@@ -13030,6 +13054,7 @@ class StrategyExecutor:
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
         *, require_exit_evidence: bool = False,
+        allow_unconfirmed_entry_quarantine: bool = False,
     ) -> bool:
         """V4.1.16: Flatten + verify the broker actually closed the position.
 
@@ -13076,7 +13101,16 @@ class StrategyExecutor:
                     alert_class="calendar_unavailable" if send_status is None else "deadline",
                 )
                 return False
-            if not self._claim_ambiguous_close_intent(strategy, ct_instrument):
+            if allow_unconfirmed_entry_quarantine:
+                close_intent_claimed = self._claim_ambiguous_close_intent(
+                    strategy, ct_instrument,
+                    allow_unconfirmed_entry_quarantine=True,
+                )
+            else:
+                close_intent_claimed = self._claim_ambiguous_close_intent(
+                    strategy, ct_instrument,
+                )
+            if not close_intent_claimed:
                 log.critical(
                     "flatten_send_blocked_intent_not_durable: strategy_id=%d account=%s instrument=%s",
                     strategy.id, strategy.broker_account_name, ct_instrument,
@@ -16274,7 +16308,7 @@ class StrategyExecutor:
                     SELECT matched_order_id, quantity, nt_time, instrument, side, account
                       FROM nt_executions
                      WHERE order_id = :native_order_id
-                       AND LOWER(account) = :account
+                       AND LOWER(BTRIM(account)) = :account
                      ORDER BY nt_time ASC, id ASC
                 """), {
                     "native_order_id": next(iter(native_ids)),
@@ -16312,32 +16346,56 @@ class StrategyExecutor:
                     SELECT order_id, order_action, quantity, nt_time, instrument, account
                       FROM nt_order_events
                      WHERE order_id = :native_order_id
-                       AND LOWER(account) = :account
-                       AND order_action IN (:action, :short_action)
-                       AND order_state IN ('Filled', 'Fill')
-                       AND quantity = :quantity
-                       AND nt_time >= :min_time - INTERVAL '120 seconds'
-                       AND nt_time <= :max_time + INTERVAL '120 seconds'
+                       AND LOWER(BTRIM(account)) = :account
+                       AND LOWER(BTRIM(order_state)) IN ('filled', 'fill')
                      ORDER BY nt_time ASC
                 """), {
                     "native_order_id": next(iter(native_ids)),
                     "account": normalized_account,
-                    "action": action,
-                    "short_action": "SellShort" if action == "Sell" else action,
-                    "quantity": requested_quantity,
-                    "min_time": min_time,
-                    "max_time": max_time,
                 }).fetchall()
-            if not any(
-                instrument_root(event.instrument or "") == root
-                and str(event.instrument or "").strip().upper()
-                    == next(iter(native_instruments))
-                and str(event.order_id or "").strip() == next(iter(native_ids))
-                and str(event.account or "").strip().casefold() == normalized_account
-                and event.nt_time is not None
-                and str(event.order_id or "").strip() not in ("", "0")
-                for event in lifecycle
-            ):
+            expected_event_actions = {
+                action.replace("_", "").replace(" ", "").strip().casefold(),
+                ("SellShort" if action == "Sell" else action)
+                    .replace("_", "").replace(" ", "").strip().casefold(),
+            }
+            lifecycle_signatures = set()
+            invalid_lifecycle = False
+            for event in lifecycle:
+                event_action = str(event.order_action or "").replace("_", "").replace(" ", "").strip().casefold()
+                event_time = event.nt_time
+                try:
+                    event_quantity = float(event.quantity)
+                except (TypeError, ValueError):
+                    event_quantity = 0.0
+                if event_time is not None:
+                    event_time = (
+                        event_time.replace(tzinfo=timezone.utc)
+                        if event_time.tzinfo is None
+                        else event_time.astimezone(timezone.utc)
+                    )
+                if (
+                    str(event.order_id or "").strip() != next(iter(native_ids))
+                    or str(event.order_id or "").strip() in ("", "0")
+                    or str(event.account or "").strip().casefold() != normalized_account
+                    or event_action not in expected_event_actions
+                    or not math.isfinite(event_quantity)
+                    or not event_quantity.is_integer()
+                    or int(event_quantity) != requested_quantity
+                    or instrument_root(event.instrument or "") != root
+                    or str(event.instrument or "").strip().upper()
+                        != next(iter(native_instruments))
+                    or event_time is None
+                    or event_time < min_time - timedelta(seconds=120)
+                    or event_time > max_time + timedelta(seconds=120)
+                ):
+                    invalid_lifecycle = True
+                    break
+                lifecycle_signatures.add((
+                    event_action, int(event_quantity),
+                    str(event.instrument or "").strip().upper(),
+                    str(event.account or "").strip().casefold(), event_time,
+                ))
+            if invalid_lifecycle or len(lifecycle_signatures) != 1:
                 return {"status": "native_lifecycle_unverified", "count": len(rows)}
             return {
                 "status": "matched", "price": total_value / total_quantity,
@@ -18051,6 +18109,10 @@ class StrategyExecutor:
                     )
                     post_session_ct_pos = True
 
+                entry_attribution_only = (
+                    pending.get("_unconfirmed_entry_quarantined", False)
+                    and not getattr(strategy, "orphan_recovery_suppressed", False)
+                )
                 if post_session_ct_pos:
                     ct_instrument = strategy.live_instrument_id or strategy.instrument_id
                     # #906 (P2): CrossTrade `closeposition` is scoped by
@@ -18090,7 +18152,7 @@ class StrategyExecutor:
                     prior_failures = self._post_session_flatten_failures.get(strategy.id, 0)
                     if (
                         prior_failures
-                        or strategy.orphan_quarantined_at is not None
+                        or (strategy.orphan_quarantined_at is not None and not entry_attribution_only)
                         or getattr(strategy, "orphan_recovery_suppressed", False)
                     ):
                         fails = prior_failures + 1
@@ -18116,7 +18178,10 @@ class StrategyExecutor:
                     )
                     flat_ok = False
                     try:
-                        flat_ok = await self._flatten_with_verify(strategy, ct_instrument)
+                        flat_ok = await self._flatten_with_verify(
+                            strategy, ct_instrument,
+                            allow_unconfirmed_entry_quarantine=entry_attribution_only,
+                        )
                     except Exception as e:
                         log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
                         flat_ok = False
@@ -18185,6 +18250,12 @@ class StrategyExecutor:
                         "entry identity; keeping pending and quarantined",
                         strategy.id, pending.get("order_db_id"), instrument,
                     )
+                    # A successful flatten may have released the close-intent
+                    # latch and its prior quarantine. If entry attribution is
+                    # still unresolved, re-arm the entry quarantine before the
+                    # pending row leaves this tick.
+                    if entry_attribution_only:
+                        pending["_unconfirmed_entry_quarantined"] = False
                     if not pending.get("_unconfirmed_entry_quarantined"):
                         if self._quarantine_unconfirmed_entry(
                             strategy, instrument, pending["order_db_id"],
