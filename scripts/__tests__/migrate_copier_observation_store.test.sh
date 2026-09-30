@@ -42,13 +42,19 @@ admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/nu
 # additive production migrations must be safe after an interrupted/duplicate
 # operator invocation.
 admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/null
+# Keep the integration fixture on the same narrowly reserved route as the
+# production guard. Both forward migrations must be safe to rerun.
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-29_1617_exact_copier_repair_scope.sql" >/dev/null
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_observation_key_execution_lock.sql" >/dev/null
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_observation_key_execution_lock.sql" >/dev/null
 admin -c "CREATE ROLE ralph_capability_login LOGIN PASSWORD '$CAP_LOGIN_PW'; GRANT ralph_production_capability TO ralph_capability_login;" >/dev/null
 admin -c "INSERT INTO public.production_capability_copier_observer_keys(key_id,observer_id,observer_host,observer_session_id,secret) VALUES ('observer-key-1','observer-a','host-a','session-a',decode(repeat('11',32),'hex'));" >/dev/null
 
 [[ "$(cap -Atq -c "SELECT session_user || ':' || current_user || ':' || pg_has_role(session_user, 'ralph_production_capability', 'member');")" == 'ralph_capability_login:ralph_production_capability:true' ]] || fail 'NOLOGIN capability member SET ROLE shape'
 pass 'NOLOGIN capability role is reached through a login member'
 
-SCOPE='{"host":null,"account_id":null,"instrument":null,"order_id":null,"copier_id":"copier-a","quantity":null,"feed":null,"side":null,"provider":null}'
+COPIER='test-only:1617:SimRalph-test:ES:SimRalph-147'
+SCOPE="{\"host\":\"nt-windows\",\"account_id\":\"SimRalph-147\",\"instrument\":\"ES 12-26\",\"order_id\":null,\"copier_id\":\"$COPIER\",\"quantity\":null,\"feed\":null,\"side\":null,\"provider\":null}"
 admin >/dev/null <<SQL
 -- Fixture-only seed: use replica mode to avoid manufacturing unrelated grant,
 -- lease, risk and precondition rows. The new claim function still validates
@@ -128,10 +134,10 @@ OBS='obs-123456789'
 OBS_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 observer_sig() {
   local claim="$1" intent="$2" obs="$3" replay="$4" observed="$5" digest="${6:-$DIGEST}"
-  admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"desired_topology_digest\":%s,\"durable_intent_id\":%s,\"exclusion_attestation_digest\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observation_source\":%s,\"observed_at\":%s,\"observer_id\":%s,\"repair_plan_digest\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('$claim'::text)::text,to_jsonb('copier-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$intent'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$obs'::text)::text,to_jsonb('windows_uia'::text)::text,to_jsonb(to_char('$observed'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$replay'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$digest'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')"
+  admin -Atq -c "SELECT encode(public.production_capability_crypto_hmac(format('{\"claim_id\":%s,\"copier_id\":%s,\"desired_topology_digest\":%s,\"durable_intent_id\":%s,\"exclusion_attestation_digest\":%s,\"host\":%s,\"key_id\":%s,\"observation_id\":%s,\"observation_source\":%s,\"observed_at\":%s,\"observer_id\":%s,\"repair_plan_digest\":%s,\"replay_key\":%s,\"session_id\":%s,\"topology_digest\":%s,\"version\":\"copier-observer-receipt-v1\",\"xml_sha256\":null}', to_jsonb('$claim'::text)::text,to_jsonb('$COPIER'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$intent'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('host-a'::text)::text,to_jsonb('observer-key-1'::text)::text,to_jsonb('$obs'::text)::text,to_jsonb('windows_uia'::text)::text,to_jsonb(to_char('$observed'::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'))::text,to_jsonb('observer-a'::text)::text,to_jsonb('$digest'::text)::text,to_jsonb('$replay'::text)::text,to_jsonb('session-a'::text)::text,to_jsonb('$digest'::text)::text)::bytea,decode(repeat('11',32),'hex')),'hex')"
 }
 SIG="$(observer_sig claim-a 11111111-1111-1111-1111-111111111111 "$OBS" replay-key-123456 "$OBS_TIME")"
-RECORD="SELECT public.production_capability_record_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
+RECORD="SELECT public.production_capability_record_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','$COPIER','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
 if runtime -c "$RECORD" >/dev/null 2>&1; then
   fail 'untrusted runtime role invoked protected record function'
 fi
@@ -140,12 +146,31 @@ REC_RESULT="$(cap -Atq -c "$RECORD")"
 [[ "$REC_RESULT" == t ]] || fail "authenticated observation record ($REC_RESULT)"
 pass 'authenticated capability role records observation'
 
-CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','copier-a','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
+CLAIM="SELECT public.production_capability_claim_copier_observation('$OBS','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','$COPIER','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);"
 
 [[ "$(cap -Atq -c "$CLAIM")" == t ]] || fail 'first claim'
 pass 'fresh connection claims exact intent'
 
+# Run immediately after the signed observation is claimed so its hard
+# ten-second freshness bound remains meaningful for the lock tests.
 REVALIDATE="SELECT public.production_capability_revalidate_copier_execution('11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','owner-1','$OBS');"
+admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'fixture execution fence was not initially valid'
+# Re-sign the same disposable fixture observation at the test start, so the
+# added multi-second lock timing cases exercise key-wait freshness instead of
+# accidentally aging out before the test enters the guard. Replication-role
+# bypass is confined to this throwaway database and preserves valid HMAC data.
+OBS_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+SIG="$(observer_sig claim-a 11111111-1111-1111-1111-111111111111 "$OBS" replay-key-123456 "$OBS_TIME")"
+admin -c "SET session_replication_role=replica; UPDATE public.production_capability_copier_observations SET observed_at='$OBS_TIME'::timestamptz, observer_signature='$SIG' WHERE observation_id='$OBS'; SET session_replication_role=origin" >/dev/null
+[[ "$(cap -Atq -c "$REVALIDATE")" == t ]] || fail 'refreshed test fixture signature did not revalidate'
+PORT="$(docker port "$C" 5432/tcp | sed -E 's/.*:([0-9]+)$/\1/')"
+env -u PGOPTIONS \
+  COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \
+  COPIER_OBSERVER_PG_ADMIN_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=postgres password=$PW" \
+  python3 -m pytest -q "$ROOT/scripts/__tests__/test_copier_observer_execution_fence_pg.py" || fail 'real PostgreSQL execution-fence concurrency'
+pass 'real PostgreSQL fence blocks kill, grant, lease, and observer-key revocations; exception rollback releases locks'
+
 admin -c "UPDATE public.production_capability_kill_switch SET is_active=false WHERE singleton" >/dev/null
 REVAL_RESULT="$(cap -Atq -c "$REVALIDATE")"
 [[ "$REVAL_RESULT" == t ]] || { admin -c "SELECT public.production_capability_risk_is_current('risk-1','44444444-4444-4444-4444-444444444444','22222222-2222-2222-2222-222222222222','33333333-3333-3333-3333-333333333333','owner-1',public.production_capability_scope_digest('$SCOPE'::jsonb),NULL,'copier_repair','$SCOPE'::jsonb);"; fail "final execution revalidation ($REVAL_RESULT)"; }
@@ -214,13 +239,13 @@ pass 'NULL grant and lease predecessors fail closed'
 NEG_OBS='obs-negative-123456'
 NEG_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 NEG_SIG="$(observer_sig claim-negative 66666666-6666-6666-6666-666666666666 "$NEG_OBS" replay-negative-1 "$NEG_TIME")"
-NEG_RECORD="SELECT public.production_capability_record_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);"
+NEG_RECORD="SELECT public.production_capability_record_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','$COPIER','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$NEG_RECORD")" == t ]] || fail 'negative observation record'
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','copier-a','spoofed-owner','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','$COPIER','spoofed-owner','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
   fail 'spoofed owner claimed fresh observation'
 fi
 pass 'spoofed owner is rejected on an unclaimed observation'
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','55555555-5555-5555-5555-555555555555','copier-a','owner-2','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('$NEG_OBS','66666666-6666-6666-6666-666666666666','55555555-5555-5555-5555-555555555555','$COPIER','owner-2','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-negative-1','claim-negative','$NEG_SIG',NULL,'$NEG_TIME'::timestamptz);" | grep -qx t; then
   fail 'altered execution claim accepted on fresh observation'
 fi
 pass 'altered execution claim is rejected on an unclaimed observation'
@@ -244,7 +269,7 @@ pass 'grant, lease, observer key, observation, and risk invalidation fail closed
 [[ "$(cap -Atq -c "$CLAIM")" == f ]] || fail 'replay claim was accepted'
 pass 'restart/replay claim is rejected'
 
-if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('missing-observation','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','copier-a','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);" | grep -qx t; then
+if cap -Atq -c "SELECT public.production_capability_claim_copier_observation('missing-observation','11111111-1111-1111-1111-111111111111','55555555-5555-5555-5555-555555555555','$COPIER','owner-1','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-123456','claim-a','$SIG',NULL,'$OBS_TIME'::timestamptz);" | grep -qx t; then
   fail 'missing observation claimed'
 fi
 pass 'missing observation fails closed'
@@ -254,9 +279,9 @@ pass 'missing observation fails closed'
 OBS2='obs-concurrent-123'
 OBS2_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 SIG2="$(observer_sig claim-b bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb "$OBS2" replay-key-223456 "$OBS2_TIME")"
-RECORD2="SELECT public.production_capability_record_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
+RECORD2="SELECT public.production_capability_record_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','$COPIER','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$RECORD2")" == t ]] || fail 'second observation record'
-CLAIM2="SELECT public.production_capability_claim_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','cccccccc-cccc-cccc-cccc-cccccccccccc','copier-a','owner-3','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
+CLAIM2="SELECT public.production_capability_claim_copier_observation('$OBS2','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','cccccccc-cccc-cccc-cccc-cccccccccccc','$COPIER','owner-3','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-223456','claim-b','$SIG2',NULL,'$OBS2_TIME'::timestamptz);"
 OUT1=$(mktemp); OUT2=$(mktemp)
 cap -Atq -c "$CLAIM2" >"$OUT1" & P1=$!
 cap -Atq -c "$CLAIM2" >"$OUT2" & P2=$!
@@ -271,13 +296,13 @@ pass 'concurrent sessions permit exactly one claim'
 OLD_TIME="$(date -u -d '11 seconds ago' +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 OLD_INTENT='77777777-7777-7777-7777-777777777777'
 OLD_SIG="$(observer_sig claim-c "$OLD_INTENT" obs-expired-123 replay-key-323456 "$OLD_TIME")"
-OLDRECORD="SELECT public.production_capability_record_copier_observation('obs-expired-123','$OLD_INTENT','copier-a','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-323456','claim-c','$OLD_SIG',NULL,'$OLD_TIME'::timestamptz);"
+OLDRECORD="SELECT public.production_capability_record_copier_observation('obs-expired-123','$OLD_INTENT','$COPIER','$DIGEST','$DIGEST','$DIGEST','$DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-323456','claim-c','$OLD_SIG',NULL,'$OLD_TIME'::timestamptz);"
 [[ "$(cap -Atq -c "$OLDRECORD")" == f ]] || fail 'expired observation was recorded'
 BAD_DIGEST=$(printf 'b%.0s' {1..64})
 ALTERED_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
 ALTERED_INTENT='88888888-8888-8888-8888-888888888888'
 ALTERED_SIG="$(observer_sig claim-d "$ALTERED_INTENT" obs-altered-123 replay-key-423456 "$ALTERED_TIME" "$BAD_DIGEST")"
-ALTERED_RECORD="SELECT public.production_capability_record_copier_observation('obs-altered-123','$ALTERED_INTENT','copier-a','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-423456','claim-d','$ALTERED_SIG',NULL,'$ALTERED_TIME'::timestamptz);"
+ALTERED_RECORD="SELECT public.production_capability_record_copier_observation('obs-altered-123','$ALTERED_INTENT','$COPIER','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','$BAD_DIGEST','windows_uia','observer-key-1','observer-a','host-a','session-a','replay-key-423456','claim-d','$ALTERED_SIG',NULL,'$ALTERED_TIME'::timestamptz);"
 ALTERED_MISMATCH="${ALTERED_RECORD/obs-altered-123/obs-altered-mismatch-123}"
 ALTERED_MISMATCH="${ALTERED_MISMATCH/$BAD_DIGEST/$DIGEST}"
 [[ "$(cap -Atq -c "$ALTERED_MISMATCH")" == f ]] || fail 'in-signature altered digest was accepted'

@@ -332,6 +332,22 @@ def test_instantiated_unavailable_executor_does_not_consume_or_record_intent():
     assert store.receipts == []
 
 
+def test_copier_repair_stays_unavailable_with_executor_and_observation_binding(monkeypatch):
+    request = replace(request_for(), operation=CapabilityOperation.COPIER_REPAIR)
+    # Isolate the unconditional dispatch gate from copier request construction;
+    # route validation has its own exact-scope tests below.
+    monkeypatch.setattr(capability, "_validate", lambda *_args, **_kwargs: None)
+    store, executor = Store(), Executor()
+    result = execute_typed_capability(
+        request, issuer_secret=SECRET, kill_switch_active=False, risk_gate=RiskGate(),
+        intent_store=store, executor=executor, now=NOW,
+        copier_observation_store=object(), copier_observation=object(),
+    )
+    assert result.result is CapabilityResult.UNAVAILABLE
+    assert store.consume_calls == store.fence_calls == store.intents == []
+    assert executor.calls == []
+
+
 class FenceRejectingStore(Store):
     def execution_fence(self, intent, lease, request):
         self.fence_calls.append((intent, lease, request))
