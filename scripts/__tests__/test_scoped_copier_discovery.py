@@ -17,6 +17,12 @@ def payload(**changes):
         "process_start_ticks": IDENTITY[2], "window_handle": IDENTITY[3],
         "selected_tab_class": "ApexCopierTab", "master_selection_count": 1,
         "master_selection_token": "a" * 64, "instrument_token": "b" * 64,
+        "reserved_route_diagnostic": {
+            "version": 1, "status": "bounded_diagnostic_only",
+            "authoritative_route": False, "complete": False,
+            "reserved_master_selected": True, "es_instrument_selected": True,
+            "reserved_follower_label_count": 1, "on_state_count": 1, "off_state_count": 0,
+        },
         "rows": [{"name_token": "c" * 64, "state": "ON", "class_name": "Text",
                    "automation_id": None, "value_token": None, "bounds": None}],
         "captured_at": "2026-09-08T22:00:00+00:00",
@@ -33,7 +39,25 @@ def test_command_is_fixed_to_scoped_child_and_identity_bound():
 
 
 def test_valid_scoped_result_is_always_non_authoritative():
-    assert scoped.validate(payload(), *IDENTITY)["authoritative_topology"] is False
+    data = scoped.validate(payload(), *IDENTITY)
+    assert data["authoritative_topology"] is False
+    assert scoped._validate_route_diagnostic(data["reserved_route_diagnostic"]) == scoped.ReservedRouteDiagnostic(
+        reserved_master_selected=True, es_instrument_selected=True,
+        reserved_follower_label_count=1, on_state_count=1, off_state_count=0,
+    )
+
+
+@pytest.mark.parametrize("changes", [
+    {"authoritative_route": True}, {"complete": True},
+    {"reserved_master_selected": "SimRalph-test"},
+    {"reserved_follower_label_count": -1}, {"on_state_count": True},
+    {"unexpected": "private copier value"},
+])
+def test_route_diagnostic_is_typed_bounded_and_never_authoritative(changes):
+    value = json.loads(payload())
+    value["reserved_route_diagnostic"].update(changes)
+    with pytest.raises(scoped.ScopedInspectionError, match="validation_route_diagnostic"):
+        scoped.validate(json.dumps(value).encode(), *IDENTITY)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -99,6 +123,13 @@ def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_control
     assert "candidate.Current.ClassName" in source
     assert "nestedApex" in source
     assert "allowedClasses" in source
+    assert "reserved_route_diagnostic" in source
+    assert "authoritative_route=$false" in source
+    assert "-ceq 'SimRalph-test'" in source
+    assert "^ES(?:[ -].*)?$" in source
+    assert "reserved_follower_label_count" in source
+    assert "SimRalph-147" in source
+    assert not any(token in source for token in ("Invoke()", "Toggle()", "SetValue(", "Scroll("))
 
 
 def test_child_is_started_without_a_terminal(monkeypatch):
@@ -133,3 +164,25 @@ def test_recorded_inspect_maps_scoped_failures_onto_passive_codes(monkeypatch):
         scoped.ScopedInspectionError("child_timeout")))
     with pytest.raises(inspector.PassiveInspectionError, match="child_timeout"):
         recorded.inspect(IDENTITY)
+
+
+def test_reserved_route_diagnostic_uses_recorder_and_stays_non_authoritative(monkeypatch):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ninjatrader-console"))
+    import collect_scoped_copier_discovery as recorded
+    calls = {}
+    def fake_collect(identity, **kwargs):
+        calls.update(identity=identity, **kwargs)
+        return {"session_id": "opaque-session", "structure_sha256": "a" * 64,
+                "evidence_hmac_sha256": "b" * 64}
+    monkeypatch.setattr(recorded.recorder, "collect", fake_collect)
+    result = recorded.collect_reserved_test_route_diagnostic(IDENTITY)
+    assert calls["identity"] == IDENTITY
+    assert calls["result_kind"] == "reserved_route_diagnostic"
+    assert calls["coverage"] == "bounded_scope"
+    assert calls["inspect_fn"] is recorded.inspect
+    assert calls["extra_source_files"] == recorded.EXTRA_SOURCE_FILES
+    assert result["verdict"] == "recorded_reserved_test_route_diagnostic"
+    assert result["authoritative_route"] is False
+    assert result["authoritative_topology"] is False
+    assert "SimRalph-test" not in json.dumps(result)
+    assert "SimRalph-147" not in json.dumps(result)

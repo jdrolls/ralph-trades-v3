@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import threading
+from dataclasses import dataclass
 
 MAX_BYTES = 131072
 DEADLINE_SECONDS = 12
@@ -34,6 +35,45 @@ class ScopedInspectionError(ValueError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+@dataclass(frozen=True)
+class ReservedRouteDiagnostic:
+    """Typed bounded UI facts for the reserved simulation route.
+
+    These facts are deliberately insufficient to establish copier topology:
+    the scoped tree is partial and the label/state counts are not row-bound.
+    """
+
+    reserved_master_selected: bool
+    es_instrument_selected: bool
+    reserved_follower_label_count: int
+    on_state_count: int
+    off_state_count: int
+    authoritative_route: bool = False
+    complete: bool = False
+
+
+def _validate_route_diagnostic(value: object) -> ReservedRouteDiagnostic:
+    required = {"version", "status", "authoritative_route", "complete",
+                "reserved_master_selected", "es_instrument_selected",
+                "reserved_follower_label_count", "on_state_count", "off_state_count"}
+    if (type(value) is not dict or set(value) != required or value["version"] != 1
+            or value["status"] != "bounded_diagnostic_only"
+            or value["authoritative_route"] is not False or value["complete"] is not False
+            or type(value["reserved_master_selected"]) is not bool
+            or type(value["es_instrument_selected"]) is not bool):
+        raise ScopedInspectionError("validation_route_diagnostic")
+    counts = ("reserved_follower_label_count", "on_state_count", "off_state_count")
+    if any(type(value[key]) is not int or not 0 <= value[key] <= 96 for key in counts):
+        raise ScopedInspectionError("validation_route_diagnostic")
+    return ReservedRouteDiagnostic(
+        reserved_master_selected=value["reserved_master_selected"],
+        es_instrument_selected=value["es_instrument_selected"],
+        reserved_follower_label_count=value["reserved_follower_label_count"],
+        on_state_count=value["on_state_count"],
+        off_state_count=value["off_state_count"],
+    )
 
 
 def _normalized_hwnd(value: int) -> int:
@@ -99,7 +139,8 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         raise ScopedInspectionError("validation_schema") from None
     required = {"version", "status", "authoritative_topology", "complete", "process_id",
                 "session_id", "process_start_ticks", "window_handle", "selected_tab_class",
-                "master_selection_count", "master_selection_token", "instrument_token", "rows", "captured_at"}
+                "master_selection_count", "master_selection_token", "instrument_token", "rows",
+                "reserved_route_diagnostic", "captured_at"}
     if (type(data) is not dict or set(data) != required or data["version"] != 1
             or data["status"] != "scoped_discovery" or data["authoritative_topology"] is not False
             or data["complete"] is not False or data["process_id"] != process_id
@@ -133,4 +174,5 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         if row.get("value_token") is not None and (not isinstance(row["value_token"], str) or not TOKEN.fullmatch(row["value_token"])):
             raise ScopedInspectionError("validation_redaction")
         _bounds(row.get("bounds"))
+    _validate_route_diagnostic(data["reserved_route_diagnostic"])
     return data
