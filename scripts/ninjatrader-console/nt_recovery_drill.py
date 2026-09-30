@@ -31,6 +31,15 @@ except ImportError:  # pragma: no cover - exercised on an unprovisioned host
 
 
 SENSITIVE = re.compile(r"(?i)(password|token|secret|api[_ -]?key|private\s+key)\s*[:=]")
+_BUNDLED_CONSOLE_DIR = pathlib.Path(r"C:\ProgramData\RalphSharedConsole\heartbeat-maintenance\bundle\scripts\ninjatrader-console")
+
+def _standalone_cli_allowed():
+    try:
+        actual = os.path.normcase(os.path.normpath(str(pathlib.Path(__file__).resolve().parent)))
+        expected = os.path.normcase(os.path.normpath(str(_BUNDLED_CONSOLE_DIR)))
+        return actual != expected
+    except OSError:
+        return False
 
 
 class ScreenshotCapture:
@@ -422,6 +431,9 @@ def preflight(args) -> int:
 
 
 def main(argv=None):
+    if not _standalone_cli_allowed():
+        print("ERROR: bundled recovery CLI is not an authorized maintenance entrypoint", file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["preflight", "takeover", "recover-ready"])
     parser.add_argument("--lease-root", default=None)

@@ -11,6 +11,32 @@ sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "ninjatrader-console"
 from nt_recovery_drill import assert_reacquisition_refused, wait_for_human_takeover
 from nt_ui_lease import HUMAN_OWNED, LeaseError
 import nt_recovery_drill
+import nt_ui_lease
+
+
+def test_bundled_recovery_cli_cannot_run_standalone(monkeypatch, capsys):
+    monkeypatch.setattr(nt_recovery_drill, "_standalone_cli_allowed", lambda: False)
+    assert nt_recovery_drill.main(["recover-ready"]) == 2
+    assert "not an authorized maintenance entrypoint" in capsys.readouterr().err
+
+
+def test_bundled_lease_cli_cannot_run_standalone(monkeypatch, capsys):
+    monkeypatch.setattr(nt_ui_lease, "_standalone_cli_allowed", lambda: False)
+    assert nt_ui_lease.main(["recover-ready"]) == 2
+    assert "not an authorized maintenance entrypoint" in capsys.readouterr().err
+
+
+def test_bundle_cli_binding_is_case_insensitive(monkeypatch, tmp_path):
+    bundle_dir = tmp_path / "Bundle" / "Scripts" / "NinjaTrader-Console"
+    bundle_dir.mkdir(parents=True)
+    monkeypatch.setattr(nt_ui_lease, "__file__", str(bundle_dir / "nt_ui_lease.py"))
+    monkeypatch.setattr(nt_ui_lease, "_BUNDLED_CONSOLE_DIR", pathlib.Path(str(bundle_dir).swapcase()))
+    monkeypatch.setattr(nt_ui_lease.os.path, "normcase", lambda value: str(value).casefold())
+    assert nt_ui_lease._standalone_cli_allowed() is False
+
+    monkeypatch.setattr(nt_recovery_drill, "__file__", str(bundle_dir / "nt_recovery_drill.py"))
+    monkeypatch.setattr(nt_recovery_drill, "_BUNDLED_CONSOLE_DIR", pathlib.Path(str(bundle_dir).swapcase()))
+    assert nt_recovery_drill._standalone_cli_allowed() is False
 
 
 def native_capture_test_stubs(monkeypatch, text="NinjaTrader Control Center"):

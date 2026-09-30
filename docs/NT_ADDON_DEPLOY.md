@@ -93,6 +93,8 @@ Rollback: copy the `.bak-YYYYMMDD` file back, F5, restart.
 
 ### Heartbeat exporter (#1977)
 
+The separate [scoped automated heartbeat maintenance path](NT_HEARTBEAT_AUTOMATED_DEPLOY.md) adds an on-demand, owner-signed executor with recording, lease, risk, and runtime receipts. It is disabled until explicitly provisioned and approved; it does not enable the generic lifecycle executor or constitute a live Windows drill.
+
 The heartbeat exporter uses the same closed-market, attended procedure, with
 `RalphTickHeartbeatExporter.cs` as the selected file. Before replacing the old source,
 preserve its working credential in the **same Windows user's** User environment. The

@@ -18,6 +18,15 @@ STATES = {FREE, AGENT_OWNED, HUMAN_OWNED}
 DEFAULT_ROOT = pathlib.Path(os.environ.get("PROGRAMDATA", tempfile.gettempdir())) / "RalphSharedConsole"
 OWNER_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 CONTROL_CENTER_TITLE_RE = re.compile(r"\AControl Center(?:\s+-\s+\S.*)?\Z")
+_BUNDLED_CONSOLE_DIR = pathlib.Path(r"C:\ProgramData\RalphSharedConsole\heartbeat-maintenance\bundle\scripts\ninjatrader-console")
+
+def _standalone_cli_allowed():
+    try:
+        actual = os.path.normcase(os.path.normpath(str(pathlib.Path(__file__).resolve().parent)))
+        expected = os.path.normcase(os.path.normpath(str(_BUNDLED_CONSOLE_DIR)))
+        return actual != expected
+    except OSError:
+        return False
 
 class ProbeError(RuntimeError): pass
 class LeaseError(RuntimeError): pass
@@ -238,6 +247,9 @@ class LeaseStore:
             value.update(state=FREE, owner=None, rdp_latched=False); self._write(value); return value
 
 def main(argv=None):
+    if not _standalone_cli_allowed():
+        print("ERROR: bundled lease CLI is not an authorized maintenance entrypoint", file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(); parser.add_argument("--root", default=str(DEFAULT_ROOT))
     # Agent ownership is intentionally unavailable over this standalone CLI.
     # The mandatory recording broker acquires, heartbeats, and releases in one
