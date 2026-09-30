@@ -908,8 +908,8 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     pg.commit()
 
     class _CT:
-        async def flatten_position(self, _account, _instrument):
-            return True
+        async def flatten_position_with_status(self, _account, _instrument):
+            return True, False
 
         async def get_positions(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
@@ -931,12 +931,21 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
     async def no_sleep(_seconds):
         return None
+    async def no_notify(*_args, **_kwargs):
+        return None
     monkeypatch.setattr(executor_mod.asyncio, "sleep", no_sleep)
     executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
     executor.ct_trader = _CT()
     executor.broker = "crosstrade"
+    executor.running = True
+    executor._pending_orders = []
+    executor._flatten_pending = set()
+    executor._sl_overlap_flatten_pending = {10}
     executor._is_cme_exit_send_safe = lambda **_kwargs: True
-    executor._notify_flatten_deadline_missed = no_sleep
+    executor._notify_flatten_deadline_missed = no_notify
+    executor._notify_naked_bracket = no_notify
+    executor._stamp_position_close_reason = lambda *_args, **_kwargs: None
+    executor._schedule_follower_reconcile_after_master_flatten = lambda *_args: None
     strategy = SimpleNamespace(
         id=10, current_position=-1, broker_account_name="Broker-A",
         orphan_quarantined_at=claim_time,
@@ -949,20 +958,17 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
         session=None, daily_pnl=0.0, total_pnl=0.0, last_trade_date=None,
         last_signal_time=None, parameters={}, tick_size=0.005, point_value=5.0,
     )
-
-    verified = asyncio.run(executor._flatten_with_verify(
-        strategy, "SI.v.0", retries=1, sleep_s=0,
-        allow_unconfirmed_entry_quarantine=True,
+    assert asyncio.run(executor._session_close_has_native_exit_evidence(
+        strategy, "SI", datetime.now(UTC),
+    )) == 64.25
+    asyncio.run(executor._sl_overlap_flatten_after_fill(
+        strategy, "SI.v.0", "Sell", datetime.now(UTC),
     ))
-    assert verified is True
-    assert strategy.orphan_recovery_suppressed is True
-    assert strategy._close_intent_verified_claimed_at == claim_time
-    assert strategy._session_close_verified_exit_price == 64.25
 
-    assert executor._close_position(
-        strategy, 64.25, verified_exit_fill_price=64.25,
-    ) is True
     assert strategy.current_position == 0
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+    assert executor._sl_overlap_flatten_pending == set()
     with pg.cursor() as cur:
         cur.execute("""
             SELECT ls.current_position, ls.orphan_quarantined_at,
@@ -970,6 +976,130 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
                    lp.current_price, lp.realized_pnl
             FROM live_strategies ls JOIN live_positions lp ON lp.live_strategy_id=ls.id
             WHERE ls.id=10 AND lp.id=901
+        """)
+        row = cur.fetchone()
+    assert row[0] == 0
+    assert row[1] is None and row[2] is False
+    assert row[3] is not None
+    assert float(row[4]) == 64.25
+    assert float(row[5]) == 3.75
+
+
+def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkeypatch):
+    """The post-session caller books the native close before resolving pending."""
+    import asyncio
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    claim_time = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
+    exit_time = datetime.now(UTC) + timedelta(seconds=5)
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_strategies
+              ADD COLUMN daily_pnl numeric NOT NULL DEFAULT 0,
+              ADD COLUMN total_pnl numeric NOT NULL DEFAULT 0,
+              ADD COLUMN last_signal_time timestamp,
+              ADD COLUMN last_trade_date date;
+            ALTER TABLE live_positions
+              ADD COLUMN avg_entry_price numeric,
+              ADD COLUMN entry_v0_mark numeric,
+              ADD COLUMN realized_pnl numeric,
+              ADD COLUMN current_price numeric,
+              ADD COLUMN unrealized_pnl numeric;
+            UPDATE live_strategies
+            SET current_position=-1, orphan_quarantined_at=%s,
+                orphan_recovery_suppressed=FALSE
+            WHERE id=10;
+            INSERT INTO live_positions
+              (id, live_strategy_id, effective_account, contract_symbol, opened_at,
+               quantity, avg_entry_price, entry_v0_mark, stop_order_id)
+            VALUES (902,10,'Broker-A','SI.v.0',%s,-1,65.0,65.0,'NT-SL');
+            INSERT INTO nt_order_events
+              (order_id, account, instrument, order_action, order_state, quantity, nt_time)
+            VALUES ('NT-POST-EXIT','Broker-A','SI DEC26','BuyToCover','Filled',1,%s);
+        """, (claim_time, claim_time - timedelta(minutes=1), exit_time))
+    pg.commit()
+
+    class _Session:
+        def is_active(self):
+            return False
+
+    class _CT:
+        position_reads = 0
+
+        async def flatten_position_with_status(self, _account, _instrument):
+            return True, False
+
+        async def get_positions(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            self.position_reads += 1
+            return ([SimpleNamespace(instrument="SI DEC26", net_pos=-1)]
+                    if self.position_reads == 1 else [])
+
+        async def get_orders(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            return []
+
+        async def get_executions(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            return [{
+                "account": "Broker-A", "instrument": "SI DEC26", "isExit": True,
+                "marketPosition": "Long", "epoch": exit_time.timestamp() * 1000,
+                "quantity": 1, "orderId": "NT-POST-EXIT", "price": 64.25,
+            }]
+
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    async def no_sleep(_seconds):
+        return None
+    async def no_notify(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", no_sleep)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.ct_trader = _CT()
+    executor.broker = "crosstrade"
+    executor.running = True
+    executor.strategies = []
+    executor._pending_orders = []
+    executor._flatten_pending = set()
+    executor._post_session_flatten_failures = {}
+    executor._consecutive_failures = {}
+    executor._is_cme_exit_send_safe = lambda **_kwargs: True
+    executor._flatten_cross_close_risk = lambda *_args, **_kwargs: False
+    executor._notify_flatten_deadline_missed = no_notify
+    executor._notify_flatten_cross_close_blocked = no_notify
+    executor._notify_post_session_flatten_stuck = no_notify
+    executor._update_position_prices = no_notify
+    strategy = SimpleNamespace(
+        id=10, current_position=-1, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", live_instrument_id="SI.v.0",
+        orphan_quarantined_at=claim_time, orphan_recovery_suppressed=False,
+        _session_close_recovery_suppressed=False, _close_intent_claimed_at=None,
+        _close_intent_verified_claimed_at=None, _session_close_verified_exit_price=None,
+        _last_flatten_refused_before_send=False, session=_Session(),
+        daily_pnl=0.0, total_pnl=0.0, last_trade_date=None, last_signal_time=None,
+        parameters={}, tick_size=0.005, point_value=5.0,
+    )
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 777,
+        "quantity": 1, "action": "sell", "placed_at": datetime.utcnow() - timedelta(seconds=1),
+        "_unconfirmed_entry_quarantined": True, "_nt_entry_recovered": True,
+    }
+    executor.strategies = [strategy]
+    executor._pending_orders = [pending]
+
+    asyncio.run(executor._check_fills_crosstrade())
+
+    assert pending not in executor._pending_orders
+    assert strategy.current_position == 0
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    with pg.cursor() as cur:
+        cur.execute("""
+            SELECT ls.current_position, ls.orphan_quarantined_at,
+                   ls.orphan_recovery_suppressed, lp.closed_at,
+                   lp.current_price, lp.realized_pnl
+            FROM live_strategies ls JOIN live_positions lp ON lp.live_strategy_id=ls.id
+            WHERE ls.id=10 AND lp.id=902
         """)
         row = cur.fetchone()
     assert row[0] == 0

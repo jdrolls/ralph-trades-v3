@@ -240,6 +240,8 @@ async def test_overlap_flatten_after_fill_stamps_sl_reason_then_flattens():
     strat.current_position = -1  # exact entry booker has committed the submitted short
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
+    ex._flatten_booking_price = MagicMock(return_value=(64.25, 64.25))
+    ex._close_position = MagicMock(return_value=True)
 
     manager = MagicMock()
     manager.attach_mock(ex._stamp_position_close_reason, "stamp")
@@ -255,6 +257,10 @@ async def test_overlap_flatten_after_fill_stamps_sl_reason_then_flattens():
     assert stamp_call[0].args == (strat, _CLOSE_REASON_SL_OVERLAP)
     assert manager.mock_calls.index(stamp_call[0]) < manager.mock_calls.index(flatten_call[0]), (
         "close_reason must be stamped (first-writer-wins) BEFORE the flatten"
+    )
+    ex._close_position.assert_called_once_with(
+        strat, 64.25, executor_mod._EXIT_KIND_FLATTEN,
+        verified_exit_fill_price=64.25,
     )
     ex._flatten_with_verify.assert_awaited_once_with(
         strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
@@ -533,6 +539,7 @@ async def test_overlap_caller_transfers_entry_quarantine_through_real_close_chok
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
     claim_db = _ClaimDB(rowcount=1)
+    ex._quarantine_failed_flatten = MagicMock()
     monkeypatch.setattr(executor_mod, "get_db_bounded", lambda **_kwargs: claim_db)
     monkeypatch.setattr(executor_mod, "log_flatten_attempt", MagicMock())
     monkeypatch.setattr(executor_mod.asyncio, "sleep", AsyncMock())
@@ -553,6 +560,10 @@ async def test_overlap_caller_transfers_entry_quarantine_through_real_close_chok
         strat.broker_account_name, "SI.v.0",
     )
     ex._session_close_has_native_exit_evidence.assert_awaited_once()
+    ex._close_position.assert_called_once_with(
+        strat, 65.22, executor_mod._EXIT_KIND_FLATTEN,
+        verified_exit_fill_price=65.22,
+    )
 
 
 @pytest.mark.asyncio
@@ -567,6 +578,7 @@ async def test_overlap_caller_never_transfers_suppressed_prior_close_latch(monke
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
     claim_db = _ClaimDB(rowcount=1)
+    ex._quarantine_failed_flatten = MagicMock()
     monkeypatch.setattr(executor_mod, "get_db_bounded", lambda **_kwargs: claim_db)
 
     await StrategyExecutor._sl_overlap_flatten_after_fill(
@@ -578,6 +590,13 @@ async def test_overlap_caller_never_transfers_suppressed_prior_close_latch(monke
     assert strat.orphan_quarantined_at == old_claim
     assert strat.orphan_recovery_suppressed is True
     assert strat._session_close_recovery_suppressed is True
+    ex._quarantine_failed_flatten.assert_not_called()
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+    assert ex._notify_naked_bracket.await_args.args[2] == (
+        "SL-overlap position has a prior suppressed close claim; no closeposition was resent"
+    )
 
 
 @pytest.mark.asyncio
@@ -853,6 +872,8 @@ class _ClaimDB:
 def _make_real_overlap_flatten_executor():
     ex = _make_executor(_OVERLAP_BAR)
     ex._flatten_with_verify = StrategyExecutor._flatten_with_verify.__get__(ex, type(ex))
+    ex._flatten_booking_price = MagicMock(return_value=(65.22, 65.22))
+    ex._close_position = MagicMock(return_value=True)
     ex._is_cme_exit_send_safe = MagicMock(return_value=True)
     ex._session_close_has_native_exit_evidence = AsyncMock(return_value=65.22)
     ex._clear_verified_close_intent_if_no_open_ledger = MagicMock(return_value=False)

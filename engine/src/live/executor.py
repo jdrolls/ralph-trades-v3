@@ -7557,8 +7557,32 @@ class StrategyExecutor:
                     )
 
             ok = False
+            broker_flat_verified = False
             self._flatten_pending.add(strategy.id)
             try:
+                # A persisted suppressed claim is an earlier unknown close
+                # outcome. Preserve it and never reinterpret it as a new send.
+                if self.broker == "crosstrade" and getattr(
+                    strategy, "orphan_recovery_suppressed", False,
+                ):
+                    log.critical(
+                        "sl_overlap_flatten_prior_close_claim_preserved: strategy_id=%d instrument=%s; no resend",
+                        strategy.id, instrument,
+                    )
+                    try:
+                        await self._notify_naked_bracket(
+                            strategy, instrument,
+                            "SL-overlap position has a prior suppressed close claim; no closeposition was resent",
+                            True,
+                            "NOT SENT — verify the prior close outcome and current broker exposure",
+                            force_safety_page=True,
+                        )
+                    except Exception as page_error:  # noqa: BLE001 — preserve the prior claim
+                        log.critical(
+                            "sl_overlap_prior_claim_page_failed: strategy_id=%d error_type=%s",
+                            strategy.id, type(page_error).__name__,
+                        )
+                    return
                 # First-writer-wins attribution BEFORE the flatten so the
                 # generic _close_position "flatten" pass can never claim it.
                 self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_OVERLAP)
@@ -7571,11 +7595,29 @@ class StrategyExecutor:
                     strategy, instrument,
                     allow_unconfirmed_entry_quarantine=True,
                 )
-                # Re-stamp: on a timeout/booked fast-path the live_positions row
-                # may only have been created during the wait (first-writer-wins
-                # keeps whichever stamp landed first; this catches the late row).
-                self._stamp_position_close_reason(strategy, _CLOSE_REASON_SL_OVERLAP)
                 if ok:
+                    broker_flat_verified = True
+                    # Verification and ledger booking are one synchronous
+                    # continuation. The native fill price and claim token are
+                    # process-local one-call proof, so they cannot wait for the
+                    # regular poller or survive a strategy reload.
+                    if not self._book_verified_flatten(strategy, instrument, 0.0):
+                        strategy._verified_flatten_ledger_close_failed = True
+                        if pending_order is not None:
+                            pending_order["_verified_flatten_ledger_close_failed"] = True
+                        log.critical(
+                            "sl_overlap_flatten_ledger_close_failed: strategy_id=%d instrument=%s; "
+                            "close latch retained and no broker resend permitted",
+                            strategy.id, instrument,
+                        )
+                        await self._notify_naked_bracket(
+                            strategy, instrument,
+                            "SL-overlap broker close was verified but the paired ledger close did not commit",
+                            True,
+                            "BROKER FLAT — ledger close failed; suppression retained, operator review required",
+                            force_safety_page=True,
+                        )
+                        return
                     log.error(
                         "sl_overlap_flatten_success: strategy_id=%d instrument=%s",
                         strategy.id, instrument,
@@ -7632,20 +7674,31 @@ class StrategyExecutor:
                             confirmed_naked=True,
                         )
             except Exception as e:  # noqa: BLE001
-                # #1854 review HARDEN-2: an exception here must fail LOUD, not
-                # just log — the seat is unbracketed and #1337 was suppressed
-                # for this send. Escalate exactly like the ok=False branch.
+                # Once native close proof has verified flatness, a ledger
+                # exception is not a reason to run naked-bracket remediation:
+                # that path can issue another broker close. Preserve the claim
+                # and page only; before verification, keep the existing failure
+                # escalation for an unbracketed live position.
                 log.error(
-                    "sl_overlap_flatten_exception: strategy_id=%d instrument=%s error=%s "
-                    "— paging naked-bracket remediation (fail-safe)",
-                    strategy.id, instrument, str(e),
+                    "sl_overlap_flatten_exception: strategy_id=%d instrument=%s error_type=%s "
+                    "broker_flat_verified=%s",
+                    strategy.id, instrument, type(e).__name__, broker_flat_verified,
                 )
                 try:
-                    self._handle_naked_bracket(
-                        strategy, instrument,
-                        reason=f"sl_overlap_flatten raised: {e} — entry was dispatched without a protective stop (#1854)",
-                        confirmed_naked=True,
-                    )
+                    if broker_flat_verified:
+                        await self._notify_naked_bracket(
+                            strategy, instrument,
+                            "SL-overlap broker close was verified but ledger booking raised; no broker resend was made",
+                            True,
+                            "BROKER FLAT — ledger close requires operator review; suppression retained",
+                            force_safety_page=True,
+                        )
+                    else:
+                        self._handle_naked_bracket(
+                            strategy, instrument,
+                            reason=f"sl_overlap flatten raised ({type(e).__name__}) before verified close — entry was dispatched without a protective stop (#1854)",
+                            confirmed_naked=True,
+                        )
                 except Exception:  # noqa: BLE001 — scheduling must never mask the log
                     pass
             finally:
@@ -13521,6 +13574,37 @@ class StrategyExecutor:
             )
         return float(verified), float(verified)
 
+    def _book_verified_flatten(
+        self, strategy: LiveStrategy, instrument: str, fallback: float,
+    ) -> bool:
+        """Book a verified broker flatten before its one-call proof can be lost."""
+        try:
+            exit_price, verified_price = self._flatten_booking_price(strategy, fallback)
+        except Exception as exc:  # noqa: BLE001 — callers page and retain the close latch
+            strategy._close_intent_verified_claimed_at = None
+            strategy._session_close_verified_exit_price = None
+            log.error(
+                "verified_flatten_booking_price_unavailable: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
+            )
+            return False
+        # _close_position consumes the exact proof before touching the paired
+        # position/strategy rows. There is deliberately no await between broker
+        # verification and this call.
+        try:
+            return bool(self._close_position(
+                strategy, exit_price, _EXIT_KIND_FLATTEN,
+                verified_exit_fill_price=verified_price,
+            ))
+        except Exception as exc:  # noqa: BLE001 — never turn a verified close into a resend
+            strategy._close_intent_verified_claimed_at = None
+            strategy._session_close_verified_exit_price = None
+            log.error(
+                "verified_flatten_ledger_close_raised: strategy_id=%d instrument=%s error_type=%s",
+                strategy.id, instrument, type(exc).__name__,
+            )
+            return False
+
     async def _session_close_has_native_exit_evidence(
         self, strategy: LiveStrategy, base_symbol: str, attempt_started: datetime,
     ) -> Optional[float]:
@@ -18338,6 +18422,31 @@ class StrategyExecutor:
             instrument = pending.get("instrument", strategy.instrument_id)
             base_symbol = instrument.replace(".v.0", "")
 
+            if (
+                pending.get("_verified_flatten_ledger_close_failed")
+                or getattr(strategy, "_verified_flatten_ledger_close_failed", False)
+            ):
+                log.critical(
+                    "post_session_verified_close_ledger_pending: strategy_id=%d "
+                    "live_order_id=%s instrument=%s — prior broker close was verified, "
+                    "ledger booking failed; retaining pending and never resending",
+                    strategy.id, pending.get("order_db_id"), instrument,
+                )
+                try:
+                    # This alert uses the existing strategy/instrument/day
+                    # success dedup and bounded failed-delivery retry.
+                    await self._notify_flatten_deadline_missed(
+                        strategy, strategy.live_instrument_id or strategy.instrument_id,
+                        "a prior broker close was verified but ledger/P&L booking failed; "
+                        "the original close claim remains active and no resend is permitted",
+                    )
+                except Exception as _page_error:  # noqa: BLE001 — retain pending state
+                    log.error(
+                        "post_session_verified_close_ledger_page_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(_page_error).__name__,
+                    )
+                continue
+
             # V4.1.13: Session gate — a post-session broker position may need a
             # protective close, but only after exact native entry identity and
             # quantity are booked. Orders placed near close can remain pending
@@ -18372,6 +18481,34 @@ class StrategyExecutor:
                     and not getattr(strategy, "orphan_recovery_suppressed", False)
                 )
                 recovered_entry = bool(pending.get("_nt_entry_recovered"))
+                if (
+                    not post_session_ct_pos
+                    and getattr(strategy, "orphan_recovery_suppressed", False)
+                    and int(getattr(strategy, "current_position", 0) or 0) != 0
+                ):
+                    # This also covers process reload: the durable suppression
+                    # flag plus an open ledger row means a prior close claim is
+                    # unresolved, even if CrossTrade now reports flat. Do not
+                    # discard the receipt and let a later entry recovery create
+                    # another position; only a strict native close proof may
+                    # finish the ledger.
+                    log.critical(
+                        "post_session_suppressed_flat_snapshot_unresolved: strategy_id=%d "
+                        "live_order_id=%s instrument=%s — open ledger and durable close suppression; "
+                        "retaining pending without replay",
+                        strategy.id, pending.get("order_db_id"), instrument,
+                    )
+                    try:
+                        await self._notify_flatten_deadline_missed(
+                            strategy, strategy.live_instrument_id or strategy.instrument_id,
+                            "broker is flat but the ledger still has an open position under a prior suppressed close claim",
+                        )
+                    except Exception as _page_error:  # noqa: BLE001 — retain pending state
+                        log.error(
+                            "post_session_suppressed_flat_page_failed: strategy_id=%d error_type=%s",
+                            strategy.id, type(_page_error).__name__,
+                        )
+                    continue
                 if post_session_ct_pos and int(getattr(strategy, "current_position", 0) or 0) == 0:
                     if pending.get("_nt_entry_recovered"):
                         log.critical(
@@ -18535,7 +18672,35 @@ class StrategyExecutor:
                             except Exception as _e:  # noqa: BLE001 — paging must never break the tick
                                 log.warning("post_session_flatten_stuck_page_failed: error_type=%s", type(_e).__name__)
                         continue
-                    # Flatten confirmed — clear the consecutive-failure counter.
+                    # The verified native receipt and close-claim token are
+                    # process-local one-call proof. Book the paired ledger close
+                    # synchronously here, before resolving the pending order or
+                    # yielding to the regular poller/reload path.
+                    if not self._book_verified_flatten(strategy, ct_instrument, 0.0):
+                        strategy._verified_flatten_ledger_close_failed = True
+                        pending["_verified_flatten_ledger_close_failed"] = True
+                        fails = self._post_session_flatten_failures.get(strategy.id, 0) + 1
+                        self._post_session_flatten_failures[strategy.id] = fails
+                        log.critical(
+                            "post_session_verified_flatten_ledger_close_failed: strategy_id=%d "
+                            "instrument=%s consecutive_failures=%d — pending and suppression retained; "
+                            "no broker resend permitted",
+                            strategy.id, instrument, fails,
+                        )
+                        try:
+                            await self._notify_flatten_deadline_missed(
+                                strategy, ct_instrument,
+                                "broker close was verified but paired ledger/P&L booking failed; "
+                                "close suppression remains active and no resend was made",
+                            )
+                        except Exception as _page_error:  # noqa: BLE001 — retain pending state
+                            log.error(
+                                "post_session_ledger_close_page_failed: strategy_id=%d error_type=%s",
+                                strategy.id, type(_page_error).__name__,
+                            )
+                        continue
+                    # Flatten and paired ledger close committed — clear the
+                    # consecutive-failure counter only after both are durable.
                     self._post_session_flatten_failures.pop(strategy.id, None)
                 else:
                     self._post_session_flatten_failures.pop(strategy.id, None)

@@ -145,6 +145,8 @@ class _PendingHarness:
         self.quarantines: list[tuple[int, str, bool]] = []
         self.unconfirmed_entry_quarantines: list[tuple[int, str, int]] = []
         self.deadline_pages: list[tuple[int, str, str]] = []
+        self.verified_close_bookings: list[tuple[int, float, float | None]] = []
+        self.close_ledger_success = True
         # Bind the REAL guard (it reads only self.strategies) so the production
         # collision logic is under test, not a reimplementation.
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
@@ -152,6 +154,9 @@ class _PendingHarness:
         )
         # The post-session path uses the production strict send+verify chokepoint.
         self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
+        self._book_verified_flatten = ex_mod.StrategyExecutor._book_verified_flatten.__get__(
+            self, type(self),
+        )
         self._clear_verified_close_intent_if_no_open_ledger = (
             ex_mod.StrategyExecutor._clear_verified_close_intent_if_no_open_ledger.__get__(
                 self, type(self),
@@ -170,6 +175,18 @@ class _PendingHarness:
         async def _defer_closed(_strategy, _instrument, _source):
             return True, None
         self._defer_flat_confirmation_when_market_closed = _defer_closed
+
+    def _flatten_booking_price(self, strategy, fallback):
+        # Successful CrossTrade verification supplies this exact price in the
+        # production executor; the harness records that the caller consumes it.
+        return 100.0, 100.0
+
+    def _close_position(self, strategy, exit_price, _exit_kind, *, verified_exit_fill_price=None):
+        self.verified_close_bookings.append((strategy.id, exit_price, verified_exit_fill_price))
+        if not self.close_ledger_success:
+            return False
+        strategy.current_position = 0
+        return True
 
     async def _session_close_has_native_exit_evidence(self, strategy, base_symbol, attempt_started):
         return 100.0
@@ -272,6 +289,28 @@ def test_post_session_verified_flatten_resolves_exactly_attributed_entry(monkeyp
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
     assert pending not in harness._pending_orders
+    assert harness.verified_close_bookings == [(56, 100.0, 100.0)]
+
+
+def test_verified_close_with_failed_ledger_booking_stays_pending_without_resend(monkeypatch):
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=True, repeat=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+    _book_exact_entry(harness, strategy)
+    harness.close_ledger_success = False
+
+    _run_check(harness, monkeypatch)
+    assert pending in harness._pending_orders
+    assert pending["_verified_flatten_ledger_close_failed"] is True
+    assert strategy.orphan_recovery_suppressed is True
+    assert harness.verified_close_bookings == [(56, 100.0, 100.0)]
+    assert len(ct.flatten_calls) == 1
+
+    ct._last_out = []
+    _run_check(harness, monkeypatch)
+    assert pending in harness._pending_orders
+    assert len(ct.flatten_calls) == 1
 
 
 def test_post_session_flatten_false_keeps_pending(monkeypatch):
@@ -328,14 +367,16 @@ def test_post_session_unknown_flatten_sends_once_then_escalates(monkeypatch):
     assert harness._post_session_flatten_failures.get(56) == n
     assert len(ct.flatten_calls) == 1, "later ticks must not resend an unknown closeposition"
 
-    # A later strict broker-flat read resolves the pending entry without another send.
+    # A broker-flat read cannot erase the durable close suppression while the
+    # strategy ledger remains open; only exact native close proof may do so.
     ct._last_out = []
     _run_check(harness, monkeypatch)
-    assert pending not in harness._pending_orders, "the exact entry source had already been booked"
+    assert pending in harness._pending_orders, "flatness alone cannot resolve the open ledger"
     assert harness.unconfirmed_entry_quarantines == []
-    assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
+    assert harness._post_session_flatten_failures.get(56) == n
     assert len(ct.flatten_calls) == 1
     assert harness.entry_recovery_calls == 1, "unknown-close retries must not replay durable entry booking"
+    assert strategy.orphan_recovery_suppressed is True
 
 
 def test_post_session_pre_send_veto_pages_without_quarantine_or_orphan_retry(monkeypatch):
@@ -413,6 +454,7 @@ def test_late_post_session_exposure_can_be_safely_flattened_after_entry_quaranti
     _run_check(harness, monkeypatch)
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
     assert pending not in harness._pending_orders
+    assert harness.verified_close_bookings == [(56, 100.0, 100.0)]
 
 
 def test_post_session_visible_exposure_without_exact_entry_never_sends_close(monkeypatch):
