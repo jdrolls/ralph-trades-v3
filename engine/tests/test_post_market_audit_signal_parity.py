@@ -7,8 +7,8 @@ Coverage targets (#315 HIGH 5-7, pr-test-analyzer):
      data_freshness == 'fresh' AND not bench.
   3. parse_executor_logs recognises EACH of the 12 real suppression
      markers AND the list-format startup_no_daily_loss_limit line.
-  4. send_hard_telegram_alert with a stub transport — exercises the
-     placeholder-cred refusal AND HTTP-status branching.
+  4. Telegram dispatch through the shared notify() seam — exercises
+     placeholder-cred refusal plus accepted, rejected, and raised delivery paths.
 
 Tests load the script module via importlib (same pattern as
 test_post_market_audit_classifier.py) since scripts/ is not a package.
@@ -18,7 +18,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -502,117 +501,273 @@ def test_parse_executor_logs_rejects_phantom_entry_skipped(monkeypatch):
     )
 
 
+def test_2022_incident_1315_historical_firm_floor_blocks_stay_policy_failure(monkeypatch):
+    """15 NG signals blocked by the retired breaker are forensic markers, not trades or a risk-gate demotion."""
+    mod = load_post_market_audit_module()
+    sid = 1315
+    blocks = "".join(
+        "2026-10-01 14:00:00,000 WARNING src.live.risk "
+        "firm_floor_snapshot_breaker: strategy_id=1315 instrument=NG.v.0 BLOCKING\n"
+        for _ in range(15)
+    )
+    diagnostics = "".join(
+        "2026-10-01 14:00:01,000 INFO src.live.risk "
+        f"firm_floor_distance_observed: strategy_id={sid} instrument=NG.v.0\n"
+        for _ in range(12)
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, blocks + diagnostics)
+
+    patterns = mod.parse_executor_logs("2026-10-01", target_date=date(2026, 10, 1))
+    gates = patterns["suppression_gates_by_strategy"][sid]
+    assert gates == {"firm_floor_snapshot_breaker": 15}
+    assert sum(gates.values()) == 15
+    assert sum(gates.values()) != 27
+    assert patterns["signal_emit_by_strategy"].get(sid, 0) == 0
+    assert patterns["order_rejected_by_strategy"].get(sid, 0) == 0
+    assert patterns["deprecated_policy_blocks_by_strategy"][sid] == {
+        "firm_floor_snapshot_breaker": 15
+    }
+
+    category, detail = mod.classify_strategy_log_based(
+        sid, "orb", "NG.v.0", [], [], patterns
+    )
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "historical discretionary policy-veto" in detail
+
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "NG.v.0")], {}, patterns, set(),
+            date(2026, 10, 1), True, {sid: 15},
+        )[0]
+    lines, findings = mod.render_signal_parity([record])
+    assert record["expected_gap_explainable"] is False
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert any(
+        f["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        and f["subkind"] == "expected_but_not_emitted"
+        and f["count"] == 15
+        for f in findings
+    )
+    assert not any("#949 demoted Category I" in line for line in lines)
+
+
+def test_2022_parse_historical_max_drawdown_real_marker_but_not_observed_variant(monkeypatch):
+    mod = load_post_market_audit_module()
+    sid = 1317
+    fixture = (
+        "2026-10-01 14:00:00,000 WARNING src.live.risk "
+        "max_drawdown_hit_disabling_real: strategy_id=1317 instrument=NG.v.0\n"
+        "2026-10-01 14:01:00,000 INFO src.live.risk "
+        "max_drawdown_hit_disabling_observed: strategy_id=1317 instrument=NG.v.0\n"
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+
+    patterns = mod.parse_executor_logs("2026-10-01", target_date=date(2026, 10, 1))
+
+    assert patterns["max_drawdown_hit"] == [fixture.splitlines()[0]]
+    assert patterns["deprecated_policy_blocks_by_strategy"][sid] == {
+        "max_drawdown_circuit_breaker": 1
+    }
+
+
+def test_2022_observational_risk_logs_are_not_historical_vetoes(monkeypatch):
+    mod = load_post_market_audit_module()
+    sid = 1316
+    fixture = "".join(
+        f"2026-10-01 14:00:0{index},000 INFO src.live.risk {marker}: "
+        f"strategy_id={sid} instrument=NG.v.0\n"
+        for index, marker in enumerate((
+            "firm_floor_distance_observed",
+            "real_balance_telemetry_missing",
+            "intraday_apex_telemetry_diagnostic",
+        ), start=1)
+    )
+    _patch_journalctl_fixture(monkeypatch, mod, fixture)
+
+    patterns = mod.parse_executor_logs("2026-10-01", target_date=date(2026, 10, 1))
+    assert sid not in patterns["suppression_gates_by_strategy"]
+    assert sid not in patterns["deprecated_policy_blocks_by_strategy"]
+
+
+def test_2022_live_suspect_fill_with_historical_veto_stays_data_source():
+    """A real stale-fill diagnosis must not be overwritten by old veto telemetry."""
+    mod = load_post_market_audit_module()
+    sid = 2022
+    category, detail = mod.classify_strategy_log_based(
+        sid,
+        "orb",
+        "NG.v.0",
+        [{"pnl": 12.5, "duration_secs": 60, "entry_suspect": True}],
+        [],
+        {"deprecated_policy_blocks_by_strategy": {sid: {"firm_floor_snapshot_breaker": 1}}},
+    )
+
+    assert category == "B_DATA_SOURCE"
+    assert "entry_suspect" in detail
+    assert "[HISTORICAL POLICY VETO]" in detail
+    assert "markers=1, not trades or submissions" in detail
+    assert "no trades" not in detail
+
+
+def test_2022_zero_live_historical_veto_is_suppression_divergence():
+    """A retired veto cannot explain an otherwise unexplained no-fill day."""
+    mod = load_post_market_audit_module()
+    sid = 2023
+    category, detail = mod.classify_strategy_log_based(
+        sid,
+        "orb",
+        "NG.v.0",
+        [],
+        [],
+        {"deprecated_policy_blocks_by_strategy": {sid: {"firm_floor_snapshot_breaker": 2}}},
+    )
+
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "markers=2, not trades or submissions" in detail
+
+
+def test_2022_broker_rejection_evidence_remains_separate_from_historical_veto():
+    """Historical markers add context but cannot replace broker-rejection evidence."""
+    mod = load_post_market_audit_module()
+    sid = 2024
+    category, detail = mod._apply_historical_policy_veto_context(
+        "G_EXECUTION_OUTCOME_DEGRADED",
+        "[attempted_confirmed_no_fill] broker receipt retained",
+        {"firm_floor_snapshot_breaker": 1},
+        live_count=0,
+        broker_rejection_count=1,
+    )
+
+    assert category == "G_EXECUTION_OUTCOME_DEGRADED"
+    assert "broker receipt retained" in detail
+    assert "Broker rejection evidence remains separate: 1 order(s)." in detail
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "firm_floor_no_snapshot_observed",
+        "firm_floor_config_error_observed",
+        "firm_floor_telemetry_snapshot_missing",
+        "firm_floor_telemetry_config_error",
+    ],
+)
+def test_2022_observed_firm_floor_variants_do_not_parse_as_retired_vetoes(monkeypatch, marker):
+    mod = load_post_market_audit_module()
+    sid = 2025
+    _patch_journalctl_fixture(
+        monkeypatch,
+        mod,
+        f"2026-10-01 14:00:00,000 INFO src.live.risk {marker}: strategy_id={sid}\n",
+    )
+
+    patterns = mod.parse_executor_logs("2026-10-01", target_date=date(2026, 10, 1))
+    assert sid not in patterns["suppression_gates_by_strategy"]
+    assert sid not in patterns["deprecated_policy_blocks_by_strategy"]
+
+
 # ────────────────────────────────────────────────────────────────────────
-# HIGH 7: send_hard_telegram_alert with stub transport
+# HIGH 7: Telegram notification seam
 # ────────────────────────────────────────────────────────────────────────
 
 
-def _patch_notifier_transport(monkeypatch, mod, transport):
-    """Keep notification tests hermetic without changing the production chokepoint."""
-    def _notify(_alert_type, _subject_id, _severity, text_body, **_kwargs):
-        from urllib.parse import urlencode
-        from urllib.request import Request
-        request = Request(
-            "https://test.invalid/sendMessage",
-            data=urlencode({"chat_id": "123", "text": text_body}).encode("utf-8"),
-        )
-        with transport(request, timeout=15) as response:
-            return response.status == 200
-    monkeypatch.setattr(mod, "notify", _notify)
+def _capture_notify(calls, outcome=True):
+    """Return a notify() fake that records the audit's actual dispatch boundary."""
+    def _fake_notify(alert_type, subject_id, severity, text_body, **kwargs):
+        calls.append((alert_type, subject_id, severity, text_body, kwargs))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
-
-class _StubResponse:
-    def __init__(self, status: int, body: bytes = b"ok"):
-        self.status = status
-        self._body = body
-
-    def read(self, n: int = -1) -> bytes:
-        return self._body[:n] if n > 0 else self._body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
+    return _fake_notify
 
 
 def test_send_hard_telegram_alert_refuses_placeholder_creds(monkeypatch, capsys):
     mod = load_post_market_audit_module()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "your_bot_token_here")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
 
     findings = [{"subkind": "expected_but_not_emitted", "strategy_id": 1,
                  "count": 1, "detail": "x"}]
 
-    def _fail_transport(*_a, **_kw):
-        raise AssertionError("Transport must NOT be called on placeholder creds")
-
-    result = mod.send_hard_telegram_alert(
-        findings, date(2026, 5, 19), transport=_fail_transport
-    )
-    assert result is False
+    assert mod.send_hard_telegram_alert(findings, date(2026, 5, 19)) is False
+    assert calls == []
     err = capsys.readouterr().err
     assert "placeholder" in err.lower() or "your_" in err.lower()
 
 
-def test_send_hard_telegram_alert_returns_true_on_http_200(monkeypatch):
+def test_send_hard_telegram_alert_dispatches_through_notify(monkeypatch):
     mod = load_post_market_audit_module()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls, outcome=True))
 
     findings = [{"subkind": "expected_but_not_emitted", "strategy_id": 1,
                  "count": 1, "detail": "x"}]
 
-    def _ok_transport(_req, timeout=None):
-        return _StubResponse(status=200, body=b"{}")
+    assert mod.send_hard_telegram_alert(
+        findings, date(2026, 5, 19), transport=object()
+    ) is True
+    assert calls == [(
+        "post_market_audit_signal_parity_hard", "2026-05-19", "CRITICAL",
+        "⚠️ HARD — POST-MARKET AUDIT — 2026-05-19\n"
+        "Strategy 1: live engine missed 1 signal(s) backtest saw. x",
+        {"source": "scripts/post_market_audit.py", "parse_mode": None, "timeout": 15},
+    )]
 
-    _patch_notifier_transport(monkeypatch, mod, _ok_transport)
-    result = mod.send_hard_telegram_alert(
-        findings, date(2026, 5, 19), transport=_ok_transport
-    )
-    assert result is True
 
-
-def test_send_hard_telegram_alert_returns_false_on_http_429(monkeypatch, capsys):
-    """HTTP 429 (rate limit) is the canonical curl-silent failure
-    (feedback_curl_silent_telegram_failure.md). Must surface as False,
-    not be swallowed."""
+def test_send_hard_telegram_alert_returns_false_and_logs_generic_notify_failure(monkeypatch, capsys):
     mod = load_post_market_audit_module()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
-
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls, outcome=False))
     findings = [{"subkind": "expected_but_not_emitted", "strategy_id": 1,
                  "count": 1, "detail": "x"}]
 
-    def _rate_limit(_req, timeout=None):
-        return _StubResponse(status=429, body=b'{"description":"Too Many Requests"}')
-
-    _patch_notifier_transport(monkeypatch, mod, _rate_limit)
-    result = mod.send_hard_telegram_alert(
-        findings, date(2026, 5, 19), transport=_rate_limit
-    )
-    assert result is False
-    err = capsys.readouterr().err
-    assert "delivery failure" in err
+    assert mod.send_hard_telegram_alert(findings, date(2026, 5, 19)) is False
+    assert len(calls) == 1
+    error = capsys.readouterr().err
+    assert "notifier delivery failed" in error
+    assert "post_market_audit_signal_parity_hard" in error
+    assert "shared notify()" in error
+    assert "HTTP" not in error
 
 
-def test_send_hard_telegram_alert_no_findings_returns_false():
-    """Empty findings list → no HARD alert due → return False.
-    Caller distinguishes (returned False, due=False) from
-    (returned False, due=True) via the `any(f.subkind==...)` check
-    in main(), so this is operationally correct."""
+def test_send_hard_telegram_alert_returns_false_and_logs_notify_exception(monkeypatch, capsys):
     mod = load_post_market_audit_module()
-    result = mod.send_hard_telegram_alert(
-        [], date(2026, 5, 19), transport=lambda *a, **kw: None
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    calls = []
+    monkeypatch.setattr(
+        mod, "notify", _capture_notify(calls, outcome=RuntimeError("notify unavailable"))
     )
-    assert result is False
+    findings = [{"subkind": "expected_but_not_emitted", "strategy_id": 1,
+                 "count": 1, "detail": "x"}]
+
+    assert mod.send_hard_telegram_alert(findings, date(2026, 5, 19)) is False
+    assert len(calls) == 1
+    assert "POST failed: notify unavailable" in capsys.readouterr().err
+
+
+def test_send_hard_telegram_alert_no_findings_returns_false(monkeypatch):
+    """No HARD finding must not invoke the notify boundary."""
+    mod = load_post_market_audit_module()
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
+    assert mod.send_hard_telegram_alert([], date(2026, 5, 19)) is False
+    assert calls == []
 
 
 def test_send_daily_signal_parity_summary_body_includes_chronic_suffix(monkeypatch):
     mod = load_post_market_audit_module()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
-    requests = []
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
 
     records = [{
         "strategy_id": 969, "is_bench": False,
@@ -627,20 +782,15 @@ def test_send_daily_signal_parity_summary_body_includes_chronic_suffix(monkeypat
         }],
     }]
 
-    def _capture_transport(req, timeout=None):
-        requests.append(req)
-        return _StubResponse(status=200, body=b"{}")
-
-    _patch_notifier_transport(monkeypatch, mod, _capture_transport)
-    result = mod.send_daily_signal_parity_summary(
-        records, date(2026, 7, 8), transport=_capture_transport
-    )
-
-    assert result is True
-    assert len(requests) == 1
-    body = urllib.parse.parse_qs(requests[0].data.decode("utf-8"))
-    assert body["chat_id"] == ["123"]
-    text = body["text"][0]
+    assert mod.send_daily_signal_parity_summary(records, date(2026, 7, 8)) is True
+    assert len(calls) == 1
+    alert_type, subject_id, severity, text, kwargs = calls[0]
+    assert alert_type == "post_market_audit_daily_signal_parity_summary"
+    assert subject_id == "2026-07-08"
+    assert severity == "DIGEST"
+    assert kwargs == {
+        "source": "scripts/post_market_audit.py", "parse_mode": None, "timeout": 15,
+    }
     assert "POST-MARKET AUDIT — 2026-07-08" in text
     assert "🎯 Signal parity: 0/0/3" in text
     assert "firm-floor chronic: 1 strategy/reason" in text
@@ -658,7 +808,8 @@ def test_969_daily_summary_and_transport_skip_loud_config_record_chronic_suffix(
     mod = load_post_market_audit_module()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
-    requests = []
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
 
     noisy_loud_config = {
         "strategy_id": 96901, "is_bench": False,
@@ -696,19 +847,15 @@ def test_969_daily_summary_and_transport_skip_loud_config_record_chronic_suffix(
     assert "sid=96901" not in line
     assert "duration=7200s" not in line
 
-    def _capture_transport(req, timeout=None):
-        requests.append(req)
-        return _StubResponse(status=200, body=b"{}")
-
-    _patch_notifier_transport(monkeypatch, mod, _capture_transport)
-    result = mod.send_daily_signal_parity_summary(
-        records, date(2026, 7, 8), transport=_capture_transport
-    )
-
-    assert result is True
-    assert len(requests) == 1
-    body = urllib.parse.parse_qs(requests[0].data.decode("utf-8"))
-    text = body["text"][0]
+    assert mod.send_daily_signal_parity_summary(records, date(2026, 7, 8)) is True
+    assert len(calls) == 1
+    alert_type, subject_id, severity, text, kwargs = calls[0]
+    assert alert_type == "post_market_audit_daily_signal_parity_summary"
+    assert subject_id == "2026-07-08"
+    assert severity == "DIGEST"
+    assert kwargs == {
+        "source": "scripts/post_market_audit.py", "parse_mode": None, "timeout": 15,
+    }
     assert "firm-floor chronic: 1 strategy/reason" in text
     assert "sid=96902" in text
     assert "duration=3600s" in text
@@ -764,31 +911,72 @@ def _expected_gap_record(strategy_id: int, gates: dict, top_gate: str | None):
     }
 
 
-def test_render_signal_parity_demotes_expected_gap_when_explainable_gate_covers_gap():
-    """Issue #949: strategy 353's startup_no_daily_loss_limit count covers the
-    expected gap, so it is D_RISK_GATE, not Category I."""
+def test_render_signal_parity_startup_no_dll_marker_remains_category_i_with_forensics():
+    """A missing-DLL diagnostic cannot explain a missing submission."""
     mod = load_post_market_audit_module()
     rec = _expected_gap_record(
         353,
         {"startup_no_daily_loss_limit": 3},
         "startup_no_daily_loss_limit",
     )
+    # Legacy callers may carry stale explainable booleans; renderer must use
+    # the current permissible-gate policy rather than trust them.
     rec["explainable"] = True
     rec["expected_gap_explainable"] = True
 
     lines, findings = mod.render_signal_parity([rec])
 
-    assert not any(f.get("subkind") == "expected_but_not_emitted" for f in findings)
+    hard = [f for f in findings if f.get("subkind") == "expected_but_not_emitted"]
+    assert len(hard) == 1
+    assert hard[0]["strategy_id"] == 353
+    assert hard[0]["top_gate"] is None
+    assert "[FORENSIC STARTUP MARKER] startup_no_daily_loss_limit=3" in hard[0]["detail"]
+    assert "not a permitted entry stop" in hard[0]["detail"]
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("#949 demoted Category I" in line for line in lines)
+
+
+def test_render_signal_parity_legacy_true_with_insufficient_permissible_count_stays_category_i():
+    """A stale boolean cannot spend one news-lockout receipt on two misses."""
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(362, {"news_lockout": 1}, "news_lockout")
+    rec["expected_but_not_emitted"] = 2
+    rec["backtest_signals_today"] = 2
+    rec["explainable"] = True
+    rec["expected_gap_explainable"] = True
+
+    _lines, findings = mod.render_signal_parity([rec])
+
+    assert any(
+        f["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        and f["subkind"] == "expected_but_not_emitted"
+        and f["strategy_id"] == 362
+        for f in findings
+    )
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
+def test_render_signal_parity_legacy_true_with_sufficient_permissible_count_demotes():
+    """Legacy records remain demotable only when gate receipts cover the gap."""
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(361, {"news_lockout": 3}, "news_lockout")
+    rec["signals_emitted_today"] = 1
+    rec["backtest_signals_today"] = 3
+    rec["emitted_but_not_executed"] = 1
+    rec["expected_but_not_emitted"] = 2
+    rec["explainable"] = True
+    rec["expected_gap_explainable"] = True
+
+    _lines, findings = mod.render_signal_parity([rec])
+
+    assert not any(
+        f["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        and f["subkind"] == "expected_but_not_emitted"
+        for f in findings
+    )
     demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
     assert len(demoted) == 1
-    assert demoted[0]["strategy_id"] == 353
-    assert demoted[0]["top_gate"] == "startup_no_daily_loss_limit"
-    assert any(
-        "#949 demoted Category I" in ln
-        and "D_RISK_GATE" in ln
-        and "startup_no_daily_loss_limit" in ln
-        for ln in lines
-    )
+    assert demoted[0]["top_gate"] == "news_lockout"
 
 
 def test_render_signal_parity_expected_gap_no_top_gate_remains_category_i():
@@ -809,9 +997,8 @@ def test_render_signal_parity_expected_gap_no_top_gate_remains_category_i():
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
 
 
-def test_compute_signal_parity_marks_expected_gap_explainable_by_gate_counts():
-    """Gate coverage is measured against expected_but_not_emitted, not just
-    emitted_but_not_executed."""
+def test_compute_signal_parity_startup_no_dll_marker_does_not_explain_gap():
+    """A no-DLL diagnostic is not positive evidence of a permitted stop."""
     mod = load_post_market_audit_module()
     log_info = {
         "signal_emit_by_strategy": {353: 0},
@@ -831,11 +1018,13 @@ def test_compute_signal_parity_marks_expected_gap_explainable_by_gate_counts():
         )
 
     assert records[0]["expected_but_not_emitted"] == 3
-    assert records[0]["expected_gap_explainable"] is True
+    assert records[0]["expected_gap_explainable"] is False
+    # Keep the diagnostic attribution for forensics without treating it as a
+    # permissible lifecycle stop.
     assert records[0]["top_gate"] == "startup_no_daily_loss_limit"
 
 
-def test_compute_signal_parity_marks_firm_floor_expected_gap_explainable_by_gate_counts():
+def test_compute_signal_parity_keeps_firm_floor_expected_gap_unexplained():
     mod = load_post_market_audit_module()
     log_info = {
         "signal_emit_by_strategy": {364: 0},
@@ -855,7 +1044,7 @@ def test_compute_signal_parity_marks_firm_floor_expected_gap_explainable_by_gate
         )
 
     assert records[0]["expected_but_not_emitted"] == 9
-    assert records[0]["expected_gap_explainable"] is True
+    assert records[0]["expected_gap_explainable"] is False
     assert records[0]["top_gate"] == "firm_floor_stale_snapshot"
 
 
@@ -919,15 +1108,12 @@ def test_compute_signal_parity_does_not_double_count_gate_hits_across_gap_kinds(
 
     assert records[0]["emitted_but_not_executed"] == 1
     assert records[0]["expected_but_not_emitted"] == 3
-    assert records[0]["emitted_gap_explainable"] is True
+    assert records[0]["emitted_gap_explainable"] is False
     assert records[0]["expected_gap_explainable"] is False
 
 
-def test_render_signal_parity_demotes_session_covering_softblock():
-    """The seat-278 case (2026-06-11 audit): 0/3 executed, fresh bars, but the
-    journal shows a session-covering `max_drawdown_real_balance_unloaded`
-    soft-block. Must NOT raise Category I; must emit ONE I_DEMOTED_RISK_GATE
-    finding carrying the gate reason, plus an operator-facing demotion line."""
+def test_render_signal_parity_historical_softblock_remains_category_i():
+    """A historic maxDD soft-block cannot demote a missing submission."""
     mod = load_post_market_audit_module()
     rec = _record_with_softblock({
         "reason": "max_drawdown_real_balance_unloaded",
@@ -938,24 +1124,16 @@ def test_render_signal_parity_demotes_session_covering_softblock():
     })
     lines, findings = mod.render_signal_parity([rec])
 
-    # No Category I finding — it was demoted.
-    assert not any(
-        f["subkind"] == "expected_but_not_emitted" for f in findings
-    ), "session-covering risk-gate soft-block must NOT raise Category I"
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    assert demoted[0]["strategy_id"] == 278
-    assert demoted[0]["subkind"] == "demoted_to_risk_gate"
-    # The gate reason is attached (issue acceptance criterion).
-    assert demoted[0]["top_gate"] == "max_drawdown_real_balance_unloaded"
-    # Operator-facing demotion line present, naming D_RISK_GATE.
-    assert any("#581 demoted Category I" in ln and "D_RISK_GATE" in ln for ln in lines)
+    hard = [f for f in findings if f["subkind"] == "expected_but_not_emitted"]
+    assert len(hard) == 1
+    assert hard[0]["strategy_id"] == 278
+    assert hard[0]["top_gate"] is None
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("#581 demoted Category I" in line for line in lines)
 
 
-def test_render_signal_parity_demotes_on_span_without_persistent():
-    """session_covering via SPAN (no one-shot escalation) still demotes —
-    a soft-block run spanning > RISK_GATE_SESSION_COVERAGE_SECONDS ate the
-    window even if the seat never reached the persistent escalation."""
+def test_render_signal_parity_historical_softblock_span_is_observational():
+    """The span remains visible metadata but cannot demote Category I."""
     mod = load_post_market_audit_module()
     rec = _record_with_softblock({
         "reason": "max_drawdown_real_balance_unloaded",
@@ -965,8 +1143,8 @@ def test_render_signal_parity_demotes_on_span_without_persistent():
         "session_covering": True,
     })
     _lines, findings = mod.render_signal_parity([rec])
-    assert any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
-    assert not any(f["subkind"] == "expected_but_not_emitted" for f in findings)
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert any(f["subkind"] == "expected_but_not_emitted" for f in findings)
 
 
 def test_render_signal_parity_no_demote_when_seat_executed():
@@ -1175,11 +1353,10 @@ def test_parse_executor_logs_captures_risk_gate_softblock(monkeypatch):
 
 
 # ────────────────────────────────────────────────────────────────────────
-# Issue #969: chronic firm-floor demotion. A count-covered gap whose
-# protective firm-floor reason has a same-reason span ≥ 1800s earns a
-# distinct subkind + lower-urgency operator warning + chronic metadata;
-# transient (< 1800s) demotions keep the pre-#969 "demoted_to_risk_gate"
-# shape. config_missing / config_error stay loud Category I (#965).
+# Issue #969 / #2022: chronic firm-floor telemetry. A protective firm-floor
+# reason with a same-reason span ≥ 1800s earns chronic forensic metadata and
+# an operator-visible summary suffix, but never explains a missing submission
+# or demotes Category I. Config markers remain loud Category I too.
 # ────────────────────────────────────────────────────────────────────────
 
 
@@ -1241,8 +1418,14 @@ def test_969_parse_firm_floor_span_uses_real_mt_day_filter(monkeypatch):
 
 
 def _record(sid, gates, *, ff_blocks=None, bench=False, explainable=None):
-    """Mirror of compute_signal_parity's record shape (without compute)."""
+    """Mirror parity records without crediting retired gate counts as coverage."""
     expected_but_not = max(sum(gates.values()), 0)
+    permitted_gate_hits = sum(
+        int(gates.get(name, 0)) for name in ("news_lockout", "daily_loss_limit")
+    )
+    expected_gap_explainable = (
+        expected_but_not >= 1 and permitted_gate_hits >= expected_but_not
+    )
     return {
         "strategy_id": sid,
         "is_bench": bench,
@@ -1257,8 +1440,8 @@ def _record(sid, gates, *, ff_blocks=None, bench=False, explainable=None):
         "data_fresh": True,
         "data_freshness": "fresh",
         "data_fresh_reason": "ok",
-        "explainable": explainable if explainable is not None else expected_but_not > 0,
-        "expected_gap_explainable": explainable if explainable is not None else expected_but_not > 0,
+        "explainable": explainable if explainable is not None else expected_gap_explainable,
+        "expected_gap_explainable": expected_gap_explainable,
         "firm_floor_blocks": ff_blocks or [],
     }
 
@@ -1339,14 +1522,14 @@ def test_969_record_firm_floor_span_ignores_timeless_input():
 
 
 @pytest.mark.parametrize(
-    "span_secs, expected_subkind, expected_chronic",
+    "span_secs, expected_chronic",
     [
-        (1799.9, "demoted_to_risk_gate", False),  # just under floor
-        (1800.0, "chronic_firm_floor_gate", True),  # exact floor
-        (3600.0, "chronic_firm_floor_gate", True),  # well above floor
+        (1799.9, False),  # just under floor
+        (1800.0, True),  # exact floor
+        (3600.0, True),  # well above floor
     ],
 )
-def test_969_threshold_boundary_via_compute(span_secs, expected_subkind, expected_chronic):
+def test_2022_firm_floor_chronic_threshold_via_compute(span_secs, expected_chronic):
     """#969 — pin the 1800s threshold via compute_signal_parity. A
     firm_floor span at 1799.9s is transient; ≥ 1800s is chronic. Driving
     through compute_signal_parity (not hand-built ff_blocks) ensures the
@@ -1379,11 +1562,12 @@ def test_969_threshold_boundary_via_compute(span_secs, expected_subkind, expecte
     ff = records[0]["firm_floor_blocks"]
     assert len(ff) == 1
     assert ff[0]["chronic"] is expected_chronic
-    # And render_signal_parity reads the same flag.
+    # Duration remains observational; historical marker counts never demote.
     _lines, findings = mod.render_signal_parity(records)
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    assert demoted[0]["subkind"] == expected_subkind
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
 
 
 @pytest.mark.parametrize(
@@ -1394,7 +1578,7 @@ def test_969_threshold_boundary_via_compute(span_secs, expected_subkind, expecte
         "firm_floor_stale_snapshot",
     ],
 )
-def test_974_all_protective_firm_floor_reasons_can_drive_chronic_demotion(reason):
+def test_2022_all_protective_firm_floor_reasons_remain_category_i_with_chronic_forensics(reason):
     mod = load_post_market_audit_module()
     sid = 974
     log_info = {
@@ -1422,16 +1606,14 @@ def test_974_all_protective_firm_floor_reasons_can_drive_chronic_demotion(reason
 
     assert records[0]["firm_floor_blocks"][0]["reason"] == reason
     _lines, findings = mod.render_signal_parity(records)
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    assert demoted[0]["subkind"] == "chronic_firm_floor_gate"
-    assert demoted[0]["firm_floor_reason"] == reason
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
 
 
-def test_969_chronic_render_warns_without_hard_category_i():
-    """#969 — chronic demotion: distinct subkind, operator warning
-    naming strategy/reason/duration, chronic metadata on the finding,
-    NEVER a hard I_SUPPRESSION_DIVERGENCE."""
+def test_2022_chronic_firm_floor_render_warns_with_category_i():
+    """Chronic firm-floor evidence remains forensic and Category I."""
     mod = load_post_market_audit_module()
     rec = _record(
         364,
@@ -1444,43 +1626,31 @@ def test_969_chronic_render_warns_without_hard_category_i():
         }],
     )
     lines, findings = mod.render_signal_parity([rec])
-    assert not any(f.get("kind") == "I_SUPPRESSION_DIVERGENCE" for f in findings)
-    assert not any(
-        f.get("subkind") == "expected_but_not_emitted" for f in findings
-    )
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    f = demoted[0]
-    assert f["subkind"] == "chronic_firm_floor_gate"
-    assert f["firm_floor_chronic"] is True
-    assert f["firm_floor_span_secs"] == 3600.0
-    assert f["firm_floor_reason"] == "firm_floor_stale_snapshot"
-    # Operator warning names strategy/reason/duration.
-    warn = next(ln for ln in lines if "⚠ #969 chronic firm-floor" in ln)
-    assert "strategy_id=364" in warn
-    assert "reason=`firm_floor_stale_snapshot`" in warn
-    assert "duration=3600s" in warn
-    # The base #949 demotion line is also present (both stories in one render).
-    assert any("#949 demoted Category I" in ln for ln in lines)
+    hard = [f for f in findings if f.get("kind") == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    # Chronic duration remains report metadata, never a demotion reason.
+    assert rec["firm_floor_blocks"][0]["span_secs"] == 3600.0
+    assert rec["firm_floor_blocks"][0]["chronic"] is True
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("#949 demoted Category I" in line for line in lines)
 
 
 @pytest.mark.parametrize(
-    "gates, chronic_reason, dominant_gate",
+    "gates, chronic_reason",
     [
         (
             {"firm_floor_snapshot_breaker": 1, "firm_floor_stale_snapshot": 3},
-            "firm_floor_stale_snapshot",
             "firm_floor_stale_snapshot",
         ),
         (
             {"daily_loss_limit": 1, "firm_floor_stale_snapshot": 2},
             "firm_floor_stale_snapshot",
-            "firm_floor_stale_snapshot",
         ),
     ],
 )
-def test_974_mixed_explainable_gates_preserve_chronic_metadata(
-    gates, chronic_reason, dominant_gate
+def test_2022_mixed_permissible_and_forensic_gates_preserve_chronic_metadata(
+    gates, chronic_reason
 ):
     mod = load_post_market_audit_module()
     rec = _record(
@@ -1495,25 +1665,22 @@ def test_974_mixed_explainable_gates_preserve_chronic_metadata(
     )
     if gates.get("firm_floor_snapshot_breaker") == 1:
         rec["expected_but_not_emitted"] = 3
+    # Retired floor counts are forensic only. In the DLL+floor case, one
+    # permitted DLL hit leaves two of the three expected signals unexplained.
+    assert rec["expected_but_not_emitted"] == 3
+    assert rec["expected_gap_explainable"] is False
     lines, findings = mod.render_signal_parity([rec])
 
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    assert demoted[0]["subkind"] == "chronic_firm_floor_gate"
-    assert demoted[0]["top_gate"] == dominant_gate
-    assert demoted[0]["firm_floor_reason"] == chronic_reason
-    assert demoted[0]["firm_floor_span_secs"] == 3600.0
-    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
-    demotion = next(ln for ln in lines if "#949 demoted Category I" in ln)
-    assert "aggregate explainable gates covered" in demotion
-    assert "dominant gate" in demotion
-    assert "gate `firm_floor_snapshot_breaker` covered the expected gap" not in demotion
-    assert "gate `daily_loss_limit` covered the expected gap" not in demotion
-    warn = next(ln for ln in lines if "⚠ #969 chronic firm-floor" in ln)
-    assert f"reason=`{chronic_reason}`" in warn
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert rec["firm_floor_blocks"][0]["reason"] == chronic_reason
+    assert rec["firm_floor_blocks"][0]["span_secs"] == 3600.0
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("#949 demoted Category I" in line for line in lines)
 
 
-def test_969_mixed_unrelated_dominant_gate_keeps_demoted_subkind_with_chronic_metadata():
+def test_2022_mixed_unrelated_gate_keeps_category_i_with_chronic_metadata():
     mod = load_post_market_audit_module()
     rec = _record(
         969,
@@ -1528,28 +1695,17 @@ def test_969_mixed_unrelated_dominant_gate_keeps_demoted_subkind_with_chronic_me
 
     lines, findings = mod.render_signal_parity([rec])
 
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    f = demoted[0]
-    assert f["subkind"] == "demoted_to_risk_gate"
-    assert f["top_gate"] == "startup_no_daily_loss_limit"
-    assert f["firm_floor_chronic"] is True
-    assert f["firm_floor_reason"] == "firm_floor_stale_snapshot"
-    assert f["firm_floor_span_secs"] == 3600.0
-    assert f["firm_floor_count"] == 1
-    assert "Separate chronic firm-floor contributor" in f["detail"]
-    assert "not the dominant cause of the covered gap" in f["detail"]
-    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
-
-    warn = next(ln for ln in lines if "⚠ #969 chronic firm-floor" in ln)
-    assert "reason=`firm_floor_stale_snapshot`" in warn
-    assert "separate chronic contributor" in warn
-    assert "dominant gate was `startup_no_daily_loss_limit`" in warn
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "expected_but_not_emitted"
+    assert rec["firm_floor_blocks"][0]["reason"] == "firm_floor_stale_snapshot"
+    assert rec["firm_floor_blocks"][0]["span_secs"] == 3600.0
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("#949 demoted Category I" in line for line in lines)
 
 
-def test_969_transient_render_keeps_pre_969_shape():
-    """#969 — sub-threshold span demotes via the pre-#969 subkind, with
-    no chronic warning, no chronic metadata, and no hard Cat I."""
+def test_2022_transient_firm_floor_render_stays_category_i():
+    """A sub-threshold span remains Category I without chronic metadata."""
     mod = load_post_market_audit_module()
     rec = _record(
         364,
@@ -1562,18 +1718,11 @@ def test_969_transient_render_keeps_pre_969_shape():
         }],
     )
     lines, findings = mod.render_signal_parity([rec])
-    assert not any(
-        f.get("subkind") == "expected_but_not_emitted" for f in findings
-    )
-    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
-    assert len(demoted) == 1
-    f = demoted[0]
-    assert f["subkind"] == "demoted_to_risk_gate"
-    assert "firm_floor_chronic" not in f
-    assert "firm_floor_span_secs" not in f
-    assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
-    # Base #949 demotion line still present (this is still a count-covered demotion).
-    assert any("#949 demoted Category I" in ln for ln in lines)
+    assert any(f.get("subkind") == "expected_but_not_emitted" for f in findings)
+    assert rec["firm_floor_blocks"][0]["span_secs"] == 1200.0
+    assert rec["firm_floor_blocks"][0]["chronic"] is False
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any("#949 demoted Category I" in line for line in lines)
 
 
 def test_969_daily_summary_chronic_names_block_and_transient_is_clean():
@@ -1714,7 +1863,7 @@ def test_969_emitted_gap_mixed_protective_and_loud_config_attribution():
     assert "Top gate: firm_floor_config_error." in hard[0]["detail"]
     assert "Loud firm-floor config failure `firm_floor_config_error`" in hard[0]["detail"]
     assert "record top_gate remains `firm_floor_stale_snapshot`" in hard[0]["detail"]
-    assert "prevented protective-count explainable demotion" in hard[0]["detail"]
+    assert "firm-floor markers are not permitted entry stops" in hard[0]["detail"]
 
 
 @pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
@@ -1784,7 +1933,7 @@ def test_969_config_loud_mixed_with_protective_counts_stays_category_i(config_ga
     }
     assert f"Loud firm-floor config failure `{config_gate}`" in hard[0]["detail"]
     assert "record top_gate remains `firm_floor_stale_snapshot`" in hard[0]["detail"]
-    assert "intentionally prevented protective-count D_RISK_GATE demotion" in hard[0]["detail"]
+    assert "firm-floor markers are not permitted entry stops" in hard[0]["detail"]
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
 
@@ -1817,11 +1966,8 @@ def test_969_render_legacy_mixed_config_record_stays_category_i(config_gate):
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
 
 
-def test_969_route_demoted_risk_gate_dedupes_and_enriches():
-    """#969 — chronic and transient demoted findings share kind=
-    I_DEMOTED_RISK_GATE so route_demoted_risk_gate dedupes them into one
-    D_RISK_GATE row (no double-count, no split cohort), and enriches
-    the existing row with the firm-floor gate reason."""
+def test_route_legacy_demoted_risk_gate_dedupes_and_enriches():
+    """The generic legacy demotion router still deduplicates its input."""
     from collections import defaultdict
     mod = load_post_market_audit_module()
     categories = defaultdict(list)
@@ -1850,7 +1996,7 @@ def test_969_route_demoted_risk_gate_dedupes_and_enriches():
     assert "no trades" in rows[0]["explanation"]
 
 
-def test_969_route_demoted_risk_gate_preserves_chronic_contributor_context():
+def test_route_legacy_demoted_risk_gate_preserves_chronic_contributor_context():
     from collections import defaultdict
     mod = load_post_market_audit_module()
     categories = defaultdict(list)
@@ -1875,10 +2021,8 @@ def test_969_route_demoted_risk_gate_preserves_chronic_contributor_context():
     assert "#581" not in explanation
 
 
-def test_969_jsonl_preserves_chronic_metadata(tmp_path, monkeypatch):
-    """#969 — write_signal_parity_jsonl preserves chronic subkind +
-    metadata on the demoted_to_risk_gate payload. Redirects the sidecar
-    dir to a per-test tmp location so the test is hermetic."""
+def test_jsonl_preserves_legacy_demoted_chronic_metadata(tmp_path, monkeypatch):
+    """The sidecar preserves legacy demotion metadata without invoking it."""
     mod = load_post_market_audit_module()
     expected_jsonl = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
     records = [{
@@ -1985,21 +2129,14 @@ def test_974_fixture_parse_compute_render_summary_jsonl(tmp_path, monkeypatch):
     )
     payload = json.loads(Path(out).read_text().splitlines()[-1])
 
-    assert true_category_i == []
-    assert not any(f.get("kind") == "I_SUPPRESSION_DIVERGENCE" for f in findings)
-    assert len(demoted) == 1
-    assert demoted[0]["subkind"] == "chronic_firm_floor_gate"
-    assert demoted[0]["top_gate"] == "firm_floor_stale_snapshot"
-    assert demoted[0]["firm_floor_reason"] == "firm_floor_stale_snapshot"
-    assert any("aggregate explainable gates covered" in ln for ln in lines)
+    assert len(true_category_i) == 1
+    assert true_category_i[0]["subkind"] == "expected_but_not_emitted"
+    assert demoted == []
+    assert not any("aggregate explainable gates covered" in line for line in lines)
     assert "firm-floor chronic" in summary
-    assert payload["category_i_findings"] == []
-    assert not any(
-        f.get("kind") == "I_SUPPRESSION_DIVERGENCE"
-        for f in payload["demoted_to_risk_gate"]
-    )
+    assert payload["category_i_findings"] == true_category_i
     assert payload["signal_parity"][0]["firm_floor_blocks"] == records[0]["firm_floor_blocks"]
-    assert payload["demoted_to_risk_gate"] == demoted
+    assert payload["demoted_to_risk_gate"] == []
 
 
 @pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
@@ -2075,7 +2212,7 @@ def test_969_fixture_loud_config_parse_compute_render_jsonl_telegram(
     }
     assert f"Loud firm-floor config failure `{config_gate}`" in hard["detail"]
     assert "record top_gate remains `firm_floor_stale_snapshot`" in hard["detail"]
-    assert "intentionally prevented protective-count D_RISK_GATE demotion" in hard["detail"]
+    assert "firm-floor markers are not permitted entry stops" in hard["detail"]
     assert demoted == []
     assert any("CATEGORY I" in ln for ln in lines)
     assert not any("chronic firm-floor" in ln for ln in lines)
@@ -2092,24 +2229,22 @@ def test_969_fixture_loud_config_parse_compute_render_jsonl_telegram(
 
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
-    requests = []
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
 
-    def _capture_transport(req, timeout=None):
-        requests.append(req)
-        return _StubResponse(status=200, body=b"{}")
-
-    _patch_notifier_transport(monkeypatch, mod, _capture_transport)
-    assert mod.send_hard_telegram_alert(
-        true_category_i, target, transport=_capture_transport
-    ) is True
-    assert len(requests) == 1
-    body = urllib.parse.parse_qs(requests[0].data.decode("utf-8"))
-    assert body["chat_id"] == ["123"]
-    text = body["text"][0]
+    assert mod.send_hard_telegram_alert(true_category_i, target) is True
+    assert len(calls) == 1
+    alert_type, subject_id, severity, text, kwargs = calls[0]
+    assert alert_type == "post_market_audit_signal_parity_hard"
+    assert subject_id == target.isoformat()
+    assert severity == "CRITICAL"
+    assert kwargs == {
+        "source": "scripts/post_market_audit.py", "parse_mode": None, "timeout": 15,
+    }
     assert f"Strategy {sid}: live engine missed 3 signal(s)" in text
     assert f"Loud firm-floor config failure `{config_gate}`" in text
     assert "record top_gate remains `firm_floor_stale_snapshot`" in text
-    assert "intentionally prevented protective-count D_RISK_GATE demotion" in text
+    assert "firm-floor markers are not permitted entry stops" in text
 
 
 def _compute_1308_record(mod, emitted, executed, rejections=1, gates=None):
@@ -2219,6 +2354,8 @@ def test_1308_persisted_rejection_only_demotes_emitted_gap_not_expected_gap():
         )[0]
     assert record["emitted_but_not_executed"] == 1
     assert record["expected_but_not_emitted"] == 2
+    # The actual rejection remains emitted-gap attribution only; it cannot
+    # explain the separate expected gap or demote either Category-I finding.
     assert record["emitted_gap_broker_rejected"] is True
     assert record["expected_gap_explainable"] is False
 
@@ -2370,11 +2507,15 @@ def test_1308_compute_fully_covered_rejection_preserves_gate_fields():
     assert r["emitted_gap_explainable"] is False
 
 
-def test_1308_render_fully_covered_rejection_demotes_with_attribution():
+def test_1308_render_fully_covered_rejection_stays_loud_with_attribution():
     mod = load_post_market_audit_module()
     lines, findings = mod.render_signal_parity([_compute_1308_record(mod, 5, 4)])
-    assert not any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
-    assert any("#1308 broker-rejection attribution" in line and "id=407" in line and "Failed to quote instrument MNQ SEP26" in line for line in lines)
+    hard = [f for f in findings if f["kind"] == "I_SUPPRESSION_DIVERGENCE"]
+    assert len(hard) == 1
+    assert hard[0]["subkind"] == "emitted_but_not_executed"
+    assert "Broker rejected 1 order(s): Failed to quote instrument MNQ SEP26." in hard[0]["detail"]
+    assert "#1308 broker-rejection attribution" in "\n".join(lines)
+    assert any("id=407" in line and "Failed to quote instrument MNQ SEP26" in line for line in lines)
 
 
 def test_1308_partial_rejection_cover_remains_category_i():
@@ -2392,7 +2533,9 @@ def test_1308_loud_config_gate_prevents_rejection_demotion():
     config_gate = next(iter(mod.FIRM_FLOOR_LOUD_CONFIG_GATES))
     r = _compute_1308_record(mod, 5, 4, gates={config_gate: 1})
     _lines, findings = mod.render_signal_parity([r])
-    assert r["emitted_gap_broker_rejected"] is False
+    # A real broker rejection remains attributed even when a separate loud
+    # policy failure exists; neither path is permitted to demote the finding.
+    assert r["emitted_gap_broker_rejected"] is True
     assert any(f["kind"] == "I_SUPPRESSION_DIVERGENCE" for f in findings)
 
 
@@ -2654,6 +2797,92 @@ def test_1503_jsonl_sidecar_carries_the_attribution(tmp_path, monkeypatch):
 
 
 # ────────────────────────────────────────────────────────────────────────
+# #2022: historical discretionary vetoes remain Category I forensic detail.
+# They cannot be spent as a current stop or broker-rejection explanation.
+# ────────────────────────────────────────────────────────────────────────
+
+
+def test_2022_same_day_historical_veto_reaches_emitted_and_expected_jsonl_telegram(
+    tmp_path, monkeypatch
+):
+    mod = load_post_market_audit_module()
+    sid = 20221
+    vetoes = {
+        "firm_floor_snapshot_breaker": 15,
+        "max_drawdown_circuit_breaker": 1,
+    }
+    log_info = {
+        "signal_emit_by_strategy": {sid: 2},
+        "suppression_gates_by_strategy": {sid: {}},
+        "deprecated_policy_blocks_by_strategy": {sid: vetoes},
+        "order_rejected_by_strategy": {sid: 1},
+        "order_rejected_reasons_by_strategy": {sid: ["broker receipt"]},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "NG.v.0")], _pos_map_with(sid, 1), log_info,
+            set(), date(2026, 10, 1), True, {sid: 5},
+        )[0]
+
+    assert record["emitted_but_not_executed"] == 1
+    assert record["expected_but_not_emitted"] == 3
+    assert record["historical_policy_vetoes"] == vetoes
+    lines, findings = mod.render_signal_parity([record])
+    hard = {finding["subkind"]: finding for finding in findings}
+    assert set(hard) == {"emitted_but_not_executed", "expected_but_not_emitted"}
+    for finding in hard.values():
+        assert finding["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        assert "firm_floor_snapshot_breaker=15" in finding["detail"]
+        assert "max_drawdown_circuit_breaker=1" in finding["detail"]
+        assert "historical Ralph policy-veto" in finding["detail"]
+        assert "not proof of broker rejection" in finding["detail"]
+    assert "Broker rejected 1 order(s): broker receipt." in hard["emitted_but_not_executed"]["detail"]
+    assert any("CATEGORY I" in line for line in lines)
+
+    path = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    mod.write_signal_parity_jsonl([record], list(hard.values()), date(2026, 10, 1))
+    payload = json.loads(path.read_text().strip())
+    assert payload["signal_parity"][0]["historical_policy_vetoes"] == vetoes
+    assert payload["category_i_findings"] == list(hard.values())
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    calls = []
+    monkeypatch.setattr(mod, "notify", _capture_notify(calls))
+    assert mod.send_hard_telegram_alert(list(hard.values()), date(2026, 10, 1)) is True
+    assert "historical Ralph policy-veto" in calls[0][3]
+    assert "not proof of broker rejection" in calls[0][3]
+
+
+def test_2022_prior_day_historical_maxdd_id_does_not_create_current_parity_detail():
+    mod = load_post_market_audit_module()
+    sid = 20222
+    # A retained historical ID alone represents a prior persisted row. Only the
+    # same-day deprecated-policy counter is eligible for current audit detail.
+    log_info = {
+        "signal_emit_by_strategy": {sid: 0},
+        "suppression_gates_by_strategy": {sid: {}},
+        "historical_max_drawdown_strategy_ids": {sid},
+        "deprecated_policy_blocks_by_strategy": {},
+    }
+    with mock.patch.object(mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")):
+        record = mod.compute_signal_parity(
+            [_strategy_tuple(sid, "NG.v.0")], {}, log_info, set(),
+            date(2026, 10, 2), True, {sid: 2},
+        )[0]
+    _lines, findings = mod.render_signal_parity([record])
+    assert record["historical_policy_vetoes"] == {}
+    assert len(findings) == 1
+    assert "HISTORICAL RALPH POLICY VETO" not in findings[0]["detail"]
+
+
+def test_2022_historical_maxdd_operator_label_is_not_live_disable_claim():
+    mod = load_post_market_audit_module()
+    line = mod._format_historical_maxdd_policy_marker_strategies({9, 3})
+    assert line.startswith("Historical maxDD policy-marker strategies: [3, 9]")
+    assert "diagnostic-only" in line
+    assert "not a live disable" in line
+    assert "Emergency-disabled" not in line
 # Issue #2013 — bounded halt attribution.  These tests use only the supplied
 # fixture and a fake SELECT result: no database transport is opened.
 # ────────────────────────────────────────────────────────────────────────

@@ -1022,7 +1022,7 @@ def generate_signals_for_strategy(
 
 
 def load_live_data(db, target_date):
-    """Load enabled strategies, live positions, and orders for the target date.
+    """Load enabled seats plus seats with same-day stop or trading evidence.
 
     All time filters use America/Denver (MT) civil-day windows via
     `AT TIME ZONE 'America/Denver'`. Dora postgres runs in UTC, so a naive
@@ -1062,8 +1062,49 @@ def load_live_data(db, target_date):
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
         WHERE ls.is_enabled = true
+           OR EXISTS (
+               SELECT 1 FROM live_strategy_operator_events oe
+               WHERE oe.live_strategy_id = ls.id AND oe.action = 'disable'
+                 AND oe.created_at >= :start AND oe.created_at < :end_dt
+           )
+           OR EXISTS (
+               SELECT 1 FROM eval_auto_transitions eat
+               WHERE eat.source = 'executor_protective_take'
+                 AND (eat.sim_account_id = ls.sim_account_id
+                      OR (eat.sim_account_id IS NULL AND eat.trigger_strategy_id = ls.id))
+                 AND eat.triggered_at < :end_dt
+                 AND ls.created_at AT TIME ZONE 'UTC' < :end_dt
+                 AND ls.created_at AT TIME ZONE 'UTC' <= COALESCE(
+                     CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                          THEN eat.passed_at
+                          WHEN eat.state IN ('released_below_target', 'flatten_failed')
+                          THEN eat.completed_at ELSE NULL END,
+                     :end_dt)
+                 AND (eat.state NOT IN ('passed', 'released_below_target',
+                                        'reconciled_below_target', 'flatten_failed')
+                      OR COALESCE(
+                          CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                               THEN eat.passed_at
+                               ELSE eat.completed_at END, :end_dt) >= :start)
+           )
+           OR EXISTS (
+               SELECT 1 FROM live_positions lp
+               WHERE lp.live_strategy_id = ls.id
+                 AND lp.opened_at >= :start AND lp.opened_at < :end_dt
+           )
+           OR EXISTS (
+               SELECT 1 FROM eval_auto_transitions graduation
+               WHERE ls.id = ANY(graduation.disabled_strategy_ids)
+                 AND graduation.passed_at >= :start
+                 AND graduation.passed_at < :end_dt
+           )
+           OR EXISTS (
+               SELECT 1 FROM live_orders lo
+               WHERE lo.live_strategy_id = ls.id
+                 AND lo.created_at >= :start AND lo.created_at < :end_dt
+           )
         ORDER BY ls.id
-    """)).fetchall()
+    """), {"start": start_dt, "end_dt": end_dt}).fetchall()
     # Carve role into a side-table; keep `strats` shape backward-compatible
     # so the existing loop indices [0]=id, [1]=strategy_type_id, etc. still
     # work without touching every call site.
@@ -1131,6 +1172,201 @@ def load_live_data(db, target_date):
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
     return strats, positions, orders, bench_strategy_ids
+
+
+def hydrate_operator_disable_evidence(db, target_date, log_info):
+    """Read committed operator actions and bound each disable by reactivation.
+
+    The executor journal does not emit the synthetic operator-disable marker
+    historically parsed here. The append-only operator ledger is the durable
+    source, and a missing/failed read must remain a loud audit gap.
+    """
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    rows = db.execute(text("""
+        WITH opening_action AS (
+            SELECT DISTINCT ON (live_strategy_id)
+                   live_strategy_id, action, created_at, id
+            FROM live_strategy_operator_events
+            WHERE created_at < :start
+              AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
+            ORDER BY live_strategy_id, created_at DESC, id DESC
+        )
+        SELECT live_strategy_id, action, created_at
+        FROM (
+            SELECT live_strategy_id, action, created_at, id FROM opening_action
+            UNION ALL
+            SELECT live_strategy_id, action, created_at, id
+            FROM live_strategy_operator_events
+            WHERE created_at >= :start AND created_at < :end_dt
+              AND action IN ('disable', 'activate_normal', 'activate_override', 'activate_direct')
+        ) actions
+        ORDER BY live_strategy_id, created_at, id
+    """), {"start": start, "end_dt": end}).fetchall()
+    windows = defaultdict(list)
+    open_starts = {}
+    day_start = _ts_naive(start)
+    for sid_raw, action, created_at in rows:
+        sid = int(sid_raw)
+        when = _ts_naive(created_at)
+        if when < day_start:
+            if action == "disable":
+                # A prior-day stop is active from this session's first instant.
+                # None is the explicit session-start sentinel in the window model.
+                open_starts[sid] = None
+            continue
+        if action == "disable":
+            open_starts.setdefault(sid, when)
+        elif sid in open_starts:
+            windows[sid].append((open_starts.pop(sid), when))
+    for sid, when in open_starts.items():
+        windows[sid].append((when, None))
+    log_info["operator_disable_windows_by_strategy"] = dict(windows)
+    log_info.setdefault("operator_disabled_strategy_ids", set()).update(windows)
+    for sid, spans in windows.items():
+        first = spans[0][0]
+        if first is None:
+            continue  # opening state is a session-start window, not a new cutoff
+        by_reason = log_info.setdefault(
+            "risk_gate_cutoff_ts_by_strategy_reason", defaultdict(dict)
+        ).setdefault(sid, {})
+        old = by_reason.get("operator_disable")
+        if old is None or first < _ts_naive(old):
+            by_reason["operator_disable"] = first
+
+
+def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
+    """Use committed settlement state to bound eval stops if journal lines are lost."""
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    rows = db.execute(text("""
+        SELECT ls.id, ls.created_at AT TIME ZONE 'UTC' AS assignment_created_at,
+               eat.triggered_at, eat.state, eat.completed_at, eat.passed_at
+        FROM eval_auto_transitions eat
+        JOIN live_strategies ls
+          ON ls.sim_account_id = eat.sim_account_id
+          OR (eat.sim_account_id IS NULL AND ls.id = eat.trigger_strategy_id)
+        WHERE eat.source = 'executor_protective_take'
+          AND eat.trigger_strategy_id IS NOT NULL
+          AND eat.triggered_at < :end_dt
+          AND ls.created_at AT TIME ZONE 'UTC' < :end_dt
+          AND (eat.state NOT IN ('released_below_target',
+                                 'reconciled_below_target', 'flatten_failed', 'passed')
+               OR CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                       THEN eat.passed_at
+                       ELSE eat.completed_at END IS NULL
+               OR CASE WHEN eat.state IN ('passed', 'reconciled_below_target')
+                       THEN eat.passed_at
+                       ELSE eat.completed_at END > :start)
+        ORDER BY ls.id, eat.triggered_at, eat.id
+    """), {"start": start, "end_dt": end}).fetchall()
+    durable = defaultdict(list)
+    day_start, day_end = _ts_naive(start), _ts_naive(end)
+    for sid_raw, assignment_created_at, triggered_at, state, completed_at, passed_at in rows:
+        sid = int(sid_raw)
+        opened = max(_ts_naive(triggered_at), _ts_naive(assignment_created_at))
+        if state in ("passed", "reconciled_below_target"):
+            if passed_at is None:
+                raise ValueError(f"eval transition for strategy {sid} lacks pass time")
+            closed = _ts_naive(passed_at)
+        elif state in ("released_below_target", "flatten_failed"):
+            if completed_at is None:
+                raise ValueError(f"eval transition for strategy {sid} lacks release time")
+            closed = _ts_naive(completed_at)
+        else:
+            closed = None
+        if closed is not None:
+            if closed <= day_start:
+                continue
+            if closed < opened:
+                continue  # assignment did not exist while this hold was active
+        durable[sid].append((
+            None if opened < day_start else opened,
+            closed if closed is not None and closed < day_end else None,
+        ))
+    windows = log_info.setdefault("lifecycle_stop_windows_by_strategy", {})
+    for sid, spans in durable.items():
+        # The transition state is the committed authority for this seat;
+        # replace journal windows rather than unioning a stale open marker.
+        windows[sid] = spans
+        log_info.setdefault("lifecycle_stop_strategy_ids", set()).add(sid)
+
+
+def hydrate_graduation_disable_evidence(db, target_date, log_info):
+    """Bound each monitor-disabled seat, without stopping later seats on its master."""
+    start = MT.localize(datetime.combine(target_date, dtime.min)).astimezone(pytz.utc)
+    end = MT.localize(
+        datetime.combine(target_date + timedelta(days=1), dtime.min)
+    ).astimezone(pytz.utc)
+    rows = db.execute(text("""
+        SELECT disabled.live_strategy_id, eat.passed_at, eat.state,
+               eat.completed_at,
+               (SELECT min(oe.created_at)
+                FROM live_strategy_operator_events oe
+                WHERE oe.live_strategy_id = disabled.live_strategy_id
+                  AND oe.action IN ('activate_normal', 'activate_override', 'activate_direct')
+                  AND oe.created_at > eat.passed_at) AS reactivated_at
+        FROM eval_auto_transitions eat
+        CROSS JOIN LATERAL unnest(eat.disabled_strategy_ids)
+            AS disabled(live_strategy_id)
+        WHERE eat.passed_at < :end_dt
+          AND (eat.state <> 'reconciled_below_target'
+               OR eat.completed_at IS NULL OR eat.completed_at > :start)
+        ORDER BY disabled.live_strategy_id, eat.passed_at, eat.id
+    """), {"start": start, "end_dt": end}).fetchall()
+    spans = defaultdict(list)
+    day_start, day_end = _ts_naive(start), _ts_naive(end)
+    for sid_raw, passed_at, state, completed_at, reactivated_at in rows:
+        sid = int(sid_raw)
+        opened = _ts_naive(passed_at)
+        closes = []
+        if state == "reconciled_below_target":
+            if completed_at is None:
+                raise ValueError(f"reconciled graduation for strategy {sid} lacks completion time")
+            closes.append(_ts_naive(completed_at))
+        if reactivated_at is not None:
+            closes.append(_ts_naive(reactivated_at))
+        closed = min(closes) if closes else None
+        if closed is not None and closed < opened:
+            raise ValueError(f"graduation for strategy {sid} closes before pass")
+        if closed is not None and closed <= day_start:
+            continue
+        spans[sid].append((
+            None if opened < day_start else opened,
+            closed if closed is not None and closed < day_end else None,
+        ))
+    log_info["graduation_disable_windows_by_strategy"] = dict(spans)
+    log_info.setdefault("lifecycle_stop_strategy_ids", set()).update(spans)
+
+
+def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
+    """Read independent ledgers in independent PostgreSQL transactions."""
+    for hydrator, name in (
+        (hydrate_operator_disable_evidence, "operator_disable"),
+        (hydrate_eval_lifecycle_evidence, "eval_lifecycle"),
+        (hydrate_graduation_disable_evidence, "graduation_disable"),
+    ):
+        db = session_factory()
+        try:
+            hydrator(db, target_date, log_info)
+        except Exception as exc:
+            if name == "operator_disable":
+                log_info["operator_disable_windows_by_strategy"] = {}
+            elif name == "eval_lifecycle":
+                log_info["lifecycle_stop_windows_by_strategy"] = {}
+            elif name == "graduation_disable":
+                log_info["graduation_disable_windows_by_strategy"] = {}
+            print(
+                f"{name}_evidence_unavailable: {exc} — "
+                "leaving missing submissions Category I fail-loud",
+                file=sys.stderr,
+            )
+        finally:
+            db.close()
 
 
 def load_candidate_decision_evidence(
@@ -1883,8 +2119,8 @@ def _strategy_had_risk_gate(strategy, log_info) -> bool:
         return False
     return (
         sid in log_info.get("daily_loss_limit_strategy_ids", set())
-        or sid in log_info.get("emergency_disabled_strategy_ids", set())
-        or sid in log_info.get("risk_gate_softblock_span_by_strategy", {})
+        or sid in log_info.get("operator_disabled_strategy_ids", set())
+        or sid in log_info.get("lifecycle_stop_strategy_ids", set())
     )
 
 
@@ -1904,6 +2140,66 @@ def _strategy_type_of(strategy):
     return getattr(strategy, "strategy_type_id", None)
 
 
+def _risk_gate_cutoff_for_reason(log_info, strategy_id, reason):
+    """Return a selected stop reason's cutoff without borrowing another's.
+
+    ``risk_gate_cutoff_ts_by_strategy`` remains the legacy earliest-cutoff
+    forensic summary. Parsed logs additionally carry per-strategy, per-reason
+    timestamps. Only use the legacy summary when reason-specific data is absent
+    entirely, preserving compatibility for historical callers while preventing
+    a recoverable DLL timestamp from backdating a lifecycle/operator stop.
+    """
+    by_strategy_reason = log_info.get("risk_gate_cutoff_ts_by_strategy_reason")
+    if by_strategy_reason is not None:
+        return (by_strategy_reason.get(strategy_id) or {}).get(reason)
+    return (log_info.get("risk_gate_cutoff_ts_by_strategy") or {}).get(strategy_id)
+
+
+def _permissible_gate_windows(log_info, strategy_id):
+    """Return every positively evidenced stop window for one strategy.
+
+    Independent stops are a union. A later operator action must not hide an
+    earlier graduation, and a reactivation ends only its own disable window.
+    """
+    windows = []
+    # The durable operator ledger is required to establish the end of a disable.
+    # A lone journal marker cannot prove the strategy stayed disabled afterward.
+    windows.extend(
+        ("operator_disable", start, end)
+        for start, end in (
+            log_info.get("operator_disable_windows_by_strategy") or {}
+        ).get(strategy_id, [])
+    )
+    lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
+    if lifecycle_windows is not None:
+        windows.extend(
+            ("graduation_or_payout_lifecycle_stop", start, end)
+            for start, end in lifecycle_windows.get(strategy_id, [])
+        )
+    elif strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()):
+        windows.append((
+            "graduation_or_payout_lifecycle_stop",
+            _risk_gate_cutoff_for_reason(log_info, strategy_id, "lifecycle_stop"),
+            None,
+        ))
+    windows.extend(
+        ("graduation_or_payout_lifecycle_stop", start, end)
+        for start, end in (
+            log_info.get("graduation_disable_windows_by_strategy") or {}
+        ).get(strategy_id, [])
+    )
+    # DLL can recover intraday. Do not carry an earlier one-shot marker past
+    # another stop, but retain a new DLL hit after every other stop was released.
+    if strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
+        cutoff = _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit")
+        if cutoff is not None and all(
+            end is not None and _ts_naive(cutoff) >= _ts_naive(end)
+            for _, _, end in windows
+        ):
+            windows.append(("daily_loss_limit", cutoff, None))
+    return windows
+
+
 def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=None,
                                   timing_tolerance_secs=0):
     """#761 Workstream A (A2 — replay live's logged gate events). Drop BT counterfactual
@@ -1919,48 +2215,24 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
         BEFORE the cutoff is untouched. So a real divergence can never be masked.
       * Cutoff is live's ACTUAL gate-fire timestamp; entries at/before it are kept.
 
-    Gate sources, in priority order:
-      1. emergency_disable (max_drawdown breaker) — live stopped at the disable time.
-         No parseable timestamp => the seat was disabled (treat session-wide, drop all).
-      2. daily_loss_limit — live took no NEW entries after the limit hit.
-      3. soft-block span (#581 unloaded-balance maxDD) — live blocked entries across it.
+    Permissible sources under the activation contract:
+      1. explicit operator disable — session-wide only when positively logged.
+      2. configured daily_loss_limit — live took no NEW entries after the limit hit.
+      3. configured evaluation graduation/payout lifecycle stop — bounded by
+         any logged below-target settlement release.
+
+    Historical max-drawdown, unloaded-balance, and firm-floor markers remain
+    parsed for forensics but are deliberately excluded: they were discretionary
+    policy vetoes and cannot explain a missing submission.
 
     Returns (filtered_entries, note); note is None when nothing was suppressed.
     """
     if not entries or not log_info:
         return entries, None
 
-    cutoff_map = log_info.get("risk_gate_cutoff_ts_by_strategy", {})
-    # The gate window is (cutoff_start, cutoff_end]. cutoff_start=None => session-wide;
-    # cutoff_end=None => OPEN-ended (live stays stopped for the rest of the session).
-    cutoff_start = None
-    cutoff_end = None
-    reason = None
-
-    if strategy_id in log_info.get("emergency_disabled_strategy_ids", set()):
-        # emergency_disable (max_drawdown breaker) is terminal for the session: open-ended.
-        cutoff_start = cutoff_map.get(strategy_id)   # None -> session-wide (handled below)
-        reason = "emergency_disable (max_drawdown)"
-    elif strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
-        # daily_loss_limit stops NEW entries from the hit onward: open-ended. (If live later
-        # recovers and re-enters, the proximity guard below keeps those entries.)
-        ts = cutoff_map.get(strategy_id)
-        if ts is not None:
-            cutoff_start, reason = ts, "daily_loss_limit"
-        # daily_loss_limit with no parseable timestamp: cannot bound a mid-session cutoff,
-        # so DO NOT suppress (anti-masking — never guess the cutoff). Falls through.
-
-    if reason is None:
-        span = log_info.get("risk_gate_softblock_span_by_strategy", {}).get(strategy_id)
-        if span:
-            # #581 soft-block is a BOUNDED window [first_ts, last_ts] — live resumed trading
-            # AFTER it ended, so suppression MUST stop at span[1]. Treating it as open-ended
-            # would wrongly suppress a missed POST-span BT signal (masking it as A_MATCH).
-            cutoff_start, cutoff_end = span[0], span[1]
-            reason = "max_drawdown_real_balance_unloaded soft-block"
-
-    if reason is None:
-        return entries, None  # no positive gate evidence -> never suppress
+    windows = _permissible_gate_windows(log_info, strategy_id)
+    if not windows:
+        return entries, None  # no permissible positive gate evidence -> never suppress
 
     # Proximity guard (anti-masking + accuracy): suppress a post-gate BT entry ONLY if live
     # did NOT take a trade near it. If a live trade sits within timing tolerance, the gate did
@@ -1978,27 +2250,36 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     def _live_near(entry_ts) -> bool:
         return any(abs((entry_ts - lts).total_seconds()) <= timing_tolerance_secs for lts in live_ts)
 
-    def _in_gate_window(et) -> bool:
-        # cutoff_start None => session-wide (every entry in window). Otherwise the gate was
-        # active in (cutoff_start, cutoff_end]; cutoff_end None => open-ended to session end.
-        if cutoff_start is None:
-            return True
-        if et <= cutoff_start:
-            return False
-        return cutoff_end is None or et <= cutoff_end
+    def _matching_window(et):
+        for reason, cutoff_start, cutoff_end in windows:
+            if (cutoff_start is None or et > _ts_naive(cutoff_start)) and (
+                cutoff_end is None or et <= _ts_naive(cutoff_end)
+            ):
+                return reason, cutoff_start, cutoff_end
+        return None
 
     kept, suppressed = [], 0
+    matched_windows = []
     for e in entries:
         et = _ts_naive(e["time"])
-        if _in_gate_window(et) and not _live_near(et):
+        window = _matching_window(et)
+        if window is not None and not _live_near(et):
             suppressed += 1            # live genuinely declined this in-gate-window signal
+            matched_windows.append(window)
         else:
             kept.append(e)
 
     if suppressed <= 0:
         return entries, None
+    reason, cutoff_start, cutoff_end = min(
+        matched_windows,
+        key=lambda window: _ts_naive(window[1]) if window[1] is not None else pd.Timestamp.min,
+    )
     if cutoff_start is None:
-        where = "session-wide"
+        where = (
+            f"from session start until {_ts_naive(cutoff_end):%H:%M:%S}Z"
+            if cutoff_end is not None else "session-wide"
+        )
     elif cutoff_end is not None:
         where = f"in {cutoff_start:%H:%M:%S}-{cutoff_end:%H:%M:%S}Z"
     else:
@@ -2006,6 +2287,124 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     return kept, (
         f"suppressed {suppressed} BT entr{'y' if suppressed == 1 else 'ies'} "
         f"({reason}, {where}; {len(kept)} kept)"
+    )
+
+
+def _permissible_stop_assessment(
+    strategy,
+    bt_entries,
+    live_trades,
+    log_info,
+    timing_tolerance_secs,
+) -> tuple[str | None, str | None]:
+    """Assess whether positive stop evidence explains every unmatched BT entry.
+
+    This is deliberately a classifier-only check. ``apply_risk_gate_to_bt_entries``
+    remains the counterfactual replay mechanism and, in particular, must not
+    suppress a DLL event without a timestamp. Here a timestampless DLL is still
+    important evidence, but it cannot establish that any missing submission
+    happened after the gate, so it stays Category I with an honest explanation.
+
+    Explicit operator and configured lifecycle stops require positive evidence.
+    Their start and end timestamps bound the state: every unmatched BT entry
+    must fall inside an evidenced window. This keeps missed entries before a
+    stop or after its release loud.
+    """
+    if not log_info:
+        return None, None
+    strategy_id = _strategy_id_of(strategy)
+    if strategy_id is None:
+        return None, None
+
+    windows = _permissible_gate_windows(log_info, strategy_id)
+    if not windows:
+        if strategy_id in (log_info.get("daily_loss_limit_strategy_ids") or set()):
+            return (
+                None,
+                "daily_loss_limit was positively logged, but its timestamp is unavailable; "
+                "cannot establish that missing submissions occurred after the gate",
+            )
+        return None, None
+    try:
+        _, _, unmatched_bt, _ = _map_bt_to_live(
+            bt_entries, live_trades, timing_tolerance_secs
+        )
+        unmatched_times = [_ts_naive(bt_entries[index]["time"]) for index in unmatched_bt]
+    except (KeyError, TypeError, ValueError):
+        return (
+            None,
+            "A permissible stop was positively logged, but its BT evidence is malformed; "
+            "cannot establish the missing-submission window",
+        )
+
+    def _covers(entry_time, window):
+        _, start, end = window
+        return (start is None or entry_time > _ts_naive(start)) and (
+            end is None or entry_time <= _ts_naive(end)
+        )
+
+    if unmatched_times and all(
+        any(_covers(entry_time, window) for window in windows)
+        for entry_time in unmatched_times
+    ):
+        reasons = {
+            "operator_disable": "explicit operator disable",
+            "graduation_or_payout_lifecycle_stop": "configured graduation/payout lifecycle stop",
+            "daily_loss_limit": "daily_loss_limit",
+        }
+        covering = [
+            window for window in windows
+            if any(_covers(entry_time, window) for entry_time in unmatched_times)
+        ]
+        if len(covering) == 1:
+            reason, cutoff, cutoff_end = covering[0]
+            label = reasons[reason]
+            if cutoff is None and cutoff_end is not None:
+                when = (
+                    f"was active from session start until {_ts_naive(cutoff_end):%H:%M:%S}Z "
+                    f"and explains all {len(unmatched_times)} unmatched BT submission(s)"
+                )
+            elif cutoff is None:
+                when = "positively logged as a session-wide entry stop"
+            elif cutoff_end is not None:
+                when = (
+                    f"was active from {_ts_naive(cutoff):%H:%M:%S}Z until "
+                    f"{_ts_naive(cutoff_end):%H:%M:%S}Z and explains all "
+                    f"{len(unmatched_times)} unmatched BT submission(s)"
+                )
+            else:
+                when = (
+                    f"at {_ts_naive(cutoff):%H:%M:%S}Z precedes all "
+                    f"{len(unmatched_times)} unmatched BT submission(s)"
+                )
+            return "D_RISK_GATE", f"{label} {when}"
+        return (
+            "D_RISK_GATE",
+            "independent permissible stop windows jointly explain all "
+            f"{len(unmatched_times)} unmatched BT submission(s): "
+            + ", ".join(sorted({reasons[window[0]] for window in covering})),
+        )
+
+    uncovered = sum(
+        not any(_covers(entry_time, window) for window in windows)
+        for entry_time in unmatched_times
+    )
+    first = min(
+        windows,
+        key=lambda window: _ts_naive(window[1]) if window[1] is not None else pd.Timestamp.min,
+    )
+    first_reason = {
+        "operator_disable": "explicit operator disable",
+        "graduation_or_payout_lifecycle_stop": "configured graduation/payout lifecycle stop",
+        "daily_loss_limit": "daily_loss_limit",
+    }[first[0]]
+    first_at = (
+        "session-wide" if first[1] is None else f"at {_ts_naive(first[1]):%H:%M:%S}Z"
+    )
+    return (
+        None,
+        f"{first_reason} was positively logged {first_at}, but "
+        f"{uncovered} unmatched BT submission(s) occurred outside every evidenced stop window",
     )
 
 
@@ -2514,11 +2913,128 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
         reason_str = "; ".join(reasons) if reasons else "executor-bug signature"
         return "F_BUG_EXTRA_TRADES", f"Live={live_count} > BT={bt_count} ({reason_str})"
 
-    # BT > Live, not grid-like
+    # BT > Live: only positively logged permissible stops can explain the
+    # missing submissions. A timestamped stop must precede EVERY unmatched BT
+    # entry; a DLL event without a timestamp stays loud because it cannot bound
+    # the missing-submission window. This branch remains after phantom/data
+    # quality classification, so those stronger evidence categories retain
+    # priority over a risk-gate explanation.
     if bt_count > live_count:
-        return "D_RISK_GATE", f"BT={bt_count} > Live={live_count} (risk gates suppressed {bt_count - live_count})"
+        stop_category, stop_detail = _permissible_stop_assessment(
+            strategy, bt_entries, live_trades, log_info, timing_tolerance_secs
+        )
+        if stop_category is not None:
+            return (
+                stop_category,
+                f"BT={bt_count} > Live={live_count} ({bt_count - live_count} missing submission(s); "
+                f"{stop_detail})",
+            )
+        detail = stop_detail or "no permissible DLL/lifecycle stop established"
+        return (
+            "I_SUPPRESSION_DIVERGENCE",
+            f"BT={bt_count} > Live={live_count} ({bt_count - live_count} missing submission(s); "
+            f"{detail})",
+        )
 
     return "UNKNOWN", f"BT={bt_count} Live={live_count} uncategorized"
+
+
+def _historical_policy_veto_counts(
+    deprecated_blocks: Mapping[str, int] | None,
+) -> dict[str, int]:
+    """Return positive same-audit-day retired-veto marker counts only.
+
+    ``parse_executor_logs`` is MT-day bounded and persisted maxDD hydration adds
+    a count only for an event inside that same window.  Keep this normalization
+    at the display boundary too: a carried ``historical_max_drawdown_*`` ID or
+    prior-day persisted row must never manufacture current-day parity detail.
+    """
+    return {
+        str(reason): int(count)
+        for reason, count in (deprecated_blocks or {}).items()
+        if int(count) > 0
+    }
+
+
+def _historical_policy_veto_forensic_note(
+    deprecated_blocks: Mapping[str, int] | None,
+) -> str:
+    """Render retired policy markers as forensic context, never outcome proof."""
+    counts = _historical_policy_veto_counts(deprecated_blocks)
+    if not counts:
+        return ""
+    reasons = ", ".join(
+        f"{reason}={count}" for reason, count in sorted(counts.items())
+    )
+    marker_count = sum(counts.values())
+    return (
+        " [HISTORICAL RALPH POLICY VETO] same-day historical Ralph policy-veto "
+        f"marker(s): {reasons} (markers={marker_count}, not trades or submissions). "
+        "This is not proof of broker rejection and cannot explain missing submissions."
+    )
+
+
+def _format_historical_maxdd_policy_marker_strategies(strategy_ids) -> str:
+    """Render compatibility-key maxDD IDs without claiming a live disable."""
+    ids = sorted(int(strategy_id) for strategy_id in strategy_ids)
+    return (
+        f"Historical maxDD policy-marker strategies: {ids} "
+        "(historical Ralph veto telemetry only; maxDD is diagnostic-only, "
+        "not a live disable)"
+    )
+
+
+def _apply_historical_policy_veto_context(
+    category: str,
+    explanation: str,
+    deprecated_blocks: Mapping[str, int] | None,
+    *,
+    live_count: int,
+    broker_rejection_count: int = 0,
+    permissible_stop_established: bool = False,
+) -> tuple[str, str]:
+    """Attach retired-veto telemetry without erasing stronger live evidence.
+
+    Historical discretionary markers are forensic receipts, not submissions or
+    trades. They can turn only a no-fill, otherwise quiet outcome into Category
+    I when no current permissible stop was established; concrete B/F/G,
+    broker-outcome, and positive DLL/operator/lifecycle-stop verdicts retain
+    their own classifications.
+    """
+    if not deprecated_blocks:
+        return category, explanation
+
+    counts = _historical_policy_veto_counts(deprecated_blocks)
+    if not counts:
+        return category, explanation
+    # Retain the established wording for existing log consumers, while the
+    # shared note explicitly states that this is historical Ralph telemetry,
+    # not broker-rejection evidence.
+    broker_note = (
+        f" Broker rejection evidence remains separate: {broker_rejection_count} order(s)."
+        if broker_rejection_count > 0 else ""
+    )
+    note = (
+        "[HISTORICAL POLICY VETO] historical discretionary policy-veto marker(s)."
+        + _historical_policy_veto_forensic_note(counts)
+        + broker_note
+    )
+    if note not in explanation:
+        explanation = f"{explanation} {note}".strip()
+
+    # A same-day retired veto is a Category-I forensic concern only when the
+    # strategy has no real fill and the base outcome is otherwise quietly clean
+    # or unexplained. A positively established DLL/operator/lifecycle gate is
+    # stronger current-day evidence and remains D_RISK_GATE; the retired marker
+    # is appended above for forensics only. Never overwrite B/F/G/broker-outcome
+    # verdicts, and never let a carried historical marker manufacture Category I.
+    if (
+        live_count == 0
+        and not permissible_stop_established
+        and category in {"A_MATCH", "UNKNOWN"}
+    ):
+        category = "I_SUPPRESSION_DIVERGENCE"
+    return category, explanation
 
 
 def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, live_trades, rejections, log_info):
@@ -2533,37 +3049,92 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
     # G: persistent data quality issues
     data_unavail_count = sum(1 for r in rejections if r and "Market data unavailable" in r)
     if data_unavail_count >= 2 and live_count == 0:
-        return "G_DATA_QUALITY", f"Market data unavailable ({data_unavail_count} rejections, 0 fills)"
+        return _apply_historical_policy_veto_context(
+            "G_DATA_QUALITY",
+            f"Market data unavailable ({data_unavail_count} rejections, 0 fills)",
+            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
+            live_count=live_count,
+            broker_rejection_count=len(rejections),
+        )
 
-    # D: emergency_disabled (max_drawdown) from log
-    if strategy_id in log_info.get("emergency_disabled_strategy_ids", set()):
-        return "D_RISK_GATE", "emergency_disabled — max_drawdown exceeded at session open"
+    # D: only explicit operator/lifecycle stops and configured DLL remain
+    # permissible under the activation contract. Historical maxDD markers are
+    # handled below as deprecated policy evidence, never as D_RISK_GATE.
+    operator_windows = log_info.get("operator_disable_windows_by_strategy") or {}
+    operator_still_disabled = any(
+        end is None for _, end in operator_windows.get(strategy_id, [])
+    )
+    if strategy_id in log_info.get("operator_disabled_strategy_ids", set()) and operator_still_disabled:
+        return _apply_historical_policy_veto_context(
+            "D_RISK_GATE", "explicit operator disable — entry stop is permitted",
+            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
+            live_count=live_count,
+            broker_rejection_count=len(rejections),
+        )
+    lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
+    graduation_windows = log_info.get("graduation_disable_windows_by_strategy")
+    lifecycle_still_active = (
+        lifecycle_windows is None
+        or any(end is None for _, end in lifecycle_windows.get(strategy_id, []))
+        or any(end is None for _, end in (graduation_windows or {}).get(strategy_id, []))
+    )
+    if strategy_id in log_info.get("lifecycle_stop_strategy_ids", set()) and lifecycle_still_active:
+        return _apply_historical_policy_veto_context(
+            "D_RISK_GATE", "configured graduation/payout lifecycle stop",
+            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
+            live_count=live_count,
+            broker_rejection_count=len(rejections),
+        )
 
     # D: daily_loss_limit from log
     if strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
-        if live_count == 0:
-            return "D_RISK_GATE", "daily_loss_limit hit (no new entries)"
-        return "D_RISK_GATE", f"daily_loss_limit hit mid-session after {live_count} trade(s)"
-
-    if live_count == 0:
-        return "D_RISK_GATE", "no trades — max_positions or session gate (no log evidence of bug)"
-
-    # #571 Ask #3a — a would-be LIVE_NO_BT with an entry_suspect fill is a
-    # stale-fill phantom → B_DATA_SOURCE. SCOPED to the LIVE_NO_BT path (below the
-    # G_DATA_QUALITY / D_RISK_GATE returns above) so an emergency-disabled or
-    # data-quality strategy isn't masked into acceptable-variance (PR #894 review).
-    n_suspect = sum(1 for t in live_trades if t.get("entry_suspect"))
-    if n_suspect:
-        return "B_DATA_SOURCE", (
-            f"{n_suspect} entry_suspect stale-fill round-trip(s) — frozen NT feed "
-            f"(#564/#571); phantom P&L, not LIVE_NO_BT"
+        return _apply_historical_policy_veto_context(
+            "D_RISK_GATE",
+            (
+                "daily_loss_limit hit (no new entries)"
+                if live_count == 0
+                else f"daily_loss_limit hit mid-session after {live_count} trade(s)"
+            ),
+            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
+            live_count=live_count,
+            broker_rejection_count=len(rejections),
         )
 
-    # Strategy had trades — summarize but note no BT comparison available
-    avg_dur = sum(t["duration_secs"] for t in live_trades) / live_count if live_count else 0
-    return "LIVE_NO_BT", (
-        f"{live_count} trade(s), pnl=${total_pnl:,.2f}, avg_dur={avg_dur:.0f}s "
-        f"(pass --run-backtests for A/B/C/D/E/F/G/H classification)"
+    if live_count == 0:
+        category, explanation = (
+            "UNKNOWN", "no trades and no permissible DLL/lifecycle stop evidence"
+        )
+    else:
+        # #571 Ask #3a — a would-be LIVE_NO_BT with an entry_suspect fill is a
+        # stale-fill phantom → B_DATA_SOURCE. SCOPED to the LIVE_NO_BT path (below the
+        # G_DATA_QUALITY / D_RISK_GATE returns above) so an emergency-disabled or
+        # data-quality strategy isn't masked into acceptable-variance (PR #894 review).
+        n_suspect = sum(1 for t in live_trades if t.get("entry_suspect"))
+        if n_suspect:
+            category, explanation = "B_DATA_SOURCE", (
+                f"{n_suspect} entry_suspect stale-fill round-trip(s) — frozen NT feed "
+                f"(#564/#571); phantom P&L, not LIVE_NO_BT"
+            )
+        else:
+            # Strategy had trades — summarize but note no BT comparison available.
+            avg_dur = sum(t["duration_secs"] for t in live_trades) / live_count
+            category, explanation = "LIVE_NO_BT", (
+                f"{live_count} trade(s), pnl=${total_pnl:,.2f}, avg_dur={avg_dur:.0f}s "
+                f"(pass --run-backtests for A/B/C/D/E/F/G/H classification)"
+            )
+
+    deprecated = (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(
+        strategy_id, {}
+    )
+    return _apply_historical_policy_veto_context(
+        category,
+        explanation,
+        deprecated,
+        live_count=live_count,
+        broker_rejection_count=max(
+            len(rejections),
+            int((log_info.get("order_rejected_by_strategy") or {}).get(strategy_id, 0)),
+        ),
     )
 
 
@@ -2597,6 +3168,24 @@ def _mt_business_day_utc_range(target_date) -> tuple[datetime, datetime]:
 # Anchored at column 0 with a 4-digit year so we never substring-match a stray
 # date elsewhere in the line body.
 _LOG_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})")
+
+
+def _has_historical_policy_marker(line: str, marker: str) -> bool:
+    """Match a retired blocking marker, never its diagnostic-only successor.
+
+    Current producers emit ``*_observed`` and ``*_telemetry_missing`` to report
+    missing telemetry without claiming an entry was blocked. Historical bare
+    markers remain forensic evidence of an actual discretionary veto. The
+    original max-drawdown breaker also emitted the exact ``*_real`` variant;
+    retain that durable spelling without accepting new diagnostic suffixes.
+    """
+    accepted_markers = (marker,)
+    if marker == "max_drawdown_hit_disabling":
+        accepted_markers += ("max_drawdown_hit_disabling_real",)
+    alternatives = "|".join(re.escape(value) for value in accepted_markers)
+    return re.search(
+        rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])", line
+    ) is not None
 
 
 def _record_softblock_span(patterns: dict, sid: int, line: str) -> None:
@@ -2646,13 +3235,40 @@ def _record_firm_floor_span(patterns: dict, sid: int, reason: str, line: str) ->
             span[1] = ts
 
 
-def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
-    """#761 A2 — record the EARLIEST timestamp at which a HARD risk gate
-    (daily_loss_limit hit / max_drawdown emergency-disable) fired for a strategy.
-    The BT counterfactual suppresses entries after this cutoff so it declines the
-    same trades live declined. Lines without a parseable timestamp are ignored (they
-    cannot bound the cutoff — the strategy still lands in the *_strategy_ids set, so a
-    timeless gate is handled as session-wide by apply_risk_gate_to_bt_entries)."""
+def _record_deprecated_policy_block(patterns: dict, sid: int, reason: str, line: str) -> None:
+    """Preserve an old discretionary veto as forensic telemetry, not a gate.
+
+    Counts describe parsed log markers only. They are never converted into a
+    submission/trade count and never feed counterfactual suppression.
+    """
+    patterns["deprecated_policy_blocks_by_strategy"][sid][reason] += 1
+    tm = _LOG_TIMESTAMP_RE.match(line)
+    if not tm:
+        return
+    try:
+        timestamp = datetime.strptime(
+            f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S"
+        )
+    except ValueError:
+        return
+    patterns["deprecated_policy_block_timestamps_by_strategy"][sid].append(timestamp)
+    # Keep journal-origin evidence distinct from persisted evidence. The
+    # hydration path uses this to avoid double-counting one same-day breaker
+    # that appears in both the journal and blowout_events, while preserving
+    # every actual journal marker (including repeated historical emissions).
+    patterns["journal_deprecated_policy_block_timestamps_by_strategy_reason"][sid][reason].append(timestamp)
+
+
+def _record_risk_gate_cutoff(
+    patterns: dict, sid: int, line: str, reason: str = "daily_loss_limit"
+) -> None:
+    """Record the earliest parseable cutoff for one strategy and stop reason.
+
+    Keep the legacy earliest-per-strategy value for forensic compatibility, but
+    never use it to select a different reason's activation window. A DLL can
+    recover and reopen, so an earlier DLL timestamp must not backdate a later
+    lifecycle or operator stop.
+    """
     tm = _LOG_TIMESTAMP_RE.match(line)
     if not tm:
         return
@@ -2660,31 +3276,44 @@ def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
         ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return
+    by_reason = patterns.setdefault(
+        "risk_gate_cutoff_ts_by_strategy_reason", defaultdict(dict)
+    )[sid]
+    cur = by_reason.get(reason)
+    if cur is None or ts < cur:
+        by_reason[reason] = ts
     cur = patterns["risk_gate_cutoff_ts_by_strategy"].get(sid)
     if cur is None or ts < cur:
         patterns["risk_gate_cutoff_ts_by_strategy"][sid] = ts
 
 
+def _record_lifecycle_stop_event(patterns: dict, sid: int, line: str, action: str) -> None:
+    """Keep start/release receipts so a settled eval hold cannot mask later gaps."""
+    tm = _LOG_TIMESTAMP_RE.match(line)
+    if not tm:
+        return
+    try:
+        ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return
+    patterns["_lifecycle_stop_events_by_strategy"][sid].append((ts, action))
+
+
 def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dict) -> int:
     """Carry durable max-drawdown disables across audit-day log boundaries (#1195, #1230).
 
-    ``RiskManager._disabled_strategies`` survives strategy hot reloads, so a seat
-    disabled yesterday can remain blocked all of today without emitting another
-    per-strategy ``max_drawdown_hit_disabling`` journal marker.  Replay the start
-    of the current unbroken latch run: the earliest breaker event after the last
-    live entry in the audit window.  A later entry proves the latch was released;
-    duplicate breaker events after an executor restart must not advance the cutoff.
-    Only use a run whose current effective P&L still breaches its positive configured
-    threshold.  Recovered seats therefore remain loud, while a genuinely disabled
-    seat feeds the existing positive-evidence A2 model.
+    Historical breaker rows can cross audit-day journal boundaries. Preserve the
+    earliest unbroken latch run as forensic evidence, but never rehydrate it into
+    a current entry veto or counterfactual filter: max-drawdown is not permitted
+    to explain missing submissions under the activation contract.
 
-    Returns the number of strategy IDs added.  The caller deliberately treats a
-    query failure as no extra evidence (Category I stays loud rather than masking).
+    Returns the number of strategy IDs recorded. Query failure leaves Category I
+    loud rather than guessing a policy explanation.
     """
     if log_info is None:
         return 0
 
-    _, audit_end = _mt_business_day_utc_range(target_date)
+    audit_start, audit_end = _mt_business_day_utc_range(target_date)
     rows = db.execute(text("""
         WITH last_live_entry AS (
             SELECT lp.live_strategy_id AS strategy_id,
@@ -2697,7 +3326,10 @@ def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dic
             SELECT be.strategy_id, MIN(be.occurred_at) AS occurred_at
             FROM blowout_events be
             LEFT JOIN last_live_entry le ON le.strategy_id = be.strategy_id
-            WHERE be.reason = 'max_drawdown_hit_disabling'
+            WHERE be.reason IN (
+                    'max_drawdown_hit_disabling',
+                    'max_drawdown_hit_disabling_real'
+                  )
               AND be.occurred_at <= :audit_end
               AND (le.last_entry_at IS NULL
                    OR be.occurred_at > (le.last_entry_at AT TIME ZONE 'UTC'))
@@ -2713,18 +3345,47 @@ def hydrate_persisted_max_drawdown_evidence(db, target_date: date, log_info: dic
                 <= -ls.max_drawdown
     """), {"audit_end": audit_end}).fetchall()
 
-    disabled = log_info.setdefault("emergency_disabled_strategy_ids", set())
-    cutoffs = log_info.setdefault("risk_gate_cutoff_ts_by_strategy", {})
+    # Retain durable historical breaker evidence for forensic reporting, but do
+    # not rehydrate it into a current entry veto or counterfactual suppression.
+    # A row from a preceding MT business day remains in the historical ID and
+    # timestamp stores, but must not fabricate a current-day policy marker.
+    historical = log_info.setdefault("historical_max_drawdown_strategy_ids", set())
+    deprecated = log_info.setdefault(
+        "deprecated_policy_blocks_by_strategy", defaultdict(lambda: defaultdict(int))
+    )
+    timestamps = log_info.setdefault(
+        "deprecated_policy_block_timestamps_by_strategy", defaultdict(list)
+    )
+    journal_timestamps = log_info.setdefault(
+        "journal_deprecated_policy_block_timestamps_by_strategy_reason",
+        defaultdict(lambda: defaultdict(list)),
+    )
+    reason = "max_drawdown_circuit_breaker"
     added = 0
     for row in rows:
         sid = int(row[0])
         cutoff = _ts_naive(row[1]).to_pydatetime()
-        if sid not in disabled:
+        event_utc = _to_utc_timestamp(row[1]).to_pydatetime()
+        if sid not in historical:
             added += 1
-        disabled.add(sid)
-        current = cutoffs.get(sid)
-        if current is None or cutoff < current:
-            cutoffs[sid] = cutoff
+        historical.add(sid)
+        # Retain the persisted event timestamp even when its current-day
+        # marker is deduplicated against the journal; it remains durable
+        # forensic evidence independent of the rendered marker count.
+        timestamps[sid].append(cutoff)
+        # Compare against the DST-aware MT civil-day UTC range, never a naive
+        # UTC calendar date. Only a breaker that actually fired in this audit
+        # day is a current forensic marker; it still never filters BT entries.
+        if audit_start <= event_utc <= audit_end:
+            same_day_journal_marker = any(
+                audit_start <= _to_utc_timestamp(timestamp).to_pydatetime() <= audit_end
+                for timestamp in (journal_timestamps.get(sid, {}) or {}).get(reason, [])
+            )
+            # A persisted row fills a missing current-day journal receipt, but
+            # never duplicates it. Journal multiplicity is already represented
+            # by the parser's counter and is deliberately left untouched.
+            if not same_day_journal_marker:
+                deprecated[sid][reason] += 1
     return added
 
 
@@ -2749,7 +3410,8 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     """Parse today's executor logs for gate/dedup/rejection events.
 
     This runs on the VPS where the script is executed, so the journal is local.
-    Also extracts per-strategy IDs for emergency_disabled and daily_loss_limit events.
+    Also extracts per-strategy IDs for historical maxDD policy markers (under
+    the compatibility ``emergency_disabled_strategy_ids`` key) and daily-loss-limit events.
 
     Issue #322 MEDIUM 1 — UTC log-grep drift:
       Pre-fix, this function matched only `ssh_date_str`, matching
@@ -2794,6 +3456,22 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # Per-strategy ID sets — used for log-based classification
         "emergency_disabled_strategy_ids": set(),
         "daily_loss_limit_strategy_ids": set(),
+        # Current contract: only explicit operator disable and the configured
+        # graduation/payout lifecycle stop are permissible non-DLL stops.
+        "operator_disabled_strategy_ids": set(),
+        "lifecycle_stop_strategy_ids": set(),
+        "lifecycle_stop_windows_by_strategy": {},
+        "_lifecycle_stop_events_by_strategy": defaultdict(list),
+        # Retain historical discretionary markers without allowing them to
+        # justify a missing submission. Values are telemetry-line counts, not
+        # trade counts.
+        "deprecated_policy_blocks_by_strategy": defaultdict(lambda: defaultdict(int)),
+        "deprecated_policy_block_timestamps_by_strategy": defaultdict(list),
+        # Journal-origin timestamps are kept separately so persisted breaker
+        # evidence can fill a missing journal receipt without duplicating one.
+        "journal_deprecated_policy_block_timestamps_by_strategy_reason": defaultdict(
+            lambda: defaultdict(list)
+        ),
         # Issue #312 — signal-emission parity. Per-strategy counts of
         # `signal_emit:` log lines and per-strategy per-gate suppression-
         # marker counts so we can detect signal-suppression divergence
@@ -2823,12 +3501,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # lifecycle/config continuity proof for interval attribution.
         "entry_gate_marker_receipts_by_strategy": defaultdict(list),
         # Issue #581 — per-strategy risk-gate SOFT-BLOCK capture. The
-        # unloaded-balance gate (risk.py `max_drawdown_real_balance_unloaded`)
-        # refuses entries WITHOUT disabling the seat. When it covers the session
-        # a seat shows 0 fills + backtest signals and was mis-classified
-        # Category I ("feed gap / strategy-eval drift"). These per-strategy
-        # markers let the signal-parity demote that to D_RISK_GATE — same
-        # dissolution #565 applied for the 2026-06-10 audit (#576 ask 4).
+        # unloaded-balance marker is retained as historical forensic telemetry.
+        # Under #2022 it cannot explain a missing submission or demote Category
+        # I; its count and span preserve the evidence without inventing a stop.
         #   - by_strategy[sid][reason] -> count of soft-block markers
         #   - persistent_strategy_ids   -> seats that hit the one-shot
         #       `_persistent` escalation (risk.py: ≥15min unmeasurable = the
@@ -2841,11 +3516,11 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # detection only consults the three PROTECTIVE reasons (#965 keeps
         # config_missing / config_error loud Category I).
         "firm_floor_span_by_strategy_reason": {},
-        # #761 A2 — earliest UTC timestamp a HARD risk gate (daily_loss_limit /
-        # max_drawdown emergency-disable) fired per strategy. The BT counterfactual
-        # suppresses entries AFTER this cutoff so it declines the same trades live's
-        # risk manager declined (apply_risk_gate_to_bt_entries).
+        # Legacy forensic summary: earliest cutoff regardless of reason. Selection
+        # uses the reason-specific map below so a recoverable DLL cannot backdate
+        # a later lifecycle/operator stop.
         "risk_gate_cutoff_ts_by_strategy": {},
+        "risk_gate_cutoff_ts_by_strategy_reason": defaultdict(dict),
         # Issue #586 item 1 — per-strategy count of ACTIONABLE signals the
         # executor discarded via the late-bucket stale-break (`late_bucket_skipped`
         # marker, emitted from generate_signal). A base_tf bucket completing
@@ -3129,31 +3804,73 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 if m:
                     sid = int(m.group(1))
                     patterns["daily_loss_limit_strategy_ids"].add(sid)
-                    _record_risk_gate_cutoff(patterns, sid, line)  # #761 A2
-            elif "max_drawdown_hit_disabling" in line:
+                    _record_risk_gate_cutoff(
+                        patterns, sid, line, "daily_loss_limit"
+                    )
+            elif _has_historical_policy_marker(line, "max_drawdown_hit_disabling"):
+                # Historical incident evidence only. The current activation
+                # contract no longer permits a maxDD breaker to veto entries.
                 patterns["max_drawdown_hit"].append(line)
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid = int(m.group(1))
                     patterns["emergency_disabled_strategy_ids"].add(sid)
-                    _record_risk_gate_cutoff(patterns, sid, line)  # #761 A2
+                    _record_deprecated_policy_block(
+                        patterns, sid, "max_drawdown_circuit_breaker", line
+                    )
+            elif "strategy_disabled_by_operator" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    sid = int(m.group(1))
+                    patterns["operator_disabled_strategy_ids"].add(sid)
+                    _record_risk_gate_cutoff(
+                        patterns, sid, line, "operator_disable"
+                    )
+            elif (
+                "eval_profit_take_flattened_awaiting_settlement" in line
+                or "entry_deferred_dropped_eval_settlement_pending" in line
+            ):
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    sid = int(m.group(1))
+                    patterns["lifecycle_stop_strategy_ids"].add(sid)
+                    _record_risk_gate_cutoff(
+                        patterns, sid, line, "lifecycle_stop"
+                    )
+                    _record_lifecycle_stop_event(patterns, sid, line, "stop")
+            elif "eval_profit_take_released_below_target" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    _record_lifecycle_stop_event(
+                        patterns, int(m.group(1)), line, "release"
+                    )
             # Issue #581 — risk-gate SOFT-BLOCK (unloaded real balance). The
             # `_persistent` escalation line CONTAINS the base marker substring,
             # so it MUST be matched FIRST, else the base branch swallows it and
             # the persistent (session-covering) signal is lost.
-            elif "max_drawdown_real_balance_unloaded_persistent" in line:
+            elif _has_historical_policy_marker(
+                line, "max_drawdown_real_balance_unloaded_persistent"
+            ):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid = int(m.group(1))
                     patterns["risk_gate_softblock_persistent_strategy_ids"].add(sid)
                     patterns["risk_gate_softblock_by_strategy"][sid]["max_drawdown_real_balance_unloaded"] += 1
                     _record_softblock_span(patterns, sid, line)
-            elif "max_drawdown_real_balance_unloaded" in line:
+                    _record_deprecated_policy_block(
+                        patterns, sid, "max_drawdown_real_balance_unloaded", line
+                    )
+            elif _has_historical_policy_marker(
+                line, "max_drawdown_real_balance_unloaded"
+            ):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid = int(m.group(1))
                     patterns["risk_gate_softblock_by_strategy"][sid]["max_drawdown_real_balance_unloaded"] += 1
                     _record_softblock_span(patterns, sid, line)
+                    _record_deprecated_policy_block(
+                        patterns, sid, "max_drawdown_real_balance_unloaded", line
+                    )
             elif "ct_fill_assumed" in line:
                 patterns["ct_fill_assumed"] += 1
             elif "ct_fill_discarded" in line:
@@ -3269,36 +3986,41 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["suppression_gates_by_strategy"][int(m.group(1))]["daily_loss_limit"] += 1
-            elif "firm_floor_config_missing" in line:
+            elif _has_historical_policy_marker(line, "firm_floor_config_missing"):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid_ff = int(m.group(1))
                     patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_config_missing"] += 1
                     _record_firm_floor_span(patterns, sid_ff, "firm_floor_config_missing", line)
-            elif "firm_floor_no_snapshot" in line:
+                    _record_deprecated_policy_block(patterns, sid_ff, "firm_floor_config_missing", line)
+            elif _has_historical_policy_marker(line, "firm_floor_no_snapshot"):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid_ff = int(m.group(1))
                     patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_no_snapshot"] += 1
                     _record_firm_floor_span(patterns, sid_ff, "firm_floor_no_snapshot", line)
-            elif "firm_floor_stale_snapshot" in line:
+                    _record_deprecated_policy_block(patterns, sid_ff, "firm_floor_no_snapshot", line)
+            elif _has_historical_policy_marker(line, "firm_floor_stale_snapshot"):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid_ff = int(m.group(1))
                     patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_stale_snapshot"] += 1
                     _record_firm_floor_span(patterns, sid_ff, "firm_floor_stale_snapshot", line)
-            elif "firm_floor_config_error" in line:
+                    _record_deprecated_policy_block(patterns, sid_ff, "firm_floor_stale_snapshot", line)
+            elif _has_historical_policy_marker(line, "firm_floor_config_error"):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid_ff = int(m.group(1))
                     patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_config_error"] += 1
                     _record_firm_floor_span(patterns, sid_ff, "firm_floor_config_error", line)
-            elif "firm_floor_snapshot_breaker" in line:
+                    _record_deprecated_policy_block(patterns, sid_ff, "firm_floor_config_error", line)
+            elif _has_historical_policy_marker(line, "firm_floor_snapshot_breaker"):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     sid_ff = int(m.group(1))
                     patterns["suppression_gates_by_strategy"][sid_ff]["firm_floor_snapshot_breaker"] += 1
                     _record_firm_floor_span(patterns, sid_ff, "firm_floor_snapshot_breaker", line)
+                    _record_deprecated_policy_block(patterns, sid_ff, "firm_floor_snapshot_breaker", line)
             elif "startup_no_daily_loss_limit" in line:
                 # Session-wide marker — strategy_ids=[a,b,c] list, not a single id.
                 ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
@@ -3335,6 +4057,20 @@ def parse_executor_logs(ssh_date_str, target_date=None):
             except Exception:
                 pass
     patterns["_risk_reasons_aggregate"] = dict(risk_reasons)
+
+    for sid, events in patterns.pop("_lifecycle_stop_events_by_strategy").items():
+        spans = []
+        opened = None
+        for when, action in sorted(events, key=lambda event: event[0]):
+            if action == "stop":
+                if opened is None:
+                    opened = when
+            elif opened is not None:
+                spans.append((opened, when))
+                opened = None
+        if opened is not None:
+            spans.append((opened, None))
+        patterns["lifecycle_stop_windows_by_strategy"][sid] = spans
 
     return patterns
 
@@ -6986,10 +7722,19 @@ SUPPRESSION_GATE_ORDER = [
 EXPLAINABLE_GATES = frozenset({
     "news_lockout",
     "daily_loss_limit",
+})
+
+# These legacy markers remain parsable so historical reports stay forensic,
+# but under the activation contract they are deprecated discretionary policy
+# blocks. They must never make a missing submission explainable or D_RISK_GATE.
+DEPRECATED_DISCRETIONARY_POLICY_GATES = frozenset({
     "firm_floor_snapshot_breaker",
     "firm_floor_stale_snapshot",
     "firm_floor_no_snapshot",
-    "startup_no_daily_loss_limit",
+    "firm_floor_config_error",
+    "firm_floor_config_missing",
+    "max_drawdown_circuit_breaker",
+    "max_drawdown_real_balance_unloaded",
 })
 
 FIRM_FLOOR_LOUD_CONFIG_GATES = frozenset({
@@ -6997,13 +7742,12 @@ FIRM_FLOOR_LOUD_CONFIG_GATES = frozenset({
     "firm_floor_config_error",
 })
 
-# #969 — the three PROTECTIVE firm-floor reasons (snapshot-freshness
-# protection). A chronic run (span >= RISK_GATE_SESSION_COVERAGE_SECONDS)
-# stays routed to D_RISK_GATE but earns a distinct lower-urgency
-# operator-visible warning. config_missing / config_error are EXCLUDED
-# (kept loud Category I per #965). Alphabetically-sorted tuple for
-# deterministic iteration in compute_signal_parity → firm_floor_blocks →
-# daily summary / JSONL.
+# #969 — the three historical PROTECTIVE firm-floor reasons
+# (snapshot-freshness protection). Their parsed counts and spans remain
+# forensic telemetry; under #2022 they do not explain missing submissions or
+# demote Category I to D_RISK_GATE. config_missing / config_error are likewise
+# excluded from permissible stops. Alphabetically-sorted tuple for deterministic
+# iteration in compute_signal_parity → firm_floor_blocks → daily summary / JSONL.
 FIRM_FLOOR_PROTECTIVE_GATES = (
     "firm_floor_no_snapshot",
     "firm_floor_snapshot_breaker",
@@ -7037,7 +7781,6 @@ def _loud_firm_floor_config_detail(
     loud_config_gate: str,
     gates: dict,
     record_top_gate: str | None,
-    demotion_label: str,
 ) -> str:
     loud_count = int(gates.get(loud_config_gate, 0))
     return (
@@ -7045,7 +7788,20 @@ def _loud_firm_floor_config_detail(
         f"was observed count={loud_count}; finding.top_gate "
         f"uses this dominant loud attribution while the record "
         f"top_gate remains `{record_top_gate or 'unknown'}`. "
-        f"This config failure intentionally prevented {demotion_label}."
+        "This remains a Category I finding; firm-floor markers are not "
+        "permitted entry stops."
+    )
+
+
+def _startup_no_daily_loss_limit_forensic_detail(gates: Mapping[str, int]) -> str:
+    """Retain the parsed startup diagnostic without treating it as a stop."""
+    count = int(gates.get("startup_no_daily_loss_limit", 0))
+    if count <= 0:
+        return ""
+    return (
+        " [FORENSIC STARTUP MARKER] "
+        f"startup_no_daily_loss_limit={count}; configuration diagnostic only, "
+        "not a permitted entry stop."
     )
 
 # Issue #384 — execution cross-check tolerance for the `expected_but_not_emitted`
@@ -7065,13 +7821,11 @@ def _loud_firm_floor_config_detail(
 # the emission counter NOR the broker fills account for them.
 EXPECTED_NOT_EMITTED_EXEC_DRIFT_TOLERANCE = 2
 
-# Issue #581 — a risk-gate soft-block is treated as "covering the session" (and
-# so demotes a would-be Category I finding to D_RISK_GATE) when the seat hit the
-# one-shot `_persistent` escalation (risk.py: ≥15min unmeasurable) OR the span
-# between its first and last soft-block marker is at least this many seconds.
-# 30 min is a conservative floor — well beyond a transient startup-window block
-# (a single throttled warning) but comfortably inside any real session-eating
-# gate, so a brief block can never mask a genuine feed/eval divergence.
+# Issue #581 — a risk-gate soft-block spans the session when the first and last
+# markers are at least this far apart. The max-drawdown unloaded-balance marker
+# remains historical forensic telemetry under #2022 and cannot demote Category
+# I. The threshold is retained solely to characterize bounded evidence without
+# treating a brief startup marker as session coverage.
 RISK_GATE_SESSION_COVERAGE_SECONDS = 1800
 
 
@@ -7553,8 +8307,8 @@ def compute_signal_parity(
       - explainable                (True iff every suppressed signal maps
                                     to an EXPLAINABLE_GATES marker hit)
       - risk_gate_softblock        (#581 — {reason, count, persistent,
-                                    span_secs, session_covering}; drives the
-                                    Category I → D_RISK_GATE demotion)
+                                    span_secs, session_covering}; forensic
+                                    telemetry, never a #2022 stop)
 
     Loud-on-empty: every numeric field is an `int`, never `None` masked to
     0; consumers can rely on `>= 1` semantics without `${VAR:-0}` fallback
@@ -7566,8 +8320,8 @@ def compute_signal_parity(
     gate_counts = log_info.get("suppression_gates_by_strategy", {}) if log_info else {}
     bt_counts = bt_entry_counts or {}
     # Issue #581 — per-strategy risk-gate soft-block evidence (see
-    # parse_executor_logs). Used by render_signal_parity to demote a
-    # session-covering soft-block from Category I to D_RISK_GATE.
+    # parse_executor_logs). It remains forensic telemetry; #2022 does not
+    # permit the historical max-drawdown marker to demote Category I.
     sb_counts = log_info.get("risk_gate_softblock_by_strategy", {}) if log_info else {}
     sb_persistent = (
         log_info.get("risk_gate_softblock_persistent_strategy_ids", set())
@@ -7592,6 +8346,12 @@ def compute_signal_parity(
     )
     rejection_counts = log_info.get("order_rejected_by_strategy", {}) if log_info else {}
     rejection_reasons = log_info.get("order_rejected_reasons_by_strategy", {}) if log_info else {}
+    # Retired discretionary vetoes are scoped to this audit's MT day by the
+    # parser/hydrator. Preserve their reason/count as forensic display context,
+    # but do not feed either gap arithmetic or explainability.
+    deprecated_policy_blocks = (
+        log_info.get("deprecated_policy_blocks_by_strategy", {}) if log_info else {}
+    )
     # #1503 — per-strategy #1379 UNKNOWN-outcome orders and the ct_fill_discarded
     # events that resolved them. Paired (not counted) below.
     unknown_outcome_events = (
@@ -7602,8 +8362,8 @@ def compute_signal_parity(
     )
     # #969 — (sid, reason) firm-floor first/last timestamps captured at
     # parse time. A protective reason's span clearing the 1800s session
-    # coverage threshold elevates an explainable count-demoted finding to
-    # a chronic (lower-urgency) operator-visible warning.
+    # coverage threshold is chronic forensic telemetry for the summary and
+    # JSONL; #2022 keeps the associated missing submission in Category I.
     ff_span_map = (
         log_info.get("firm_floor_span_by_strategy_reason", {}) if log_info else {}
     )
@@ -7620,6 +8380,9 @@ def compute_signal_parity(
         stale_move_rejects = int(stale_move_reject_counts.get(sid, 0))
         broker_rejections = int(rejection_counts.get(sid, 0))
         broker_rejection_reasons = list(rejection_reasons.get(sid, []) or [])
+        historical_policy_vetoes = _historical_policy_veto_counts(
+            deprecated_policy_blocks.get(sid, {})
+        )
         # #1503 — orders whose webhook outcome was UNKNOWN (#1379) AND whose
         # reconciliation ladder then PROVED no broker fill exists.
         unknown_outcome_evs = list(unknown_outcome_events.get(sid, []) or [])
@@ -7809,11 +8572,13 @@ def compute_signal_parity(
             and explainable_gate_hits >= emitted_but_not_executed
             and not loud_config_gate_fired
         )
-        # #1308 — broker-side attribution; leave gap and gate explainability intact.
+        # A terminal broker rejection is an execution failure, not a policy
+        # veto. Attribute it only when terminal rejections cover the whole
+        # emitted gap, but never include it in explainable gate arithmetic or
+        # use it to demote Category I. Partial coverage remains loud too.
         emitted_gap_broker_rejected = (
             emitted_but_not_executed >= 1
             and broker_rejections >= emitted_but_not_executed
-            and not loud_config_gate_fired
         )
         # #1503 — transport-side attribution, same discipline as #1308: the gap
         # number and every gate field stay untouched; we only assert the gap is
@@ -7836,10 +8601,10 @@ def compute_signal_parity(
         )
         explainable = emitted_gap_explainable or expected_gap_explainable
 
-        # Issue #581 — summarise this seat's risk-gate soft-block run. A gate
-        # that soft-blocks entries (without disabling the seat) across the
-        # session explains 0 fills + backtest signals; render_signal_parity
-        # demotes that from Category I to D_RISK_GATE.
+        # Issue #581 — summarise this seat's risk-gate soft-block run as
+        # forensic telemetry. The currently parsed unloaded-balance reason is
+        # deprecated under #2022 and cannot explain missing submissions or
+        # demote Category I.
         #
         # `session_covering` is SPAN-based: the first→last soft-block marker span
         # must clear RISK_GATE_SESSION_COVERAGE_SECONDS. We deliberately do NOT
@@ -7910,6 +8675,10 @@ def compute_signal_parity(
             "entry_gate_halt_evidence": halt_observation,
             "broker_rejections": broker_rejections,
             "broker_rejection_reasons": broker_rejection_reasons,
+            # Same-day historical Ralph policy-veto telemetry. It is strictly
+            # display/forensic evidence, never a gap subtraction or broker
+            # outcome attribution.
+            "historical_policy_vetoes": historical_policy_vetoes,
             "emitted_gap_broker_rejected": emitted_gap_broker_rejected,
             # #1503 — transport attribution observability. `_unknown` is what
             # was OBSERVED (#1379 markers), `_discarded` is how many of those
@@ -8114,7 +8883,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                 f"id={r['strategy_id']}(emit_gap={r['emitted_but_not_executed']}, "
                 f"rejected={r['broker_rejections']}, reasons="
                 f"{(', '.join(dict.fromkeys(r.get('broker_rejection_reasons', []) or []))[:200] or 'unknown')}; "
-                f"{'fully-covered gap demoted from Category I' if r.get('emitted_gap_broker_rejected') else 'partial coverage; Category I remains eligible'})"
+                "broker submission failure; Category I remains eligible)"
                 for r in sorted(rejection_rows, key=lambda x: x["strategy_id"])
             )
         )
@@ -8170,26 +8939,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             for name in FIRM_FLOOR_LOUD_CONFIG_GATES
         ):
             return None
-        if r.get("expected_gap_explainable") is True:
-            candidates = [
-                (name, int(gates.get(name, 0)))
-                for name in EXPLAINABLE_GATES
-                if int(gates.get(name, 0)) > 0
-            ]
-            if not candidates:
-                return r.get("top_gate")
-            return max(
-                candidates,
-                key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
-            )[0]
-        if r.get("expected_gap_explainable") is False:
+        # Legacy records can carry `expected_gap_explainable=True` from the
+        # former boolean-only policy. Revalidate every record against the
+        # current count contract: one permissible gate event cannot explain
+        # multiple missing signals or be spent on both the emitted and expected
+        # gap. An explicit False remains nonexplainable.
+        if (
+            r.get("expected_gap_explainable") is False
+            or r["expected_but_not_emitted"] < 1
+        ):
             return None
-        if r["expected_but_not_emitted"] < 1:
-            return None
-        hits = sum(gates.get(name, 0) for name in EXPLAINABLE_GATES)
+        hits = sum(int(gates.get(name, 0)) for name in EXPLAINABLE_GATES)
         total_gap = (
-            r.get("emitted_but_not_executed", 0)
-            + r["expected_but_not_emitted"]
+            int(r.get("emitted_but_not_executed", 0))
+            + int(r["expected_but_not_emitted"])
         )
         if hits < total_gap:
             return None
@@ -8244,7 +9007,6 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         if (
             r["emitted_but_not_executed"] >= 1
             and not emitted_gap_explainable
-            and not r.get("emitted_gap_broker_rejected", False)
             and not r.get("emitted_gap_outcome_unknown", False)
         ):
             loud_config_gate = _loud_firm_floor_config_gate(
@@ -8257,7 +9019,6 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     loud_config_gate=loud_config_gate,
                     gates=hard_gates,
                     record_top_gate=r.get("top_gate"),
-                    demotion_label="protective-count explainable demotion",
                 )
                 if loud_config_gate else ""
             )
@@ -8280,6 +9041,9 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"{r.get('order_outcome_unknown_discarded', 0)} proven fill-less "
                     f"by the reconciliation ladder."
                 )
+            historical_veto_detail = _historical_policy_veto_forensic_note(
+                r.get("historical_policy_vetoes")
+            )
             findings.append({
                 "kind": "I_SUPPRESSION_DIVERGENCE",
                 "strategy_id": r["strategy_id"],
@@ -8293,6 +9057,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"{hard_top_gate or 'unknown'}."
                     f"{broker_rejection_detail}"
                     f"{unknown_outcome_detail}"
+                    f"{historical_veto_detail}"
                     f"{loud_config_detail}"
                 ),
             })
@@ -8444,16 +9209,18 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         ),
                     })
                     continue
-                # Issue #581 — risk-gate dissolution. A seat that executed
-                # NOTHING (executed == 0) AND was risk-gate soft-blocked across
-                # the session is D_RISK_GATE, not a feed/eval divergence: the
-                # gate ate the trading window. Demote — suppresses the false
-                # HARD Category I alert (same dissolution #565 applied for the
-                # 2026-06-10 audit). We require executed == 0: if the seat DID
-                # execute, the soft-block did NOT cover the window, so a real
-                # partial divergence must still raise Category I (anti-mask).
+                # Issue #581 — historical soft-block evidence remains Category
+                # I under #2022. The executed==0 guard below is retained only
+                # for any future permissible stop evidence; it cannot promote
+                # the deprecated unloaded-balance marker into D_RISK_GATE.
                 sb = r.get("risk_gate_softblock") or {}
-                if executed == 0 and sb.get("session_covering"):
+                if (
+                    executed == 0
+                    and sb.get("session_covering")
+                    # The unloaded-balance softblock is historical telemetry,
+                    # not a permissible activation stop under #2022.
+                    and sb.get("reason") not in DEPRECATED_DISCRETIONARY_POLICY_GATES
+                ):
                     reason = sb.get("reason") or "risk_gate_softblock"
                     lines.append(
                         f"  ℹ #581 demoted Category I (expected_but_not_emitted) "
@@ -8493,9 +9260,14 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             loud_config_gate=loud_config_gate,
                             gates=hard_gates,
                             record_top_gate=r.get("top_gate"),
-                            demotion_label="protective-count D_RISK_GATE demotion",
                         )
                         if loud_config_gate else ""
+                    )
+                    startup_forensic_detail = _startup_no_daily_loss_limit_forensic_detail(
+                        r["suppression_gates_fired"]
+                    )
+                    historical_veto_detail = _historical_policy_veto_forensic_note(
+                        r.get("historical_policy_vetoes")
                     )
                     findings.append({
                         "kind": "I_SUPPRESSION_DIVERGENCE",
@@ -8511,7 +9283,7 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                             f"Bars are fresh ({r['data_fresh_reason']}) — possible "
                             f"market-data feed gap, bar-export issue, or strategy-eval drift."
                             f"{_entry_gate_evidence_gap_detail(r)}"
-                            f"{loud_config_detail}"
+                            f"{historical_veto_detail}{loud_config_detail}{startup_forensic_detail}"
                         ),
                     })
 
@@ -8659,6 +9431,7 @@ def write_signal_parity_jsonl(
                 "signals_emitted_today": r["signals_emitted_today"],
                 "signals_executed_today": r["signals_executed_today"],
                 "backtest_signals_today": r["backtest_signals_today"],
+                "historical_policy_vetoes": r.get("historical_policy_vetoes") or {},
                 # #315 BLOCKER 4: tri-state freshness — surfaces 'unknown'
                 # so operators see parquet-probe failures rather than
                 # silently inheriting "stale → HARD gate closed".
@@ -8722,10 +9495,13 @@ def _post_telegram_loud(
     chat_id: str,
     text_body: str,
     caller_label: str,
-    transport=None,
+    transport: object | None = None,
 ) -> bool:
-    """POST to Telegram with loud-on-non-200 error handling. Returns True
-    iff Telegram returned HTTP 200. Reuses urlopen seam for test stubs.
+    """Dispatch through shared notify() with loud delivery-failure handling.
+
+    ``transport`` is a deprecated compatibility argument and is intentionally
+    ignored: the shared notifier owns Telegram transport selection and response
+    handling. Returns True only when notify() confirms delivery.
     """
     alert_type = (
         "post_market_audit_daily_signal_parity_summary"
@@ -8747,9 +9523,9 @@ def _post_telegram_loud(
         )
         if delivered:
             return True
-        status, body = "delivery failure", ""
         print(
-            f"{caller_label}: Telegram returned HTTP {status}: {body[:200]}",
+            f"{caller_label}: notifier delivery failed while dispatching "
+            f"{alert_type} via shared notify()",
             file=sys.stderr,
         )
         return False
@@ -8781,8 +9557,8 @@ def send_daily_signal_parity_summary(
     dispatch — bench fills are paper-trade observability with no fidelity
     obligation, so a daily ping would be noise.
 
-    Loud on failure — captures HTTP status, returns False on non-200.
-    `transport` is the urllib.request.urlopen seam for tests.
+    Loud on failure — returns False when the shared notifier rejects or
+    raises during delivery.
     """
     non_bench = [r for r in parity_records if not r.get("is_bench")]
     if not non_bench:
@@ -8953,15 +9729,10 @@ def send_hard_telegram_alert(
 ) -> bool:
     """Fire a HARD Telegram alert for unexplained Category I findings.
 
-    Loud on failure — captures HTTP status, fails the audit run when the
-    Telegram POST returns non-2xx so silent suppression of HARD alerts
-    can't accumulate (feedback_curl_silent_telegram_failure.md). Returns
-    True iff Telegram acknowledged the message (HTTP 200).
-
-    `transport` is the urllib.request.urlopen seam (#315 HIGH 7). Tests
-    pass a stub; production passes None and we use the real urlopen.
-    Signature: `transport(request, timeout=...) -> response`. The
-    response object must support .status (int) and .read(int) (bytes).
+    Loud on failure — fails the audit run when the shared notifier rejects
+    or raises during delivery so silent suppression of HARD alerts cannot
+    accumulate (feedback_curl_silent_telegram_failure.md). Returns True iff
+    notify() acknowledges the message.
     """
     hard = [f for f in findings if f["subkind"] == "expected_but_not_emitted"]
     if not hard:
@@ -9421,6 +10192,7 @@ def main() -> int:
     # filter engages. Without it, signals emitted 21:00-23:59 MT (UTC-stamped
     # NEXT day) are silently missed by the legacy date-substring grep.
     log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
+    hydrate_permissible_stop_evidence(SyncSessionLocal, target_date, log_info)
     # Persisted operator-reconciled rejections may have no matching journal
     # line. Merge them as broker evidence, deduplicating by strategy against
     # the journal count; expected-gap arithmetic is deliberately unaffected.
@@ -9450,7 +10222,7 @@ def main() -> int:
               "--run-backtests for fast mode)")
 
     print(f"\nSESSION SUMMARY")
-    print(f"  Enabled strategies: {len(strats)}")
+    print(f"  Strategies audited (enabled or disabled during session): {len(strats)}")
     print(f"  Strategies with trades: {len([s for s in strats if pos_map.get(s[0])])}")
     print(f"  Total live trades: {sum(len(v) for v in pos_map.values())}")
     print(f"  Total live P&L: ${sum(t['pnl'] for v in pos_map.values() for t in v):,.2f}")
@@ -9480,7 +10252,9 @@ def main() -> int:
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
-        print(f"  Emergency-disabled strategies: {ids}")
+        # Compatibility key retains the historical parser contract, but #2022
+        # maxDD is diagnostic-only: this is not a live disabled-seat state.
+        print(f"  {_format_historical_maxdd_policy_marker_strategies(ids)}")
     if log_info.get("daily_loss_limit_strategy_ids"):
         ids = sorted(log_info["daily_loss_limit_strategy_ids"])
         print(f"  Daily-loss-limit-hit strategies: {ids}")
@@ -9752,6 +10526,30 @@ def main() -> int:
                 f"{evidence_reader_detail} Do not claim no-trade parity; inspect broker "
                 "reconciliation and candidate decision evidence."
             )
+
+        # Preserve retired-policy evidence as a note after every terminal
+        # classifier has run. This keeps actual broker/outcome visibility and
+        # positively evidenced B/F/G categories intact.
+        deprecated_blocks = (
+            log_info.get("deprecated_policy_blocks_by_strategy") or {}
+        ).get(sid, {})
+        broker_rejection_count = max(
+            len(rejections),
+            int((log_info.get("order_rejected_by_strategy") or {}).get(sid, 0)),
+        )
+        cat, explanation = _apply_historical_policy_veto_context(
+            cat,
+            explanation,
+            deprecated_blocks,
+            live_count=len(live_trades),
+            broker_rejection_count=broker_rejection_count,
+            # A positive current-day DLL/operator/lifecycle receipt remains
+            # stronger than retired policy-veto telemetry. This exact
+            # per-strategy membership test prevents a historical marker from
+            # manufacturing Category I after the counterfactual already
+            # reached a quiet A_MATCH.
+            permissible_stop_established=_strategy_had_risk_gate(s, log_info),
+        )
 
         categories[cat].append({
             "id": sid, "type": stype, "instr": instr, "account": account,
@@ -10542,7 +11340,11 @@ def main() -> int:
             )
 
     for sid in sorted(log_info.get("emergency_disabled_strategy_ids", set())):
-        recs.append(f"OPS: Strategy {sid} is emergency-disabled (max_drawdown exceeded) — will re-disable on restart. Consider replacing winner.")
+        recs.append(
+            f"FORENSICS: Strategy {sid} has a historical maxDD policy marker — "
+            "maxDD is diagnostic-only under #2022, not a live disable or current "
+            "restart breaker. Inspect the historical receipt; do not infer broker rejection."
+        )
 
     # Issue #312 — Category I roll-up recommendation. Surface unexplained
     # suppression divergence so the operator opens an investigation row
