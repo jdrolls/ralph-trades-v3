@@ -30,6 +30,16 @@ def test_positions_and_orders_normalize_case_and_surrounding_whitespace():
     ]
 
 
+def test_strict_position_side_whitespace_is_validated_and_signed_consistently():
+    trader = _trader(positions=[{
+        "account": "SimRalph-4", "instrument": "NQ DEC26",
+        "marketPosition": " Short ", "quantity": 1,
+    }])
+    positions = asyncio.run(trader.get_positions("SimRalph-4", raise_on_degraded=True))
+    assert len(positions) == 1
+    assert positions[0].net_pos == -1
+
+
 @pytest.mark.parametrize("method", ["get_positions", "get_orders"])
 def test_strict_unfiltered_rows_without_account_fail_closed(method):
     trader = _trader(
@@ -60,6 +70,29 @@ def test_strict_account_route_rejects_blank_identity(method):
     )
     with pytest.raises(CrossTradeAPIError, match="omitted account"):
         asyncio.run(getattr(trader, method)("SimRalph-4", raise_on_degraded=True))
+
+
+@pytest.mark.parametrize(
+    "position,match",
+    [
+        ({"marketPosition": "sideways", "quantity": 1}, "unknown marketPosition"),
+        ({"marketPosition": "", "quantity": 1}, "unknown marketPosition"),
+        ({"marketPosition": "Long", "quantity": 0}, "invalid quantity"),
+        ({"marketPosition": "Short", "quantity": -1}, "invalid quantity"),
+        ({"marketPosition": "Long", "quantity": 1.0}, "invalid quantity"),
+        ({"marketPosition": "Long", "quantity": True}, "invalid quantity"),
+        ({"marketPosition": "Long", "quantity": None}, "invalid quantity"),
+    ],
+)
+def test_strict_account_positions_reject_unknown_side_and_nonpositive_or_invalid_quantity(position, match):
+    row = {
+        "account": "SimRalph-4", "instrument": "NQ DEC26",
+        "marketPosition": "Long", "quantity": 1,
+        **position,
+    }
+    trader = _trader(positions=[row])
+    with pytest.raises(CrossTradeAPIError, match=match):
+        asyncio.run(trader.get_positions("SimRalph-4", raise_on_degraded=True))
 
 
 def test_strict_account_reads_forward_exact_account_to_client():

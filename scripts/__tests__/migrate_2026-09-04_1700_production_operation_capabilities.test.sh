@@ -3,7 +3,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MIGRATION="$ROOT/scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql"
+FORWARD_MIGRATION="$ROOT/scripts/migrate_2026-09-29_1617_exact_copier_repair_scope.sql"
 [[ -f "$MIGRATION" ]]
+[[ -f "$FORWARD_MIGRATION" ]]
 # The migration must print/optionally enforce its database identity before DDL,
 # and resolve pgcrypto in its actual schema rather than assuming public.
 grep -Fq "SELECT current_database() AS capability_migration_database" "$MIGRATION"
@@ -174,6 +176,11 @@ grep -Fq "production_capability_register_authorization(text,uuid,text,text,text,
 grep -Fq "public.production_capability_consume_intent(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_execution_fence(uuid,uuid,uuid,text,text,text,text,text,text,text[]), public.production_capability_abort_pending_intent(uuid,text,text), public.production_capability_recover_execution_claim(uuid,text) TO ralph_production_capability;" "$MIGRATION"
 grep -Fq "production_capability_risk_is_current(text,uuid,uuid,uuid,text,text,text,text,jsonb)" "$MIGRATION"
 grep -Fq "production_capability_abort_pending_intent(uuid,text,text)" "$MIGRATION"
+grep -Fq "CREATE OR REPLACE FUNCTION public.production_capability_scope_matches_operation" "$FORWARD_MIGRATION"
+grep -Fq "test-only:1617:SimRalph-test:ES:SimRalph-147" "$FORWARD_MIGRATION"
+grep -Fq "p_scope->>'host' = 'nt-windows'" "$FORWARD_MIGRATION"
+grep -Fq "p_scope->>'account_id' = 'SimRalph-147'" "$FORWARD_MIGRATION"
+grep -Fq "p_scope->>'instrument' = 'ES 12-26'" "$FORWARD_MIGRATION"
 BEHAVIOR="$ROOT/scripts/__tests__/migrate_2026-09-04_1700_production_operation_capabilities.behavior.test.sh"
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   "$BEHAVIOR"

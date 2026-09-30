@@ -119,20 +119,24 @@ try {
  foreach ($match in $scrollMatches) { Assert-Owned $match }
  if ($scrollMatches.Count -ne 1) { throw 'scroll_view' }
  $scroll=$scrollMatches[0]
- $master=$null; $masterCount=0; $instrument=$null
+ $master=$null; $masterExact=$false; $masterCount=0; $instrument=$null
  $accountMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $accountCondition)
  if ($accountMatches.Count -ne 1) { throw 'selector_ambiguity' }
  $account=$accountMatches[0]; Assert-Owned $account
- try { $sel=$account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.Selection; $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $master=Token ([string]$sel[0].Current.Name) } } catch { throw 'selector_account' }
+ try { $sel=@($account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()); $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $selectedMasterName=[string]$sel[0].Current.Name; $master=Token $selectedMasterName; $masterExact=($selectedMasterName -ceq 'SimRalph-test') } } catch { throw 'selector_account' }
  $instrumentMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $instrumentCondition)
  if ($instrumentMatches.Count -ne 1) { throw 'selector_ambiguity' }
  $instrumentNode=$instrumentMatches[0]; Assert-Owned $instrumentNode
  try { $instrument=$instrumentNode.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { throw 'selector_instrument' }
  $rows=@(); $rowItems=Walk-Bounded $scroll 96
+ $followerLabelCount=0; $onStateCount=0; $offStateCount=0
  foreach ($c in $rowItems) {
    if ($c -eq $scroll) { continue }
    if ($rows.Count -ge 96) { throw 'bound' }
    $label=[string]$c.Current.Name; $state=$null; if ($label -ceq 'ON' -or $label -ceq 'OFF') { $state=$label }
+   if ($label -ceq 'SimRalph-147') { $followerLabelCount++ }
+   if ($state -ceq 'ON') { $onStateCount++ }
+   if ($state -ceq 'OFF') { $offStateCount++ }
    $value=$null; try { $value=$c.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch {}
    $class=Optional-Id ([string]$c.Current.ClassName) $allowedClasses; $aid=Optional-Id ([string]$c.Current.AutomationId) $allowedAutomationIds
    $r=$c.Current.BoundingRectangle; $b=@([double]$r.X,[double]$r.Y,[double]$r.Width,[double]$r.Height); $bounds=$null
@@ -140,7 +144,10 @@ try {
    $rows += [ordered]@{name_token=(Token $label); state=$state; class_name=$class; automation_id=$aid; value_token=if ($null -eq $value) {$null} else {Token $value}; bounds=$bounds}
  }
  Assert-Target; if ($root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window' }
- $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);captured_at=[DateTime]::UtcNow.ToString('o')}
+ $instrumentText=[string]$instrument
+ $instrumentEs=$instrumentText -match '^ES(?:[ -].*)?$'
+ $routeDiagnostic=[ordered]@{version=1;status='bounded_diagnostic_only';authoritative_route=$false;complete=$false;reserved_master_selected=[bool]$masterExact;es_instrument_selected=[bool]$instrumentEs;reserved_follower_label_count=[int]$followerLabelCount;on_state_count=[int]$onStateCount;off_state_count=[int]$offStateCount}
+ $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);reserved_route_diagnostic=$routeDiagnostic;captured_at=[DateTime]::UtcNow.ToString('o')}
  $json=$out|ConvertTo-Json -Depth 8 -Compress; if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 131072) { throw 'output' }; [Console]::Out.Write($json)
  $hmac.Dispose()
 } catch { [Console]::Error.Write('scoped_copier_discovery_failed'); exit 1 }

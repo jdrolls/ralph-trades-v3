@@ -33,6 +33,15 @@ _HEX_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _OBSERVATION_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _MAX_PG_INT = 2_147_483_647
 
+# COPIER_REPAIR is reserved for the attended, test-only #1617 seam. Keep this
+# exact binding until a separately reviewed executor and production route
+# registry exist; accepting a caller-selected copier/account would widen the
+# money path.
+_COPIER_REPAIR_HOST = "nt-windows"
+_COPIER_REPAIR_ACCOUNT = "SimRalph-147"
+_COPIER_REPAIR_INSTRUMENT = "ES 12-26"
+_COPIER_REPAIR_ID = "test-only:1617:SimRalph-test:ES:SimRalph-147"
+
 
 class CapabilityOperation(str, Enum):
     PROVIDER_STOP = "provider_stop"
@@ -1172,10 +1181,10 @@ def _valid_scope(operation: CapabilityOperation, scope: Any) -> bool:
         )
     if operation is CapabilityOperation.COPIER_REPAIR:
         return (
-            scope.host is None
-            and scope.copier_id is not None
-            and scope.account_id is None
-            and scope.instrument is None
+            scope.host == _COPIER_REPAIR_HOST
+            and scope.copier_id == _COPIER_REPAIR_ID
+            and scope.account_id == _COPIER_REPAIR_ACCOUNT
+            and scope.instrument == _COPIER_REPAIR_INSTRUMENT
             and scope.order_id is None
             and scope.feed is None
             and scope.quantity is None
