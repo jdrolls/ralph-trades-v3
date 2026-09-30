@@ -161,6 +161,8 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         if normalized_candidate is not None:
             raise KnownErrorInspectionError("candidate_schema")
     else:
+        if type(candidate) is not dict:
+            raise KnownErrorInspectionError("candidate_schema")
         candidate_fields = {
             "window_handle", "native_visible", "native_process_matches", "native_owner_present",
             "native_owner_same_process", "uia_metadata_available", "uia_process_matches",
@@ -168,14 +170,31 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             "native_title_form", "uia_name_title_form", "native_class_kind", "native_class_token",
             "uia_class_kind", "uia_class_token", "apex_copier_tab_count",
             "apex_copier_tab_with_owning_tab_item_count", "compact_title_text_match_count",
-            "spaced_title_text_match_count", "traversed_node_count",
+            "spaced_title_text_match_count", "traversed_node_count", "tree_probe_status",
+            "tree_failure", "tree_counts_scope",
         }
         bool_fields = {"native_visible", "native_process_matches", "native_owner_present",
                        "native_owner_same_process", "uia_metadata_available", "uia_process_matches",
                        "uia_window_type_matches", "uia_hwnd_matches", "uia_name_empty"}
-        counts = ("uia_name_length", "apex_copier_tab_count",
-                  "apex_copier_tab_with_owning_tab_item_count", "compact_title_text_match_count",
-                  "spaced_title_text_match_count", "traversed_node_count")
+        tree_counts = ("apex_copier_tab_count", "apex_copier_tab_with_owning_tab_item_count",
+                       "compact_title_text_match_count", "spaced_title_text_match_count",
+                       "traversed_node_count")
+        tree_status = candidate.get("tree_probe_status")
+        tree_failure = candidate.get("tree_failure")
+        tree_scope = candidate.get("tree_counts_scope")
+        if tree_status == "unavailable":
+            tree_values_valid = (tree_failure in {"repeated_runtime_id", "foreign_process", "invalid_parent", "provider_error"}
+                                 and tree_scope == "none"
+                                 and all(candidate.get(key) is None for key in tree_counts))
+        elif tree_status == "bounded_prefix":
+            tree_values_valid = (tree_failure in {"time_bound", "node_bound"}
+                                 and tree_scope == "processed_prefix"
+                                 and all(type(candidate.get(key)) is int for key in tree_counts))
+        elif tree_status == "complete":
+            tree_values_valid = (tree_failure == "none" and tree_scope == "complete_tree"
+                                 and all(type(candidate.get(key)) is int for key in tree_counts))
+        else:
+            tree_values_valid = False
         if (normalized_candidate is None or type(candidate) is not dict or set(candidate) != candidate_fields
                 or type(candidate["window_handle"]) is not int
                 or candidate["window_handle"] != normalized_candidate
@@ -184,18 +203,20 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                 or not candidate["uia_metadata_available"] or not candidate["uia_process_matches"]
                 or not candidate["uia_window_type_matches"] or not candidate["uia_hwnd_matches"]
                 or (not candidate["native_owner_present"] and candidate["native_owner_same_process"])
-                or any(type(candidate[key]) is not int for key in counts)
+                or type(candidate["uia_name_length"]) is not int
+                or not tree_values_valid
                 or not 0 <= candidate["uia_name_length"] <= 256
                 or candidate["uia_name_empty"] != (candidate["uia_name_length"] == 0)
                 or (candidate["uia_name_title_form"] == "empty" and candidate["uia_name_length"] != 0)
                 or (candidate["uia_name_title_form"] == "compact" and candidate["uia_name_length"] != len("ApexCopierv10.7.3"))
                 or (candidate["uia_name_title_form"] == "spaced" and candidate["uia_name_length"] != len("Apex Copier v10.7.3"))
-                or not 0 <= candidate["apex_copier_tab_count"] <= 128
-                or not 0 <= candidate["apex_copier_tab_with_owning_tab_item_count"] <= candidate["apex_copier_tab_count"]
-                or not 0 <= candidate["compact_title_text_match_count"] <= candidate["traversed_node_count"]
-                or not 0 <= candidate["spaced_title_text_match_count"] <= candidate["traversed_node_count"]
-                or candidate["compact_title_text_match_count"] + candidate["spaced_title_text_match_count"] > candidate["traversed_node_count"]
-                or not 1 <= candidate["traversed_node_count"] <= 256
+                or (tree_status != "unavailable" and
+                    (not 0 <= candidate["apex_copier_tab_count"] <= 128
+                     or not 0 <= candidate["apex_copier_tab_with_owning_tab_item_count"] <= candidate["apex_copier_tab_count"]
+                     or not 0 <= candidate["compact_title_text_match_count"] <= candidate["traversed_node_count"]
+                     or not 0 <= candidate["spaced_title_text_match_count"] <= candidate["traversed_node_count"]
+                     or candidate["compact_title_text_match_count"] + candidate["spaced_title_text_match_count"] > candidate["traversed_node_count"]
+                     or not (0 if tree_status == "bounded_prefix" else 1) <= candidate["traversed_node_count"] <= 256))
                 or not isinstance(candidate["native_title_form"], str)
                 or candidate["native_title_form"] not in CANDIDATE_TITLE_FORMS
                 or not isinstance(candidate["uia_name_title_form"], str)

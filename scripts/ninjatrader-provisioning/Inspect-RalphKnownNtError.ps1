@@ -279,14 +279,19 @@ public static class RalphKnownErrorNative {
    $candidateRootRuntime=RuntimeIdKey $candidateElement
    $candidateApexCount=0; $candidateApexOwnedTabCount=0
    $compactTitleTextCount=0; $spacedTitleTextCount=0; $candidateNodes=0
+   $candidateTreeStatus='unavailable'; $candidateTreeFailure='provider_error'; $candidateTreeCountsScope='none'
+   try {
    $candidateStarted=[Diagnostics.Stopwatch]::StartNew()
    $candidateQueue=New-Object 'System.Collections.Generic.Queue[object]'
    $candidateQueue.Enqueue($candidateElement)
    $candidateSeen=@{}; $candidateSeen[$candidateRootRuntime]=$true
    $candidateWalker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
    while ($candidateQueue.Count -gt 0) {
-     if ($candidateStarted.Elapsed.TotalSeconds -gt 4 -or $candidateNodes -ge 256) { throw 'candidate_tree_bound' }
-     $node=$candidateQueue.Dequeue(); $candidateNodes++
+     if ($candidateStarted.Elapsed.TotalSeconds -ge 2.5) { $candidateTreeStatus='bounded_prefix'; $candidateTreeFailure='time_bound'; break }
+     if ($candidateNodes -ge 256) { $candidateTreeStatus='bounded_prefix'; $candidateTreeFailure='node_bound'; break }
+     $node=$candidateQueue.Dequeue()
+     $priorApexCount=$candidateApexCount; $priorOwnedCount=$candidateApexOwnedTabCount
+     $priorCompactCount=$compactTitleTextCount; $priorSpacedCount=$spacedTitleTextCount
      if ($node.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_control' }
      $failureStage='candidate_tree_text_bound'
      $nodeClass=[string]$node.Current.ClassName; $nodeName=[string]$node.Current.Name
@@ -294,10 +299,12 @@ public static class RalphKnownErrorNative {
      $failureStage='candidate_tree'
      if ($nodeClass -ceq 'ApexCopierTab') {
        $candidateApexCount++
+       if ($candidateApexCount -gt 128) { throw 'candidate_tree_provider_error' }
        $cursor=$node; $ownsTabItem=$false; $reachesCandidateRoot=$false
        $ancestorSeen=@{}; $ancestorSeen[(RuntimeIdKey $node)]=$true
        $failureStage='candidate_parent'
        for ($depth=0; $depth -lt 64 -and $cursor; $depth++) {
+         if ($candidateStarted.Elapsed.TotalSeconds -ge 2.5) { throw 'candidate_tree_time_bound' }
          $cursor=$candidateWalker.GetParent($cursor)
          if (-not $cursor) { break }
          if ($cursor.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_parent' }
@@ -318,16 +325,48 @@ public static class RalphKnownErrorNative {
      $failureStage='candidate_tree'
      $child=$candidateWalker.GetFirstChild($node); $candidateSiblings=0
      while ($child) {
+       if ($candidateStarted.Elapsed.TotalSeconds -ge 2.5) { throw 'candidate_tree_time_bound' }
        $candidateSiblings++
-       if ($candidateSiblings -gt 256 -or ($candidateNodes + $candidateQueue.Count + 1) -gt 256) { throw 'candidate_tree_bound' }
+       if ($candidateSiblings -gt 256 -or ($candidateNodes + $candidateQueue.Count + 2) -gt 256) { throw 'candidate_tree_node_bound' }
        if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_control' }
        $runtimeId=RuntimeIdKey $child
        if ($candidateSeen.ContainsKey($runtimeId)) { throw 'candidate_repeated_runtime_id' }
        $candidateSeen[$runtimeId]=$true; $candidateQueue.Enqueue($child)
        $child=$candidateWalker.GetNextSibling($child)
      }
+     $candidateNodes++
    }
-   if ($candidateApexCount -gt 128) { throw 'candidate_apex_bound' }
+   if ($candidateQueue.Count -eq 0 -and $candidateTreeFailure -eq 'provider_error') {
+     $candidateTreeStatus='complete'; $candidateTreeFailure='none'; $candidateTreeCountsScope='complete_tree'
+   } elseif ($candidateTreeStatus -eq 'bounded_prefix') { $candidateTreeCountsScope='processed_prefix' }
+   } catch {
+     $candidateTreeStatus='unavailable'; $candidateTreeFailure='provider_error'; $candidateTreeCountsScope='none'
+     switch -Exact ($_.Exception.Message) {
+       'candidate_tree_time_bound' {
+         $candidateTreeStatus='bounded_prefix'; $candidateTreeFailure='time_bound'; $candidateTreeCountsScope='processed_prefix'
+         $candidateApexCount=$priorApexCount; $candidateApexOwnedTabCount=$priorOwnedCount
+         $compactTitleTextCount=$priorCompactCount; $spacedTitleTextCount=$priorSpacedCount
+       }
+       'candidate_tree_node_bound' {
+         $candidateTreeStatus='bounded_prefix'; $candidateTreeFailure='node_bound'; $candidateTreeCountsScope='processed_prefix'
+         $candidateApexCount=$priorApexCount; $candidateApexOwnedTabCount=$priorOwnedCount
+         $compactTitleTextCount=$priorCompactCount; $spacedTitleTextCount=$priorSpacedCount
+       }
+       'candidate_repeated_runtime_id' { $candidateTreeFailure='repeated_runtime_id' }
+       'candidate_foreign_control' { $candidateTreeFailure='foreign_process' }
+       'candidate_foreign_parent' { $candidateTreeFailure='foreign_process' }
+       'candidate_parent_bound' { $candidateTreeFailure='invalid_parent' }
+       'candidate_repeated_ancestor' { $candidateTreeFailure='invalid_parent' }
+     }
+     if ($candidateTreeStatus -eq 'unavailable') {
+       $candidateApexCount=$null; $candidateApexOwnedTabCount=$null
+       $compactTitleTextCount=$null; $spacedTitleTextCount=$null; $candidateNodes=$null
+     }
+   }
+   if ($candidateTreeStatus -eq 'unavailable') {
+     $candidateApexCount=$null; $candidateApexOwnedTabCount=$null
+     $compactTitleTextCount=$null; $spacedTitleTextCount=$null; $candidateNodes=$null
+   }
    $failureStage='candidate_class_read'
    $candidateOwner=[RalphKnownErrorNative]::GetWindow($candidateHwnd,[RalphKnownErrorNative]::GW_OWNER)
    $candidateOwnerPresent=($candidateOwner -ne [IntPtr]::Zero); $candidateOwnerSameProcess=$false
@@ -356,6 +395,9 @@ public static class RalphKnownErrorNative {
      compact_title_text_match_count=$compactTitleTextCount
      spaced_title_text_match_count=$spacedTitleTextCount
      traversed_node_count=$candidateNodes
+     tree_probe_status=$candidateTreeStatus
+     tree_failure=$candidateTreeFailure
+     tree_counts_scope=$candidateTreeCountsScope
    }
    $candidateRecord=[pscustomobject]@{hwnd=$candidateHwnd;element=$candidateElement;runtime_id=$candidateRootRuntime}
  }

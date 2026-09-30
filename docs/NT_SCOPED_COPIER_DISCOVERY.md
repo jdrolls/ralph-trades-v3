@@ -270,7 +270,16 @@ Window, PID, and HWND identity, then rechecks that identity and its fixed title
 and class comparisons after the bounded read. It emits title forms, whitelisted
 class enums (unknown classes only as per-capture HMAC tokens), UIA name length
 and empty status, bounded `ApexCopierTab` and owning TabItem counts, and exact
-text match counts for the two reviewed public Apex titles. It emits no raw
+text match counts for the two reviewed public Apex titles. Tree results carry
+`tree_probe_status`, a closed `tree_failure` enum, and a `tree_counts_scope`:
+`complete_tree` means the bounded walk finished; `processed_prefix` means
+counts cover only nodes fully processed before the time or node limit; and
+`none` means a structural/provider error invalidated the walk and every tree
+count is null. Prefix counts cannot establish tree-wide counts or uniqueness.
+The tree walk has a 2.5-second budget to leave time for final identity
+revalidation. The root's fixed native/UIA identity, title and class metadata
+remain available when the tree walk is bounded or unavailable, but are emitted
+only after that final revalidation succeeds. It emits no raw
 title, UIA name, class name, runtime ID, account, or control text. Candidate
 traversal is limited to 256 nodes and rejects repeated runtime IDs. The
 result is stored as `known-window-candidate.json` and remains
