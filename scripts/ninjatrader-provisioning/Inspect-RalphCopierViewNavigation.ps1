@@ -23,6 +23,31 @@ try {
  $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]($WindowHandle -band 0xFFFFFFFFL))
  if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window' }
  $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+ $windowCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window)
+ function Assert-SelectionAllowed {
+   Assert-Target
+   $liveRoot=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]($WindowHandle -band 0xFFFFFFFFL))
+   if (-not $liveRoot -or $liveRoot.Current.ProcessId -ne $ExpectedProcessId -or
+       (Rid $liveRoot) -ne (Rid $root)) { throw 'root_changed' }
+   $rootEnabled=[bool]$liveRoot.Current.IsEnabled
+   # Refuse same-process modal windows without closing or dismissing them.
+   $topWindows=[System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+       [System.Windows.Automation.TreeScope]::Children,$windowCondition)
+   $modalFound=$false
+   foreach($candidateWindow in $topWindows) {
+     if ($candidateWindow.Current.ProcessId -ne $ExpectedProcessId -or
+         (Rid $candidateWindow) -eq (Rid $root)) { continue }
+     try {
+       if ([bool]$candidateWindow.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.IsModal) {
+         $modalFound=$true
+       }
+     } catch {
+       throw 'modal_probe_failed'
+     }
+   }
+   if (-not $rootEnabled) { throw 'root_disabled' }
+   if ($modalFound) { throw 'owned_modal_window' }
+ }
  $apexCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @([System.Windows.Automation.AutomationElement]::ClassNameProperty,'ApexCopierTab')
  $tabCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TabItem)
  $apexNodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$apexCondition)
@@ -65,13 +90,16 @@ try {
    $nested=$item.FindAll([System.Windows.Automation.TreeScope]::Descendants,$apexCondition)
    if ($nested.Count -gt 1) { throw 'copier_ambiguous' }; if ($nested.Count -eq 1) { $isCopier=$true }
    $itemId=Rid $item; $memberElements[$itemId]=$item
-   $records+=,[ordered]@{id=$itemId;parent=$parentId;selected=$isSelected;copier=$isCopier;name=[string]$item.Current.Name}
+   $records+=,[ordered]@{id=$itemId;parent=$parentId;selected=$isSelected;copier=$isCopier;
+                        classification=$(if($isCopier){'proven_copier'}else{'unclassified'});
+                        class_name=[string]$item.Current.ClassName;name=[string]$item.Current.Name}
  }
  $selected=@($records|Where-Object {$_.selected})
  if ($selected.Count -ne 1 -or -not $selected[0].copier) { throw 'selected_copier_tab' }
  $members=@($records|Where-Object {$_.parent -ceq $parentId})
  if ($members.Count -lt 1 -or $members.Count -gt 128) { throw 'tab_bound' }
- $jsonMembers=ConvertTo-Json -InputObject @($members|ForEach-Object {[ordered]@{id=$_.id;copier=$_.copier}}) -Compress
+ # Pin stable TabItem membership only; content proof can change when a view realizes.
+ $jsonMembers=ConvertTo-Json -InputObject @($members|ForEach-Object {$_.id}) -Compress
  $sha=[Security.Cryptography.SHA256]::Create()
  $membershipDigest=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($jsonMembers)))).Replace('-','').ToLowerInvariant()
  if ($ParentRuntimeId -and $parentId -cne $ParentRuntimeId) { throw 'parent_changed' }
@@ -83,6 +111,7 @@ try {
    if (-not $memberElements.ContainsKey($TargetRuntimeId)) { throw 'target_ambiguous' }
    $target=$memberElements[$TargetRuntimeId]
    Owned $target
+   Assert-SelectionAllowed
    # The sole mutating UI operation: selection of this existing TabItem.
    $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
    Assert-Target
@@ -100,7 +129,7 @@ try {
  if ($Operation -eq 'inspect' -and [string]$freshSelection[0].id -cne $TargetRuntimeId) { throw 'inspect_target_not_selected' }
  $hmac=New-Object Security.Cryptography.HMACSHA256
  function Token([string]$v) { if ($v.Length -gt 256) { throw 'text_bound' }; return ([BitConverter]::ToString($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($v)))).Replace('-','').ToLowerInvariant() }
- $output=[ordered]@{ok=$true;operation=$Operation;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;start_ticks=$ExpectedStartTicks;window_handle=[long]($WindowHandle -band 0xFFFFFFFFL);root_runtime_id=(Rid $root);parent_runtime_id=$parentId;membership_digest=$membershipDigest;members=@($members|ForEach-Object {[ordered]@{runtime_id=$_.id;tab_token=(Token $_.name);copier=[bool]$_.copier;selected=([string]$_.id -ceq [string]$freshSelection[0].id)}});selected_runtime_id=[string]$freshSelection[0].id;captured_at=[DateTime]::UtcNow.ToString('o')}
+ $output=[ordered]@{ok=$true;operation=$Operation;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;start_ticks=$ExpectedStartTicks;window_handle=[long]($WindowHandle -band 0xFFFFFFFFL);root_runtime_id=(Rid $root);parent_runtime_id=$parentId;membership_digest=$membershipDigest;members=@($members|ForEach-Object {[ordered]@{runtime_id=$_.id;tab_token=(Token $_.name);copier=[bool]$_.copier;classification=$_.classification;class_name=$_.class_name;selected=([string]$_.id -ceq [string]$freshSelection[0].id)}});selected_runtime_id=[string]$freshSelection[0].id;captured_at=[DateTime]::UtcNow.ToString('o')}
  if ($Operation -eq 'inspect') {
    if (-not $memberElements.ContainsKey($TargetRuntimeId)) { throw 'inspect_target_not_selected' }
    $tab=$memberElements[$TargetRuntimeId]

@@ -95,10 +95,14 @@ def _fixed_snapshot(value, identity, parent=None):
     ids = []
     selected = []
     for item in value['members']:
-        if (type(item) is not dict or set(item) != {'runtime_id', 'tab_token', 'copier', 'selected'} or
+        if (type(item) is not dict or set(item) != {
+                'runtime_id', 'tab_token', 'copier', 'classification', 'class_name', 'selected'} or
                 not isinstance(item['runtime_id'], str) or not RUNTIME_ID.fullmatch(item['runtime_id']) or
                 not isinstance(item['tab_token'], str) or not TOKEN.fullmatch(item['tab_token']) or
-                type(item['copier']) is not bool or type(item['selected']) is not bool):
+                type(item['copier']) is not bool or type(item['selected']) is not bool or
+                item['class_name'] != 'TabItem' or
+                item['classification'] not in ('proven_copier', 'unclassified') or
+                item['copier'] != (item['classification'] == 'proven_copier')):
             raise NavigationError('snapshot_schema')
         ids.append(item['runtime_id'])
         if item['selected']:
@@ -114,8 +118,8 @@ def _same_membership(before, after):
     return (before['root_runtime_id'] == after['root_runtime_id'] and
             before['parent_runtime_id'] == after['parent_runtime_id'] and
             before['membership_digest'] == after['membership_digest'] and
-            [(x['runtime_id'], x['copier']) for x in before['members']] ==
-            [(x['runtime_id'], x['copier']) for x in after['members']])
+            [x['runtime_id'] for x in before['members']] ==
+            [x['runtime_id'] for x in after['members']])
 
 
 def _safe_to_restore(session):
@@ -133,15 +137,24 @@ def _digest_tab(item):
 
 
 def navigate(session, identity, observations=None, bridge=None):
-    """Visit each already-present copier TabItem and restore the original view."""
+    """Inspect proven copier views; never infer unseen content from TabItems."""
     native = bridge or _native
     started = time.monotonic()
+    timeout_dispatched = False
     def action(operation, *, parent='', target='', membership='', restoring=False):
+        nonlocal timeout_dispatched
         remaining = MAX_TOTAL_SECONDS - (time.monotonic() - started)
         if remaining <= 0 or (not restoring and remaining <= RESTORE_RESERVE_SECONDS):
             raise NavigationError('total_time_bound')
-        value = session.action(native, identity, operation, parent=parent, target=target,
-                               membership=membership, timeout=min(STEP_TIMEOUT, remaining))
+        try:
+            value = session.action(native, identity, operation, parent=parent, target=target,
+                                   membership=membership, timeout=min(STEP_TIMEOUT, remaining))
+        except NavigationError as exc:
+            if exc.code == 'native_step_timeout':
+                # Once an action call times out its side effect is ambiguous.
+                # This latch is never cleared by a later snapshot.
+                timeout_dispatched = True
+            raise
         if type(value) is not dict or value.get('operation') != operation:
             raise NavigationError('native_step_schema')
         return value
@@ -152,6 +165,7 @@ def navigate(session, identity, observations=None, bridge=None):
     original = first['selected_runtime_id']
     parent = first['parent_runtime_id']
     members = [item for item in first['members'] if item['copier']]
+    skipped = [item for item in first['members'] if item['classification'] == 'unclassified']
     if not members or len(members) > MAX_TABS:
         raise NavigationError('copier_membership')
     visited = []
@@ -186,6 +200,12 @@ def navigate(session, identity, observations=None, bridge=None):
                     if not _same_membership(first, reconciled):
                         unresolved = True
                         raise NavigationError('action_reconciliation_membership') from None
+                    if timeout_dispatched:
+                        current = reconciled['selected_runtime_id']
+                        unresolved = True
+                        # A visible target after timeout is only a reconciliation
+                        # observation; the timed-out Select never receives an ack.
+                        raise NavigationError('native_step_timeout') from None
                     if reconciled['selected_runtime_id'] == target:
                         selected = reconciled
                     elif reconciled['selected_runtime_id'] == current and not (
@@ -229,7 +249,10 @@ def navigate(session, identity, observations=None, bridge=None):
         failure = NavigationError('session_action_failed')
     finally:
         # Restore only after a resolved state and while all custody checks still pass.
-        if not unresolved and current != original:
+        if timeout_dispatched:
+            unresolved = True
+            failure = failure or NavigationError('native_step_timeout')
+        elif not unresolved and current != original:
             try:
                 _safe_to_restore(session)
                 fresh = _fixed_snapshot(action('snapshot', parent=parent, restoring=True), identity, parent)
@@ -240,11 +263,10 @@ def navigate(session, identity, observations=None, bridge=None):
                                              target=original, membership=fresh['membership_digest']),
                                              identity, parent)
                 except NavigationError as exc:
-                    if exc.code != 'native_step_timeout':
-                        raise
-                    restored = _fixed_snapshot(action('snapshot', parent=parent, restoring=True), identity, parent)
-                    if restored['selected_runtime_id'] != original:
-                        raise NavigationError('restore_timeout_unresolved') from None
+                    if exc.code == 'native_step_timeout':
+                        unresolved = True
+                        raise NavigationError('native_step_timeout') from None
+                    raise
                 if not _same_membership(first, restored) or restored['selected_runtime_id'] != original:
                     raise NavigationError('restore_verification')
                 current = original
@@ -258,9 +280,18 @@ def navigate(session, identity, observations=None, bridge=None):
             restore_outcome = ('unresolved' if unresolved else 'restored' if restored_original else
                                'original_view_retained' if current == original else 'not_restored')
             observations.append({'restore_outcome': restore_outcome,
-                                 'visited_tab_digests': [item['tab_digest'] for item in visited]})
+                                 'visited_tab_digests': [item['tab_digest'] for item in visited],
+                                 'tab_inventory_count': len(first['members']),
+                                 'proven_copier_tab_count': len(members),
+                                 'skipped_unclassified_tab_count': len(skipped)})
             session._session['view_navigation_visited_tab_digests'] = [item['tab_digest'] for item in visited]
             session._session['view_navigation_restore_outcome'] = restore_outcome
+            session._session['view_navigation_tab_inventory_count'] = len(first['members'])
+            session._session['view_navigation_proven_copier_tab_count'] = len(members)
+            session._session['view_navigation_skipped_unclassified_tab_count'] = len(skipped)
+            session._session['view_navigation_select_state'] = (
+                'unknown_after_timeout' if timeout_dispatched else 'resolved'
+            )
             session._session['view_navigation_authoritative_topology'] = False
             session._session['view_navigation_complete'] = False
     if failure is not None:
@@ -287,9 +318,16 @@ def collect(identity, *, bridge=None):
             navigate(session, target, observations, bridge=bridge)
         except recorder.inspector.PassiveInspectionError as exc:
             if not any('restore_outcome' in item for item in observations):
-                observations.append({'restore_outcome': 'not_attempted', 'visited_tab_digests': []})
+                observations.append({'restore_outcome': 'not_attempted', 'visited_tab_digests': [],
+                                     'tab_inventory_count': None,
+                                     'proven_copier_tab_count': None,
+                                     'skipped_unclassified_tab_count': None})
                 session._session['view_navigation_visited_tab_digests'] = []
                 session._session['view_navigation_restore_outcome'] = 'not_attempted'
+                session._session['view_navigation_tab_inventory_count'] = None
+                session._session['view_navigation_proven_copier_tab_count'] = None
+                session._session['view_navigation_skipped_unclassified_tab_count'] = None
+                session._session['view_navigation_select_state'] = 'not_attempted'
                 session._session['view_navigation_authoritative_topology'] = False
                 session._session['view_navigation_complete'] = False
             raise

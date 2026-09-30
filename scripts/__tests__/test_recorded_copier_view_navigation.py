@@ -41,15 +41,20 @@ class Session:
 
 def _item(index, selected, copier=True):
     return {'runtime_id': f'{index},{index+1}', 'tab_token': f'{index:064x}',
-            'copier': copier, 'selected': selected}
+            'copier': copier, 'classification': 'proven_copier' if copier else 'unclassified',
+            'class_name': 'TabItem', 'selected': selected}
 
 
 class Bridge:
-    def __init__(self, timeout_target=None, mutate=None):
+    def __init__(self, timeout_target=None, mutate=None, timeout_visible=False,
+                 timeout_operation='select', unclassified_ids=()):
         self.current = '1,2'
         self.items = [_item(1, True), _item(3, False), _item(5, False)]
         self.calls = []
         self.timeout_target = timeout_target
+        self.timeout_visible = timeout_visible
+        self.timeout_operation = timeout_operation
+        self.unclassified_ids = set(unclassified_ids)
         self.mutate = mutate
         self.did_timeout = False
         self.snapshot_count = 0
@@ -62,10 +67,15 @@ class Bridge:
             if self.mutate == 'membership' and self.snapshot_count == 2:
                 self.items.append(_item(9, False))
                 self.mutate = None
-        if operation == 'select':
-            if self.timeout_target == target and not self.did_timeout:
+        if operation == self.timeout_operation:
+            timeout_matches = (target == self.timeout_target if operation == 'select'
+                               else (target or self.current) == self.timeout_target)
+            if timeout_matches and not self.did_timeout:
                 self.did_timeout = True
+                if self.timeout_visible and operation == 'select':
+                    self.current = target
                 raise nav.NavigationError('native_step_timeout')
+        if operation == 'select':
             self.current = target
         if operation == 'inspect':
             pass
@@ -75,6 +85,9 @@ class Bridge:
             if self.rotate_tokens:
                 copy['tab_token'] = f'{(int(copy["tab_token"], 16) + len(self.calls)):064x}'
             copy['selected'] = copy['runtime_id'] == self.current
+            if copy['runtime_id'] in self.unclassified_ids:
+                copy['copier'] = False
+                copy['classification'] = 'unclassified'
             items.append(copy)
         result = {'ok': True, 'operation': operation, 'process_id': identity[0],
                   'session_id': identity[1], 'start_ticks': identity[2],
@@ -100,6 +113,9 @@ def test_visits_existing_members_and_restores_original_with_each_action_brokered
     assert bridge.current == '1,2'
     assert bridge.calls.count(('select', '1,2')) == 1
     assert observations[-1]['restore_outcome'] == 'restored'
+    assert observations[-1]['tab_inventory_count'] == 3
+    assert observations[-1]['proven_copier_tab_count'] == 3
+    assert observations[-1]['skipped_unclassified_tab_count'] == 0
     assert session.calls.count('select') == 3
     assert all(x['complete'] is False and x['authoritative_topology'] is False for x in observations[:-1])
 
@@ -116,12 +132,83 @@ def test_membership_pin_does_not_require_reusing_private_hmac_salts():
 def test_timeout_reconciliation_requires_requested_target_and_never_retries_or_restores():
     session = Session()
     bridge = Bridge(timeout_target='3,4')
-    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='action_timeout_unresolved'):
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
         nav.navigate(session, IDENTITY, [], bridge)
     assert bridge.calls == [('snapshot', ''), ('snapshot', ''), ('inspect', '1,2'),
                             ('snapshot', ''), ('select', '3,4'), ('snapshot', '')]
     assert all(operation != 'select' for operation, _ in bridge.calls[5:])
     assert bridge.current == '1,2'
+
+
+
+def test_timeout_visible_target_is_not_acknowledged_and_never_triggers_another_select_or_restore():
+    session = Session()
+    bridge = Bridge(timeout_target='3,4', timeout_visible=True)
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    assert bridge.current == '3,4'  # Reconciliation saw it, but it was not acknowledged.
+    timeout_index = bridge.calls.index(('select', '3,4'))
+    assert all(operation != 'select' for operation, _ in bridge.calls[timeout_index + 1:])
+    assert observations[-1]['restore_outcome'] == 'unresolved'
+    assert session._session['view_navigation_select_state'] == 'unknown_after_timeout'
+    assert session._session['view_navigation_complete'] is False
+
+
+def test_restoration_timeout_is_not_acknowledged_or_retried():
+    session = Session()
+    bridge = Bridge(timeout_target='1,2', timeout_visible=True)
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    assert bridge.current == '1,2'  # Visible after timeout is still unacknowledged.
+    timeout_index = len(bridge.calls) - 1
+    assert bridge.calls[timeout_index] == ('select', '1,2')
+    assert not any(operation in ('select', 'inspect') for operation, _ in bridge.calls[timeout_index + 1:])
+    assert observations[-1]['restore_outcome'] == 'unresolved'
+
+
+def test_inspect_timeout_is_sticky_and_suppresses_restoration():
+    session = Session()
+    bridge = Bridge(timeout_target='3,4', timeout_operation='inspect')
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    assert bridge.current == '3,4'
+    assert not any(operation == 'select' for operation, _ in bridge.calls[bridge.calls.index(('inspect', '3,4')) + 1:])
+    assert observations[-1]['restore_outcome'] == 'unresolved'
+
+
+def test_tab_inventory_reports_unclassified_children_as_skipped_without_selecting_them():
+    session = Session()
+    bridge = Bridge(unclassified_ids={'3,4', '5,6'})
+    # Add further TabItems to model the fresh host inventory while their views remain unrealized.
+    bridge.items.extend(_item(index, False, copier=False) for index in range(7, 17, 2))
+    bridge.unclassified_ids.update(item['runtime_id'] for item in bridge.items[1:])
+    observations = []
+    visited = nav.navigate(session, IDENTITY, observations, bridge)
+    assert len(visited) == 1
+    assert bridge.current == '1,2'
+    assert not any(operation == 'select' for operation, _ in bridge.calls)
+    assert observations[-1]['tab_inventory_count'] == 8
+    assert observations[-1]['proven_copier_tab_count'] == 1
+    assert observations[-1]['skipped_unclassified_tab_count'] == 7
+    assert session._session['view_navigation_tab_inventory_count'] == 8
+    assert session._session['view_navigation_proven_copier_tab_count'] == 1
+    assert session._session['view_navigation_skipped_unclassified_tab_count'] == 7
+
+
+def test_windows_bridge_checks_enabled_root_and_owned_modal_before_each_select():
+    source = nav.CHILD.read_text()
+    gate = source.index('function Assert-SelectionAllowed')
+    select = source.index('.Select()')
+    assert gate < select
+    before = source[gate:select]
+    assert '$liveRoot.Current.IsEnabled' in before
+    assert '[System.Windows.Automation.WindowPattern]::Pattern' in before
+    assert 'owned_modal_window' in before
+    assert source.rindex('Assert-SelectionAllowed', 0, select) < select
+    assert 'CloseMainWindow' not in source and '.Close()' not in source and 'SendKeys' not in source
 
 
 def test_changed_membership_blocks_selection_and_keeps_original_view():

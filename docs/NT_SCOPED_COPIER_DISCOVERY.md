@@ -133,11 +133,17 @@ mirrored-fill proof must be recorded separately from this read-only observation.
 ## Recorded view-navigation collector (#1617)
 
 `collect_recorded_copier_view_navigation.py` is the narrow view-only exception
-described in `NT_SHARED_CONSOLE.md`. It visits existing copier `TabItem`s only
-within the uniquely selected copier tab's fixed parent group, reads each
-selected view, then restores the original selection when custody and all
-identity checks remain valid. It does not create tabs or call buttons, scroll,
-or write account, instrument, filter, ratio, cross-trade, or armed values.
+described in `NT_SHARED_CONSOLE.md`. It inventories `TabItem` children only
+within the uniquely selected copier tab's fixed parent group. It inspects the
+selected item and navigates only to sibling items whose copier identity is
+structurally proven; an unselected item's unrealized content is `unclassified`,
+not evidence that it is or is not a copier. The report includes total,
+proven-copier, and skipped-unclassified counts. The collector does not select
+unclassified tabs, create tabs, call buttons, scroll, or write account,
+instrument, filter, ratio, cross-trade, or armed values. With the current
+8-item inventory where only the selected view exposes `ApexCopierTab`, it can
+inspect that one proven view and reports the other seven as skipped; the result
+remains diagnostic-only and incomplete.
 
 The invocation still requires a fresh preflight of NinjaTrader PID, session,
 UTC start ticks, and root HWND from the active Administrator console. Do not
@@ -173,12 +179,16 @@ matching lease generation, clean recorder scrub, stopped capture, and verified
 artifacts. A timeout, restore failure, custody failure, identity change, or
 `NOT_READY` result is a failed attempt.
 
-Before each selection, the native bridge verifies the current process/session/
-start/HWND, the same root and copier-tab parent runtime IDs, bounded current
-membership, and unique target membership. It selects one existing copier tab
-through one recorded `session.action(...)`, then confirms the unique selected
-runtime identity. Each native step has a six-second deadline, the whole walk
-has a 180-second budget, and the selected parent is limited to 128 tab items.
+Before each selection (including restoration), the native bridge verifies the
+current process/session/start/HWND, the same root and copier-tab parent runtime
+IDs, bounded current membership, unique target membership, an enabled root
+window, and no same-process modal window. A refusal does not dismiss the modal.
+It selects one existing, structurally proven copier tab through one recorded
+`session.action(...)`, then confirms the unique selected runtime identity. The
+membership digest pins stable TabItem runtime IDs only; realized content
+classification may change without pretending the inventory changed. Each
+native step has a six-second deadline, the whole walk has a 180-second budget,
+and the selected parent is limited to 128 tab items.
 Each result includes per-capture HMAC tokens for the tab and
 actual account/instrument selector values; it emits only fixed exact-match
 booleans for `SimRalph-Test`, `SimRalph-147`, and only the reviewed exact
@@ -190,13 +200,16 @@ inferred to be empty. A public version is retained only when the fixed window ti
 semantically identified header binding is exposed. Every output explicitly
 sets `authoritative_topology=false` and `complete=false`.
 
-A native selection timeout is unknown. The collector takes a fresh bounded
-snapshot to reconcile the selected item and current membership. It issues no
-retry; if the requested selection is not uniquely visible under unchanged
-membership, it records the sanitized failure and does not select another tab
-or restore. Normal errors restore the original view only while recorder lease,
-capture, active-session identity, and RDP/human latch checks still pass. If any
-of those checks fail, it does not attempt restoration. Signed evidence retains
-only visited-tab digests, a fixed failure code, and the restoration outcome.
+Any dispatched native-step timeout is a sticky unknown outcome. The collector
+may take one fresh bounded snapshot to record the observed selection and
+membership, but that observation never acknowledges completion. It never issues
+another selection or attempts restoration after a timeout, even if the target
+appears selected. A timed-out restoration is also unresolved; it is not retried
+or acknowledged from a later visible state. Normal non-timeout errors restore
+the original view only while recorder lease, capture, active-session identity,
+and RDP/human latch checks still pass. If any of those checks fail, it does not
+attempt restoration. Signed evidence retains only visited-tab digests,
+per-inventory proven/skipped counts, a fixed failure code, and the restoration
+outcome.
 Such a result is diagnostic only and cannot establish copier coverage,
 authority, or readiness for a route write.
