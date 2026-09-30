@@ -1109,19 +1109,19 @@ def test_dll_covers_five_minute_signals_by_actionable_close_without_future_fill(
     """
     strategy = (
         1326, "bb_fade", "NG.v.0",
-        '{"base_timeframe":"5m"}', "Apex seat", 1.0, 600, 0.0,
+        '{"base_timeframe":"5m"}', "Apex seat", 1.0, 1200, 0.0,
     )
     entries = [
         {"time": pd.Timestamp(f"2026-06-22 {hhmm}:00", tz="UTC"), "action": action}
         for hhmm, action in (
-            ("14:50", "Buy"),  # actual live fill pairs here after the signal bar closes
+            ("14:50", "Sell"), # actual live fill pairs here after the signal bar closes
             ("14:55", "Sell"), # label precedes DLL; actionable close is 15:00
             ("15:00", "Sell"),
             ("15:05", "Sell"),
             ("15:10", "Sell"),
         )
     ]
-    live = [{"opened_at": pd.Timestamp("2026-06-22 14:55:11"), "action": "Buy", "pnl": -1200}]
+    live = [{"opened_at": pd.Timestamp("2026-06-22 14:55:11"), "action": "Sell", "pnl": -1200}]
     log = {
         "daily_loss_limit_strategy_ids": {1326},
         "risk_gate_cutoff_ts_by_strategy_reason": {
@@ -1129,13 +1129,29 @@ def test_dll_covers_five_minute_signals_by_actionable_close_without_future_fill(
         },
     }
 
-    category, detail = M.classify_divergence(
-        strategy, entries, live, [], 5, log
+    # Replay now compares the 5m action close to the same live fill. Three
+    # unmatched post-cutoff signals remain near the actual live event and stay
+    # available for matching; the last is outside the proximity guard and is
+    # suppressed by the evidenced DLL window.
+    filtered, note = M.apply_risk_gate_to_bt_entries(
+        entries, 1326, log, live, 900, base_timeframe="5m"
     )
+    assert len(filtered) == 4
+    assert note is not None and "daily_loss_limit" in note
+
+    # The stop assessment uses the identical close-time/directional pairing
+    # convention and sees every original unmatched signal after the cutoff.
+    stop_category, stop_detail = M._permissible_stop_assessment(
+        strategy, entries, live, log, 900
+    )
+    assert stop_category == "D_RISK_GATE", stop_detail
+    assert "precedes all 4 unmatched BT submission(s)" in stop_detail
+
+    category, detail = M.classify_divergence(strategy, filtered, live, [], 5, log)
 
     assert category == "D_RISK_GATE", detail
     assert "daily_loss_limit" in detail
-    assert "precedes all 4 unmatched BT submission(s)" in detail
+    assert "precedes all 3 unmatched BT submission(s)" in detail
     assert "future fill" not in detail
 
 
@@ -1156,6 +1172,81 @@ def test_actionable_close_keeps_pre_dll_missing_signal_hard():
 
     assert category == "I_SUPPRESSION_DIVERGENCE"
     assert "1 unmatched BT submission(s) occurred outside every evidenced stop window" in detail
+
+
+@pytest.mark.parametrize(
+    ("window_key", "expected_reason"),
+    [
+        ("operator_disable_windows_by_strategy", "operator_disable"),
+        ("lifecycle_stop_windows_by_strategy", "graduation_or_payout_lifecycle_stop"),
+    ],
+)
+def test_bounded_stop_does_not_hide_bar_whose_close_follows_release(
+    window_key, expected_reason
+):
+    strategy = (5, "mr", "ES.v.0", '{"base_timeframe":"5m"}')
+    # Each label is inside the held window; each actionable close is after
+    # re-enable. Three misses route through the suppression classifier rather
+    # than its separate one-or-two-trade timing-drift bucket.
+    entries = [_e(ts) for ts in ("14:55", "14:56", "14:57")]
+    log = {window_key: {5: [(_dt("14:30"), _dt("14:58"))]}}
+
+    replayed, note = M.apply_risk_gate_to_bt_entries(
+        entries, 5, log, base_timeframe="5m"
+    )
+    category, detail = M.classify_divergence(strategy, entries, [], [], 5, log)
+
+    assert replayed == entries and note is None
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "3 unmatched BT submission(s) occurred outside every evidenced stop window" in detail
+    assert expected_reason not in detail or "outside" in detail
+
+
+@pytest.mark.parametrize(
+    ("window_key", "stop_name"),
+    [
+        ("operator_disable_windows_by_strategy", "operator_disable"),
+        ("lifecycle_stop_windows_by_strategy", "graduation_or_payout_lifecycle_stop"),
+    ],
+)
+def test_bounded_stop_replays_bar_whose_actionable_close_is_inside_window(
+    window_key, stop_name
+):
+    entry = _e("14:50")  # actionable close 14:55, inside 14:30–14:58
+    log = {window_key: {5: [(_dt("14:30"), _dt("14:58"))]}}
+
+    replayed, note = M.apply_risk_gate_to_bt_entries(
+        [entry], 5, log, base_timeframe="5m"
+    )
+
+    assert replayed == []
+    assert note is not None and stop_name in note
+
+
+def test_live_fill_near_actionable_close_is_retained_by_replay_guard():
+    entry = _e("14:55")
+    log = {"operator_disable_windows_by_strategy": {5: [(_dt("14:30"), None)]}}
+    live = [_live("15:01")]
+
+    replayed, note = M.apply_risk_gate_to_bt_entries(
+        [entry], 5, log, live, timing_tolerance_secs=180,
+        base_timeframe="5m",
+    )
+
+    assert replayed == [entry]
+    assert note is None
+
+
+def test_explicit_malformed_replay_timeframe_keeps_entries_and_does_not_demote():
+    entry = _e("15:00")
+    log = {"operator_disable_windows_by_strategy": {5: [(_dt("14:30"), None)]}}
+
+    replayed, note = M.apply_risk_gate_to_bt_entries(
+        [entry], 5, log, base_timeframe="5x"
+    )
+
+    assert replayed == [entry]
+    assert note is None
 
 
 @pytest.mark.parametrize(

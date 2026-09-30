@@ -27,6 +27,11 @@ reproduction used the exact attested live 1m ledger and pre-session context afte
 the current overlapping parquet rows disagreed with that ledger. It reproduced
 the four original signals. No conflicting source was silently accepted.
 
+Stop-window replay, nearby-fill protection and stop assessment use the same
+actionable bar-close convention. A signal closing after operator re-enable or
+lifecycle release remains an unexplained miss even when its bar started during
+the stop. Unsupported timeframe evidence cannot justify suppressing a signal.
+
 The change retains configured positive daily-loss stops, graduation/payout
 stops, operator disable, selected session/position behavior, and actual broker
 restrictions. It neither submits test orders nor changes strategy parameters.

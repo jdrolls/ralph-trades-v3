@@ -2297,8 +2297,44 @@ def _permissible_gate_windows(log_info, strategy_id):
     return windows
 
 
+_UNSPECIFIED_BASE_TIMEFRAME = object()
+
+
+def _actionable_close_offset(base_timeframe=_UNSPECIFIED_BASE_TIMEFRAME):
+    """Resolve an explicit strategy timeframe to its signal-bar close offset.
+
+    A missing timeframe is legacy evidence and retains the historical label-time
+    behavior. An explicitly malformed or unsupported value fails closed: callers
+    must keep BT entries and must not claim that a stop explains them.
+    """
+    if base_timeframe is _UNSPECIFIED_BASE_TIMEFRAME:
+        return pd.Timedelta(0), None
+    if not isinstance(base_timeframe, str) or base_timeframe not in TF_MINUTES:
+        return None, "base_timeframe is unavailable or unsupported"
+    return pd.Timedelta(minutes=TF_MINUTES[base_timeframe]), None
+
+
+def _strategy_actionable_close_offset(strategy):
+    """Read an optional explicit timeframe from a strategy row's params field."""
+    params_raw = strategy[3] if len(strategy) > 3 else None
+    if params_raw in (None, ""):
+        return _actionable_close_offset()
+    if isinstance(params_raw, str):
+        try:
+            params_raw = json.loads(params_raw)
+        except (TypeError, ValueError):
+            return None, "base_timeframe metadata is malformed"
+    if not isinstance(params_raw, dict):
+        return None, "base_timeframe metadata is malformed"
+    # Signal generation uses params.get("base_timeframe", "1m"). Mirror that
+    # default for real rows with a valid params object. Only rows with no params
+    # metadata at all retain the legacy label-time convention.
+    return _actionable_close_offset(params_raw.get("base_timeframe", "1m"))
+
+
 def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=None,
-                                  timing_tolerance_secs=0):
+                                  timing_tolerance_secs=0,
+                                  base_timeframe=_UNSPECIFIED_BASE_TIMEFRAME):
     """#761 Workstream A (A2 — replay live's logged gate events). Drop BT counterfactual
     entries that fall AFTER live's OWN logged risk-gate event for this strategy, so the
     backtest declines the same trades live's risk manager declined — bringing the BT up
@@ -2326,6 +2362,10 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     """
     if not entries or not log_info:
         return entries, None
+
+    bar_close_offset, timeframe_error = _actionable_close_offset(base_timeframe)
+    if timeframe_error:
+        return entries, None  # cannot safely replay a stop without actionable times
 
     windows = _permissible_gate_windows(log_info, strategy_id)
     if not windows:
@@ -2355,10 +2395,16 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
                 return reason, cutoff_start, cutoff_end
         return None
 
+    try:
+        actionable_times = [
+            _ts_naive(e["time"]) + bar_close_offset for e in entries
+        ]
+    except (KeyError, TypeError, ValueError):
+        return entries, None  # malformed time evidence must not partially suppress
+
     kept, suppressed = [], 0
     matched_windows = []
-    for e in entries:
-        et = _ts_naive(e["time"])
+    for e, et in zip(entries, actionable_times):
         window = _matching_window(et)
         if window is not None and not _live_near(et):
             suppressed += 1            # live genuinely declined this in-gate-window signal
@@ -2427,33 +2473,13 @@ def _permissible_stop_assessment(
             )
         return None, None
     try:
-        # Historical test/report rows sometimes omit strategy params entirely;
-        # preserve their old label-time comparison. For a production row with
-        # an explicit base_timeframe, both the BT/live pairing and gate-window
-        # comparison use the signal bar's actionable close. A malformed or
-        # unsupported explicit timeframe cannot safely establish a stop.
-        explicit_tf = None
-        params_raw = strategy[3] if len(strategy) > 3 else None
-        if params_raw not in (None, ""):
-            if isinstance(params_raw, str):
-                params_raw = json.loads(params_raw)
-            if not isinstance(params_raw, dict):
-                return (
-                    None,
-                    "A permissible stop was positively logged, but BT base_timeframe "
-                    "metadata is malformed; cannot establish actionable close times",
-                )
-            if "base_timeframe" in params_raw:
-                explicit_tf = params_raw["base_timeframe"]
-                if not isinstance(explicit_tf, str) or explicit_tf not in TF_MINUTES:
-                    return (
-                        None,
-                        "A permissible stop was positively logged, but BT base_timeframe "
-                        "is unavailable or unsupported; cannot establish actionable close times",
-                    )
-        bar_close_offset = pd.Timedelta(
-            minutes=TF_MINUTES[explicit_tf] if explicit_tf is not None else 0
-        )
+        bar_close_offset, timeframe_error = _strategy_actionable_close_offset(strategy)
+        if timeframe_error:
+            return (
+                None,
+                "A permissible stop was positively logged, but BT "
+                f"{timeframe_error}; cannot establish actionable close times",
+            )
         pairing_entries = bt_entries
         if bar_close_offset:
             pairing_entries = [
@@ -10565,8 +10591,10 @@ def main() -> int:
             pw_note = None
             if entries:
                 _gate_tol = TF_MINUTES.get(params.get("base_timeframe", "1m"), 1) * 60 * 3
+                _gate_base_tf = params.get("base_timeframe", "1m")
                 entries, gate_note = apply_risk_gate_to_bt_entries(
-                    entries, sid, log_info, live_trades, _gate_tol
+                    entries, sid, log_info, live_trades, _gate_tol,
+                    base_timeframe=_gate_base_tf,
                 )
                 # #895/#1195 — model live's max_positions / position-holding:
                 # collapse signal-only BT re-entries strictly inside a proven live-held

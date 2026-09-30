@@ -555,29 +555,6 @@ _SESSION_FLATTEN_CALENDAR_RETRY_SECONDS = 5.0
 # heartbeat loop logs+pages recovery_loop_stalled once it exceeds this age.
 _RECOVERY_STALL_WARN_SECONDS = 600
 
-# Issue #352: lower-bound grace for the NT-execution recovery entry search.
-#
-# Both `_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` search
-# `nt_executions` for the entry fill belonging to a pending order that hit the
-# 60s discard threshold. The naive bound `nt_time >= placed_at` is WRONG:
-# `placed_at` is `datetime.utcnow()` captured AFTER the order is dispatched,
-# while `nt_executions.nt_time` is the BROKER's fill clock — which is routinely
-# a fraction of a second to (observed) up to ~50s EARLIER than placed_at.
-# Measured over 30 days of Discarded-with-matching-NT-fill orders, the skew
-# `nt_time - created_at` ranged -50.3s .. +0.14s (avg -0.7s). With the tight
-# lower bound, the recovery query excluded the very fill it was looking for,
-# returned False, and the order was discarded despite a real, reconciler-
-# matched NT fill — the dominant residual cause behind same-winner forward-test
-# fill divergence (issue #352, persisting after PR #368/#372).
-#
-# 90s comfortably covers the worst observed -50.3s skew with margin. A 7-day
-# collision probe confirmed every Discarded order matched EXACTLY ONE candidate
-# entry fill in [created_at - 90s, created_at + 120s] on the same
-# account+instrument+side (max_positions=1 prevents overlapping same-side
-# entries), so widening the lower bound cannot pull in a foreign order's fill.
-NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
-
-
 # #476: a real prop-firm balance older than this is marked STALE in
 # observational max-drawdown telemetry. The balance-update timer fires
 # Mon–Fri 13:30 + 20:05 UTC, so
