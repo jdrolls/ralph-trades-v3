@@ -21,6 +21,11 @@ NATIVE_FAILURE_STAGES = frozenset({
     'root_identity', 'initial_inventory', 'pinned_parent', 'membership', 'modal',
     'selected_content', 'select_dispatch', 'postselection', 'observation',
 })
+NATIVE_PHASES = frozenset({
+    'initial_snapshot', 'inventory_snapshot', 'selection_dispatch',
+    'inspect_selected', 'unknown_reconcile_snapshot',
+    'restore_precondition_snapshot', 'restore_selection_dispatch',
+})
 MAX_TOTAL_SECONDS = 180
 RESTORE_RESERVE_SECONDS = 25
 EXTRA_SOURCE_FILES = recorder.VIEW_NAVIGATION_SOURCE_FILES
@@ -168,14 +173,28 @@ def navigate(session, identity, observations=None, bridge=None):
     started = time.monotonic()
     timeout_dispatched = False
     select_dispatch_unknown = False
+    session._session['view_navigation_native_outcome_unknown'] = False
     pinned_root_runtime_id = ''
     original_runtime_id = ''
     expected_selected_runtime_id = ''
-    def action(operation, *, parent='', target='', membership='', restoring=False):
+    def action(operation, *, parent='', target='', membership='', restoring=False, phase=''):
         nonlocal timeout_dispatched, select_dispatch_unknown, expected_selected_runtime_id
+        if phase not in NATIVE_PHASES:
+            raise NavigationError('native_phase_invalid')
         remaining = MAX_TOTAL_SECONDS - (time.monotonic() - started)
         if remaining <= 0 or (not restoring and remaining <= RESTORE_RESERVE_SECONDS):
             raise NavigationError('total_time_bound')
+        session._session['view_navigation_native_operation'] = operation
+        session._session['view_navigation_native_phase'] = phase
+        session._session['view_navigation_native_call_inflight'] = True
+        session._session['view_navigation_native_call_count'] = int(
+            session._session.get('view_navigation_native_call_count', 0)) + 1
+        if operation == 'select':
+            session._session['view_navigation_select_dispatch_count'] = int(
+                session._session.get('view_navigation_select_dispatch_count', 0)) + 1
+            if restoring:
+                session._session['view_navigation_restore_dispatch_count'] = int(
+                    session._session.get('view_navigation_restore_dispatch_count', 0)) + 1
         try:
             value = session.action(native, identity, operation, parent=parent, target=target,
                                    membership=membership,
@@ -189,18 +208,36 @@ def navigate(session, identity, observations=None, bridge=None):
                 # Once an action call times out its side effect is ambiguous.
                 # This latch is never cleared by a later snapshot.
                 timeout_dispatched = True
+                session._session['view_navigation_failed_operation'] = operation
+                session._session['view_navigation_failed_phase'] = phase
+                session._session['view_navigation_failure_kind'] = 'timeout'
+                session._session['view_navigation_native_outcome_unknown'] = True
             elif exc.code == 'native_select_dispatch':
                 # UIA may enqueue Select before its provider reports failure.
                 # A visible target after reconciliation is not an acknowledgement.
                 select_dispatch_unknown = True
+                session._session['view_navigation_failed_operation'] = operation
+                session._session['view_navigation_failed_phase'] = phase
+                session._session['view_navigation_failure_kind'] = 'dispatch_throw'
+                session._session['view_navigation_native_outcome_unknown'] = True
+            elif exc.code.startswith('native_'):
+                session._session['view_navigation_failed_operation'] = operation
+                session._session['view_navigation_failed_phase'] = phase
+                session._session['view_navigation_failure_kind'] = 'native_refusal'
+            session._session['view_navigation_native_call_inflight'] = False
             raise
         if type(value) is not dict or value.get('operation') != operation:
+            session._session['view_navigation_failed_operation'] = operation
+            session._session['view_navigation_failed_phase'] = phase
+            session._session['view_navigation_failure_kind'] = 'response_schema'
+            session._session['view_navigation_native_call_inflight'] = False
             raise NavigationError('native_step_schema')
         if operation == 'select':
             expected_selected_runtime_id = target
+        session._session['view_navigation_native_call_inflight'] = False
         return value
     try:
-        first = _fixed_snapshot(action('snapshot'), identity)
+        first = _fixed_snapshot(action('snapshot', phase='initial_snapshot'), identity)
     except NavigationError as exc:
         code = (exc.code if exc.code.startswith('native_') and
                 exc.code[len('native_'):] in NATIVE_FAILURE_STAGES else 'initial_snapshot_failed')
@@ -229,7 +266,7 @@ def navigate(session, identity, observations=None, bridge=None):
     try:
         for member in members:
             target = member['runtime_id']
-            fresh = _fixed_snapshot(action('snapshot', parent=parent), identity, parent)
+            fresh = _fixed_snapshot(action('snapshot', parent=parent, phase='inventory_snapshot'), identity, parent)
             if not _same_membership(first, fresh):
                 raise NavigationError('membership_changed')
             if fresh['selected_runtime_id'] != current:
@@ -239,7 +276,8 @@ def navigate(session, identity, observations=None, bridge=None):
                 try:
                     # A single fixed native call contains one Select and its immediate verification.
                     selected = action('select', parent=parent,
-                                               target=target, membership=fresh['membership_digest'])
+                                               target=target, membership=fresh['membership_digest'],
+                                               phase='selection_dispatch')
                     selected = _fixed_snapshot(selected, identity, parent)
                     if not _same_membership(first, selected) or selected['selected_runtime_id'] != target:
                         raise NavigationError('selection_verification')
@@ -247,7 +285,8 @@ def navigate(session, identity, observations=None, bridge=None):
                     # Any error after dispatch is reconciled before another Select or restoration.
                     # A timed-out request is only resolved when the intended target is now unique.
                     try:
-                        reconciled = _fixed_snapshot(action('snapshot', parent=parent, restoring=True), identity, parent)
+                        reconciled = _fixed_snapshot(action('snapshot', parent=parent, restoring=True,
+                                                           phase='unknown_reconcile_snapshot'), identity, parent)
                     except Exception:
                         unresolved = True
                         raise NavigationError('action_reconciliation_failed') from None
@@ -279,7 +318,8 @@ def navigate(session, identity, observations=None, bridge=None):
                 raise NavigationError('selected_content_unsupported')
             proven_ids.add(target)
             result = _fixed_snapshot(action('inspect', parent=parent,
-                                  target=target, membership=fresh['membership_digest']), identity, parent)
+                                  target=target, membership=fresh['membership_digest'],
+                                  phase='inspect_selected'), identity, parent)
             if not _same_membership(first, result) or result['selected_runtime_id'] != target:
                 raise NavigationError('observation_stale')
             required = {'account_token', 'instrument_token', 'reserved_source_match',
@@ -320,12 +360,14 @@ def navigate(session, identity, observations=None, bridge=None):
         elif not unresolved and current != original:
             try:
                 _safe_to_restore(session)
-                fresh = _fixed_snapshot(action('snapshot', parent=parent, restoring=True), identity, parent)
+                fresh = _fixed_snapshot(action('snapshot', parent=parent, restoring=True,
+                                               phase='restore_precondition_snapshot'), identity, parent)
                 if not _same_membership(first, fresh) or fresh['selected_runtime_id'] != current:
                     raise NavigationError('restore_precondition')
                 try:
                     restored = _fixed_snapshot(action('select', parent=parent, restoring=True,
-                                             target=original, membership=fresh['membership_digest']),
+                                             target=original, membership=fresh['membership_digest'],
+                                             phase='restore_selection_dispatch'),
                                              identity, parent)
                 except NavigationError as exc:
                     if exc.code in ('native_step_timeout', 'native_select_dispatch'):
