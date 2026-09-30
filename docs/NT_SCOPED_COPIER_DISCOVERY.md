@@ -291,3 +291,12 @@ values from the active console. For example:
 The collector records this as a fresh diagnostic snapshot; it does not make the
 candidate a verified application root or authorize any acknowledgement or
 interaction.
+
+Candidate failures may record only one of the fixed stages `candidate_native_identity`,
+`candidate_uia_identity`, `candidate_title_read`, `candidate_class_read`,
+`candidate_tree`, `candidate_tree_text_bound`, `candidate_parent`, or the
+shared `initial_identity`, `window_inventory`, `error_inspection`,
+`final_identity`, and `output` stages. PowerShell exception text is never
+returned or recorded. The Python collector accepts only an exact ASCII stderr
+token from this stage set; unknown text, suffixes, whitespace, or non-ASCII
+bytes collapse to the generic `child_failure` code.
