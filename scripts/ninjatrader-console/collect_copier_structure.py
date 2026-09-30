@@ -30,9 +30,12 @@ SOURCE_FILES = ('inspect_copier_structure.py', 'ninjatrader-provisioning/Inspect
 SCOPED_SOURCE_FILES = ('inspect_scoped_copier_discovery.py',
                        'ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1',
                        'ninjatrader-console/collect_scoped_copier_discovery.py')
+VIEW_NAVIGATION_SOURCE_FILES = SCOPED_SOURCE_FILES + (
+    'ninjatrader-console/collect_recorded_copier_view_navigation.py',
+    'ninjatrader-provisioning/Inspect-RalphCopierViewNavigation.ps1',)
 
 
-def native_preflight(identity, *, scoped=False):
+def native_preflight(identity, *, scoped=False, view_navigation=False):
     """Must precede even status(): a session-0 lease probe mutates the latch."""
     inspector.command(*identity)  # Same exact numeric identity validation.
     if sys.platform != 'win32' or SCRIPTS != CODE:
@@ -41,6 +44,10 @@ def native_preflight(identity, *, scoped=False):
     argv[5] = str(PREFLIGHT)
     if scoped:
         argv.append('-Scoped')
+    if view_navigation:
+        if not scoped:
+            raise RecordingError('view navigation requires scoped preflight')
+        argv.append('-ViewNavigation')
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -96,10 +103,13 @@ def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounde
 def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
             coverage='bounded_prefix', extra_source_files=()):
     extras = tuple(extra_source_files)
-    if extras and extras != SCOPED_SOURCE_FILES:
+    if extras and extras not in (SCOPED_SOURCE_FILES, VIEW_NAVIGATION_SOURCE_FILES):
         raise RecordingError('collector source manifest is not the reviewed scoped set')
     if extras:
-        native_preflight(identity, scoped=True)
+        if extras == VIEW_NAVIGATION_SOURCE_FILES:
+            native_preflight(identity, scoped=True, view_navigation=True)
+        else:
+            native_preflight(identity, scoped=True)
     else:
         native_preflight(identity)
     provenance = source_digests(extras) if extras else source_digests()
@@ -134,7 +144,9 @@ def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic
         session._session['passive_result'] = 'failed'
         try:
             if focus_fn is not None:
-                session.action(focus_fn, identity)
+                # Multi-step diagnostic workflows receive the broker and must
+                # wrap every individual native action in session.action().
+                focus_fn(session, identity)
             raw = session.action(inspect_fn, identity)
         except inspector.PassiveInspectionError as exc:
             # Signed evidence contains only this fixed classification. Never

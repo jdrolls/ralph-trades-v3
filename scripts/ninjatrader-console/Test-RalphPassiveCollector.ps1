@@ -5,7 +5,8 @@ param(
  [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedSessionId,
  [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{16,19}$')][string]$ExpectedStartTicks,
  [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle,
- [switch]$Scoped
+ [switch]$Scoped,
+ [switch]$ViewNavigation
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -41,6 +42,11 @@ public static class RalphPassiveConsoleNative {
    $sourceNames += @('inspect_scoped_copier_discovery.py',
      'ninjatrader-provisioning\Inspect-RalphScopedCopierDiscovery.ps1',
      'ninjatrader-console\collect_scoped_copier_discovery.py')
+ }
+ if ($ViewNavigation) {
+   if (-not $Scoped) { throw 'view_navigation_requires_scoped_manifest' }
+   $sourceNames += @('ninjatrader-console\collect_recorded_copier_view_navigation.py',
+     'ninjatrader-provisioning\Inspect-RalphCopierViewNavigation.ps1')
  }
  foreach ($name in $sourceNames) { $paths += Join-Path (Join-Path $root 'passive-collector\scripts') $name }
  foreach ($path in $paths) {
