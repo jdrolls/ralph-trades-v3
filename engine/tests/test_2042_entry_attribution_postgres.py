@@ -330,6 +330,7 @@ def test_non_utc_postgres_timezone_keeps_skewed_split_fill_linkage(pg, monkeypat
         conn = original_connect(*args, **kwargs)
         with conn.cursor() as cur:
             cur.execute("SET TIME ZONE 'America/Denver'")
+        conn.commit()
         return conn
 
     monkeypatch.setattr(reconciler.psycopg2, "connect", connect_mountain)
