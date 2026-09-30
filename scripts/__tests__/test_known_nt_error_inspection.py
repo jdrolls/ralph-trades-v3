@@ -83,6 +83,8 @@ def _candidate(**changes):
         'apex_copier_tab_count': 1, 'apex_copier_tab_with_owning_tab_item_count': 1,
         'compact_title_text_match_count': 1, 'spaced_title_text_match_count': 0,
         'traversed_node_count': 16,
+        'tree_probe_status': 'complete', 'tree_failure': 'none',
+        'tree_counts_scope': 'complete_tree',
     }
     value.update(changes)
     return value
@@ -204,6 +206,59 @@ def test_candidate_metadata_is_bound_to_requested_native_handle_and_redacted():
     assert candidate['apex_copier_tab_count'] == candidate['apex_copier_tab_with_owning_tab_item_count'] == 1
     assert 'ApexCopierv10.7.3' not in raw.decode()
     assert not ({'title', 'name', 'class_name', 'class', 'runtime_id', 'account'} & set(candidate))
+
+
+def test_candidate_tree_prefix_counts_are_explicitly_not_complete_tree_totals():
+    value = _observation()
+    value['candidate_metadata'] = _candidate(
+        tree_probe_status='bounded_prefix', tree_failure='node_bound',
+        tree_counts_scope='processed_prefix', traversed_node_count=16,
+        apex_copier_tab_count=1, apex_copier_tab_with_owning_tab_item_count=1)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+    tree = parsed['candidate_metadata']
+    assert tree['tree_counts_scope'] == 'processed_prefix'
+    assert tree['tree_probe_status'] == 'bounded_prefix'
+
+
+def test_candidate_tree_prefix_can_report_zero_fully_processed_nodes():
+    value = _observation()
+    value['candidate_metadata'] = _candidate(
+        tree_probe_status='bounded_prefix', tree_failure='time_bound',
+        tree_counts_scope='processed_prefix', traversed_node_count=0,
+        apex_copier_tab_count=0, apex_copier_tab_with_owning_tab_item_count=0,
+        compact_title_text_match_count=0, spaced_title_text_match_count=0)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+    assert parsed['candidate_metadata']['traversed_node_count'] == 0
+
+
+def test_candidate_tree_unavailable_clears_every_tree_count():
+    value = _observation()
+    value['candidate_metadata'] = _candidate(
+        tree_probe_status='unavailable', tree_failure='repeated_runtime_id',
+        tree_counts_scope='none', apex_copier_tab_count=None,
+        apex_copier_tab_with_owning_tab_item_count=None,
+        compact_title_text_match_count=None, spaced_title_text_match_count=None,
+        traversed_node_count=None)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+    assert parsed['candidate_metadata']['tree_failure'] == 'repeated_runtime_id'
+
+
+@pytest.mark.parametrize('change', [
+    {'tree_probe_status': 'bounded_prefix', 'tree_failure': 'none', 'tree_counts_scope': 'processed_prefix'},
+    {'tree_probe_status': 'complete', 'tree_failure': 'private exception', 'tree_counts_scope': 'complete_tree'},
+    {'tree_probe_status': 'unavailable', 'tree_failure': 'provider_error', 'tree_counts_scope': 'none',
+     'apex_copier_tab_count': None, 'apex_copier_tab_with_owning_tab_item_count': None,
+     'compact_title_text_match_count': None, 'spaced_title_text_match_count': None},
+    {'tree_probe_status': 'unavailable', 'tree_failure': 'raw provider error', 'tree_counts_scope': 'none',
+     'apex_copier_tab_count': None, 'apex_copier_tab_with_owning_tab_item_count': None,
+     'compact_title_text_match_count': None, 'spaced_title_text_match_count': None,
+     'traversed_node_count': None},
+])
+def test_candidate_tree_status_failure_and_count_consistency_is_fail_closed(change):
+    value = _observation()
+    value['candidate_metadata'] = _candidate(**change)
+    with pytest.raises(observer.KnownErrorInspectionError, match='candidate_schema'):
+        observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
 
 
 def test_unknown_candidate_classes_are_hmac_tokens_not_raw_names():
@@ -465,6 +520,16 @@ def test_candidate_observation_uses_fixed_native_uia_checks_and_redacted_counts(
     assert 'compact_title_text_match_count=' in source and 'spaced_title_text_match_count=' in source
     assert 'candidate_changed' in source and 'candidate_repeated_runtime_id' in source
     assert 'candidate_repeated_ancestor' in source and 'candidate_parent_bound' in source
+    assert "$candidateStarted.Elapsed.TotalSeconds -ge 2.5" in source
+    assert "$candidateTreeStatus='bounded_prefix'" in source
+    assert "$candidateTreeCountsScope='processed_prefix'" in source
+    assert "$candidateTreeStatus='unavailable'" in source
+    assert "$candidateTreeCountsScope='none'" in source
+    assert "'candidate_tree_time_bound'" in source and "'candidate_tree_node_bound'" in source
+    assert '$candidateNodes + $candidateQueue.Count + 2' in source
+    assert 'catch {' in source[source.index('$candidateQueue='):source.index("$failureStage='candidate_class_read'", source.index('$candidateQueue='))]
+    assert '$freshNativeTitleForm -cne $candidateMetadata.native_title_form' in source
+    assert 'tree_probe_status=$candidateTreeStatus' in source
     assert 'candidateRawTitle' not in source[source.index('$result=[ordered]@{'):]
     metadata_block = source.split('$candidateMetadata=[ordered]@{', 1)[1].split('$candidateRecord=', 1)[0]
     for raw_field in ('native_title=$candidateRawTitle', 'native_class=$candidateRawNativeClass',
@@ -477,6 +542,8 @@ def test_candidate_observation_uses_fixed_native_uia_checks_and_redacted_counts(
                            'uia_class_token=', 'apex_copier_tab_count=',
                            'apex_copier_tab_with_owning_tab_item_count=',
                            'compact_title_text_match_count=', 'spaced_title_text_match_count='):
+        assert required_field in metadata_block
+    for required_field in ('tree_probe_status=', 'tree_failure=', 'tree_counts_scope='):
         assert required_field in metadata_block
     for forbidden in ('.Invoke()', 'InvokePattern', '.Select()', '.SetFocus()', 'SetValue(',
                       'Toggle()', 'Scroll(', 'SendKeys', 'SetCursorPos', 'mouse_event'):
