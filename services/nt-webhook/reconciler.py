@@ -80,6 +80,77 @@ def side_to_action(side: str) -> str:
     return ""
 
 
+def _utc_naive(value):
+    """Normalize timestamp values for comparison to UTC-naive created_at."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _native_cluster_fits_order(cur, exec_row, params, order):
+    """Prove every observed row for this account/native ID fits one source order."""
+    cur.execute(NATIVE_ORDER_CLUSTER_SQL, params)
+    cluster = cur.fetchall()
+    if not cluster:
+        return False
+    linked_ids = {
+        row["matched_order_id"] for row in cluster
+        if row["matched_order_id"] is not None
+    }
+    if linked_ids - {order["id"]}:
+        return False
+    try:
+        order_quantity = int(order["order_quantity"])
+        if order_quantity <= 0:
+            return False
+        total_quantity = 0
+        order_time = _utc_naive(order["created_at"])
+        expected_account = str(exec_row["account"] or "").strip().casefold()
+        expected_instrument = str(exec_row["instrument"] or "").strip().upper()
+        expected_side = exec_row["side"]
+        for row in cluster:
+            quantity = int(row["linked_quantity"])
+            fill_time = _utc_naive(row["nt_time"])
+            if (
+                quantity <= 0
+                or fill_time is None
+                or order_time is None
+                or str(row["account"] or "").strip().casefold() != expected_account
+                or str(row["instrument"] or "").strip().upper() != expected_instrument
+                or row["side"] != expected_side
+                or abs((order_time - fill_time).total_seconds()) > 120
+            ):
+                return False
+            total_quantity += quantity
+        if total_quantity > order_quantity:
+            return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    cur.execute("""
+        SELECT 1
+          FROM nt_order_events
+         WHERE LOWER(account) = LOWER(%(account)s)
+           AND order_id = %(native_order_id)s
+           AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))
+           AND split_part(instrument, ' ', 1) = %(root)s
+           AND order_action IN (%(action)s, %(short_action)s)
+           AND order_state IN ('Filled', 'Fill')
+           AND quantity = %(order_quantity)s
+           AND nt_time BETWEEN
+               (%(created_at)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+               AND (%(created_at)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+         LIMIT 1
+    """, {
+        **params,
+        "order_quantity": order_quantity,
+        "created_at": order["created_at"],
+    })
+    return cur.fetchone() is not None
+
+
 def is_known_sim_account(cur, account: str) -> bool:
     cur.execute(
         "SELECT 1 FROM sim_accounts "
@@ -93,7 +164,17 @@ def is_known_sim_account(cur, account: str) -> bool:
 # Entry fills are assigned only when there is one eligible Ralph order. The
 # prior nearest-time LIMIT 1 silently attributed same-side overlapping trips.
 # Split executions can follow an earlier partial only by the same native NT
-# order ID; a tuple/time coincidence cannot attach a second order.
+# order ID. Read the complete account-scoped cluster: a time slice can hide a
+# reused ID or late partial and make an incomplete cluster look unique.
+NATIVE_ORDER_CLUSTER_SQL = """
+SELECT ne.id AS execution_row_id, ne.quantity AS linked_quantity,
+       ne.matched_order_id, ne.account, ne.instrument, ne.side, ne.nt_time
+  FROM nt_executions ne
+ WHERE ne.order_id = %(native_order_id)s
+   AND LOWER(ne.account) = LOWER(%(account)s)
+ ORDER BY ne.nt_time ASC NULLS LAST, ne.id ASC
+"""
+
 NATIVE_ORDER_SIBLING_MATCH_SQL = """
 SELECT ne.quantity AS linked_quantity, ne.account, ne.instrument, ne.side,
        ne.nt_time, lo.id, lo.quantity AS order_quantity, lo.live_strategy_id,
@@ -101,15 +182,13 @@ SELECT ne.quantity AS linked_quantity, ne.account, ne.instrument, ne.side,
        sa.broker_account_name AS sim_broker_account_name,
        lo.contract_symbol, lo.action, lo.created_at
   FROM nt_executions ne
-  JOIN live_orders lo ON lo.id = ne.matched_order_id
-  JOIN live_strategies ls ON ls.id = lo.live_strategy_id
-  JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+  LEFT JOIN live_orders lo ON lo.id = ne.matched_order_id
+  LEFT JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+  LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
  WHERE ne.order_id = %(native_order_id)s
    AND LOWER(ne.account) = LOWER(%(account)s)
-   AND ne.nt_time BETWEEN
-       (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
-       AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
- ORDER BY ne.nt_time ASC, ne.id ASC
+   AND ne.matched_order_id IS NOT NULL
+ ORDER BY ne.nt_time ASC NULLS LAST, ne.id ASC
 """
 
 ORDER_MATCH_SQL = """
@@ -229,8 +308,8 @@ SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_tim
    AND LOWER(ne.account) = LOWER(%(account)s)
    AND ne.instrument LIKE %(instr_like)s
    AND ne.side = %(side)s
-   AND ABS(EXTRACT(EPOCH FROM (ne.nt_time - (%(nt_time)s AT TIME ZONE 'UTC')))) <= %(window)s
- ORDER BY ABS(EXTRACT(EPOCH FROM (ne.nt_time - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
+   AND ABS(EXTRACT(EPOCH FROM (ne.nt_time - %(nt_time)s::timestamptz))) <= %(window)s
+ ORDER BY ABS(EXTRACT(EPOCH FROM (ne.nt_time - %(nt_time)s::timestamptz))) ASC
  LIMIT 2
 """
 
@@ -269,7 +348,6 @@ def try_match_to_order(cur, exec_row):
             return ("ambiguous", None)
         linked_order_id = next(iter(linked_order_ids))
         first = siblings[0]
-        linked_quantity = 0
         for sibling in siblings:
             order_account = (
                 sibling["effective_account"] or sibling["sim_broker_account_name"]
@@ -288,31 +366,14 @@ def try_match_to_order(cur, exec_row):
                     != base_symbol(exec_row["instrument"])
                 or order_account.strip().casefold()
                     != str(exec_row["account"]).strip().casefold()
-                or sibling["nt_time"] is None
-                or abs(
-                    (sibling["created_at"].replace(tzinfo=None)
-                     - sibling["nt_time"].replace(tzinfo=None)).total_seconds()
-                ) > 120
+                or sibling["order_quantity"] != first["order_quantity"]
+                or sibling["created_at"] != first["created_at"]
             ):
                 return ("ambiguous", None)
-            linked_quantity += int(sibling["linked_quantity"])
-        if linked_quantity + int(exec_row["quantity"]) > int(first["order_quantity"]):
-            return ("ambiguous", None)
-        cur.execute("""
-            SELECT DISTINCT order_id
-              FROM nt_order_events
-             WHERE LOWER(account) = LOWER(%(account)s)
-               AND order_id = %(native_order_id)s
-               AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))
-               AND split_part(instrument, ' ', 1) = %(root)s
-               AND order_action IN (%(action)s, %(short_action)s)
-               AND order_state IN ('Filled', 'Fill')
-               AND quantity = %(order_quantity)s
-               AND nt_time BETWEEN
-                   (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
-                   AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
-        """, {**params, "order_quantity": first["order_quantity"]})
-        if not cur.fetchall():
+        if not _native_cluster_fits_order(
+            cur, exec_row, params,
+            {"id": linked_order_id, **first},
+        ):
             return ("ambiguous", None)
         return linked_order_id, first["order_quantity"]
 
@@ -322,12 +383,17 @@ def try_match_to_order(cur, exec_row):
     )
     candidates = cur.fetchall()
     if not candidates:
-        return None
+        # A native execution ID is affirmative evidence of an order fill, but
+        # it has no safe source-order owner. Keep it out of the fuzzy position
+        # matcher; that matcher may still accept a saved bracket order ID.
+        return ("ambiguous", None) if native_order_id else None
     if not native_order_id:
         return ("ambiguous", None)
     if len(candidates) != 1:
         return ("ambiguous", None)
     candidate = candidates[0]
+    if not _native_cluster_fits_order(cur, exec_row, params, candidate):
+        return ("ambiguous", None)
     lifecycle_params = {
         **params,
         "order_quantity": candidate["order_quantity"],
@@ -344,8 +410,8 @@ def try_match_to_order(cur, exec_row):
            AND order_state IN ('Filled', 'Fill')
            AND quantity = %(order_quantity)s
            AND nt_time BETWEEN
-               (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
-               AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+               %(nt_time)s::timestamptz - INTERVAL '120 seconds'
+               AND %(nt_time)s::timestamptz + INTERVAL '120 seconds'
     """, lifecycle_params)
     if not cur.fetchall():
         return ("ambiguous", None)
@@ -385,9 +451,6 @@ def try_match_to_order(cur, exec_row):
                AND LOWER(ne.account) = LOWER(%(account)s)
                AND split_part(ne.instrument, ' ', 1) = %(root)s
                AND ne.side = %(side)s
-               AND ne.nt_time BETWEEN
-                   (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
-                   AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
              ORDER BY ne.nt_time ASC, ne.id ASC
         """, {**params, "competing_order_id": competing["order_id"]})
         old_cluster = cur.fetchall()
@@ -426,8 +489,8 @@ def try_match_to_order(cur, exec_row):
                     and row["side"] == exec_row["side"]
                     and row["nt_time"] is not None
                     and abs(
-                        (row["created_at"].replace(tzinfo=None)
-                         - row["nt_time"].replace(tzinfo=None)).total_seconds()
+                        (_utc_naive(row["created_at"])
+                         - _utc_naive(row["nt_time"])).total_seconds()
                     ) <= 120
                     for row in old_cluster
                 )
@@ -552,6 +615,7 @@ def reconcile_once():
         "partial_fill": 0,
         "orphan": 0,
         "still_pending": 0,
+        "ambiguous_entry": 0,
     }
     conn = psycopg2.connect(DB_DSN)
     conn.autocommit = False
@@ -593,6 +657,7 @@ def reconcile_once():
                 # Try entry-fill match against live_orders
                 order_match = try_match_to_order(cur, row)
                 if order_match == ("ambiguous", None):
+                    stats["ambiguous_entry"] += 1
                     # Keep the exact bracket-order-ID exit path available, but
                     # do not let a fuzzy time-window position match consume a
                     # fill whose entry source is ambiguous.
