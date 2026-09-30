@@ -48,7 +48,7 @@ def _item(index, selected, copier=True):
 class Bridge:
     def __init__(self, timeout_target=None, mutate=None, timeout_visible=False,
                  timeout_operation='select', unclassified_ids=(), materialize_on_select=True,
-                 unsupported_ids=()):
+                 unsupported_ids=(), fail_select_stage=None, dispatch_throw_visible=False):
         self.current = '1,2'
         self.items = [_item(1, True), _item(3, False), _item(5, False)]
         self.calls = []
@@ -60,10 +60,14 @@ class Bridge:
         self.unsupported_ids = set(unsupported_ids)
         self.mutate = mutate
         self.did_timeout = False
+        self.fail_select_stage = fail_select_stage
+        self.dispatch_throw_visible = dispatch_throw_visible
         self.snapshot_count = 0
         self.rotate_tokens = False
 
-    def __call__(self, identity, operation, *, parent='', target='', membership='', timeout=6):
+    def __call__(self, identity, operation, *, parent='', target='', membership='',
+                 root_runtime_id='', selected_runtime_id='', original_runtime_id='',
+                 restoring=False, timeout=6):
         self.calls.append((operation, target))
         if operation == 'snapshot':
             self.snapshot_count += 1
@@ -78,6 +82,14 @@ class Bridge:
                 if self.timeout_visible and operation == 'select':
                     self.current = target
                 raise nav.NavigationError('native_step_timeout')
+        if operation == 'select' and selected_runtime_id != self.current:
+            raise nav.NavigationError('selection_changed')
+        if operation == 'select' and self.fail_select_stage:
+            stage = self.fail_select_stage
+            self.fail_select_stage = None
+            if stage == 'select_dispatch' and self.dispatch_throw_visible:
+                self.current = target
+            raise nav.NavigationError('native_' + stage)
         if operation == 'select':
             self.current = target
             if self.materialize_on_select and target in self.unclassified_ids and target not in self.unsupported_ids:
@@ -88,6 +100,8 @@ class Bridge:
                         item['classification'] = 'proven_copier'
         if operation == 'inspect':
             pass
+        if operation == 'select' and restoring and target != original_runtime_id:
+            raise nav.NavigationError('restore_target')
         items = []
         for item in self.items:
             copy = dict(item)
@@ -108,7 +122,8 @@ class Bridge:
             result.update(account_token='b'*64, instrument_token='c'*64,
                           reserved_source_match=True, reserved_follower_match=False,
                           reserved_instrument_match=True, filter_state='unknown',
-                          addon_version='10.7.3', schema_header_tokens=[],
+                          addon_version=None, addon_version_verified=False,
+                          schema_header_tokens=[],
                           authoritative_topology=False, complete=False)
         return result
 
@@ -244,11 +259,103 @@ def test_windows_bridge_checks_enabled_root_and_owned_modal_before_each_select()
     assert '$liveRoot.Current.IsEnabled' in before
     assert '[System.Windows.Automation.WindowPattern]::Pattern' in before
     assert 'owned_modal_window' in before
-    assert "Current.Name -cne 'ApexCopierv10.7.3'" in source
+    assert source.index('if ($modalFound)') < source.index('$freshChildren') < select
+    assert "Current.Name -cne 'ApexCopierv10.7.3'" not in source
+    assert 'GetWindowThreadProcessId' in source
+    assert 'IsWindowVisible' in source
+    assert 'NativeWindowHandle' in source
+    assert '$rootRuntimeId=Rid $root' in source
+    assert '$apexNodes.Count -ne 1' in source
+    assert 'ExpectedRootRuntimeId' in source and 'ExpectedSelectedRuntimeId' in source
+    assert 'MembershipDigest $freshChildren' in source
+    assert 'selected_content_unsupported' in source
+    assert '$TargetRuntimeId -cne $OriginalTabRuntimeId' in source
+    assert '-RestoreOriginal' in nav._runtime_command(
+        IDENTITY, 'select', target='1,2', root_runtime_id=ROOT,
+        selected_runtime_id='3,4', original_runtime_id='1,2', restoring=True)
     assert 'Assert-UnderPinnedRoot $parent' in source
     assert 'parent_missing_or_ambiguous' in source
     assert source.rindex('Assert-SelectionAllowed', 0, select) < select
     assert 'CloseMainWindow' not in source and '.Close()' not in source and 'SendKeys' not in source
+
+
+def test_root_runtime_or_native_handle_change_invalidates_membership():
+    session = Session()
+    bridge = Bridge()
+    first = nav._fixed_snapshot(bridge(IDENTITY, 'snapshot'), IDENTITY)
+    changed = dict(first, window_handle=IDENTITY[3] + 1)
+    assert not nav._same_membership(first, changed)
+    changed = dict(first, root_runtime_id='10,12')
+    assert not nav._same_membership(first, changed)
+    assert session.calls == []
+
+
+def test_snapshot_parser_never_accepts_title_derived_version_claims():
+    value = Bridge()(IDENTITY, 'snapshot')
+    value['addon_version'] = '10.7.3'
+    value['addon_version_verified'] = True
+    with pytest.raises(nav.NavigationError, match='snapshot_identity'):
+        nav._fixed_snapshot(value, IDENTITY)
+
+
+def test_native_command_pins_root_and_limits_restore_target_to_original():
+    command = nav._runtime_command(
+        IDENTITY, 'select', parent=PARENT, target='1,2', membership=MEMBERSHIP,
+        root_runtime_id=ROOT, selected_runtime_id='3,4',
+        original_runtime_id='1,2', restoring=True)
+    assert command[command.index('-ExpectedRootRuntimeId') + 1] == ROOT
+    assert command[command.index('-ExpectedSelectedRuntimeId') + 1] == '3,4'
+    assert command[command.index('-OriginalTabRuntimeId') + 1] == '1,2'
+    assert command[-1] == '-RestoreOriginal'
+
+
+def test_native_failure_stage_is_closed_and_rejects_raw_or_modified_stderr(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(nav.subprocess, 'run', lambda *_a, **_k:
+                        SimpleNamespace(returncode=1, stderr=b'view_navigation_failed:modal'))
+    with pytest.raises(nav.NavigationError, match='native_modal'):
+        nav._native(IDENTITY, 'snapshot')
+    for stderr in (b'Error: private text', b'view_navigation_failed:modal\n',
+                   b'view_navigation_failed:modal_extra', b'view_navigation_failed:unknown'):
+        monkeypatch.setattr(nav.subprocess, 'run', lambda *_a, _stderr=stderr, **_k:
+                            SimpleNamespace(returncode=1, stderr=_stderr))
+        with pytest.raises(nav.NavigationError, match='native_step_refused'):
+            nav._native(IDENTITY, 'snapshot')
+
+
+def test_unproven_initial_selected_content_refuses_before_any_select():
+    session = Session()
+    bridge = Bridge()
+    bridge.items[0]['copier'] = False
+    bridge.items[0]['classification'] = 'unclassified'
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='initial_snapshot_failed'):
+        nav.navigate(session, IDENTITY, [], bridge)
+    assert not any(operation == 'select' for operation, _ in bridge.calls)
+
+
+def test_native_stage_is_preserved_after_safe_pre_dispatch_reconciliation():
+    session = Session()
+    bridge = Bridge(fail_select_stage='modal')
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_modal'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    assert bridge.current == '1,2'
+    assert not any(operation == 'select' for operation, _ in bridge.calls[bridge.calls.index(('select', '3,4')) + 1:])
+    assert observations[-1]['restore_outcome'] == 'original_view_retained'
+
+
+def test_select_provider_throw_with_visible_target_is_sticky_unknown_and_never_restored():
+    session = Session()
+    bridge = Bridge(fail_select_stage='select_dispatch', dispatch_throw_visible=True)
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_select_dispatch'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    select_index = bridge.calls.index(('select', '3,4'))
+    assert bridge.current == '3,4'
+    assert bridge.calls[select_index + 1:] == [('snapshot', '')]
+    assert observations[-1]['restore_outcome'] == 'unresolved'
+    assert session._session['view_navigation_select_state'] == 'unknown_after_dispatch'
+    assert session._session['view_navigation_complete'] is False
 
 
 def test_changed_membership_blocks_selection_and_keeps_original_view():
@@ -307,9 +414,16 @@ def test_power_shell_bridge_contains_no_value_mutators_or_generic_dispatch():
         assert forbidden not in source
     assert '.Select()' in source
     assert 'if ($ParentRuntimeId) {' in source
-    assert '$root.Current.Name -cne \'ApexCopierv10.7.3\'' in source
+    assert '$root.Current.Name -cne \'ApexCopierv10.7.3\'' not in source
+    assert '$output.addon_version=$null' in source
+    assert '$output.addon_version_verified=$false' in source
+    assert "ApexCopierv([0-9]" not in source
     assert '$parent.FindAll([System.Windows.Automation.TreeScope]::Children,$tabCondition)' in source
     assert 'ExpectedMembershipDigest' in source
+    assert 'ExpectedRootRuntimeId' in source and 'ExpectedSelectedRuntimeId' in source
+    assert 'OriginalTabRuntimeId' in source and 'RestoreOriginal' in source
+    assert 'view_navigation_failed:' in source
+    assert "Current.Name -cne 'ApexCopierv10.7.3'" not in source
     assert "$instrumentText -ceq 'ES 12-26' -or $instrumentText -ceq 'ES DEC26'" in source
     assert "'NG OCT26'" not in source
     assert "'SimRalph-Test'" in source
