@@ -7413,12 +7413,26 @@ class StrategyExecutor:
                 if await exact_entry_owns_open_row():
                     return True
                 if await self._sl_overlap_no_fill_terminal_proven(pending_order):
-                    pending_order["_terminal_no_fill_verified"] = True
-                    if pending_order in self._pending_orders:
-                        self._pending_orders.remove(pending_order)
+                    # This is a bounded broker-resource snapshot, not durable
+                    # source finality. Keep the source pending for normal
+                    # polling and retain its quarantine; NT execution delivery
+                    # may still lag a terminal lifecycle update.
+                    pending_order["_terminal_resource_snapshot_verified"] = True
+                    if pending_order not in self._pending_orders:
+                        self._pending_orders.append(pending_order)
                     log.info(
-                        "sl_overlap_terminal_no_fill_verified: strategy_id=%d live_order_id=%s; watcher can exit",
+                        "sl_overlap_terminal_resource_snapshot: strategy_id=%d live_order_id=%s; "
+                        "source remains pending/quarantined for normal finality polling",
                         strategy.id, pending_order.get("order_db_id"),
+                    )
+                    await self._notify_naked_bracket(
+                        strategy,
+                        pending_order.get("instrument") or instrument,
+                        "Native lifecycle is terminal and strict CrossTrade snapshots are flat with no active orders, "
+                        "but entry finality is not durable; source remains pending and quarantined for normal polling",
+                        False,
+                        "NO CLOSE SENT — source finality and quarantine remain unresolved",
+                        force_safety_page=True,
                     )
                     return False
                 # In-memory removal alone is not a broker terminal result. Keep
@@ -7602,6 +7616,35 @@ class StrategyExecutor:
                 except Exception as page_error:  # noqa: BLE001 — retain live position and safety state
                     log.error(
                         "sl_overlap_cross_close_page_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(page_error).__name__,
+                    )
+                return
+
+            # The closeposition endpoint is scoped to the whole account, not a
+            # strategy or source order. Prove that this exact native entry is
+            # the account's sole exposure and that no account-level working
+            # orders remain, immediately before taking the durable close claim.
+            close_safe, close_reason = await self._sl_overlap_strict_close_preflight(
+                strategy, instrument, pending_order or {},
+            )
+            if not close_safe:
+                log.critical(
+                    "sl_overlap_strict_close_preflight_blocked: strategy_id=%d instrument=%s reason=%s; no claim or close sent",
+                    strategy.id, instrument, close_reason,
+                )
+                if pending_order is not None and pending_order not in self._pending_orders:
+                    self._pending_orders.append(pending_order)
+                try:
+                    await self._notify_naked_bracket(
+                        strategy, instrument,
+                        f"SL-overlap close refused because strict source/account proof failed: {close_reason}",
+                        True,
+                        "NOT SENT — verify the exact position and account orders manually",
+                        force_safety_page=True,
+                    )
+                except Exception as page_error:  # noqa: BLE001 — retain unresolved source
+                    log.error(
+                        "sl_overlap_strict_close_preflight_page_failed: strategy_id=%d error_type=%s",
                         strategy.id, type(page_error).__name__,
                     )
                 return
@@ -18736,6 +18779,15 @@ class StrategyExecutor:
                 "matched": True, "status": "matched",
                 "position_id": int(row.id),
                 "native_order_id": evidence["native_order_id"],
+                "native_instrument": evidence.get("native_instrument"),
+                "native_quantity": int(evidence["quantity"]),
+                "native_price": entry_price,
+                "native_time": native_time,
+                "effective_account": row_account,
+                "contract_symbol": position_contract_raw,
+                "position_quantity": int(row.quantity),
+                "position_price": position_price,
+                "opened_at": opened_at,
             }
         except Exception as exc:  # noqa: BLE001 — identity read errors fail closed
             log.warning(
@@ -18980,9 +19032,12 @@ class StrategyExecutor:
                 )
                 if terminal_count != 1:
                     return None
+                partial_states = {
+                    "partfilled", "partiallyfilled", "partialfill", "partialfilled",
+                }
                 if any(
-                    str(row.order_state or "").strip().casefold() in {"filled", "fill"}
-                    or str(row.order_state or "").strip().casefold() in {"unknown", "uncertain"}
+                    "".join(ch for ch in str(row.order_state or "").casefold() if ch.isalnum())
+                        in {"filled", "fill", "unknown", "uncertain", *partial_states}
                     or str(row.account or "").strip().casefold() != account
                     or str(row.order_action or "").strip().casefold() not in expected_event_actions
                     or " ".join(str(row.instrument or "").strip().upper().split()) != native_contract
@@ -19029,6 +19084,97 @@ class StrategyExecutor:
                 order_id, type(exc).__name__,
             )
             return None
+
+    async def _sl_overlap_strict_close_preflight(
+        self, strategy: LiveStrategy, instrument: str, pending: dict,
+    ) -> tuple[bool, str]:
+        """Require the exact owned NT position to be the account's sole exposure.
+
+        SL-overlap uses account-wide CrossTrade closeposition. A source-owned
+        ledger row does not make that send safe if another contract/seat is
+        also exposed or any account order remains active.
+        """
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        if not account:
+            return False, "missing account identity"
+        try:
+            proof = await asyncio.to_thread(
+                self._pending_entry_open_position_match, pending,
+            )
+            if not proof.get("matched"):
+                return False, f"exact source ownership unresolved ({proof.get('status', 'unknown')})"
+            from src.live.stale_tick_detector import canonical_nt_contract
+
+            native_contract = canonical_nt_contract(proof.get("native_instrument"))
+            if not native_contract:
+                return False, "native contract is not explicit"
+            if (
+                str(proof.get("effective_account") or "").strip().casefold() != account.casefold()
+                or int(proof.get("position_quantity")) != int(proof.get("native_quantity"))
+                    * (1 if pending.get("action") == "Buy" else -1)
+                or not math.isclose(
+                    float(proof.get("position_price")), float(proof.get("native_price")),
+                    rel_tol=1e-9, abs_tol=1e-8,
+                )
+                or proof.get("opened_at") != proof.get("native_time")
+            ):
+                return False, "ledger/native source economics disagree"
+
+            positions = await asyncio.wait_for(
+                self.ct_trader.get_positions(account, raise_on_degraded=True),
+                timeout=_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+            orders = await asyncio.wait_for(
+                self.ct_trader.get_orders(account, raise_on_degraded=True),
+                timeout=_SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+            if not isinstance(positions, list) or not isinstance(orders, list):
+                return False, "strict account snapshot did not return lists"
+            if orders:
+                return False, "active account orders remain"
+
+            open_positions = []
+            for position in positions:
+                reported_account = str(getattr(position, "account_name", "") or "").strip()
+                if not reported_account or reported_account.casefold() != account.casefold():
+                    return False, "position snapshot has missing or conflicting account identity"
+                contract = canonical_nt_contract(str(getattr(position, "instrument", "") or ""))
+                if not contract:
+                    return False, "position snapshot has no explicit native contract"
+                raw_qty = getattr(position, "net_pos", None)
+                try:
+                    qty = float(raw_qty)
+                except (TypeError, ValueError, OverflowError):
+                    return False, "position snapshot quantity is invalid"
+                if not math.isfinite(qty) or not qty.is_integer():
+                    return False, "position snapshot quantity is invalid"
+                if int(qty) != 0:
+                    open_positions.append((position, contract, int(qty)))
+            if len(open_positions) != 1:
+                return False, f"account has {len(open_positions)} nonflat positions"
+            position, contract, qty = open_positions[0]
+            expected_qty = int(proof["position_quantity"])
+            if contract != native_contract or qty != expected_qty:
+                return False, "broker contract or signed quantity differs from exact ledger entry"
+            raw_avg = getattr(position, "avg_price", None)
+            try:
+                broker_avg = float(raw_avg)
+            except (TypeError, ValueError, OverflowError):
+                return False, "broker average entry price is missing or invalid"
+            if (
+                not math.isfinite(broker_avg) or broker_avg <= 0
+                or not math.isclose(
+                    broker_avg, float(proof["native_price"]), rel_tol=1e-9, abs_tol=1e-8,
+                )
+            ):
+                return False, "broker average entry price differs from native source basis"
+            return True, "strict account exposure matches exact source entry"
+        except Exception as exc:  # noqa: BLE001 — no close on degraded identity/snapshot
+            log.error(
+                "sl_overlap_strict_close_preflight_error: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False, f"strict close preflight unavailable ({type(exc).__name__})"
 
     async def _sl_overlap_no_fill_terminal_proven(self, pending: dict) -> bool:
         """Require native source terminal proof and fresh strict CT flat snapshots."""

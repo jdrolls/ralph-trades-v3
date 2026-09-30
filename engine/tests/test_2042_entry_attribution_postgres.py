@@ -878,8 +878,16 @@ def test_saved_bracket_id_identity_conflict_stays_unlinked(pg, corruption):
         assert row[1:] == (None, None)
 
 
-def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, monkeypatch):
-    """The verified SL close and ledger P&L consume one persisted claim token."""
+@pytest.mark.parametrize(
+    "preflight_case",
+    [
+        "valid", "wrong_contract", "extra_position", "unrelated_order",
+        "wrong_basis", "wrong_account", "flat_position", "wrong_quantity",
+        "degraded_position_read",
+    ],
+)
+def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, monkeypatch, preflight_case):
+    """The verified SL close runs only for its sole exact native-account exposure."""
     import asyncio
     from types import SimpleNamespace
 
@@ -926,15 +934,35 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     pg.commit()
 
     class _CT:
+        position_reads = 0
+
         async def flatten_position_with_status(self, _account, _instrument):
             return True, False
 
         async def get_positions(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
-            return []
+            self.position_reads += 1
+            if self.position_reads != 1:
+                return []
+            if preflight_case == "degraded_position_read":
+                raise RuntimeError("degraded account snapshot")
+            primary = SimpleNamespace(
+                account_name="Other-A" if preflight_case == "wrong_account" else "Broker-A",
+                instrument="SI SEP26" if preflight_case == "wrong_contract" else "SI DEC26",
+                net_pos=(0 if preflight_case == "flat_position" else
+                         -2 if preflight_case == "wrong_quantity" else -1),
+                avg_price=66.0 if preflight_case == "wrong_basis" else 65.22,
+            )
+            if preflight_case == "extra_position":
+                return [primary, SimpleNamespace(
+                    account_name="Broker-A", instrument="NQ DEC26", net_pos=1, avg_price=20000.0,
+                )]
+            return [primary]
 
         async def get_orders(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
+            if preflight_case == "unrelated_order":
+                return [{"account": "Broker-A", "instrument": "NQ DEC26", "orderId": "NT-OTHER", "remainingQuantity": 1}]
             return []
 
         async def get_executions(self, _account=None, *, raise_on_degraded=False):
@@ -991,6 +1019,17 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     asyncio.run(executor._sl_overlap_flatten_after_fill(
         strategy, "SI.v.0", "Sell", datetime.now(UTC), pending_order=pending_order,
     ))
+
+    if preflight_case != "valid":
+        assert strategy.current_position == -1
+        assert strategy.orphan_recovery_suppressed is False
+        assert executor.ct_trader.position_reads == 1
+        with pg.cursor() as cur:
+            cur.execute("SELECT orphan_quarantined_at, orphan_recovery_suppressed FROM live_strategies WHERE id=10")
+            assert cur.fetchone() == (claim_time, False)
+            cur.execute("SELECT closed_at FROM live_positions WHERE id=901")
+            assert cur.fetchone() == (None,)
+        return
 
     assert strategy.current_position == 0
     assert strategy._close_intent_verified_claimed_at is None
@@ -1836,8 +1875,8 @@ def test_entry_recovery_blocks_replay_when_exact_entry_row_is_already_closed(pg,
         assert cur.fetchone() == (0,)
 
 
-def test_sl_waiter_releases_only_after_bound_terminal_no_fill_and_strict_flat(pg, monkeypatch):
-    """Actual SL watcher exits only after fingerprint-bound cancellation and strict flatness."""
+def test_sl_waiter_keeps_source_pending_after_terminal_resource_snapshot(pg, monkeypatch):
+    """Resource snapshots do not clear durable source finality or quarantine."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
@@ -1899,11 +1938,15 @@ def test_sl_waiter_releases_only_after_bound_terminal_no_fill_and_strict_flat(pg
         pending_order=pending,
     ))
 
-    assert pending.get("_terminal_no_fill_verified") is True
-    assert pending not in executor._pending_orders
+    assert pending.get("_terminal_resource_snapshot_verified") is True
+    assert pending in executor._pending_orders
     assert strategy.id not in executor._sl_overlap_flatten_pending
     executor._flatten_with_verify.assert_not_awaited()
     executor._stamp_position_close_reason.assert_not_called()
+    assert executor._notify_naked_bracket.await_count == 1
+    with pg.cursor() as cur:
+        cur.execute("SELECT orphan_quarantined_at, orphan_recovery_suppressed FROM live_strategies WHERE id=10")
+        assert cur.fetchone() == (None, False)
 
     # A later untagged Working/Filled row on the same native ID invalidates
     # the terminal snapshot; fingerprint filtering cannot hide lifecycle drift.
@@ -1920,3 +1963,37 @@ def test_sl_waiter_releases_only_after_bound_terminal_no_fill_and_strict_flat(pg
     # row and current strict flat snapshots exist.
     pending["_send_outcome_unknown"] = True
     assert asyncio.run(executor._sl_overlap_no_fill_terminal_proven(pending)) is False
+
+
+@pytest.mark.parametrize(
+    "partial_state",
+    ["PartFilled", "PartiallyFilled", "Partial Fill", "Partially Filled", "Partial_Fill", "Partially-Filled"],
+)
+def test_sl_terminal_rejects_native_partial_fill_state_aliases(pg, monkeypatch, partial_state):
+    """A cancellation after a partial-fill alias is not a no-fill terminal result."""
+    _seed_accounts(pg)
+    fingerprint = "b" * 64
+    _order(pg, 875, T0, qty=2, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute(
+            "UPDATE live_orders SET status='Sent', decision_fingerprint=%s WHERE id=875",
+            (fingerprint,),
+        )
+        cur.execute("""
+            INSERT INTO nt_order_events
+              (order_id,account,instrument,order_action,order_state,quantity,nt_time,decision_fingerprint)
+            VALUES
+              ('NT-PARTIAL-875','Broker-A','SI DEC26','SellShort',%s,2,%s,%s),
+              ('NT-PARTIAL-875','Broker-A','SI DEC26','SellShort','Cancelled',2,%s,%s)
+        """, (partial_state, T0 + timedelta(seconds=1), fingerprint,
+              T0 + timedelta(seconds=2), fingerprint))
+    pg.commit()
+    pending = {
+        "order_db_id": 875,
+        "strategy": SimpleNamespace(id=10, broker_account_name="Broker-A"),
+        "action": "Sell", "quantity": 2, "instrument": "SI.v.0",
+        "placed_at": T0.replace(tzinfo=None),
+    }
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    assert executor._sl_overlap_terminal_native_order(pending) is None

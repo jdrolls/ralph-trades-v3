@@ -93,6 +93,7 @@ def _make_executor(bar_row: dict) -> StrategyExecutor:
     ex._suppressed_today = []
     ex._flatten_pending = set()
     ex._sl_overlap_flatten_pending = set()
+    ex._sl_overlap_strict_close_preflight = AsyncMock(return_value=(True, "exact test fixture"))
     ex._sl_overlap_tasks = set()
     ex._async_sl_reject_watchers = set()
     ex._sl_reject_tasks = set()
