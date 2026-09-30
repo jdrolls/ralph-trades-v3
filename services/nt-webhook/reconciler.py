@@ -65,6 +65,16 @@ def _normalized_action(action: str) -> str:
     return str(action or "").replace("_", "").replace(" ", "").strip().casefold()
 
 
+def _normalized_account(account: str) -> str:
+    """Normalize account values consistently with SQL BTRIM (ASCII spaces only)."""
+    return str(account or "").strip(" ").casefold()
+
+
+def _has_non_sql_account_whitespace(account: str) -> bool:
+    """Reject tabs/newlines that PostgreSQL BTRIM does not normalize."""
+    return any(char.isspace() and char != " " for char in str(account or ""))
+
+
 # Micro/standard alias map — kept for reference only; NOT used for instr_like.
 # The executor stores the actual traded instrument in live_orders/live_positions
 # (e.g., "MES.v.0" for a contract_size=0.5 ES strategy), so instr_like must use
@@ -232,8 +242,9 @@ def _native_exit_cluster_fits_position(cur, exec_row, position):
         ):
             return False
 
-    # NT records the closing action, while the position carries the signed
-    # direction. Accept the documented market/stop aliases for that direction.
+    # Preserve the aliases accepted by the ordinary saved-bracket matcher.
+    # The narrower prior-exit competitor exemption separately requires the
+    # exact closing verb for the prior position's signed direction.
     actions = {"sell", "sellshort"} if position_quantity > 0 else {"buy", "buytocover"}
     events = _native_filled_events(cur, exec_row["account"], native_order_id)
     if len(events) != 1:
@@ -256,6 +267,261 @@ def _native_exit_cluster_fits_position(cur, exec_row, position):
         and event_time is not None
         and all(abs((event_time - fill_time).total_seconds()) <= 120 for fill_time in event_times)
     )
+
+
+def _is_proven_closed_position_exit_competitor(
+    cur, current_exec_row, current_order, competing_event,
+):
+    """Return true only for a fully linked prior exit that predates this entry.
+
+    A same-window Filled event can be the exit of the immediately previous
+    position, especially when an exit and a reverse entry share side/action.
+    It is safe to remove that event from the *competing-source* set only when
+    the whole native-order cluster is already linked to one closed position and
+    the ordinary strict exit validator proves its account, contract, lifecycle,
+    quantity, side, and timing. An unlinked, partial, mixed, foreign-account,
+    or still-open cluster remains ambiguous.
+
+    This function does not find source candidates or widen their time window;
+    the caller still requires the existing unique ORDER_MATCH_SQL candidate and
+    full entry-cluster/lifecycle validation.
+    """
+    raw_native_order_id = str(competing_event.get("order_id") or "")
+    native_order_id = raw_native_order_id.strip()
+    raw_account = str(current_exec_row.get("account") or "")
+    account = raw_account.strip(" ")
+    if (
+        not native_order_id
+        or native_order_id == "0"
+        or raw_native_order_id != native_order_id
+        or any(char.isspace() for char in raw_native_order_id)
+        or not account
+        or _has_non_sql_account_whitespace(raw_account)
+    ):
+        return False
+
+    raw_current_native_order_id = str(current_exec_row.get("order_id") or "")
+    current_native_order_id = raw_current_native_order_id.strip()
+    if (
+        not current_native_order_id
+        or current_native_order_id == "0"
+        or raw_current_native_order_id != current_native_order_id
+        or any(char.isspace() for char in raw_current_native_order_id)
+    ):
+        return False
+    cur.execute(NATIVE_ORDER_CLUSTER_SQL, {
+        "native_order_id": current_native_order_id,
+        "account": account,
+    })
+    current_cluster = cur.fetchall()
+    if not current_cluster:
+        return False
+    current_entry_times = []
+    expected_account = _normalized_account(account)
+    expected_instrument = _normalized_instrument(current_exec_row.get("instrument"))
+    expected_side = str(current_exec_row.get("side") or "").strip().casefold()
+    try:
+        for row in current_cluster:
+            quantity = int(row["linked_quantity"])
+            price = float(row["price"])
+            row_time = _utc_naive(row["nt_time"])
+            if (
+                row["linked_quantity"] != quantity
+                or quantity <= 0
+                or not math.isfinite(price)
+                or price <= 0
+                or row_time is None
+                or _has_non_sql_account_whitespace(row["account"])
+                or _normalized_account(row["account"]) != expected_account
+                or _normalized_instrument(row["instrument"]) != expected_instrument
+                or str(row["side"] or "").strip().casefold() != expected_side
+            ):
+                return False
+            current_entry_times.append(row_time)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    earliest_current_entry_at = min(current_entry_times)
+
+    # NT order IDs are only unique within their account. Refuse to use an ID as
+    # prior-position proof if this same ID appears under a different account.
+    cur.execute(
+        "SELECT account FROM nt_executions WHERE order_id = %(native_order_id)s",
+        {"native_order_id": native_order_id},
+    )
+    if any(
+        _has_non_sql_account_whitespace(row["account"])
+        or _normalized_account(row["account"]) != _normalized_account(account)
+        for row in cur.fetchall()
+    ):
+        return False
+    cur.execute(
+        "SELECT account FROM nt_order_events WHERE order_id = %(native_order_id)s",
+        {"native_order_id": native_order_id},
+    )
+    if any(
+        _has_non_sql_account_whitespace(row["account"])
+        or _normalized_account(row["account"]) != _normalized_account(account)
+        for row in cur.fetchall()
+    ):
+        return False
+
+    params = {"native_order_id": native_order_id, "account": account}
+    cur.execute(NATIVE_ORDER_CLUSTER_SQL, params)
+    cluster = cur.fetchall()
+    if not cluster:
+        return False
+
+    position_ids = {row["matched_position_id"] for row in cluster}
+    if (
+        len(position_ids) != 1
+        or None in position_ids
+        or any(row["matched_order_id"] is not None for row in cluster)
+    ):
+        return False
+    position_id = next(iter(position_ids))
+    native_exit_ids = {row["execution_row_id"] for row in cluster}
+
+    try:
+        cluster_quantity = 0
+        cluster_times = []
+        for row in cluster:
+            quantity = int(row["linked_quantity"])
+            price = float(row["price"])
+            row_time = _utc_naive(row["nt_time"])
+            if (
+                row["linked_quantity"] != quantity
+                or quantity <= 0
+                or not math.isfinite(price)
+                or price <= 0
+                or row_time is None
+                or _has_non_sql_account_whitespace(row["account"])
+                or _normalized_account(row["account"]) != _normalized_account(account)
+            ):
+                return False
+            cluster_quantity += quantity
+            cluster_times.append(row_time)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    cur.execute("""
+        SELECT p.id, p.quantity, p.contract_symbol, p.effective_account,
+               p.opened_at, p.closed_at,
+               COALESCE(agg.matched_qty, 0) AS already_matched
+          FROM live_positions p
+          LEFT JOIN (
+              SELECT matched_position_id, SUM(quantity) AS matched_qty
+                FROM nt_executions
+               WHERE matched_position_id IS NOT NULL
+               GROUP BY matched_position_id
+          ) agg ON agg.matched_position_id = p.id
+         WHERE p.id = %(position_id)s
+    """, {"position_id": position_id})
+    position = cur.fetchone()
+    if position is None:
+        return False
+    if (
+        _has_non_sql_account_whitespace(position["effective_account"])
+        or _normalized_account(position["effective_account"]) != _normalized_account(account)
+    ):
+        return False
+
+    # Aggregate capacity alone is not proof of exclusive ownership: a zero or
+    # negative linked sibling can cancel valid quantities in SUM(quantity).
+    # Require every execution assigned to this position to be a valid member
+    # of this exact native exit cluster.
+    cur.execute("""
+        SELECT id, order_id, account, instrument, side, price, quantity,
+               nt_time, matched_order_id
+          FROM nt_executions
+         WHERE matched_position_id = %(position_id)s
+         ORDER BY nt_time ASC NULLS LAST, id ASC
+    """, {"position_id": position_id})
+    linked_executions = cur.fetchall()
+    if not linked_executions or {
+        row["id"] for row in linked_executions
+    } != native_exit_ids:
+        return False
+    for row in linked_executions:
+        try:
+            quantity = int(row["quantity"])
+            price = float(row["price"])
+            row_time = _utc_naive(row["nt_time"])
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if (
+            row["quantity"] != quantity
+            or quantity <= 0
+            or not math.isfinite(price)
+            or price <= 0
+            or row_time is None
+            or str(row["order_id"] or "").strip() != native_order_id
+            or _has_non_sql_account_whitespace(row["account"])
+            or _normalized_account(row["account"]) != _normalized_account(account)
+            or _normalized_instrument(row["instrument"])
+                != _normalized_instrument(cluster[0]["instrument"])
+            or str(row["side"] or "").strip().casefold()
+                != str(cluster[0]["side"] or "").strip().casefold()
+            or row["matched_order_id"] is not None
+        ):
+            return False
+
+    position_contract = _normalized_instrument(
+        str(position["contract_symbol"] or "").replace(".v.0", "")
+    )
+    cluster_contract = _normalized_instrument(cluster[0]["instrument"])
+    # Some legacy live_positions rows persist only the root (for example QM),
+    # while full-contract rows can prove the expiry too. When the stored
+    # position includes an expiry, it must agree exactly with this native exit.
+    if not position_contract or (
+        len(position_contract.split()) > 1 and position_contract != cluster_contract
+    ):
+        return False
+
+    try:
+        position_quantity = int(position["quantity"])
+        position_opened = _utc_naive(position["opened_at"])
+        closed_at = _utc_naive(position["closed_at"])
+        source_created_at = _utc_naive(current_order["created_at"])
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (
+        position_quantity == 0
+        or position["quantity"] != position_quantity
+        or position_opened is None
+        or closed_at is None
+        or source_created_at is None
+        or position_opened >= closed_at
+        or position_opened >= earliest_current_entry_at
+        # One native exit cluster must close the complete old position. This
+        # also rejects an otherwise-valid partial exit followed by another
+        # linked cluster.
+        or cluster_quantity != abs(position_quantity)
+        # The entire prior exit (including ledger closure) must be complete
+        # before the earliest execution in a split current native entry. The
+        # selected row can be a later piece; checking it alone could hide an
+        # overlapping earlier entry piece.
+        or closed_at < max(cluster_times)
+        or closed_at >= source_created_at
+        or max(cluster_times) >= earliest_current_entry_at
+        or closed_at >= earliest_current_entry_at
+    ):
+        return False
+
+    # This is an exemption from source-order ambiguity, so the native event
+    # must prove a close rather than merely carry an order-side alias. Keep
+    # the stricter action rule local to this new exemption: ordinary bracket
+    # matching retains its historical accepted aliases above.
+    prior_events = _native_filled_events(cur, account, native_order_id)
+    if (
+        len(prior_events) != 1
+        or _normalized_action(prior_events[0]["order_action"])
+            != ("sell" if position_quantity > 0 else "buytocover")
+    ):
+        return False
+
+    prior_exec_row = dict(cluster[0])
+    prior_exec_row["order_id"] = native_order_id
+    return _native_exit_cluster_fits_position(cur, prior_exec_row, position)
 
 
 def _native_cluster_fits_order(cur, exec_row, params, order):
@@ -602,11 +868,17 @@ def try_match_to_order(cur, exec_row):
     })
     competing_events = cur.fetchall()
     for competing in competing_events:
+        if _is_proven_closed_position_exit_competitor(
+            cur, exec_row, candidate, competing,
+        ):
+            # This Filled event is already accounted for by one fully validated
+            # prior position close. It is not a competing Ralph entry candidate.
+            continue
         # A prior trip can have a legitimate Filled event in the same skew
-        # window. Ignore it only if every execution for that native order is
-        # durably and completely linked to one valid, completed Ralph order.
-        # An unlinked or mixed cluster remains ambiguous and cannot be hidden
-        # by the fact that the current trip has a unique timestamp candidate.
+        # window. A complete, verified position exit was handled above; here,
+        # ignore only a native cluster durably and completely linked to one
+        # valid, completed Ralph source order. An unlinked or mixed cluster
+        # remains ambiguous despite the unique timestamp candidate.
         cur.execute("""
             SELECT ne.matched_order_id, ne.quantity, ne.nt_time,
                    ne.account, ne.instrument, ne.side,
