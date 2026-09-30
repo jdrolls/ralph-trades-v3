@@ -338,6 +338,7 @@ def try_match_to_order(cur, exec_row):
           FROM nt_order_events
          WHERE LOWER(account) = LOWER(%(account)s)
            AND order_id = %(native_order_id)s
+           AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))
            AND split_part(instrument, ' ', 1) = %(root)s
            AND order_action IN (%(action)s, %(short_action)s)
            AND order_state IN ('Filled', 'Fill')
@@ -349,7 +350,7 @@ def try_match_to_order(cur, exec_row):
     if not cur.fetchall():
         return ("ambiguous", None)
     cur.execute("""
-            SELECT DISTINCT order_id
+            SELECT DISTINCT order_id, quantity
           FROM nt_order_events
          WHERE LOWER(account) = LOWER(%(account)s)
            AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))

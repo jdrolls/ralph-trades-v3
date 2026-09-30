@@ -17902,9 +17902,6 @@ class StrategyExecutor:
         synthesis; this method handles exact entry-only proof and leaves any
         later close to the ordinary position-anchored exit path.
         """
-        from datetime import timedelta
-        from sqlalchemy import text
-
         strategy = pending.get("strategy")
         if not strategy:
             return False
@@ -17955,10 +17952,8 @@ class StrategyExecutor:
             self._create_position(strategy, pending, entry_price, fill_timestamp)
             # V4.1.19 parity with the regular CT entry-fill path: best-effort
             # bracket order ID capture so a later restart can cancel TP/SL legs.
-            # Note: scheduled outside the try-without-await scope intentionally
-            # — this is a sync method; callers awaiting it is handled in
-            # `_check_fills_crosstrade` if we ever need it. For now we mirror
-            # `_try_nt_execution_recovery` which also omits the bracket-ID call.
+            # This is a sync recovery path; regular CT polling retains the
+            # bracket-ID capture on its normal asynchronous booking path.
             log.info(
                 "nt_entry_only_recovery_fill_created: strategy_id=%d instrument=%s "
                 "entry=%.4f side=%s — position open, exit-detection will close normally",
