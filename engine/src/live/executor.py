@@ -18703,6 +18703,42 @@ class StrategyExecutor:
                     # keep this order pending and page without a broker write.
                     recovered_entry = self._try_nt_entry_only_recovery(pending)
                     if recovered_entry and int(getattr(strategy, "current_position", 0) or 0) != 0:
+                        # The recovery path can hit _create_position's duplicate
+                        # guard and adopt an already-open row for this strategy.
+                        # A successful native fill lookup proves the pending
+                        # order filled; it does not prove that the existing row
+                        # belongs to this trip. Recheck exact source ownership
+                        # before any account-wide close.
+                        ownership = self._pending_entry_open_position_match(pending)
+                        if not ownership.get("matched"):
+                            log.critical(
+                                "post_session_recovered_entry_open_position_mismatch: strategy_id=%d "
+                                "live_order_id=%s instrument=%s reason=%s — retaining pending; no close sent",
+                                strategy.id, pending.get("order_db_id"), instrument,
+                                ownership.get("status", "unverified"),
+                            )
+                            if (
+                                getattr(strategy, "orphan_quarantined_at", None) is None
+                                and not getattr(strategy, "orphan_recovery_suppressed", False)
+                                and self._quarantine_unconfirmed_entry(
+                                    strategy, instrument, pending.get("order_db_id", 0),
+                                )
+                            ):
+                                pending["_unconfirmed_entry_quarantined"] = True
+                            try:
+                                await self._notify_flatten_deadline_missed(
+                                    strategy, strategy.live_instrument_id or strategy.instrument_id,
+                                    "exact native entry recovery found an existing open ledger row that cannot "
+                                    "be tied to this pending trip; no closeposition was sent",
+                                    alert_class="entry_identity_unresolved",
+                                )
+                            except Exception as _page_error:  # noqa: BLE001 — pending state remains authoritative
+                                log.error(
+                                    "post_session_recovered_position_ownership_page_failed: "
+                                    "strategy_id=%d error_type=%s",
+                                    strategy.id, type(_page_error).__name__,
+                                )
+                            continue
                         # The marker is scoped to this pending receipt. It prevents
                         # a later broker-flat/unknown-close tick from replaying the
                         # same durable entry receipt and recreating a position.

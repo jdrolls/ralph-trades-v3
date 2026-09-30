@@ -1246,3 +1246,126 @@ def test_post_session_does_not_assign_older_open_row_to_new_pending_trip(
               FROM live_positions WHERE live_strategy_id=10
         """)
         assert cur.fetchone() == (1, 1, Decimal(str(old_position_price)))
+
+
+def test_post_session_recovery_cannot_adopt_older_same_basis_trip_while_runtime_is_flat(
+    pg, monkeypatch,
+):
+    """Exact new entry evidence cannot make _create_position adopt an older row for close."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    old_entry = T0
+    new_entry = T0 + timedelta(seconds=80)
+    old_quarantine = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
+    _order(pg, 700, old_entry, qty=1, action="Sell")
+    _fill(pg, "x-old-short-flat-recovery", "NT-OLD-SHORT-FLAT", old_entry, 101.0,
+          order_link=700, side="Short")
+    _event(pg, "NT-OLD-SHORT-FLAT", old_entry, action="Sell")
+    _order(pg, 701, new_entry, qty=1, action="Sell")
+    _fill(pg, "x-new-short-flat-recovery", "NT-NEW-SHORT-FLAT", new_entry, 101.0,
+          order_link=701, side="Short")
+    _event(pg, "NT-NEW-SHORT-FLAT", new_entry, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_strategies ADD COLUMN is_enabled boolean NOT NULL DEFAULT TRUE;
+            ALTER TABLE live_orders
+              ADD COLUMN avg_fill_price numeric,
+              ADD COLUMN filled_quantity integer,
+              ADD COLUMN filled_at timestamptz;
+            ALTER TABLE live_positions ADD COLUMN avg_entry_price numeric;
+            UPDATE live_strategies
+               SET current_position=0, orphan_quarantined_at=%s,
+                   orphan_recovery_suppressed=FALSE
+             WHERE id=10;
+            INSERT INTO live_positions
+              (id, live_strategy_id, effective_account, contract_symbol, opened_at,
+               quantity, avg_entry_price)
+            VALUES (904,10,'Broker-A','SI',%s,-1,101.0);
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (700,1,101.0,%s);
+        """, (old_quarantine, old_entry.replace(tzinfo=None), old_entry.replace(tzinfo=None)))
+    pg.commit()
+
+    class _Session:
+        def is_active(self):
+            return False
+
+    class _CT:
+        flatten_calls = 0
+
+        async def get_positions(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            return [SimpleNamespace(instrument="SI DEC26", net_pos=-1)]
+
+        async def flatten_position_with_status(self, _account, _instrument):
+            self.flatten_calls += 1
+            return True, False
+
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.ct_trader = _CT()
+    executor.broker = "crosstrade"
+    executor.running = True
+    executor.strategies = []
+    executor._pending_orders = []
+    executor._flatten_pending = set()
+    executor._post_session_flatten_failures = {}
+    executor._consecutive_failures = {}
+    executor._is_cme_exit_send_safe = lambda **_kwargs: True
+    executor._flatten_cross_close_risk = lambda *_args, **_kwargs: False
+    executor._flatten_with_verify = AsyncMock(return_value=True)
+    executor._book_verified_flatten = MagicMock(
+        side_effect=AssertionError("unrelated ledger row must not be booked closed")
+    )
+    executor._notify_flatten_deadline_missed = AsyncMock(return_value=True)
+    executor._notify_flatten_cross_close_blocked = AsyncMock(return_value=True)
+    executor._notify_post_session_flatten_stuck = AsyncMock(return_value=True)
+    executor._update_position_prices = AsyncMock(return_value=None)
+    executor.md_feed = None
+    strategy = SimpleNamespace(
+        id=10, current_position=0, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", live_instrument_id="SI.v.0", contract_symbol="SI",
+        orphan_quarantined_at=old_quarantine, orphan_recovery_suppressed=False,
+        _session_close_recovery_suppressed=False, session=_Session(),
+        parameters={}, tick_size=0.005, point_value=5.0,
+    )
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 701,
+        "quantity": 1, "action": "Sell", "placed_at": new_entry.replace(tzinfo=None),
+        "_unconfirmed_entry_quarantined": True,
+    }
+    executor.strategies = [strategy]
+    executor._pending_orders = [pending]
+
+    # Exact new native evidence is available, but current runtime is flat. The
+    # real recovery path writes the receipt and _create_position hits the old
+    # open row's duplicate guard, so caller ownership validation must stop close.
+    assert executor._lookup_bound_entry_fills(
+        701, "Broker-A", "SI", "Sell", 1, 10,
+    )["status"] == "matched"
+    asyncio.run(executor._check_fills_crosstrade())
+
+    assert pending in executor._pending_orders
+    assert pending.get("_nt_entry_recovered") is not True
+    executor._flatten_with_verify.assert_not_awaited()
+    assert executor.ct_trader.flatten_calls == 0
+    executor._book_verified_flatten.assert_not_called()
+    executor._notify_flatten_deadline_missed.assert_awaited()
+    assert strategy.current_position == -1
+    assert strategy.orphan_quarantined_at is not None
+    assert strategy.orphan_recovery_suppressed is False
+    with pg.cursor() as cur:
+        cur.execute("""
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE closed_at IS NULL),
+                   MIN(opened_at), MAX(avg_entry_price)
+              FROM live_positions WHERE live_strategy_id=10
+        """)
+        assert cur.fetchone() == (1, 1, old_entry.replace(tzinfo=None), Decimal("101.0"))
+        cur.execute("""
+            SELECT orphan_quarantined_at IS NOT NULL, orphan_recovery_suppressed
+              FROM live_strategies WHERE id=10
+        """)
+        assert cur.fetchone() == (True, False)

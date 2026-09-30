@@ -197,6 +197,18 @@ class _PendingHarness:
     def _try_nt_entry_only_recovery(self, pending):
         return False
 
+    def _pending_entry_open_position_match(self, pending):
+        # `_book_exact_entry` stands in for a successful exact source/native
+        # booker, so only its deliberately attributed fixture can authorize the
+        # newly required post-recovery open-row ownership check.
+        strategy = pending.get("strategy")
+        matched = bool(
+            getattr(self, "entry_recovery_calls", 0)
+            and strategy is not None
+            and int(getattr(strategy, "current_position", 0) or 0) != 0
+        )
+        return {"matched": matched, "status": "matched" if matched else "unmatched"}
+
     def _mark_order_discarded(self, order_db_id):
         self.discarded_ids.append(order_db_id)
 
