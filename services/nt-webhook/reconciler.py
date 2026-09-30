@@ -280,6 +280,41 @@ def _is_proven_closed_position_exit_competitor(
     if not native_order_id or native_order_id == "0" or not account:
         return False
 
+    current_native_order_id = str(current_exec_row.get("order_id") or "").strip()
+    if not current_native_order_id or current_native_order_id == "0":
+        return False
+    cur.execute(NATIVE_ORDER_CLUSTER_SQL, {
+        "native_order_id": current_native_order_id,
+        "account": account,
+    })
+    current_cluster = cur.fetchall()
+    if not current_cluster:
+        return False
+    current_entry_times = []
+    expected_account = account.casefold()
+    expected_instrument = _normalized_instrument(current_exec_row.get("instrument"))
+    expected_side = str(current_exec_row.get("side") or "").strip().casefold()
+    try:
+        for row in current_cluster:
+            quantity = int(row["linked_quantity"])
+            price = float(row["price"])
+            row_time = _utc_naive(row["nt_time"])
+            if (
+                row["linked_quantity"] != quantity
+                or quantity <= 0
+                or not math.isfinite(price)
+                or price <= 0
+                or row_time is None
+                or str(row["account"] or "").strip().casefold() != expected_account
+                or _normalized_instrument(row["instrument"]) != expected_instrument
+                or str(row["side"] or "").strip().casefold() != expected_side
+            ):
+                return False
+            current_entry_times.append(row_time)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    earliest_current_entry_at = min(current_entry_times)
+
     # NT order IDs are only unique within their account. Refuse to use an ID as
     # prior-position proof if this same ID appears under a different account.
     cur.execute(
@@ -370,7 +405,6 @@ def _is_proven_closed_position_exit_competitor(
         position_quantity = int(position["quantity"])
         closed_at = _utc_naive(position["closed_at"])
         source_created_at = _utc_naive(current_order["created_at"])
-        current_entry_at = _utc_naive(current_exec_row["nt_time"])
     except (TypeError, ValueError, OverflowError):
         return False
     if (
@@ -378,16 +412,18 @@ def _is_proven_closed_position_exit_competitor(
         or position["quantity"] != position_quantity
         or closed_at is None
         or source_created_at is None
-        or current_entry_at is None
         # One native exit cluster must close the complete old position. This
         # also rejects an otherwise-valid partial exit followed by another
         # linked cluster.
         or cluster_quantity != abs(position_quantity)
-        # The prior exit must have completed before both the new Ralph intent
-        # and the current native entry execution.
+        # The entire prior exit (including ledger closure) must be complete
+        # before the earliest execution in a split current native entry. The
+        # selected row can be a later piece; checking it alone could hide an
+        # overlapping earlier entry piece.
         or closed_at < max(cluster_times)
         or closed_at >= source_created_at
-        or closed_at >= current_entry_at
+        or max(cluster_times) >= earliest_current_entry_at
+        or closed_at >= earliest_current_entry_at
     ):
         return False
 

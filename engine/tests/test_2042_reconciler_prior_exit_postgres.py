@@ -116,13 +116,13 @@ def pg():
         conn.close()
 
 
-def _insert_source_order(pg, *, order_id=24775, created=SOURCE_CREATED):
+def _insert_source_order(pg, *, order_id=24775, created=SOURCE_CREATED, quantity=1):
     with pg.cursor() as cur:
         cur.execute("INSERT INTO sim_accounts VALUES (1, 'Sim-Test', 'Sim-Test') ON CONFLICT DO NOTHING")
         cur.execute("INSERT INTO live_strategies VALUES (10, 1) ON CONFLICT DO NOTHING")
         cur.execute(
-            "INSERT INTO live_orders VALUES (%s,%s,10,'QM.v.0','Sell',1,'Sim-Test','Uncertain')",
-            (order_id, created.replace(tzinfo=None)),
+            "INSERT INTO live_orders VALUES (%s,%s,10,'QM.v.0','Sell',%s,'Sim-Test','Uncertain')",
+            (order_id, created.replace(tzinfo=None), quantity),
         )
     pg.commit()
 
@@ -159,24 +159,42 @@ def _filled_event(
     pg.commit()
 
 
-def _seed_current_entry(pg, *, second_source=False):
-    _insert_source_order(pg)
+def _seed_current_entry(
+    pg, *, second_source=False, split_current=False, source_created=SOURCE_CREATED,
+):
+    _insert_source_order(
+        pg, created=source_created, quantity=2 if split_current else 1,
+    )
     if second_source:
         _insert_source_order(
             pg, order_id=24776, created=SOURCE_CREATED + timedelta(seconds=1),
         )
-    _exec(
-        pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED,
-        execution_id="current-entry-exec", price="91.25", row_id=49275,
-    )
-    _filled_event(pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, row_id=84064)
+    if split_current:
+        _exec(
+            pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED - timedelta(milliseconds=100),
+            execution_id="current-entry-exec-first", price="91.25", row_id=49275,
+        )
+        _exec(
+            pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED,
+            execution_id="current-entry-exec-later", price="91.25", row_id=49274,
+        )
+        _filled_event(
+            pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, qty=2, row_id=84064,
+        )
+    else:
+        _exec(
+            pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED,
+            execution_id="current-entry-exec", price="91.25", row_id=49275,
+        )
+        _filled_event(pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, row_id=84064)
 
 
 def _seed_prior_exit(
     pg, *, position_qty=1, position_account="Sim-Test", position_contract="QM",
     closed_at=PRIOR_POSITION_CLOSED, execution_instrument="QM NOV26",
     event_instrument="QM NOV26", matched_position=21990,
-    mixed_extra=False, foreign_native_collision=False,
+    mixed_extra=False, foreign_native_collision=False, complete_exit=False,
+    execution_time=PRIOR_EXIT_EXECUTED, filled_time=PRIOR_EXIT_FILLED,
 ):
     with pg.cursor() as cur:
         cur.execute("""
@@ -192,10 +210,17 @@ def _seed_prior_exit(
         ))
     pg.commit()
     _exec(
-        pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_EXECUTED,
+        pg, "NT-QM-PRIOR-EXIT", execution_time,
         execution_id="prior-exit-exec", instrument=execution_instrument,
+        qty=1,
         matched_position=matched_position, row_id=49273,
     )
+    if complete_exit:
+        _exec(
+            pg, "NT-QM-PRIOR-EXIT", execution_time + timedelta(milliseconds=5),
+            execution_id="prior-exit-exec-sibling", instrument=execution_instrument,
+            matched_position=matched_position, row_id=49272,
+        )
     if mixed_extra:
         # The same native ID has a second row linked to a source order. A
         # position exit cluster with mixed ownership must never be ignored.
@@ -204,24 +229,25 @@ def _seed_prior_exit(
             execution_id="prior-exit-mixed-exec", matched_order=999,
         )
     _filled_event(
-        pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_FILLED,
-        qty=1, instrument=event_instrument, row_id=84051,
+        pg, "NT-QM-PRIOR-EXIT", filled_time,
+        qty=2 if complete_exit else 1,
+        instrument=event_instrument, row_id=84051,
     )
     if foreign_native_collision:
         _exec(
-            pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_EXECUTED,
+            pg, "NT-QM-PRIOR-EXIT", execution_time,
             execution_id="foreign-account-collision", account="Other-Test",
             matched_position=21990,
         )
 
 
-def _try_match(pg):
+def _try_match(pg, execution_id="current-entry-exec"):
     with pg.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT id,execution_id,order_id,account,instrument,side,price,quantity,
                    nt_time,matched_order_id,matched_position_id
-              FROM nt_executions WHERE execution_id='current-entry-exec'
-        """)
+              FROM nt_executions WHERE execution_id=%s
+        """, (execution_id,))
         current = cur.fetchone()
         return reconciler.try_match_to_order(cur, current)
 
@@ -232,6 +258,35 @@ def test_qm_execution_49275_ignores_only_complete_closed_prior_position_exit(pg)
     _seed_prior_exit(pg)
 
     assert _try_match(pg) == (24775, 1)
+
+
+def test_split_current_entry_ignores_prior_exit_before_earliest_piece(pg):
+    """A prior exit must finish before the first piece of a split entry."""
+    _seed_current_entry(pg, split_current=True)
+    _seed_prior_exit(pg)
+
+    assert _try_match(pg, "current-entry-exec-later") == (24775, 2)
+
+
+def test_split_current_entry_rejects_prior_close_overlapping_earlier_piece(pg):
+    """A later selected piece cannot hide overlap with an earlier entry fill."""
+    earliest_current_entry = CURRENT_EXECUTED - timedelta(milliseconds=100)
+    _seed_current_entry(
+        pg,
+        split_current=True,
+        # Simulate NT send/ACK persistence arriving after the first execution.
+        source_created=earliest_current_entry + timedelta(milliseconds=100),
+    )
+    _seed_prior_exit(
+        pg,
+        position_qty=2,
+        complete_exit=True,
+        closed_at=earliest_current_entry + timedelta(milliseconds=50),
+        execution_time=earliest_current_entry + timedelta(milliseconds=10),
+        filled_time=earliest_current_entry + timedelta(milliseconds=15),
+    )
+
+    assert _try_match(pg, "current-entry-exec-later") == ("ambiguous", None)
 
 
 @pytest.mark.parametrize("case", [
