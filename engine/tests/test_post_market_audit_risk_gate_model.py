@@ -452,6 +452,8 @@ def test_dll_after_operator_reactivation_keeps_both_stop_windows():
     filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
     assert filtered == [entries[1]]
     assert "suppressed 2 BT entries" in note
+    assert "operator_disable, in 14:00:00-15:00:00Z" in note
+    assert "daily_loss_limit, after 16:00:00Z" in note
     category, detail = M._permissible_stop_assessment(
         (5, "mr", "ES.v.0"), [entries[0], entries[2]], [], log, 1
     )
@@ -540,6 +542,50 @@ def test_durable_eval_release_bounds_a_missing_journal_release(monkeypatch):
     assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
     filtered, _ = M.apply_risk_gate_to_bt_entries([_e("14:02"), _e("15:00")], 5, log)
     assert filtered == [_e("15:00")]
+
+
+def test_logged_eval_release_bounds_stale_open_durable_hold(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 14:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+""")
+
+    class DB:
+        def execute(self, query, params):
+            return self
+
+        def fetchall(self):
+            return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
+                     "pending", None, None)]
+
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
+    entries = [_e("14:02"), _e("15:00")]
+    filtered, _ = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    assert filtered == [entries[1]]
+
+
+def test_malformed_eval_row_preserves_unrelated_bounded_stop(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 14:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=6
+""")
+
+    class DB:
+        def execute(self, query, params):
+            return self
+
+        def fetchall(self):
+            return [(6, datetime(2026, 6, 21, 10), _dt("14:00"),
+                     "released_below_target", None, None)]
+
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"] == {
+        5: [(_dt("14:00"), _dt("14:05"))]
+    }
+    assert M.apply_risk_gate_to_bt_entries([_e("14:02")], 5, log)[0] == []
+    assert M.apply_risk_gate_to_bt_entries([_e("15:00")], 6, log)[0] == [_e("15:00")]
 
 
 def test_durable_prior_day_eval_hold_ends_at_same_day_release():
@@ -728,6 +774,37 @@ def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
     assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
 
 
+def test_failed_eval_read_keeps_bounded_journal_and_drops_open_marker(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 14:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=6
+""")
+
+    class DB:
+        def __init__(self, index):
+            self.index = index
+
+        def execute(self, query, params):
+            if self.index == 1:
+                raise RuntimeError("eval transition ledger unavailable")
+            return self
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    pending = iter(DB(i) for i in range(3))
+    M.hydrate_permissible_stop_evidence(lambda: next(pending), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"] == {
+        5: [(_dt("14:00"), _dt("14:05"))]
+    }
+    assert M.apply_risk_gate_to_bt_entries([_e("14:02")], 5, log)[0] == []
+    assert M.apply_risk_gate_to_bt_entries([_e("15:00")], 6, log)[0] == [_e("15:00")]
+
+
 def test_failed_operator_ledger_read_cannot_turn_journal_marker_into_session_stop():
     class Session:
         def __init__(self, name):
@@ -773,6 +850,7 @@ def test_durable_operator_disable_window_ends_at_reactivation(activation_action)
     class DB:
         def execute(self, query, params):
             assert "live_strategy_operator_events" in str(query)
+            assert "live_strategies_audit" in str(query)
             assert "'activate_direct'" in str(query)
             assert params["start"] < datetime(2026, 6, 22, 14, 0, tzinfo=params["start"].tzinfo)
             return self
@@ -809,6 +887,48 @@ def test_durable_operator_disable_window_ends_at_reactivation(activation_action)
         5, "mr", "ES.v.0", suspect_after_reactivation, [], log
     )
     assert category == "B_DATA_SOURCE" and "entry_suspect" in detail
+
+
+@pytest.mark.parametrize("prior_day", [False, True])
+def test_legacy_reenable_audit_transition_closes_unpaired_disable(prior_day):
+    """A legacy enable omitted the operator event before its producer was fixed."""
+    disable = datetime(2026, 6, 21, 21, 0) if prior_day else _dt("14:00")
+    enabled = datetime(2026, 6, 21, 22, 0) if prior_day else _dt("15:00")
+
+    class DB:
+        def execute(self, query, params):
+            sql = str(query)
+            assert "FROM live_strategies_audit a" in sql
+            assert "a.before_state->>'is_enabled' = 'false'" in sql
+            assert "a.after_state->>'is_enabled' = 'true'" in sql
+            assert "a.changed_columns @> ARRAY['is_enabled']::text[]" in sql
+            assert params["end_utc_naive"].tzinfo is None
+            return self
+
+        def fetchall(self):
+            # The SQL's action_history includes the operator disable and the
+            # row-level audit enable even though the operator ledger has no
+            # matching activation event. Before session start the query returns
+            # only the latest opening action per assignment.
+            return ([(5, "activate_normal", enabled)] if prior_day else
+                    [(5, "disable", disable), (5, "activate_normal", enabled)])
+
+    log = {}
+    M.hydrate_operator_disable_evidence(DB(), date(2026, 6, 22), log)
+    entries = [_e("14:30"), _e("16:00")]
+    filtered, _ = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    if prior_day:
+        assert log["operator_disable_windows_by_strategy"] == {}
+        assert filtered == entries
+    else:
+        assert log["operator_disable_windows_by_strategy"][5] == [(disable, enabled)]
+        assert filtered == [entries[1]]
+    category, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), [entries[1]], [], log, 1
+    )
+    assert category is None
+    if not prior_day:
+        assert "outside every evidenced stop window" in detail
 
 
 def test_prior_day_disable_is_bounded_by_current_day_reactivation():
