@@ -65,7 +65,7 @@ def _patched_db(fetchone_return):
 def _patched_closure_proof_db(
     fill_rows, order_events, lifetime_rows=None, live_order_rows=None,
     bypass_event_order_time=False, linked_entry_rows=None,
-    native_entry_cluster_rows=None,
+    native_entry_cluster_rows=None, position_rows=None,
 ):
     """Return proof rows while honoring the SQL identity/time predicates."""
     db = MagicMock()
@@ -130,6 +130,8 @@ def _patched_closure_proof_db(
             result.fetchall.return_value = scoped(order_events)
         elif "FROM live_orders" in sql:
             result.fetchall.return_value = scoped(live_order_rows or [])
+        elif "FROM live_positions" in sql:
+            result.fetchall.return_value = scoped(position_rows or [])
         elif "SELECT nt_time, instrument, side, price, quantity, order_id" in sql:
             result.fetchall.return_value = scoped(
                 fill_rows if lifetime_rows is None else lifetime_rows
@@ -711,6 +713,72 @@ def test_split_native_entry_with_exact_live_order_link_can_close_and_book_pnl():
     )
     assert update.args[1]["rpnl"] == pytest.approx(550.0)
     assert strategy.total_pnl == pytest.approx(550.0)
+
+
+def test_bound_short_entry_rejects_opposite_long_position_and_saved_bracket_id():
+    """A Sell native fill overlapping a long is not safe short-entry evidence."""
+    from datetime import datetime, timezone, timedelta
+
+    ex = _executor()
+    native_time = datetime.now(timezone.utc)
+    native_id = "native-sell-reverse"
+    linked_entry = SimpleNamespace(
+        native_order_id=native_id, price=100.0, quantity=1,
+        nt_time=native_time, execution_account="SimCT-Apex3",
+        execution_instrument="GC DEC26", execution_side="Short",
+        matched_position_id=None, live_strategy_id=365,
+        effective_account="SimCT-Apex3", broker_account="SimCT-Apex3",
+        contract_symbol="GC DEC26", action="Sell", order_quantity=1,
+        order_created_at=native_time.replace(tzinfo=None),
+    )
+    native_cluster = SimpleNamespace(
+        matched_order_id=24459, quantity=1, nt_time=native_time,
+        instrument="GC DEC26", side="Short", account="SimCT-Apex3",
+    )
+    event = SimpleNamespace(
+        order_id=native_id, order_action="Sell", quantity=1,
+        nt_time=native_time, instrument="GC DEC26", account="SimCT-Apex3",
+    )
+
+    def bind(position):
+        cm, _ = _patched_closure_proof_db(
+            [], [event], linked_entry_rows=[linked_entry],
+            native_entry_cluster_rows=[native_cluster],
+            position_rows=[position],
+        )
+        with patch("src.live.executor.get_db", return_value=cm):
+            return ex._lookup_bound_entry_fills(
+                24459, "SimCT-Apex3", "GC", "Sell", 1, 365,
+            )
+
+    overlapping_long = SimpleNamespace(
+        quantity=1, opened_at=native_time.replace(tzinfo=None) - timedelta(seconds=30),
+        closed_at=None, contract_symbol="GC.v.0", effective_account="SimCT-Apex3",
+        stop_order_id="old-stop", take_profit_order_id="old-target",
+    )
+    assert bind(overlapping_long)["status"] == "opposite_position_entry_conflict"
+
+    # A saved stop/take-profit ID is direct liquidation identity even if its
+    # position has since closed; a polluted matched_order_id cannot override it.
+    old_bracketed_long = SimpleNamespace(
+        quantity=1, opened_at=native_time.replace(tzinfo=None) - timedelta(minutes=5),
+        closed_at=native_time.replace(tzinfo=None) - timedelta(minutes=1),
+        contract_symbol="GC.v.0", effective_account="SimCT-Apex3",
+        stop_order_id=native_id, take_profit_order_id="old-target",
+    )
+    assert bind(old_bracketed_long)["status"] == "opposite_position_entry_conflict"
+
+    linked_entry.matched_position_id = 801
+    cm, _ = _patched_closure_proof_db(
+        [], [event], linked_entry_rows=[linked_entry],
+        native_entry_cluster_rows=[native_cluster],
+    )
+    with patch("src.live.executor.get_db", return_value=cm):
+        assert ex._lookup_bound_entry_fills(
+            24459, "SimCT-Apex3", "GC", "Sell", 1, 365,
+        )["status"] == "live_order_identity_mismatch"
+
+
 @pytest.mark.parametrize("candidate_rows", [
     [],
     [SimpleNamespace(

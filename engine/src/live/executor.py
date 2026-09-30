@@ -16242,6 +16242,7 @@ class StrategyExecutor:
                     SELECT ne.order_id AS native_order_id, ne.price, ne.quantity,
                            ne.nt_time, ne.account AS execution_account,
                            ne.instrument AS execution_instrument, ne.side AS execution_side,
+                           ne.matched_position_id,
                            lo.live_strategy_id, lo.effective_account,
                            COALESCE(NULLIF(BTRIM(sa.broker_account_name), ''), sa.name) AS broker_account,
                            lo.contract_symbol, lo.action, lo.quantity AS order_quantity,
@@ -16275,6 +16276,7 @@ class StrategyExecutor:
                 or str(row.execution_side or "").strip()
                     != ("Long" if action == "Buy" else "Short")
                 or str(row.action or "").strip() != action
+                or getattr(row, "matched_position_id", None) is not None
                 or int(row.order_quantity) != requested_quantity
                 or row.nt_time is None
                 or abs((_utc_naive(row.order_created_at)
@@ -16303,6 +16305,64 @@ class StrategyExecutor:
             ]
             min_time = min(normalized_times)
             max_time = max(normalized_times)
+            # `Sell` can be either a short entry or liquidation of a long
+            # position. The reconciler FK alone cannot disambiguate those when
+            # a pending reverse order is present. Reject an entry candidate if
+            # account/root native activity overlaps an opposite signed durable
+            # position, or if this native ID is already a saved closing bracket
+            # ID for that position. The bracket-ID check intentionally ignores
+            # close time; the temporal check uses the native fill interval.
+            position_candidate_rows = []
+            candidate_native_id = next(iter(native_ids))
+            with get_db() as db:
+                position_candidate_rows = db.execute(text("""
+                    SELECT quantity, opened_at, closed_at, contract_symbol,
+                           effective_account, stop_order_id, take_profit_order_id
+                      FROM live_positions
+                     WHERE LOWER(BTRIM(COALESCE(effective_account, ''))) IN (:account, '')
+                       AND contract_symbol LIKE :instrument_like
+                       AND opened_at <= :latest_native_time + INTERVAL '120 seconds'
+                """), {
+                    "account": normalized_account,
+                    "instrument_like": root + "%",
+                    "latest_native_time": max_time.replace(tzinfo=None),
+                }).fetchall()
+            entry_sign = 1 if action == "Buy" else -1
+            for position in position_candidate_rows:
+                position_account = str(
+                    getattr(position, "effective_account", None) or ""
+                ).strip().casefold()
+                position_root = instrument_root(
+                    getattr(position, "contract_symbol", None) or ""
+                )
+                if position_root != root or (
+                    position_account and position_account != normalized_account
+                ):
+                    continue
+                try:
+                    position_quantity = int(position.quantity)
+                except (AttributeError, TypeError, ValueError):
+                    return {"status": "opposite_position_identity_unknown", "count": len(rows)}
+                closes_this_side = (
+                    candidate_native_id in {
+                        str(getattr(position, "stop_order_id", None) or "").strip(),
+                        str(getattr(position, "take_profit_order_id", None) or "").strip(),
+                    }
+                    and position_quantity * entry_sign < 0
+                )
+                try:
+                    position_opened = _utc_naive(position.opened_at)
+                    position_closed = _utc_naive(position.closed_at)
+                except AttributeError:
+                    return {"status": "opposite_position_identity_unknown", "count": len(rows)}
+                overlaps_native_entry = (
+                    position_quantity * entry_sign < 0
+                    and position_opened is not None
+                    and position_opened <= _utc_naive(max_time) + timedelta(seconds=120)
+                    and (position_closed is None or position_closed >= _utc_naive(min_time))
+                )
+                if closes_this_side or overlaps_native_entry:
+                    return {"status": "opposite_position_entry_conflict", "count": len(rows)}
             with get_db() as db:
                 native_cluster = db.execute(text("""
                     SELECT matched_order_id, quantity, nt_time, instrument, side, account
