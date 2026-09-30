@@ -190,15 +190,16 @@ def _event(pg, native_id, when, qty=1, *, root="SI", account="Broker-A", action=
     pg.commit()
 
 
-def _bracket_position(pg, *, position_id=801, qty=2, root="SI", order_id="NT-BRACKET"):
+def _bracket_position(pg, *, position_id=801, qty=2, root="SI", order_id="NT-BRACKET",
+                      account="Broker-A", opened=T0, closed=T0 + timedelta(seconds=10)):
     with pg.cursor() as cur:
         cur.execute(
             "INSERT INTO live_positions "
             "(id, live_strategy_id, effective_account, contract_symbol, opened_at, "
             "closed_at, quantity, stop_order_id) "
-            "VALUES (%s,10,'Broker-A',%s,%s,%s,%s,%s)",
-            (position_id, f"{root}.v.0", T0.replace(tzinfo=None),
-             (T0 + timedelta(seconds=10)).replace(tzinfo=None), qty, order_id),
+            "VALUES (%s,10,%s,%s,%s,%s,%s,%s)",
+            (position_id, account, f"{root}.v.0", opened.replace(tzinfo=None),
+             closed.replace(tzinfo=None) if closed is not None else None, qty, order_id),
         )
     pg.commit()
 
@@ -663,6 +664,21 @@ def test_unknown_sell_near_opposite_signed_position_stays_pending(pg):
     _fill(pg, "x-unknown-liquidation", "NT-UNKNOWN-EXIT", T0 + timedelta(seconds=5),
           100.0, 2, side="Short")
     _event(pg, "NT-UNKNOWN-EXIT", T0 + timedelta(seconds=5), qty=2, action="Sell")
+
+    reconciler.reconcile_once()
+
+    assert _linked_rows(pg)[0][1:] == (None, None)
+
+
+def test_unknown_pin_opposite_position_with_120s_clock_skew_stays_pending(pg):
+    _seed_accounts(pg)
+    _bracket_position(
+        pg, order_id="", account=None,
+        opened=T0 + timedelta(seconds=70), closed=T0 + timedelta(seconds=100),
+    )
+    _order(pg, 805, T0, qty=2, action="Sell")
+    _fill(pg, "x-null-pin-exit", "NT-NULL-PIN-EXIT", T0, 100.0, 2, side="Short")
+    _event(pg, "NT-NULL-PIN-EXIT", T0, qty=2, action="Sell")
 
     reconciler.reconcile_once()
 

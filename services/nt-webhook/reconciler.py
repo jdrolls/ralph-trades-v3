@@ -378,9 +378,9 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity, o.effective_account
 
 POTENTIAL_EXIT_POSITION_SQL = """
 SELECT p.id
-  FROM live_positions p
- WHERE NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
-   AND LOWER(BTRIM(p.effective_account)) = LOWER(BTRIM(%(account)s))
+ FROM live_positions p
+ WHERE LOWER(BTRIM(COALESCE(p.effective_account, ''))) IN
+       (LOWER(BTRIM(%(account)s)), '')
    AND UPPER(split_part(split_part(BTRIM(p.contract_symbol), '.', 1), ' ', 1)) = UPPER(%(root)s)
    AND ((UPPER(BTRIM(%(side)s)) = 'SHORT' AND p.quantity > 0)
         OR (UPPER(BTRIM(%(side)s)) = 'LONG' AND p.quantity < 0))
@@ -506,7 +506,7 @@ def try_match_to_order(cur, exec_row):
             "root": base_symbol(exec_row["instrument"]),
             "side": exec_row["side"],
             "nt_time": exec_row["nt_time"],
-            "window": MATCH_WINDOW_SECONDS,
+            "window": 120,
         })
         if cur.fetchone() is not None:
             # A recently open or closed opposite-signed ledger position can
