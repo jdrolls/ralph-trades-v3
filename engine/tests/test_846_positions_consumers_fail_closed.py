@@ -215,7 +215,9 @@ def test_post_session_degraded_read_flattens_fail_closed(monkeypatch):
         "a degraded post-session read must flatten (fail-closed), not discard"
     )
     assert ct.calls == [True], "post-session read must be strict (raise_on_degraded)"
-    assert pending not in harness._pending_orders, "order must be resolved after handling"
+    assert pending in harness._pending_orders
+    assert harness.quarantined_ids == [777]
+    assert pending["_unconfirmed_entry_quarantined"] is True
 
 
 def test_post_session_real_position_flattens(monkeypatch):
@@ -227,12 +229,13 @@ def test_post_session_real_position_flattens(monkeypatch):
     _run_check(harness, monkeypatch)
 
     assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
-    assert pending not in harness._pending_orders
+    assert pending in harness._pending_orders
+    assert harness.quarantined_ids == [777]
+    assert pending["_unconfirmed_entry_quarantined"] is True
 
 
-def test_post_session_genuine_flat_does_not_flatten(monkeypatch):
-    """Genuine path preserved: session ended + a VALID empty read (truly flat) →
-    NO flatten (discard) — the fix must not flatten on a clean, well-formed []."""
+def test_post_session_genuine_flat_without_native_identity_stays_quarantined(monkeypatch):
+    """A clean CT-flat read must not discard an accepted, unattributed order."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[]])  # valid empty body → confirmed flat
     pending = _pending(strategy)
@@ -241,7 +244,9 @@ def test_post_session_genuine_flat_does_not_flatten(monkeypatch):
 
     assert ct.flatten_calls == [], "a genuinely-flat post-session account must not be flattened"
     assert ct.calls == [True]
-    assert pending not in harness._pending_orders
+    assert pending in harness._pending_orders
+    assert harness.quarantined_ids == [777]
+    assert pending["_unconfirmed_entry_quarantined"] is True
 
 
 # ---------------------------------------------------------------------------
