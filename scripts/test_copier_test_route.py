@@ -13,7 +13,8 @@ NOW = datetime(2026, 9, 29, 13, 0, tzinfo=timezone.utc)
 
 def facts(**changes):
     values = dict(
-        master_id=22, master_role="test", master_active=True,
+        master_id=22, master_name="SimRalph-test", master_broker_account_name="SimRalph-test",
+        master_role="test", master_active=True,
         master_enabled_strategy_count=0, master_open_position_count=0,
         master_working_order_count=0, master_prop_account_count=0,
         follower_id=168, follower_role="bench", follower_active=True,
@@ -45,8 +46,9 @@ def test_builder_proposes_only_reserved_route_and_uses_executor_contract(monkeyp
     assert len(result.routes) == 1
     proposed = result.routes[0]
     assert (proposed.master, proposed.instrument_root, proposed.follower) == (
-        "SimRalph-test", "ES", "SimRalph-147"
+        "SimRalph-Test", "ES", "SimRalph-147"
     )
+    assert proposed.live_strategy_id == "test-only:1617:SimRalph-test:ES:SimRalph-147"
     assert proposed.resolved_contract == "ES 12-26"
     assert proposed.live_strategy_id.startswith("test-only:")
     assert proposed.pfa_id.startswith("test-only:")
@@ -79,6 +81,18 @@ def test_builder_requires_reserved_master_id(monkeypatch):
         route._build_reserved_test_desired_state(facts(master_id=23), evidence(), now=NOW)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("master_name", "simralph-test"),
+    ("master_name", "SimRalph-Test"),
+    ("master_broker_account_name", "SimRalph-Test"),
+    ("master_broker_account_name", "SimRalph-test-alias"),
+])
+def test_builder_requires_exact_database_identity_before_native_mapping(monkeypatch, field, value):
+    monkeypatch.setattr(route, "resolve_executor_contract", lambda *_args, **_kwargs: "ES 12-26")
+    with pytest.raises(ValueError, match="master database identity changed"):
+        route._build_reserved_test_desired_state(facts(**{field: value}), evidence(), now=NOW)
+
+
 def test_builder_rejects_unrelated_or_stale_exclusion(monkeypatch):
     monkeypatch.setattr(route, "resolve_executor_contract", lambda *_args, **_kwargs: "ES 12-26")
     unrelated = CopierExclusion("other", "ES", "ES 12-26", "SimRalph-147", "review")
@@ -98,7 +112,7 @@ def test_builder_rejects_exclusion_for_another_instrument_root(monkeypatch):
 
 def test_matching_exclusion_suppresses_route(monkeypatch):
     monkeypatch.setattr(route, "resolve_executor_contract", lambda *_args, **_kwargs: "ES 12-26")
-    excluded = CopierExclusion("SimRalph-test", "ES", "ES 12-26", "SimRalph-147", "held for review")
+    excluded = CopierExclusion("SimRalph-Test", "ES", "ES 12-26", "SimRalph-147", "held for review")
     result = route._build_reserved_test_desired_state(facts(), evidence((excluded,)), now=NOW)
     assert result.routes == ()
     assert result.exclusions == (excluded,)
@@ -108,7 +122,9 @@ def test_fetch_facts_sets_transaction_read_only_and_uses_one_row():
     class Result:
         def fetchall(self):
             return [SimpleNamespace(_mapping={
-                "master_id": 22, "master_role": "test", "master_active": True,
+                "master_id": 22, "master_name": "SimRalph-test",
+                "master_broker_account_name": "SimRalph-test",
+                "master_role": "test", "master_active": True,
                 "master_enabled_strategy_count": 0, "master_open_position_count": 0,
                 "master_working_order_count": 0, "master_prop_account_count": 0,
                 "follower_id": 168, "follower_role": "bench", "follower_active": True,
@@ -131,6 +147,7 @@ def test_fetch_facts_sets_transaction_read_only_and_uses_one_row():
     assert result.follower_id == 168
     assert session.calls[0][0] == "SET TRANSACTION READ ONLY"
     assert "SELECT" in session.calls[1][0]
+    assert "master.broker_account_name AS master_broker_account_name" in session.calls[1][0]
     assert "count(lp.id) FILTER" in session.calls[1][0]
     assert "count(lo.id) AS historical_order_count" in session.calls[1][0]
     assert "NULLIF(lower(trim(follower.broker_account_name)), '')" in session.calls[1][0]

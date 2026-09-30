@@ -24,6 +24,10 @@ from copier_coverage_reconcile import (
 )
 
 MASTER = "SimRalph-test"
+# CrossTrade's strict /accounts envelope exposes the same reserved test seat
+# under this exact native spelling. This is a one-route identity mapping, not
+# a case-insensitive account authorization rule.
+NATIVE_MASTER = "SimRalph-Test"
 FOLLOWER = "SimRalph-147"
 INSTRUMENT_ID = "ES.v.0"
 INSTRUMENT_ROOT = "ES"
@@ -38,6 +42,8 @@ class ReservedTestFacts:
     """Database facts required before proposing the reserved route."""
 
     master_id: int
+    master_name: str
+    master_broker_account_name: str
     master_role: str
     master_active: bool
     master_enabled_strategy_count: int
@@ -133,7 +139,9 @@ def _fetch_facts(session: Any) -> ReservedTestFacts:
               JOIN target_follower tf ON tf.id = pfa.sim_account_id
              GROUP BY pfa.sim_account_id
         )
-        SELECT master.id AS master_id, master.role AS master_role, master.is_active AS master_active,
+        SELECT master.id AS master_id, master.name AS master_name,
+               master.broker_account_name AS master_broker_account_name,
+               master.role AS master_role, master.is_active AS master_active,
                follower.id AS follower_id, follower.role AS follower_role,
                follower.is_active AS follower_active,
                follower.tradovate_account_id AS follower_tradovate_account_id,
@@ -187,6 +195,8 @@ def _fetch_facts(session: Any) -> ReservedTestFacts:
     row = _mapping(rows[0])
     return ReservedTestFacts(
         master_id=_required_int(row, "master_id"),
+        master_name=_required_text(row, "master_name"),
+        master_broker_account_name=_required_text(row, "master_broker_account_name"),
         master_role=str(row.get("master_role") or ""),
         master_active=_required_bool(row, "master_active"),
         master_enabled_strategy_count=_required_int(row, "master_enabled_strategy_count"),
@@ -258,6 +268,8 @@ def _build_reserved_test_desired_state(
         raise ValueError("reserved test route facts are malformed")
     if facts.master_id != 22 or facts.follower_id != FOLLOWER_SIM_ACCOUNT_ID:
         raise ValueError("reserved follower database identity changed")
+    if facts.master_name != MASTER or facts.master_broker_account_name != MASTER:
+        raise ValueError("reserved master database identity changed")
     if facts.master_role != "test" or not facts.master_active:
         raise ValueError("reserved master is not the active test account")
     if facts.follower_role != "bench" or not facts.follower_active:
@@ -283,7 +295,7 @@ def _build_reserved_test_desired_state(
     contract = resolve_executor_contract(INSTRUMENT_ID, ref_date=now)
     contract = _route_contract(contract, INSTRUMENT_ROOT, "executor ES contract")
     entries = _validate_exclusions(exclusions, now)
-    route = CopierRoute(MASTER, INSTRUMENT_ROOT, contract, FOLLOWER, "test",
+    route = CopierRoute(NATIVE_MASTER, INSTRUMENT_ROOT, contract, FOLLOWER, "test",
                         TEST_ROUTE_ID, TEST_ACCOUNT_ID)
     route_key = route.key
     unmatched = [item for item in entries if _route_exclusion_key(item) != route_key]
