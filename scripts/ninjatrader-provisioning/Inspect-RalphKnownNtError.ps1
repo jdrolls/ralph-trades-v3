@@ -72,11 +72,23 @@ public static class RalphKnownErrorNative {
    if ($copied -lt 0 -or $copied -gt 256) { throw 'candidate_class_read' }
    return $builder.ToString()
  }
- function Fixed-TitleFormOnly([string]$title) {
-   if ($title -ceq 'ApexCopierv10.7.3') { return 'compact' }
-   if ($title -ceq 'Apex Copier v10.7.3') { return 'spaced' }
-   if ($title.Length -eq 0) { return 'empty' }
-   return 'other'
+ function Fixed-CandidateTitle([string]$title) {
+   $form='none'; $boundary='not_applicable'
+   $prefix=''
+   if ($title.StartsWith('ApexCopierv10.7.3',[StringComparison]::Ordinal)) {
+     $form='compact'; $prefix='ApexCopierv10.7.3'
+   } elseif ($title.StartsWith('Apex Copier v10.7.3',[StringComparison]::Ordinal)) {
+     $form='spaced'; $prefix='Apex Copier v10.7.3'
+   } else {
+     return [pscustomobject]@{form=$form;boundary=$boundary}
+   }
+   $suffix=$title.Substring($prefix.Length)
+   if ($suffix.Length -eq 0) { $boundary='end' }
+   elseif ($suffix.StartsWith(' - ',[StringComparison]::Ordinal)) { $boundary='space_dash_space' }
+   elseif ($suffix.StartsWith(' (',[StringComparison]::Ordinal)) { $boundary='space_open_parenthesis' }
+   elseif ($suffix.StartsWith(' ',[StringComparison]::Ordinal)) { $boundary='space' }
+   else { $boundary='other' }
+   return [pscustomobject]@{form=$form;boundary=$boundary}
  }
  function Fixed-ClassKind([string]$className) {
    if ($className -ceq 'ApexCopierWindow') { return 'apex_copier_window' }
@@ -274,7 +286,7 @@ public static class RalphKnownErrorNative {
    $candidateRawUiaClass=[string]$candidateElement.Current.ClassName
    if ($candidateRawUiaClass.Length -gt 256) { throw 'candidate_metadata_bound' }
    $candidateUiaNameLength=$candidateRawUiaName.Length
-   $candidateUiaNameTitleForm=Fixed-TitleFormOnly $candidateRawUiaName
+   $candidateUiaTitle=Fixed-CandidateTitle $candidateRawUiaName
    $failureStage='candidate_tree'
    $candidateRootRuntime=RuntimeIdKey $candidateElement
    $candidateApexCount=0; $candidateApexOwnedTabCount=0
@@ -374,7 +386,7 @@ public static class RalphKnownErrorNative {
      [uint32]$candidateOwnerPid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($candidateOwner,[ref]$candidateOwnerPid)
      $candidateOwnerSameProcess=($candidateOwnerPid -eq $ExpectedProcessId)
    }
-   $candidateNativeTitleForm=Fixed-TitleFormOnly $candidateRawTitle
+   $candidateNativeTitle=Fixed-CandidateTitle $candidateRawTitle
    $nativeClassKind=Fixed-ClassKind $candidateRawNativeClass
    $uiaClassKind=Fixed-ClassKind $candidateRawUiaClass
    $nativeClassToken=if ($nativeClassKind -eq 'other') {Token $candidateRawNativeClass}else{$null}
@@ -384,8 +396,11 @@ public static class RalphKnownErrorNative {
      native_owner_present=$candidateOwnerPresent; native_owner_same_process=$candidateOwnerSameProcess
      uia_metadata_available=$true; uia_process_matches=$true; uia_window_type_matches=$true; uia_hwnd_matches=$true
      uia_name_empty=($candidateUiaNameLength -eq 0); uia_name_length=$candidateUiaNameLength
-     native_title_form=$candidateNativeTitleForm
-     uia_name_title_form=$candidateUiaNameTitleForm
+     native_title_length=$candidateRawTitle.Length
+     native_title_form=$candidateNativeTitle.form
+     native_title_boundary=$candidateNativeTitle.boundary
+     uia_name_title_form=$candidateUiaTitle.form
+     uia_name_title_boundary=$candidateUiaTitle.boundary
      native_class_kind=$nativeClassKind
      native_class_token=$nativeClassToken
      uia_class_kind=$uiaClassKind
@@ -428,7 +443,8 @@ public static class RalphKnownErrorNative {
    if ($freshOwnerPresent -ne $candidateMetadata.native_owner_present -or
        $freshOwnerSameProcess -ne $candidateMetadata.native_owner_same_process) { throw 'candidate_changed' }
    $freshCandidate=[System.Windows.Automation.AutomationElement]::FromHandle($candidateRecord.hwnd)
-   $freshNativeTitleForm=Fixed-TitleFormOnly (Read-NativeTitle $candidateRecord.hwnd)
+   $freshNativeTitleText=Read-NativeTitle $candidateRecord.hwnd
+   $freshNativeTitle=Fixed-CandidateTitle $freshNativeTitleText
    $freshNativeClass=Read-NativeClass $candidateRecord.hwnd; $freshNativeClassKind=Fixed-ClassKind $freshNativeClass
    $freshNativeClassToken=if ($freshNativeClassKind -eq 'other') {Token $freshNativeClass}else{$null}
    $freshUiaName=[string]$freshCandidate.Current.Name
@@ -438,9 +454,12 @@ public static class RalphKnownErrorNative {
        $freshCandidate.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window -or
        [long]([uint32]($freshCandidate.Current.NativeWindowHandle -band 0xFFFFFFFFL)) -ne $CandidateWindowHandle -or
        (RuntimeIdKey $freshCandidate) -cne $candidateRecord.runtime_id -or
+       $freshNativeTitleText.Length -ne $candidateMetadata.native_title_length -or
        $freshUiaName.Length -ne $candidateMetadata.uia_name_length -or
-       (Fixed-TitleFormOnly $freshUiaName) -cne $candidateMetadata.uia_name_title_form -or
-       $freshNativeTitleForm -cne $candidateMetadata.native_title_form -or
+       (Fixed-CandidateTitle $freshUiaName).form -cne $candidateMetadata.uia_name_title_form -or
+       (Fixed-CandidateTitle $freshUiaName).boundary -cne $candidateMetadata.uia_name_title_boundary -or
+       $freshNativeTitle.form -cne $candidateMetadata.native_title_form -or
+       $freshNativeTitle.boundary -cne $candidateMetadata.native_title_boundary -or
        $freshNativeClassKind -cne $candidateMetadata.native_class_kind -or
        $freshNativeClassToken -cne $candidateMetadata.native_class_token -or
        $freshUiaClassKind -cne $candidateMetadata.uia_class_kind -or

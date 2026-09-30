@@ -77,7 +77,9 @@ def _candidate(**changes):
         'native_owner_same_process': False, 'uia_metadata_available': True,
         'uia_process_matches': True, 'uia_window_type_matches': True,
         'uia_hwnd_matches': True, 'uia_name_empty': False, 'uia_name_length': 17,
-        'native_title_form': 'compact', 'uia_name_title_form': 'compact',
+        'native_title_length': 17,
+        'native_title_form': 'compact', 'native_title_boundary': 'end',
+        'uia_name_title_form': 'compact', 'uia_name_title_boundary': 'end',
         'native_class_kind': 'apex_copier_window', 'native_class_token': None,
         'uia_class_kind': 'apex_copier_window', 'uia_class_token': None,
         'apex_copier_tab_count': 1, 'apex_copier_tab_with_owning_tab_item_count': 1,
@@ -271,15 +273,49 @@ def test_unknown_candidate_classes_are_hmac_tokens_not_raw_names():
     assert parsed['candidate_metadata']['uia_class_kind'] == 'other'
 
 
-@pytest.mark.parametrize('public_title_length', [17, 19])
-def test_unknown_uia_name_form_accepts_length_equal_to_public_title(public_title_length):
+@pytest.mark.parametrize(('form', 'boundary', 'length'), [
+    ('compact', 'end', 17), ('compact', 'space', 18),
+    ('spaced', 'end', 19), ('spaced', 'space_dash_space', 22),
+    ('spaced', 'space_open_parenthesis', 21), ('spaced', 'other', 20),
+    ('spaced', 'space', 48),
+    ('none', 'not_applicable', 48),
+])
+def test_candidate_title_form_boundary_length_relationships(form, boundary, length):
     value = _observation()
-    value['candidate_metadata'] = _candidate(uia_name_title_form='other',
-                                             uia_name_length=public_title_length,
-                                             uia_name_empty=False)
+    value['candidate_metadata'] = _candidate(
+        uia_name_title_form=form, uia_name_title_boundary=boundary,
+        uia_name_length=length, uia_name_empty=False)
+    value['candidate_metadata']['native_title_length'] = length
+    value['candidate_metadata']['native_title_form'] = form
+    value['candidate_metadata']['native_title_boundary'] = boundary
     parsed = observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
-    assert parsed['candidate_metadata']['uia_name_title_form'] == 'other'
-    assert parsed['candidate_metadata']['uia_name_length'] == public_title_length
+    assert parsed['candidate_metadata']['uia_name_title_form'] == form
+    assert parsed['candidate_metadata']['uia_name_title_boundary'] == boundary
+
+
+@pytest.mark.parametrize(('form', 'boundary', 'length'), [
+    ('compact', 'end', 18), ('spaced', 'end', 20),
+    ('compact', 'space', 17), ('spaced', 'space_dash_space', 19),
+    ('other', 'space', 48), ('none', 'end', 48),
+    ('spaced', 'not_applicable', 48), ('compact', 'private suffix text', 18),
+])
+def test_candidate_title_form_boundary_length_mismatches_rejected(form, boundary, length):
+    value = _observation()
+    candidate = _candidate(uia_name_title_form=form, uia_name_title_boundary=boundary,
+                           uia_name_length=length, uia_name_empty=False)
+    candidate.update(native_title_form=form, native_title_boundary=boundary,
+                     native_title_length=length)
+    value['candidate_metadata'] = candidate
+    with pytest.raises(observer.KnownErrorInspectionError, match='candidate_schema'):
+        observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+
+
+def test_candidate_title_suffix_and_raw_match_fields_are_rejected():
+    value = _observation()
+    value['candidate_metadata'] = _candidate(native_title_suffix='acct-123',
+                                             uia_name_match='Apex Copier v10.7.3 account')
+    with pytest.raises(observer.KnownErrorInspectionError, match='candidate_schema'):
+        observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
 
 
 @pytest.mark.parametrize('candidate_handle', [0, -1, 0x100000000, True, '57083020'])
@@ -298,6 +334,7 @@ def test_candidate_command_rejects_nonexact_or_out_of_range_handles(candidate_ha
     {'uia_name_empty': True},
     {'uia_name_length': -1},
     {'uia_name_title_form': ['compact']},
+    {'native_title_boundary': ['end']},
     {'apex_copier_tab_with_owning_tab_item_count': 2},
     {'compact_title_text_match_count': 17, 'traversed_node_count': 16},
     {'native_title_form': 'ApexCopierv10.7.3'},
@@ -513,7 +550,8 @@ def test_candidate_observation_uses_fixed_native_uia_checks_and_redacted_counts(
     assert 'GetWindowTextLength' in source and 'GetWindowText(' in source
     assert 'GetClassName(' in source
     assert '(Read-NativeTitle $candidateRecord.hwnd) -cne' not in source
-    assert '$freshNativeTitleForm -cne $candidateMetadata.native_title_form' in source
+    assert '$freshNativeTitle.form -cne $candidateMetadata.native_title_form' in source
+    assert '$freshNativeTitle.boundary -cne $candidateMetadata.native_title_boundary' in source
     assert "'ApexCopierWindow'" in source and "'ControlCenter'" in source
     assert "'ApexCopierTab'" in source and "'Apex Copier v10.7.3'" in source
     assert 'uia_name_length=' in source and 'apex_copier_tab_with_owning_tab_item_count=' in source
@@ -528,7 +566,13 @@ def test_candidate_observation_uses_fixed_native_uia_checks_and_redacted_counts(
     assert "'candidate_tree_time_bound'" in source and "'candidate_tree_node_bound'" in source
     assert '$candidateNodes + $candidateQueue.Count + 2' in source
     assert 'catch {' in source[source.index('$candidateQueue='):source.index("$failureStage='candidate_class_read'", source.index('$candidateQueue='))]
-    assert '$freshNativeTitleForm -cne $candidateMetadata.native_title_form' in source
+    assert "StartsWith('ApexCopierv10.7.3',[StringComparison]::Ordinal)" in source
+    assert "StartsWith('Apex Copier v10.7.3',[StringComparison]::Ordinal)" in source
+    assert "StartsWith(' - ',[StringComparison]::Ordinal)" in source
+    assert "StartsWith(' (',[StringComparison]::Ordinal)" in source
+    assert source.index("StartsWith(' - '") < source.index("StartsWith(' '")
+    assert source.index("StartsWith(' ('") < source.index("StartsWith(' '")
+    assert 'title_suffix=' not in source and 'title_token=' not in source
     assert 'tree_probe_status=$candidateTreeStatus' in source
     assert 'candidateRawTitle' not in source[source.index('$result=[ordered]@{'):]
     metadata_block = source.split('$candidateMetadata=[ordered]@{', 1)[1].split('$candidateRecord=', 1)[0]
@@ -537,7 +581,8 @@ def test_candidate_observation_uses_fixed_native_uia_checks_and_redacted_counts(
                       'node_name=$nodeName', 'node_class=$nodeClass'):
         assert raw_field not in metadata_block
     assert 'uia_name=$candidateRawUiaName' not in metadata_block
-    for required_field in ('native_title_form=', 'uia_name_title_form=', 'uia_name_length=',
+    for required_field in ('native_title_length=', 'native_title_form=', 'native_title_boundary=',
+                           'uia_name_title_form=', 'uia_name_title_boundary=', 'uia_name_length=',
                            'native_class_kind=', 'native_class_token=', 'uia_class_kind=',
                            'uia_class_token=', 'apex_copier_tab_count=',
                            'apex_copier_tab_with_owning_tab_item_count=',

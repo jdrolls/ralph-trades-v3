@@ -267,9 +267,15 @@ mode for one caller-supplied HWND. It accepts only the existing DWORD HWND
 range and records the normalized value in the signed target identity. The child
 requires a fresh visible same-process native window and matching UI Automation
 Window, PID, and HWND identity, then rechecks that identity and its fixed title
-and class comparisons after the bounded read. It emits title forms, whitelisted
-class enums (unknown classes only as per-capture HMAC tokens), UIA name length
-and empty status, bounded `ApexCopierTab` and owning TabItem counts, and exact
+and class comparisons after the bounded read. For native caption and UIA name,
+it emits only the anchored fixed title form (`compact`, `spaced`, or `none`) and
+a closed boundary enum (`end`, `space_dash_space`, `space_open_parenthesis`,
+`space`, `other`, or `not_applicable`), plus each string's length. It checks
+the dash and parenthesis forms before generic space. It emits no title suffix,
+suffix token, or arbitrary match string. It emits whitelisted
+class enums (unknown classes only as per-capture HMAC tokens), native/UIA
+string lengths and UIA empty status, bounded `ApexCopierTab` and owning TabItem
+counts, and exact
 text match counts for the two reviewed public Apex titles. Tree results carry
 `tree_probe_status`, a closed `tree_failure` enum, and a `tree_counts_scope`:
 `complete_tree` means the bounded walk finished; `processed_prefix` means

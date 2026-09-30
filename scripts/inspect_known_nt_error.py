@@ -21,8 +21,23 @@ ROOT_STATUSES = {"verified", "unsupported", "ambiguous"}
 MODAL_STATUSES = {"modal", "nonmodal", "unavailable"}
 BUTTON_STATUSES = {"inspected", "not_applicable", "unavailable"}
 TITLE_FORMS = {"compact", "spaced", "control_center", "none", "ambiguous"}
-CANDIDATE_TITLE_FORMS = {"compact", "spaced", "empty", "other"}
+CANDIDATE_TITLE_FORMS = {"compact", "spaced", "none"}
+CANDIDATE_TITLE_BOUNDARIES = {
+    "end", "space_dash_space", "space_open_parenthesis", "space", "other", "not_applicable",
+}
 CANDIDATE_CLASS_KINDS = {"apex_copier_window", "window", "control_center", "other", "unavailable"}
+
+
+def _candidate_title_length_matches(form, boundary, length):
+    if not isinstance(form, str) or not isinstance(boundary, str):
+        return False
+    prefix_length = {"compact": len("ApexCopierv10.7.3"),
+                     "spaced": len("Apex Copier v10.7.3")}.get(form)
+    if prefix_length is None:
+        return boundary == "not_applicable"
+    if boundary == "not_applicable":
+        return False
+    return length == prefix_length if boundary == "end" else length > prefix_length
 KNOWN_MESSAGE = re.compile(
     r"^(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,63}), "
     r"Order can be placed by administrators only"
@@ -167,7 +182,9 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             "window_handle", "native_visible", "native_process_matches", "native_owner_present",
             "native_owner_same_process", "uia_metadata_available", "uia_process_matches",
             "uia_window_type_matches", "uia_hwnd_matches", "uia_name_empty", "uia_name_length",
-            "native_title_form", "uia_name_title_form", "native_class_kind", "native_class_token",
+            "native_title_length", "native_title_form", "native_title_boundary",
+            "uia_name_title_form", "uia_name_title_boundary",
+            "native_class_kind", "native_class_token",
             "uia_class_kind", "uia_class_token", "apex_copier_tab_count",
             "apex_copier_tab_with_owning_tab_item_count", "compact_title_text_match_count",
             "spaced_title_text_match_count", "traversed_node_count", "tree_probe_status",
@@ -203,13 +220,18 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                 or not candidate["uia_metadata_available"] or not candidate["uia_process_matches"]
                 or not candidate["uia_window_type_matches"] or not candidate["uia_hwnd_matches"]
                 or (not candidate["native_owner_present"] and candidate["native_owner_same_process"])
+                or type(candidate["native_title_length"]) is not int
                 or type(candidate["uia_name_length"]) is not int
+                or not 0 <= candidate["native_title_length"] <= 256
                 or not tree_values_valid
                 or not 0 <= candidate["uia_name_length"] <= 256
                 or candidate["uia_name_empty"] != (candidate["uia_name_length"] == 0)
-                or (candidate["uia_name_title_form"] == "empty" and candidate["uia_name_length"] != 0)
-                or (candidate["uia_name_title_form"] == "compact" and candidate["uia_name_length"] != len("ApexCopierv10.7.3"))
-                or (candidate["uia_name_title_form"] == "spaced" and candidate["uia_name_length"] != len("Apex Copier v10.7.3"))
+                or not isinstance(candidate["native_title_boundary"], str)
+                or candidate["native_title_boundary"] not in CANDIDATE_TITLE_BOUNDARIES
+                or not isinstance(candidate["uia_name_title_boundary"], str)
+                or candidate["uia_name_title_boundary"] not in CANDIDATE_TITLE_BOUNDARIES
+                or not _candidate_title_length_matches(candidate["native_title_form"], candidate["native_title_boundary"], candidate["native_title_length"])
+                or not _candidate_title_length_matches(candidate["uia_name_title_form"], candidate["uia_name_title_boundary"], candidate["uia_name_length"])
                 or (tree_status != "unavailable" and
                     (not 0 <= candidate["apex_copier_tab_count"] <= 128
                      or not 0 <= candidate["apex_copier_tab_with_owning_tab_item_count"] <= candidate["apex_copier_tab_count"]
