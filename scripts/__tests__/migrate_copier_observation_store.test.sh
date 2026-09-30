@@ -47,6 +47,8 @@ admin < "$ROOT/scripts/migrate_2026-09-10_copier_observation_store.sql" >/dev/nu
 admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-29_1617_exact_copier_repair_scope.sql" >/dev/null
 admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_observation_key_execution_lock.sql" >/dev/null
 admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_observation_key_execution_lock.sql" >/dev/null
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_terminal_receipt_v2.sql" >/dev/null
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_terminal_receipt_v2.sql" >/dev/null
 admin -c "CREATE ROLE ralph_capability_login LOGIN PASSWORD '$CAP_LOGIN_PW'; GRANT ralph_production_capability TO ralph_capability_login;" >/dev/null
 admin -c "INSERT INTO public.production_capability_copier_observer_keys(key_id,observer_id,observer_host,observer_session_id,secret) VALUES ('observer-key-1','observer-a','host-a','session-a',decode(repeat('11',32),'hex'));" >/dev/null
 
@@ -315,5 +317,21 @@ PGOPTIONS='-c role=ralph_production_capability' \
   COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \
   python3 -m pytest -q "$ROOT/scripts/__tests__/test_copier_observer_python_pg.py" || fail 'Python/PostgreSQL HMAC interoperability'
 pass 'Python/PostgreSQL HMAC interoperability'
+
+# Refresh only disposable fixture timestamps before exercising the post-action
+# terminal path. The v1 signature is recomputed with the fixture test key.
+TERM_TIME="$(date -u +'%Y-%m-%dT%H:%M:%S.%6N+00:00')"
+TERM_SIG="$(observer_sig claim-a 11111111-1111-1111-1111-111111111111 "$OBS" replay-key-123456 "$TERM_TIME")"
+admin >/dev/null <<SQL
+SET session_replication_role = replica;
+UPDATE public.production_capability_intents SET execution_claimed_at='$TERM_TIME'::timestamptz WHERE intent_id='11111111-1111-1111-1111-111111111111';
+UPDATE public.production_capability_risk_attestations SET observed_at=clock_timestamp() WHERE risk_attestation_id='risk-1';
+UPDATE public.production_capability_copier_observations SET observed_at='$TERM_TIME'::timestamptz, observer_signature='$TERM_SIG' WHERE observation_id='$OBS';
+SET session_replication_role = origin;
+SQL
+COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \
+  COPIER_OBSERVER_ADMIN_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=postgres password=$PW" \
+  python3 -m pytest -q "$ROOT/scripts/__tests__/test_copier_terminal_receipt_pg.py" || fail 'terminal receipt PostgreSQL integration'
+pass 'signed post-action receipt, atomic rollback, one-shot concurrency, and ACL integration'
 
 echo 'PASS: copier observation PostgreSQL integration suite'
