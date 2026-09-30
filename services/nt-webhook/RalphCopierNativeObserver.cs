@@ -48,7 +48,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const int MaxTabs = 256;
         private const int MaxNodes = 20000;
         private const int MaxRows = 1024;
-        private static DateTime _deadlineUtc;
+        private static long _deadlineTimestamp;
 
         private readonly Dictionary<Window, MenuItem> _installed = new Dictionary<Window, MenuItem>();
 
@@ -99,7 +99,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private static MenuItem FindMenu(DependencyObject root, string exactHeader)
         {
-            foreach (DependencyObject node in Descendants(root, 4096, DateTime.UtcNow.AddMilliseconds(250)))
+            foreach (DependencyObject node in Descendants(root, 4096, DeadlineAfterMilliseconds(250)))
             {
                 MenuItem menu = node as MenuItem;
                 if (menu != null && String.Equals(menu.Header as string, exactHeader, StringComparison.Ordinal))
@@ -153,9 +153,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             // Consume before inspecting, so duplicate menu notifications cannot
             // produce multiple snapshots for one request.
             File.Delete(RequestPath);
-            _deadlineUtc = DateTime.UtcNow.AddMilliseconds(750);
+            _deadlineTimestamp = DeadlineAfterMilliseconds(750);
             Snapshot snapshot = CaptureInventory(new IntPtr(hwnd));
-            if (DateTime.UtcNow > _deadlineUtc) throw new InvalidOperationException();
+            CheckDeadline(_deadlineTimestamp);
             if (!LeaseMatches(request)) throw new InvalidOperationException();
             string status = snapshot.Complete && snapshot.RootMatches && !snapshot.ReservedMasterPresent
                 ? "target_master_absent"
@@ -282,20 +282,20 @@ namespace NinjaTrader.NinjaScript.AddOns
                 AssemblyProof();
                 foreach (Window window in windows)
                 {
-                    CheckDeadline(_deadlineUtc);
+                    CheckDeadline(_deadlineTimestamp);
                     result.Identity.Add(window);
                     ApexWindow apex = window as ApexWindow;
                     if (apex == null || apex.GetType() != typeof(ApexWindow)) continue;
                     result.ApexWindowCount++;
                     result.Identity.Add(apex);
                     if (new WindowInteropHelper(apex).Handle == expectedRoot) matchingRoots++;
-                    List<TabControl> tabControls = Descendants(apex, MaxNodes, _deadlineUtc).OfType<TabControl>().ToList();
+                    List<TabControl> tabControls = Descendants(apex, MaxNodes, _deadlineTimestamp).OfType<TabControl>().ToList();
                     if (tabControls.Count != 1) { result.Complete = false; continue; }
                     result.Identity.Add(tabControls[0]);
                     List<ApexTab> tabs = new List<ApexTab>();
                     foreach (object tabItem in tabControls[0].Items)
                     {
-                        CheckDeadline(_deadlineUtc);
+                        CheckDeadline(_deadlineTimestamp);
                         result.Identity.Add(tabItem);
                         ApexTab tab = ExactTabContent(tabItem);
                         if (tab == null) { result.Complete = false; continue; }
@@ -305,10 +305,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                     result.TabCount += tabs.Count;
                     foreach (ApexTab tab in tabs)
                     {
-                        CheckDeadline(_deadlineUtc);
+                        CheckDeadline(_deadlineTimestamp);
                         result.Identity.Add(tab);
-                        List<AccountSelector> accounts = Descendants(tab, MaxNodes, _deadlineUtc).OfType<AccountSelector>().ToList();
-                        List<InstrumentSelector> instruments = Descendants(tab, MaxNodes, _deadlineUtc).OfType<InstrumentSelector>().ToList();
+                        List<AccountSelector> accounts = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<AccountSelector>().ToList();
+                        List<InstrumentSelector> instruments = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<InstrumentSelector>().ToList();
                         if (accounts.Count != 1 || instruments.Count != 1) { result.Complete = false; continue; }
                         result.SelectorCount += 2;
                         result.Identity.Add(accounts[0]);
@@ -358,11 +358,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private static void InspectTargetTab(ApexTab tab, TabControl tabs, Instrument instrument, Snapshot result)
         {
-            List<ScrollViewer> viewers = Descendants(tab, MaxNodes, _deadlineUtc).OfType<ScrollViewer>().ToList();
+            List<ScrollViewer> viewers = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<ScrollViewer>().ToList();
             if (viewers.Count != 1 || viewers[0].Content == null) { result.Complete = false; return; }
             ScrollViewer viewer = viewers[0];
             result.Identity.Add(viewer);
-            List<DependencyObject> tabNodes = Descendants(tab, MaxNodes, _deadlineUtc).ToList();
+            List<DependencyObject> tabNodes = Descendants(tab, MaxNodes, _deadlineTimestamp).ToList();
             if (tabNodes.Any(n => n is VirtualizingPanel)) { result.Complete = false; return; }
             List<TextBox> outsideBoxes = tabNodes.OfType<TextBox>().Where(box => !IsWithin(box, viewer)).ToList();
             if (outsideBoxes.Count != 1) { result.Complete = false; return; }
@@ -374,7 +374,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             HashSet<string> nativeNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (Account account in Account.All)
             {
-                CheckDeadline(_deadlineUtc);
+                CheckDeadline(_deadlineTimestamp);
                 if (account == null || account.ConnectionStatus != ConnectionStatus.Connected ||
                     String.Equals(account.Name, ReservedMaster, StringComparison.Ordinal)) continue;
                 if (String.IsNullOrEmpty(account.Name) || String.IsNullOrEmpty(account.DisplayName) ||
@@ -387,13 +387,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             result.ExpectedSourceCount = expected.Count;
 
             List<RowState> rows = new List<RowState>();
-            foreach (Panel panel in Descendants(viewer, MaxNodes, _deadlineUtc).OfType<Panel>())
+            foreach (Panel panel in Descendants(viewer, MaxNodes, _deadlineTimestamp).OfType<Panel>())
             {
-                CheckDeadline(_deadlineUtc);
+                CheckDeadline(_deadlineTimestamp);
                 Dictionary<int, List<DependencyObject>> byGridRow = new Dictionary<int, List<DependencyObject>>();
                 foreach (DependencyObject child in panel.Children)
                 {
-                    CheckDeadline(_deadlineUtc);
+                    CheckDeadline(_deadlineTimestamp);
                     if (!(child is TextBox) && !(child is Button) && !(child is TextBlock)) continue;
                     int rowIndex = Grid.GetRow((UIElement)child);
                     if (!byGridRow.ContainsKey(rowIndex)) byGridRow[rowIndex] = new List<DependencyObject>();
@@ -401,7 +401,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 foreach (KeyValuePair<int, List<DependencyObject>> rowGroup in byGridRow.OrderBy(entry => entry.Key))
                 {
-                    CheckDeadline(_deadlineUtc);
+                    CheckDeadline(_deadlineTimestamp);
                     List<DependencyObject> relevant = rowGroup.Value;
                     if (relevant.Count != 5 || !(relevant[0] is TextBox) || !(relevant[1] is Button) ||
                         !(relevant[2] is TextBlock) || !(relevant[3] is Button) || !(relevant[4] is Button))
@@ -496,17 +496,17 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
-        private static IEnumerable<DependencyObject> Descendants(DependencyObject root, int limit, DateTime deadlineUtc)
+        private static IEnumerable<DependencyObject> Descendants(DependencyObject root, int limit, long deadlineTimestamp)
         {
             if (root == null) yield break;
             Stack<DependencyObject> pending = new Stack<DependencyObject>();
             HashSet<DependencyObject> seen = new HashSet<DependencyObject>();
             HashSet<DependencyObject> queued = new HashSet<DependencyObject>();
-            Enqueue(root, pending, queued, limit, deadlineUtc);
+            Enqueue(root, pending, queued, limit, deadlineTimestamp);
             int count = 0;
             while (pending.Count > 0)
             {
-                CheckDeadline(deadlineUtc);
+                CheckDeadline(deadlineTimestamp);
                 DependencyObject node = pending.Pop();
                 if (!seen.Add(node)) continue;
                 if (++count > limit) throw new InvalidOperationException();
@@ -516,36 +516,41 @@ namespace NinjaTrader.NinjaScript.AddOns
                     int childCount = VisualTreeHelper.GetChildrenCount(node);
                     for (int index = childCount - 1; index >= 0; --index)
                     {
-                        CheckDeadline(deadlineUtc);
-                        Enqueue(VisualTreeHelper.GetChild(node, index), pending, queued, limit, deadlineUtc);
+                        CheckDeadline(deadlineTimestamp);
+                        Enqueue(VisualTreeHelper.GetChild(node, index), pending, queued, limit, deadlineTimestamp);
                     }
                 }
                 foreach (object logicalChild in LogicalTreeHelper.GetChildren(node))
                     if (logicalChild is DependencyObject)
-                        Enqueue((DependencyObject)logicalChild, pending, queued, limit, deadlineUtc);
+                        Enqueue((DependencyObject)logicalChild, pending, queued, limit, deadlineTimestamp);
                 ContentControl content = node as ContentControl;
                 if (content != null && content.Content is DependencyObject)
-                    Enqueue((DependencyObject)content.Content, pending, queued, limit, deadlineUtc);
+                    Enqueue((DependencyObject)content.Content, pending, queued, limit, deadlineTimestamp);
                 ItemsControl items = node as ItemsControl;
                 if (items != null)
                     foreach (object item in items.Items)
                         if (item is DependencyObject)
-                            Enqueue((DependencyObject)item, pending, queued, limit, deadlineUtc);
+                            Enqueue((DependencyObject)item, pending, queued, limit, deadlineTimestamp);
             }
         }
 
         private static void Enqueue(DependencyObject child, Stack<DependencyObject> pending,
-                                    HashSet<DependencyObject> queued, int limit, DateTime deadlineUtc)
+                                    HashSet<DependencyObject> queued, int limit, long deadlineTimestamp)
         {
-            CheckDeadline(deadlineUtc);
+            CheckDeadline(deadlineTimestamp);
             if (child == null || !queued.Add(child)) return;
             if (queued.Count > limit) throw new InvalidOperationException();
             pending.Push(child);
         }
 
-        private static void CheckDeadline(DateTime deadlineUtc)
+        private static long DeadlineAfterMilliseconds(int milliseconds)
         {
-            if (DateTime.UtcNow > deadlineUtc) throw new InvalidOperationException();
+            return Stopwatch.GetTimestamp() + (Stopwatch.Frequency * milliseconds / 1000L);
+        }
+
+        private static void CheckDeadline(long deadlineTimestamp)
+        {
+            if (Stopwatch.GetTimestamp() > deadlineTimestamp) throw new InvalidOperationException();
         }
 
         private static string ExactString(JObject obj, string key, int max)
