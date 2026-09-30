@@ -62,6 +62,13 @@ rules, and verifies the NinjaTrader process owner SID matches the probed Windows
 Missing/malformed probe fields or a configuration access error are operational failures;
 missing, invalid, or mismatched User configuration is a drift verdict. The fills check keeps its existing lifecycle assertions.
 
+The heartbeat AddOn also writes a nonsecret runtime receipt under the Windows User's
+`%LOCALAPPDATA%\Ralph\TickHeartbeat\heartbeat-config-<pid>.json`. It contains only the AddOn
+version, NinjaTrader PID/start time, and a boolean `configured` result; it contains no token,
+token digest, or database write. A4 reads and type-checks that receipt for each running
+NinjaTrader process, so provisioning the User environment after NT starts cannot make an old
+process appear configured.
+
 ## Deploy procedure
 
 **Market-closed window with an explicit approved request.** Jonathan has authorized full agent operation only through the reviewed typed capability boundary; this document does not authorize a shell, SSH, or arbitrary UI command. Restarting NinjaTrader interrupts the Apex Copier, so a typed NinjaTrader lifecycle request still requires exact host/account scope, lease, risk/copy/slippage gates, and durable receipts. The checked-in capability executor is unavailable, and this document is not evidence of a live agent drill. Compilation and restart use the attended NinjaTrader GUI; NinjaScript has no compile CLI.

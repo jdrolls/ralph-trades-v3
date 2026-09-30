@@ -20,7 +20,7 @@ probe() {
       [[ "$present" == False || "$present" == "$n" ]] && status=False
       printf 'DLLSTR|%s|%s\n' "$n" "$status"
     done
-    printf 'NTPROC|42|%s|S-1-5-21\nPROBE_END\n' "$proc_start"
+    printf 'NTPROC|42|%s|S-1-5-21\nAUTH_RUNTIME|42|True\nPROBE_END\n' "$proc_start"
   } > "$tmp/probe"
 }
 
@@ -52,6 +52,15 @@ probe 300 200 400 True; run_case copy_newer_than_dll 1
 probe 100 200 150 True; run_case compile_not_restarted 1
 sed -i 's/^AUTH_CONFIG|True$/AUTH_CONFIG|False/; s/^AUTH_CONFIG_STATE|usable$/AUTH_CONFIG_STATE|missing/' "$tmp/probe"
 run_case missing_credential 1
+probe 100 200 300 True
+sed -i 's/^AUTH_RUNTIME|42|True$/AUTH_RUNTIME|42|False/' "$tmp/probe"
+run_case runtime_receipt_false 1
+probe 100 200 300 True
+sed -i '/^AUTH_RUNTIME|42|/d' "$tmp/probe"
+run_case missing_runtime_probe_field 2
+probe 100 200 300 True
+sed -i 's/^AUTH_RUNTIME|42|True$/AUTH_RUNTIME|42|MAYBE/' "$tmp/probe"
+run_case malformed_runtime_probe_field 2
 probe 100 200 300 True
 sed -i 's/^NTPROC|42|300|S-1-5-21$/NTPROC|42|300|S-1-5-99/' "$tmp/probe"
 run_case different_windows_user 1

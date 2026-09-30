@@ -48,7 +48,9 @@
 #region Using declarations
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -67,7 +69,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-09-30-issue1977-auth-parity";
+        private const string ADDON_VERSION = "v2026-09-30-issue1977-runtime-receipt";
         private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
         private const string HEARTBEAT_FALLBACK = "http://100.92.182.40:8900/tick_heartbeat";
@@ -150,6 +152,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Configure)
             {
+                WriteConfigReceipt(false);
+
                 string authToken = ReadUserAuthToken();
                 if (authToken == null)
                 {
@@ -160,7 +164,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                 _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
                 _http.DefaultRequestHeaders.Authorization =
                     new AuthenticationHeaderValue("Bearer", authToken);
-                _configured = true;
 
                 // First heartbeat 30s after init so subscriptions can populate.
                 _heartbeatTimer = new Timer(
@@ -171,6 +174,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 // Subscribe to accounts as they come online (mirrors RalphFillsExporter).
                 Account.AccountStatusUpdate += OnAccountStatusUpdate;
+                _configured = true;
+                WriteConfigReceipt(true);
                 Log($"Configure complete version={ADDON_VERSION} — waiting for accounts");
             }
             else if (State == State.Active)
@@ -196,6 +201,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Terminated)
             {
+                _configured = false;
+                WriteConfigReceipt(false);
                 Account.AccountStatusUpdate -= OnAccountStatusUpdate;
                 lock (_subscribed)
                 {
@@ -783,6 +790,59 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // ── Helpers ───────────────────────────────────────────────────────────
+
+        private static string ConfigReceiptPath()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            int ntPid = Process.GetCurrentProcess().Id;
+            return Path.Combine(
+                localAppData,
+                "Ralph",
+                "TickHeartbeat",
+                $"heartbeat-config-{ntPid}.json");
+        }
+
+        // This receipt is intentionally non-secret runtime evidence for the
+        // deployment checker. Keep it tiny and replace it atomically so a reader
+        // never accepts a partially-written startup state. Receipt I/O is
+        // diagnostic: a failure must not stop an otherwise healthy exporter.
+        private static void WriteConfigReceipt(bool configured)
+        {
+            string temporaryPath = null;
+            try
+            {
+                Process process = Process.GetCurrentProcess();
+                DateTime startUtc = process.StartTime.ToUniversalTime();
+                long ntStartUnixSeconds = (long)Math.Floor(
+                    (startUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+                string path = ConfigReceiptPath();
+                string directory = Path.GetDirectoryName(path);
+                Directory.CreateDirectory(directory);
+                temporaryPath = path + ".tmp-" + Guid.NewGuid().ToString("N");
+                var receipt = new Dictionary<string, object>
+                {
+                    ["addonVersion"] = ADDON_VERSION,
+                    ["ntPid"] = process.Id,
+                    ["ntStartUnixSeconds"] = ntStartUnixSeconds,
+                    ["configured"] = configured,
+                };
+                File.WriteAllText(temporaryPath, JsonConvert.SerializeObject(receipt));
+                if (File.Exists(path))
+                    File.Replace(temporaryPath, path, null);
+                else
+                    File.Move(temporaryPath, path);
+                temporaryPath = null;
+            }
+            catch (Exception)
+            {
+                if (!string.IsNullOrEmpty(temporaryPath))
+                {
+                    try { File.Delete(temporaryPath); }
+                    catch (Exception) { }
+                }
+                Log($"CONFIG_RECEIPT_WRITE_FAILED configured={configured}");
+            }
+        }
 
         // Resolve the same User-scoped value that a restarted NinjaTrader process
         // receives. Process/environment-machine fallbacks would make source parity

@@ -76,7 +76,9 @@ contained a placeholder while the Windows copy contained a locally substituted c
 Substitution during deployment would continue to fail exact source parity. The follow-up
 moves heartbeat authentication to the Windows User environment, disables all exporter
 subscriptions when configuration is missing, and adds `--addon tick-heartbeat` compiled
-and running checks. The version is `v2026-09-30-issue1977-auth-parity`.
+and running checks. The version is `v2026-09-30-issue1977-runtime-receipt`. A nonsecret startup receipt
+binds readiness to the running NinjaTrader PID, start time, and successful AddOn
+configuration; setting the User credential after process startup cannot satisfy it.
 
 The documented typed lifecycle executor is still unavailable. This change adds no NT
 lifecycle authority, deploy trigger, or unattended production DB writer. The required

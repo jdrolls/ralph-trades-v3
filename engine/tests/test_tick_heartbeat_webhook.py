@@ -224,8 +224,30 @@ def test_resolve_provider_logs_all_failure_cases():
 
 
 def test_addon_version_bumped():
-    # Must be bumped for the #1977 auth-parity deployment.
-    assert 'private const string ADDON_VERSION = "v2026-09-30-issue1977-auth-parity";' in _CS
+    # Must be bumped for the #1977 runtime-receipt deployment.
+    assert 'private const string ADDON_VERSION = "v2026-09-30-issue1977-runtime-receipt";' in _CS
+
+
+def test_addon_writes_atomic_non_secret_runtime_configuration_receipt():
+    # The checker needs process identity and the final Configure result to
+    # distinguish a stale User environment update from a restarted NT process.
+    # Keep the receipt fields exact and prevent token/account data from entering
+    # this readiness artifact.
+    assert '"heartbeat-config-{ntPid}.json"' in _CS
+    assert "Environment.SpecialFolder.LocalApplicationData" in _CS
+    assert '"Ralph"' in _CS and '"TickHeartbeat"' in _CS
+    assert '"addonVersion"' in _CS
+    assert '"ntPid"' in _CS
+    assert '"ntStartUnixSeconds"' in _CS
+    assert '"configured"' in _CS
+    assert "Math.Floor" in _CS
+    assert "DateTimeKind.Utc" in _CS
+    assert "File.WriteAllText(temporaryPath" in _CS
+    assert "File.Replace(temporaryPath, path, null)" in _CS
+    assert "File.Move(temporaryPath, path)" in _CS
+    assert "CONFIG_RECEIPT_WRITE_FAILED configured=" in _CS
+    assert "WriteConfigReceipt(false);" in _CS
+    assert "WriteConfigReceipt(true);" in _CS
 
 
 def test_addon_reads_only_user_scoped_token_and_fails_closed_without_it():

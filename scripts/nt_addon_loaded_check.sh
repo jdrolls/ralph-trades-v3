@@ -121,7 +121,7 @@ build_probe_script() {
   for m in "${REQUIRED_MARKERS[@]}"; do needles="$needles,'$m'"; done
   cat <<PS
 \$ErrorActionPreference='Stop'
-function Epoch(\$t) { [int64]((\$t.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds) }
+function Epoch(\$t) { [long][math]::Floor((\$t.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds) }
 \$cs  = Join-Path "\$env:USERPROFILE" 'Documents\NinjaTrader 8\bin\Custom\AddOns\\${REMOTE_CS_NAME}'
 \$dll = "\$env:USERPROFILE\Documents\NinjaTrader 8\bin\Custom\NinjaTrader.Custom.dll"
 Write-Output "PROBE|v1"
@@ -180,7 +180,22 @@ else {
         \$owner = Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter ("ProcessId=" + \$p.Id)) -MethodName GetOwnerSid
         if (\$owner.ReturnValue -eq 0 -and \$owner.Sid) { \$ownerSid = \$owner.Sid }
       } catch { }
-      Write-Output ("NTPROC|" + \$p.Id + "|" + (Epoch \$p.StartTime) + "|" + \$ownerSid)
+      \$startUnix = Epoch \$p.StartTime
+      Write-Output ("NTPROC|" + \$p.Id + "|" + \$startUnix + "|" + \$ownerSid)
+      \$runtimeValid = \$false
+      try {
+        \$localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+        \$receiptPath = Join-Path \$localAppData ("Ralph\\TickHeartbeat\\heartbeat-config-" + \$p.Id + ".json")
+        \$r = Get-Content -Raw -LiteralPath \$receiptPath | ConvertFrom-Json
+        \$pidType = \$r.ntPid -is [int] -or \$r.ntPid -is [long]
+        \$startType = \$r.ntStartUnixSeconds -is [int] -or \$r.ntStartUnixSeconds -is [long]
+        \$configuredType = \$r.configured -is [bool]
+        \$runtimeValid = (\$r.addonVersion -is [string] -and \$r.addonVersion -ceq '$EXPECT_VERSION' -and
+          \$pidType -and [long]\$r.ntPid -eq [long]\$p.Id -and
+          \$startType -and [long]\$r.ntStartUnixSeconds -eq \$startUnix -and
+          \$configuredType -and \$r.configured -eq \$true)
+      } catch { \$runtimeValid = \$false }
+      Write-Output ("AUTH_RUNTIME|" + \$p.Id + "|" + \$runtimeValid)
     } else { Write-Output ("NTPROC|" + \$p.Id + "|" + (Epoch \$p.StartTime)) }
   }
 }
@@ -333,14 +348,23 @@ if [[ "$ADDON" == tick-heartbeat ]]; then
     REASONS+=("A4 configuration_ready: heartbeat token is $AUTH_STATE for the probed Windows User")
   else
     owner_bad=()
+    runtime_bad=()
     while IFS='|' read -r _ pid _start owner_sid; do
       [[ -n "${owner_sid:-}" ]] || die "probe payload missing owner SID for pid ${pid:-?}"
       [[ "$owner_sid" =~ ^S-[0-9-]+$ ]] || { owner_bad+=("pid $pid owner SID unavailable"); continue; }
       [[ "$owner_sid" == "$AUTH_USER_SID" ]] || owner_bad+=("pid $pid is owned by a different Windows User")
+      runtime_value="$(grep -m1 "^AUTH_RUNTIME|$pid|" <<<"$PROBE" | cut -d'|' -f3)"
+      [[ -n "$runtime_value" ]] || die "probe payload missing AUTH_RUNTIME for pid $pid"
+      [[ "$runtime_value" == True || "$runtime_value" == False ]] || die "probe payload AUTH_RUNTIME for pid $pid is not boolean"
+      [[ "$runtime_value" == True ]] || runtime_bad+=("pid $pid runtime receipt is missing or invalid")
     done < <(grep '^NTPROC|[0-9]' <<<"$PROBE")
     if [[ ${#owner_bad[@]} -gt 0 ]]; then
       A4=fail
       REASONS+=("A4 configuration_ready: ${owner_bad[*]} — User-scoped token cannot be proven to be NinjaTrader's token")
+    fi
+    if [[ ${#runtime_bad[@]} -gt 0 ]]; then
+      A4=fail
+      REASONS+=("A4 configuration_ready: ${runtime_bad[*]} — runtime receipt does not prove the running AddOn used this configuration")
     fi
   fi
 fi
