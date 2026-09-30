@@ -1,0 +1,654 @@
+// Issue #1617 candidate: request-gated, read-only in-process inventory.
+// This AddOn is not NinjaScript-compiled, loaded, or deployed by this change.
+// The isolated reference compile is for source review only.
+// It adds one fixed Tools-menu command; no observation occurs at startup.
+//
+// A present-master snapshot is a bounded non-authoritative candidate only.
+// It remains blocked until source, runtime, and provenance bindings are reviewed.
+// The observer never claims copier topology or write authority.
+
+#region Using declarations
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Media3D;
+using System.Windows.Interop;
+using System.Windows.Automation;
+using System.Windows.Threading;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using NinjaTrader.Cbi;
+using NinjaTrader.Gui.Tools;
+using NinjaTrader.NinjaScript;
+using System.Runtime.InteropServices;
+#endregion
+
+namespace NinjaTrader.NinjaScript.AddOns
+{
+    public sealed class RalphCopierNativeObserver : AddOnBase
+    {
+        private const string ReservedMaster = "SimRalph-Test";
+        private const string RequestPath = @"C:\ProgramData\RalphSharedConsole\native-observer\request.json";
+        private const string ResponsePath = @"C:\ProgramData\RalphSharedConsole\native-observer\response.json";
+        private const string ResponseTempPath = @"C:\ProgramData\RalphSharedConsole\native-observer\response.json.tmp";
+        private const string RequestOwner = "copier-native-observation";
+        private const string ApexAssemblyName = "Apex.Phoenix.NT8";
+        private const string ApexWindowTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierWindow";
+        private const string ApexTabTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierTab";
+        private static readonly Guid ApexAssemblyMvid = new Guid("b136c905-d8b2-4f13-8fcd-ffbf3bb8e66a");
+        private const string ApexAssemblySha256 = "21be78bad0a98aa8622db2f3cf0454bd779ec16bf6cb9a9af58d91bc74ba0a47";
+        private const string MenuHeader = "Ralph read-only scoped observation";
+        private const string MenuName = "RalphScopedObserve1617";
+        private const int MaxWindows = 64;
+        private const int MaxTabs = 256;
+        private const int MaxNodes = 20000;
+        private const int MaxRows = 1024;
+        private static long _deadlineTimestamp;
+
+        private readonly Dictionary<Window, MenuItem> _installed = new Dictionary<Window, MenuItem>();
+
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Name = "RalphCopierNativeObserver";
+                Description = "Request-gated read-only copier inventory; no copier controls are changed.";
+            }
+        }
+
+        protected override void OnWindowCreated(Window window)
+        {
+            if (window == null || window.GetType().FullName != "NinjaTrader.Gui.ControlCenter") return;
+            try
+            {
+                window.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try { InstallMenu(window); }
+                    catch { /* Fixed fail-closed startup path; no exception text is logged. */ }
+                }), DispatcherPriority.ContextIdle);
+            }
+            catch { /* Dispatcher may be closing; no exception text is logged. */ }
+        }
+
+        protected override void OnWindowDestroyed(Window window)
+        {
+            MenuItem item;
+            if (window != null && _installed.TryGetValue(window, out item))
+            {
+                item.Click -= OnObserveClick;
+                _installed.Remove(window);
+            }
+        }
+
+        private void InstallMenu(Window window)
+        {
+            if (window == null || _installed.ContainsKey(window)) return;
+            MenuItem tools = FindMenu(window, "Tools");
+            if (tools == null) return;
+            MenuItem item = new MenuItem { Header = MenuHeader, Name = MenuName, IsEnabled = true };
+            AutomationProperties.SetAutomationId(item, MenuName);
+            item.Click += OnObserveClick;
+            tools.Items.Add(item);
+            _installed.Add(window, item);
+        }
+
+        private static MenuItem FindMenu(DependencyObject root, string exactHeader)
+        {
+            foreach (DependencyObject node in Descendants(root, 4096, DeadlineAfterMilliseconds(250)))
+            {
+                MenuItem menu = node as MenuItem;
+                if (menu != null && String.Equals(menu.Header as string, exactHeader, StringComparison.Ordinal))
+                    return menu;
+            }
+            return null;
+        }
+
+        private void OnObserveClick(object sender, RoutedEventArgs args)
+        {
+            // The click handler is synchronous on the UI dispatcher. It accepts
+            // no target/account/value arguments from the menu or caller.
+            try { HandleRequest(Window.GetWindow(sender as DependencyObject)); }
+            catch { /* Fail closed. No exception text or UI data is logged. */ }
+        }
+
+        private void HandleRequest(Window sourceWindow)
+        {
+            if (sourceWindow == null) return;
+            const string requestDirectory = @"C:\ProgramData\RalphSharedConsole\native-observer";
+            FileAttributes directoryAttributes = File.GetAttributes(requestDirectory);
+            if ((directoryAttributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) return;
+            if (!File.Exists(RequestPath) || File.Exists(ResponsePath) || File.Exists(ResponseTempPath)) return;
+            FileAttributes attrs = File.GetAttributes(RequestPath);
+            if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0) return;
+            FileInfo info = new FileInfo(RequestPath);
+            if (info.Length < 2 || info.Length > 2048 || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 5) return;
+
+            JObject request = JObject.Parse(File.ReadAllText(RequestPath, Encoding.UTF8));
+            string[] requestFields = { "version", "nonce", "process_id", "session_id", "start_ticks", "window_handle", "owner", "lease_generation" };
+            if (!request.Properties().Select(p => p.Name).OrderBy(s => s, StringComparer.Ordinal)
+                    .SequenceEqual(requestFields.OrderBy(s => s, StringComparer.Ordinal), StringComparer.Ordinal)) return;
+            string nonce = ExactString(request, "nonce", 32);
+            if (nonce == null || nonce.Any(c => !Uri.IsHexDigit(c)) ||
+                ExactInt(request, "version") != 1 || ExactInt(request, "process_id") != Process.GetCurrentProcess().Id ||
+                ExactInt(request, "session_id") != Process.GetCurrentProcess().SessionId ||
+                ExactLong(request, "lease_generation") < 1 || ExactString(request, "owner", 64) != RequestOwner || !LeaseMatches(request)) return;
+
+            long startTicks;
+            using (Process process = Process.GetCurrentProcess())
+                startTicks = process.StartTime.ToUniversalTime().Ticks;
+            if (ExactString(request, "start_ticks", 19) != startTicks.ToString(CultureInfo.InvariantCulture)) return;
+            long hwnd;
+            if (!Int64.TryParse(ExactString(request, "window_handle", 20), NumberStyles.None,
+                                CultureInfo.InvariantCulture, out hwnd) || hwnd <= 0 || hwnd > UInt32.MaxValue) return;
+            IntPtr actualHwnd = new WindowInteropHelper(sourceWindow).Handle;
+            uint actualPid;
+            if (actualHwnd == IntPtr.Zero ||
+                GetWindowThreadProcessId(actualHwnd, out actualPid) == 0 || actualPid != Process.GetCurrentProcess().Id) return;
+
+            // Consume before inspecting, so duplicate menu notifications cannot
+            // produce multiple snapshots for one request.
+            File.Delete(RequestPath);
+            _deadlineTimestamp = DeadlineAfterMilliseconds(750);
+            Snapshot snapshot = CaptureInventory(new IntPtr(hwnd), ExactInt(request, "session_id"));
+            CheckDeadline(_deadlineTimestamp);
+            if (!LeaseMatches(request)) throw new InvalidOperationException();
+            string status = snapshot.Complete && snapshot.RootMatches && !snapshot.ReservedMasterPresent
+                ? "target_master_absent"
+                : snapshot.Complete && snapshot.RootMatches && snapshot.ReservedMasterPresent && snapshot.ReservedMasterCount == 1 &&
+                  snapshot.TargetTabSelected && snapshot.TargetFilterEmpty && snapshot.TargetInstrumentExact &&
+                  snapshot.RowSourceSetExact && snapshot.FollowerFound && snapshot.FollowerRatioOne &&
+                  snapshot.FollowerCrossOff && snapshot.FollowerCopyOff
+                    ? "reserved_master_candidate" : "not_ready";
+            JObject response = new JObject();
+            response.Add("version", 1);
+            response.Add("nonce", nonce);
+            response.Add("status", status);
+            response.Add("inventory_stable", snapshot.Complete);
+            response.Add("root_identity_matches", snapshot.RootMatches);
+            response.Add("target_master_present", snapshot.ReservedMasterPresent);
+            response.Add("window_count", snapshot.WindowCount);
+            response.Add("apex_window_count", snapshot.ApexWindowCount);
+            response.Add("tab_count", snapshot.TabCount);
+            response.Add("tab_selector_count", snapshot.SelectorCount);
+            response.Add("reserved_master_count", snapshot.ReservedMasterCount);
+            response.Add("expected_source_count", snapshot.ExpectedSourceCount);
+            response.Add("row_count", snapshot.RowCount);
+            response.Add("row_source_set_exact", snapshot.RowSourceSetExact);
+            response.Add("filter_empty", snapshot.TargetFilterEmpty);
+            response.Add("instrument_exact", snapshot.TargetInstrumentExact);
+            response.Add("target_tab_selected", snapshot.TargetTabSelected);
+            response.Add("copy_on_count", snapshot.CopyOnCount);
+            response.Add("copy_off_count", snapshot.CopyOffCount);
+            response.Add("cross_on_count", snapshot.CrossOnCount);
+            response.Add("cross_off_count", snapshot.CrossOffCount);
+            response.Add("follower_found", snapshot.FollowerFound);
+            response.Add("follower_ratio_one", snapshot.FollowerRatioOne);
+            response.Add("follower_cross_off", snapshot.FollowerCrossOff);
+            response.Add("follower_copy_on", snapshot.FollowerCopyOn);
+            response.Add("follower_copy_off", snapshot.FollowerCopyOff);
+            response.Add("authoritative_topology", false);
+            response.Add("complete", false);
+            byte[] bytes = new UTF8Encoding(false).GetBytes(response.ToString(Formatting.None));
+            bool ownsTemporary = false;
+            try
+            {
+                using (FileStream output = new FileStream(ResponseTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    ownsTemporary = true;
+                    output.Write(bytes, 0, bytes.Length);
+                    output.Flush(true);
+                }
+                if (File.Exists(ResponsePath)) throw new IOException();
+                // Same-directory rename publishes only the complete, flushed
+                // response. File.Move does not replace an existing response.
+                File.Move(ResponseTempPath, ResponsePath);
+                ownsTemporary = false;
+            }
+            finally
+            {
+                if (ownsTemporary && File.Exists(ResponseTempPath)) File.Delete(ResponseTempPath);
+            }
+        }
+
+        private static bool LeaseMatches(JObject request)
+        {
+            const string leasePath = @"C:\ProgramData\RalphSharedConsole\ui-lease.json";
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(leasePath);
+                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return false;
+                FileInfo info = new FileInfo(leasePath);
+                if (info.Length > 4096 || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 3) return false;
+                JObject lease = JObject.Parse(File.ReadAllText(leasePath, Encoding.UTF8));
+                return ExactString(lease, "state", 16) == "AGENT_OWNED" &&
+                       ExactString(lease, "owner", 64) == RequestOwner &&
+                       ExactBool(lease, "rdp_latched") == false &&
+                       ExactLong(lease, "generation") == ExactLong(request, "lease_generation");
+            }
+            catch { return false; }
+        }
+
+        private sealed class Snapshot
+        {
+            public bool Complete;
+            public bool RootMatches;
+            public bool ReservedMasterPresent;
+            public int WindowCount;
+            public int ApexWindowCount;
+            public int TabCount;
+            public int SelectorCount;
+            public int ReservedMasterCount;
+            public int ExpectedSourceCount;
+            public int RowCount;
+            public int CopyOnCount;
+            public int CopyOffCount;
+            public int CrossOnCount;
+            public int CrossOffCount;
+            public bool TargetTabSelected;
+            public bool TargetFilterEmpty;
+            public bool TargetInstrumentExact;
+            public bool RowSourceSetExact;
+            public bool FollowerFound;
+            public bool FollowerRatioOne;
+            public bool FollowerCrossOff;
+            public bool FollowerCopyOn;
+            public bool FollowerCopyOff;
+            public readonly List<object> Identity = new List<object>();
+            public readonly List<string> SemanticRows = new List<string>();
+        }
+
+        private static Snapshot CaptureInventory(IntPtr expectedRoot, int expectedSessionId)
+        {
+            Assembly apexAssembly = AssemblyProof();
+            Snapshot first = ReadInventory(expectedRoot, expectedSessionId, apexAssembly);
+            Snapshot second = ReadInventory(expectedRoot, expectedSessionId, apexAssembly);
+            first.Complete = first.Complete && second.Complete &&
+                first.RootMatches && second.RootMatches &&
+                first.WindowCount == second.WindowCount && first.ApexWindowCount == second.ApexWindowCount &&
+                first.TabCount == second.TabCount && first.SelectorCount == second.SelectorCount &&
+                first.ReservedMasterPresent == second.ReservedMasterPresent && first.ReservedMasterCount == second.ReservedMasterCount &&
+                first.ExpectedSourceCount == second.ExpectedSourceCount && first.RowCount == second.RowCount &&
+                first.CopyOnCount == second.CopyOnCount && first.CopyOffCount == second.CopyOffCount &&
+                first.CrossOnCount == second.CrossOnCount && first.CrossOffCount == second.CrossOffCount &&
+                first.TargetTabSelected == second.TargetTabSelected && first.TargetFilterEmpty == second.TargetFilterEmpty &&
+                first.TargetInstrumentExact == second.TargetInstrumentExact && first.RowSourceSetExact == second.RowSourceSetExact &&
+                first.FollowerFound == second.FollowerFound && first.FollowerRatioOne == second.FollowerRatioOne &&
+                first.FollowerCrossOff == second.FollowerCrossOff && first.FollowerCopyOn == second.FollowerCopyOn &&
+                first.FollowerCopyOff == second.FollowerCopyOff && SameIdentity(first.Identity, second.Identity) &&
+                first.SemanticRows.SequenceEqual(second.SemanticRows, StringComparer.Ordinal);
+            return first;
+        }
+
+        private static Snapshot ReadInventory(IntPtr expectedRoot, int expectedSessionId, Assembly apexAssembly)
+        {
+            Snapshot result = new Snapshot();
+            try
+            {
+                WindowCollection windows = Application.Current.Windows;
+                if (windows == null || windows.Count > MaxWindows) return result;
+                result.WindowCount = windows.Count;
+                result.Complete = true;
+                int matchingRoots = 0;
+                bool expectedRootVisibleAndEnabled = false;
+                foreach (Window window in windows)
+                {
+                    CheckDeadline(_deadlineTimestamp);
+                    result.Identity.Add(window);
+                    if (window == null || window.GetType().FullName != ApexWindowTypeName ||
+                        window.GetType().Assembly != apexAssembly ||
+                        window.GetType().Module.ModuleVersionId != ApexAssemblyMvid) continue;
+                    Window apex = window;
+                    result.ApexWindowCount++;
+                    result.Identity.Add(apex);
+                    IntPtr apexHandle = new WindowInteropHelper(apex).Handle;
+                    if (apexHandle == expectedRoot)
+                    {
+                        matchingRoots++;
+                        uint nativePid;
+                        bool nativeWindowMatches = GetWindowThreadProcessId(apexHandle, out nativePid) != 0 &&
+                            nativePid == (uint)Process.GetCurrentProcess().Id && IsWindow(apexHandle) && IsWindowVisible(apexHandle);
+                        expectedRootVisibleAndEnabled = nativeWindowMatches && apex.IsVisible && apex.IsEnabled &&
+                            Process.GetCurrentProcess().SessionId == expectedSessionId;
+                        if (!expectedRootVisibleAndEnabled) result.Complete = false;
+                    }
+                    List<TabControl> tabControls = Descendants(apex, MaxNodes, _deadlineTimestamp).OfType<TabControl>().ToList();
+                    if (tabControls.Count != 1) { result.Complete = false; continue; }
+                    result.Identity.Add(tabControls[0]);
+                    List<DependencyObject> tabs = new List<DependencyObject>();
+                    foreach (object tabItem in tabControls[0].Items)
+                    {
+                        CheckDeadline(_deadlineTimestamp);
+                        result.Identity.Add(tabItem);
+                        DependencyObject tab = ExactTabContent(tabItem, apexAssembly);
+                        if (tab == null) { result.Complete = false; continue; }
+                        tabs.Add(tab);
+                    }
+                    if (tabs.Count > MaxTabs) return new Snapshot();
+                    result.TabCount += tabs.Count;
+                    foreach (DependencyObject tab in tabs)
+                    {
+                        CheckDeadline(_deadlineTimestamp);
+                        result.Identity.Add(tab);
+                        List<AccountSelector> accounts = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<AccountSelector>().ToList();
+                        List<InstrumentSelector> instruments = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<InstrumentSelector>().ToList();
+                        if (accounts.Count != 1 || instruments.Count != 1) { result.Complete = false; continue; }
+                        result.SelectorCount += 2;
+                        result.Identity.Add(accounts[0]);
+                        result.Identity.Add(instruments[0]);
+                        Account selected = accounts[0].SelectedAccount;
+                        Instrument instrument = instruments[0].Instrument;
+                        if (selected == null || instrument == null) { result.Complete = false; continue; }
+                        result.Identity.Add(selected);
+                        result.Identity.Add(instrument);
+                        if (String.Equals(selected.Name, ReservedMaster, StringComparison.Ordinal))
+                        {
+                            result.ReservedMasterPresent = true;
+                            result.ReservedMasterCount++;
+                            if (!Object.ReferenceEquals(ExactTabContent(tabControls[0].SelectedItem, apexAssembly), tab)) { result.Complete = false; continue; }
+                            result.TargetTabSelected = true;
+                            InspectTargetTab(tab, tabControls[0], instruments[0].Instrument, result);
+                        }
+                    }
+                }
+                result.RootMatches = matchingRoots == 1 && expectedRootVisibleAndEnabled;
+                result.Complete = result.Complete && result.RootMatches;
+                if (result.ApexWindowCount == 0 || result.TabCount == 0) result.Complete = false;
+            }
+            catch { return new Snapshot(); }
+            return result;
+        }
+
+        private static DependencyObject ExactTabContent(object item, Assembly apexAssembly)
+        {
+            DependencyObject direct = item as DependencyObject;
+            if (direct != null && direct.GetType().FullName == ApexTabTypeName &&
+                direct.GetType().Assembly == apexAssembly && direct.GetType().Module.ModuleVersionId == ApexAssemblyMvid) return direct;
+            TabItem wrapper = item as TabItem;
+            if (wrapper == null || wrapper.GetType() != typeof(TabItem)) return null;
+            DependencyObject content = wrapper.Content as DependencyObject;
+            return content != null && content.GetType().FullName == ApexTabTypeName &&
+                content.GetType().Assembly == apexAssembly && content.GetType().Module.ModuleVersionId == ApexAssemblyMvid
+                ? content : null;
+        }
+
+        private sealed class RowState
+        {
+            public string Account;
+            public string NativeAccountName;
+            public string Ratio;
+            public bool RatioOne;
+            public bool CrossOn;
+            public bool CopyOn;
+        }
+
+        private static void InspectTargetTab(DependencyObject tab, TabControl tabs, Instrument instrument, Snapshot result)
+        {
+            List<ScrollViewer> viewers = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<ScrollViewer>().ToList();
+            if (viewers.Count != 1 || viewers[0].Content == null) { result.Complete = false; return; }
+            ScrollViewer viewer = viewers[0];
+            result.Identity.Add(viewer);
+            List<DependencyObject> tabNodes = Descendants(tab, MaxNodes, _deadlineTimestamp).ToList();
+            if (tabNodes.Any(n => n is VirtualizingPanel)) { result.Complete = false; return; }
+            List<TextBox> outsideBoxes = tabNodes.OfType<TextBox>().Where(box => !IsWithin(box, viewer)).ToList();
+            if (outsideBoxes.Count != 1) { result.Complete = false; return; }
+            result.TargetFilterEmpty = String.Equals(outsideBoxes[0].Text, String.Empty, StringComparison.Ordinal);
+            result.Identity.Add(outsideBoxes[0]);
+            result.TargetInstrumentExact = String.Equals(instrument.FullName, "ES 12-26", StringComparison.Ordinal);
+
+            Dictionary<string, string> expected = new Dictionary<string, string>(StringComparer.Ordinal);
+            HashSet<string> nativeNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Account account in Account.All)
+            {
+                CheckDeadline(_deadlineTimestamp);
+                if (account == null || account.ConnectionStatus != ConnectionStatus.Connected ||
+                    String.Equals(account.Name, ReservedMaster, StringComparison.Ordinal)) continue;
+                if (String.IsNullOrEmpty(account.Name) || String.IsNullOrEmpty(account.DisplayName) ||
+                    !nativeNames.Add(account.Name) || expected.ContainsKey(account.DisplayName))
+                { result.Complete = false; return; }
+                expected.Add(account.DisplayName, account.Name);
+                result.Identity.Add(account);
+            }
+            if (expected.Count > MaxRows) { result.Complete = false; return; }
+            result.ExpectedSourceCount = expected.Count;
+
+            List<RowState> rows = new List<RowState>();
+            foreach (Panel panel in Descendants(viewer, MaxNodes, _deadlineTimestamp).OfType<Panel>())
+            {
+                CheckDeadline(_deadlineTimestamp);
+                Dictionary<int, List<DependencyObject>> byGridRow = new Dictionary<int, List<DependencyObject>>();
+                foreach (DependencyObject child in panel.Children)
+                {
+                    CheckDeadline(_deadlineTimestamp);
+                    if (!(child is TextBox) && !(child is Button) && !(child is TextBlock)) continue;
+                    int rowIndex = Grid.GetRow((UIElement)child);
+                    if (!byGridRow.ContainsKey(rowIndex)) byGridRow[rowIndex] = new List<DependencyObject>();
+                    byGridRow[rowIndex].Add(child);
+                }
+                foreach (KeyValuePair<int, List<DependencyObject>> rowGroup in byGridRow.OrderBy(entry => entry.Key))
+                {
+                    CheckDeadline(_deadlineTimestamp);
+                    List<DependencyObject> relevant = rowGroup.Value;
+                    if (relevant.Count != 5 || !(relevant[0] is TextBox) || !(relevant[1] is Button) ||
+                        !(relevant[2] is TextBlock) || !(relevant[3] is Button) || !(relevant[4] is Button))
+                    { result.Complete = false; return; }
+                    result.Identity.Add(panel);
+                    foreach (DependencyObject child in relevant) result.Identity.Add(child);
+                    Button cross = (Button)relevant[1];
+                    TextBlock accountLabel = (TextBlock)relevant[2];
+                    Button copy = (Button)relevant[3];
+                    Button flatten = (Button)relevant[4];
+                    string crossState = StateLabel(ButtonText(cross));
+                    string copyState = StateLabel(ButtonText(copy));
+                    if (crossState == null || copyState == null ||
+                        !String.Equals(ButtonText(flatten), "Flatten", StringComparison.Ordinal))
+                    { result.Complete = false; return; }
+                    string name = accountLabel.Text;
+                    string nativeName;
+                    if (!expected.TryGetValue(name, out nativeName) || rows.Any(row => String.Equals(row.Account, name, StringComparison.Ordinal)))
+                    { result.Complete = false; return; }
+                    string ratio = ((TextBox)relevant[0]).Text;
+                    bool ratioOne = ratio == "1" || ratio == "1.0" || ratio == "1.00";
+                    rows.Add(new RowState { Account = name, NativeAccountName = nativeName, Ratio = ratio, RatioOne = ratioOne,
+                        CrossOn = crossState == "ON", CopyOn = copyState == "ON" });
+                    if (rows.Count > MaxRows) { result.Complete = false; return; }
+                }
+            }
+            HashSet<string> actual = new HashSet<string>(rows.Select(row => row.Account), StringComparer.Ordinal);
+            foreach (RowState row in rows.OrderBy(row => row.Account, StringComparer.Ordinal))
+                result.SemanticRows.Add(row.NativeAccountName + "\0" + row.Account + "\0" + row.Ratio + "\0" +
+                    (row.CrossOn ? "ON" : "OFF") + "\0" + (row.CopyOn ? "ON" : "OFF"));
+            result.RowCount = rows.Count;
+            result.RowSourceSetExact = rows.Count == expected.Count && actual.SetEquals(expected.Keys);
+            result.CopyOnCount = rows.Count(row => row.CopyOn);
+            result.CopyOffCount = rows.Count - result.CopyOnCount;
+            result.CrossOnCount = rows.Count(row => row.CrossOn);
+            result.CrossOffCount = rows.Count - result.CrossOnCount;
+            RowState follower = rows.SingleOrDefault(row => String.Equals(row.NativeAccountName, "SimRalph-147", StringComparison.Ordinal));
+            result.FollowerFound = follower != null;
+            result.FollowerRatioOne = follower != null && follower.RatioOne;
+            result.FollowerCrossOff = follower != null && !follower.CrossOn;
+            result.FollowerCopyOn = follower != null && follower.CopyOn;
+            result.FollowerCopyOff = follower != null && !follower.CopyOn;
+            if (!result.TargetFilterEmpty || !result.TargetInstrumentExact || !result.RowSourceSetExact)
+                result.Complete = false;
+        }
+
+        private static bool IsWithin(DependencyObject node, DependencyObject ancestor)
+        {
+            DependencyObject cursor = node;
+            for (int depth = 0; depth < 128 && cursor != null; depth++)
+            {
+                if (Object.ReferenceEquals(cursor, ancestor)) return true;
+                DependencyObject visualParent = null;
+                if (cursor is Visual || cursor is Visual3D)
+                    visualParent = VisualTreeHelper.GetParent(cursor);
+                cursor = visualParent ?? LogicalTreeHelper.GetParent(cursor);
+            }
+            return false;
+        }
+
+        private static string ButtonText(Button button)
+        {
+            if (button.Content is string) return (string)button.Content;
+            TextBlock child = button.Content as TextBlock;
+            return child == null ? null : child.Text;
+        }
+
+        private static string StateLabel(string text)
+        {
+            if (text == null) return null;
+            string padded = text.Trim(' ');
+            return padded == "ON" || padded == "OFF" ? padded : null;
+        }
+
+        private static bool SameIdentity(IList<object> left, IList<object> right)
+        {
+            if (left.Count != right.Count) return false;
+            for (int index = 0; index < left.Count; index++)
+                if (!Object.ReferenceEquals(left[index], right[index])) return false;
+            return true;
+        }
+
+        private static Assembly AssemblyProof()
+        {
+            List<Assembly> matches = AppDomain.CurrentDomain.GetAssemblies()
+                .Where(candidate => String.Equals(candidate.GetName().Name, ApexAssemblyName, StringComparison.Ordinal))
+                .ToList();
+            if (matches.Count != 1) throw new InvalidOperationException();
+            Assembly assembly = matches[0];
+            AssemblyName identity = assembly.GetName();
+            if (identity.Version != new Version(0, 0, 0, 0) ||
+                !String.IsNullOrEmpty(identity.CultureName) ||
+                (identity.GetPublicKeyToken() ?? new byte[0]).Length != 0 ||
+                assembly.ManifestModule.ModuleVersionId != ApexAssemblyMvid)
+                throw new InvalidOperationException();
+            string location = assembly.Location;
+            using (FileStream stream = File.OpenRead(location))
+            using (SHA256 sha = SHA256.Create())
+            {
+                string actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+                if (!String.Equals(actual, ApexAssemblySha256, StringComparison.Ordinal))
+                    throw new InvalidOperationException();
+            }
+            return assembly;
+        }
+
+        private static IEnumerable<DependencyObject> Descendants(DependencyObject root, int limit, long deadlineTimestamp)
+        {
+            if (root == null) yield break;
+            Stack<DependencyObject> pending = new Stack<DependencyObject>();
+            HashSet<DependencyObject> seen = new HashSet<DependencyObject>();
+            HashSet<DependencyObject> queued = new HashSet<DependencyObject>();
+            int examinedChildren = 0;
+            Enqueue(root, pending, queued, limit, deadlineTimestamp);
+            int count = 0;
+            while (pending.Count > 0)
+            {
+                CheckDeadline(deadlineTimestamp);
+                DependencyObject node = pending.Pop();
+                if (!seen.Add(node)) continue;
+                if (++count > limit) throw new InvalidOperationException();
+                yield return node;
+                if (node is Visual || node is Visual3D)
+                {
+                    int childCount = VisualTreeHelper.GetChildrenCount(node);
+                    for (int index = childCount - 1; index >= 0; --index)
+                    {
+                        CountChild(ref examinedChildren, limit, deadlineTimestamp);
+                        Enqueue(VisualTreeHelper.GetChild(node, index), pending, queued, limit, deadlineTimestamp);
+                    }
+                }
+                foreach (object logicalChild in LogicalTreeHelper.GetChildren(node))
+                {
+                    CountChild(ref examinedChildren, limit, deadlineTimestamp);
+                    if (logicalChild is DependencyObject)
+                        Enqueue((DependencyObject)logicalChild, pending, queued, limit, deadlineTimestamp);
+                }
+                ContentControl content = node as ContentControl;
+                if (content != null && content.Content != null)
+                {
+                    CountChild(ref examinedChildren, limit, deadlineTimestamp);
+                    if (content.Content is DependencyObject)
+                        Enqueue((DependencyObject)content.Content, pending, queued, limit, deadlineTimestamp);
+                }
+                ItemsControl items = node as ItemsControl;
+                if (items != null)
+                    foreach (object item in items.Items)
+                    {
+                        CountChild(ref examinedChildren, limit, deadlineTimestamp);
+                        if (item is DependencyObject)
+                            Enqueue((DependencyObject)item, pending, queued, limit, deadlineTimestamp);
+                    }
+            }
+        }
+
+        private static void CountChild(ref int examinedChildren, int limit, long deadlineTimestamp)
+        {
+            CheckDeadline(deadlineTimestamp);
+            if (++examinedChildren > limit) throw new InvalidOperationException();
+        }
+
+        private static void Enqueue(DependencyObject child, Stack<DependencyObject> pending,
+                                    HashSet<DependencyObject> queued, int limit, long deadlineTimestamp)
+        {
+            CheckDeadline(deadlineTimestamp);
+            if (child == null || !queued.Add(child)) return;
+            if (queued.Count > limit) throw new InvalidOperationException();
+            pending.Push(child);
+        }
+
+        private static long DeadlineAfterMilliseconds(int milliseconds)
+        {
+            return Stopwatch.GetTimestamp() + (Stopwatch.Frequency * milliseconds / 1000L);
+        }
+
+        private static void CheckDeadline(long deadlineTimestamp)
+        {
+            if (Stopwatch.GetTimestamp() > deadlineTimestamp) throw new InvalidOperationException();
+        }
+
+        private static string ExactString(JObject obj, string key, int max)
+        {
+            JToken token;
+            if (obj == null || !obj.TryGetValue(key, StringComparison.Ordinal, out token) ||
+                token.Type != JTokenType.String || ((string)token).Length > max) return null;
+            return (string)token;
+        }
+        private static int ExactInt(JObject obj, string key)
+        {
+            long value = ExactLong(obj, key);
+            return value < Int32.MinValue || value > Int32.MaxValue ? Int32.MinValue : (int)value;
+        }
+        private static long ExactLong(JObject obj, string key)
+        {
+            JToken token; long value;
+            if (obj == null || !obj.TryGetValue(key, StringComparison.Ordinal, out token) ||
+                token.Type != JTokenType.Integer || !Int64.TryParse(token.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value)) return Int64.MinValue;
+            return value;
+        }
+        private static bool? ExactBool(JObject obj, string key)
+        {
+            JToken token;
+            if (obj == null || !obj.TryGetValue(key, StringComparison.Ordinal, out token) || token.Type != JTokenType.Boolean) return null;
+            return (bool)token;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindowVisible(IntPtr hwnd);
+    }
+}
