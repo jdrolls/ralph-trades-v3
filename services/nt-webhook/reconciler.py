@@ -57,6 +57,14 @@ def base_symbol(instrument: str) -> str:
     return instrument.split(" ", 1)[0].strip()
 
 
+def _normalized_instrument(instrument: str) -> str:
+    return " ".join(str(instrument or "").split()).upper()
+
+
+def _normalized_action(action: str) -> str:
+    return str(action or "").replace("_", "").replace(" ", "").strip().casefold()
+
+
 # Micro/standard alias map — kept for reference only; NOT used for instr_like.
 # The executor stores the actual traded instrument in live_orders/live_positions
 # (e.g., "MES.v.0" for a contract_size=0.5 ES strategy), so instr_like must use
@@ -120,9 +128,12 @@ def _native_entry_lifecycle_is_unique(cur, exec_row, params, order):
     except (TypeError, ValueError, OverflowError):
         return False
     event_account = str(event["account"] or "").strip().casefold()
-    event_instrument = str(event["instrument"] or "").strip().upper()
-    expected_instrument = str(exec_row["instrument"] or "").strip().upper()
-    allowed_actions = {params["action"], params["short_action"]}
+    event_instrument = _normalized_instrument(event["instrument"])
+    expected_instrument = _normalized_instrument(exec_row["instrument"])
+    allowed_actions = {
+        _normalized_action(params["action"]),
+        _normalized_action(params["short_action"]),
+    }
     return bool(
         event_time is not None
         and order_time is not None
@@ -130,9 +141,9 @@ def _native_entry_lifecycle_is_unique(cur, exec_row, params, order):
         and str(event["order_id"] or "").strip() == params["native_order_id"]
         and event_account == str(exec_row["account"] or "").strip().casefold()
         and event_instrument == expected_instrument
-        and base_symbol(event["instrument"] or "") == params["root"]
+        and base_symbol(event_instrument) == str(params["root"]).strip().upper()
         and str(event["order_state"] or "").strip().casefold() in ("filled", "fill")
-        and str(event["order_action"] or "").strip() in allowed_actions
+        and _normalized_action(event["order_action"]) in allowed_actions
         and event["quantity"] == event_quantity
         and event_quantity == order_quantity
     )
@@ -267,7 +278,7 @@ def _native_cluster_fits_order(cur, exec_row, params, order):
         order_time = _utc_naive(order["created_at"])
         expected_account = str(exec_row["account"] or "").strip().casefold()
         pinned_account = str(order.get("effective_account") or "").strip().casefold()
-        expected_instrument = str(exec_row["instrument"] or "").strip().upper()
+        expected_instrument = _normalized_instrument(exec_row["instrument"])
         expected_side = exec_row["side"]
         if not expected_account or not pinned_account or pinned_account != expected_account:
             return False
@@ -276,10 +287,11 @@ def _native_cluster_fits_order(cur, exec_row, params, order):
             fill_time = _utc_naive(row["nt_time"])
             if (
                 quantity <= 0
+                or row["matched_position_id"] is not None
                 or fill_time is None
                 or order_time is None
                 or str(row["account"] or "").strip().casefold() != expected_account
-                or str(row["instrument"] or "").strip().upper() != expected_instrument
+                or _normalized_instrument(row["instrument"]) != expected_instrument
                 or row["side"] != expected_side
                 or abs((order_time - fill_time).total_seconds()) > 120
             ):
@@ -340,8 +352,8 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity, o.effective_account
   JOIN live_strategies ls ON ls.id = o.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
  WHERE NULLIF(BTRIM(o.effective_account), '') IS NOT NULL
-   AND LOWER(BTRIM(o.effective_account)) = LOWER(%(account)s)
-   AND split_part(split_part(o.contract_symbol, '.', 1), ' ', 1) = %(root)s
+   AND LOWER(BTRIM(o.effective_account)) = LOWER(BTRIM(%(account)s))
+   AND UPPER(split_part(split_part(BTRIM(o.contract_symbol), '.', 1), ' ', 1)) = UPPER(%(root)s)
    AND o.action = %(action)s
    AND LOWER(o.status) NOT IN ('rejected', 'failed', 'discarded', 'cancelled', 'canceled')
    AND o.quantity >= %(quantity)s
@@ -362,6 +374,20 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity, o.effective_account
        HAVING SUM(ne.quantity) + %(quantity)s > o.quantity
    )
  ORDER BY ABS(EXTRACT(EPOCH FROM (o.created_at - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
+"""
+
+POTENTIAL_EXIT_POSITION_SQL = """
+SELECT p.id
+  FROM live_positions p
+ WHERE NULLIF(BTRIM(p.effective_account), '') IS NOT NULL
+   AND LOWER(BTRIM(p.effective_account)) = LOWER(BTRIM(%(account)s))
+   AND UPPER(split_part(split_part(BTRIM(p.contract_symbol), '.', 1), ' ', 1)) = UPPER(%(root)s)
+   AND ((UPPER(BTRIM(%(side)s)) = 'SHORT' AND p.quantity > 0)
+        OR (UPPER(BTRIM(%(side)s)) = 'LONG' AND p.quantity < 0))
+   AND p.opened_at <= ((%(nt_time)s AT TIME ZONE 'UTC') + make_interval(secs => %(window)s))
+   AND (p.closed_at IS NULL
+        OR p.closed_at >= (%(nt_time)s AT TIME ZONE 'UTC'))
+ LIMIT 1
 """
 
 # V4.1.22: Unified remaining-capacity position match (fixes #106, #108, #110).
@@ -458,12 +484,34 @@ def try_match_to_order(cur, exec_row):
     """
     action = side_to_action(exec_row["side"])
     native_order_id = str(exec_row.get("order_id") or "").strip()
+    if exec_row.get("matched_position_id") is not None:
+        return ("ambiguous", None)
     if not action:
         return None
     if native_order_id == "0":
         # Ralph's producer uses zero when no native NT order ID is available.
         # It is never an identity, even if malformed lifecycle data contains 0.
         return ("ambiguous", None)
+    if native_order_id:
+        # A native ID already saved as a bracket ID is exit evidence. Keep it
+        # out of source-order attribution even when a same-side reverse order
+        # is the only live_orders row inside the entry window.
+        cur.execute(POSITION_ORDER_ID_MATCH_SQL, {
+            "account": exec_row["account"], "order_id": native_order_id,
+        })
+        if cur.fetchall():
+            return ("ambiguous", None)
+        cur.execute(POTENTIAL_EXIT_POSITION_SQL, {
+            "account": exec_row["account"],
+            "root": base_symbol(exec_row["instrument"]),
+            "side": exec_row["side"],
+            "nt_time": exec_row["nt_time"],
+            "window": MATCH_WINDOW_SECONDS,
+        })
+        if cur.fetchone() is not None:
+            # A recently open or closed opposite-signed ledger position can
+            # explain a liquidation even when its bracket ID was not saved.
+            return ("ambiguous", None)
     params = {
         "native_order_id": native_order_id,
         "account": exec_row["account"],
@@ -491,14 +539,15 @@ def try_match_to_order(cur, exec_row):
             if (
                 str(sibling["account"] or "").strip().casefold()
                     != str(exec_row["account"]).strip().casefold()
-                or base_symbol(sibling["instrument"] or "")
-                    != base_symbol(exec_row["instrument"])
-                or str(sibling["instrument"] or "").strip().upper()
-                    != str(exec_row["instrument"] or "").strip().upper()
+                or base_symbol(_normalized_instrument(sibling["instrument"]))
+                    != base_symbol(_normalized_instrument(exec_row["instrument"]))
+                or _normalized_instrument(sibling["instrument"])
+                    != _normalized_instrument(exec_row["instrument"])
                 or sibling["side"] != exec_row["side"]
                 or sibling["action"] != action
-                or str(sibling["contract_symbol"] or "").replace(".v.0", "").split(" ", 1)[0]
-                    != base_symbol(exec_row["instrument"])
+                or base_symbol(_normalized_instrument(
+                    str(sibling["contract_symbol"] or "").replace(".v.0", "")
+                )) != base_symbol(_normalized_instrument(exec_row["instrument"]))
                 or not order_account
                 or order_account != str(exec_row["account"]).strip().casefold()
                 or sibling["order_quantity"] != first["order_quantity"]
@@ -532,10 +581,12 @@ def try_match_to_order(cur, exec_row):
     cur.execute("""
             SELECT DISTINCT order_id, quantity
           FROM nt_order_events
-         WHERE LOWER(account) = LOWER(%(account)s)
-           AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))
-           AND split_part(instrument, ' ', 1) = %(root)s
-           AND order_action IN (%(action)s, %(short_action)s)
+         WHERE LOWER(BTRIM(account)) = LOWER(BTRIM(%(account)s))
+           AND UPPER(regexp_replace(BTRIM(instrument), '[[:space:]]+', ' ', 'g')) =
+               UPPER(regexp_replace(BTRIM(%(instrument)s), '[[:space:]]+', ' ', 'g'))
+           AND UPPER(split_part(regexp_replace(BTRIM(instrument), '[[:space:]]+', ' ', 'g'), ' ', 1)) = UPPER(%(root)s)
+           AND LOWER(REPLACE(REPLACE(BTRIM(order_action), '_', ''), ' ', ''))
+               IN (%(normalized_action)s, %(normalized_short_action)s)
            AND LOWER(BTRIM(order_state)) IN ('filled', 'fill')
            AND quantity = %(order_quantity)s
            AND order_id <> %(native_order_id)s
@@ -544,6 +595,8 @@ def try_match_to_order(cur, exec_row):
                AND (%(created_at)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
     """, {
         **params,
+        "normalized_action": _normalized_action(params["action"]),
+        "normalized_short_action": _normalized_action(params["short_action"]),
         "order_quantity": candidate["order_quantity"],
         "created_at": candidate["created_at"],
     })
@@ -566,7 +619,7 @@ def try_match_to_order(cur, exec_row):
               LEFT JOIN live_strategies ls ON ls.id = lo.live_strategy_id
               LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
              WHERE ne.order_id = %(competing_order_id)s
-               AND LOWER(ne.account) = LOWER(%(account)s)
+               AND LOWER(BTRIM(ne.account)) = LOWER(BTRIM(%(account)s))
              ORDER BY ne.nt_time ASC, ne.id ASC
         """, {**params, "competing_order_id": competing["order_id"]})
         old_cluster = cur.fetchall()
@@ -592,10 +645,6 @@ def try_match_to_order(cur, exec_row):
             old_order,
         ):
             return ("ambiguous", None)
-        old_account = (
-            old["effective_account"] or old["sim_broker_account_name"]
-            or old["sim_account_name"] or ""
-        )
         try:
             old_qty = int(old["order_quantity"])
             cluster_qty = sum(int(row["quantity"]) for row in old_cluster)
@@ -606,17 +655,18 @@ def try_match_to_order(cur, exec_row):
                 and all(
                     int(row["order_quantity"]) == old_qty
                     and row["action"] == action
-                    and str(row["status"] or "").casefold() == "filled"
+                    and str(row["status"] or "").strip().casefold() == "filled"
                     and str(row["account"] or "").strip().casefold()
                         == str(exec_row["account"]).strip().casefold()
                     and str(row["effective_account"] or "").strip().casefold()
                         == str(exec_row["account"]).strip().casefold()
-                    and base_symbol(row["instrument"] or "")
-                        == base_symbol(exec_row["instrument"])
-                    and str(row["instrument"] or "").strip().upper()
-                        == str(exec_row["instrument"] or "").strip().upper()
-                    and str(row["contract_symbol"] or "").replace(".v.0", "").split(" ", 1)[0]
-                        == base_symbol(exec_row["instrument"])
+                    and base_symbol(_normalized_instrument(row["instrument"]))
+                        == base_symbol(_normalized_instrument(exec_row["instrument"]))
+                    and _normalized_instrument(row["instrument"])
+                        == _normalized_instrument(exec_row["instrument"])
+                    and base_symbol(_normalized_instrument(
+                        str(row["contract_symbol"] or "").replace(".v.0", "")
+                    )) == base_symbol(_normalized_instrument(exec_row["instrument"]))
                     and row["action"] == action
                     and row["side"] == exec_row["side"]
                     and row["nt_time"] is not None
@@ -763,7 +813,8 @@ def reconcile_once():
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 "SELECT id, execution_id, order_id, account, instrument, side, "
-                "       price, quantity, nt_time, received_at "
+                "       price, quantity, nt_time, received_at, matched_order_id, "
+                "       matched_position_id "
                 "  FROM nt_executions "
                 " WHERE reconciled_at IS NULL "
                 " ORDER BY nt_time ASC"

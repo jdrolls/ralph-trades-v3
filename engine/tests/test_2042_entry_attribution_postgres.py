@@ -156,36 +156,36 @@ def _seed_accounts(pg, *, reassigned=False):
     pg.commit()
 
 
-def _order(pg, oid, created, *, qty=1, root="SI", account="Broker-A", sid=10):
+def _order(pg, oid, created, *, qty=1, root="SI", account="Broker-A", sid=10, action="Buy"):
     with pg.cursor() as cur:
         cur.execute(
             "INSERT INTO live_orders "
             "(id, created_at, live_strategy_id, contract_symbol, action, quantity, effective_account, entry_timing_mode) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,'fast')",
-            (oid, created.replace(tzinfo=None), sid, f"{root}.v.0", "Buy", qty, account),
+            (oid, created.replace(tzinfo=None), sid, f"{root}.v.0", action, qty, account),
         )
     pg.commit()
 
 
-def _fill(pg, xid, native_id, when, price, qty=1, *, root="SI", account="Broker-A", order_link=None):
+def _fill(pg, xid, native_id, when, price, qty=1, *, root="SI", account="Broker-A", order_link=None, side="Long"):
     with pg.cursor() as cur:
         cur.execute(
             "INSERT INTO nt_executions "
             "(execution_id, order_id, account, instrument, side, price, quantity, nt_time, received_at, matched_order_id) "
-            "VALUES (%s,%s,%s,%s,'Long',%s,%s,%s,%s,%s)",
-            (xid, native_id, account, f"{root} DEC26", price, qty, when,
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (xid, native_id, account, f"{root} DEC26", side, price, qty, when,
              datetime.now(UTC), order_link),
         )
     pg.commit()
 
 
-def _event(pg, native_id, when, qty=1, *, root="SI", account="Broker-A"):
+def _event(pg, native_id, when, qty=1, *, root="SI", account="Broker-A", action="Buy"):
     with pg.cursor() as cur:
         cur.execute(
             "INSERT INTO nt_order_events "
             "(order_id, account, instrument, order_action, order_state, quantity, nt_time) "
-            "VALUES (%s,%s,%s,'Buy','Filled',%s,%s)",
-            (native_id, account, f"{root} DEC26", qty, when),
+            "VALUES (%s,%s,%s,%s,'Filled',%s,%s)",
+            (native_id, account, f"{root} DEC26", action, qty, when),
         )
     pg.commit()
 
@@ -327,6 +327,29 @@ def test_reused_native_order_id_with_late_partial_outside_120s_stays_unlinked(pg
     assert rows[1][1:] == (None, None)
     assert _entry_evidence(651)["status"] == "native_cluster_ambiguous"
     assert _entry_evidence(652)["status"] == "unmatched"
+
+
+@pytest.mark.parametrize("variant", ["action", "account", "instrument", "all"])
+def test_normalized_competing_filled_event_blocks_unknown_native_assignment(pg, variant):
+    _seed_accounts(pg)
+    _order(pg, 655, T0, qty=1)
+    _fill(pg, "x-current-normal", "NT-CURRENT-NORMAL", T0, 100.0)
+    _event(pg, "NT-CURRENT-NORMAL", T0, qty=1)
+    account = " Broker-A " if variant in {"account", "all"} else "Broker-A"
+    instrument = " si dec26 " if variant in {"instrument", "all"} else "SI DEC26"
+    action = " buy " if variant in {"action", "all"} else "Buy"
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO nt_order_events "
+            "(order_id, account, instrument, order_action, order_state, quantity, nt_time) "
+            "VALUES ('NT-UNKNOWN-COMPETITOR',%s,%s,%s,' filled ',1,%s)",
+            (account, instrument, action, T0 + timedelta(seconds=1)),
+        )
+    pg.commit()
+
+    reconciler.reconcile_once()
+
+    assert _linked_rows(pg)[0][1:] == (None, None)
 
 
 def test_overlapping_qty2_and_qty1_orders_leave_split_source_ambiguous(pg):
@@ -600,12 +623,13 @@ def test_corrupted_pending_quantity_cannot_book_a_valid_native_order(pg, request
     assert "price" not in evidence
 
 
-def test_reused_filled_lifecycle_without_extra_execution_stays_ambiguous(pg):
+@pytest.mark.parametrize("duplicate_delay_seconds", [0, 1])
+def test_reused_filled_lifecycle_without_extra_execution_stays_ambiguous(pg, duplicate_delay_seconds):
     _seed_accounts(pg)
     _order(pg, 721, T0)
     _fill(pg, "x-filled-reuse", "NT-FILLED-REUSE", T0, 100.0)
     _event(pg, "NT-FILLED-REUSE", T0)
-    _event(pg, "NT-FILLED-REUSE", T0 + timedelta(seconds=1))
+    _event(pg, "NT-FILLED-REUSE", T0 + timedelta(seconds=duplicate_delay_seconds))
     reconciler.reconcile_once()
     assert _linked_rows(pg)[0][1:] == (None, None)
     with pg.cursor() as cur:
@@ -617,6 +641,9 @@ def test_reused_filled_lifecycle_without_extra_execution_stays_ambiguous(pg):
 def test_saved_bracket_id_requires_unique_full_native_exit_proof(pg):
     _seed_accounts(pg)
     _bracket_position(pg)
+    # A pending reverse Short order has the same size and lies inside the fill
+    # window. The saved bracket identity must route the liquidation first.
+    _order(pg, 802, T0 + timedelta(seconds=2), qty=2, action="Sell")
     _bracket_exit(pg)
 
     reconciler.reconcile_once()
@@ -625,6 +652,32 @@ def test_saved_bracket_id_requires_unique_full_native_exit_proof(pg):
     with pg.cursor() as cur:
         cur.execute("SELECT matched_position_id FROM nt_executions WHERE execution_id='x-bracket'")
         assert cur.fetchone()[0] == 801
+        cur.execute("SELECT matched_order_id FROM nt_executions WHERE execution_id='x-bracket'")
+        assert cur.fetchone()[0] is None
+
+
+def test_unknown_sell_near_opposite_signed_position_stays_pending(pg):
+    _seed_accounts(pg)
+    _bracket_position(pg, order_id="")
+    _order(pg, 803, T0 + timedelta(seconds=4), qty=2, action="Sell")
+    _fill(pg, "x-unknown-liquidation", "NT-UNKNOWN-EXIT", T0 + timedelta(seconds=5),
+          100.0, 2, side="Short")
+    _event(pg, "NT-UNKNOWN-EXIT", T0 + timedelta(seconds=5), qty=2, action="Sell")
+
+    reconciler.reconcile_once()
+
+    assert _linked_rows(pg)[0][1:] == (None, None)
+
+
+def test_short_entry_without_opposite_signed_position_still_matches(pg):
+    _seed_accounts(pg)
+    _order(pg, 804, T0, qty=1, action="Sell")
+    _fill(pg, "x-short-entry", "NT-SHORT-ENTRY", T0, 100.0, side="Short")
+    _event(pg, "NT-SHORT-ENTRY", T0, action="Sell")
+
+    reconciler.reconcile_once()
+
+    assert _linked_rows(pg)[0][1:] == (804, "matched_order")
 
 
 @pytest.mark.parametrize("corruption", ["instrument", "side", "quantity", "entry_link", "reused_filled"])
