@@ -567,10 +567,23 @@ class NativeNinjaTraderSession:
         matches = [n for n in root.descendants(control_type=kind)
                    if n.window_text() == title and n.is_visible() and n.is_enabled()]
         if len(matches) != 1: raise DeployError("native action selector unavailable or ambiguous")
-        matches[0].invoke()
+        pattern = getattr(matches[0], "iface_invoke", None)
+        if pattern is None or not callable(getattr(pattern, "Invoke", None)):
+            raise DeployError("InvokePattern unavailable")
+        pattern.Invoke()
+
+    @staticmethod
+    def _expand_unique(root, title, kind):
+        matches = [n for n in root.descendants(control_type=kind)
+                   if n.window_text() == title and n.is_visible() and n.is_enabled()]
+        if len(matches) != 1: raise DeployError("native action selector unavailable or ambiguous")
+        pattern = getattr(matches[0], "iface_expand_collapse", None)
+        if pattern is None or not callable(getattr(pattern, "Expand", None)):
+            raise DeployError("ExpandCollapsePattern unavailable")
+        pattern.Expand()
 
     def ui_action(self, name: str) -> bool:
-        if name == "open_new": self._invoke_unique(self._control_center(), "New", "MenuItem")
+        if name == "open_new": self._expand_unique(self._control_center(), "New", "MenuItem")
         elif name == "open_editor": self._invoke_unique(self._control_center(), "NinjaScript Editor", "MenuItem")
         elif name == "compile":
             editor = self._editor()
@@ -579,7 +592,10 @@ class NativeNinjaTraderSession:
             buttons = [n for n in editor.descendants() if n.window_text() == "Compile" and n.is_visible() and n.is_enabled()
                        and n.element_info.control_type in {"MenuItem", "Button"}]
             if len(buttons) != 1: raise DeployError("Compile command unavailable or ambiguous")
-            buttons[0].invoke()
+            pattern = getattr(buttons[0], "iface_invoke", None)
+            if pattern is None or not callable(getattr(pattern, "Invoke", None)):
+                raise DeployError("InvokePattern unavailable")
+            pattern.Invoke()
         else: raise DeployError("unsupported native UI action")
         return True
 

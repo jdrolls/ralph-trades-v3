@@ -166,6 +166,37 @@ def test_existing_editor_blocks_compile_until_clean_fresh_sequence(monkeypatch):
         deploy.NativeNinjaTraderSession(44, "2").prepare_actions()
 
 
+def test_native_ui_uses_direct_automation_patterns():
+    class Pattern:
+        def __init__(self): self.calls = []
+        def Expand(self): self.calls.append("expand")
+        def Invoke(self): self.calls.append("invoke")
+    class Info:
+        control_type = "MenuItem"
+        automation_id = "NTWindowButtonClose"
+        handle = 1
+    class Node:
+        def __init__(self, title, pattern, kind="MenuItem"):
+            self.title, self.iface_invoke, self.iface_expand_collapse = title, pattern, pattern
+            self.element_info = Info(); self.element_info.control_type = kind
+        def window_text(self): return self.title
+        def is_visible(self): return True
+        def is_enabled(self): return True
+    class Root:
+        def __init__(self, nodes): self.nodes = nodes
+        def descendants(self, control_type=None): return [n for n in self.nodes if control_type is None or n.element_info.control_type == control_type]
+    expand, invoke = Pattern(), Pattern()
+    root = Root([Node("New", expand)])
+    deploy.NativeNinjaTraderSession._expand_unique(root, "New", "MenuItem")
+    deploy.NativeNinjaTraderSession._invoke_unique(Root([Node("NinjaScript Editor", invoke)]), "NinjaScript Editor", "MenuItem")
+    assert expand.calls == ["expand"] and invoke.calls == ["invoke"]
+    class NoPattern(Node):
+        def __init__(self):
+            super().__init__("New", None)
+    with pytest.raises(DeployError, match="ExpandCollapsePattern"):
+        deploy.NativeNinjaTraderSession._expand_unique(Root([NoPattern()]), "New", "MenuItem")
+
+
 def test_verify_rejects_foreign_ninjatrader_process():
     p = Probe(); b, s = ready(p); b.replace_source(s)
     p.files[DLL] = (s["version"] + " HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN heartbeat-config-").encode("utf-16")
