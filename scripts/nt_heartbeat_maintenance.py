@@ -384,6 +384,7 @@ class NativeRiskReader:
                     not 0 <= self.clock() - snapshot["epoch"] / 1000 <= 5 or
                     type(snapshot.get("accounts")) is not list):
                 raise PolicyError("native snapshot unavailable or stale")
+            snapshot_observed = self.clock()
             seen = set()
             for card in snapshot["accounts"]:
                 if type(card) is not dict or not {"account", "positions"}.issubset(card):
@@ -406,12 +407,14 @@ class NativeRiskReader:
                 raise PolicyError("native active orders are not provably clear")
         after = self._accounts(self.client.get_accounts(raise_on_degraded=True))
         completed = self.clock()
-        if (not 0 <= completed - started <= self.max_seconds or
+        if (not 0 <= completed - snapshot_observed <= 5 or
+                not 0 <= completed - snapshot["epoch"] / 1000 <= 5 or
+                not 0 <= completed - started <= self.max_seconds or
                 sorted((r["id"], r["name"], r["status"]) for r in before) !=
                 sorted((r["id"], r["name"], r["status"]) for r in after)):
             raise PolicyError("native inventory changed or read deadline exceeded")
         return {"accounts": [{"name": n, "positions": [], "orders": []} for n in scope.native_accounts],
-                "read_started": started, "observed_at": completed}
+                "read_started": started, "observed_at": snapshot_observed}
 
 
 def _risk_clear(scope: MaintenanceGrant, inventory: Mapping[str, Any], now: float) -> None:
@@ -503,7 +506,22 @@ def execute_maintenance(grant, *, secret: bytes, journal: AppendOnlyJournal,
             last_risk = None
             backend.close(target, guarded)
             closed = True
-            guarded.action(lambda: backend.launch(target))
+            def final_launch_authorize():
+                # Backend launch may spend time hashing/preparing before its
+                # final process creation. Finish all expensive checks first,
+                # then perform only cheap timestamp/signature validation.
+                authority()
+                backend.assert_closed(target)
+                def final_cheap_check():
+                    now = clock()
+                    validate_grant(scope, secret=secret, now=now)
+                    if last_risk is None or not 0 <= now - last_risk["observed_at"] <= 35:
+                        raise PolicyError("pre-close native evidence expired before launch")
+                # The real backend invokes this callback immediately before
+                # Popen; route the last check through the recorder as well so
+                # lease/capture takeover is fenced at that exact boundary.
+                recorded.action(final_cheap_check)
+            guarded.action(lambda: backend.launch(target, final_authorize=final_launch_authorize))
             # Launch has completed; verification is read-only and can wait for
             # the new AddOn's startup receipt within the original signed lease.
             authority()

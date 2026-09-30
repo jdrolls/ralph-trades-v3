@@ -22,7 +22,9 @@ _BUNDLED_CONSOLE_DIR = pathlib.Path(r"C:\ProgramData\RalphSharedConsole\heartbea
 
 def _standalone_cli_allowed():
     try:
-        return pathlib.Path(__file__).resolve().parent != _BUNDLED_CONSOLE_DIR
+        actual = os.path.normcase(os.path.normpath(str(pathlib.Path(__file__).resolve().parent)))
+        expected = os.path.normcase(os.path.normpath(str(_BUNDLED_CONSOLE_DIR)))
+        return actual != expected
     except OSError:
         return False
 

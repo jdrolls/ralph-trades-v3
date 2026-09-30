@@ -46,7 +46,9 @@ class Probe:
     def processes(self): return list(self.proc)
     def identity(self): return {"machine_hostname": "NINJATRADER-JDR", "user_sid": "S-1-5-21"}
     def assert_profile(self): return None
-    def launch(self, executable, *, user_sid, session): self.actions.append(("launch", executable, user_sid, session))
+    def launch(self, executable, *, user_sid, session, final_authorize):
+        final_authorize()
+        self.actions.append(("launch", executable, user_sid, session))
     def now(self): return self.t
     def sleep(self, seconds): self.t += seconds
     def input_hashes(self): return {"fills_sha": "b" * 64, "all_custom_sha": "c" * 64}
@@ -144,7 +146,7 @@ def test_launch_uses_fixed_exe():
     b.compile(s, ui)
     p.proc = []
     b._closed = True
-    b.launch(s)
+    b.launch(s, final_authorize=lambda: None)
     assert p.actions == [("launch", EXE, s["user_sid"], s["session"])]
 
 
@@ -160,12 +162,27 @@ def test_native_launch_passes_fresh_user_token_and_rejects_missing(monkeypatch):
     monkeypatch.setenv("RALPH_NT_WEBHOOK_TOKEN", "a" * 64)
     monkeypatch.setenv("ralph_nt_webhook_token", "c" * 64)
     monkeypatch.setenv("CROSSTRADE_SECRET_KEY", "other-private-key")
-    native.launch(EXE, user_sid="S-1-5-21", session="2")
+    native.launch(EXE, user_sid="S-1-5-21", session="2", final_authorize=lambda: None)
     assert captured["kwargs"]["env"]["RALPH_NT_WEBHOOK_TOKEN"] == "b" * 64
     assert "ralph_nt_webhook_token" not in captured["kwargs"]["env"]
     assert "CROSSTRADE_SECRET_KEY" not in captured["kwargs"]["env"]
     native.read_user_env = lambda name: None
-    with pytest.raises(DeployError): native.launch(EXE, user_sid="S-1-5-21", session="2")
+    with pytest.raises(DeployError): native.launch(EXE, user_sid="S-1-5-21", session="2", final_authorize=lambda: None)
+
+
+def test_native_launch_final_authorization_runs_before_popen(monkeypatch):
+    native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    native.read_user_env = lambda name: "b" * 64
+    native.identity = lambda: {"user_sid": "S-1-5-21"}
+    native.processes = lambda: []
+    native.inspect_path = lambda path: {"exists": True, "ancestors": []}
+    monkeypatch.setattr(deploy.NativeWindowsProbe, "_session_id", staticmethod(lambda pid: 2))
+    called = []
+    monkeypatch.setattr(deploy.subprocess, "Popen", lambda *args, **kwargs: called.append(True))
+    def refuse(): raise DeployError("authority expired")
+    with pytest.raises(DeployError, match="authority expired"):
+        native.launch(EXE, user_sid="S-1-5-21", session="2", final_authorize=refuse)
+    assert called == []
 
 
 def test_existing_editor_blocks_compile_until_clean_fresh_sequence(monkeypatch):

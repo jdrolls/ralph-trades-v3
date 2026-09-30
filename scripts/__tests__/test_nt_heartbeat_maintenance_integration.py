@@ -16,7 +16,7 @@ from test_nt_heartbeat_maintenance import Client, request, SECRET
 from test_nt_heartbeat_deploy_windows import Probe, SOURCE_OLD
 
 
-def lifecycle(tmp_path, *, compile_failure=False, takeover=False):
+def lifecycle(tmp_path, *, compile_failure=False, takeover=False, delay_launch=False, launch_takeover=False):
     probe = Probe()
     probe.t = 200
     probe.files[STAGED] = (ROOT / "services/nt-webhook/RalphTickHeartbeatExporter.cs").read_bytes()
@@ -73,7 +73,18 @@ def lifecycle(tmp_path, *, compile_failure=False, takeover=False):
             probe.proc = []; client.offline = True
             return True
     ui = UI(); ui.calls = []; backend.ui = ui
+    real_hashes = probe.input_hashes
+    def input_hashes():
+        values = real_hashes()
+        if backend._closed:
+            if delay_launch: probe.t += 36
+            if launch_takeover: lease.state = HUMAN_OWNED
+        return values
+    probe.input_hashes = input_hashes
     def launch(executable, **kwargs):
+        callback = kwargs.get("final_authorize")
+        if callback is not None:
+            callback()
         probe.actions.append("launch")
         probe.proc = [{"pid": 99, "name": "NinjaTrader.exe", "start_ticks": 621355968000000000 + 200 * 10_000_000,
                        "session": "2", "user_sid": "S-1-5-21"}]
@@ -113,6 +124,24 @@ def test_full_lifecycle_takeover_prevents_close_and_launch(tmp_path):
     with pytest.raises(policy.MaintenanceUnknown): execute()
     assert "close" not in ui.calls and probe.actions == []
     assert sessions[0].evidence["scrub_verdict"] == "not_clean"
+
+
+def test_launch_preparation_expiry_blocks_popen_and_consumes_request(tmp_path):
+    execute, probe, ui, lease, sessions = lifecycle(tmp_path, delay_launch=True)
+    with pytest.raises(policy.MaintenanceUnknown):
+        execute()
+    assert probe.actions == []
+    assert sessions[0].evidence["scrub_verdict"] == "clean"
+    with pytest.raises(policy.PolicyError):
+        execute()
+
+
+def test_launch_hash_takeover_blocks_popen(tmp_path):
+    execute, probe, ui, lease, sessions = lifecycle(tmp_path, launch_takeover=True)
+    with pytest.raises(policy.MaintenanceUnknown): execute()
+    assert "close" in ui.calls and probe.actions == []
+    assert lease.released
+    assert json.loads((tmp_path / "journal").read_text().splitlines()[-1])["event"] == "unknown"
 
 
 def test_actual_http_reader_matches_documented_native_risk_payloads():

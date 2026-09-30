@@ -118,7 +118,9 @@ class Backend:
     def restore_old_source(self, scope): self.calls.append("restore_old_source")
     def close(self, scope, session): return session.action(lambda: self.calls.append("close"))
     def assert_closed(self, target): self.calls.append("assert_closed")
-    def launch(self, scope): self.calls.append("launch")
+    def launch(self, scope, *, final_authorize=None):
+        if final_authorize is not None: final_authorize()
+        self.calls.append("launch")
     def verify(self, scope): self.calls.append("verify"); return {"verified": True, "pid": 43}
 
 
@@ -136,7 +138,7 @@ def test_end_to_end_claims_before_mutation_and_is_one_shot(tmp_path):
     assert out["result"] == "loaded"
     assert json.loads(path.read_text().splitlines()[0])["event"] == "claim"
     assert backend.calls[:6] == ["preflight", "backup", "migrate_auth", "replace_source", "compile", "close"]
-    assert backend.calls[6:8] == ["assert_closed", "launch"]
+    assert backend.calls[6:9] == ["assert_closed", "assert_closed", "launch"]
     with pytest.raises(m.PolicyError):
         m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
             risk_gate=Risk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
@@ -286,3 +288,16 @@ def test_real_computer_use_recorder_context_finalizes_clean(tmp_path):
         session.action(lambda: True)
     assert session.evidence["scrub_verdict"] == "clean"
     assert len(session.evidence["recording_sha256"]) == 64
+
+
+def test_native_reader_rejects_delayed_final_inventory():
+    now = [200.0]
+    class DelayedClient(Client):
+        reads = 0
+        def get_accounts(self, **kwargs):
+            self.reads += 1
+            if self.reads == 2: now[0] += 6
+            return super().get_accounts(**kwargs)
+    grant = m.validate_grant(request(), secret=SECRET, now=200)
+    with pytest.raises(m.PolicyError):
+        m.NativeRiskReader(DelayedClient(), clock=lambda: now[0]).read(grant)

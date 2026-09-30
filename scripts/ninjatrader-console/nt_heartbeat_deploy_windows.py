@@ -103,7 +103,7 @@ class WindowsProbe(Protocol):
     def set_user_env(self, name: str, value: str) -> None: ...
     def write_receipt(self, path: str, receipt: Mapping[str, Any]) -> None: ...
     def processes(self) -> list[Mapping[str, Any]]: ...
-    def launch(self, executable: str, *, user_sid: str, session: str) -> None: ...
+    def launch(self, executable: str, *, user_sid: str, session: str, final_authorize: Callable[[], None]) -> None: ...
     def now(self) -> float: ...
     def sleep(self, seconds: float) -> None: ...
     def runtime_receipt(self, pid: int) -> Mapping[str, Any] | None: ...
@@ -280,7 +280,8 @@ class NativeWindowsProbe:
                 raise DeployError("process time unavailable")
             return 504911232000000000 + (times[0].dwHighDateTime << 32) + times[0].dwLowDateTime
         finally: kernel.CloseHandle(handle)
-    def launch(self, executable: str, *, user_sid: str, session: str) -> None:
+    def launch(self, executable: str, *, user_sid: str, session: str, final_authorize: Callable[[], None]) -> None:
+        if not callable(final_authorize): raise DeployError("final launch authorization required")
         if executable != EXE: raise DeployError("fixed NinjaTrader executable required")
         _safe_tree(self, executable)
         actual = self.identity()
@@ -299,6 +300,7 @@ class NativeWindowsProbe:
         if type(token) is not str or not TOKEN.fullmatch(token):
             raise DeployError("User heartbeat configuration unavailable at launch")
         environment["RALPH_NT_WEBHOOK_TOKEN"] = token
+        final_authorize()
         subprocess.Popen([executable], env=environment, cwd=str(Path(executable).parent), shell=False,
                          close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
@@ -500,11 +502,12 @@ class Backend:
             self.p.sleep(.1)
         raise DeployError("old NinjaTrader process did not exit")
 
-    def launch(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
+    def launch(self, scope: Mapping[str, Any], *, final_authorize: Callable[[], None] | None = None) -> Mapping[str, Any]:
         s = Scope.from_mapping(scope); self.assert_closed(scope)
+        if not callable(final_authorize): raise DeployError("final launch authorization required")
         if self._dll_sha is None or self._launched: raise DeployError("launch sequence invalid")
         self._assert_compiled(s)
-        self.p.launch(EXE, user_sid=s.user_sid, session=s.session)
+        self.p.launch(EXE, user_sid=s.user_sid, session=s.session, final_authorize=final_authorize)
         self._launched = True
         return MappingProxyType({"launched": True})
 
