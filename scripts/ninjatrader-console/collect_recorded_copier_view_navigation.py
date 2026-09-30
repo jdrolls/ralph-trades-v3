@@ -167,11 +167,12 @@ def navigate(session, identity, observations=None, bridge=None):
     native = bridge or _native
     started = time.monotonic()
     timeout_dispatched = False
+    select_dispatch_unknown = False
     pinned_root_runtime_id = ''
     original_runtime_id = ''
     expected_selected_runtime_id = ''
     def action(operation, *, parent='', target='', membership='', restoring=False):
-        nonlocal timeout_dispatched, expected_selected_runtime_id
+        nonlocal timeout_dispatched, select_dispatch_unknown, expected_selected_runtime_id
         remaining = MAX_TOTAL_SECONDS - (time.monotonic() - started)
         if remaining <= 0 or (not restoring and remaining <= RESTORE_RESERVE_SECONDS):
             raise NavigationError('total_time_bound')
@@ -188,6 +189,10 @@ def navigate(session, identity, observations=None, bridge=None):
                 # Once an action call times out its side effect is ambiguous.
                 # This latch is never cleared by a later snapshot.
                 timeout_dispatched = True
+            elif exc.code == 'native_select_dispatch':
+                # UIA may enqueue Select before its provider reports failure.
+                # A visible target after reconciliation is not an acknowledgement.
+                select_dispatch_unknown = True
             raise
         if type(value) is not dict or value.get('operation') != operation:
             raise NavigationError('native_step_schema')
@@ -249,12 +254,13 @@ def navigate(session, identity, observations=None, bridge=None):
                     if not _same_membership(first, reconciled):
                         unresolved = True
                         raise NavigationError('action_reconciliation_membership') from None
-                    if timeout_dispatched:
+                    if timeout_dispatched or select_dispatch_unknown:
                         current = reconciled['selected_runtime_id']
                         unresolved = True
-                        # A visible target after timeout is only a reconciliation
-                        # observation; the timed-out Select never receives an ack.
-                        raise NavigationError('native_step_timeout') from None
+                        # The one bounded snapshot can report state, but neither
+                        # a timeout nor a provider throw authorizes more actions.
+                        code = 'native_select_dispatch' if select_dispatch_unknown else 'native_step_timeout'
+                        raise NavigationError(code) from None
                     if reconciled['selected_runtime_id'] == target:
                         selected = reconciled
                     elif reconciled['selected_runtime_id'] == current and not (
@@ -307,9 +313,10 @@ def navigate(session, identity, observations=None, bridge=None):
         failure = NavigationError('session_action_failed')
     finally:
         # Restore only after a resolved state and while all custody checks still pass.
-        if timeout_dispatched:
+        if timeout_dispatched or select_dispatch_unknown:
             unresolved = True
-            failure = failure or NavigationError('native_step_timeout')
+            code = 'native_select_dispatch' if select_dispatch_unknown else 'native_step_timeout'
+            failure = failure or NavigationError(code)
         elif not unresolved and current != original:
             try:
                 _safe_to_restore(session)
@@ -321,9 +328,9 @@ def navigate(session, identity, observations=None, bridge=None):
                                              target=original, membership=fresh['membership_digest']),
                                              identity, parent)
                 except NavigationError as exc:
-                    if exc.code == 'native_step_timeout':
+                    if exc.code in ('native_step_timeout', 'native_select_dispatch'):
                         unresolved = True
-                        raise NavigationError('native_step_timeout') from None
+                        raise NavigationError(exc.code) from None
                     raise
                 if not _same_membership(first, restored) or restored['selected_runtime_id'] != original:
                     raise NavigationError('restore_verification')
@@ -348,6 +355,7 @@ def navigate(session, identity, observations=None, bridge=None):
             session._session['view_navigation_proven_copier_tab_count'] = len(proven_ids)
             session._session['view_navigation_skipped_unclassified_tab_count'] = len(first['members']) - len({item['tab_digest'] for item in visited})
             session._session['view_navigation_select_state'] = (
+                'unknown_after_dispatch' if select_dispatch_unknown else
                 'unknown_after_timeout' if timeout_dispatched else 'resolved'
             )
             session._session['view_navigation_authoritative_topology'] = False

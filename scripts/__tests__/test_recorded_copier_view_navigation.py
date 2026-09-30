@@ -48,7 +48,7 @@ def _item(index, selected, copier=True):
 class Bridge:
     def __init__(self, timeout_target=None, mutate=None, timeout_visible=False,
                  timeout_operation='select', unclassified_ids=(), materialize_on_select=True,
-                 unsupported_ids=(), fail_select_stage=None):
+                 unsupported_ids=(), fail_select_stage=None, dispatch_throw_visible=False):
         self.current = '1,2'
         self.items = [_item(1, True), _item(3, False), _item(5, False)]
         self.calls = []
@@ -61,6 +61,7 @@ class Bridge:
         self.mutate = mutate
         self.did_timeout = False
         self.fail_select_stage = fail_select_stage
+        self.dispatch_throw_visible = dispatch_throw_visible
         self.snapshot_count = 0
         self.rotate_tokens = False
 
@@ -86,6 +87,8 @@ class Bridge:
         if operation == 'select' and self.fail_select_stage:
             stage = self.fail_select_stage
             self.fail_select_stage = None
+            if stage == 'select_dispatch' and self.dispatch_throw_visible:
+                self.current = target
             raise nav.NavigationError('native_' + stage)
         if operation == 'select':
             self.current = target
@@ -339,6 +342,20 @@ def test_native_stage_is_preserved_after_safe_pre_dispatch_reconciliation():
     assert bridge.current == '1,2'
     assert not any(operation == 'select' for operation, _ in bridge.calls[bridge.calls.index(('select', '3,4')) + 1:])
     assert observations[-1]['restore_outcome'] == 'original_view_retained'
+
+
+def test_select_provider_throw_with_visible_target_is_sticky_unknown_and_never_restored():
+    session = Session()
+    bridge = Bridge(fail_select_stage='select_dispatch', dispatch_throw_visible=True)
+    observations = []
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_select_dispatch'):
+        nav.navigate(session, IDENTITY, observations, bridge)
+    select_index = bridge.calls.index(('select', '3,4'))
+    assert bridge.current == '3,4'
+    assert bridge.calls[select_index + 1:] == [('snapshot', '')]
+    assert observations[-1]['restore_outcome'] == 'unresolved'
+    assert session._session['view_navigation_select_state'] == 'unknown_after_dispatch'
+    assert session._session['view_navigation_complete'] is False
 
 
 def test_changed_membership_blocks_selection_and_keeps_original_view():
