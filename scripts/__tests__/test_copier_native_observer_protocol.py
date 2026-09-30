@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+import re
 
 import pytest
 
@@ -128,3 +129,20 @@ def test_stable_inventory_without_master_must_use_absence_classification():
     raw = response(status="not_ready")
     with pytest.raises(NativeObserverError, match="unexpected_not_ready"):
         validate_response(raw, NONCE)
+
+
+def test_native_tree_walk_caps_every_enumerated_child_before_type_filtering():
+    source = (Path(__file__).resolve().parents[2] / "services/nt-webhook/RalphCopierNativeObserver.cs").read_text()
+    assert "if (++examinedChildren > limit) throw new InvalidOperationException();" in source
+    logical = re.search(
+        r"foreach \(object logicalChild in LogicalTreeHelper.GetChildren\(node\)\)\s*\{(.*?)\n\s{16}\}",
+        source, re.S,
+    )
+    items = re.search(
+        r"foreach \(object item in items.Items\)\s*\{(.*?)\n\s{20}\}",
+        source, re.S,
+    )
+    assert logical and items
+    for body, type_check in ((logical.group(1), "if (logicalChild is DependencyObject)"),
+                             (items.group(1), "if (item is DependencyObject)")):
+        assert body.index("CountChild(ref examinedChildren, limit, deadlineTimestamp);") < body.index(type_check)
