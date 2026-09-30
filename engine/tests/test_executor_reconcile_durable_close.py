@@ -9,6 +9,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+_STUB_MODULE_NAMES = (
+    "src.database.connection", "src.database.models", "src.tradovate.auth",
+    "src.tradovate.client", "src.tradovate.contracts", "src.tradovate.data",
+    "src.tradovate.trading", "src.tradovate.ibkr_feed", "src.crosstrade.auth",
+    "src.crosstrade.client", "src.crosstrade.trading", "src.config",
+    "src.utils", "src.utils.trading_calendar",
+)
+_PREEXISTING_STUB_MODULES = {
+    name: sys.modules.get(name) for name in _STUB_MODULE_NAMES
+}
+
 # Keep this focused regression fully hermetic: the executor's production module
 # imports broker/feed integrations at import time, but this test drives only its
 # private reconciliation and close methods through stubs.
@@ -26,6 +37,17 @@ sys.modules.setdefault("src.utils", _utils_stub)
 _calendar_stub = MagicMock()
 _calendar_stub.CBOT_GRAIN_ROOTS = set()
 sys.modules.setdefault("src.utils.trading_calendar", _calendar_stub)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restore_import_stubs_after_module():
+    """Keep these hermetic imports local; don't poison later test modules."""
+    yield
+    for name, previous in _PREEXISTING_STUB_MODULES.items():
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 from src.live import executor as ex_mod
 from src.live.executor import StrategyExecutor, _EXIT_KIND_FLATTEN
