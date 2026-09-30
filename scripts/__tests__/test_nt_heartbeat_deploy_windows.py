@@ -45,6 +45,7 @@ class Probe:
     def write_receipt(self, path, receipt): self.receipt = dict(receipt)
     def processes(self): return list(self.proc)
     def identity(self): return {"machine_hostname": "NINJATRADER-JDR", "user_sid": "S-1-5-21"}
+    def assert_profile(self): return None
     def launch(self, executable, *, user_sid, session): self.actions.append(("launch", executable, user_sid, session))
     def now(self): return self.t
     def sleep(self, seconds): self.t += seconds
@@ -80,6 +81,18 @@ def test_scope_is_exact_and_hashes_are_pinned():
     p = Probe(); b = Backend(p)
     with pytest.raises(DeployError): b.preflight({**scope(p), "extra": 1})
     with pytest.raises(DeployError): b.preflight({**scope(p), "artifact_sha": "0" * 64})
+
+
+def test_native_profile_requires_exact_admin_documents(monkeypatch):
+    native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    monkeypatch.setattr(deploy.NativeWindowsProbe, "_personal_folder", staticmethod(lambda: r"C:\Users\Administrator\Documents"))
+    native.assert_profile()
+    monkeypatch.setattr(deploy.NativeWindowsProbe, "_personal_folder", staticmethod(lambda: r"C:\Users\Other\Documents"))
+    with pytest.raises(DeployError, match="approved Administrator"):
+        native.assert_profile()
+    monkeypatch.setattr(deploy.NativeWindowsProbe, "_personal_folder", staticmethod(lambda: r"D:\Redirected\Documents"))
+    with pytest.raises(DeployError, match="approved Administrator"):
+        native.assert_profile()
 
 
 def test_backup_and_auth_migration_do_not_return_secret():

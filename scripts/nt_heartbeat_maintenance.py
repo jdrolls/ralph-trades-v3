@@ -27,7 +27,7 @@ MAX_WINDOW_SECONDS = 900
 EXPECTED_VERSION = "v2026-09-30-issue1977-runtime-receipt"
 EXPECTED_ARTIFACT_SHA = "ba712ff06554c4ca5425871ebc6ef3a5a75f683b1a7bf482e711224fe07606ea"
 STAGED_SOURCE = r"C:\ralph-deploy\RalphTickHeartbeatExporter.cs"
-NATIVE_SOURCE = r"%USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs"
+NATIVE_SOURCE = r"C:\Users\Administrator\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _SID = re.compile(r"^S-\d-\d+(?:-\d+)+$")
 _ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -253,8 +253,8 @@ class AppendOnlyJournal:
                 try: yield
                 finally: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def append(self, event: Mapping[str, Any]) -> None:
-        with self._lock(): self._append_locked(event)
+    def _append_unlocked(self, event: Mapping[str, Any]) -> None:
+        self._append_locked(event)
 
     def _append_locked(self, event: Mapping[str, Any]) -> None:
         self._check_path()
@@ -281,27 +281,41 @@ class AppendOnlyJournal:
             finally:
                 os.close(directory)
 
+    def append(self, event: Mapping[str, Any]) -> None:
+        with self._lock():
+            self._append_unlocked(event)
+
     def claim(self, grant: MaintenanceGrant) -> None:
-        self._check_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._check_path()
-        claim = self.path.with_name(self.path.name + "." + grant.request_id + ".claim")
-        claim_id = str(uuid.uuid4())
-        request_hash = hashlib.sha256(canonical_request(grant)).hexdigest()
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(claim, flags | nofollow, 0o600)
-        except FileExistsError as exc:
-            raise PolicyError("request already claimed") from exc
-        with os.fdopen(fd, "w") as handle:
-            json.dump({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claim_id": claim_id, "canonical_request_hash": request_hash}, handle, separators=(",", ":"))
-            handle.flush(); os.fsync(handle.fileno())
-        try:
-            self.append({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claim_id": claim_id, "canonical_request_hash": request_hash})
-        except Exception:
-            # The exclusive claim remains durable. It must never be retried.
-            raise
+        with self._lock():
+            self._check_path()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._check_path()
+            # Sidecar and journal are two durable witnesses. Either one is
+            # sufficient to consume a request; deleting one cannot replay it.
+            if self.path.exists() and self.path.stat().st_size:
+                try:
+                    for line in self.path.read_text(encoding="utf-8").splitlines():
+                        event = self._validate_event(json.loads(line))
+                        if event.get("request_id") == grant.request_id:
+                            raise PolicyError("request already claimed")
+                except (OSError, UnicodeError, json.JSONDecodeError, PolicyError) as exc:
+                    if isinstance(exc, PolicyError) and str(exc) == "request already claimed": raise
+                    raise PolicyError("malformed or unsafe existing journal") from exc
+            claim = self.path.with_name(self.path.name + "." + grant.request_id + ".claim")
+            claim_id = str(uuid.uuid4())
+            request_hash = hashlib.sha256(canonical_request(grant)).hexdigest()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(claim, flags | nofollow, 0o600)
+            except FileExistsError as exc:
+                raise PolicyError("request already claimed") from exc
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claim_id": claim_id, "canonical_request_hash": request_hash}, handle, separators=(",", ":"))
+                handle.flush(); os.fsync(handle.fileno())
+            # Lock is held: avoid nested append locking and leave the sidecar
+            # behind if the journal write fails, making the request one-shot.
+            self._append_unlocked({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claim_id": claim_id, "canonical_request_hash": request_hash})
 
 
 class Session(Protocol):

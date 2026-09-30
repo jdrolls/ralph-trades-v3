@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -146,6 +147,19 @@ class NativeWindowsProbe:
         result: dict[str, Any] = {"exists": p.exists(), "ancestors": ancestors}
         if p.exists(): result["mtime"] = p.stat().st_mtime
         return result
+    @staticmethod
+    def _personal_folder() -> str:
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(32768)
+        # CSIDL_PERSONAL: the current user's Documents folder.
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0005, None, 0, buffer) != 0:
+            raise DeployError("current-user Documents profile unavailable")
+        return buffer.value
+    def assert_profile(self) -> None:
+        expected = ntpath.normcase(ntpath.normpath(r"C:\Users\Administrator\Documents"))
+        actual = ntpath.normcase(ntpath.normpath(self._personal_folder()))
+        if actual != expected:
+            raise DeployError("Windows profile is not the approved Administrator Documents profile")
     def read_bytes(self, path: str) -> bytes: return Path(path).read_bytes()
     def atomic_replace(self, source: str, target: str, *, expected_sha: str) -> None:
         data = self.read_bytes(source)
@@ -368,6 +382,9 @@ class Backend:
 
     def preflight(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
         s = Scope.from_mapping(scope); self._scope = s
+        profile = getattr(self.p, "assert_profile", None)
+        if profile is None: raise DeployError("Windows profile probe unavailable")
+        profile()
         self._guard(s)
         for path in (STAGED, ACTIVE, DLL, BACKUP, EXE): _safe_tree(self.p, path)
         staged, staged_sha = _source(self.p, STAGED)

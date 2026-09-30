@@ -292,10 +292,19 @@ def _recorded_session_factory(lease: LeaseStore, evidence_root: pathlib.Path):
 
 def _assert_lease_free(lease):
     # Read the validated state without status(), which can create or suspend
-    # a lease. The mandatory session rechecks atomically when acquiring it.
-    state = lease._read()
-    if state.get("state") != "FREE" or state.get("rdp_latched") is not False or lease.probe.human_input_fresh():
-        raise PolicyError("shared console lease is not free")
+    # a lease. A command invocation itself can count as fresh input; allow the
+    # platform's two-second freshness window to expire, without clearing a
+    # human/RDP latch. The mandatory session rechecks atomically on acquire.
+    deadline = time.monotonic() + 10.0
+    while True:
+        state = lease._read()
+        if state.get("state") != "FREE" or state.get("rdp_latched") is not False:
+            raise PolicyError("shared console lease is not free")
+        if not lease.probe.human_input_fresh():
+            return
+        if time.monotonic() >= deadline:
+            raise PolicyError("shared console did not reach a quiet input window")
+        time.sleep(0.1)
 
 
 def _runtime(config: Mapping[str, bool]):
@@ -347,7 +356,9 @@ def run(command: str) -> int:
         backend = build_backend(probe)
         backend.preflight(backend_scope(grant))
         ScreenshotCapture(interval=0.5, stimulus="rustdesk", startup_timeout=10)
-        print(json.dumps({"ready": True, "enabled": config["enabled"], "kill_switch_active": config["kill_switch_active"]}, sort_keys=True))
+        print(json.dumps({"preflight_verified": True,
+                          "execution_enabled": config["enabled"] is True and config["kill_switch_active"] is False,
+                          "kill_switch_active": config["kill_switch_active"]}, sort_keys=True))
         return 0
     if command != "execute":
         raise PolicyError("unsupported command")

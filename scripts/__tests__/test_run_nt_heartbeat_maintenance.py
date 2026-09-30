@@ -74,6 +74,20 @@ def test_execution_rereads_kill_config_at_every_fence(monkeypatch):
     assert observed == [False, True]
 
 
+def test_lease_free_check_never_clears_human_or_rdp_latch():
+    class Probe:
+        def human_input_fresh(self):
+            raise AssertionError("fresh-input probe must not run for a latched lease")
+
+    class Lease:
+        probe = Probe()
+        def _read(self):
+            return {"state": "HUMAN_OWNED", "rdp_latched": True}
+
+    with pytest.raises(entry.PolicyError, match="lease is not free"):
+        entry._assert_lease_free(Lease())
+
+
 def test_manifest_fixed_set_digest_and_release_binding(tmp_path, monkeypatch):
     import hashlib
     from types import SimpleNamespace

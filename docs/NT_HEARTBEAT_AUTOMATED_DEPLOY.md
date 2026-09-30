@@ -74,6 +74,14 @@ coverage mismatch, account-set change, stale response, or CrossTrade offline
 state fails closed. An empty collection is accepted only from a confirmed HTTP
 200 `success: true` response with complete count semantics where required.
 
+Preflight reports `preflight_verified: true`. Its `execution_enabled` field is
+false when the owner kill switch is armed; a successful preflight does not
+authorize execution or clear that switch. The command also waits for a bounded
+quiet input window before its lease-free check, while preserving any human or
+RDP latch.
+
+The signed source path is exactly `C:\Users\Administrator\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs`. The current user’s Windows Documents folder must resolve to that approved Administrator profile; another user or redirected Documents folder is refused.
+
 The backend verifies the staged and active source hashes, old source hash,
 fills hash, complete custom-source digest, and exact process identity before
 each effect. It backs up the old source, preserves the credential, replaces

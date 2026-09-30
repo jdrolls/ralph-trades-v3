@@ -191,11 +191,23 @@ def test_claim_works_when_platform_has_no_o_nofollow(tmp_path, monkeypatch):
 def test_journal_write_failure_leaves_claim_nonreplayable(tmp_path, monkeypatch):
     grant = m.validate_grant(request(), secret=SECRET, now=200)
     journal = Journal(tmp_path / "journal.jsonl")
-    monkeypatch.setattr(journal, "append", lambda event: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(journal, "_append_locked", lambda event: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError):
         journal.claim(grant)
     with pytest.raises(m.PolicyError):
         journal.claim(grant)
+
+
+def test_claim_cannot_be_replayed_after_either_witness_is_deleted(tmp_path):
+    grant = m.validate_grant(request(), secret=SECRET, now=200)
+    path = tmp_path / "journal.jsonl"
+    Journal(path).claim(grant)
+    sidecar = next(tmp_path.glob("*.claim"))
+    sidecar.unlink()
+    with pytest.raises(m.PolicyError): Journal(path).claim(grant)
+    sidecar.write_text("recreated")
+    path.unlink()
+    with pytest.raises(m.PolicyError): Journal(path).claim(grant)
 
 
 def test_expiry_during_risk_read_has_no_backend_effect(tmp_path):
