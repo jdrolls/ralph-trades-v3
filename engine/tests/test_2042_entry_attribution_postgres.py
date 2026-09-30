@@ -536,3 +536,23 @@ def test_pinned_effective_account_survives_strategy_account_reassignment(pg):
     assert evidence["status"] == "matched"
     assert evidence["price"] == pytest.approx(100.0)
     assert _entry_evidence(401, account="Broker-B")["status"] == "live_order_identity_mismatch"
+
+
+@pytest.mark.parametrize("missing_pin", [None, "", "   "])
+def test_missing_immutable_order_account_never_follows_current_seat(pg, missing_pin):
+    _seed_accounts(pg)
+    _order(pg, 701, T0, account="Broker-A")
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_orders SET effective_account=%s WHERE id=701", (missing_pin,))
+    pg.commit()
+    _fill(pg, "x-no-pin", "NT-NO-PIN", T0, 100.0)
+    _event(pg, "NT-NO-PIN", T0)
+
+    reconciler.reconcile_once()
+    assert _linked_rows(pg)[0][1:] == (None, None)
+    assert _entry_evidence(701)["status"] == "unmatched"
+    # Even a historical/polluted FK cannot restore a missing immutable pin.
+    with pg.cursor() as cur:
+        cur.execute("UPDATE nt_executions SET matched_order_id=701 WHERE execution_id='x-no-pin'")
+    pg.commit()
+    assert _entry_evidence(701)["status"] == "live_order_identity_mismatch"
