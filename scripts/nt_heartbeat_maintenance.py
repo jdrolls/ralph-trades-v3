@@ -175,30 +175,94 @@ def validate_grant(raw: Mapping[str, Any] | MaintenanceGrant, *, secret: bytes, 
 
 
 class AppendOnlyJournal:
-    def __init__(self, path: str | os.PathLike[str]):
+    _EVENTS = {"claim", "unknown", "success"}
+
+    def __init__(self, path: str | os.PathLike[str], *, protected_root: str | os.PathLike[str] | None = None):
         self.path = Path(path)
+        self.protected_root = Path(protected_root) if protected_root is not None else None
+
+    @staticmethod
+    def _reparse(path: Path) -> bool:
+        try:
+            attrs = getattr(os.stat(path, follow_symlinks=False), "st_file_attributes", 0)
+            return bool(attrs & getattr(__import__("stat"), "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+        except OSError:
+            return False
+
+    def _check_path(self) -> None:
+        if self.protected_root is not None:
+            try:
+                self.path.resolve().relative_to(self.protected_root.resolve())
+            except ValueError as exc:
+                raise PolicyError("journal escapes protected root") from exc
+        # Check every existing ancestor. This is also the Windows reparse-point
+        # seam; the host adapter supplies the ACL/protected-root policy.
+        chain = list(self.path.parents) + [self.path]
+        for item in chain:
+            try:
+                if item.is_symlink() or self._reparse(item):
+                    raise PolicyError("unsafe journal symlink or reparse ancestor")
+            except OSError as exc:
+                raise PolicyError("journal path inspection failed") from exc
+
+    def _validate_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        if type(event) is not dict or event.get("event") not in self._EVENTS:
+            raise PolicyError("invalid journal event")
+        allowed = {"event", "request_id", "operation", "result", "reason", "source_sha", "version", "nt_pid", "session_id", "process_start_ticks", "claim_id", "canonical_request_hash", "receipt"}
+        if set(event) - allowed:
+            raise PolicyError("unapproved journal metadata")
+        out = {k: event[k] for k in event if k != "receipt"}
+        if "receipt" in event:
+            receipt = event["receipt"]
+            if type(receipt) is not dict:
+                raise PolicyError("receipt must be structured metadata")
+            safe = {k: receipt[k] for k in ("result", "source_sha", "version", "nt_pid", "session_id", "process_start_ticks") if k in receipt}
+            out["receipt"] = safe
+        return out
 
     def append(self, event: Mapping[str, Any]) -> None:
-        line = json.dumps(dict(event), sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+        self._check_path()
+        if self.path.exists() and self.path.stat().st_size:
+            try:
+                for line in self.path.read_text(encoding="utf-8").splitlines():
+                    parsed = json.loads(line)
+                    self._validate_event(parsed)
+            except (OSError, UnicodeError, json.JSONDecodeError, PolicyError) as exc:
+                raise PolicyError("malformed or unsafe existing journal") from exc
+        line = json.dumps(self._validate_event(event), sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("ab") as handle:
             handle.write(line.encode())
             handle.flush()
             os.fsync(handle.fileno())
+        if os.name != "nt":
+            directory = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
     def claim(self, grant: MaintenanceGrant) -> None:
+        self._check_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.is_symlink() or self.path.parent.is_symlink():
-            raise PolicyError("unsafe journal path")
+        self._check_path()
         claim = self.path.with_name(self.path.name + "." + grant.request_id + ".claim")
+        claim_id = str(uuid.uuid4())
+        request_hash = hashlib.sha256(canonical_request(grant)).hexdigest()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(claim, flags | nofollow, 0o600)
         except FileExistsError as exc:
             raise PolicyError("request already claimed") from exc
         with os.fdopen(fd, "w") as handle:
-            json.dump({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claimed_at": time.time()}, handle, separators=(",", ":"))
+            json.dump({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claim_id": claim_id, "canonical_request_hash": request_hash}, handle, separators=(",", ":"))
             handle.flush(); os.fsync(handle.fileno())
-        self.append({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claimed_at": time.time()})
+        try:
+            self.append({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claim_id": claim_id, "canonical_request_hash": request_hash})
+        except Exception:
+            # The exclusive claim remains durable. It must never be retried.
+            raise
 
 
 class Session(Protocol):

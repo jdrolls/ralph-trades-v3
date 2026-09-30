@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -100,3 +101,52 @@ def test_end_to_end_claims_before_mutation_and_is_one_shot(tmp_path):
     with pytest.raises(m.PolicyError):
         m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
             risk_gate=Risk(), recorded_session_factory=lambda g: Session(g), clock=lambda: 200, kill_switch=lambda: False)
+
+
+def test_claim_is_atomic_under_concurrency_and_has_stable_metadata(tmp_path):
+    grant = m.validate_grant(request(), secret=SECRET, now=200)
+    journal = Journal(tmp_path / "journal.jsonl")
+    def claim():
+        try:
+            journal.claim(grant)
+            return True
+        except m.PolicyError:
+            return False
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: claim(), range(8)))
+    assert sum(results) == 1
+    claim_files = list(tmp_path.glob("*.claim"))
+    assert len(claim_files) == 1
+    claim = json.loads(claim_files[0].read_text())
+    assert claim["request_id"] == grant.request_id
+    assert len(claim["claim_id"]) == 36
+    assert len(claim["canonical_request_hash"]) == 64
+
+
+def test_refuses_malformed_existing_journal_and_symlink_ancestor(tmp_path):
+    malformed = tmp_path / "bad.jsonl"
+    malformed.write_text("not-json\n")
+    with pytest.raises(m.PolicyError):
+        Journal(malformed).append({"event": "claim", "request_id": "x"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(m.PolicyError):
+        Journal(link / "journal.jsonl").claim(m.validate_grant(request(), secret=SECRET, now=200))
+
+
+def test_claim_works_when_platform_has_no_o_nofollow(tmp_path, monkeypatch):
+    monkeypatch.delattr(m.os, "O_NOFOLLOW", raising=False)
+    grant = m.validate_grant(request(), secret=SECRET, now=200)
+    Journal(tmp_path / "journal.jsonl").claim(grant)
+
+
+def test_journal_write_failure_leaves_claim_nonreplayable(tmp_path, monkeypatch):
+    grant = m.validate_grant(request(), secret=SECRET, now=200)
+    journal = Journal(tmp_path / "journal.jsonl")
+    monkeypatch.setattr(journal, "append", lambda event: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        journal.claim(grant)
+    with pytest.raises(m.PolicyError):
+        journal.claim(grant)
