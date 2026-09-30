@@ -533,6 +533,142 @@ async def test_overlap_preclose_error_resumes_same_exact_owner_watcher(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["snapshot_timeout", "source_read_error"])
+async def test_overlap_preflight_transient_read_retries_same_owner_then_closes_once(monkeypatch, failure):
+    """A transient preflight read failure resumes only the exact owned entry."""
+    ex = _make_real_overlap_flatten_executor()
+    ex._sl_overlap_flatten_after_fill = StrategyExecutor._sl_overlap_flatten_after_fill.__get__(
+        ex, type(ex),
+    )
+    ex._sl_overlap_strict_close_preflight = StrategyExecutor._sl_overlap_strict_close_preflight.__get__(
+        ex, type(ex),
+    )
+    ex._flatten_with_verify = AsyncMock(return_value=True)
+    strat = _make_strategy()
+    strat.current_position = -1
+    entry_time = datetime(2026, 9, 30, 14, 50, 29)
+    strat.orphan_quarantined_at = entry_time
+    strat.orphan_recovery_suppressed = False
+    proof = {
+        "matched": True, "native_instrument": "SI DEC26",
+        "effective_account": strat.broker_account_name,
+        "position_quantity": -1, "native_quantity": 1,
+        "position_price": 65.22, "native_price": 65.22,
+        "opened_at": entry_time, "native_time": entry_time,
+    }
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0", "placed_at": entry_time,
+    }
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._flatten_cross_close_risk = MagicMock(return_value=False)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    if failure == "source_read_error":
+        ex._pending_entry_open_position_match = MagicMock(side_effect=[
+            proof, {"status": "read_error"}, {"status": "read_error"}, proof, proof, proof,
+        ])
+    else:
+        ex._pending_entry_open_position_match = MagicMock(return_value=proof)
+    ex._book_verified_flatten = MagicMock(return_value=True)
+    positions = [SimpleNamespace(
+        account_name=strat.broker_account_name, instrument="SI DEC26",
+        net_pos=-1, avg_price=65.22,
+    )]
+    ex.ct_trader.get_positions = (
+        AsyncMock(return_value=positions)
+        if failure == "source_read_error"
+        else AsyncMock(side_effect=[TimeoutError("transient"), positions])
+    )
+    ex.ct_trader.get_orders = AsyncMock(return_value=[])
+    scheduled = []
+
+    class _Task:
+        def add_done_callback(self, _callback):
+            return None
+
+    def capture_task(coro):
+        scheduled.append(coro)
+        return _Task()
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(executor_mod.asyncio, "create_task", capture_task)
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", no_sleep)
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", entry_time, pending_order=pending,
+    )
+
+    assert len(scheduled) == 1
+    assert pending in ex._pending_orders
+    assert strat.orphan_recovery_suppressed is False
+    ex.ct_trader.flatten_position_with_status.assert_not_awaited()
+    assert pending.get("_sl_overlap_watcher_retry_count") == 1
+
+    await scheduled.pop()  # Retry is tied to the same source receipt and ownership.
+    ex._flatten_with_verify.assert_awaited_once_with(
+        strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
+    )
+    ex._book_verified_flatten.assert_called_once_with(strat, "SI.v.0", 0.0)
+    assert ex.ct_trader.get_positions.await_count == (1 if failure == "source_read_error" else 2)
+
+
+@pytest.mark.asyncio
+async def test_overlap_preflight_permanent_extra_order_pages_without_retry_or_send(monkeypatch):
+    """A valid source with an account-level working order remains page-only."""
+    ex = _make_real_overlap_flatten_executor()
+    ex._flatten_with_verify = AsyncMock(return_value=True)
+    ex._sl_overlap_strict_close_preflight = StrategyExecutor._sl_overlap_strict_close_preflight.__get__(
+        ex, type(ex),
+    )
+    strat = _make_strategy()
+    strat.current_position = -1
+    entry_time = datetime(2026, 9, 30, 14, 50, 29)
+    proof = {
+        "matched": True, "native_instrument": "SI DEC26",
+        "effective_account": strat.broker_account_name,
+        "position_quantity": -1, "native_quantity": 1,
+        "position_price": 65.22, "native_price": 65.22,
+        "opened_at": entry_time, "native_time": entry_time,
+    }
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0", "placed_at": entry_time,
+    }
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._pending_entry_open_position_match = MagicMock(return_value=proof)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    ex._flatten_cross_close_risk = MagicMock(return_value=False)
+    ex.ct_trader.get_positions = AsyncMock(return_value=[SimpleNamespace(
+        account_name=strat.broker_account_name, instrument="SI DEC26",
+        net_pos=-1, avg_price=65.22,
+    )])
+    ex.ct_trader.get_orders = AsyncMock(return_value=[SimpleNamespace(
+        account_name=strat.broker_account_name, instrument="NQ DEC26", status="Working",
+    )])
+    scheduled = []
+
+    def capture_task(coro):
+        scheduled.append(coro)
+        coro.close()
+        return SimpleNamespace(add_done_callback=lambda _callback: None)
+
+    monkeypatch.setattr(executor_mod.asyncio, "create_task", capture_task)
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", entry_time, pending_order=pending,
+    )
+
+    assert pending in ex._pending_orders
+    assert scheduled == []
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+
+
+@pytest.mark.asyncio
 async def test_overlap_flatten_timeout_ct_rest_error_pages_without_close_attempt(caplog, monkeypatch):
     """#1854 review HARDEN-1: a FAILED CT REST query must never be read as
     'never filled' — that silently abandons a possibly-open unbracketed seat."""

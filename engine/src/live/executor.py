@@ -522,6 +522,16 @@ _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
 # past the session deadline while still avoiding an unbounded broker burst.
 _SESSION_FLATTEN_CONCURRENCY = 10
 _SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS = 5.0
+
+
+class _SLOverlapPreflightUnavailable(RuntimeError):
+    """A transient evidence read failure before an SL-overlap close claim.
+
+    The caller may resume the same exact pending owner a bounded number of
+    times because no close claim or broker request has happened yet.
+    """
+
+
 # This task is deliberately independent of the main loop: a broker/DB await in
 # fills, reload, or reconciliation must not consume the final close minute.
 _SESSION_FLATTEN_MONITOR_INTERVAL_SECONDS = 0.25
@@ -7846,8 +7856,15 @@ class StrategyExecutor:
                     exact_owned = await exact_entry_owns_open_row()
                 except Exception:  # noqa: BLE001 — keep the watcher fail-closed
                     exact_owned = False
+                # The exact owner was verified earlier in this invocation,
+                # before the typed preflight read failed. This allows one
+                # bounded fresh check to be scheduled; the resumed coroutine
+                # still proves ownership again before any claim or send.
+                retry_after_preflight_read_error = bool(
+                    isinstance(e, _SLOverlapPreflightUnavailable) and booked
+                )
                 can_resume = bool(
-                    exact_owned
+                    (exact_owned or retry_after_preflight_read_error)
                     and not getattr(strategy, "orphan_recovery_suppressed", False)
                     and not getattr(strategy, "_session_close_recovery_suppressed", False)
                     and getattr(strategy, "_close_intent_claimed_at", None) is None
@@ -19101,6 +19118,10 @@ class StrategyExecutor:
             proof = await asyncio.to_thread(
                 self._pending_entry_open_position_match, pending,
             )
+            if proof.get("status") == "read_error":
+                raise _SLOverlapPreflightUnavailable(
+                    "exact source ownership read unavailable before close claim"
+                )
             if not proof.get("matched"):
                 return False, f"exact source ownership unresolved ({proof.get('status', 'unknown')})"
             from src.live.stale_tick_detector import canonical_nt_contract
@@ -19174,7 +19195,14 @@ class StrategyExecutor:
                 "sl_overlap_strict_close_preflight_error: strategy_id=%d error_type=%s",
                 strategy.id, type(exc).__name__,
             )
-            return False, f"strict close preflight unavailable ({type(exc).__name__})"
+            # The source match and the account-wide CT reads are fresh external
+            # evidence. An exception/degraded response is not a permanent
+            # ownership refusal: surface it to the caller's same-owner,
+            # pre-claim bounded retry path. A returned mismatch remains a
+            # page-only refusal and cannot authorize a close.
+            raise _SLOverlapPreflightUnavailable(
+                f"strict close preflight unavailable ({type(exc).__name__})"
+            ) from exc
 
     async def _sl_overlap_no_fill_terminal_proven(self, pending: dict) -> bool:
         """Require native source terminal proof and fresh strict CT flat snapshots."""
@@ -19185,20 +19213,32 @@ class StrategyExecutor:
         if strategy is None:
             return False
         account = str(strategy.broker_account_name or "").strip()
-        instrument = str(pending.get("instrument") or strategy.instrument_id)
         try:
+            if not account:
+                return False
             positions = await self.ct_trader.get_positions(account, raise_on_degraded=True)
             orders = await self.ct_trader.get_orders(account, raise_on_degraded=True)
             if not isinstance(positions, list) or not isinstance(orders, list):
                 return False
-            if any(
-                instrument_matches(str(getattr(pos, "instrument", "") or ""), instrument)
-                and int(getattr(pos, "net_pos", 0) or 0) != 0
-                for pos in positions
-            ):
+            # A no-fill terminal release requires a complete account-flat
+            # snapshot. Missing/malformed position fields cannot normalize to
+            # zero, and even an unrelated active account order keeps the
+            # overlap resource armed.
+            if orders:
                 return False
-            if working_orders_with_remaining_qty(orders, instrument):
-                return False
+            from src.live.stale_tick_detector import canonical_nt_contract
+            for pos in positions:
+                reported_account = str(getattr(pos, "account_name", "") or "").strip()
+                contract = canonical_nt_contract(str(getattr(pos, "instrument", "") or ""))
+                if not reported_account or reported_account.casefold() != account.casefold() or not contract:
+                    return False
+                raw_qty = getattr(pos, "net_pos", None)
+                try:
+                    qty = float(raw_qty)
+                except (TypeError, ValueError, OverflowError):
+                    return False
+                if not math.isfinite(qty) or not qty.is_integer() or int(qty) != 0:
+                    return False
             return True
         except Exception as exc:  # noqa: BLE001 — degraded snapshots retain the watcher
             log.warning(
@@ -19407,14 +19447,12 @@ class StrategyExecutor:
                 recovered_entry = bool(pending.get("_nt_entry_recovered"))
                 if (
                     post_session_ct_pos
-                    and not recovered_entry
                     and int(getattr(strategy, "current_position", 0) or 0) != 0
                 ):
-                    # A nonzero seat position by itself does not prove this
-                    # pending order owns the account's current CT exposure. Tie
-                    # the pending live_order/native cluster to the one durable
-                    # open row by its exact account, root, signed size, basis,
-                    # and native entry timestamp before authorizing a close.
+                    # Revalidate ownership on EVERY post-session close tick.
+                    # `_nt_entry_recovered` records that exact entry-only
+                    # recovery once succeeded; it is not a durable permission
+                    # to close after the ledger/native row changes.
                     ownership = self._pending_entry_open_position_match(pending)
                     if not ownership.get("matched"):
                         log.critical(
