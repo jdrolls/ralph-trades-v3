@@ -19233,6 +19233,8 @@ class StrategyExecutor:
                 if not reported_account or reported_account.casefold() != account.casefold() or not contract:
                     return False
                 raw_qty = getattr(pos, "net_pos", None)
+                if isinstance(raw_qty, bool):
+                    return False
                 try:
                     qty = float(raw_qty)
                 except (TypeError, ValueError, OverflowError):

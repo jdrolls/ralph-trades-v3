@@ -2001,8 +2001,8 @@ def test_sl_terminal_rejects_native_partial_fill_state_aliases(pg, monkeypatch, 
 
 @pytest.mark.parametrize(
     "position_quantity",
-    [None, "", "not-a-number", float("nan"), float("inf"), 0.5],
-    ids=["missing", "blank", "text", "nan", "infinity", "fractional"],
+    [None, "", "not-a-number", float("nan"), float("inf"), 0.5, False],
+    ids=["missing", "blank", "text", "nan", "infinity", "fractional", "boolean"],
 )
 def test_sl_no_fill_terminal_rejects_malformed_account_position_quantities(
     pg, monkeypatch, position_quantity,
