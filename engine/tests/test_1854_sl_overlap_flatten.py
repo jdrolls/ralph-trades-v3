@@ -950,7 +950,33 @@ async def test_overlap_flatten_refuses_shared_account_root_before_close():
     ex._notify_flatten_cross_close_blocked.assert_awaited_once_with(
         strat, "SI.v.0", "sl_overlap",
     )
+    assert any(candidate is pending for candidate in ex._pending_orders)
     assert strat.id not in ex._sl_overlap_flatten_pending
+
+
+@pytest.mark.asyncio
+async def test_overlap_shared_root_refusal_retains_exact_pending_owner():
+    """A shared-root refusal must keep the exact receipt visible for later review."""
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    strat.current_position = -1
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0",
+    }
+    ex._pending_orders = []  # the fast booker may already have removed it
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    ex._flatten_cross_close_risk = MagicMock(return_value=True)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    assert len(ex._pending_orders) == 1
+    assert ex._pending_orders[0] is pending
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

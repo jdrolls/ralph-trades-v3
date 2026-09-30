@@ -13,6 +13,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+from threading import Barrier
 import uuid
 from types import SimpleNamespace
 
@@ -885,6 +886,7 @@ def test_saved_bracket_id_identity_conflict_stays_unlinked(pg, corruption):
         "wrong_basis", "wrong_account", "flat_position", "wrong_quantity",
         "degraded_position_read", "boolean_true_primary", "extra_false_position",
         "boolean_true_basis", "booker_removes_receipt_during_terminal_wait",
+        "flat_then_exact", "resumed_read_error",
     ],
 )
 def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, monkeypatch, preflight_case):
@@ -953,7 +955,14 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
         async def get_positions(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
             self.position_reads += 1
+            if preflight_case == "flat_then_exact" and self.position_reads <= 24:
+                return []
+            if preflight_case == "flat_position":
+                return [SimpleNamespace(
+                    account_name="Broker-A", instrument="SI DEC26", net_pos=0, avg_price=entry_price,
+                )]
             if (self.position_reads != 1
+                    and not (preflight_case == "flat_then_exact" and self.position_reads <= 25)
                     and not (preflight_case == "booker_removes_receipt_during_terminal_wait"
                              and self.position_reads <= 3)):
                 return []
@@ -1032,6 +1041,33 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     pending_order["strategy"] = strategy
     owner_check = executor._pending_entry_open_position_match(pending_order)
     assert owner_check.get("matched"), owner_check
+    scheduled_watcher_tasks = []
+    if preflight_case == "resumed_read_error":
+        original_ownership = executor._pending_entry_open_position_match
+        ownership_reads = 0
+
+        def ownership_with_two_transient_reads(pending, *, allow_flat_runtime=False):
+            nonlocal ownership_reads
+            ownership_reads += 1
+            # Initial watcher ownership is read 1; strict preflight is read 2;
+            # after its read error the caller rechecks (read 3); first resumed
+            # ownership is read 4. Both read 2 and read 4 are transient PG
+            # connection failures; the next resumed check must use real SQL.
+            if ownership_reads in {2, 4}:
+                return {"status": "read_error"}
+            return original_ownership(pending, allow_flat_runtime=allow_flat_runtime)
+
+        executor._pending_entry_open_position_match = ownership_with_two_transient_reads
+
+        class _CapturedTask:
+            def add_done_callback(self, _callback):
+                return None
+
+        def capture_watcher(coro):
+            scheduled_watcher_tasks.append(coro)
+            return _CapturedTask()
+
+        monkeypatch.setattr(executor_mod.asyncio, "create_task", capture_watcher)
     unrelated_pending = {
         "strategy": None, "instrument": "NQ.v.0", "order_db_id": 999,
         "quantity": 1, "action": "Buy", "placed_at": entry_time.replace(tzinfo=None),
@@ -1066,16 +1102,44 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     assert asyncio.run(executor._session_close_has_native_exit_evidence(
         strategy, "SI", datetime.now(UTC),
     )) == 64.25
-    asyncio.run(executor._sl_overlap_flatten_after_fill(
-        strategy, "SI.v.0", entry_action, datetime.now(UTC), pending_order=pending_order,
-    ))
+    lag_sleep_delays = []
+    virtual_lag_clock = {"loop": None, "now": None, "real_time": None}
 
-    if preflight_case not in {"valid", "booker_removes_receipt_during_terminal_wait"}:
+    async def virtual_sleep(seconds):
+        # Exercise the full 120-second safety budget without making this
+        # ephemeral-PostgreSQL regression sleep in wall-clock time.
+        lag_sleep_delays.append(seconds)
+        if virtual_lag_clock["loop"] is not None:
+            virtual_lag_clock["now"] += seconds
+
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", virtual_sleep)
+
+    async def run_overlap_and_resumes():
+        loop = asyncio.get_running_loop()
+        virtual_lag_clock["loop"] = loop
+        virtual_lag_clock["now"] = loop.time()
+        virtual_lag_clock["real_time"] = loop.time
+        loop.time = lambda: virtual_lag_clock["now"]
+        try:
+            await executor._sl_overlap_flatten_after_fill(
+                strategy, "SI.v.0", entry_action, datetime.now(UTC), pending_order=pending_order,
+            )
+            while scheduled_watcher_tasks:
+                await scheduled_watcher_tasks.pop(0)
+        finally:
+            loop.time = virtual_lag_clock["real_time"]
+    asyncio.run(run_overlap_and_resumes())
+
+    if preflight_case not in {
+        "valid", "booker_removes_receipt_during_terminal_wait", "flat_then_exact",
+        "resumed_read_error",
+    }:
         assert strategy.current_position == (1 if long_entry else -1)
         assert strategy.orphan_recovery_suppressed is False
         assert strategy._close_intent_claimed_at is None
         assert executor._flatten_pending == set()
-        assert executor.ct_trader.position_reads == 1
+        expected_position_reads = 25 if preflight_case in {"flat_position", "flat_then_exact"} else 1
+        assert executor.ct_trader.position_reads == expected_position_reads
         assert executor.ct_trader.flatten_calls == 0
         with pg.cursor() as cur:
             cur.execute("SELECT orphan_quarantined_at, orphan_recovery_suppressed FROM live_strategies WHERE id=10")
@@ -1110,6 +1174,104 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     assert row[3] is not None
     assert float(row[4]) == 64.25
     assert float(row[5]) == 4.85
+    if preflight_case == "flat_then_exact":
+        assert executor.ct_trader.position_reads >= 25
+        assert sum(delay for delay in lag_sleep_delays if delay == 5) == 120
+    if preflight_case == "resumed_read_error":
+        assert ownership_reads >= 7
+    if preflight_case == "flat_position":
+        assert sum(delay for delay in lag_sleep_delays if delay == 5) == 120
+        assert executor.ct_trader.flatten_calls == 0
+
+
+def test_two_real_fast_poll_bookers_share_one_event_loop_and_one_receipt(pg, monkeypatch):
+    """The supported one-executor event loop serializes the no-await booking block."""
+    import asyncio
+
+    _seed_accounts(pg)
+    _order(pg, 890, T0, qty=1, root="SI", action="Sell")
+    _fill(pg, "x-race-entry", "NT-RACE-ENTRY", T0, 101.0,
+          order_link=890, side="Short")
+    _event(pg, "NT-RACE-ENTRY", T0, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_orders
+              ADD COLUMN avg_fill_price numeric,
+              ADD COLUMN filled_quantity integer,
+              ADD COLUMN filled_at timestamp without time zone;
+            ALTER TABLE live_positions
+              ADD COLUMN avg_entry_price numeric,
+              ADD COLUMN entry_v0_mark numeric;
+            ALTER TABLE live_positions ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY;
+            ALTER TABLE live_strategies ADD COLUMN is_enabled boolean NOT NULL DEFAULT TRUE;
+            UPDATE live_orders SET status='Sent' WHERE id=890;
+        """)
+    pg.commit()
+
+    import src.config as config
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(ralph_event_driven_fills=True))
+    real_sleep = asyncio.sleep
+
+    async def yield_sleep(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", yield_sleep)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor.ct_trader = SimpleNamespace()
+    executor._pending_orders = []
+    executor._consecutive_failures = {}
+    executor.strategies = []
+    executor._record_fill_detection_metrics = lambda **_kwargs: None
+    executor._measure_bracket_atomicity = lambda *_args: _noop()
+    executor._resolve_entry_fill_price = lambda *_args, **_kwargs: (101.0, "broker_nt")
+    executor._lookup_broker_fill_time = lambda *_args, **_kwargs: T0.isoformat()
+    barrier = Barrier(2)
+
+    def simultaneous_native_lookup(*_args, **_kwargs):
+        barrier.wait(timeout=5)
+        return 101.0
+
+    executor._lookup_broker_fill_price_since = simultaneous_native_lookup
+
+    @contextmanager
+    def committed_db(*_args, **_kwargs):
+        with executor_mod.get_db_bounded() as conn:
+            yield conn
+
+    monkeypatch.setattr(executor_mod, "get_db", committed_db)
+    strategy = SimpleNamespace(
+        id=10, broker_account_name="Broker-A", instrument_id="SI.v.0",
+        live_instrument_id="SI.v.0", contract_symbol="SI.v.0",
+        current_position=0, follower_accounts=[], parameters={},
+    )
+    executor.strategies = [strategy]
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 890,
+        "quantity": 1, "action": "Sell", "placed_at": T0.replace(tzinfo=None),
+        "order_format": "bracket",
+    }
+    executor._pending_orders.append(pending)
+
+    async def run_two_bookers():
+        await asyncio.gather(
+            executor._fast_poll_after_send(pending),
+            executor._fast_poll_after_send(pending),
+        )
+
+    asyncio.run(run_two_bookers())
+    with pg.cursor() as cur:
+        cur.execute("SELECT count(*) FROM live_fills WHERE live_order_id=890")
+        fill_count = cur.fetchone()[0]
+        cur.execute("SELECT count(*) FROM live_positions WHERE live_strategy_id=10 AND closed_at IS NULL")
+        position_count = cur.fetchone()[0]
+        cur.execute("SELECT current_position FROM live_strategies WHERE id=10")
+        current_position = cur.fetchone()[0]
+    assert (fill_count, position_count, current_position) == (1, 1, -1)
+
+
+async def _noop():
+    return None
 
 
 def test_flat_runtime_ownership_permission_is_call_scoped_under_concurrent_pg_reads(pg, monkeypatch):

@@ -522,6 +522,8 @@ _SESSION_FLATTEN_RECONCILE_GUARD_MINUTES = 1
 # past the session deadline while still avoiding an unbounded broker burst.
 _SESSION_FLATTEN_CONCURRENCY = 10
 _SESSION_FLATTEN_POSITION_PREFLIGHT_TIMEOUT_SECONDS = 5.0
+_SL_OVERLAP_POSITION_LAG_WAIT_S = 120.0
+_SL_OVERLAP_POSITION_LAG_POLL_S = 5.0
 
 
 class _SLOverlapPreflightUnavailable(RuntimeError):
@@ -529,6 +531,16 @@ class _SLOverlapPreflightUnavailable(RuntimeError):
 
     The caller may resume the same exact pending owner a bounded number of
     times because no close claim or broker request has happened yet.
+    """
+
+
+class _SLOverlapPositionLag(RuntimeError):
+    """A valid CT account snapshot is still flat after exact entry booking.
+
+    CrossTrade position state can lag native/source booking for up to two
+    minutes. This is a distinct pre-claim state: wait boundedly for the exact
+    source-owned position to appear, but never let a flat snapshot authorize
+    an account+instrument close.
     """
 
 
@@ -7394,14 +7406,14 @@ class StrategyExecutor:
         fill_seen = False
         booked = False
 
-        async def exact_entry_owns_open_row() -> bool:
+        async def exact_entry_ownership_proof() -> dict:
             # Runtime quantity alone can belong to an older trip. The exact
             # pending source/native cluster must still match the one durable
             # open row immediately before this account-wide close is allowed.
             if pending_order is None:
-                return False
+                return {"status": "missing_pending_source"}
             try:
-                proof = await asyncio.to_thread(
+                return await asyncio.to_thread(
                     self._pending_entry_open_position_match, pending_order,
                 )
             except Exception as exc:  # noqa: BLE001 — uncertainty never authorizes close
@@ -7409,7 +7421,10 @@ class StrategyExecutor:
                     "sl_overlap_entry_ownership_check_error: strategy_id=%d error_type=%s",
                     strategy.id, type(exc).__name__,
                 )
-                return False
+                return {"status": "read_error"}
+
+        async def exact_entry_owns_open_row() -> bool:
+            proof = await exact_entry_ownership_proof()
             return bool(proof.get("matched"))
 
         async def wait_for_exact_booking() -> bool:
@@ -7630,6 +7645,10 @@ class StrategyExecutor:
                     "sl_overlap_flatten_cross_close_blocked: strategy_id=%d account=%s instrument=%s; no close sent",
                     strategy.id, account, instrument,
                 )
+                if pending_order is not None and all(
+                    candidate is not pending_order for candidate in self._pending_orders
+                ):
+                    self._pending_orders.append(pending_order)
                 try:
                     await self._notify_flatten_cross_close_blocked(
                         strategy, instrument, "sl_overlap",
@@ -7645,10 +7664,91 @@ class StrategyExecutor:
             # strategy or source order. Prove that this exact native entry is
             # the account's sole exposure and that no account-level working
             # orders remain, immediately before taking the durable close claim.
-            close_safe, close_reason = await self._sl_overlap_strict_close_preflight(
-                strategy, instrument, pending_order or {},
+            position_lag_loop = asyncio.get_running_loop()
+            position_lag_deadline = (
+                position_lag_loop.time() + _SL_OVERLAP_POSITION_LAG_WAIT_S
             )
+            position_lag_waited_s = 0.0
+            while True:
+                if (
+                    getattr(strategy, "orphan_recovery_suppressed", False)
+                    or getattr(strategy, "_session_close_recovery_suppressed", False)
+                    or getattr(strategy, "_close_intent_claimed_at", None) is not None
+                    or strategy.id in self._flatten_pending
+                ):
+                    close_safe, close_reason = False, "another durable close claim owns this position"
+                    break
+                try:
+                    close_safe, close_reason = await self._sl_overlap_strict_close_preflight(
+                        strategy, instrument, pending_order or {},
+                    )
+                    break
+                except _SLOverlapPositionLag:
+                    # A valid all-flat or empty CT snapshot can lag the exact
+                    # native/source booking. It never authorizes closeposition;
+                    # keep checking the same entry owner for the documented
+                    # 30-120s CT cache window before abandoning this watcher.
+                    remaining_s = position_lag_deadline - position_lag_loop.time()
+                    if remaining_s <= 0:
+                        position_lag_waited_s = _SL_OVERLAP_POSITION_LAG_WAIT_S
+                        close_safe = False
+                        close_reason = "CrossTrade positions stayed flat through the bounded native-entry lag window"
+                        break
+                    owner = await exact_entry_ownership_proof()
+                    if owner.get("status") == "read_error":
+                        # The regular typed read-error path owns its smaller
+                        # bounded retry budget; do not treat uncertainty as a
+                        # permanent ownership mismatch or authorize a send.
+                        raise _SLOverlapPreflightUnavailable(
+                            "exact source ownership read unavailable while CT position state lags"
+                        )
+                    if not owner.get("matched"):
+                        close_safe = False
+                        close_reason = "exact source ownership changed while waiting for CT position state"
+                        break
+                    remaining_s = position_lag_deadline - position_lag_loop.time()
+                    if remaining_s <= 0:
+                        position_lag_waited_s = _SL_OVERLAP_POSITION_LAG_WAIT_S
+                        close_safe = False
+                        close_reason = "CrossTrade positions stayed flat through the bounded native-entry lag window"
+                        break
+                    delay = min(_SL_OVERLAP_POSITION_LAG_POLL_S, remaining_s)
+                    await asyncio.sleep(delay)
+                    position_lag_waited_s = min(
+                        _SL_OVERLAP_POSITION_LAG_WAIT_S,
+                        _SL_OVERLAP_POSITION_LAG_WAIT_S - max(
+                            0.0, position_lag_deadline - position_lag_loop.time(),
+                        ),
+                    )
+            if not close_safe and position_lag_waited_s:
+                log.critical(
+                    "sl_overlap_flatten_position_lag_exhausted: strategy_id=%d instrument=%s waited_s=%.1f; no claim or close sent",
+                    strategy.id, instrument, position_lag_waited_s,
+                )
+                if pending_order is not None and all(
+                    candidate is not pending_order for candidate in self._pending_orders
+                ):
+                    self._pending_orders.append(pending_order)
+                try:
+                    await self._notify_naked_bracket(
+                        strategy, instrument,
+                        f"SL-overlap exact entry remains booked but strict CT account position proof is unavailable: {close_reason}",
+                        True,
+                        "NOT SENT — the position snapshot remained flat or source ownership changed; verify manually",
+                        force_safety_page=True,
+                    )
+                except Exception as page_error:  # noqa: BLE001 — retain source and suppression state
+                    log.error(
+                        "sl_overlap_flatten_position_lag_page_failed: strategy_id=%d error_type=%s",
+                        strategy.id, type(page_error).__name__,
+                    )
+                return
             if not close_safe:
+                prior_claim = (
+                    getattr(strategy, "orphan_recovery_suppressed", False)
+                    or getattr(strategy, "_session_close_recovery_suppressed", False)
+                    or getattr(strategy, "_close_intent_claimed_at", None) is not None
+                )
                 log.critical(
                     "sl_overlap_strict_close_preflight_blocked: strategy_id=%d instrument=%s reason=%s; no claim or close sent",
                     strategy.id, instrument, close_reason,
@@ -7658,9 +7758,17 @@ class StrategyExecutor:
                 try:
                     await self._notify_naked_bracket(
                         strategy, instrument,
-                        f"SL-overlap close refused because strict source/account proof failed: {close_reason}",
+                        (
+                            "SL-overlap position has a prior suppressed close claim; no closeposition was resent"
+                            if prior_claim else
+                            f"SL-overlap close refused because strict source/account proof failed: {close_reason}"
+                        ),
                         True,
-                        "NOT SENT — verify the exact position and account orders manually",
+                        (
+                            "NOT SENT — verify the prior close outcome and current broker exposure"
+                            if prior_claim else
+                            "NOT SENT — verify the exact position and account orders manually"
+                        ),
                         force_safety_page=True,
                     )
                 except Exception as page_error:  # noqa: BLE001 — retain unresolved source
@@ -7918,7 +8026,37 @@ class StrategyExecutor:
                             or getattr(strategy, "_close_intent_claimed_at", None) is not None
                         ):
                             return
-                        if not await exact_entry_owns_open_row():
+                        ownership = await exact_entry_ownership_proof()
+                        if ownership.get("status") == "read_error":
+                            retry_count = int(
+                                pending_order.get("_sl_overlap_watcher_retry_count", 0)
+                            )
+                            if retry_count >= 3:
+                                return
+                            # A typed transient ownership read does not prove
+                            # the source changed. Preserve the exact receipt
+                            # and consume only the remaining bounded watcher
+                            # retries; permanent identity mismatches remain
+                            # page-only and never reach a close claim.
+                            if all(
+                                candidate is not pending_order
+                                for candidate in self._pending_orders
+                            ):
+                                self._pending_orders.append(pending_order)
+                            pending_order["_sl_overlap_watcher_retry_count"] = retry_count + 1
+                            try:
+                                retry_task = asyncio.create_task(_resume_exact_sl_watcher())
+                                tasks = getattr(self, "_sl_overlap_tasks", None)
+                                if tasks is not None:
+                                    tasks.add(retry_task)
+                                    retry_task.add_done_callback(tasks.discard)
+                            except RuntimeError:
+                                log.error(
+                                    "sl_overlap_watcher_retry_schedule_failed: strategy_id=%d; pending entry remains retained",
+                                    strategy.id,
+                                )
+                            return
+                        if not ownership.get("matched"):
                             return
                         self._sl_overlap_flatten_pending.add(strategy.id)
                         await self._sl_overlap_flatten_after_fill(
@@ -19190,6 +19328,10 @@ class StrategyExecutor:
                     return False, "position snapshot quantity is invalid"
                 if int(qty) != 0:
                     open_positions.append((position, contract, int(qty)))
+            if not open_positions:
+                raise _SLOverlapPositionLag(
+                    "strict CT account snapshot is flat while exact native entry is booked"
+                )
             if len(open_positions) != 1:
                 return False, f"account has {len(open_positions)} nonflat positions"
             position, contract, qty = open_positions[0]
@@ -19211,6 +19353,10 @@ class StrategyExecutor:
             ):
                 return False, "broker average entry price differs from native source basis"
             return True, "strict account exposure matches exact source entry"
+        except _SLOverlapPositionLag:
+            # This is a valid but lagging broker snapshot, not a degraded read.
+            # Preserve its distinct pre-claim retry path in the caller.
+            raise
         except Exception as exc:  # noqa: BLE001 — no close on degraded identity/snapshot
             log.error(
                 "sl_overlap_strict_close_preflight_error: strategy_id=%d error_type=%s",
