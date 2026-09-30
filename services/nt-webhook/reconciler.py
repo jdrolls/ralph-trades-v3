@@ -90,10 +90,28 @@ def is_known_sim_account(cur, account: str) -> bool:
     return bool(cur.fetchone())
 
 
-# V4.1.18: quantity changed from exact-match (=) to allow partial fills (>=).
-# NT sometimes splits a qty=2 order into two qty=1 tickets ms apart. The old
-# exact-match excluded the order after the first partial was linked; the
-# qty-sum exclusion keeps the order eligible until all quantity is accounted for.
+# Entry fills are assigned only when there is one eligible Ralph order. The
+# prior nearest-time LIMIT 1 silently attributed same-side overlapping trips.
+# Split executions can follow an earlier partial only by the same native NT
+# order ID; a tuple/time coincidence cannot attach a second order.
+NATIVE_ORDER_SIBLING_MATCH_SQL = """
+SELECT ne.quantity AS linked_quantity, ne.account, ne.instrument, ne.side,
+       ne.nt_time, lo.id, lo.quantity AS order_quantity, lo.live_strategy_id,
+       lo.effective_account, sa.name AS sim_account_name,
+       sa.broker_account_name AS sim_broker_account_name,
+       lo.contract_symbol, lo.action, lo.created_at
+  FROM nt_executions ne
+  JOIN live_orders lo ON lo.id = ne.matched_order_id
+  JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+  JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+ WHERE ne.order_id = %(native_order_id)s
+   AND LOWER(ne.account) = LOWER(%(account)s)
+   AND ne.nt_time BETWEEN
+       (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+       AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+ ORDER BY ne.nt_time ASC, ne.id ASC
+"""
+
 ORDER_MATCH_SQL = """
 SELECT o.id, o.created_at, o.quantity AS order_quantity
   FROM live_orders o
@@ -107,8 +125,9 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity
         AND (LOWER(sa.name) = LOWER(%(account)s)
              OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
    )
-   AND o.contract_symbol LIKE %(instr_like)s
+   AND split_part(split_part(o.contract_symbol, '.', 1), ' ', 1) = %(root)s
    AND o.action = %(action)s
+   AND LOWER(o.status) NOT IN ('rejected', 'failed', 'discarded', 'cancelled', 'canceled')
    AND o.quantity >= %(quantity)s
    AND ABS(EXTRACT(EPOCH FROM (o.created_at - (%(nt_time)s AT TIME ZONE 'UTC')))) <= %(window)s
    AND o.id NOT IN (
@@ -119,8 +138,14 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity
         GROUP BY ne.matched_order_id, lo.quantity
        HAVING SUM(ne.quantity) >= lo.quantity
    )
+   AND NOT EXISTS (
+       SELECT 1
+         FROM nt_executions ne
+        WHERE ne.matched_order_id = o.id
+        GROUP BY ne.matched_order_id
+       HAVING SUM(ne.quantity) + %(quantity)s > o.quantity
+   )
  ORDER BY ABS(EXTRACT(EPOCH FROM (o.created_at - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
- LIMIT 1
 """
 
 # V4.1.22: Unified remaining-capacity position match (fixes #106, #108, #110).
@@ -211,28 +236,209 @@ SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_tim
 
 
 def try_match_to_order(cur, exec_row):
-    """Returns (order_id, order_quantity) tuple, or None if no match."""
+    """Return a unique source order, or None when attribution is ambiguous.
+
+    A partial execution may re-use an already-linked source only through the
+    same native NT order ID within the broker timestamp window. Otherwise all
+    eligible source rows are considered and the fill is left unmatched unless
+    exactly one exists.
+    """
     action = side_to_action(exec_row["side"])
+    native_order_id = str(exec_row.get("order_id") or "").strip()
     if not action:
         return None
+    params = {
+        "native_order_id": native_order_id,
+        "account": exec_row["account"],
+        "root": base_symbol(exec_row["instrument"]),
+        "instrument": exec_row["instrument"],
+        "action": action,
+        "short_action": "Buy" if action == "Buy" else "SellShort",
+        "side": exec_row["side"],
+        "quantity": exec_row["quantity"],
+        "nt_time": exec_row["nt_time"],
+        "window": MATCH_WINDOW_SECONDS,
+    }
+    siblings = []
+    if native_order_id:
+        cur.execute(NATIVE_ORDER_SIBLING_MATCH_SQL, params)
+        siblings = cur.fetchall()
+    if siblings:
+        linked_order_ids = {row["id"] for row in siblings}
+        if len(linked_order_ids) != 1:
+            return ("ambiguous", None)
+        linked_order_id = next(iter(linked_order_ids))
+        first = siblings[0]
+        linked_quantity = 0
+        for sibling in siblings:
+            order_account = (
+                sibling["effective_account"] or sibling["sim_broker_account_name"]
+                or sibling["sim_account_name"] or ""
+            )
+            if (
+                str(sibling["account"] or "").strip().casefold()
+                    != str(exec_row["account"]).strip().casefold()
+                or base_symbol(sibling["instrument"] or "")
+                    != base_symbol(exec_row["instrument"])
+                or str(sibling["instrument"] or "").strip().upper()
+                    != str(exec_row["instrument"] or "").strip().upper()
+                or sibling["side"] != exec_row["side"]
+                or sibling["action"] != action
+                or str(sibling["contract_symbol"] or "").replace(".v.0", "").split(" ", 1)[0]
+                    != base_symbol(exec_row["instrument"])
+                or order_account.strip().casefold()
+                    != str(exec_row["account"]).strip().casefold()
+                or sibling["nt_time"] is None
+                or abs(
+                    (sibling["created_at"].replace(tzinfo=None)
+                     - sibling["nt_time"].replace(tzinfo=None)).total_seconds()
+                ) > 120
+            ):
+                return ("ambiguous", None)
+            linked_quantity += int(sibling["linked_quantity"])
+        if linked_quantity + int(exec_row["quantity"]) > int(first["order_quantity"]):
+            return ("ambiguous", None)
+        cur.execute("""
+            SELECT DISTINCT order_id
+              FROM nt_order_events
+             WHERE LOWER(account) = LOWER(%(account)s)
+               AND order_id = %(native_order_id)s
+               AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))
+               AND split_part(instrument, ' ', 1) = %(root)s
+               AND order_action IN (%(action)s, %(short_action)s)
+               AND order_state IN ('Filled', 'Fill')
+               AND quantity = %(order_quantity)s
+               AND nt_time BETWEEN
+                   (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+                   AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+        """, {**params, "order_quantity": first["order_quantity"]})
+        if not cur.fetchall():
+            return ("ambiguous", None)
+        return linked_order_id, first["order_quantity"]
+
     cur.execute(
         ORDER_MATCH_SQL,
-        {
-            "account": exec_row["account"],
-            "instr_like": base_symbol(exec_row["instrument"]) + "%",
-            "action": action,
-            "quantity": exec_row["quantity"],
-            "nt_time": exec_row["nt_time"],
-            "window": MATCH_WINDOW_SECONDS,
-        },
+        params,
     )
-    r = cur.fetchone()
-    if r is None:
+    candidates = cur.fetchall()
+    if not candidates:
         return None
-    return r["id"], r["order_quantity"]
+    if not native_order_id:
+        return ("ambiguous", None)
+    if len(candidates) != 1:
+        return ("ambiguous", None)
+    candidate = candidates[0]
+    lifecycle_params = {
+        **params,
+        "order_quantity": candidate["order_quantity"],
+        "created_at": candidate["created_at"],
+    }
+    cur.execute("""
+        SELECT DISTINCT order_id, quantity
+          FROM nt_order_events
+         WHERE LOWER(account) = LOWER(%(account)s)
+           AND order_id = %(native_order_id)s
+           AND split_part(instrument, ' ', 1) = %(root)s
+           AND order_action IN (%(action)s, %(short_action)s)
+           AND order_state IN ('Filled', 'Fill')
+           AND quantity = %(order_quantity)s
+           AND nt_time BETWEEN
+               (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+               AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+    """, lifecycle_params)
+    if not cur.fetchall():
+        return ("ambiguous", None)
+    cur.execute("""
+            SELECT DISTINCT order_id
+          FROM nt_order_events
+         WHERE LOWER(account) = LOWER(%(account)s)
+           AND UPPER(BTRIM(instrument)) = UPPER(BTRIM(%(instrument)s))
+           AND split_part(instrument, ' ', 1) = %(root)s
+           AND order_action IN (%(action)s, %(short_action)s)
+           AND order_state IN ('Filled', 'Fill')
+           AND quantity = %(order_quantity)s
+           AND order_id <> %(native_order_id)s
+           AND nt_time BETWEEN
+               (%(created_at)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+               AND (%(created_at)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+    """, lifecycle_params)
+    competing_events = cur.fetchall()
+    for competing in competing_events:
+        # A prior trip can have a legitimate Filled event in the same skew
+        # window. Ignore it only if every execution for that native order is
+        # durably and completely linked to one valid, completed Ralph order.
+        # An unlinked or mixed cluster remains ambiguous and cannot be hidden
+        # by the fact that the current trip has a unique timestamp candidate.
+        cur.execute("""
+            SELECT ne.matched_order_id, ne.quantity, ne.nt_time,
+                   ne.account, ne.instrument, ne.side,
+                   lo.quantity AS order_quantity, lo.contract_symbol,
+                   lo.action, lo.created_at, lo.status, lo.effective_account,
+                   sa.name AS sim_account_name,
+                   sa.broker_account_name AS sim_broker_account_name
+              FROM nt_executions ne
+              LEFT JOIN live_orders lo ON lo.id = ne.matched_order_id
+              LEFT JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+              LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+             WHERE ne.order_id = %(competing_order_id)s
+               AND LOWER(ne.account) = LOWER(%(account)s)
+               AND split_part(ne.instrument, ' ', 1) = %(root)s
+               AND ne.side = %(side)s
+               AND ne.nt_time BETWEEN
+                   (%(nt_time)s AT TIME ZONE 'UTC') - INTERVAL '120 seconds'
+                   AND (%(nt_time)s AT TIME ZONE 'UTC') + INTERVAL '120 seconds'
+             ORDER BY ne.nt_time ASC, ne.id ASC
+        """, {**params, "competing_order_id": competing["order_id"]})
+        old_cluster = cur.fetchall()
+        linked_ids = {row["matched_order_id"] for row in old_cluster}
+        if len(linked_ids) != 1 or None in linked_ids or not old_cluster:
+            return ("ambiguous", None)
+        old = old_cluster[0]
+        old_account = (
+            old["effective_account"] or old["sim_broker_account_name"]
+            or old["sim_account_name"] or ""
+        )
+        try:
+            old_qty = int(old["order_quantity"])
+            cluster_qty = sum(int(row["quantity"]) for row in old_cluster)
+            exact_complete_prior = (
+                old_qty > 0
+                and cluster_qty == old_qty
+                and int(competing["quantity"]) == old_qty
+                and all(
+                    int(row["order_quantity"]) == old_qty
+                    and row["action"] == action
+                    and str(row["status"] or "").casefold() == "filled"
+                    and str(row["account"] or "").strip().casefold()
+                        == str(exec_row["account"]).strip().casefold()
+                    and str(
+                        row["effective_account"] or row["sim_broker_account_name"]
+                        or row["sim_account_name"] or ""
+                    ).strip().casefold() == str(exec_row["account"]).strip().casefold()
+                    and base_symbol(row["instrument"] or "")
+                        == base_symbol(exec_row["instrument"])
+                    and str(row["instrument"] or "").strip().upper()
+                        == str(exec_row["instrument"] or "").strip().upper()
+                    and str(row["contract_symbol"] or "").replace(".v.0", "").split(" ", 1)[0]
+                        == base_symbol(exec_row["instrument"])
+                    and row["action"] == action
+                    and row["side"] == exec_row["side"]
+                    and row["nt_time"] is not None
+                    and abs(
+                        (row["created_at"].replace(tzinfo=None)
+                         - row["nt_time"].replace(tzinfo=None)).total_seconds()
+                    ) <= 120
+                    for row in old_cluster
+                )
+            )
+        except (TypeError, ValueError):
+            exact_complete_prior = False
+        if not exact_complete_prior:
+            return ("ambiguous", None)
+    return candidate["id"], candidate["order_quantity"]
 
 
-def try_match_to_position(cur, exec_row):
+def try_match_to_position(cur, exec_row, *, allow_time_window=True):
     """Returns (position_id, match_type) or (None, None).
 
     V4.1.23: Tries order_id direct match first (bracket SL/TP exits). Falls
@@ -254,6 +460,9 @@ def try_match_to_position(cur, exec_row):
         r = cur.fetchone()
         if r is not None:
             return r["id"], "order_id"
+
+    if not allow_time_window:
+        return None, None
 
     cur.execute(
         POSITION_MATCH_SQL,
@@ -382,6 +591,34 @@ def reconcile_once():
 
                 # Try entry-fill match against live_orders
                 order_match = try_match_to_order(cur, row)
+                if order_match == ("ambiguous", None):
+                    # Keep the exact bracket-order-ID exit path available, but
+                    # do not let a fuzzy time-window position match consume a
+                    # fill whose entry source is ambiguous.
+                    position_id, match_type = try_match_to_position(
+                        cur, row, allow_time_window=False,
+                    )
+                    if position_id is not None:
+                        cur.execute(
+                            "UPDATE nt_executions SET matched_position_id = %s, "
+                            "reconciled_at = NOW(), classification = 'matched_position' "
+                            "WHERE id = %s",
+                            (position_id, row["id"]),
+                        )
+                        log.info(
+                            "matched_position: exec_id=%d -> position_id=%d match_type=%s account=%s instrument=%s",
+                            row["id"], position_id, match_type,
+                            row["account"], row["instrument"],
+                        )
+                        stats["matched_position"] += 1
+                    else:
+                        stats["still_pending"] += 1
+                    log.warning(
+                        "ambiguous_entry_fill: exec_id=%d account=%s instrument=%s native_order_id=%s — leaving unreconciled",
+                        row["id"], row["account"], row["instrument"], row["order_id"],
+                    )
+                    conn.commit()
+                    continue
                 if order_match is not None:
                     order_id, order_quantity = order_match
                     is_partial = row["quantity"] < order_quantity

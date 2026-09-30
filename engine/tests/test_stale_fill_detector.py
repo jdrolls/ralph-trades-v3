@@ -399,20 +399,12 @@ def test_close_position_phantom_completes_close_when_mark_fails(caplog):
 
 
 # ---------------------------------------------------------------------------
-# M4 — quantity-weighted entry-fill average (_lookup_broker_entry_fill_price)
+# M4 — entry price requires exact native order attribution
 # ---------------------------------------------------------------------------
 
 def _lookup_db(rows):
-    """rows: list of fetchone() return values, one per db.execute() call.
-    Call 1 = the earliest-fill anchor lookup; call 2 = the order_id-anchored
-    quantity-weighted aggregate (#570 Forge CRITICAL-A two-step shape)."""
     db = MagicMock()
-    results = []
-    for r in rows:
-        res = MagicMock()
-        res.fetchone.return_value = r
-        results.append(res)
-    db.execute.side_effect = results
+    db.execute.return_value.fetchall.return_value = rows
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
@@ -424,72 +416,31 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def test_entry_fill_quantity_weighted_average():
+def test_entry_fill_needs_exact_live_order_id_without_query():
     ex = _executor()
-    # Anchor fill order_id O1 @4100; this order's partials: 4100 x1, 4120 x3 ->
-    # weighted (4100 + 12360)/4 = 4115.0
-    first = SimpleNamespace(order_id="O1", price=4100.0)
-    agg = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
-    cm, _db = _lookup_db([first, agg])
-    with patch("src.live.executor.get_db", return_value=cm):
-        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
-    assert abs(price - 4115.0) < 1e-9
-
-
-def test_entry_fill_aggregate_is_anchored_to_order_id():
-    """Forge CRITICAL-A: the weighted aggregate MUST be parameterized with the
-    earliest fill's order_id, so a prior/next trip's fill in the ±120s window
-    cannot contaminate the booked entry price."""
-    ex = _executor()
-    first = SimpleNamespace(order_id="ORD-XYZ", price=4100.0)
-    agg = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
-    cm, db = _lookup_db([first, agg])
-    with patch("src.live.executor.get_db", return_value=cm):
-        ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
-    # Second execute() is the aggregate; its bound params must carry the anchor.
-    assert db.execute.call_count == 2
-    agg_params = db.execute.call_args_list[1].args[1]
-    assert agg_params["order_id"] == "ORD-XYZ"
-
-
-def test_entry_fill_single_fill_unchanged():
-    ex = _executor()
-    first = SimpleNamespace(order_id="O1", price=4480.0)
-    agg = SimpleNamespace(pq=4480.0, q=1, avg_price=4480.0, n=1)
-    cm, _db = _lookup_db([first, agg])
-    with patch("src.live.executor.get_db", return_value=cm):
-        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
-    assert abs(price - 4480.0) < 1e-9
-
-
-def test_entry_fill_null_order_id_falls_back_to_single_fill():
-    """No order_id to anchor a partial cluster -> single earliest fill (old LIMIT 1
-    behaviour), never the contaminating unanchored aggregate."""
-    ex = _executor()
-    first = SimpleNamespace(order_id=None, price=4475.0)
-    cm, db = _lookup_db([first])  # only the anchor query runs
-    with patch("src.live.executor.get_db", return_value=cm):
-        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
-    assert abs(price - 4475.0) < 1e-9
-    assert db.execute.call_count == 1  # no aggregate query when unanchored
-
-
-def test_entry_fill_falls_back_to_avg_when_quantities_zero():
-    ex = _executor()
-    first = SimpleNamespace(order_id="O1", price=4490.0)
-    agg = SimpleNamespace(pq=0.0, q=0, avg_price=4490.0, n=2)
-    cm, _db = _lookup_db([first, agg])
-    with patch("src.live.executor.get_db", return_value=cm):
-        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
-    assert abs(price - 4490.0) < 1e-9
-
-
-def test_entry_fill_no_rows_returns_zero():
-    ex = _executor()
-    cm, _db = _lookup_db([None])
-    with patch("src.live.executor.get_db", return_value=cm):
-        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    with patch("src.live.executor.get_db") as get_db:
+        price = ex._lookup_broker_entry_fill_price(
+            "SimCT-Apex3", "GC", "Buy", _now(), expected_quantity=1,
+        )
     assert price == 0.0
+    get_db.assert_not_called()
+
+
+def test_prior_same_side_time_match_without_live_order_link_returns_zero():
+    ex = _executor()
+    nearby_unlinked = SimpleNamespace(
+        order_id="old-trip", price=4100.0, quantity=1,
+        nt_time=_now(), matched_order_id=None,
+    )
+    cm, db = _lookup_db([nearby_unlinked])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price(
+            "SimCT-Apex3", "GC", "Buy", _now(), 321, 1, 243,
+        )
+    assert price == 0.0
+    sql = str(db.execute.call_args.args[0])
+    assert "ne.matched_order_id" in sql
+    assert "ORDER BY ne.nt_time" in sql
 
 
 def test_entry_fill_blank_account_returns_zero():
