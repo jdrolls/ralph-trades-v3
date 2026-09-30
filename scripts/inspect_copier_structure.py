@@ -38,6 +38,19 @@ class PassiveInspectionError(ValueError):
             'validation_identity', 'validation_structure',
             'validation_redaction', 'validation_bounds', 'validation_patterns',
             'validation_schema', 'validation_date', 'stale_observation',
+            'initial_snapshot_failed', 'copier_membership', 'snapshot_identity',
+            'snapshot_schema', 'snapshot_selection', 'snapshot_timestamp',
+            'snapshot_stale', 'membership_changed', 'selection_changed',
+            'selection_verification', 'action_reconciliation_failed',
+            'action_reconciliation_membership', 'selection_action_refused',
+            'action_timeout_unresolved', 'session_action_failed',
+            'observation_stale', 'observation_schema', 'capture_unavailable',
+            'lease_or_human_owned', 'restore_precondition',
+            'restore_timeout_unresolved', 'restore_verification', 'restore_refused',
+            'total_time_bound', 'native_step_timeout', 'native_step_unavailable',
+            'native_step_refused', 'native_step_schema',
+            'observation_output_bound',
+            'selected_content_unsupported',
         }:
             code = 'child_failure'
         self.code = code

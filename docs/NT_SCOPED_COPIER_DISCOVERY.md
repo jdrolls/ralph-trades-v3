@@ -129,3 +129,93 @@ test operation. No copier capability grant is issued by this procedure; the
 grant remains deferred until the test-only seam, exclusions, risk attestations,
 and physical canary plan have been reviewed. Later route mutation and
 mirrored-fill proof must be recorded separately from this read-only observation.
+
+## Recorded view-navigation collector (#1617)
+
+`collect_recorded_copier_view_navigation.py` is the narrow view-only exception
+described in `NT_SHARED_CONSOLE.md`. It requires the exact native window title
+`ApexCopierv10.7.3` and pins the unique parent of the initially selected,
+structurally proven `ApexCopierTab` to the same native root. It inventories all
+bounded `TabItem` children under that parent. An unselected item's unrealized
+content is `unclassified`; its label is never used to infer content identity.
+Each sibling may be selected only as a view-only probe. The bridge waits up to
+two seconds for exactly one owned `ApexCopierTab` under that selected item,
+then reclassifies it. If the content is not proven, navigation stops and it
+attempts to restore the original view only while recorder, capture, lease,
+root, membership, and modal checks remain valid. The report counts inventory,
+views proven at any point, and views not successfully inspected. With the
+current eight-item inventory, all eight remain diagnostic-only observations;
+unrealized or unsupported items are reported as skipped rather than guessed.
+The collector does not create tabs, call buttons, scroll, or write account,
+instrument, filter, ratio, cross-trade, or armed values. Its result remains
+diagnostic-only and incomplete.
+
+The invocation still requires a fresh preflight of NinjaTrader PID, session,
+UTC start ticks, and root HWND from the active Administrator console. Do not
+reuse previously recorded identity values. Stage the existing ten-file scoped
+collector set plus these two additional reviewed files at their fixed paths:
+
+```
+ninjatrader-console\collect_recorded_copier_view_navigation.py
+ninjatrader-provisioning\Inspect-RalphCopierViewNavigation.ps1
+```
+
+The `-ViewNavigation` preflight switch extends the fixed protected-path
+manifest by exactly those two files. Compare all twelve staged source hashes
+with the reviewed merged source before invocation. Use the existing pinned
+Python 3.12 collector entry point and its numeric process/session/start/HWND
+arguments. No script path, shell text, UI target, tab runtime ID, or evidence
+path is accepted as a CLI option.
+
+From the staged `ninjatrader-console` directory, after repeating the fresh
+identity preflight in the preceding procedure:
+
+```powershell
+& $ReviewedPython .\collect_recorded_copier_view_navigation.py `
+  --process-id $Nt.Id `
+  --session-id $Nt.SessionId `
+  --start-ticks $Nt.StartTime.ToUniversalTime().Ticks.ToString() `
+  --window-handle $Nt.MainWindowHandle
+```
+
+Afterward recheck the same PID, session, start ticks, and HWND and confirm the
+shared lease is free. Accept only the sanitized recorded-navigation result,
+matching lease generation, clean recorder scrub, stopped capture, and verified
+artifacts. A timeout, restore failure, custody failure, identity change, or
+`NOT_READY` result is a failed attempt.
+
+Before each selection (including restoration), the native bridge verifies the
+current process/session/start/HWND, the same root and copier-tab parent runtime
+IDs, bounded current membership, unique target membership, an enabled root
+window, and no same-process modal window. A refusal does not dismiss the modal.
+It selects one existing TabItem under the pinned parent through one recorded
+`session.action(...)`, then confirms the unique selected runtime identity and
+requires selected content to resolve to exactly one owned `ApexCopierTab`.
+The membership digest pins stable TabItem runtime IDs only; realized content
+classification may change without pretending the inventory changed. Each
+native step has a six-second deadline, the whole walk has a 180-second budget,
+and the selected parent is limited to 128 tab items.
+Each result includes per-capture HMAC tokens for the tab and
+actual account/instrument selector values; it emits only fixed exact-match
+booleans for `SimRalph-Test`, `SimRalph-147`, and only the reviewed exact
+instrument displays `ES 12-26` or `ES DEC26`. Values such as `NG OCT26`,
+`ES12-26`, case variants, and near aliases do not match. The filter binding is
+not proven in this UI and is therefore emitted as `unknown`; it is never
+inferred to be empty. A public version is retained only when the fixed window title contains the expected
+`ApexCopierv<semver>` shape. Schema header tokens are empty when no bounded,
+semantically identified header binding is exposed. Every output explicitly
+sets `authoritative_topology=false` and `complete=false`.
+
+Any dispatched native-step timeout is a sticky unknown outcome. The collector
+may take one fresh bounded snapshot to record the observed selection and
+membership, but that observation never acknowledges completion. It never issues
+another selection or attempts restoration after a timeout, even if the target
+appears selected. A timed-out restoration is also unresolved; it is not retried
+or acknowledged from a later visible state. Normal non-timeout errors restore
+the original view only while recorder lease, capture, active-session identity,
+and RDP/human latch checks still pass. If any of those checks fail, it does not
+attempt restoration. Signed evidence retains only visited-tab digests,
+per-inventory proven/skipped counts, a fixed failure code, and the restoration
+outcome.
+Such a result is diagnostic only and cannot establish copier coverage,
+authority, or readiness for a route write.
