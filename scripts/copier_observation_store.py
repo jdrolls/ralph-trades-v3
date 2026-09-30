@@ -8,7 +8,9 @@ it. It does not accept topology payloads, XML, or caller-supplied proof text.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import re
 from typing import Any, Callable
 from uuid import UUID
 
@@ -25,6 +27,10 @@ _RECORD_SQL = """SELECT public.production_capability_record_copier_observation(
 _CLAIM_SQL = """SELECT public.production_capability_claim_copier_observation(
 %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
 _REVALIDATE_SQL = """SELECT public.production_capability_revalidate_copier_execution(%s,%s,%s,%s)"""
+_SET_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '750ms'"
+_SET_STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '2500ms'"
+_SAFE_OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SAFE_OBSERVATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 
 
 def _aware(value: datetime) -> datetime:
@@ -134,23 +140,61 @@ class DurableCopierObservationStore:
 
     def revalidate(self, durable_intent_id: UUID, execution_claim_id: UUID, owner_id: str,
                    observation_id: str) -> None:
-        """Perform the final kill-switch and claim fence before dispatch."""
-        if type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID \
-                or not isinstance(owner_id, str) or not owner_id.strip() \
-                or not isinstance(observation_id, str) or not observation_id.strip():
-            raise ValueError("execution claim and owner are required")
+        """Check the exact claim once; this method does not retain DB locks."""
+        args = self._revalidation_args(durable_intent_id, execution_claim_id, owner_id, observation_id)
         connection = self._connection_factory()
         try:
             with connection.cursor() as cursor:
-                cursor.execute(_REVALIDATE_SQL, (
-                    durable_intent_id, execution_claim_id, owner_id.strip(), observation_id.strip(),
-                ))
+                cursor.execute(_REVALIDATE_SQL, args)
                 valid = _strict_bool(cursor.fetchone()[0])
             if not valid:
                 connection.rollback()
                 raise RuntimeError("copier execution revalidation rejected")
             connection.commit()
         except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _revalidation_args(durable_intent_id: UUID, execution_claim_id: UUID,
+                           owner_id: str, observation_id: str) -> tuple[Any, ...]:
+        if (type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID
+                or not isinstance(owner_id, str) or not _SAFE_OWNER.fullmatch(owner_id)
+                or not isinstance(observation_id, str) or not _SAFE_OBSERVATION_ID.fullmatch(observation_id)):
+            raise ValueError("execution claim and observation identity are required")
+        return durable_intent_id, execution_claim_id, owner_id, observation_id
+
+    @contextmanager
+    def execution_fence(self, durable_intent_id: UUID, execution_claim_id: UUID,
+                        owner_id: str, observation_id: str):
+        """Hold revalidated production guard-row locks until the caller exits.
+
+        This deliberately exposes no DB connection or executor callback. A
+        future, separately reviewed copier adapter must keep its bounded
+        synchronous transport dispatch and post-action reconciliation inside
+        this context. An unresolved/queued UI operation is not completion and
+        must not leave the context normally. COPIER_REPAIR remains unavailable.
+        """
+        args = self._revalidation_args(durable_intent_id, execution_claim_id, owner_id, observation_id)
+        connection = self._connection_factory()
+        try:
+            if getattr(connection, "autocommit", None) is not False:
+                raise RuntimeError("copier execution fence requires a non-autocommit connection")
+            with connection.cursor() as cursor:
+                cursor.execute(_SET_LOCK_TIMEOUT_SQL)
+                cursor.execute(_SET_STATEMENT_TIMEOUT_SQL)
+                cursor.execute(_REVALIDATE_SQL, args)
+                valid = _strict_bool(cursor.fetchone()[0])
+            if not valid:
+                raise RuntimeError("copier execution fence refused")
+            # The DB-API transaction remains open here. The revalidation SQL
+            # holds kill/grant/lease/intent/observation row locks until commit
+            # or rollback below; never return the connection to a pool in-body.
+            yield
+            connection.commit()
+        except BaseException:
             connection.rollback()
             raise
         finally:
