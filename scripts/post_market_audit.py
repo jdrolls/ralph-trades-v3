@@ -1361,11 +1361,23 @@ def hydrate_graduation_disable_evidence(db, target_date, log_info):
     rows = db.execute(text("""
         SELECT disabled.live_strategy_id, eat.passed_at, eat.state,
                eat.completed_at,
-               (SELECT min(oe.created_at)
-                FROM live_strategy_operator_events oe
-                WHERE oe.live_strategy_id = disabled.live_strategy_id
-                  AND oe.action IN ('activate_normal', 'activate_override', 'activate_direct')
-                  AND oe.created_at > eat.passed_at) AS reactivated_at
+               (SELECT min(reactivation_at)
+                FROM (
+                    SELECT min(oe.created_at) AS reactivation_at
+                    FROM live_strategy_operator_events oe
+                    WHERE oe.live_strategy_id = disabled.live_strategy_id
+                      AND oe.action IN ('activate_normal', 'activate_override', 'activate_direct')
+                      AND oe.created_at > eat.passed_at
+                    UNION ALL
+                    SELECT min(a.changed_at AT TIME ZONE 'UTC') AS reactivation_at
+                    FROM live_strategies_audit a
+                    WHERE a.row_id = disabled.live_strategy_id
+                      AND a.changed_at > (eat.passed_at AT TIME ZONE 'UTC')
+                      AND a.operation = 'UPDATE'
+                      AND a.changed_columns @> ARRAY['is_enabled']::text[]
+                      AND a.before_state->>'is_enabled' = 'false'
+                      AND a.after_state->>'is_enabled' = 'true'
+                ) committed_reactivations) AS reactivated_at
         FROM eval_auto_transitions eat
         CROSS JOIN LATERAL unnest(eat.disabled_strategy_ids)
             AS disabled(live_strategy_id)
