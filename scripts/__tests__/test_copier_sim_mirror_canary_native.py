@@ -142,6 +142,29 @@ def test_native_roundtrip_requires_signed_receipts_and_exact_native_links():
     assert verified() == canary.PASS
 
 
+def test_copy_observed_after_native_fill_does_not_backdate_its_execution_floor():
+    before, after, life = _default_evidence()
+    copies = ledger()["follower_copies"]
+    copies[0]["observed_at"] = (START + timedelta(seconds=3)).isoformat()
+    copies[1]["observed_at"] = (START + timedelta(seconds=6)).isoformat()
+    value = bound_ledger(ledger(follower_copies=copies), before, after, life)
+    assert verified(value) == canary.PASS
+
+
+def test_late_copy_observation_does_not_allow_a_fill_before_source_dispatch():
+    before, after, life = _default_evidence()
+    copies = ledger()["follower_copies"]
+    copies[0]["observed_at"] = (START + timedelta(seconds=3)).isoformat()
+    copies[1]["observed_at"] = (START + timedelta(seconds=6)).isoformat()
+    follower = after.accounts[canary.FOLLOWER]
+    early = replace(follower.executions[0], epoch_ms=int((START + timedelta(seconds=.5)).timestamp() * 1000))
+    changed = replace(follower, executions=(early, follower.executions[1]))
+    after = replace(after, accounts={**after.accounts, canary.FOLLOWER: changed})
+    value = bound_ledger(ledger(follower_copies=copies), before, after, life)
+    with pytest.raises(canary.CanaryEvidenceError):
+        verified(value, before=before, after=after, lifecycle=life)
+
+
 def test_attended_isolation_attribution_is_not_reported_as_pass():
     copies = ledger()["follower_copies"]
     for item in copies:

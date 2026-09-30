@@ -816,8 +816,10 @@ def verify_native_roundtrip(
 
             execution_interval = next(x for x in after[account].read_intervals if x.kind == "executions")
             submitted_floor = _epoch_floor_ms(source_receipts[leg].submitted_at)
-            if account == FOLLOWER:
-                submitted_floor = max(submitted_floor, _epoch_floor_ms(follower_copies[leg].observed_at))
+            # A copy may first be observed after its execution. Its signed
+            # observed_at binds the observation, not native order creation.
+            # Both accounts must execute after the signed source dispatch;
+            # exact order links and lifecycle IDs establish copy attribution.
             finished_floor = _epoch_floor_ms(execution_interval.finished_at)
             if any(not submitted_floor <= row.epoch_ms <= finished_floor for row in leg_rows):
                 _fail()
