@@ -242,8 +242,9 @@ def _native_exit_cluster_fits_position(cur, exec_row, position):
         ):
             return False
 
-    # NT records the closing action, while the position carries the signed
-    # direction. Accept the documented market/stop aliases for that direction.
+    # Preserve the aliases accepted by the ordinary saved-bracket matcher.
+    # The narrower prior-exit competitor exemption separately requires the
+    # exact closing verb for the prior position's signed direction.
     actions = {"sell", "sellshort"} if position_quantity > 0 else {"buy", "buytocover"}
     events = _native_filled_events(cur, exec_row["account"], native_order_id)
     if len(events) != 1:
@@ -285,19 +286,28 @@ def _is_proven_closed_position_exit_competitor(
     the caller still requires the existing unique ORDER_MATCH_SQL candidate and
     full entry-cluster/lifecycle validation.
     """
-    native_order_id = str(competing_event.get("order_id") or "").strip()
+    raw_native_order_id = str(competing_event.get("order_id") or "")
+    native_order_id = raw_native_order_id.strip()
     raw_account = str(current_exec_row.get("account") or "")
     account = raw_account.strip(" ")
     if (
         not native_order_id
         or native_order_id == "0"
+        or raw_native_order_id != native_order_id
+        or any(char.isspace() for char in raw_native_order_id)
         or not account
         or _has_non_sql_account_whitespace(raw_account)
     ):
         return False
 
-    current_native_order_id = str(current_exec_row.get("order_id") or "").strip()
-    if not current_native_order_id or current_native_order_id == "0":
+    raw_current_native_order_id = str(current_exec_row.get("order_id") or "")
+    current_native_order_id = raw_current_native_order_id.strip()
+    if (
+        not current_native_order_id
+        or current_native_order_id == "0"
+        or raw_current_native_order_id != current_native_order_id
+        or any(char.isspace() for char in raw_current_native_order_id)
+    ):
         return False
     cur.execute(NATIVE_ORDER_CLUSTER_SQL, {
         "native_order_id": current_native_order_id,
@@ -494,6 +504,18 @@ def _is_proven_closed_position_exit_competitor(
         or closed_at >= source_created_at
         or max(cluster_times) >= earliest_current_entry_at
         or closed_at >= earliest_current_entry_at
+    ):
+        return False
+
+    # This is an exemption from source-order ambiguity, so the native event
+    # must prove a close rather than merely carry an order-side alias. Keep
+    # the stricter action rule local to this new exemption: ordinary bracket
+    # matching retains its historical accepted aliases above.
+    prior_events = _native_filled_events(cur, account, native_order_id)
+    if (
+        len(prior_events) != 1
+        or _normalized_action(prior_events[0]["order_action"])
+            != ("sell" if position_quantity > 0 else "buytocover")
     ):
         return False
 

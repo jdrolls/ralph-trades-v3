@@ -116,13 +116,15 @@ def pg():
         conn.close()
 
 
-def _insert_source_order(pg, *, order_id=24775, created=SOURCE_CREATED, quantity=1):
+def _insert_source_order(
+    pg, *, order_id=24775, created=SOURCE_CREATED, quantity=1, action="Sell",
+):
     with pg.cursor() as cur:
         cur.execute("INSERT INTO sim_accounts VALUES (1, 'Sim-Test', 'Sim-Test') ON CONFLICT DO NOTHING")
         cur.execute("INSERT INTO live_strategies VALUES (10, 1) ON CONFLICT DO NOTHING")
         cur.execute(
-            "INSERT INTO live_orders VALUES (%s,%s,10,'QM.v.0','Sell',%s,'Sim-Test','Uncertain')",
-            (order_id, created.replace(tzinfo=None), quantity),
+            "INSERT INTO live_orders VALUES (%s,%s,10,'QM.v.0',%s,%s,'Sim-Test','Uncertain')",
+            (order_id, created.replace(tzinfo=None), action, quantity),
         )
     pg.commit()
 
@@ -161,9 +163,11 @@ def _filled_event(
 
 def _seed_current_entry(
     pg, *, second_source=False, split_current=False, source_created=SOURCE_CREATED,
+    entry_action="Sell", current_side="Short",
 ):
     _insert_source_order(
         pg, created=source_created, quantity=2 if split_current else 1,
+        action=entry_action,
     )
     if second_source:
         _insert_source_order(
@@ -172,21 +176,27 @@ def _seed_current_entry(
     if split_current:
         _exec(
             pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED - timedelta(milliseconds=100),
-            execution_id="current-entry-exec-first", price="91.25", row_id=49275,
+            execution_id="current-entry-exec-first", side=current_side,
+            price="91.25", row_id=49275,
         )
         _exec(
             pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED,
             execution_id="current-entry-exec-later", price="91.25", row_id=49274,
         )
         _filled_event(
-            pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, qty=2, row_id=84064,
+            pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, qty=2,
+            action=entry_action, row_id=84064,
         )
     else:
         _exec(
             pg, "NT-QM-ENTRY-24775", CURRENT_EXECUTED,
-            execution_id="current-entry-exec", price="91.25", row_id=49275,
+            execution_id="current-entry-exec", side=current_side,
+            price="91.25", row_id=49275,
         )
-        _filled_event(pg, "NT-QM-ENTRY-24775", CURRENT_FILLED, row_id=84064)
+        _filled_event(
+            pg, "NT-QM-ENTRY-24775", CURRENT_FILLED,
+            action=entry_action, row_id=84064,
+        )
 
 
 def _seed_prior_exit(
@@ -195,7 +205,7 @@ def _seed_prior_exit(
     event_instrument="QM NOV26", matched_position=21990,
     mixed_extra=False, foreign_native_collision=False, complete_exit=False,
     execution_time=PRIOR_EXIT_EXECUTED, filled_time=PRIOR_EXIT_FILLED,
-    position_opened_at=None,
+    position_opened_at=None, close_action="Sell",
 ):
     with pg.cursor() as cur:
         cur.execute("""
@@ -213,13 +223,14 @@ def _seed_prior_exit(
     _exec(
         pg, "NT-QM-PRIOR-EXIT", execution_time,
         execution_id="prior-exit-exec", instrument=execution_instrument,
-        qty=1,
+        side="Short" if position_qty > 0 else "Long", qty=1,
         matched_position=matched_position, row_id=49273,
     )
     if complete_exit:
         _exec(
             pg, "NT-QM-PRIOR-EXIT", execution_time + timedelta(milliseconds=5),
             execution_id="prior-exit-exec-sibling", instrument=execution_instrument,
+            side="Short" if position_qty > 0 else "Long",
             matched_position=matched_position, row_id=49272,
         )
     if mixed_extra:
@@ -232,7 +243,7 @@ def _seed_prior_exit(
     _filled_event(
         pg, "NT-QM-PRIOR-EXIT", filled_time,
         qty=2 if complete_exit else 1,
-        instrument=event_instrument, row_id=84051,
+        instrument=event_instrument, action=close_action, row_id=84051,
     )
     if foreign_native_collision:
         _exec(
@@ -257,14 +268,85 @@ def test_qm_execution_49275_ignores_only_complete_closed_prior_position_exit(pg)
     """A proven prior long exit no longer masks this uniquely matched short entry."""
     _seed_current_entry(pg)
     _seed_prior_exit(pg)
+    with pg.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT id, execution_id, order_id, account, instrument, side,
+                   price, quantity, nt_time, matched_order_id, matched_position_id
+              FROM nt_executions WHERE execution_id='current-entry-exec'
+        """)
+        current = cur.fetchone()
+        cur.execute("""
+            SELECT id, created_at, quantity AS order_quantity, effective_account
+              FROM live_orders WHERE id=24775
+        """)
+        source_order = cur.fetchone()
+        assert reconciler._is_proven_closed_position_exit_competitor(
+            cur, current, source_order, {"order_id": "NT-QM-PRIOR-EXIT"},
+        )
 
     assert _try_match(pg) == (24775, 1)
 
 
+def test_short_exit_cluster_accepts_buy_to_cover_with_native_proof(pg):
+    """The prior-exit exemption accepts BuyToCover for a short position."""
+    _seed_current_entry(pg, entry_action="Buy", current_side="Long")
+    _seed_prior_exit(pg, position_qty=-1, close_action="BuyToCover")
+    with pg.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT id, execution_id, order_id, account, instrument, side,
+                   price, quantity, nt_time, matched_order_id, matched_position_id
+              FROM nt_executions WHERE execution_id='current-entry-exec'
+        """)
+        current = cur.fetchone()
+        cur.execute("""
+            SELECT id, created_at, quantity AS order_quantity, effective_account
+              FROM live_orders WHERE id=24775
+        """)
+        source_order = cur.fetchone()
+        prior_event = {"order_id": "NT-QM-PRIOR-EXIT"}
+        assert reconciler._is_proven_closed_position_exit_competitor(
+            cur, current, source_order, prior_event,
+        )
+
+
+@pytest.mark.parametrize("position_qty,action", [(1, "SellShort"), (-1, "Buy")])
+def test_prior_exit_entry_action_cannot_exempt_competing_filled_event(
+    pg, position_qty, action,
+):
+    """Entry verbs cannot prove the prior position actually closed."""
+    if position_qty < 0:
+        # Buy is a competing action for a long entry, so the invalid close
+        # claim must pass through the exact prior-exit exemption path.
+        _seed_current_entry(pg, entry_action="Buy", current_side="Long")
+    else:
+        _seed_current_entry(pg)
+    _seed_prior_exit(pg, position_qty=position_qty, close_action=action)
+
+    assert _try_match(pg) == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("suffix", [" ", "\n"])
+def test_whitespace_native_id_collision_cannot_alias_a_proven_prior_exit(pg, suffix):
+    """A malformed competitor ID cannot be stripped into a valid exit ID."""
+    _seed_current_entry(pg)
+    _seed_prior_exit(pg)
+    malformed_id = "NT-QM-PRIOR-EXIT" + suffix
+    _exec(
+        pg, malformed_id, PRIOR_EXIT_EXECUTED + timedelta(milliseconds=10),
+        execution_id="malformed-native-id-competitor",
+    )
+    _filled_event(
+        pg, malformed_id, PRIOR_EXIT_FILLED + timedelta(milliseconds=10),
+    )
+
+    assert _try_match(pg) == ("ambiguous", None)
+
 def test_split_current_entry_ignores_prior_exit_before_earliest_piece(pg):
     """A prior exit must finish before the first piece of a split entry."""
     _seed_current_entry(pg, split_current=True)
-    _seed_prior_exit(pg)
+    # Match the whole-source Filled quantity so ORDER_MATCH_SQL sees the prior
+    # cluster as a real competitor; the helper is exercised by try_match.
+    _seed_prior_exit(pg, position_qty=2, complete_exit=True)
 
     assert _try_match(pg, "current-entry-exec-later") == (24775, 2)
 
