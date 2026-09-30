@@ -123,7 +123,7 @@ try {
  $accountMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $accountCondition)
  if ($accountMatches.Count -ne 1) { throw 'selector_ambiguity' }
  $account=$accountMatches[0]; Assert-Owned $account
- try { $sel=$account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.Selection; $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $master=Token ([string]$sel[0].Current.Name) } } catch { throw 'selector_account' }
+ try { $sel=@($account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()); $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $master=Token ([string]$sel[0].Current.Name) } } catch { throw 'selector_account' }
  $instrumentMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $instrumentCondition)
  if ($instrumentMatches.Count -ne 1) { throw 'selector_ambiguity' }
  $instrumentNode=$instrumentMatches[0]; Assert-Owned $instrumentNode
