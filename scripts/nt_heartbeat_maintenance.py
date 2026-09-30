@@ -15,6 +15,8 @@ import json
 import os
 import re
 import time
+import math
+import uuid
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -22,6 +24,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 OPERATION = "heartbeat_addon_deploy"
 HOST = "nt-windows"
 MAX_WINDOW_SECONDS = 900
+EXPECTED_VERSION = "v2026.09.30"
 STAGED_SOURCE = r"C:\ralph-deploy\RalphTickHeartbeatExporter.cs"
 NATIVE_SOURCE = r"%USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -55,7 +58,10 @@ def _sha(value: Any, name: str) -> str:
 def _timestamp(value: Any, name: str) -> float:
     if type(value) not in (int, float) or isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PolicyError(f"invalid {name}")
-    return float(value)
+    value = float(value)
+    if not math.isfinite(value):
+        raise PolicyError(f"invalid {name}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -63,6 +69,7 @@ class MaintenanceGrant:
     request_id: str
     operation: str
     host: str
+    machine_hostname: str
     user_sid: str
     nt_pid: int
     session_id: int
@@ -81,6 +88,7 @@ class MaintenanceGrant:
     firm_approval: str
     copier_approval: str
     slippage_approval: str
+    market_closed_approval: str
     signature: str
 
     def unsigned(self) -> dict[str, Any]:
@@ -105,7 +113,7 @@ def canonical_request(value: Mapping[str, Any] | MaintenanceGrant) -> bytes:
 
 
 def sign_request(request: Mapping[str, Any], secret: bytes) -> str:
-    if not isinstance(secret, bytes) or not secret:
+    if not isinstance(secret, bytes) or len(secret) < 32:
         raise PolicyError("secret is required")
     return hmac.new(secret, canonical_request(request), hashlib.sha256).hexdigest()
 
@@ -116,12 +124,14 @@ def _parse(raw: Mapping[str, Any], now: float) -> MaintenanceGrant:
     expected = {f.name for f in MaintenanceGrant.__dataclass_fields__.values()}
     if set(raw) != expected:
         raise PolicyError("extra or missing request fields")
-    string_fields = ("request_id", "operation", "host", "ref", "version", "firm_approval", "copier_approval", "slippage_approval", "signature")
+    string_fields = ("request_id", "operation", "host", "machine_hostname", "ref", "version", "firm_approval", "copier_approval", "slippage_approval", "market_closed_approval", "signature")
     vals = {n: _strict_string(raw[n], n) for n in string_fields}
     if vals["operation"] != OPERATION or vals["host"] != HOST:
         raise PolicyError("operation or host is not permitted")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", vals["request_id"]):
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", vals["request_id"]):
         raise PolicyError("invalid request_id")
+    if vals["machine_hostname"] != HOST or vals["version"] != EXPECTED_VERSION or not re.fullmatch(r"[0-9a-f]{40}", vals["ref"]):
+        raise PolicyError("machine, version, or ref is not permitted")
     sid = _strict_string(raw["user_sid"], "user_sid")
     if not _SID.fullmatch(sid):
         raise PolicyError("invalid user_sid")
@@ -144,13 +154,13 @@ def _parse(raw: Mapping[str, Any], now: float) -> MaintenanceGrant:
     issued, expires = _timestamp(raw["issued_at"], "issued_at"), _timestamp(raw["expires_at"], "expires_at")
     if issued > now + 1e-6 or expires <= now or expires <= issued or expires - issued > MAX_WINDOW_SECONDS:
         raise PolicyError("invalid or expired window")
-    if any(not vals[n] for n in ("firm_approval", "copier_approval", "slippage_approval")):
+    if any(not vals[n] for n in ("firm_approval", "copier_approval", "slippage_approval", "market_closed_approval")):
         raise PolicyError("all owner approvals are required")
     return MaintenanceGrant(**vals, **ints, user_sid=sid, native_accounts=tuple(accounts), issued_at=issued, expires_at=expires)
 
 
 def validate_grant(raw: Mapping[str, Any] | MaintenanceGrant, *, secret: bytes, now: float | None = None) -> MaintenanceGrant:
-    if not isinstance(secret, bytes) or not secret:
+    if not isinstance(secret, bytes) or len(secret) < 32:
         raise PolicyError("trusted secret injection is required")
     now = time.time() if now is None else now
     signed_payload = raw.unsigned() if isinstance(raw, MaintenanceGrant) else raw
@@ -177,7 +187,17 @@ class AppendOnlyJournal:
             os.fsync(handle.fileno())
 
     def claim(self, grant: MaintenanceGrant) -> None:
-        # One-shot is enforced by the reader and by the journal, including crashes.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink() or self.path.parent.is_symlink():
+            raise PolicyError("unsafe journal path")
+        claim = self.path.with_name(self.path.name + "." + grant.request_id + ".claim")
+        try:
+            fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError as exc:
+            raise PolicyError("request already claimed") from exc
+        with os.fdopen(fd, "w") as handle:
+            json.dump({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claimed_at": time.time()}, handle, separators=(",", ":"))
+            handle.flush(); os.fsync(handle.fileno())
         self.append({"event": "claim", "request_id": grant.request_id, "operation": OPERATION, "claimed_at": time.time()})
 
 
@@ -213,13 +233,13 @@ class NativeRiskReader:
 
     @staticmethod
     def _accounts(raw: Any) -> list[dict[str, Any]]:
-        if type(raw) is not list or not raw:
+        if type(raw) is not dict or set(raw) != {"success", "accounts"} or raw["success"] is not True or type(raw["accounts"]) is not list or not raw["accounts"]:
             raise PolicyError("native account inventory unavailable")
         out = []
-        for row in raw:
+        for row in raw["accounts"]:
             if type(row) is not dict or set(row) != {"id", "name", "status"}:
                 raise PolicyError("malformed native account row")
-            if type(row["id"]) is not str or type(row["name"]) is not str or type(row["status"]) is not str or not row["id"] or not row["name"]:
+            if type(row["id"]) is not int or type(row["name"]) is not str or type(row["status"]) is not str or not row["name"]:
                 raise PolicyError("malformed native account identity")
             out.append(dict(row))
         if len({(r["id"], r["name"]) for r in out}) != len(out):
@@ -232,12 +252,15 @@ class NativeRiskReader:
         started = self.clock()
         before = self._accounts(self.client.get_accounts(raise_on_degraded=True))
         expected = set(scope.native_accounts)
-        if {r["name"] for r in before} != expected or any(r["status"] != "Connected" for r in before):
-            raise PolicyError("native account inventory mismatch or disconnected")
+        if {r["name"] for r in before} != expected or any(r["status"] != "Enabled" for r in before):
+            raise PolicyError("native account inventory mismatch or disabled")
         rows = []
         for account in before:
-            positions = self.client.get_positions(account["id"], raise_on_degraded=True)
-            orders = self.client.get_orders(account["id"], raise_on_degraded=True)
+            detail = self.client.get_account_detail(account["name"], raise_on_degraded=True)
+            if type(detail) is not dict or detail.get("connectionStatus") != "Connected":
+                raise PolicyError("account is not connected")
+            positions = self.client.get_positions(account["name"], raise_on_degraded=True)
+            orders = self.client.get_orders(account["name"], raise_on_degraded=True)
             # Native position objects are deliberately opaque: only an exact
             # empty list proves flatness. Any row, malformed or otherwise, is
             # unsafe to interpret.
@@ -266,12 +289,7 @@ def _risk_clear(scope: MaintenanceGrant, inventory: Mapping[str, Any]) -> None:
             raise PolicyError("positions or nonterminal orders present")
 
 
-def execute_maintenance(grant: Mapping[str, Any] | MaintenanceGrant, signature: str | None = None, *, secret: bytes, journal: AppendOnlyJournal, backend: Backend, risk_gate: RiskReader, recorded_session_factory: Callable[[MaintenanceGrant], Session], clock: Callable[[], float] = time.time) -> Mapping[str, Any]:
-    if isinstance(grant, Mapping) and signature is not None:
-        if "signature" in grant or signature != grant.get("signature"):
-            raise PolicyError("signature must be supplied in the signed request exactly once")
-        grant = dict(grant)
-        grant["signature"] = signature
+def execute_maintenance(grant: Mapping[str, Any] | MaintenanceGrant, *, secret: bytes, journal: AppendOnlyJournal, backend: Backend, risk_gate: RiskReader, recorded_session_factory: Callable[[MaintenanceGrant], Session], clock: Callable[[], float] = time.time, kill_switch: Callable[[], bool] = lambda: True) -> Mapping[str, Any]:
     scope = validate_grant(grant, secret=secret, now=clock())
     # A journal implementation must reject a second claim; this default one does
     # so by inspecting prior records, while still appending before mutation.
@@ -281,6 +299,8 @@ def execute_maintenance(grant: Mapping[str, Any] | MaintenanceGrant, signature: 
     journal.claim(scope)
     session = recorded_session_factory(scope)
     def check() -> None:
+        if kill_switch():
+            raise PolicyError("maintenance kill switch active")
         validate_grant(scope, secret=secret, now=clock())
         inventory = risk_gate.read(scope, raise_on_degraded=True)
         _risk_clear(scope, inventory)

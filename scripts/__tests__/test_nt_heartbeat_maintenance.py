@@ -10,15 +10,17 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 import nt_heartbeat_maintenance as m
 
 
-SECRET = b"owner-only-test-secret"
+SECRET = b"owner-only-test-secret-0123456789012345"
 
 
 def request(**changes):
     value = {
-        "request_id": "req-1977-1", "operation": m.OPERATION, "host": m.HOST,
+        "request_id": "123e4567-e89b-12d3-a456-426614174000", "operation": m.OPERATION, "host": m.HOST,
+        "machine_hostname": m.HOST,
         "user_sid": "S-1-5-21-1", "nt_pid": 42, "session_id": 7,
-        "process_start_ticks": 99, "ref": "main", "artifact_sha": "a" * 64,
-        "version": "2026.09.30", "staged_source_path": m.STAGED_SOURCE,
+        "process_start_ticks": 99, "ref": "e" * 40, "artifact_sha": "a" * 64,
+        "version": m.EXPECTED_VERSION, "staged_source_path": m.STAGED_SOURCE,
+        "market_closed_approval": "owner-closed",
         "source_path": m.NATIVE_SOURCE, "old_source_sha": "b" * 64,
         "fills_sha": "c" * 64, "compile_input_digest": "d" * 64,
         "native_accounts": ["Apex-1", "Apex-2"], "issued_at": 100.0,
@@ -46,9 +48,10 @@ class Client:
         self.n = 0
     def get_accounts(self, *, raise_on_degraded):
         self.n += 1
-        return [{"id": "1", "name": "Apex-1", "status": "Connected"}, {"id": "2", "name": "Apex-2", "status": "Connected"}]
-    def get_positions(self, account_id, *, raise_on_degraded): return []
-    def get_orders(self, account_id, *, raise_on_degraded): return []
+        return {"success": True, "accounts": [{"id": 1, "name": "Apex-1", "status": "Enabled"}, {"id": 2, "name": "Apex-2", "status": "Enabled"}]}
+    def get_account_detail(self, name, *, raise_on_degraded): return {"connectionStatus": "Connected"}
+    def get_positions(self, account_name, *, raise_on_degraded): return []
+    def get_orders(self, account_name, *, raise_on_degraded): return []
 
 
 def test_native_reader_requires_exact_empty_native_lists():
@@ -90,11 +93,10 @@ def test_end_to_end_claims_before_mutation_and_is_one_shot(tmp_path):
     path = tmp_path / "journal.jsonl"
     backend, sessions = Backend(), []
     out = m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
-        risk_gate=Risk(), recorded_session_factory=lambda g: (sessions.append(Session(g)) or sessions[-1]), clock=lambda: 200)
+            risk_gate=Risk(), recorded_session_factory=lambda g: (sessions.append(Session(g)) or sessions[-1]), clock=lambda: 200, kill_switch=lambda: False)
     assert out == {"verified": True}
     assert json.loads(path.read_text().splitlines()[0])["event"] == "claim"
     assert backend.calls == ["preflight", "backup", "migrate_auth", "replace_source", "compile", "close", "launch", "verify"]
     with pytest.raises(m.PolicyError):
         m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
-            risk_gate=Risk(), recorded_session_factory=lambda g: Session(g), clock=lambda: 200)
-
+            risk_gate=Risk(), recorded_session_factory=lambda g: Session(g), clock=lambda: 200, kill_switch=lambda: False)
