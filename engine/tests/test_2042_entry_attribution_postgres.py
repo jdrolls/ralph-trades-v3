@@ -93,6 +93,11 @@ def pg(monkeypatch):
                     closed_at timestamp without time zone,
                     quantity integer NOT NULL, stop_order_id text, take_profit_order_id text
                 );
+                CREATE TABLE live_fills (
+                    id bigserial PRIMARY KEY, live_order_id integer NOT NULL,
+                    quantity integer NOT NULL, price numeric NOT NULL,
+                    filled_at timestamp without time zone NOT NULL
+                );
                 CREATE TABLE nt_executions (
                     id bigserial PRIMARY KEY, execution_id text NOT NULL,
                     order_id text, account text NOT NULL, instrument text NOT NULL,
@@ -992,7 +997,12 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
 
     _seed_accounts(pg)
     claim_time = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
+    entry_time = datetime.now(UTC) - timedelta(seconds=1)
     exit_time = datetime.now(UTC) + timedelta(seconds=5)
+    _order(pg, 777, entry_time, qty=1, action="Sell")
+    _fill(pg, "x-post-entry", "NT-POST-ENTRY", entry_time, 65.0,
+          order_link=777, side="Short")
+    _event(pg, "NT-POST-ENTRY", entry_time, action="Sell")
     with pg.cursor() as cur:
         cur.execute("""
             ALTER TABLE live_strategies
@@ -1014,10 +1024,13 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
               (id, live_strategy_id, effective_account, contract_symbol, opened_at,
                quantity, avg_entry_price, entry_v0_mark, stop_order_id)
             VALUES (902,10,'Broker-A','SI.v.0',%s,-1,65.0,65.0,'NT-SL');
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (777,1,65.0,%s);
             INSERT INTO nt_order_events
               (order_id, account, instrument, order_action, order_state, quantity, nt_time)
             VALUES ('NT-POST-EXIT','Broker-A','SI DEC26','BuyToCover','Filled',1,%s);
-        """, (claim_time, claim_time - timedelta(minutes=1), exit_time))
+        """, (claim_time, entry_time.replace(tzinfo=None),
+              entry_time.replace(tzinfo=None), exit_time))
     pg.commit()
 
     class _Session:
@@ -1083,7 +1096,7 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
     )
     pending = {
         "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 777,
-        "quantity": 1, "action": "sell", "placed_at": datetime.utcnow() - timedelta(seconds=1),
+        "quantity": 1, "action": "Sell", "placed_at": datetime.utcnow() - timedelta(seconds=1),
         "_unconfirmed_entry_quarantined": True,
     }
     executor.strategies = [strategy]
@@ -1125,3 +1138,111 @@ def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkey
         """)
         later = cur.fetchone()
     assert later == (0, 1, 0, 3.75)
+
+
+@pytest.mark.parametrize(
+    ("old_position_price", "old_position_contract", "expected_status"),
+    [
+        (99.0, "SI", "open_position_basis_mismatch"),
+        (101.0, "SI", "open_position_time_mismatch"),
+        (101.0, "SI MAR27", "open_position_contract_mismatch"),
+    ],
+    ids=["different-basis", "same-basis-different-entry-time", "different-expiry"],
+)
+def test_post_session_does_not_assign_older_open_row_to_new_pending_trip(
+    pg, monkeypatch, old_position_price, old_position_contract, expected_status,
+):
+    """An older same-account/root position cannot satisfy a newer pending order."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    old_entry = T0
+    new_entry = T0 + timedelta(seconds=80)
+    claim_time = datetime.now(UTC).replace(tzinfo=None)
+    _order(pg, 700, old_entry, qty=1, action="Sell")
+    _fill(pg, "x-old-short", "NT-OLD-SHORT", old_entry, 99.0,
+          order_link=700, side="Short")
+    _event(pg, "NT-OLD-SHORT", old_entry, action="Sell")
+    _order(pg, 701, new_entry, qty=1, action="Sell")
+    _fill(pg, "x-new-short", "NT-NEW-SHORT", new_entry, 101.0,
+          order_link=701, side="Short")
+    _event(pg, "NT-NEW-SHORT", new_entry, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_positions ADD COLUMN avg_entry_price numeric;
+            INSERT INTO live_positions
+              (id, live_strategy_id, effective_account, contract_symbol, opened_at,
+               quantity, avg_entry_price)
+            VALUES (903,10,'Broker-A',%s,%s,-1,%s);
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (700,1,99.0,%s),(701,1,101.0,%s);
+            UPDATE live_strategies
+               SET current_position=-1, orphan_quarantined_at=%s,
+                   orphan_recovery_suppressed=FALSE
+             WHERE id=10;
+        """, (old_position_contract, old_entry.replace(tzinfo=None), old_position_price,
+              old_entry.replace(tzinfo=None), new_entry.replace(tzinfo=None), claim_time))
+    pg.commit()
+
+    class _Session:
+        def is_active(self):
+            return False
+
+    class _CT:
+        async def get_positions(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            return [SimpleNamespace(instrument="SI DEC26", net_pos=-1)]
+
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.ct_trader = _CT()
+    executor.broker = "crosstrade"
+    executor.strategies = []
+    executor._pending_orders = []
+    executor._flatten_pending = set()
+    executor._post_session_flatten_failures = {}
+    executor._consecutive_failures = {}
+    executor._flatten_cross_close_risk = lambda *_args, **_kwargs: False
+    executor._flatten_with_verify = AsyncMock(return_value=True)
+    executor._book_verified_flatten = MagicMock(return_value=True)
+    executor._notify_flatten_deadline_missed = AsyncMock(return_value=True)
+    executor._notify_post_session_flatten_stuck = AsyncMock(return_value=True)
+    executor._update_position_prices = AsyncMock(return_value=None)
+    executor._try_nt_entry_only_recovery = MagicMock(return_value=True)
+    strategy = SimpleNamespace(
+        id=10, current_position=-1, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", live_instrument_id="SI.v.0",
+        orphan_quarantined_at=claim_time, orphan_recovery_suppressed=False,
+        _session_close_recovery_suppressed=False, session=_Session(),
+    )
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 701,
+        "quantity": 1, "action": "Sell", "placed_at": new_entry.replace(tzinfo=None),
+        "_unconfirmed_entry_quarantined": True,
+    }
+    executor.strategies = [strategy]
+    executor._pending_orders = [pending]
+
+    evidence = executor._lookup_bound_entry_fills(
+        701, "Broker-A", "SI", "Sell", 1, 10,
+    )
+    assert evidence["status"] == "matched", "new pending's native identity is exact"
+    ownership = executor._pending_entry_open_position_match(pending)
+    assert ownership["status"] == expected_status
+
+    asyncio.run(executor._check_fills_crosstrade())
+
+    assert pending in executor._pending_orders
+    executor._flatten_with_verify.assert_not_awaited()
+    executor._book_verified_flatten.assert_not_called()
+    executor._try_nt_entry_only_recovery.assert_not_called()
+    assert strategy.current_position == -1
+    with pg.cursor() as cur:
+        cur.execute("""
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE closed_at IS NULL),
+                   MAX(avg_entry_price)
+              FROM live_positions WHERE live_strategy_id=10
+        """)
+        assert cur.fetchone() == (1, 1, Decimal(str(old_position_price)))

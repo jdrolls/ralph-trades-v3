@@ -16747,6 +16747,7 @@ class StrategyExecutor:
                 "status": "matched", "price": total_value / total_quantity,
                 "nt_time": min_time,
                 "quantity": total_quantity, "native_order_id": next(iter(native_ids)),
+                "native_instrument": next(iter(native_instruments)),
             }
         except Exception as e:  # noqa: BLE001 — fail closed on evidence read errors
             log.warning(
@@ -18303,6 +18304,137 @@ class StrategyExecutor:
             )
         return False
 
+    def _pending_entry_open_position_match(self, pending: dict) -> dict:
+        """Read-only proof that an exact pending native entry owns the open row.
+
+        ``live_positions`` has no source-order FK. For a position booked before
+        its in-memory pending marker was set, corroborate the exact bound
+        live_order/native cluster against every durable entry field available:
+        strategy/account/root, signed full quantity, weighted native basis, and
+        native minimum-fill timestamp. Anything less remains ambiguous.
+        """
+        from sqlalchemy import text
+
+        strategy = pending.get("strategy")
+        if not strategy:
+            return {"status": "missing_strategy"}
+        instrument = pending.get("instrument", strategy.instrument_id)
+        action = pending.get("action", "")
+        account = str(getattr(strategy, "broker_account_name", "") or "").strip()
+        if not account or action not in ("Buy", "Sell"):
+            return {"status": "missing_identity"}
+        evidence = self._lookup_bound_entry_fills(
+            pending.get("order_db_id"), account, instrument.replace(".v.0", ""),
+            action, pending.get("quantity"), strategy.id,
+        )
+        if evidence.get("status") != "matched":
+            return {"status": evidence.get("status", "entry_unmatched")}
+        try:
+            with get_db() as db:
+                positions = db.execute(text("""
+                    SELECT id, quantity, avg_entry_price, opened_at,
+                           contract_symbol, effective_account
+                      FROM live_positions
+                     WHERE live_strategy_id = :strategy_id
+                       AND closed_at IS NULL
+                     ORDER BY opened_at ASC, id ASC
+                """), {"strategy_id": strategy.id}).fetchall()
+            if len(positions) != 1:
+                return {"status": "open_position_count_mismatch", "count": len(positions)}
+            row = positions[0]
+            expected_quantity = int(evidence["quantity"])
+            if action == "Sell":
+                expected_quantity = -expected_quantity
+            row_account = str(getattr(row, "effective_account", None) or "").strip()
+            if not row_account or row_account.casefold() != account.casefold():
+                return {"status": "open_position_account_mismatch"}
+            position_contract_raw = " ".join(
+                str(getattr(row, "contract_symbol", None) or "").strip().split()
+            )
+            position_contract = position_contract_raw.upper()
+            if not instrument_matches(position_contract_raw, instrument):
+                return {"status": "open_position_contract_root_mismatch"}
+            # Production live_positions rows normally retain only the strategy
+            # root (or its `.v.0` symbol). If a row does retain an explicit full
+            # contract, require it to match the exact native contract cluster.
+            if " " in position_contract and not position_contract.endswith(".V.0"):
+                native_contract = " ".join(
+                    str(evidence.get("native_instrument") or "").strip().upper().split()
+                )
+                if position_contract != native_contract:
+                    return {"status": "open_position_contract_mismatch"}
+            if int(row.quantity) != expected_quantity:
+                return {"status": "open_position_quantity_mismatch"}
+            if int(getattr(strategy, "current_position", 0) or 0) != expected_quantity:
+                return {"status": "strategy_position_mismatch"}
+            position_price = float(row.avg_entry_price)
+            entry_price = float(evidence["price"])
+            if (
+                not math.isfinite(position_price) or position_price <= 0
+                or not math.isclose(position_price, entry_price, rel_tol=1e-9, abs_tol=1e-8)
+            ):
+                return {"status": "open_position_basis_mismatch"}
+            opened_at = row.opened_at
+            native_time = evidence.get("nt_time")
+            if opened_at is None or native_time is None:
+                return {"status": "open_position_time_missing"}
+            opened_at = (
+                opened_at.replace(tzinfo=timezone.utc)
+                if opened_at.tzinfo is None else opened_at.astimezone(timezone.utc)
+            )
+            native_time = (
+                native_time.replace(tzinfo=timezone.utc)
+                if native_time.tzinfo is None else native_time.astimezone(timezone.utc)
+            )
+            if opened_at != native_time:
+                return {"status": "open_position_time_mismatch"}
+            # live_positions has a virtual/root-only contract symbol, so it
+            # cannot repeat the native expiry. The exact source-keyed receipt
+            # preserves that bridge: require its one durable row to match the
+            # native cluster's weighted basis, total quantity and exact UTC
+            # minimum-fill timestamp before using the open row as this source.
+            with get_db() as db:
+                fills = db.execute(text("""
+                    SELECT live_order_id, quantity, price, filled_at
+                      FROM live_fills
+                     WHERE live_order_id = :order_id
+                     ORDER BY filled_at ASC, id ASC
+                """), {"order_id": int(pending["order_db_id"])}).fetchall()
+            if len(fills) != 1:
+                return {"status": "source_receipt_count_mismatch", "count": len(fills)}
+            fill = fills[0]
+            fill_time = fill.filled_at
+            if fill_time is None:
+                return {"status": "source_receipt_time_missing"}
+            fill_time = (
+                fill_time.replace(tzinfo=timezone.utc)
+                if fill_time.tzinfo is None else fill_time.astimezone(timezone.utc)
+            )
+            try:
+                receipt_price = float(fill.price)
+                receipt_quantity = int(fill.quantity)
+            except (TypeError, ValueError):
+                return {"status": "source_receipt_invalid"}
+            if (
+                int(fill.live_order_id) != int(pending["order_db_id"])
+                or receipt_quantity != int(evidence["quantity"])
+                or not math.isfinite(receipt_price)
+                or not math.isclose(receipt_price, entry_price, rel_tol=1e-9, abs_tol=1e-8)
+                or fill_time != native_time
+            ):
+                return {"status": "source_receipt_mismatch"}
+            return {
+                "matched": True, "status": "matched",
+                "position_id": int(row.id),
+                "native_order_id": evidence["native_order_id"],
+            }
+        except Exception as exc:  # noqa: BLE001 — identity read errors fail closed
+            log.warning(
+                "pending_open_position_identity_read_failed: strategy_id=%d live_order_id=%s error_type=%s",
+                strategy.id, pending.get("order_db_id"), type(exc).__name__,
+            )
+            return {"status": "read_error"}
+
     def _try_nt_entry_only_recovery(self, pending: dict) -> bool:
         """Issue #352: NT-execution-backed entry-only recovery for CT-lag misses.
 
@@ -18486,11 +18618,44 @@ class StrategyExecutor:
                     and not recovered_entry
                     and int(getattr(strategy, "current_position", 0) or 0) != 0
                 ):
-                    # The exact live-order booker may have committed this
-                    # strategy position before the pending receipt gained the
-                    # recovery-only marker. Preserve that durable booking as
-                    # proof and never replay entry-only recovery after the
-                    # close makes current_position zero.
+                    # A nonzero seat position by itself does not prove this
+                    # pending order owns the account's current CT exposure. Tie
+                    # the pending live_order/native cluster to the one durable
+                    # open row by its exact account, root, signed size, basis,
+                    # and native entry timestamp before authorizing a close.
+                    ownership = self._pending_entry_open_position_match(pending)
+                    if not ownership.get("matched"):
+                        log.critical(
+                            "post_session_pending_entry_open_position_mismatch: strategy_id=%d "
+                            "live_order_id=%s instrument=%s reason=%s — retaining pending; no close sent",
+                            strategy.id, pending.get("order_db_id"), instrument,
+                            ownership.get("status", "unverified"),
+                        )
+                        if (
+                            not pending.get("_unconfirmed_entry_quarantined")
+                            and not getattr(strategy, "orphan_recovery_suppressed", False)
+                            and self._quarantine_unconfirmed_entry(
+                                strategy, instrument, pending.get("order_db_id", 0),
+                            )
+                        ):
+                            pending["_unconfirmed_entry_quarantined"] = True
+                        try:
+                            await self._notify_flatten_deadline_missed(
+                                strategy, strategy.live_instrument_id or strategy.instrument_id,
+                                "broker exposure and the current open ledger row cannot be proven to belong "
+                                "to this pending native entry; no closeposition was sent",
+                                alert_class="entry_identity_unresolved",
+                            )
+                        except Exception as _page_error:  # noqa: BLE001 — pending state remains authoritative
+                            log.error(
+                                "post_session_position_ownership_page_failed: strategy_id=%d error_type=%s",
+                                strategy.id, type(_page_error).__name__,
+                            )
+                        continue
+                    # The exact live-order booker committed this durable row
+                    # before the pending receipt gained its recovery marker.
+                    # Preserve that proof before close makes current_position 0;
+                    # entry-only recovery must never recreate the closed row.
                     pending["_nt_entry_recovered"] = True
                     recovered_entry = True
                 if (
