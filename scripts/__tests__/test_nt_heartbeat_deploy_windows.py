@@ -43,6 +43,7 @@ class Probe:
     def now(self): return self.t
     def sleep(self, seconds): self.t += seconds
     def input_hashes(self): return {"fills_sha": "b" * 64, "all_custom_sha": "c" * 64}
+    def runtime_receipt(self, pid): return getattr(self, "runtime", None)
 
 
 class UI:
@@ -93,7 +94,7 @@ def test_compile_requires_one_action_each_and_detects_failure():
     old = ui.ui_action
     def compile_action(name):
         result = old(name)
-        if name == "compile_f5": p.files[DLL] = (s["version"] + " RalphTickHeartbeatExporter HEARTBEAT_TICK heartbeat-config-").encode("utf-16") ; p.mtimes[DLL] = 3
+        if name == "compile_f5": p.files[DLL] = (s["version"] + " RalphTickHeartbeatExporter HEARTBEAT_TICK HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN").encode("utf-16") ; p.mtimes[DLL] = 3
         return result
     ui.ui_action = compile_action
     out = b.compile(s, ui); assert out["dll_sha256"]
@@ -114,3 +115,18 @@ def test_close_timeout_never_kills_and_verify_rejects_stale_process_or_receipt()
 def test_launch_uses_fixed_exe():
     p = Probe(); b, s = ready(p); b.launch(s)
     assert p.actions == [("launch", EXE, s["user_sid"], s["session"])]
+
+
+def test_verify_accepts_actual_four_field_runtime_receipt():
+    p = Probe(); b, s = ready(p); b.replace_source(s)
+    p.mtimes[DLL] = 2
+    p.files[DLL] = (s["version"] + " RalphTickHeartbeatExporter HEARTBEAT_TICK HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN").encode("utf-16")
+    b._dll_sha = hashlib.sha256(p.files[DLL]).hexdigest()
+    ticks = 621355968000000000 + 20 * 10_000_000
+    p.proc = [{"name": "NinjaTrader.exe", "pid": 99, "start_ticks": ticks, "user_sid": s["user_sid"], "session": s["session"]}]
+    p.runtime = {"addonVersion": s["version"], "ntPid": 99, "ntStartUnixSeconds": 20, "configured": True}
+    assert b.verify(s)["verified"] is True
+    for key, value in (("ntPid", 98), ("ntStartUnixSeconds", 19), ("addonVersion", "old"), ("configured", 1)):
+        p.runtime[key] = value
+        with pytest.raises(DeployError): b.verify(s)
+        p.runtime[key] = {"ntPid": 99, "ntStartUnixSeconds": 20, "addonVersion": s["version"], "configured": True}[key]

@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ STAGED = r"C:\ralph-deploy\RalphTickHeartbeatExporter.cs"
 DLL = r"C:\Users\Administrator\Documents\NinjaTrader 8\bin\Custom\NinjaTrader.Custom.dll"
 BACKUP = r"C:\ProgramData\Ralph\heartbeat-deploy\backups"
 EXE = r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.exe"
-REQUIRED_MARKERS = ("RalphTickHeartbeatExporter", "HEARTBEAT_TICK", "heartbeat-config-")
+REQUIRED_MARKERS = ("RalphTickHeartbeatExporter", "HEARTBEAT_TICK", "HEARTBEAT_POSTED", "RALPH_NT_WEBHOOK_TOKEN")
 
 
 class DeployError(RuntimeError):
@@ -101,6 +102,7 @@ class WindowsProbe(Protocol):
     def launch(self, executable: str, *, user_sid: str, session: str) -> None: ...
     def now(self) -> float: ...
     def sleep(self, seconds: float) -> None: ...
+    def runtime_receipt(self, pid: int) -> Mapping[str, Any] | None: ...
 
 
 class NativeWindowsProbe:
@@ -147,6 +149,14 @@ class NativeWindowsProbe:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
     def write_receipt(self, path: str, receipt: Mapping[str, Any]) -> None: raise DeployError("receipts are read-only")
+    def runtime_receipt(self, pid: int) -> Mapping[str, Any] | None:
+        base = os.environ.get("LOCALAPPDATA")
+        if not base: raise DeployError("LOCALAPPDATA unavailable")
+        path = Path(base) / "Ralph" / "TickHeartbeat" / f"heartbeat-config-{pid}.json"
+        _safe_tree(self, str(path))
+        try: return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError: return None
+        except (OSError, ValueError) as exc: raise DeployError("runtime receipt unreadable") from exc
     def identity(self) -> Mapping[str, Any]:
         import ctypes
         import ctypes.wintypes
@@ -169,7 +179,7 @@ class NativeWindowsProbe:
             try:
                 rows.append({"pid": p.info["pid"], "name": p.info["name"], "user_sid": self._process_sid(p.info["pid"]),
                              "session": str(self._session_id(p.info["pid"])),
-                             "start_ticks": int(p.info["create_time"])})
+                             "start_ticks": self._process_start_ticks(p.info["pid"])})
             except (self._psutil.Error, OSError): continue
         return rows
     @staticmethod
@@ -193,8 +203,30 @@ class NativeWindowsProbe:
         sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.wintypes.LPVOID))[0]; text = ctypes.wintypes.LPWSTR()
         if not a.ConvertSidToStringSidW(sid_ptr, ctypes.byref(text)): raise DeployError("process SID conversion failed")
         return text.value
+    @staticmethod
+    def _process_start_ticks(pid: int) -> int:
+        import ctypes
+        import ctypes.wintypes
+        k = ctypes.windll.kernel32; handle = k.OpenProcess(0x1000, False, pid)
+        if not handle: raise DeployError("process time unavailable")
+        creation, exit_time, kernel_time, user_time = (ctypes.wintypes.FILETIME() for _ in range(4))
+        try:
+            if not k.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_time), ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                raise DeployError("process time unavailable")
+            value = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return 116444736000000000 + value
+        finally: k.CloseHandle(handle)
     def launch(self, executable: str, *, user_sid: str, session: str) -> None:
-        raise DeployError("native launch requires reviewed attended launcher")
+        if executable != EXE: raise DeployError("fixed NinjaTrader executable required")
+        _safe_tree(self, executable)
+        actual = self.identity()
+        if actual.get("user_sid") != user_sid or str(self._session_id(os.getpid())) != str(session):
+            raise DeployError("launch identity/session mismatch")
+        if any(str(x.get("name", "")).lower() in {"ninjatrader", "ninjatrader.exe"} for x in self.processes()):
+            raise DeployError("NinjaTrader process still present")
+        subprocess.Popen([executable], cwd=str(Path(executable).parent), shell=False,
+                         close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
     def now(self) -> float: return time.time()
     def sleep(self, seconds: float) -> None: time.sleep(seconds)
     def input_hashes(self) -> Mapping[str, str]:
@@ -243,6 +275,7 @@ class Backend:
         if timeout <= 0: raise DeployError("timeout must be positive")
         self._scope: Scope | None = None
         self._receipt: dict[str, Any] = {}
+        self._dll_sha: str | None = None
 
     def _require(self, scope: Scope) -> None:
         if self._scope is not None and scope != self._scope: raise DeployError("scope changed")
@@ -334,7 +367,8 @@ class Backend:
         staged, sh = _source(self.p, STAGED); active, ah = _source(self.p, ACTIVE)
         _input_hashes(self.p, s)
         if sh != s.artifact_sha or ah != s.artifact_sha: raise DeployError("compile source pins changed")
-        return MappingProxyType({"dll_sha256": _digest(dll), "mtime": self.p.inspect_path(DLL).get("mtime")})
+        self._dll_sha = _digest(dll)
+        return MappingProxyType({"dll_sha256": self._dll_sha, "mtime": self.p.inspect_path(DLL).get("mtime")})
 
     def close(self, scope: Mapping[str, Any], session: Any) -> Mapping[str, Any]:
         s = Scope.from_mapping(scope); self._guard(s)
@@ -354,18 +388,19 @@ class Backend:
         s = Scope.from_mapping(scope); self._guard(s, process=False)
         _, source_sha = _source(self.p, ACTIVE); dll = self.p.read_bytes(DLL)
         text = dll.decode("utf-16", "ignore") + dll.decode("utf-8", "ignore")
-        if source_sha != s.artifact_sha or s.version not in text: raise DeployError("post-launch artifact mismatch")
-        candidates = [x for x in self.p.processes() if x.get("name") == "NinjaTrader" and x.get("user_sid") == s.user_sid and x.get("session") == s.session]
-        if len(candidates) != 1 or candidates[0].get("start_ticks", -1) <= self.p.inspect_path(DLL).get("mtime", -1):
+        if source_sha != s.artifact_sha or s.version not in text or (self._dll_sha is not None and _digest(dll) != self._dll_sha): raise DeployError("post-launch artifact mismatch")
+        candidates = [x for x in self.p.processes() if str(x.get("name", "")).lower() in {"ninjatrader", "ninjatrader.exe"} and x.get("user_sid") == s.user_sid and str(x.get("session")) == str(s.session)]
+        dll_mtime = self.p.inspect_path(DLL).get("mtime", -1)
+        if len(candidates) != 1 or candidates[0].get("start_ticks", -1) <= dll_mtime * 10_000_000 + 621355968000000000:
             raise DeployError("new scoped process is not proven fresh")
-        proc = candidates[0]; receipt = self.p.inspect_path(f"%LOCALAPPDATA%\\Ralph\\TickHeartbeat\\heartbeat-config-{proc['pid']}.json").get("json")
-        if (not isinstance(receipt, Mapping) or receipt.get("pid") != proc["pid"]
-                or receipt.get("startTicks") != proc.get("start_ticks")
-                or receipt.get("addonVersion") != s.version or receipt.get("configured") is not True
-                or receipt.get("sourceSHA") != s.artifact_sha
-                or receipt.get("fillsSHA") != s.fills_sha
-                or receipt.get("allCustomSHA") != s.all_custom_sha):
+        proc = candidates[0]; receipt = self.p.runtime_receipt(proc["pid"])
+        expected_seconds = (proc["start_ticks"] - 621355968000000000) // 10_000_000
+        if (not isinstance(receipt, Mapping) or set(receipt) != {"addonVersion", "ntPid", "ntStartUnixSeconds", "configured"}
+                or type(receipt.get("ntPid")) is not int or receipt.get("ntPid") != proc["pid"]
+                or type(receipt.get("ntStartUnixSeconds")) is not int or receipt.get("ntStartUnixSeconds") != expected_seconds
+                or receipt.get("addonVersion") != s.version or type(receipt.get("configured")) is not bool or receipt.get("configured") is not True):
             raise DeployError("runtime heartbeat receipt missing or stale")
+        _input_hashes(self.p, s)
         return MappingProxyType({"verified": True, "pid": proc["pid"], "version": s.version})
 
 
