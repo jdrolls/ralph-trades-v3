@@ -4,6 +4,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MIGRATION="$ROOT/scripts/migrate_2026-09-04_1700_production_operation_capabilities.sql"
+FORWARD_MIGRATION="$ROOT/scripts/migrate_2026-09-29_1617_exact_copier_repair_scope.sql"
 IMAGE="${IMAGE:-postgres:16-alpine}"
 CONTAINER="ralph-capability-behavior-$$"
 DB="ralph"
@@ -47,6 +48,12 @@ psql_db "$DB" -c "CREATE SCHEMA extensions; CREATE EXTENSION pgcrypto WITH SCHEM
 psql_db "$DB" -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ralph; CREATE TABLE public.application_acl_probe(id integer); GRANT INSERT ON public.application_acl_probe TO ralph;" >/dev/null
 psql_migration "$DB" -v expected_database="$DB" -v capability_owner_role=postgres -v runtime_role=ralph < "$MIGRATION" >/dev/null
 
+# Establish the deployed pre-migration behavior: the old registry accepted a
+# caller-selected copier repair scope. The forward migration below narrows
+# that already-created function in place.
+[[ "$(scalar "$DB" "SELECT public.production_capability_scope_matches_operation('copier_repair', '{\"host\":null,\"account_id\":null,\"instrument\":null,\"order_id\":null,\"copier_id\":\"sim-topology-a\",\"quantity\":null,\"feed\":null,\"side\":null,\"provider\":null}'::jsonb)")" == "t" ]] || { printf 'pre-migration broad copier scope was not accepted\n' >&2; exit 1; }
+psql_migration "$DB" -v expected_database="$DB" < "$FORWARD_MIGRATION" >/dev/null
+
 CAPABILITY_ACL_COUNTS="$(scalar "$DB" "WITH expected(relname) AS (VALUES ('production_capability_kill_switch'), ('production_capability_issuer_config'), ('production_capability_execution_sources'), ('production_capability_risk_attestations'), ('production_capability_authorizations'), ('production_capability_preconditions'), ('production_capability_grants'), ('production_capability_leases'), ('production_capability_intents'), ('production_capability_receipt_outbox'), ('production_capability_receipts'), ('production_capability_audit')), relations AS (SELECT c.oid, c.relacl, c.relowner FROM expected e JOIN pg_class c ON c.relname = e.relname JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public') SELECT (SELECT count(*) FROM relations) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 'ralph'::regrole) || '|' || (SELECT count(*) FROM relations r WHERE has_table_privilege('ralph', r.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 0::oid) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 'ralph_production_capability'::regrole) || '|' || (SELECT count(*) FROM relations r CROSS JOIN LATERAL aclexplode(COALESCE(r.relacl, acldefault('r'::\"char\", r.relowner))) acl WHERE acl.grantee = 'ralph_production_executor'::regrole)")"
 [[ "$CAPABILITY_ACL_COUNTS" == "12|0|0|0|0|0" ]] || { printf 'capability table ACL contract failed: %s\n' "$CAPABILITY_ACL_COUNTS" >&2; exit 1; }
 [[ "$(scalar "$DB" "SELECT has_table_privilege('ralph', 'public.application_acl_probe', 'SELECT,INSERT')")" == "t" ]] || { printf 'migration revoked unrelated ralph application privileges\n' >&2; exit 1; }
@@ -86,11 +93,15 @@ DO $$
 DECLARE provider_scope jsonb := '{"host":"nt-01","account_id":null,"instrument":null,"order_id":null,"copier_id":null,"quantity":null,"feed":null,"side":null,"provider":"ninjatrader"}'::jsonb;
         broker_zero_scope jsonb := '{"host":null,"account_id":"SIM101","instrument":"ES 12-26","order_id":"order-bad","copier_id":null,"quantity":0,"feed":null,"side":null,"provider":null}'::jsonb;
         broker_side_scope jsonb := '{"host":null,"account_id":"SIM101","instrument":"ES 12-26","order_id":null,"copier_id":null,"quantity":1,"feed":null,"side":"hold","provider":null}'::jsonb;
+        copier_exact_scope jsonb := '{"host":"nt-windows","account_id":"SimRalph-147","instrument":"ES 12-26","order_id":null,"copier_id":"test-only:1617:SimRalph-test:ES:SimRalph-147","quantity":null,"feed":null,"side":null,"provider":null}'::jsonb;
+        copier_broad_scope jsonb := '{"host":null,"account_id":null,"instrument":null,"order_id":null,"copier_id":"sim-topology-a","quantity":null,"feed":null,"side":null,"provider":null}'::jsonb;
 BEGIN
   IF public.production_capability_register_authorization('auth-bad-wildcard', '00000000-0000-0000-0000-000000000031', 'proposal-bad-wildcard', 'step-bad', 'provider_stop', repeat('c',64), 'agent-1', NULL, '{"host":"nt-*","account_id":null,"instrument":null,"order_id":null,"copier_id":null,"quantity":null,"feed":null,"side":null,"provider":"ninjatrader"}'::jsonb) THEN RAISE EXCEPTION 'wildcard scope passed'; END IF;
   IF public.production_capability_register_authorization('auth-bad-digest', '00000000-0000-0000-0000-000000000033', 'proposal-bad-digest', 'step-bad', 'provider_stop', repeat('c',64), 'agent-1', NULL, provider_scope) THEN RAISE EXCEPTION 'mismatched authorization digest passed'; END IF;
   IF public.production_capability_register_authorization('auth-bad-quantity', '00000000-0000-0000-0000-000000000032', 'proposal-bad-quantity', 'step-bad', 'broker_close_order', public.production_capability_scope_digest(broker_zero_scope), 'agent-1', 'source-bad', broker_zero_scope) THEN RAISE EXCEPTION 'zero quantity scope passed'; END IF;
   IF public.production_capability_register_authorization('auth-bad-side', '00000000-0000-0000-0000-000000000034', 'proposal-bad-side', 'step-bad', 'broker_place_order', public.production_capability_scope_digest(broker_side_scope), 'agent-1', 'source-bad', broker_side_scope) THEN RAISE EXCEPTION 'invalid placement side scope passed'; END IF;
+  IF NOT public.production_capability_register_authorization('auth-copier-exact', '00000000-0000-0000-0000-000000000035', 'proposal-copier-exact', 'step-copier', 'copier_repair', public.production_capability_scope_digest(copier_exact_scope), 'agent-1', NULL, copier_exact_scope) THEN RAISE EXCEPTION 'exact reserved copier scope rejected'; END IF;
+  IF public.production_capability_register_authorization('auth-copier-broad', '00000000-0000-0000-0000-000000000036', 'proposal-copier-broad', 'step-copier', 'copier_repair', public.production_capability_scope_digest(copier_broad_scope), 'agent-1', NULL, copier_broad_scope) THEN RAISE EXCEPTION 'broad copier scope passed'; END IF;
   IF public.production_capability_register_execution_source('source-too-large','ES 12-26','SIM101','broker_close_order',2147483648,'order-too-large','long') THEN RAISE EXCEPTION 'oversized broker source quantity passed'; END IF;
 END $$;
 SELECT public.production_capability_record_preconditions('proposal-1','step-1','agent-1',ARRAY[]::text[],'evidence-old',clock_timestamp() - interval '61 seconds',NULL,NULL,NULL,NULL,NULL,NULL);
