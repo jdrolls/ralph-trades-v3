@@ -136,7 +136,9 @@ def test_child_is_started_without_a_terminal(monkeypatch):
     calls = {}
     class Child:
         returncode = 0
-        def __init__(self): self.stdout = type("Out", (), {"read": lambda self, n: payload()})()
+        def __init__(self):
+            self.stdout = type("Out", (), {"read": lambda self, n: payload()})()
+            self.stderr = type("Err", (), {"read": lambda self, n: b""})()
         def wait(self, timeout=None): calls["timeout"] = timeout
         def kill(self): calls["killed"] = True
     def fake_popen(argv, **kwargs):
@@ -146,6 +148,30 @@ def test_child_is_started_without_a_terminal(monkeypatch):
     assert scoped.read_child(*IDENTITY)
     assert calls["creationflags"] == getattr(scoped.subprocess, "CREATE_NO_WINDOW", 0)
     assert calls["shell"] is False
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (b"scoped_copier_failure:account_selector", "child_account_selector"),
+    (b"scoped_copier_failure:row_capture", "child_row_capture"),
+    (b"scoped_copier_failure:account-name", "child_failure"),
+    (b"scoped_copier_failure:account_selector\nsecret", "child_failure"),
+    (b"exception: private account data", "child_failure"),
+])
+def test_child_failure_diagnostic_parser_is_fixed_allowlist(raw, expected):
+    assert scoped._failure_code(raw) == expected
+
+
+def test_read_child_maps_only_allowlisted_stage_from_stderr(monkeypatch):
+    class Child:
+        returncode = 1
+        def __init__(self):
+            self.stdout = type("Out", (), {"read": lambda self, n: b""})()
+            self.stderr = type("Err", (), {"read": lambda self, n: b"scoped_copier_failure:account_selector"})()
+        def wait(self, timeout=None): pass
+    monkeypatch.setattr(scoped.subprocess, "Popen", lambda *a, **kw: Child())
+    with pytest.raises(scoped.ScopedInspectionError) as exc:
+        scoped.read_child(*IDENTITY)
+    assert exc.value.code == "child_account_selector"
 
 
 def test_rejects_unknown_row_keys():
@@ -161,8 +187,8 @@ def test_recorded_inspect_maps_scoped_failures_onto_passive_codes(monkeypatch):
     import collect_scoped_copier_discovery as recorded
     import inspect_copier_structure as inspector
     monkeypatch.setattr(scoped, "read_child", lambda *a: (_ for _ in ()).throw(
-        scoped.ScopedInspectionError("child_timeout")))
-    with pytest.raises(inspector.PassiveInspectionError, match="child_timeout"):
+        scoped.ScopedInspectionError("child_account_selector")))
+    with pytest.raises(inspector.PassiveInspectionError, match="child_account_selector"):
         recorded.inspect(IDENTITY)
 
 
