@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -72,7 +73,7 @@ def scope(p):
 
 
 def ready(p):
-    b = Backend(p, timeout=1); s = scope(p); b.preflight(s); return b, s
+    b = Backend(p, timeout=1); b.ui = UI(); s = scope(p); b.preflight(s); return b, s
 
 
 def test_scope_is_exact_and_hashes_are_pinned():
@@ -144,10 +145,25 @@ def test_native_launch_passes_fresh_user_token_and_rejects_missing(monkeypatch):
     captured = {}
     monkeypatch.setattr(deploy.subprocess, "Popen", lambda args, **kwargs: captured.update(args=args, kwargs=kwargs))
     monkeypatch.setenv("RALPH_NT_WEBHOOK_TOKEN", "a" * 64)
+    monkeypatch.setenv("ralph_nt_webhook_token", "c" * 64)
+    monkeypatch.setenv("CROSSTRADE_SECRET_KEY", "other-private-key")
     native.launch(EXE, user_sid="S-1-5-21", session="2")
     assert captured["kwargs"]["env"]["RALPH_NT_WEBHOOK_TOKEN"] == "b" * 64
+    assert "ralph_nt_webhook_token" not in captured["kwargs"]["env"]
+    assert "CROSSTRADE_SECRET_KEY" not in captured["kwargs"]["env"]
     native.read_user_env = lambda name: None
     with pytest.raises(DeployError): native.launch(EXE, user_sid="S-1-5-21", session="2")
+
+
+def test_existing_editor_blocks_compile_until_clean_fresh_sequence(monkeypatch):
+    class ExistingEditor:
+        def window_text(self): return "NinjaScript Editor"
+    class Desktop:
+        def __init__(self, **kwargs): pass
+        def windows(self, **kwargs): return [ExistingEditor()]
+    monkeypatch.setitem(sys.modules, "pywinauto", types.SimpleNamespace(Desktop=Desktop))
+    with pytest.raises(DeployError, match="existing NinjaScript Editor"):
+        deploy.NativeNinjaTraderSession(44, "2").prepare_actions()
 
 
 def test_verify_rejects_foreign_ninjatrader_process():
@@ -179,6 +195,7 @@ def test_verify_accepts_actual_four_field_runtime_receipt():
 
 def test_native_atomic_replace_rechecks_bytes_before_any_target_write(tmp_path):
     native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    native.assert_protected_root = lambda path: None
     source, target = tmp_path / "stage", tmp_path / "active"
     source.write_bytes(b"changed-after-preflight"); target.write_bytes(b"old")
     with pytest.raises(DeployError):
@@ -186,3 +203,14 @@ def test_native_atomic_replace_rechecks_bytes_before_any_target_write(tmp_path):
     assert target.read_bytes() == b"old"
     native.atomic_replace(str(source), str(target), expected_sha=hashlib.sha256(source.read_bytes()).hexdigest())
     assert source.read_bytes() == target.read_bytes() == b"changed-after-preflight"
+
+
+def test_protected_directory_requires_inheritable_restricted_acl():
+    trusted = [(0, 3, 0x1F01FF, "S-1-5-18"), (0, 3, 0x1F01FF, "S-1-5-21")]
+    deploy._validate_storage_acl("S-1-5-21", trusted, "S-1-5-21", directory=True)
+    for entries in ([ (0, 0, 0x1F01FF, "S-1-5-21") ],
+                    [ (0, 3, 0x1F01FF, "S-1-1-0") ],
+                    [ (0, 7, 0x1F01FF, "S-1-5-21") ],
+                    [ (0, 3, 0x120089, "S-1-5-21") ]):
+        with pytest.raises(DeployError):
+            deploy._validate_storage_acl("S-1-5-21", entries, "S-1-5-21", directory=True)

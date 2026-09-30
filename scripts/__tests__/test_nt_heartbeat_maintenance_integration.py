@@ -113,3 +113,20 @@ def test_full_lifecycle_takeover_prevents_close_and_launch(tmp_path):
     with pytest.raises(policy.MaintenanceUnknown): execute()
     assert "close" not in ui.calls and probe.actions == []
     assert sessions[0].evidence["scrub_verdict"] == "not_clean"
+
+
+def test_actual_http_reader_matches_documented_native_risk_payloads():
+    # Official NT8 schemas: /accounts has id/name/status; snapshot epoch is
+    # Unix milliseconds and rich account metadata is nested in each card.
+    from test_nt_heartbeat_native_read import Response, make_reader
+    grant = policy.validate_grant(request(issued_at=100, expires_at=500), secret=SECRET, now=200)
+    inventory = {"success": True, "accounts": [{"id": i, "name": n, "status": "Enabled"}
+                    for i, n in ((1, "Apex-1"), (2, "Apex-2"))]}
+    snapshot = {"success": True, "type": "snapshot", "timestamp": "1970-01-01T00:03:20Z", "epoch": 200000,
+        "accounts": [{"account": {"id": i, "name": n, "status": "Enabled", "type": "NinjaTrader.Cbi.Account",
+            "connectionStatus": "Connected", "isAccountFlat": True, "provider": "Simulator", "item": {}}, "positions": []}
+            for i, n in ((1, "Apex-1"), (2, "Apex-2"))]}
+    orders = {"success": True, "count": 0, "orders": []}
+    reader, calls = make_reader([Response(x) for x in (inventory, snapshot, orders, snapshot, orders, inventory)])
+    result = policy.NativeRiskReader(reader, clock=lambda: 200).read(grant)
+    assert len(result["accounts"]) == 2 and len(calls) == 6

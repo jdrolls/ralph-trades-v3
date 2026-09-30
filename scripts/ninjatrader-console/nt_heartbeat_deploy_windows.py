@@ -108,6 +108,16 @@ class WindowsProbe(Protocol):
     def runtime_receipt(self, pid: int) -> Mapping[str, Any] | None: ...
 
 
+def _validate_storage_acl(owner, entries, user_sid, *, directory):
+    allowed = {"S-1-5-18", "S-1-5-32-544", user_sid}
+    if owner not in allowed or not entries: raise DeployError("storage owner or ACL unavailable")
+    for ace_type, flags, mask, sid in entries:
+        if ace_type != 0 or sid not in allowed:
+            raise DeployError("storage ACL grants an untrusted principal")
+        if directory and ((flags & 3) != 3 or flags & 12 or (mask & 0x1F01FF) != 0x1F01FF):
+            raise DeployError("storage directory must inherit restricted full-control ACLs")
+
+
 class NativeWindowsProbe:
     """Concrete Windows adapter; no shell or process termination capability."""
     def __init__(self):
@@ -140,9 +150,11 @@ class NativeWindowsProbe:
     def atomic_replace(self, source: str, target: str, *, expected_sha: str) -> None:
         data = self.read_bytes(source)
         if _digest(data) != expected_sha: raise DeployError("source changed before atomic replacement")
+        self.assert_protected_root(str(Path(target).parent))
         fd, temporary = tempfile.mkstemp(prefix=".heartbeat-", dir=Path(target).parent)
         try:
             with os.fdopen(fd, "wb") as out:
+                self.assert_protected_root(temporary)
                 out.write(data); out.flush(); os.fsync(out.fileno())
             os.replace(temporary, target)
         finally:
@@ -151,8 +163,9 @@ class NativeWindowsProbe:
         self.assert_protected_root(MAINTENANCE_ROOT)
         dst = Path(target)
         dst.parent.mkdir(exist_ok=True)
-        _safe_tree(self, str(dst.parent))
+        self.assert_protected_root(str(dst.parent))
         with open(source, "rb") as src, open(dst, "xb") as out:
+            self.assert_protected_root(str(dst))  # empty-file ACL before secret bytes
             shutil.copyfileobj(src, out); out.flush(); os.fsync(out.fileno())
         self.assert_protected_root(str(dst))
 
@@ -162,15 +175,14 @@ class NativeWindowsProbe:
             import win32security
             sd = win32security.GetNamedSecurityInfo(path, win32security.SE_FILE_OBJECT,
                 win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION)
-            allowed = {"S-1-5-18", "S-1-5-32-544", self.identity()["user_sid"]}
-            if win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) not in allowed:
-                raise DeployError("storage owner is not trusted")
+            owner = win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner())
             dacl = sd.GetSecurityDescriptorDacl()
-            if dacl is None or not dacl.GetAceCount(): raise DeployError("storage ACL unavailable")
+            if dacl is None: raise DeployError("storage ACL unavailable")
+            entries = []
             for index in range(dacl.GetAceCount()):
                 ace = dacl.GetAce(index)
-                if ace[0][0] != win32security.ACCESS_ALLOWED_ACE_TYPE or win32security.ConvertSidToStringSid(ace[-1]) not in allowed:
-                    raise DeployError("storage ACL grants an untrusted principal")
+                entries.append((ace[0][0], ace[0][1], ace[1], win32security.ConvertSidToStringSid(ace[-1])))
+            _validate_storage_acl(owner, entries, self.identity()["user_sid"], directory=Path(path).is_dir())
         except DeployError: raise
         except Exception: raise DeployError("protected storage verification unavailable") from None
     def read_user_env(self, name: str) -> str | None:
@@ -262,7 +274,13 @@ class NativeWindowsProbe:
             raise DeployError("launch identity/session mismatch")
         if any(str(x.get("name", "")).lower() in {"ninjatrader", "ninjatrader.exe"} for x in self.processes()):
             raise DeployError("NinjaTrader process still present")
-        environment = dict(os.environ)
+        allowed_environment = {
+            "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMDATA", "PROGRAMFILES",
+            "PROGRAMFILES(X86)", "PROGRAMW6432", "APPDATA", "LOCALAPPDATA", "USERPROFILE",
+            "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN", "TEMP", "TMP", "PATH",
+            "PATHEXT", "COMSPEC", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        }
+        environment = {key.upper(): value for key, value in os.environ.items() if key.upper() in allowed_environment}
         token = self.read_user_env("RALPH_NT_WEBHOOK_TOKEN")
         if type(token) is not str or not TOKEN.fullmatch(token):
             raise DeployError("User heartbeat configuration unavailable at launch")
@@ -320,9 +338,9 @@ def _input_hashes(probe: WindowsProbe, scope: Scope) -> None:
 
 class Backend:
     def __init__(self, probe: WindowsProbe, *, clock: Callable[[], float] | None = None,
-                 timeout: float = 30.0) -> None:
+                 timeout: float = 120.0) -> None:
         self.p, self.clock, self.timeout = probe, clock or probe.now, timeout
-        if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 30: raise DeployError("timeout must be positive")
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 120: raise DeployError("timeout must be positive")
         self._scope: Scope | None = None
         self._receipt: dict[str, Any] = {}
         self._closed = False
@@ -360,6 +378,7 @@ class Backend:
         if VERSION.search(staged.decode("utf-8")) is None or VERSION.search(staged.decode("utf-8")).group(1) != s.version:
             raise DeployError("artifact version mismatch")
         self.ui = NativeNinjaTraderSession(s.pid, s.session) if self.ui is None else self.ui
+        self.ui.prepare_actions()  # reject existing/unsaved editor before any effect
         return MappingProxyType({"staged_sha": staged_sha, "active_sha": active_sha,
                                  "fills_sha": s.fills_sha, "all_custom_sha": s.all_custom_sha})
 
@@ -455,7 +474,7 @@ class Backend:
         s = Scope.from_mapping(scope); self._guard(s)
         self._assert_compiled(s)
         if not session.action(lambda: session.ui_close_owned_window()): raise DeployError("graceful close failed")
-        deadline = self.clock() + self.timeout
+        deadline = self.clock() + min(self.timeout, 30.0)
         while self.clock() < deadline:
             if not any(x.get("pid") == s.pid and x.get("start_ticks") == s.start_ticks for x in self.p.processes()):
                 if self.p.processes(): raise DeployError("unexpected NinjaTrader instance after close")
@@ -475,7 +494,7 @@ class Backend:
     def verify(self, scope: Mapping[str, Any]) -> Mapping[str, Any]:
         s = Scope.from_mapping(scope); self._guard(s, process=False)
         if not self._launched or self._dll_sha is None: raise DeployError("restart sequence not verified")
-        deadline = self.clock() + self.timeout
+        deadline = self.clock() + min(self.timeout, 60.0)
         while self.clock() < deadline:
             try: return self._verify_once(scope)
             except DeployError: self.p.sleep(.2)
@@ -522,7 +541,7 @@ class NativeNinjaTraderSession:
         if self._window is None:
             from pywinauto import Desktop  # lazy, explicit dependency
             windows = Desktop(backend="uia").windows(process=self.pid, visible_only=True)
-            matches = [w for w in windows if "NinjaScript Editor" in (w.window_text() or "")]
+            matches = [w for w in windows if (w.window_text() or "") == "NinjaScript Editor"]
             if len(matches) != 1: raise DeployError("owned NinjaScript Editor window not unique")
             self._window = matches[0]
         return self._window
@@ -540,10 +559,7 @@ class NativeNinjaTraderSession:
         from pywinauto import Desktop
         editors = [w for w in Desktop(backend="uia").windows(process=self.pid, visible_only=True)
                    if "NinjaScript Editor" in (w.window_text() or "")]
-        if len(editors) > 1: raise DeployError("ambiguous editor windows")
-        if editors:
-            self._window = editors[0]
-            return ["compile"]
+        if editors: raise DeployError("existing NinjaScript Editor must be closed before deployment")
         return ["open_new", "open_editor", "compile"]
 
     @staticmethod

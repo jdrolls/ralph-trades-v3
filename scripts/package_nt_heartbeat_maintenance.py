@@ -50,6 +50,10 @@ def _validate_ref(ref: str) -> None:
     resolved = _git("rev-parse", "--verify", f"{ref}^{{commit}}").decode("ascii", "strict").strip()
     if resolved != ref:
         raise PackageError("ref is not an exact commit object")
+    try:
+        _git("merge-base", "--is-ancestor", ref, "refs/remotes/origin/main")
+    except PackageError:
+        raise PackageError("ref must already be merged into fetched origin/main") from None
 
 
 def _assert_clean() -> None:

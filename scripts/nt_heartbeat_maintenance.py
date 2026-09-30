@@ -110,6 +110,11 @@ def canonical_request(value: Mapping[str, Any] | MaintenanceGrant) -> bytes:
     value.pop("signature", None)
     if "native_accounts" in value and type(value["native_accounts"]) is tuple:
         value["native_accounts"] = list(value["native_accounts"])
+    # Dataclass validation stores lease times as floats; canonical JSON keeps
+    # integral timestamps identical to the signed integer request form.
+    for field in ("issued_at", "expires_at"):
+        if field in value and type(value[field]) is float and value[field].is_integer():
+            value[field] = int(value[field])
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
@@ -337,7 +342,10 @@ class NativeRiskReader:
             raise PolicyError("incomplete native inventory")
         out = []
         for row in raw["accounts"]:
-            if type(row) is not dict or set(row) != {"id", "name", "status"}:
+            # CrossTrade may add documented account metadata; identity and
+            # enabled state remain mandatory while harmless extra fields are
+            # ignored by this gate.
+            if type(row) is not dict or not {"id", "name", "status"}.issubset(row):
                 raise PolicyError("malformed native account row")
             if type(row["id"]) is not int or type(row["name"]) is not str or type(row["status"]) is not str or not row["name"]:
                 raise PolicyError("malformed native account identity")

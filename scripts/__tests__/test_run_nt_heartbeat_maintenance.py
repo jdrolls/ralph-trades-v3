@@ -93,6 +93,25 @@ def test_manifest_fixed_set_digest_and_release_binding(tmp_path, monkeypatch):
     with pytest.raises(entry.PolicyError): entry._validate_code_manifest(SimpleNamespace(ref="a" * 40))
 
 
+def test_manifest_rejects_unlisted_python_shadow(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    monkeypatch.setattr(entry, "BUNDLE_ROOT", tmp_path)
+    monkeypatch.setattr(entry, "CODE_ROOT", tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    monkeypatch.setattr(entry, "CODE_MANIFEST_PATH", manifest_path)
+    files = {}
+    for relative in entry.CODE_FILES:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"reviewed-code")
+        files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps({"ref": "a" * 40, "files": files}))
+    (tmp_path / "scripts" / "ninjatrader-console" / "nt_heartbeat_maintenance.pyc").write_bytes(b"planted")
+    with pytest.raises(entry.PolicyError, match="unexpected executable code"):
+        entry._validate_code_manifest(SimpleNamespace(ref="a" * 40))
+
+
 def test_unknown_error_is_sanitized_without_trace_or_secret(monkeypatch, capsys):
     monkeypatch.setattr(entry, "run", lambda command: (_ for _ in ()).throw(RuntimeError("private-token-do-not-print")))
     assert entry.main(["execute"]) == 2

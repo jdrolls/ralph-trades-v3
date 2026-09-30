@@ -20,6 +20,8 @@ def fake_git(monkeypatch, *, dirty=b""):
             return dirty
         if args[:2] == ("rev-parse", "--verify"):
             return (REF + "\n").encode()
+        if args[:2] == ("merge-base", "--is-ancestor"):
+            return b""
         if args[:2] == ("show", "--format="):
             return ARTIFACTS[args[-1].split(":", 1)[1]]
         raise AssertionError(args)
@@ -56,3 +58,17 @@ def test_malicious_ref_and_existing_output_are_rejected(tmp_path, monkeypatch):
     output.write_bytes(b"existing")
     with pytest.raises(package.PackageError, match="overwrite"):
         package.build(REF, output)
+
+
+def test_unmerged_commit_cannot_be_packaged(tmp_path, monkeypatch):
+    fake_git(monkeypatch)
+    original = package._git
+    def git(*args, **kwargs):
+        if args[:2] == ("merge-base", "--is-ancestor"):
+            raise package.PackageError("not an ancestor")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(package, "_git", git)
+    output = tmp_path / "ralph-nt-heartbeat-maintenance.zip"
+    with pytest.raises(package.PackageError, match="merged"):
+        package.build(REF, output)
+    assert not output.exists()

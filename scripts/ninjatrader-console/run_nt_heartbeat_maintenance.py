@@ -14,12 +14,126 @@ import os
 import pathlib
 import sys
 import time
+import importlib.util
 from typing import Any, Mapping
 
+sys.dont_write_bytecode = True
+if os.name == "nt" and not sys.flags.isolated:
+    raise RuntimeError("isolated Python invocation required")
 HERE = pathlib.Path(__file__).resolve()
-SCRIPTS = HERE.parents[1]
-sys.path.insert(0, str(SCRIPTS))
-sys.path.insert(0, str(HERE.parent))
+MAINTENANCE_ROOT = pathlib.Path(r"C:\ProgramData\RalphSharedConsole\heartbeat-maintenance")
+BUNDLE_ROOT = MAINTENANCE_ROOT / "bundle"
+if os.name == "nt" and HERE != BUNDLE_ROOT / "scripts/ninjatrader-console/run_nt_heartbeat_maintenance.py":
+    raise RuntimeError("fixed maintenance entrypoint required")
+_BUNDLE_FILES = (
+    "scripts/ninjatrader-console/run_nt_heartbeat_maintenance.py",
+    "scripts/nt_heartbeat_maintenance.py",
+    "scripts/nt_heartbeat_native_read.py",
+    "scripts/ninjatrader-console/nt_heartbeat_deploy_windows.py",
+    "scripts/ninjatrader-console/nt_ui_lease.py",
+    "scripts/ninjatrader-console/record_computer_use.py",
+    "scripts/ninjatrader-console/nt_recovery_drill.py",
+    "services/nt-webhook/RalphTickHeartbeatExporter.cs",
+)
+# Repository imports keep unit tests runnable on non-Windows hosts. The actual
+# Windows entrypoint is required to be the installed bundle path below.
+_IMPORT_ROOT = BUNDLE_ROOT if BUNDLE_ROOT.is_dir() else HERE.parents[2]
+
+
+def _load_fixed_module(name: str, relative: str):
+    path = (_IMPORT_ROOT / relative).resolve()
+    if path != _IMPORT_ROOT / relative or not path.is_file() or path.is_symlink():
+        raise RuntimeError("fixed maintenance module unavailable")
+    existing = sys.modules.get(name)
+    if existing is not None:
+        if pathlib.Path(getattr(existing, "__file__", "")).resolve() != path:
+            raise RuntimeError("unexpected maintenance module already loaded")
+        if os.name != "nt":
+            return existing  # reuse the exact-path module in unit tests
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("fixed maintenance module unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    if pathlib.Path(getattr(module, "__file__", "")).resolve() != path:
+        raise RuntimeError("maintenance module path mismatch")
+    return module
+
+
+def _bootstrap_protected_acl(paths):
+    # -I makes these native modules come from the separately trusted Python
+    # environment, before any manifested application module is imported.
+    if os.name != "nt": return
+    import win32api, win32security, win32con
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        allowed = {"S-1-5-18", "S-1-5-32-544", win32security.ConvertSidToStringSid(sid)}
+    finally: token.Close()
+    for path in paths:
+        for ancestor in (path, *path.parents):
+            if ancestor.is_symlink() or (ancestor.exists() and getattr(ancestor.lstat(), "st_file_attributes", 0) & 0x400):
+                raise RuntimeError("unsafe bootstrap path")
+        sd = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT,
+            win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION)
+        if win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) not in allowed:
+            raise RuntimeError("untrusted bootstrap owner")
+        dacl = sd.GetSecurityDescriptorDacl()
+        if dacl is None or not dacl.GetAceCount(): raise RuntimeError("bootstrap ACL unavailable")
+        for index in range(dacl.GetAceCount()):
+            ace = dacl.GetAce(index)
+            if ace[0][0] != 0 or win32security.ConvertSidToStringSid(ace[-1]) not in allowed:
+                raise RuntimeError("untrusted bootstrap principal")
+            if path.is_dir() and ((ace[0][1] & 3) != 3 or ace[0][1] & 12 or (ace[1] & 0x1F01FF) != 0x1F01FF):
+                raise RuntimeError("bootstrap ACL inheritance unavailable")
+
+
+def _bootstrap_validate_bundle() -> None:
+    """Hash the fixed bundle before executing any bundled Python module."""
+    if not BUNDLE_ROOT.is_dir():
+        # Repository imports are only for non-Windows tests; Windows requires
+        # the provisioned bundle and reaches this check before adapter loads.
+        if os.name == "nt":
+            raise RuntimeError("maintenance bundle unavailable")
+        return
+    manifest_path = BUNDLE_ROOT / "manifest.json"
+    try:
+        directories = {MAINTENANCE_ROOT.parent, MAINTENANCE_ROOT, BUNDLE_ROOT}
+        paths = [BUNDLE_ROOT / relative for relative in _BUNDLE_FILES]
+        for path in paths:
+            directories.update(parent for parent in path.parents if parent.is_relative_to(BUNDLE_ROOT))
+        _bootstrap_protected_acl([*directories, manifest_path, *paths])
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        files = manifest["files"]
+        if set(manifest) != {"ref", "files"} or set(files) != set(_BUNDLE_FILES):
+            raise ValueError
+        for relative in _BUNDLE_FILES:
+            path = BUNDLE_ROOT / relative
+            if path.is_symlink() or not path.is_file():
+                raise ValueError
+            if hashlib.sha256(path.read_bytes()).hexdigest() != files[relative]:
+                raise ValueError
+        allowed = {BUNDLE_ROOT / relative for relative in _BUNDLE_FILES} | {manifest_path}
+        for path in BUNDLE_ROOT.rglob("*"):
+            if path.suffix.casefold() in {".py", ".pyc"} and path not in allowed:
+                raise ValueError
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        raise RuntimeError("maintenance bundle integrity check failed") from None
+
+
+_bootstrap_validate_bundle()
+
+
+# Load dependencies by exact paths. In particular, never put the console
+# directory ahead of scripts on sys.path, where a same-named planted module
+# could replace the policy module.
+_lease = _load_fixed_module("nt_ui_lease", "scripts/ninjatrader-console/nt_ui_lease.py")
+_recorder = _load_fixed_module("record_computer_use", "scripts/ninjatrader-console/record_computer_use.py")
+_drill = _load_fixed_module("nt_recovery_drill", "scripts/ninjatrader-console/nt_recovery_drill.py")
+_native = _load_fixed_module("nt_heartbeat_native_read", "scripts/nt_heartbeat_native_read.py")
+_policy = _load_fixed_module("nt_heartbeat_maintenance", "scripts/nt_heartbeat_maintenance.py")
+_windows = _load_fixed_module("nt_heartbeat_deploy_windows", "scripts/ninjatrader-console/nt_heartbeat_deploy_windows.py")
 
 from nt_heartbeat_maintenance import (  # noqa: E402
     AppendOnlyJournal,
@@ -38,26 +152,15 @@ from nt_ui_lease import DEFAULT_ROOT, LeaseError, LeaseStore  # noqa: E402
 from record_computer_use import ComputerUseRecorder, RecordingError  # noqa: E402
 
 
-MAINTENANCE_ROOT = pathlib.Path(r"C:\ProgramData\RalphSharedConsole\heartbeat-maintenance")
 CONFIG_PATH = MAINTENANCE_ROOT / "config.json"
 REQUEST_PATH = MAINTENANCE_ROOT / "request.json"
 OWNER_KEY_PATH = MAINTENANCE_ROOT / "owner-hmac.key"
 CROSSTRADE_KEY_PATH = MAINTENANCE_ROOT / "crosstrade-rest.key"
 JOURNAL_PATH = MAINTENANCE_ROOT / "maintenance.jsonl"
-BUNDLE_ROOT = MAINTENANCE_ROOT / "bundle"
 CODE_ROOT = BUNDLE_ROOT
 CODE_MANIFEST_PATH = BUNDLE_ROOT / "manifest.json"
 EXPECTED_ENTRYPOINT = BUNDLE_ROOT / "scripts" / "ninjatrader-console" / "run_nt_heartbeat_maintenance.py"
-CODE_FILES = (
-    "scripts/ninjatrader-console/run_nt_heartbeat_maintenance.py",
-    "scripts/nt_heartbeat_maintenance.py",
-    "scripts/nt_heartbeat_native_read.py",
-    "scripts/ninjatrader-console/nt_heartbeat_deploy_windows.py",
-    "scripts/ninjatrader-console/nt_ui_lease.py",
-    "scripts/ninjatrader-console/record_computer_use.py",
-    "scripts/ninjatrader-console/nt_recovery_drill.py",
-    "services/nt-webhook/RalphTickHeartbeatExporter.cs",
-)
+CODE_FILES = _BUNDLE_FILES
 _CONFIG_FIELDS = {"enabled", "kill_switch_active"}
 
 
@@ -150,6 +253,11 @@ def _validate_code_manifest(grant):
         raise PolicyError("code manifest is not bound to the signed release")
     if set(manifest["files"]) != set(CODE_FILES):
         raise PolicyError("code manifest file set is not fixed")
+    if CODE_ROOT == BUNDLE_ROOT and CODE_ROOT.is_dir():
+        allowed = {CODE_ROOT / relative for relative in CODE_FILES} | {CODE_MANIFEST_PATH}
+        for path in CODE_ROOT.rglob("*"):
+            if path.suffix.casefold() in {".py", ".pyc"} and path not in allowed:
+                raise PolicyError("unexpected executable code in maintenance bundle")
     for relative in CODE_FILES:
         digest = manifest["files"].get(relative)
         if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):

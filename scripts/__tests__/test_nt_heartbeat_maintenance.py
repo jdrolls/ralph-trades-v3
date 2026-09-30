@@ -73,6 +73,16 @@ def test_native_reader_requires_exact_empty_native_lists():
         m.NativeRiskReader(Unsafe(), clock=lambda: 200).read(grant)
 
 
+def test_native_inventory_allows_documented_metadata_but_requires_identity():
+    grant = m.validate_grant(request(), secret=SECRET, now=200)
+    class MetadataClient(Client):
+        def get_accounts(self, *, raise_on_degraded):
+            value = super().get_accounts(raise_on_degraded=raise_on_degraded)
+            for row in value["accounts"]: row["currency"] = "USD"
+            return value
+    assert len(m.NativeRiskReader(MetadataClient(), clock=lambda: 200).read(grant)["accounts"]) == 2
+
+
 class Journal(m.AppendOnlyJournal):
     pass
 
@@ -130,6 +140,13 @@ def test_end_to_end_claims_before_mutation_and_is_one_shot(tmp_path):
     with pytest.raises(m.PolicyError):
         m.execute_maintenance(grant, secret=SECRET, journal=Journal(path), backend=backend,
             risk_gate=Risk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
+
+
+def test_parsed_grant_with_integer_lease_times_executes(tmp_path):
+    parsed = m.validate_grant(request(issued_at=100, expires_at=500), secret=SECRET, now=200)
+    out = m.execute_maintenance(parsed, secret=SECRET, journal=Journal(tmp_path / "j"), backend=Backend(),
+        risk_gate=Risk(), recorded_session_factory=lambda g: Recorder(), clock=lambda: 200, kill_switch=lambda: False)
+    assert out["result"] == "loaded"
 
 
 def test_claim_is_atomic_under_concurrency_and_has_stable_metadata(tmp_path):

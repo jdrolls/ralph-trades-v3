@@ -51,7 +51,7 @@ launch mutation; it does perform the strict native CrossTrade and backend
 preflight reads needed to establish readiness.
 
 ```powershell
-& 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe' `
+& 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe' -I `
   'C:\ProgramData\RalphSharedConsole\heartbeat-maintenance\bundle\scripts\ninjatrader-console\run_nt_heartbeat_maintenance.py' preflight
 ```
 
@@ -59,7 +59,7 @@ After the market-closed approval and owner review, the explicit on-demand
 operation is:
 
 ```powershell
-& 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe' `
+& 'C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe' -I `
   'C:\ProgramData\RalphSharedConsole\heartbeat-maintenance\bundle\scripts\ninjatrader-console\run_nt_heartbeat_maintenance.py' execute
 ```
 
@@ -94,7 +94,7 @@ request.
 
 ## Packaging and authority boundaries
 
-From a clean checkout after merging, run `python3 scripts/package_nt_heartbeat_maintenance.py --ref <full-merged-main-SHA> --output /private/new-directory/ralph-nt-heartbeat-maintenance.zip`. It reads only the eight allowlisted Git objects and refuses overwrites. Extract its fixed `bundle/` directory under the protected maintenance root; compare the ZIP hash against the locally retained packaging receipt. Provision ACLs for SYSTEM, Administrators, and the exact NinjaTrader user only, including inherited child ACLs. The executable Python environment and its native dependencies must be trusted/provisioned separately. Neither the packager nor the executor installs a task, grants authority, or activates itself.
+From a clean checkout after merging, run `python3 scripts/package_nt_heartbeat_maintenance.py --ref <full-merged-main-SHA> --output /private/new-directory/ralph-nt-heartbeat-maintenance.zip`. Fetch `origin/main` first; the packager requires the ref to be an ancestor of that fetched main. It reads only the eight allowlisted Git objects and refuses overwrites. Extract its fixed `bundle/` directory under the protected maintenance root; compare the ZIP hash against the locally retained packaging receipt. Provision ACLs for SYSTEM, Administrators, and the exact NinjaTrader user only, including inherited child ACLs. The executable Python environment and its native dependencies must be trusted/provisioned separately. Neither the packager nor the executor installs a task, grants authority, or activates itself.
 
 This dedicated capability does not enable the generic incident lifecycle executor or change its database kill switch. It introduces no production database write. The owner-issued request explicitly attests firm, copier, slippage, and market-closed approval for the exact host/account set and expires within 15 minutes. Those signed approvals are operator evidence, not automatically verified firm rules or a market calendar. The native snapshots prove connected, empty NinjaTrader state observed twice; they are sequential and do not establish atomic broker-side state or independent broker data freshness. Any unexpected native state blocks execution.
 
@@ -103,3 +103,15 @@ The compile input digest covers every `.cs` file under `Custom`, excluding the h
 A failed compile restores only the exact protected source backup if the lease and risk gates still permit it. It never automatically recompiles, restarts, kills NT, clears a human/RDP latch, or retries a consumed request. Any ambiguous outcome remains UNKNOWN for reconciliation, even if a new process appeared. Recording finalization and a clean scrub verdict are required before a success journal entry.
 
 Issue #1977 remains open until the live closed-market deployment succeeds, heartbeat and fills loaded checks pass, and an open-market sample demonstrates advancing QM ticks with no fleet-burst capacity drops. Build, review, staging, and a synthetic test are not those live receipts.
+
+The runtime requires isolated Python (`-I`) and disables bundle bytecode writes; extra Python source/cache files are refused before imports. Module loads use only exact manifested paths. Existing NinjaScript Editor windows must be closed before preflight; deployment opens a fresh editor after source replacement and never compiles an unsaved pre-existing buffer. The launcher inherits only an allowlist of normal Windows environment variables, plus the freshly verified User heartbeat token.
+
+The local NT8 `/accounts/snapshot` contract explicitly performs a connected-add-on RPC and does not return stored snapshots while that add-on is disconnected ([CrossTrade freshness contract](https://crosstrade.io/docs/api/accounts/get-accounts-summary)). The separate `/tv/accounts/snapshot` broker endpoint can work while NT is closed, but it cannot cover this host's NinjaTrader/Rithmic accounts. After graceful close, this capability allows only its one normal launch under the original signed closed-market approval, within 35 seconds of the last all-account flat/order-clear observation and proof that no NT process remains. It never turns cloud/native offline errors into fresh risk proof. If that short bound is missed, NT remains stopped and the outcome is UNKNOWN for owner reconciliation.
+
+Protected directories must grant inheritable full control only to SYSTEM, Administrators, and the exact user, with both object/container inheritance and no inherit-only/no-propagate flags. This is checked before bundled modules execute and again at runtime, including the individual manifested files. New backup and atomic-source files are checked while empty before any source bytes are written. The shared recording and journal roots must provide those same restricted inheritable ACLs; missing inheritance is a refusal, not a chmod fallback.
+
+Compilation has a bounded 120-second wait with the recorder heartbeat active. Graceful close remains capped at 30 seconds to preserve the 35-second pre-close risk observation bound; exceeding it is intentionally UNKNOWN, never a forced kill or stale-evidence restart. Startup verification may wait up to 60 seconds inside the same signed request. Canonical signing uses sorted compact JSON without `signature`, converts account tuples to lists, and renders integral lease timestamps as integers. Use `canonical_request` when issuing signatures.
+
+## Native Python dependency gate
+
+A read-only host check confirmed the documented Python 3.12 environment already has pywin32, pywinauto, Pillow, and WinRT OCR projections, but lacks `psutil`. Provision only the pinned `psutil-7.2.2-cp37-abi3-win_amd64.whl` from [the official PyPI release](https://pypi.org/project/psutil/7.2.2/), SHA-256 `eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988`. Verify the wheel bytes locally and on Windows, then use isolated Python with `-m pip install --no-index --no-deps <verified-wheel-path>`. This prerequisite does not compile, restart, or modify NinjaTrader. No runtime dependency is downloaded or installed automatically by the executor; an unavailable native dependency fails closed.
