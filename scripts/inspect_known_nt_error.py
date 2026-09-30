@@ -21,6 +21,8 @@ ROOT_STATUSES = {"verified", "unsupported", "ambiguous"}
 MODAL_STATUSES = {"modal", "nonmodal", "unavailable"}
 BUTTON_STATUSES = {"inspected", "not_applicable", "unavailable"}
 TITLE_FORMS = {"compact", "spaced", "control_center", "none", "ambiguous"}
+CANDIDATE_TITLE_FORMS = {"compact", "spaced", "empty", "other"}
+CANDIDATE_CLASS_KINDS = {"apex_copier_window", "window", "control_center", "other", "unavailable"}
 KNOWN_MESSAGE = re.compile(
     r"^(?P<account>[A-Za-z0-9][A-Za-z0-9_-]{0,63}), "
     r"Order can be placed by administrators only"
@@ -44,18 +46,26 @@ class KnownErrorInspectionError(ValueError):
         super().__init__(code)
 
 
-def command(process_id: int, session_id: int, start_ticks: str, window_handle: int) -> list[str]:
+def command(process_id: int, session_id: int, start_ticks: str, window_handle: int,
+            candidate_window_handle: int | None = None) -> list[str]:
     # Reuse the same strict numeric identity grammar as the passive structure
     # inspector; this command has no operation, path, or HWND discovery input.
     import inspect_copier_structure as base
     args = base.command(process_id, session_id, start_ticks, window_handle)
     args[5] = str(CHILD)
+    if candidate_window_handle is not None:
+        if type(candidate_window_handle) is not int or not 1 <= candidate_window_handle <= 0xFFFFFFFF:
+            raise KnownErrorInspectionError("candidate_identity")
+        normalized = candidate_window_handle & 0xFFFFFFFF
+        if normalized == 0:
+            raise KnownErrorInspectionError("candidate_identity")
+        args.extend(["-CandidateWindowHandle", str(normalized)])
     return args
 
 
-def read_child(*identity: object) -> bytes:
+def read_child(*identity: object, candidate_window_handle: int | None = None) -> bytes:
     import inspect_copier_structure as base
-    args = command(*identity)
+    args = command(*identity, candidate_window_handle=candidate_window_handle)
     try:
         child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, shell=False,
@@ -82,7 +92,8 @@ def read_child(*identity: object) -> bytes:
     return output[0]
 
 
-def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, window_handle: int) -> dict:
+def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, window_handle: int,
+             candidate_window_handle: int | None = None) -> dict:
     try:
         value = json.loads(raw)
     except (TypeError, ValueError, UnicodeDecodeError):
@@ -91,7 +102,7 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                 "process_start_ticks", "window_handle", "root_kind", "root_status", "scope_root_kind",
                 "scope_root_verified", "root_is_verified", "scope_root_hwnd", "scope_root_title_kind",
                 "scope_root_title_form",
-                "root_enabled", "window_count", "windows", "captured_at"}
+                "root_enabled", "window_count", "windows", "candidate_metadata", "captured_at"}
     if (type(value) is not dict or set(value) != required or type(value["version"]) is not int or value["version"] != 1
             or value["status"] != "bounded_read_only_inspection" or value["authoritative"] is not False
             or value["complete"] is not False or value["process_id"] != process_id
@@ -121,6 +132,72 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
             or type(value["window_count"]) is not int or not 1 <= value["window_count"] <= 256
             or type(value["windows"]) is not list or len(value["windows"]) != value["window_count"]):
         raise KnownErrorInspectionError("validation_identity")
+    candidate = value["candidate_metadata"]
+    normalized_candidate = None
+    if candidate_window_handle is not None:
+        if type(candidate_window_handle) is not int or not 1 <= candidate_window_handle <= 0xFFFFFFFF:
+            raise KnownErrorInspectionError("candidate_identity")
+        normalized_candidate = candidate_window_handle & 0xFFFFFFFF
+        if normalized_candidate == 0:
+            raise KnownErrorInspectionError("candidate_identity")
+    if candidate is None:
+        if normalized_candidate is not None:
+            raise KnownErrorInspectionError("candidate_schema")
+    else:
+        candidate_fields = {
+            "window_handle", "native_visible", "native_process_matches", "native_owner_present",
+            "native_owner_same_process", "uia_metadata_available", "uia_process_matches",
+            "uia_window_type_matches", "uia_hwnd_matches", "uia_name_empty", "uia_name_length",
+            "native_title_form", "uia_name_title_form", "native_class_kind", "native_class_token",
+            "uia_class_kind", "uia_class_token", "apex_copier_tab_count",
+            "apex_copier_tab_with_owning_tab_item_count", "compact_title_text_match_count",
+            "spaced_title_text_match_count", "traversed_node_count",
+        }
+        bool_fields = {"native_visible", "native_process_matches", "native_owner_present",
+                       "native_owner_same_process", "uia_metadata_available", "uia_process_matches",
+                       "uia_window_type_matches", "uia_hwnd_matches", "uia_name_empty"}
+        counts = ("uia_name_length", "apex_copier_tab_count",
+                  "apex_copier_tab_with_owning_tab_item_count", "compact_title_text_match_count",
+                  "spaced_title_text_match_count", "traversed_node_count")
+        if (normalized_candidate is None or type(candidate) is not dict or set(candidate) != candidate_fields
+                or type(candidate["window_handle"]) is not int
+                or candidate["window_handle"] != normalized_candidate
+                or any(type(candidate[key]) is not bool for key in bool_fields)
+                or not candidate["native_visible"] or not candidate["native_process_matches"]
+                or not candidate["uia_metadata_available"] or not candidate["uia_process_matches"]
+                or not candidate["uia_window_type_matches"] or not candidate["uia_hwnd_matches"]
+                or (not candidate["native_owner_present"] and candidate["native_owner_same_process"])
+                or any(type(candidate[key]) is not int for key in counts)
+                or not 0 <= candidate["uia_name_length"] <= 256
+                or candidate["uia_name_empty"] != (candidate["uia_name_length"] == 0)
+                or (candidate["uia_name_title_form"] == "empty" and candidate["uia_name_length"] != 0)
+                or (candidate["uia_name_title_form"] == "compact" and candidate["uia_name_length"] != len("ApexCopierv10.7.3"))
+                or (candidate["uia_name_title_form"] == "spaced" and candidate["uia_name_length"] != len("Apex Copier v10.7.3"))
+                or (candidate["uia_name_title_form"] == "other" and candidate["uia_name_length"] in
+                    {len("ApexCopierv10.7.3"), len("Apex Copier v10.7.3")})
+                or not 0 <= candidate["apex_copier_tab_count"] <= 128
+                or not 0 <= candidate["apex_copier_tab_with_owning_tab_item_count"] <= candidate["apex_copier_tab_count"]
+                or not 0 <= candidate["compact_title_text_match_count"] <= candidate["traversed_node_count"]
+                or not 0 <= candidate["spaced_title_text_match_count"] <= candidate["traversed_node_count"]
+                or candidate["compact_title_text_match_count"] + candidate["spaced_title_text_match_count"] > candidate["traversed_node_count"]
+                or not 1 <= candidate["traversed_node_count"] <= 256
+                or not isinstance(candidate["native_title_form"], str)
+                or candidate["native_title_form"] not in CANDIDATE_TITLE_FORMS
+                or not isinstance(candidate["uia_name_title_form"], str)
+                or candidate["uia_name_title_form"] not in CANDIDATE_TITLE_FORMS
+                or not isinstance(candidate["native_class_kind"], str)
+                or candidate["native_class_kind"] not in CANDIDATE_CLASS_KINDS
+                or not isinstance(candidate["uia_class_kind"], str)
+                or candidate["uia_class_kind"] not in CANDIDATE_CLASS_KINDS):
+            raise KnownErrorInspectionError("candidate_schema")
+        for kind_key, token_key in (("native_class_kind", "native_class_token"),
+                                    ("uia_class_kind", "uia_class_token")):
+            token = candidate[token_key]
+            if candidate[kind_key] == "other":
+                if not isinstance(token, str) or not TOKEN.fullmatch(token):
+                    raise KnownErrorInspectionError("candidate_redaction")
+            elif token is not None:
+                raise KnownErrorInspectionError("candidate_redaction")
     fields = {"window_kind", "is_passed_window", "is_scope_root", "is_visible", "window_enabled",
               "window_metadata_available", "window_token", "title_is_fixed_error", "modal_status",
               "owner_chain_proven", "button_probe_status", "ok_button_present", "ok_button_enabled",

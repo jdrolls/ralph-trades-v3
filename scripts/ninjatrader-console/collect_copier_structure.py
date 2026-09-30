@@ -108,10 +108,19 @@ def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounde
 
 
 def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
-            coverage='bounded_prefix', extra_source_files=(), artifact_name='copier-structure.json'):
+            coverage='bounded_prefix', extra_source_files=(), artifact_name='copier-structure.json',
+            candidate_window_handle=None):
     extras = tuple(extra_source_files)
-    if artifact_name not in ('copier-structure.json', 'known-nt-error.json'):
+    if artifact_name not in ('copier-structure.json', 'known-nt-error.json', 'known-window-candidate.json'):
         raise RecordingError('collector artifact name is not a reviewed fixed name')
+    if candidate_window_handle is not None and (
+            result_kind != 'known_error_candidate_metadata' or type(candidate_window_handle) is not int or
+            not 1 <= candidate_window_handle <= 0xFFFFFFFF or artifact_name != 'known-window-candidate.json'):
+        raise RecordingError('candidate window identity is not a reviewed fixed target')
+    if result_kind == 'known_error_candidate_metadata' and candidate_window_handle is None:
+        raise RecordingError('candidate window identity is required')
+    if artifact_name == 'known-window-candidate.json' and result_kind != 'known_error_candidate_metadata':
+        raise RecordingError('candidate artifact requires candidate metadata result')
     if extras and extras not in (SCOPED_SOURCE_FILES, VIEW_NAVIGATION_SOURCE_FILES,
                                  ERROR_INSPECTION_SOURCE_FILES):
         raise RecordingError('collector source manifest is not a reviewed fixed set')
@@ -151,6 +160,8 @@ def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic
     with session:
         handle.append(session._session['handle'])  # Same artifact access as #1631 helper.
         session._session['passive_target'] = dict(process_id=identity[0],session_id=identity[1],start_ticks=identity[2],window_handle=identity[3])
+        if candidate_window_handle is not None:
+            session._session['passive_target']['candidate_window_handle'] = candidate_window_handle & 0xFFFFFFFF
         session._session['passive_source_sha256'] = provenance
         session._session['passive_authoritative_topology'] = False
         session._session['passive_result'] = 'failed'

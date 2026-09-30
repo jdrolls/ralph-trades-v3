@@ -15,6 +15,7 @@ import collect_known_nt_error as collector
 import inspect_known_nt_error as observer
 
 IDENTITY = (42, 3, '638900000000000000', 123)
+WINDOW_CANDIDATE = 57083020
 TOKEN = 'a' * 64
 
 
@@ -63,8 +64,27 @@ def _observation(windows=None, *, passed_kind='error', passed_scope=False,
         'scope_root_title_kind': scope_kind,
         'scope_root_title_form': title_form,
         'root_enabled': passed['window_enabled'], 'window_count': len(windows),
-        'windows': windows, 'captured_at': datetime.now(timezone.utc).isoformat(),
+        'windows': windows, 'candidate_metadata': None,
+        'captured_at': datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _candidate(**changes):
+    value = {
+        'window_handle': WINDOW_CANDIDATE, 'native_visible': True,
+        'native_process_matches': True, 'native_owner_present': False,
+        'native_owner_same_process': False, 'uia_metadata_available': True,
+        'uia_process_matches': True, 'uia_window_type_matches': True,
+        'uia_hwnd_matches': True, 'uia_name_empty': False, 'uia_name_length': 17,
+        'native_title_form': 'compact', 'uia_name_title_form': 'compact',
+        'native_class_kind': 'apex_copier_window', 'native_class_token': None,
+        'uia_class_kind': 'apex_copier_window', 'uia_class_token': None,
+        'apex_copier_tab_count': 1, 'apex_copier_tab_with_owning_tab_item_count': 1,
+        'compact_title_text_match_count': 1, 'spaced_title_text_match_count': 0,
+        'traversed_node_count': 16,
+    }
+    value.update(changes)
+    return value
 
 
 def _error(**changes):
@@ -108,6 +128,81 @@ def test_error_passed_as_bootstrap_root_keeps_modal_even_if_apex_scope_is_resolv
     assert 'SimRalph-147' not in raw.decode()
     assert not ({'message', 'account', 'class_name', 'class_id', 'runtime_id', 'hwnd'} &
                 set(parsed['windows'][0]))
+
+
+def test_candidate_metadata_is_bound_to_requested_native_handle_and_redacted():
+    value = _observation()
+    value['candidate_metadata'] = _candidate()
+    raw = json.dumps(value, separators=(',', ':')).encode()
+    parsed = observer.validate(raw, *IDENTITY, WINDOW_CANDIDATE)
+    candidate = parsed['candidate_metadata']
+    assert candidate['window_handle'] == WINDOW_CANDIDATE
+    assert candidate['native_process_matches'] and candidate['uia_hwnd_matches']
+    assert candidate['uia_name_length'] == 17 and not candidate['uia_name_empty']
+    assert candidate['apex_copier_tab_count'] == candidate['apex_copier_tab_with_owning_tab_item_count'] == 1
+    assert 'ApexCopierv10.7.3' not in raw.decode()
+    assert not ({'title', 'name', 'class_name', 'class', 'runtime_id', 'account'} & set(candidate))
+
+
+def test_unknown_candidate_classes_are_hmac_tokens_not_raw_names():
+    value = _observation()
+    value['candidate_metadata'] = _candidate(
+        native_class_kind='other', native_class_token=TOKEN,
+        uia_class_kind='other', uia_class_token='b' * 64)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+    assert parsed['candidate_metadata']['native_class_kind'] == 'other'
+    assert parsed['candidate_metadata']['uia_class_kind'] == 'other'
+
+
+@pytest.mark.parametrize('candidate_handle', [0, -1, 0x100000000, True, '57083020'])
+def test_candidate_command_rejects_nonexact_or_out_of_range_handles(candidate_handle):
+    with pytest.raises(observer.KnownErrorInspectionError, match='candidate_identity'):
+        observer.command(*IDENTITY, candidate_handle)
+
+
+@pytest.mark.parametrize('change', [
+    {'window_handle': WINDOW_CANDIDATE + 1},
+    {'native_visible': False},
+    {'native_process_matches': False},
+    {'uia_process_matches': False},
+    {'uia_window_type_matches': False},
+    {'uia_hwnd_matches': False},
+    {'uia_name_empty': True},
+    {'uia_name_length': -1},
+    {'uia_name_title_form': ['compact']},
+    {'uia_name_title_form': 'other'},
+    {'apex_copier_tab_with_owning_tab_item_count': 2},
+    {'compact_title_text_match_count': 17, 'traversed_node_count': 16},
+    {'native_title_form': 'ApexCopierv10.7.3'},
+    {'native_class_kind': 'ApexCopierWindow'},
+    {'native_class_kind': 'other', 'native_class_token': 'raw class'},
+    {'uia_class_kind': 'other', 'uia_class_token': None},
+])
+def test_candidate_schema_rejects_mismatched_identity_unbounded_counts_and_raw_names(change):
+    value = _observation()
+    value['candidate_metadata'] = _candidate(**change)
+    with pytest.raises(observer.KnownErrorInspectionError):
+        observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+
+
+def test_candidate_metadata_is_required_only_when_exact_candidate_was_requested():
+    with pytest.raises(observer.KnownErrorInspectionError, match='candidate_schema'):
+        observer.validate(json.dumps(_observation()).encode(), *IDENTITY, WINDOW_CANDIDATE)
+    value = _observation(); value['candidate_metadata'] = _candidate()
+    with pytest.raises(observer.KnownErrorInspectionError, match='candidate_schema'):
+        observer.validate(json.dumps(value).encode(), *IDENTITY)
+
+
+def test_recorded_inspector_forwards_candidate_handle_and_validates_fresh_payload(monkeypatch):
+    value = _observation()
+    value['candidate_metadata'] = _candidate()
+    calls = []
+    monkeypatch.setattr(observer, 'read_child', lambda *identity, candidate_window_handle=None: (
+        calls.append((identity, candidate_window_handle)) or json.dumps(value).encode()))
+    payload = collector.inspect(IDENTITY, WINDOW_CANDIDATE)
+    assert calls == [(IDENTITY, WINDOW_CANDIDATE)]
+    parsed = json.loads(payload)
+    assert parsed['candidate_metadata']['window_handle'] == WINDOW_CANDIDATE
 
 
 def test_apex_bootstrap_can_be_verified_without_suppressing_error_candidate():
@@ -182,6 +277,9 @@ def test_fixed_preflight_manifest_contains_exact_observer_sources():
     assert command[-8:] == ['-ExpectedProcessId', '42', '-ExpectedSessionId', '3',
                             '-ExpectedStartTicks', IDENTITY[2], '-WindowHandle', '123']
     assert 'Operation' not in command and 'Message' not in command and 'Path' not in command
+    candidate_command = observer.command(*IDENTITY, WINDOW_CANDIDATE)
+    assert candidate_command[-6:] == ['-ExpectedStartTicks', IDENTITY[2], '-WindowHandle', '123',
+                                      '-CandidateWindowHandle', str(WINDOW_CANDIDATE)]
 
 
 def test_collector_uses_mandatory_recorder_and_fixed_diagnostic_artifact(monkeypatch):
@@ -199,6 +297,34 @@ def test_collector_uses_mandatory_recorder_and_fixed_diagnostic_artifact(monkeyp
     assert options['artifact_name'] == 'known-nt-error.json'
     assert options['inspect_fn'] is not None and 'focus_fn' not in options
     assert result['authoritative'] is False and result['complete'] is False
+
+
+def test_candidate_collection_records_exact_target_with_fixed_artifact(monkeypatch):
+    calls = []
+    monkeypatch.setattr(recorder, 'collect', lambda identity, **kwargs: (
+        calls.append((identity, kwargs)) or {
+            'verdict': 'recorded_diagnostic_sample', 'authoritative_topology': False,
+            'evidence_hmac_sha256': TOKEN}))
+    result = collector.collect(IDENTITY, candidate_window_handle=WINDOW_CANDIDATE,
+                               inspect_fn=lambda _: b'ignored')
+    identity, options = calls[0]
+    assert identity == IDENTITY
+    assert options['result_kind'] == 'known_error_candidate_metadata'
+    assert options['coverage'] == 'bounded_candidate_window_metadata'
+    assert options['candidate_window_handle'] == WINDOW_CANDIDATE
+    assert options['artifact_name'] == 'known-window-candidate.json'
+    assert result['verdict'] == 'recorded_candidate_window_metadata'
+    assert result['authoritative'] is False and result['complete'] is False
+
+
+def test_base_recorder_requires_candidate_identity_and_fixed_candidate_artifact_pairing():
+    with pytest.raises(recorder.RecordingError, match='candidate window identity is required'):
+        recorder.collect(IDENTITY, result_kind='known_error_candidate_metadata')
+    with pytest.raises(recorder.RecordingError, match='candidate window identity is not a reviewed fixed target'):
+        recorder.collect(IDENTITY, result_kind='known_error_candidate_metadata',
+                         candidate_window_handle=WINDOW_CANDIDATE, artifact_name='known-nt-error.json')
+    with pytest.raises(recorder.RecordingError, match='candidate artifact requires candidate metadata result'):
+        recorder.collect(IDENTITY, artifact_name='known-window-candidate.json')
 
 
 def test_error_preflight_selects_only_its_exact_manifest(monkeypatch):
@@ -228,7 +354,7 @@ def test_fixed_powershell_observer_is_read_only_and_resolves_known_roots():
     for forbidden in ('.Invoke()', 'InvokePattern', '.Select()', '.SetFocus()', 'SetValue(',
                       'Toggle()', 'Scroll(', 'SendKeys', 'SetCursorPos', 'mouse_event',
                       'CloseMainWindow', '.Close()', 'Set-Acl', 'Set-Content',
-                      'GetClassName', 'class_id', 'ClassId'):
+                      'class_id', 'ClassId'):
         assert forbidden not in source
     assert 'EnumWindows' in source and 'Handles.Count >= 256' in source
     assert 'WindowPattern]::Pattern).Current.IsModal' in source
@@ -253,6 +379,38 @@ def test_fixed_powershell_observer_is_read_only_and_resolves_known_roots():
     assert '$siblingCount -gt 256' in before_enqueue
 
 
+def test_candidate_observation_uses_fixed_native_uia_checks_and_redacted_counts():
+    source = observer.CHILD.read_text()
+    assert '[Parameter(Mandatory=$false)]' in source and '$CandidateWindowHandle' in source
+    assert 'GetWindowThreadProcessId' in source and 'IsWindowVisible' in source
+    assert 'GetWindowTextLength' in source and 'GetWindowText(' in source
+    assert 'GetClassName(' in source
+    assert '(Read-NativeTitle $candidateRecord.hwnd) -cne' not in source
+    assert '$freshNativeTitleForm -cne $candidateMetadata.native_title_form' in source
+    assert "'ApexCopierWindow'" in source and "'ControlCenter'" in source
+    assert "'ApexCopierTab'" in source and "'Apex Copier v10.7.3'" in source
+    assert 'uia_name_length=' in source and 'apex_copier_tab_with_owning_tab_item_count=' in source
+    assert 'compact_title_text_match_count=' in source and 'spaced_title_text_match_count=' in source
+    assert 'candidate_changed' in source and 'candidate_repeated_runtime_id' in source
+    assert 'candidate_repeated_ancestor' in source and 'candidate_parent_bound' in source
+    assert 'candidateRawTitle' not in source[source.index('$result=[ordered]@{'):]
+    metadata_block = source.split('$candidateMetadata=[ordered]@{', 1)[1].split('$candidateRecord=', 1)[0]
+    for raw_field in ('native_title=$candidateRawTitle', 'native_class=$candidateRawNativeClass',
+                      'uia_class=$candidateRawUiaClass', 'uia_name=$candidateRawUiaName',
+                      'node_name=$nodeName', 'node_class=$nodeClass'):
+        assert raw_field not in metadata_block
+    assert 'uia_name=$candidateRawUiaName' not in metadata_block
+    for required_field in ('native_title_form=', 'uia_name_title_form=', 'uia_name_length=',
+                           'native_class_kind=', 'native_class_token=', 'uia_class_kind=',
+                           'uia_class_token=', 'apex_copier_tab_count=',
+                           'apex_copier_tab_with_owning_tab_item_count=',
+                           'compact_title_text_match_count=', 'spaced_title_text_match_count='):
+        assert required_field in metadata_block
+    for forbidden in ('.Invoke()', 'InvokePattern', '.Select()', '.SetFocus()', 'SetValue(',
+                      'Toggle()', 'Scroll(', 'SendKeys', 'SetCursorPos', 'mouse_event'):
+        assert forbidden not in source
+
+
 def test_collector_cli_has_only_fixed_numeric_identity_arguments(monkeypatch, capsys):
     monkeypatch.setattr(collector, 'collect', lambda _:
                         (_ for _ in ()).throw(RuntimeError('private window text')))
@@ -261,3 +419,14 @@ def test_collector_cli_has_only_fixed_numeric_identity_arguments(monkeypatch, ca
     assert 'private window text' not in capsys.readouterr().out
     with pytest.raises(SystemExit):
         collector.main(['--command', 'dismiss'])
+
+
+def test_candidate_cli_accepts_only_a_numeric_handle_and_passes_it_to_collector(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(collector, 'collect', lambda identity, **kwargs: (
+        calls.append((identity, kwargs)) or {'verdict': 'recorded_candidate_window_metadata'}))
+    assert collector.main(['--process-id', '42', '--session-id', '3', '--start-ticks', IDENTITY[2],
+                           '--window-handle', '123', '--candidate-window-handle', str(WINDOW_CANDIDATE)]) == 0
+    assert calls == [(IDENTITY, {'candidate_window_handle': WINDOW_CANDIDATE})]
+    output = capsys.readouterr().out
+    assert 'ApexCopierv10.7.3' not in output and '57083020' not in output

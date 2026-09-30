@@ -4,7 +4,8 @@ param(
  [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedProcessId,
  [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$ExpectedSessionId,
  [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{16,19}$')][string]$ExpectedStartTicks,
- [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle
+ [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle,
+ [Parameter(Mandatory=$false)][ValidateRange(1,4294967295)][long]$CandidateWindowHandle
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
@@ -14,6 +15,11 @@ try {
  if ($target.ProcessName -cne 'NinjaTrader' -or $target.SessionId -ne $ExpectedSessionId -or
      $target.StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks) { throw 'identity' }
  $WindowHandle=[long]([uint32]($WindowHandle -band 0xFFFFFFFFL))
+ if ($PSBoundParameters.ContainsKey('CandidateWindowHandle')) {
+   if ($CandidateWindowHandle -gt 4294967295) { throw 'candidate_window_identity' }
+   $CandidateWindowHandle=[long]([uint32]($CandidateWindowHandle -band 0xFFFFFFFFL))
+   if ($CandidateWindowHandle -eq 0) { throw 'candidate_window_identity' }
+ }
  Add-Type -AssemblyName UIAutomationClient
  Add-Type -AssemblyName UIAutomationTypes
  Add-Type @'
@@ -31,6 +37,9 @@ public static class RalphKnownErrorNative {
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int maxCount);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern int GetWindowTextLength(IntPtr hwnd);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder text, int maxCount);
  public static bool Visit(IntPtr hwnd, IntPtr state) {
    uint pid; GetWindowThreadProcessId(hwnd, out pid);
    if (pid == TargetPid && IsWindowVisible(hwnd)) {
@@ -48,6 +57,33 @@ public static class RalphKnownErrorNative {
 }
 '@
  function HwndValue([IntPtr]$handle) { return [long]([uint32]($handle.ToInt64() -band 0xFFFFFFFFL)) }
+ function Read-NativeTitle([IntPtr]$handle) {
+   $length=[RalphKnownErrorNative]::GetWindowTextLength($handle)
+   if ($length -lt 0 -or $length -gt 256) { throw 'candidate_title_bound' }
+   $builder=New-Object Text.StringBuilder 258
+   $copied=[RalphKnownErrorNative]::GetWindowText($handle,$builder,$builder.Capacity)
+   if ($copied -lt 0 -or $copied -gt 256 -or $copied -ne $length) { throw 'candidate_title_read' }
+   return $builder.ToString()
+ }
+ function Read-NativeClass([IntPtr]$handle) {
+   $builder=New-Object Text.StringBuilder 258
+   $copied=[RalphKnownErrorNative]::GetClassName($handle,$builder,$builder.Capacity)
+   if ($copied -lt 0 -or $copied -gt 256) { throw 'candidate_class_read' }
+   return $builder.ToString()
+ }
+ function Fixed-TitleFormOnly([string]$title) {
+   if ($title -ceq 'ApexCopierv10.7.3') { return 'compact' }
+   if ($title -ceq 'Apex Copier v10.7.3') { return 'spaced' }
+   if ($title.Length -eq 0) { return 'empty' }
+   return 'other'
+ }
+ function Fixed-ClassKind([string]$className) {
+   if ($className -ceq 'ApexCopierWindow') { return 'apex_copier_window' }
+   if ($className -ceq 'Window') { return 'window' }
+   if ($className -ceq 'ControlCenter') { return 'control_center' }
+   if ($className.Length -eq 0) { return 'unavailable' }
+   return 'other'
+ }
  function RuntimeIdKey($element) {
    $runtimeId=$element.GetRuntimeId()
    if (-not $runtimeId -or $runtimeId.Length -lt 1 -or $runtimeId.Length -gt 32) { throw 'runtime_id_unavailable' }
@@ -211,6 +247,103 @@ public static class RalphKnownErrorNative {
      classification=$classification; account_token=$accountToken; message_token=$messageToken
    })
  }
+ $candidateMetadata=$null; $candidateRecord=$null; $candidateRawTitle=$null
+ $candidateRawNativeClass=$null; $candidateRawUiaClass=$null; $candidateRawUiaName=$null
+ if ($PSBoundParameters.ContainsKey('CandidateWindowHandle')) {
+   $candidateHwnd=[IntPtr]$CandidateWindowHandle
+   [uint32]$candidatePid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($candidateHwnd,[ref]$candidatePid)
+   if ($candidatePid -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindow($candidateHwnd) -or
+       -not [RalphKnownErrorNative]::IsWindowVisible($candidateHwnd)) { throw 'candidate_window_identity' }
+   $candidateElement=[System.Windows.Automation.AutomationElement]::FromHandle($candidateHwnd)
+   if (-not $candidateElement -or $candidateElement.Current.ProcessId -ne $ExpectedProcessId -or
+       $candidateElement.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window -or
+       [long]([uint32]($candidateElement.Current.NativeWindowHandle -band 0xFFFFFFFFL)) -ne $CandidateWindowHandle) {
+     throw 'candidate_uia_identity'
+   }
+   $candidateRawTitle=Read-NativeTitle $candidateHwnd
+   $candidateRawNativeClass=Read-NativeClass $candidateHwnd
+   $candidateRawUiaName=[string]$candidateElement.Current.Name
+   $candidateRawUiaClass=[string]$candidateElement.Current.ClassName
+   if ($candidateRawUiaName.Length -gt 256 -or $candidateRawUiaClass.Length -gt 256) { throw 'candidate_metadata_bound' }
+   $candidateUiaNameLength=$candidateRawUiaName.Length
+   $candidateUiaNameTitleForm=Fixed-TitleFormOnly $candidateRawUiaName
+   $candidateRootRuntime=RuntimeIdKey $candidateElement
+   $candidateApexCount=0; $candidateApexOwnedTabCount=0
+   $compactTitleTextCount=0; $spacedTitleTextCount=0; $candidateNodes=0
+   $candidateStarted=[Diagnostics.Stopwatch]::StartNew()
+   $candidateQueue=New-Object 'System.Collections.Generic.Queue[object]'
+   $candidateQueue.Enqueue($candidateElement)
+   $candidateSeen=@{}; $candidateSeen[$candidateRootRuntime]=$true
+   $candidateWalker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+   while ($candidateQueue.Count -gt 0) {
+     if ($candidateStarted.Elapsed.TotalSeconds -gt 4 -or $candidateNodes -ge 256) { throw 'candidate_tree_bound' }
+     $node=$candidateQueue.Dequeue(); $candidateNodes++
+     if ($node.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_control' }
+     $nodeClass=[string]$node.Current.ClassName; $nodeName=[string]$node.Current.Name
+     if ($nodeClass.Length -gt 256 -or $nodeName.Length -gt 256) { throw 'candidate_text_bound' }
+     if ($nodeClass -ceq 'ApexCopierTab') {
+       $candidateApexCount++
+       $cursor=$node; $ownsTabItem=$false; $reachesCandidateRoot=$false
+       $ancestorSeen=@{}; $ancestorSeen[(RuntimeIdKey $node)]=$true
+       for ($depth=0; $depth -lt 64 -and $cursor; $depth++) {
+         $cursor=$candidateWalker.GetParent($cursor)
+         if (-not $cursor) { break }
+         if ($cursor.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_parent' }
+         $ancestorRuntime=RuntimeIdKey $cursor
+         if ($ancestorSeen.ContainsKey($ancestorRuntime)) { throw 'candidate_repeated_ancestor' }
+         $ancestorSeen[$ancestorRuntime]=$true
+         if ($ancestorRuntime -ceq $candidateRootRuntime) { $reachesCandidateRoot=$true; break }
+         if ($cursor.Current.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) { $ownsTabItem=$true }
+       }
+       if (-not $reachesCandidateRoot) { throw 'candidate_parent_bound' }
+       if ($ownsTabItem -and $reachesCandidateRoot) { $candidateApexOwnedTabCount++ }
+     }
+     if ($node.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) {
+       if ($nodeName -ceq 'ApexCopierv10.7.3') { $compactTitleTextCount++ }
+       if ($nodeName -ceq 'Apex Copier v10.7.3') { $spacedTitleTextCount++ }
+     }
+     $child=$candidateWalker.GetFirstChild($node); $candidateSiblings=0
+     while ($child) {
+       $candidateSiblings++
+       if ($candidateSiblings -gt 256 -or ($candidateNodes + $candidateQueue.Count + 1) -gt 256) { throw 'candidate_tree_bound' }
+       if ($child.Current.ProcessId -ne $ExpectedProcessId) { throw 'candidate_foreign_control' }
+       $runtimeId=RuntimeIdKey $child
+       if ($candidateSeen.ContainsKey($runtimeId)) { throw 'candidate_repeated_runtime_id' }
+       $candidateSeen[$runtimeId]=$true; $candidateQueue.Enqueue($child)
+       $child=$candidateWalker.GetNextSibling($child)
+     }
+   }
+   if ($candidateApexCount -gt 128) { throw 'candidate_apex_bound' }
+   $candidateOwner=[RalphKnownErrorNative]::GetWindow($candidateHwnd,[RalphKnownErrorNative]::GW_OWNER)
+   $candidateOwnerPresent=($candidateOwner -ne [IntPtr]::Zero); $candidateOwnerSameProcess=$false
+   if ($candidateOwnerPresent) {
+     [uint32]$candidateOwnerPid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($candidateOwner,[ref]$candidateOwnerPid)
+     $candidateOwnerSameProcess=($candidateOwnerPid -eq $ExpectedProcessId)
+   }
+   $candidateNativeTitleForm=Fixed-TitleFormOnly $candidateRawTitle
+   $nativeClassKind=Fixed-ClassKind $candidateRawNativeClass
+   $uiaClassKind=Fixed-ClassKind $candidateRawUiaClass
+   $nativeClassToken=if ($nativeClassKind -eq 'other') {Token $candidateRawNativeClass}else{$null}
+   $uiaClassToken=if ($uiaClassKind -eq 'other') {Token $candidateRawUiaClass}else{$null}
+   $candidateMetadata=[ordered]@{
+     window_handle=$CandidateWindowHandle; native_visible=$true; native_process_matches=$true
+     native_owner_present=$candidateOwnerPresent; native_owner_same_process=$candidateOwnerSameProcess
+     uia_metadata_available=$true; uia_process_matches=$true; uia_window_type_matches=$true; uia_hwnd_matches=$true
+     uia_name_empty=($candidateUiaNameLength -eq 0); uia_name_length=$candidateUiaNameLength
+     native_title_form=$candidateNativeTitleForm
+     uia_name_title_form=$candidateUiaNameTitleForm
+     native_class_kind=$nativeClassKind
+     native_class_token=$nativeClassToken
+     uia_class_kind=$uiaClassKind
+     uia_class_token=$uiaClassToken
+     apex_copier_tab_count=$candidateApexCount
+     apex_copier_tab_with_owning_tab_item_count=$candidateApexOwnedTabCount
+     compact_title_text_match_count=$compactTitleTextCount
+     spaced_title_text_match_count=$spacedTitleTextCount
+     traversed_node_count=$candidateNodes
+   }
+   $candidateRecord=[pscustomobject]@{hwnd=$candidateHwnd;element=$candidateElement;runtime_id=$candidateRootRuntime}
+ }
  if ($outputWindows.Count -ne $nativeWindows.Count) { throw 'window_inventory_incomplete' }
  $freshTarget=Get-Process -Id $ExpectedProcessId -ErrorAction Stop
  if ($freshTarget.ProcessName -cne 'NinjaTrader' -or $freshTarget.SessionId -ne $ExpectedSessionId -or
@@ -224,6 +357,37 @@ public static class RalphKnownErrorNative {
        [long]([uint32]($freshElement.Current.NativeWindowHandle -band 0xFFFFFFFFL)) -ne (HwndValue $check.hwnd) -or
        [string]$freshElement.Current.Name -cne $check.title) { throw 'root_changed' }
  }
+ if ($candidateRecord) {
+   [uint32]$candidateFreshPid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($candidateRecord.hwnd,[ref]$candidateFreshPid)
+   if ($candidateFreshPid -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindow($candidateRecord.hwnd) -or
+       -not [RalphKnownErrorNative]::IsWindowVisible($candidateRecord.hwnd)) { throw 'candidate_changed' }
+   $freshOwner=[RalphKnownErrorNative]::GetWindow($candidateRecord.hwnd,[RalphKnownErrorNative]::GW_OWNER)
+   $freshOwnerPresent=($freshOwner -ne [IntPtr]::Zero); $freshOwnerSameProcess=$false
+   if ($freshOwnerPresent) {
+     [uint32]$freshOwnerPid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($freshOwner,[ref]$freshOwnerPid)
+     $freshOwnerSameProcess=($freshOwnerPid -eq $ExpectedProcessId)
+   }
+   if ($freshOwnerPresent -ne $candidateMetadata.native_owner_present -or
+       $freshOwnerSameProcess -ne $candidateMetadata.native_owner_same_process) { throw 'candidate_changed' }
+   $freshCandidate=[System.Windows.Automation.AutomationElement]::FromHandle($candidateRecord.hwnd)
+   $freshNativeTitleForm=Fixed-TitleFormOnly (Read-NativeTitle $candidateRecord.hwnd)
+   $freshNativeClass=Read-NativeClass $candidateRecord.hwnd; $freshNativeClassKind=Fixed-ClassKind $freshNativeClass
+   $freshNativeClassToken=if ($freshNativeClassKind -eq 'other') {Token $freshNativeClass}else{$null}
+   $freshUiaName=[string]$freshCandidate.Current.Name
+   $freshUiaClass=[string]$freshCandidate.Current.ClassName; $freshUiaClassKind=Fixed-ClassKind $freshUiaClass
+   $freshUiaClassToken=if ($freshUiaClassKind -eq 'other') {Token $freshUiaClass}else{$null}
+   if (-not $freshCandidate -or $freshCandidate.Current.ProcessId -ne $ExpectedProcessId -or
+       $freshCandidate.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window -or
+       [long]([uint32]($freshCandidate.Current.NativeWindowHandle -band 0xFFFFFFFFL)) -ne $CandidateWindowHandle -or
+       (RuntimeIdKey $freshCandidate) -cne $candidateRecord.runtime_id -or
+       $freshUiaName.Length -ne $candidateMetadata.uia_name_length -or
+       (Fixed-TitleFormOnly $freshUiaName) -cne $candidateMetadata.uia_name_title_form -or
+       $freshNativeTitleForm -cne $candidateMetadata.native_title_form -or
+       $freshNativeClassKind -cne $candidateMetadata.native_class_kind -or
+       $freshNativeClassToken -cne $candidateMetadata.native_class_token -or
+       $freshUiaClassKind -cne $candidateMetadata.uia_class_kind -or
+       $freshUiaClassToken -cne $candidateMetadata.uia_class_token) { throw 'candidate_changed' }
+ }
  foreach ($check in $records) {
    [uint32]$checkPid=0; [void][RalphKnownErrorNative]::GetWindowThreadProcessId($check.hwnd,[ref]$checkPid)
    if ($checkPid -ne $ExpectedProcessId -or -not [RalphKnownErrorNative]::IsWindowVisible($check.hwnd)) { throw 'window_changed' }
@@ -236,6 +400,7 @@ public static class RalphKnownErrorNative {
    scope_root_hwnd=if($scopeVerified){HwndValue $scopeRecord.hwnd}else{$null}
    scope_root_title_kind=if($scopeVerified){$scopeKind}else{$scopeKind}
    scope_root_title_form=if($scopeVerified){Fixed-TitleForm $scopeRecord.title $scopeKind}elseif($scopeKind -eq 'ambiguous'){'ambiguous'}else{'none'}
+   candidate_metadata=$candidateMetadata
    root_enabled=[bool][RalphKnownErrorNative]::IsWindowEnabled([IntPtr]$WindowHandle)
    window_count=$outputWindows.Count; windows=@($outputWindows.ToArray())
    captured_at=(Get-Date).ToUniversalTime().ToString('o')
