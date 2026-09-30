@@ -1,8 +1,9 @@
 // RalphTickHeartbeatExporter.cs — NinjaTrader 8 AddOn (issue #571 Ask #2)
 //
 // SETUP (one time):
-//   1. Set AUTH_TOKEN below to the value of RALPH_NT_WEBHOOK_TOKEN from
-//      ralph-live:~/live/ralph-trades-v3/services/nt-webhook/.env
+//   1. Set the Windows User environment variable RALPH_NT_WEBHOOK_TOKEN to the
+//      value of ralph-live:~/live/ralph-trades-v3/services/nt-webhook/.env.
+//      NinjaTrader must be restarted after provisioning so it sees the value.
 //   2. Copy this file to:
 //      %USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs
 //   3. In NinjaScript Editor press F5 to compile, then restart NinjaTrader.
@@ -35,8 +36,10 @@
 //   in the first executor cut gates/disables a trade.
 //
 // DEPLOY NOTES:
-//   - Do not commit AUTH_TOKEN to git. Fill in the token locally before saving to
-//     the NT machine. After any code change: F5 in NinjaScript Editor, restart NT.
+//   - The token is read only from the Windows User environment at startup. Do not
+//     put it in this source file or log it. If it is absent or a placeholder, the
+//     exporter logs a configuration error and remains inactive.
+//   - After any code change: F5 in NinjaScript Editor, restart NT.
 //   - DEFERRED VERIFICATION (#571 ISC-DV1): compile on nt-windows + confirm a live
 //     stale event fires the executor alarm needs a Windows recompile + a live
 //     market window. Until then nt_tick_heartbeats is empty and the executor's
@@ -45,7 +48,9 @@
 #region Using declarations
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -64,9 +69,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION = "v2026-09-19-issue1977-heartbeat-backpressure";
-        // Set locally to RALPH_NT_WEBHOOK_TOKEN before deploying this AddOn.
-        private const string AUTH_TOKEN       = "REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN";
+        private const string ADDON_VERSION = "v2026-09-30-issue1977-runtime-receipt";
+        private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";
         private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
         private const string HEARTBEAT_FALLBACK = "http://100.92.182.40:8900/tick_heartbeat";
         // ───────────────────────────────────────────────────────────────────────
@@ -98,6 +102,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         };
 
         private HttpClient _http;
+        private bool _configured;
         private readonly HashSet<Account> _subscribed = new HashSet<Account>();
 
         // Per-instrument (FullName) tick liveness state.
@@ -147,9 +152,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Configure)
             {
+                WriteConfigReceipt(false);
+
+                string authToken = ReadUserAuthToken();
+                if (authToken == null)
+                {
+                    Log($"Configure blocked version={ADDON_VERSION} — {AUTH_TOKEN_ENV} is absent, empty, or a placeholder in the Windows User environment; exporter inactive");
+                    return;
+                }
+
                 _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
                 _http.DefaultRequestHeaders.Authorization =
-                    new AuthenticationHeaderValue("Bearer", AUTH_TOKEN);
+                    new AuthenticationHeaderValue("Bearer", authToken);
 
                 // First heartbeat 30s after init so subscriptions can populate.
                 _heartbeatTimer = new Timer(
@@ -160,10 +174,18 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 // Subscribe to accounts as they come online (mirrors RalphFillsExporter).
                 Account.AccountStatusUpdate += OnAccountStatusUpdate;
+                _configured = true;
+                WriteConfigReceipt(true);
                 Log($"Configure complete version={ADDON_VERSION} — waiting for accounts");
             }
             else if (State == State.Active)
             {
+                if (!_configured)
+                {
+                    Log($"Active blocked version={ADDON_VERSION} — exporter remains inactive because {AUTH_TOKEN_ENV} was not configured");
+                    return;
+                }
+
                 lock (Account.All)
                 {
                     foreach (Account acct in Account.All)
@@ -179,6 +201,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Terminated)
             {
+                _configured = false;
+                WriteConfigReceipt(false);
                 Account.AccountStatusUpdate -= OnAccountStatusUpdate;
                 lock (_subscribed)
                 {
@@ -766,6 +790,99 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // ── Helpers ───────────────────────────────────────────────────────────
+
+        private static string ConfigReceiptPath()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            int ntPid = Process.GetCurrentProcess().Id;
+            return Path.Combine(
+                localAppData,
+                "Ralph",
+                "TickHeartbeat",
+                $"heartbeat-config-{ntPid}.json");
+        }
+
+        // This receipt is intentionally non-secret runtime evidence for the
+        // deployment checker. Keep it tiny and replace it atomically so a reader
+        // never accepts a partially-written startup state. Receipt I/O is
+        // diagnostic: a failure must not stop an otherwise healthy exporter.
+        private static void WriteConfigReceipt(bool configured)
+        {
+            string temporaryPath = null;
+            try
+            {
+                Process process = Process.GetCurrentProcess();
+                DateTime startUtc = process.StartTime.ToUniversalTime();
+                long ntStartUnixSeconds = (long)Math.Floor(
+                    (startUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+                string path = ConfigReceiptPath();
+                string directory = Path.GetDirectoryName(path);
+                Directory.CreateDirectory(directory);
+                temporaryPath = path + ".tmp-" + Guid.NewGuid().ToString("N");
+                var receipt = new Dictionary<string, object>
+                {
+                    ["addonVersion"] = ADDON_VERSION,
+                    ["ntPid"] = process.Id,
+                    ["ntStartUnixSeconds"] = ntStartUnixSeconds,
+                    ["configured"] = configured,
+                };
+                File.WriteAllText(temporaryPath, JsonConvert.SerializeObject(receipt));
+                if (File.Exists(path))
+                    File.Replace(temporaryPath, path, null);
+                else
+                    File.Move(temporaryPath, path);
+                temporaryPath = null;
+            }
+            catch (Exception)
+            {
+                if (!string.IsNullOrEmpty(temporaryPath))
+                {
+                    try { File.Delete(temporaryPath); }
+                    catch (Exception) { }
+                }
+                Log($"CONFIG_RECEIPT_WRITE_FAILED configured={configured}");
+            }
+        }
+
+        // Resolve the same User-scoped value that a restarted NinjaTrader process
+        // receives. Process/environment-machine fallbacks would make source parity
+        // depend on how NT was launched and could silently select another secret.
+        // Return null for every unusable value so Configure fails closed without
+        // ever placing the credential in logs.
+        private static string ReadUserAuthToken()
+        {
+            string token;
+            try
+            {
+                token = Environment.GetEnvironmentVariable(
+                    AUTH_TOKEN_ENV,
+                    EnvironmentVariableTarget.User);
+            }
+            catch (Exception)
+            {
+                // Environment access failures are configuration failures. Keep
+                // the exception (and any platform detail) out of NT output.
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(token))
+                return null;
+
+            token = token.Trim();
+            if (token.Equals("REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN", StringComparison.Ordinal) ||
+                token.Equals("your-token-here", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("placeholder", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            // AuthenticationHeaderValue rejects control characters, but reject
+            // them explicitly before header construction so malformed User
+            // environment input always follows the same inactive path.
+            foreach (char ch in token)
+                if (char.IsControl(ch))
+                    return null;
+
+            return token;
+        }
 
         private static void Log(string msg) =>
             NinjaTrader.Code.Output.Process($"[RalphTickHeartbeatExporter] {msg}", PrintTo.OutputTab1);

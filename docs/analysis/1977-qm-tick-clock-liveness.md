@@ -56,3 +56,31 @@ with current bid/ask snapshots throughout. After deployment, the operational
 proof is a market-open session with near-15-second QM heartbeat receipts, no
 `telemetry_capacity` drops attributable to the tick-heartbeat fleet burst, and
 advancing `last_tick_utc` when QM Last trades occur.
+
+
+## 2026-09-30 deployment re-evaluation
+
+The issue remains relevant. The live source-parity probe against merged `origin/main`
+reported exactly one drift: `RalphTickHeartbeatExporter.cs` was still
+`v2026-08-17-issue1592-ibkr-quote-certification`. The fills exporter separately passed
+source, compiled-assembly, and running-process checks. The Linux checkout matched main
+and the live executor and user-level webhook services were active.
+
+Read-only production telemetry at 13:12 UTC showed `QM NOV26`, `source=nt_marketdata`,
+`provider=IBKR`, with 47 receipts and 44 distinct Last-trade clocks in the preceding hour
+(the observed rows span 12:46:24–13:12:10 UTC). This demonstrates current advancement,
+but cannot establish that the still-unloaded backpressure fix is live.
+
+The deployment also had a credential/parity contradiction: the repo heartbeat source
+contained a placeholder while the Windows copy contained a locally substituted credential.
+Substitution during deployment would continue to fail exact source parity. The follow-up
+moves heartbeat authentication to the Windows User environment, disables all exporter
+subscriptions when configuration is missing, and adds `--addon tick-heartbeat` compiled
+and running checks. The version is `v2026-09-30-issue1977-runtime-receipt`. A nonsecret startup receipt
+binds readiness to the running NinjaTrader PID, start time, and successful AddOn
+configuration; setting the User credential after process startup cannot satisfy it.
+
+The documented typed lifecycle executor is still unavailable. This change adds no NT
+lifecycle authority, deploy trigger, or unattended production DB writer. The required
+terminal evidence remains the attended closed-market copy/compile/restart and subsequent
+open-market heartbeat receipts described in `docs/NT_ADDON_DEPLOY.md`.
