@@ -261,3 +261,33 @@ the current protected retention policy. Those raw records must stay inside that
 protected evidence boundary and must not be exported with the sanitized
 observer result. This inspection is not permission or implementation for any
 button action.
+
+The same fixed collector has an optional numeric `--candidate-window-handle`
+mode for one caller-supplied HWND. It accepts only the existing DWORD HWND
+range and records the normalized value in the signed target identity. The child
+requires a fresh visible same-process native window and matching UI Automation
+Window, PID, and HWND identity, then rechecks that identity and its fixed title
+and class comparisons after the bounded read. It emits title forms, whitelisted
+class enums (unknown classes only as per-capture HMAC tokens), UIA name length
+and empty status, bounded `ApexCopierTab` and owning TabItem counts, and exact
+text match counts for the two reviewed public Apex titles. It emits no raw
+title, UIA name, class name, runtime ID, account, or control text. Candidate
+traversal is limited to 256 nodes and rejects repeated runtime IDs. The
+result is stored as `known-window-candidate.json` and remains
+`authoritative=false`, `complete=false`; it is descriptive evidence only.
+For the currently reviewed candidate, supply `--candidate-window-handle
+57083020` after obtaining fresh NinjaTrader process/session/start and root HWND
+values from the active console. For example:
+
+```powershell
+& $ReviewedPython .\collect_known_nt_error.py `
+  --process-id $Nt.Id `
+  --session-id $Nt.SessionId `
+  --start-ticks $Nt.StartTime.ToUniversalTime().Ticks.ToString() `
+  --window-handle $Nt.MainWindowHandle `
+  --candidate-window-handle 57083020
+```
+
+The collector records this as a fresh diagnostic snapshot; it does not make the
+candidate a verified application root or authorize any acknowledgement or
+interaction.
