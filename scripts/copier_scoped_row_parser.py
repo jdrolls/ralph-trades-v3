@@ -209,6 +209,11 @@ def _parse_row(row: object) -> tuple[str, str | None, str | None, str | None, st
     follower_text = _single_child(siblings[2], "Text", set())
     copy_text = _single_child(siblings[3], "Text", set())
     flatten_text = _single_child(siblings[4], "Text", set())
+    _require(all(not item["children"] for item in
+                 (cross_text, follower_text, copy_text, flatten_text)), "row_text_leaf")
+    _require(siblings[2]["name_kind"] == follower_text["name_kind"]
+             and siblings[2]["name_hmac"] == follower_text["name_hmac"],
+             "row_account_name_mismatch")
     for item in (cross_text, copy_text):
         _only_expected_semantic(item)
     _only_expected_semantic(follower_text, identity=True)

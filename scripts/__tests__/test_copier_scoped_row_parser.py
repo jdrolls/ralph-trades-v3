@@ -162,12 +162,28 @@ def test_rejects_reordered_controls_patterns_missing_nested_text_and_unknown_row
     no_nested_text = json.loads(json.dumps(good))
     no_nested_text["siblings"][3]["children"] = []
     cases.append(no_nested_text)
+    nested_copy_descendant = json.loads(json.dumps(good))
+    nested_copy_descendant["siblings"][3]["children"][0]["children"] = [node("Button", ["Invoke"])]
+    cases.append(nested_copy_descendant)
+    account_name_mismatch = json.loads(json.dumps(good))
+    account_name_mismatch["siblings"][2]["name_hmac"] = "f" * 64
+    cases.append(account_name_mismatch)
     unknown_sibling = json.loads(json.dumps(good))
     unknown_sibling["siblings"].append(node("Button", ["Invoke"]))
     cases.append(unknown_sibling)
     for bad in cases:
         with pytest.raises(RowParseError):
             parse_reserved_route_candidate(payload([bad]))
+
+
+def test_all_nested_text_cells_must_be_leaf_nodes():
+    for sibling_index in (1, 2, 3, 4):
+        malformed = row()
+        text_cell = malformed["siblings"][sibling_index]["children"][0]
+        text_cell["children"] = [node("Button", ["Invoke"])]
+        with pytest.raises(RowParseError) as exc:
+            parse_reserved_route_candidate(payload([malformed]))
+        assert exc.value.code == "row_text_leaf"
 
 
 def test_rejects_legacy_filtered_diagnostic_and_extra_authority_claims():
