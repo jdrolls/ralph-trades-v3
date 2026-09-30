@@ -13,6 +13,7 @@ import hmac
 import json
 import math
 import re
+from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
@@ -177,6 +178,9 @@ class CanaryRun:
     follower_copies: tuple[FollowerCopyObservation, FollowerCopyObservation]
     exclusive_lease_id: str | None
     attended_operator_id: str | None
+    baseline_snapshot_sha256: str
+    final_snapshot_sha256: str
+    lifecycle_evidence_sha256: str
 
 
 def verify_run_ledger(
@@ -190,7 +194,8 @@ def verify_run_ledger(
         "version", "route_id", "run_id", "master_account", "follower_account", "instrument",
         "started_at", "ended_at", "max_mirror_latency_ms", "attribution_basis",
         "master_receipts", "follower_copies", "exclusive_lease_id",
-        "attended_operator_id", "key_id", "signature",
+        "attended_operator_id", "baseline_snapshot_sha256", "final_snapshot_sha256",
+        "lifecycle_evidence_sha256", "key_id", "signature",
     }
     if set(ledger) != required or ledger["version"] != 1 or not _verify_signature(ledger, run_keys):
         _fail()
@@ -299,8 +304,16 @@ def verify_run_ledger(
     if any(copy.observed_at < receipt.submitted_at
            for receipt, copy in zip(receipts, copies, strict=True)):
         _fail()
+    digests = tuple(ledger[key] for key in (
+        "baseline_snapshot_sha256", "final_snapshot_sha256", "lifecycle_evidence_sha256"))
+    if any(type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value) for value in digests):
+        _fail()
+    # This canary intentionally supports one fixed long round trip. Direction is
+    # later corroborated independently by native GET Order orderAction reads.
+    if [item.action for item in receipts] != ["Buy", "Sell"]:
+        _fail()
     return CanaryRun(run_id, started, ended, latency, basis, tuple(receipts), tuple(copies),
-                     lease_id, operator_id)
+                     lease_id, operator_id, *digests)
 
 
 @dataclass(frozen=True)
@@ -332,6 +345,13 @@ class NativePosition:
 
 
 @dataclass(frozen=True)
+class ReadInterval:
+    kind: str
+    started_at: datetime
+    finished_at: datetime
+
+
+@dataclass(frozen=True)
 class NativeAccountSnapshot:
     account: str
     native_account_id: str
@@ -342,12 +362,71 @@ class NativeAccountSnapshot:
     executions: tuple[NativeExecution, ...]
     orders: tuple[NativeOrder, ...]
     positions: tuple[NativePosition, ...]
+    read_intervals: tuple[ReadInterval, ...]
 
 
 @dataclass(frozen=True)
 class NativeSnapshot:
+    started_at: datetime
     captured_at: datetime
+    inventory_interval: ReadInterval
     accounts: Mapping[str, NativeAccountSnapshot]
+
+
+@dataclass(frozen=True)
+class NativeLifecycleRead:
+    account: str
+    order_id: str
+    started_at: datetime
+    lifecycle_finished_at: datetime
+    action_started_at: datetime
+    finished_at: datetime
+    order_action: str
+    events: tuple[Mapping[str, Any], ...]
+
+
+def _dt(value: datetime) -> str:
+    normalized = _aware(value)
+    if normalized is None:
+        _fail()
+    return normalized.isoformat(timespec="microseconds")
+
+
+def _snapshot_digest(snapshot: NativeSnapshot) -> str:
+    if type(snapshot) is not NativeSnapshot:
+        _fail()
+    payload = _jsonable(asdict(snapshot))
+    return hashlib.sha256(_canonical_json(payload)).hexdigest()
+
+
+def _lifecycle_digest(reads: Mapping[tuple[str, str], NativeLifecycleRead]) -> str:
+    if type(reads) is not dict:
+        _fail()
+    rows = []
+    for key in sorted(reads):
+        item = reads[key]
+        if type(item) is not NativeLifecycleRead:
+            _fail()
+        rows.append(_jsonable(asdict(item)))
+    return hashlib.sha256(_canonical_json(rows)).hexdigest()
+
+
+def _jsonable(value: object) -> object:
+    if isinstance(value, datetime):
+        return _dt(value)
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _epoch_floor_ms(value: datetime) -> int:
+    normalized = _aware(value)
+    if normalized is None:
+        _fail()
+    delta = normalized - datetime(1970, 1, 1, tzinfo=_UTC)
+    return ((delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000)
 
 
 def _parse_execution(row: object, account: str) -> NativeExecution:
@@ -450,101 +529,182 @@ class ReservedSimulationReadOnlyAdapter:
             started = _aware(self._clock())
             if started is None:
                 _fail()
-            inventory = _parse_accounts(await self._trader.client.get("/accounts"))
-            expected_ids: dict[str, tuple[str, str, str, str]] = {}
+            inv_start = _aware(self._clock())
+            inventory_raw = await self._trader.client.get("/accounts")
+            inv_finish = _aware(self._clock())
+            if inv_start is None or inv_finish is None:
+                _fail()
+            inventory_interval = ReadInterval("inventory", inv_start, inv_finish)
+            inventory = _parse_accounts(inventory_raw)
+            details: dict[str, tuple[str, str, str, str, ReadInterval]] = {}
             for account in (MASTER, FOLLOWER):
+                read_start = _aware(self._clock())
                 detail = await self._trader.client.get(f"/accounts/{quote(account, safe='')}")
-                native_id, provider, status, connection_status = _parse_account_detail(detail, account)
+                read_finish = _aware(self._clock())
+                if read_start is None or read_finish is None:
+                    _fail()
+                native_id, provider, status, connection = _parse_account_detail(detail, account)
                 observed = inventory.get(account)
-                if observed is None or observed[0] != native_id or observed[1] != "Enabled":
+                if observed is None or observed != (native_id, "Enabled"):
                     _fail()
-                expected_ids[account] = (native_id, provider, status, connection_status)
-            snapshots: dict[str, NativeAccountSnapshot] = {}
-            for account, (native_id, provider, status, connection_status) in expected_ids.items():
+                details[account] = (native_id, provider, status, connection,
+                                    ReadInterval("account_detail", read_start, read_finish))
+            snapshots = {}
+            for account, (native_id, provider, status, connection, detail_interval) in details.items():
+                intervals = [detail_interval]
+                ps = _aware(self._clock())
                 positions = await self._trader.get_positions(account, raise_on_degraded=True)
-                orders = await self._trader.get_orders(account, raise_on_degraded=True)
-                executions = await self._trader.get_executions(account, raise_on_degraded=True)
-                if type(executions) is not list:
+                pf = _aware(self._clock())
+                if ps is None or pf is None:
                     _fail()
-                parsed_execs = tuple(_parse_execution(row, account) for row in executions)
-                if len({item.execution_id for item in parsed_execs}) != len(parsed_execs):
+                intervals.append(ReadInterval("positions", ps, pf))
+                os = _aware(self._clock())
+                orders = await self._trader.get_orders(account, raise_on_degraded=True)
+                of = _aware(self._clock())
+                if os is None or of is None:
+                    _fail()
+                intervals.append(ReadInterval("orders", os, of))
+                es = _aware(self._clock())
+                executions = await self._trader.get_executions(account, raise_on_degraded=True)
+                ef = _aware(self._clock())
+                if es is None or ef is None or type(executions) is not list:
+                    _fail()
+                intervals.append(ReadInterval("executions", es, ef))
+                parsed = tuple(_parse_execution(row, account) for row in executions)
+                if len({item.execution_id for item in parsed}) != len(parsed):
                     _fail()
                 captured = _aware(self._clock())
-                if captured is None or (captured - started).total_seconds() > MAX_READ_SECONDS:
+                if captured is None:
                     _fail()
                 snapshots[account] = NativeAccountSnapshot(
-                    account, native_id, provider, status, connection_status, captured, parsed_execs,
-                    _parse_orders(orders, account), _parse_positions(positions, account),
+                    account, native_id, provider, status, connection, captured, parsed,
+                    _parse_orders(orders, account), _parse_positions(positions, account), tuple(intervals),
                 )
             completed = _aware(self._clock())
-            if completed is None or (completed - started).total_seconds() > MAX_READ_SECONDS:
+            if completed is None:
                 _fail()
-            return NativeSnapshot(completed, snapshots)
+            return NativeSnapshot(started, completed, inventory_interval, snapshots)
         except CanaryEvidenceError:
             raise
         except Exception:
             raise CanaryEvidenceError("strict native snapshot unavailable") from None
 
-    async def order_lifecycle(self, account: str, order_id: str) -> tuple[Mapping[str, Any], ...]:
-        """Read lifecycle only for signed ledger order IDs; endpoint is not account-filtered."""
+    async def order_lifecycle(self, account: str, order_id: str) -> NativeLifecycleRead:
+        """Read lifecycle and native GET Order action for signed identities only."""
         allowed = {(MASTER, item.native_order_id) for item in self._run.master_receipts}
         allowed |= {(FOLLOWER, item.follower_order_id) for item in self._run.follower_copies}
         if (account, order_id) not in allowed:
             _fail()
         try:
+            started = _aware(self._clock())
+            if started is None:
+                _fail()
             path = (f"/accounts/{quote(account, safe='')}/orders/{quote(order_id, safe='')}"
                     "/lifecycle?includeFills=true&limit=2000")
             raw = await self._trader.client.get(path)
+            finished = _aware(self._clock())
+            if finished is None:
+                _fail()
             if (type(raw) is not dict or raw.get("success") is not True
                     or raw.get("account") != account or raw.get("orderId") != order_id
                     or type(raw.get("count")) is not int or type(raw.get("events")) is not list
                     or raw["count"] != len(raw["events"]) or raw["count"] >= MAX_LIFECYCLE_EVENTS):
                 _fail()
-            events = raw["events"]
-            for event in events:
-                if (type(event) is not dict or event.get("account") != account
-                        or event.get("orderId") != order_id):
+            receipt = next((x for x in self._run.master_receipts
+                            if account == MASTER and x.native_order_id == order_id), None)
+            for event in raw["events"]:
+                if type(event) is not dict or event.get("account") != account:
                     _fail()
-            return tuple(events)
+                if event.get("source") == "api_received":
+                    if receipt is None or event.get("orderId") != receipt.correlation_id:
+                        _fail()
+                elif event.get("orderId") != order_id:
+                    _fail()
+                if account == FOLLOWER and event.get("source") == "api_received":
+                    _fail()
+            action_start = _aware(self._clock())
+            if action_start is None:
+                _fail()
+            detail = await self._trader.client.get(
+                f"/accounts/{quote(account, safe='')}/orders/{quote(order_id, safe='')}"
+            )
+            action_finish = _aware(self._clock())
+            if (action_start is None or action_finish is None or type(detail) is not dict
+                    or detail.get("success") is not True or detail.get("account") != account
+                    or detail.get("orderId") != order_id or detail.get("instrument") != INSTRUMENT
+                    or detail.get("orderAction") not in ("Buy", "Sell")):
+                _fail()
+            return NativeLifecycleRead(account, order_id, started, finished, action_start, action_finish,
+                                       detail["orderAction"], tuple(raw["events"]))
         except CanaryEvidenceError:
             raise
         except Exception:
             raise CanaryEvidenceError("strict native order lifecycle unavailable") from None
 
 
-def _validate_snapshot(snapshot: object, run: CanaryRun) -> dict[str, NativeAccountSnapshot]:
+def _validate_snapshot(snapshot: object, run: CanaryRun, now: datetime, *, baseline: bool) -> dict[str, NativeAccountSnapshot]:
     if type(snapshot) is not NativeSnapshot or set(snapshot.accounts) != {MASTER, FOLLOWER}:
         _fail()
-    captured = _aware(snapshot.captured_at)
-    if captured is None or captured > run.ended_at + timedelta(seconds=MAX_READ_SECONDS):
+    captured, started, trusted_now = _aware(snapshot.captured_at), _aware(snapshot.started_at), _aware(now)
+    if (captured is None or started is None or trusted_now is None or captured < started
+            or captured > trusted_now or trusted_now - captured > timedelta(seconds=MAX_READ_SECONDS)
+            or captured - started > timedelta(seconds=MAX_READ_SECONDS)):
+        _fail()
+    if baseline and captured > run.started_at:
+        _fail()
+    if not baseline and started < run.ended_at:
+        _fail()
+    intervals = [snapshot.inventory_interval]
+    if snapshot.inventory_interval.kind != "inventory":
         _fail()
     result: dict[str, NativeAccountSnapshot] = {}
     for name in (MASTER, FOLLOWER):
         item = snapshot.accounts.get(name)
         when = _aware(item.captured_at) if type(item) is NativeAccountSnapshot else None
-        if (when is None or item.account != name or not item.native_account_id
+        if (when is None or when > captured or when > trusted_now
+                or trusted_now - when > timedelta(seconds=MAX_READ_SECONDS)
+                or item.account != name or not item.native_account_id
                 or item.provider != "Simulator" or item.status != "Enabled"
                 or item.connection_status != "Connected"
-                or (captured - when).total_seconds() > MAX_READ_SECONDS):
+                or (captured - when) > timedelta(seconds=MAX_READ_SECONDS)):
             _fail()
+        expected = {"account_detail", "positions", "orders", "executions"}
+        if type(item.read_intervals) is not tuple or {x.kind for x in item.read_intervals} != expected or len(item.read_intervals) != 4:
+            _fail()
+        if any(_aware(read.finished_at) is None or read.finished_at > when for read in item.read_intervals):
+            _fail()
+        intervals.extend(item.read_intervals)
         result[name] = item
+    for read in intervals:
+        begin, finish = _aware(read.started_at), _aware(read.finished_at)
+        if (begin is None or finish is None or finish < begin or begin < started or finish > captured
+                or finish > trusted_now or finish - begin > timedelta(seconds=MAX_READ_SECONDS)):
+            _fail()
+        if baseline and finish > run.started_at:
+            _fail()
+        if not baseline and begin < run.ended_at:
+            _fail()
     return result
 
 
 def verify_native_roundtrip(
     *, ledger: object, baseline: NativeSnapshot, final: NativeSnapshot,
-    lifecycles: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
+    lifecycles: Mapping[tuple[str, str], NativeLifecycleRead],
     run_keys: Mapping[str, bytes], now: datetime,
 ) -> str:
     """Return PASS only for a complete, unique, receipt-bound and flat round trip."""
     run = verify_run_ledger(ledger, run_keys=run_keys, now=now)
-    before = _validate_snapshot(baseline, run)
-    after = _validate_snapshot(final, run)
+    if (_snapshot_digest(baseline) != run.baseline_snapshot_sha256
+            or _snapshot_digest(final) != run.final_snapshot_sha256
+            or _lifecycle_digest(lifecycles) != run.lifecycle_evidence_sha256):
+        _fail()
+    before = _validate_snapshot(baseline, run, now, baseline=True)
+    after = _validate_snapshot(final, run, now, baseline=False)
     if any(before[account].native_account_id != after[account].native_account_id
            for account in (MASTER, FOLLOWER)):
         _fail()
-    if (baseline.captured_at > run.started_at or final.captured_at < run.ended_at
-            or (run.started_at - baseline.captured_at).total_seconds() > MAX_READ_SECONDS):
+    if (baseline.captured_at > run.started_at or final.started_at < run.ended_at
+            or (run.started_at - baseline.captured_at) > timedelta(seconds=MAX_READ_SECONDS)):
         _fail()
     if any(item.positions or item.orders for item in before.values()):
         _fail()
@@ -572,14 +732,35 @@ def verify_native_roundtrip(
         for order_id in orders:
             key = (account, order_id)
             required_keys.add(key)
-            events = lifecycles.get(key)
-            if not isinstance(events, (list, tuple)) or not events:
+            read = lifecycles.get(key)
+            if (type(read) is not NativeLifecycleRead or read.account != account
+                    or read.order_id != order_id or not read.events):
+                _fail()
+            read_start, lifecycle_finish = _aware(read.started_at), _aware(read.lifecycle_finished_at)
+            action_start, read_finish, trusted_now = (_aware(read.action_started_at),
+                                                       _aware(read.finished_at), _aware(now))
+            if (read_start is None or lifecycle_finish is None or action_start is None
+                    or read_finish is None or trusted_now is None
+                    or lifecycle_finish < read_start or action_start < lifecycle_finish
+                    or read_finish < action_start or read_start < run.ended_at
+                    or read_finish > trusted_now or trusted_now - read_finish > timedelta(seconds=MAX_READ_SECONDS)
+                    or lifecycle_finish - read_start > timedelta(seconds=MAX_READ_SECONDS)
+                    or read_finish - action_start > timedelta(seconds=MAX_READ_SECONDS)):
+                _fail()
+            expected_action = source_receipts[orders[order_id][0]].action
+            if read.order_action != expected_action:
                 _fail()
             exec_ids: set[str] = set()
             filled_state = False
-            for event in events:
-                if (type(event) is not dict or event.get("account") != account
-                        or event.get("orderId") != order_id):
+            receipt = source_receipts[orders[order_id][0]] if account == MASTER else None
+            for event in read.events:
+                if type(event) is not dict or event.get("account") != account:
+                    _fail()
+                if event.get("source") == "api_received":
+                    if receipt is None or event.get("orderId") != receipt.correlation_id:
+                        _fail()
+                    continue
+                if event.get("orderId") != order_id:
                     _fail()
                 if event.get("source") == "execution":
                     if event.get("event") != "Execution":
@@ -611,7 +792,7 @@ def verify_native_roundtrip(
         if not final_rows:
             return FAIL_NO_MIRROR if account == FOLLOWER else FAIL_PARITY
         if any(item.account != account or item.instrument != INSTRUMENT
-               or not run.started_at.timestamp() * 1000 <= item.epoch_ms <= run.ended_at.timestamp() * 1000
+               or not _epoch_floor_ms(run.started_at) <= item.epoch_ms <= _epoch_floor_ms(run.ended_at)
                for item in final_rows):
             _fail()
         new_by_account[account] = final_rows
@@ -630,10 +811,15 @@ def verify_native_roundtrip(
             if any(item.is_entry != expected_entry or item.is_exit == expected_entry for item in leg_rows):
                 _fail()
             source_action = source_receipts[leg].action
-            expected_position = "Long" if source_action == "Buy" else "Short"
-            if leg == "entry" and any(item.market_position != expected_position for item in leg_rows):
+            if source_action not in ("Buy", "Sell"):
                 _fail()
-            if account == FOLLOWER and source_action not in ("Buy", "Sell"):
+
+            execution_interval = next(x for x in after[account].read_intervals if x.kind == "executions")
+            submitted_floor = _epoch_floor_ms(source_receipts[leg].submitted_at)
+            if account == FOLLOWER:
+                submitted_floor = max(submitted_floor, _epoch_floor_ms(follower_copies[leg].observed_at))
+            finished_floor = _epoch_floor_ms(execution_interval.finished_at)
+            if any(not submitted_floor <= row.epoch_ms <= finished_floor for row in leg_rows):
                 _fail()
 
     for leg in ("entry", "exit"):
