@@ -62,6 +62,8 @@ class PassiveInspectionError(ValueError):
             'observation_output_bound',
             'selected_content_unsupported',
             'child_start', 'validation_dialog', 'validation_owner',
+            'native_observer_request', 'native_observer_invoke', 'native_observer_timeout',
+            'native_observer_response',
         }:
             code = 'child_failure'
         self.code = code
