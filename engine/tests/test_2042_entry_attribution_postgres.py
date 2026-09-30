@@ -237,6 +237,41 @@ def test_two_same_side_trips_split_fills_and_broker_clock_skew_stay_with_order(p
     assert (103.0 - first["price"]) * first["quantity"] * 10 == pytest.approx(40.0)
 
 
+@pytest.mark.parametrize("prior_has_complete_cluster", [True, False])
+def test_same_quantity_prior_trip_is_ignored_only_with_complete_linked_cluster(
+    pg, prior_has_complete_cluster,
+):
+    """A same-size prior Filled event must be proven complete before exclusion."""
+    _seed_accounts(pg)
+    _order(pg, 601, T0, qty=1)
+    _order(pg, 602, T0 + timedelta(seconds=80), qty=1)
+    if prior_has_complete_cluster:
+        _fill(pg, "x-old-complete", "NT-OLD", T0, 100.0, order_link=601)
+        with pg.cursor() as cur:
+            cur.execute(
+                "UPDATE nt_executions SET reconciled_at=%s, classification='matched_order' "
+                "WHERE execution_id='x-old-complete'",
+                (datetime.now(UTC),),
+            )
+    _event(pg, "NT-OLD", T0, qty=1)
+    _fill(pg, "x-current", "NT-CURRENT", T0 + timedelta(seconds=75), 200.0)
+    _event(pg, "NT-CURRENT", T0 + timedelta(seconds=75), qty=1)
+
+    reconciler.reconcile_once()
+
+    rows = _linked_rows(pg)
+    if prior_has_complete_cluster:
+        assert rows == [
+            (1, 601, "matched_order"), (2, 602, "matched_order")
+        ]
+        assert _entry_evidence(602)["price"] == pytest.approx(200.0)
+    else:
+        # A same-quantity prior lifecycle with no execution cluster is not proof
+        # of a distinct trip: preserve the current fill as unresolved.
+        assert rows == [(1, None, None)]
+        assert _entry_evidence(602)["status"] == "unmatched"
+
+
 def test_multiple_native_order_ids_linked_to_one_live_order_fail_closed(pg):
     _seed_accounts(pg)
     _order(pg, 201, T0, qty=2)
@@ -265,6 +300,28 @@ def test_one_native_order_id_linked_to_two_source_orders_is_ambiguous(pg):
     assert first["status"] == "native_cluster_ambiguous"
     assert second["status"] == "native_cluster_ambiguous"
     assert "price" not in first and "price" not in second
+
+
+def test_native_cluster_with_different_contract_months_is_not_assembled(pg):
+    _seed_accounts(pg)
+    _order(pg, 215, T0, qty=2)
+    _fill(pg, "x-roll-a", "NT-ROLL", T0, 100.0, order_link=215)
+    _fill(
+        pg, "x-roll-b", "NT-ROLL", T0 + timedelta(seconds=1), 101.0,
+        root="SI", order_link=215,
+    )
+    with pg.cursor() as cur:
+        cur.execute(
+            "UPDATE nt_executions SET instrument='SI SEP26' WHERE execution_id='x-roll-a'"
+        )
+        cur.execute(
+            "UPDATE nt_executions SET instrument='SI DEC26' WHERE execution_id='x-roll-b'"
+        )
+    _event(pg, "NT-ROLL", T0 + timedelta(seconds=1), qty=2)
+
+    evidence = _entry_evidence(215, qty=2)
+    assert evidence["status"] == "ambiguous_native_instrument"
+    assert "price" not in evidence
 
 
 def test_late_extra_partial_for_full_native_order_cannot_fall_into_next_trip(pg):
