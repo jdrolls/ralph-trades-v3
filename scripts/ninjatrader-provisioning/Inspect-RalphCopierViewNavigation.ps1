@@ -287,6 +287,18 @@ public static class RalphViewNative {
      (Rid $rootCheck) -cne $rootRuntimeId -or
      ($ExpectedRootRuntimeId -and (Rid $rootCheck) -cne $ExpectedRootRuntimeId)) { throw 'root_changed' }
  Assert-Target
+ $script:failureStage='membership'
+ $finalTabCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @(
+   [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+   [System.Windows.Automation.ControlType]::Tab)
+ $finalParents=@($rootCheck.FindAll([System.Windows.Automation.TreeScope]::Descendants,$finalTabCondition) |
+   Where-Object { (Rid $_) -ceq $parentId })
+ if ($finalParents.Count -ne 1) { throw 'parent_missing_or_ambiguous' }
+ Assert-UnderPinnedRoot $finalParents[0]
+ $finalChildren=$finalParents[0].FindAll([System.Windows.Automation.TreeScope]::Children,$tabCondition)
+ if ($finalChildren.Count -lt 1 -or $finalChildren.Count -gt 128 -or
+     (MembershipDigest $finalChildren) -cne $membershipDigest) { throw 'membership_changed' }
+ $children=$finalChildren
  $freshRecords=@()
  foreach($item in $children) { $isSelected=$false; try {$isSelected=[bool]$item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected} catch {throw 'selection_verify'}; $freshRecords+=,[ordered]@{id=(Rid $item);selected=$isSelected} }
  $freshSelection=@($freshRecords|Where-Object {$_.selected})
