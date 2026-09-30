@@ -634,5 +634,8 @@ class NativeNinjaTraderSession:
         buttons = [n for n in center.descendants(control_type="Button")
                    if n.element_info.automation_id == "NTWindowButtonClose" and n.is_visible() and n.is_enabled()]
         if len(buttons) != 1: raise DeployError("Control Center close control unavailable or ambiguous")
-        buttons[0].invoke()
+        pattern = getattr(buttons[0], "iface_invoke", None)
+        if pattern is None or not callable(getattr(pattern, "Invoke", None)):
+            raise DeployError("InvokePattern unavailable")
+        pattern.Invoke()
         return True

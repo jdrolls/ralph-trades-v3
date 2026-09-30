@@ -203,6 +203,14 @@ def test_native_ui_uses_direct_automation_patterns():
     deploy.NativeNinjaTraderSession._expand_unique(root, "New", "MenuItem")
     deploy.NativeNinjaTraderSession._invoke_unique(Root([Node("NinjaScript Editor", invoke)]), "NinjaScript Editor", "MenuItem")
     assert expand.calls == ["expand"] and invoke.calls == ["invoke"]
+    close = Pattern()
+    session = deploy.NativeNinjaTraderSession(44, "2")
+    session._control_center = lambda: Root([Node("Close", close, "Button")])
+    assert session.ui_close_owned_window() is True
+    assert close.calls == ["invoke"]
+    session._control_center = lambda: Root([Node("Close", None, "Button")])
+    with pytest.raises(DeployError, match="InvokePattern"):
+        session.ui_close_owned_window()
     class NoPattern(Node):
         def __init__(self):
             super().__init__("New", None)
