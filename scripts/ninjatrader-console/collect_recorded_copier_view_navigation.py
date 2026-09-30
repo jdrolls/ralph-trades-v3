@@ -17,6 +17,10 @@ import inspect_scoped_copier_discovery as scoped
 CHILD = Path(__file__).resolve().parents[1] / 'ninjatrader-provisioning' / 'Inspect-RalphCopierViewNavigation.ps1'
 MAX_TABS = 128
 STEP_TIMEOUT = 6
+NATIVE_FAILURE_STAGES = frozenset({
+    'root_identity', 'initial_inventory', 'pinned_parent', 'membership', 'modal',
+    'selected_content', 'select_dispatch', 'postselection', 'observation',
+})
 MAX_TOTAL_SECONDS = 180
 RESTORE_RESERVE_SECONDS = 25
 EXTRA_SOURCE_FILES = recorder.VIEW_NAVIGATION_SOURCE_FILES
@@ -30,7 +34,8 @@ class NavigationError(ValueError):
         super().__init__(code)
 
 
-def _runtime_command(identity, operation, *, parent='', target='', membership=''):
+def _runtime_command(identity, operation, *, parent='', target='', membership='',
+                     root_runtime_id='', selected_runtime_id='', original_runtime_id='', restoring=False):
     base = scoped.command(*identity)
     base[5] = str(CHILD)
     base.extend(['-Operation', operation])
@@ -40,21 +45,39 @@ def _runtime_command(identity, operation, *, parent='', target='', membership=''
         base.extend(['-TargetRuntimeId', target])
     if membership:
         base.extend(['-ExpectedMembershipDigest', membership])
+    if root_runtime_id:
+        base.extend(['-ExpectedRootRuntimeId', root_runtime_id])
+    if selected_runtime_id:
+        base.extend(['-ExpectedSelectedRuntimeId', selected_runtime_id])
+    if restoring and operation == 'select':
+        base.extend(['-OriginalTabRuntimeId', original_runtime_id, '-RestoreOriginal'])
     return base
 
 
-def _native(identity, operation, *, parent='', target='', membership='', timeout=STEP_TIMEOUT):
+def _native(identity, operation, *, parent='', target='', membership='', root_runtime_id='',
+            selected_runtime_id='', original_runtime_id='', restoring=False, timeout=STEP_TIMEOUT):
     try:
         result = subprocess.run(_runtime_command(identity, operation, parent=parent,
-                               target=target, membership=membership),
+                               target=target, membership=membership,
+                               root_runtime_id=root_runtime_id,
+                               selected_runtime_id=selected_runtime_id,
+                               original_runtime_id=original_runtime_id,
+                               restoring=restoring),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                               stderr=subprocess.PIPE, timeout=timeout, check=False,
                                shell=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except subprocess.TimeoutExpired:
         raise NavigationError('native_step_timeout') from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise NavigationError('native_step_unavailable') from None
     if result.returncode:
+        try:
+            stage = result.stderr.decode('ascii')
+        except (AttributeError, UnicodeDecodeError):
+            stage = ''
+        prefix = 'view_navigation_failed:'
+        if stage.startswith(prefix) and stage[len(prefix):] in NATIVE_FAILURE_STAGES:
+            raise NavigationError('native_' + stage[len(prefix):])
         raise NavigationError('native_step_refused')
     try:
         value = json.loads(result.stdout)
@@ -71,7 +94,7 @@ def _fixed_snapshot(value, identity, parent=None):
                 'selected_runtime_id', 'captured_at'}
     diagnostic = {'account_token', 'instrument_token', 'reserved_source_match',
                   'reserved_follower_match', 'reserved_instrument_match',
-                  'filter_state', 'addon_version', 'schema_header_tokens',
+                  'filter_state', 'addon_version', 'addon_version_verified', 'schema_header_tokens',
                   'authoritative_topology', 'complete'}
     if (not expected.issubset(value) or not (set(value) - expected).issubset(diagnostic) or
             value['ok'] is not True or value['operation'] not in ('snapshot', 'select', 'inspect') or
@@ -81,6 +104,8 @@ def _fixed_snapshot(value, identity, parent=None):
             not isinstance(value['root_runtime_id'], str) or not RUNTIME_ID.fullmatch(value['root_runtime_id']) or
             not isinstance(value['parent_runtime_id'], str) or not RUNTIME_ID.fullmatch(value['parent_runtime_id']) or
             (parent is not None and value['parent_runtime_id'] != parent) or
+            (('addon_version' in value or 'addon_version_verified' in value) and
+             (value.get('addon_version') is not None or value.get('addon_version_verified') is not False)) or
             not isinstance(value['membership_digest'], str) or
             not TOKEN.fullmatch(value['membership_digest']) or
             type(value['members']) is not list or not 1 <= len(value['members']) <= MAX_TABS):
@@ -115,7 +140,8 @@ def _fixed_snapshot(value, identity, parent=None):
 
 
 def _same_membership(before, after):
-    return (before['root_runtime_id'] == after['root_runtime_id'] and
+    return (before['window_handle'] == after['window_handle'] and
+            before['root_runtime_id'] == after['root_runtime_id'] and
             before['parent_runtime_id'] == after['parent_runtime_id'] and
             before['membership_digest'] == after['membership_digest'] and
             [x['runtime_id'] for x in before['members']] ==
@@ -141,14 +167,22 @@ def navigate(session, identity, observations=None, bridge=None):
     native = bridge or _native
     started = time.monotonic()
     timeout_dispatched = False
+    pinned_root_runtime_id = ''
+    original_runtime_id = ''
+    expected_selected_runtime_id = ''
     def action(operation, *, parent='', target='', membership='', restoring=False):
-        nonlocal timeout_dispatched
+        nonlocal timeout_dispatched, expected_selected_runtime_id
         remaining = MAX_TOTAL_SECONDS - (time.monotonic() - started)
         if remaining <= 0 or (not restoring and remaining <= RESTORE_RESERVE_SECONDS):
             raise NavigationError('total_time_bound')
         try:
             value = session.action(native, identity, operation, parent=parent, target=target,
-                                   membership=membership, timeout=min(STEP_TIMEOUT, remaining))
+                                   membership=membership,
+                                   root_runtime_id=pinned_root_runtime_id,
+                                   selected_runtime_id=expected_selected_runtime_id,
+                                   original_runtime_id=original_runtime_id,
+                                   restoring=restoring,
+                                   timeout=min(STEP_TIMEOUT, remaining))
         except NavigationError as exc:
             if exc.code == 'native_step_timeout':
                 # Once an action call times out its side effect is ambiguous.
@@ -157,13 +191,22 @@ def navigate(session, identity, observations=None, bridge=None):
             raise
         if type(value) is not dict or value.get('operation') != operation:
             raise NavigationError('native_step_schema')
+        if operation == 'select':
+            expected_selected_runtime_id = target
         return value
     try:
         first = _fixed_snapshot(action('snapshot'), identity)
+    except NavigationError as exc:
+        code = (exc.code if exc.code.startswith('native_') and
+                exc.code[len('native_'):] in NATIVE_FAILURE_STAGES else 'initial_snapshot_failed')
+        raise recorder.inspector.PassiveInspectionError(code) from None
     except Exception:
         raise recorder.inspector.PassiveInspectionError('initial_snapshot_failed') from None
     original = first['selected_runtime_id']
+    original_runtime_id = original
+    expected_selected_runtime_id = original
     parent = first['parent_runtime_id']
+    pinned_root_runtime_id = first['root_runtime_id']
     if not next(item for item in first['members'] if item['selected'])['copier']:
         raise recorder.inspector.PassiveInspectionError('initial_snapshot_failed')
     # Inventory every TabItem under the pinned native Tab parent. Unselected
@@ -216,6 +259,9 @@ def navigate(session, identity, observations=None, bridge=None):
                         selected = reconciled
                     elif reconciled['selected_runtime_id'] == current and not (
                             isinstance(exc, NavigationError) and exc.code == 'native_step_timeout'):
+                        if (isinstance(exc, NavigationError) and exc.code.startswith('native_') and
+                                exc.code[len('native_'):] in NATIVE_FAILURE_STAGES):
+                            raise exc
                         raise NavigationError('selection_action_refused') from None
                     else:
                         unresolved = True
@@ -232,14 +278,14 @@ def navigate(session, identity, observations=None, bridge=None):
                 raise NavigationError('observation_stale')
             required = {'account_token', 'instrument_token', 'reserved_source_match',
                         'reserved_follower_match', 'reserved_instrument_match',
-                        'filter_state', 'addon_version', 'schema_header_tokens'}
+                        'filter_state', 'addon_version', 'addon_version_verified', 'schema_header_tokens'}
             if not required.issubset(result):
                 raise NavigationError('observation_schema')
             if (not isinstance(result['account_token'], str) or not TOKEN.fullmatch(result['account_token']) or
                     not isinstance(result['instrument_token'], str) or not TOKEN.fullmatch(result['instrument_token']) or
                     any(type(result[key]) is not bool for key in ('reserved_source_match', 'reserved_follower_match', 'reserved_instrument_match')) or
                     result['filter_state'] not in ('empty', 'nonempty_token', 'unknown') or
-                    (result['addon_version'] is not None and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', result['addon_version'])) or
+                    result['addon_version'] is not None or result['addon_version_verified'] is not False or
                     type(result['schema_header_tokens']) is not list or len(result['schema_header_tokens']) > 32 or
                     any(not isinstance(token, str) or not TOKEN.fullmatch(token) for token in result['schema_header_tokens']) or
                     result.get('authoritative_topology') is not False or result.get('complete') is not False):
@@ -251,7 +297,8 @@ def navigate(session, identity, observations=None, bridge=None):
                             'reserved_follower_match': result['reserved_follower_match'],
                             'reserved_instrument_match': result['reserved_instrument_match'],
                             'filter_state': result['filter_state'],
-                            'addon_version': result['addon_version'],
+                            'addon_version': None,
+                            'addon_version_verified': False,
                             'schema_header_tokens': result['schema_header_tokens'],
                             'authoritative_topology': False, 'complete': False})
     except NavigationError as exc:

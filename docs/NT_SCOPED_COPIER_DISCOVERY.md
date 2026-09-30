@@ -133,9 +133,13 @@ mirrored-fill proof must be recorded separately from this read-only observation.
 ## Recorded view-navigation collector (#1617)
 
 `collect_recorded_copier_view_navigation.py` is the narrow view-only exception
-described in `NT_SHARED_CONSOLE.md`. It requires the exact native window title
-`ApexCopierv10.7.3` and pins the unique parent of the initially selected,
-structurally proven `ApexCopierTab` to the same native root. It inventories all
+described in `NT_SHARED_CONSOLE.md`. It verifies the supplied fresh native
+HWND belongs to the expected NinjaTrader PID, exists, and is visible; the
+corresponding UIA element must be a Window with the same PID and
+NativeWindowHandle. Its runtime ID is pinned and revalidated. The initial
+bounded tree must contain exactly one owned `ApexCopierTab` beneath the unique
+selected `TabItem` and its direct Tab parent. It pins that parent to the same
+native root and inventories all
 bounded `TabItem` children under that parent. An unselected item's unrealized
 content is `unclassified`; its label is never used to infer content identity.
 Each sibling may be selected only as a view-only probe. The bridge waits up to
@@ -151,8 +155,10 @@ instrument, filter, ratio, cross-trade, or armed values. Its result remains
 diagnostic-only and incomplete.
 
 The invocation still requires a fresh preflight of NinjaTrader PID, session,
-UTC start ticks, and root HWND from the active Administrator console. Do not
-reuse previously recorded identity values. Stage the existing ten-file scoped
+UTC start ticks, and the exact structurally verified copier root HWND from the
+active Administrator console. Resolve that HWND from fresh bounded native
+window/tree metadata; `MainWindowHandle` is not a substitute when it points to
+an Error dialog or another window. Do not reuse previously recorded identity values. Stage the existing ten-file scoped
 collector set plus these two additional reviewed files at their fixed paths:
 
 ```
@@ -175,7 +181,7 @@ identity preflight in the preceding procedure:
   --process-id $Nt.Id `
   --session-id $Nt.SessionId `
   --start-ticks $Nt.StartTime.ToUniversalTime().Ticks.ToString() `
-  --window-handle $Nt.MainWindowHandle
+  --window-handle $CopierRootHwnd
 ```
 
 Afterward recheck the same PID, session, start ticks, and HWND and confirm the
@@ -185,9 +191,10 @@ artifacts. A timeout, restore failure, custody failure, identity change, or
 `NOT_READY` result is a failed attempt.
 
 Before each selection (including restoration), the native bridge verifies the
-current process/session/start/HWND, the same root and copier-tab parent runtime
-IDs, bounded current membership, unique target membership, an enabled root
-window, and no same-process modal window. A refusal does not dismiss the modal.
+current process/session/start, native HWND PID ownership/existence/visibility,
+matching UIA Window/PID/NativeWindowHandle, the same root and copier-tab parent
+runtime IDs, bounded current membership, unique target membership, an enabled
+root window, and no same-process modal window. A refusal does not dismiss the modal.
 It selects one existing TabItem under the pinned parent through one recorded
 `session.action(...)`, then confirms the unique selected runtime identity and
 requires selected content to resolve to exactly one owned `ApexCopierTab`.
@@ -201,8 +208,8 @@ booleans for `SimRalph-Test`, `SimRalph-147`, and only the reviewed exact
 instrument displays `ES 12-26` or `ES DEC26`. Values such as `NG OCT26`,
 `ES12-26`, case variants, and near aliases do not match. The filter binding is
 not proven in this UI and is therefore emitted as `unknown`; it is never
-inferred to be empty. A public version is retained only when the fixed window title contains the expected
-`ApexCopierv<semver>` shape. Schema header tokens are empty when no bounded,
+inferred to be empty. UI titles and tab labels are not emitted or used for
+identity or version classification. Schema header tokens are empty when no bounded,
 semantically identified header binding is exposed. Every output explicitly
 sets `authoritative_topology=false` and `complete=false`.
 
