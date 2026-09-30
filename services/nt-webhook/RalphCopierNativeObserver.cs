@@ -39,6 +39,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string ReservedMaster = "SimRalph-Test";
         private const string RequestPath = @"C:\ProgramData\RalphSharedConsole\native-observer\request.json";
         private const string ResponsePath = @"C:\ProgramData\RalphSharedConsole\native-observer\response.json";
+        private const string ResponseTempPath = @"C:\ProgramData\RalphSharedConsole\native-observer\response.json.tmp";
         private const string RequestOwner = "copier-native-observation";
         private const string ApexAssemblyName = "Apex.Phoenix.NT8";
         private const string ApexWindowTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierWindow";
@@ -125,7 +126,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             const string requestDirectory = @"C:\ProgramData\RalphSharedConsole\native-observer";
             FileAttributes directoryAttributes = File.GetAttributes(requestDirectory);
             if ((directoryAttributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) return;
-            if (!File.Exists(RequestPath) || File.Exists(ResponsePath)) return;
+            if (!File.Exists(RequestPath) || File.Exists(ResponsePath) || File.Exists(ResponseTempPath)) return;
             FileAttributes attrs = File.GetAttributes(RequestPath);
             if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0) return;
             FileInfo info = new FileInfo(RequestPath);
@@ -197,10 +198,24 @@ namespace NinjaTrader.NinjaScript.AddOns
             response.Add("authoritative_topology", false);
             response.Add("complete", false);
             byte[] bytes = new UTF8Encoding(false).GetBytes(response.ToString(Formatting.None));
-            using (FileStream output = new FileStream(ResponsePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            bool ownsTemporary = false;
+            try
             {
-                output.Write(bytes, 0, bytes.Length);
-                output.Flush(true);
+                using (FileStream output = new FileStream(ResponseTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    ownsTemporary = true;
+                    output.Write(bytes, 0, bytes.Length);
+                    output.Flush(true);
+                }
+                if (File.Exists(ResponsePath)) throw new IOException();
+                // Same-directory rename publishes only the complete, flushed
+                // response. File.Move does not replace an existing response.
+                File.Move(ResponseTempPath, ResponsePath);
+                ownsTemporary = false;
+            }
+            finally
+            {
+                if (ownsTemporary && File.Exists(ResponseTempPath)) File.Delete(ResponseTempPath);
             }
         }
 

@@ -204,6 +204,15 @@ def test_native_observer_exact_selected_tab_binding_supplies_loaded_vendor_assem
     assert signature.group(1).count("Assembly apexAssembly") == 1
 
 
+def test_observer_response_is_published_only_after_complete_temp_file_flush():
+    source = (Path(__file__).resolve().parents[2] / "services/nt-webhook/RalphCopierNativeObserver.cs").read_text()
+    assert "ResponseTempPath = @\"C:\\ProgramData\\RalphSharedConsole\\native-observer\\response.json.tmp\"" in source
+    assert "new FileStream(ResponseTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)" in source
+    assert "output.Flush(true);" in source
+    assert "File.Move(ResponseTempPath, ResponsePath);" in source
+    assert "new FileStream(ResponsePath, FileMode.CreateNew" not in source
+
+
 def test_powershell_target_guard_runtime_regression_extracts_only_guard_function():
     root = Path(__file__).resolve().parents[2]
     test_source = (root / "scripts/__tests__/Test-NativeObserverTargetGuard.ps1").read_text()
