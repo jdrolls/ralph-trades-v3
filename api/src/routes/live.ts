@@ -1092,8 +1092,16 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
           daily_loss_limit = CASE WHEN ${bodyHasDailyLossLimit} THEN ${resolvedDailyLossLimit}::numeric ELSE live_strategies.daily_loss_limit END,
           max_drawdown = CASE WHEN ${bodyHasMaxDrawdown} THEN ${resolvedMaxDrawdown}::numeric ELSE live_strategies.max_drawdown END,
           updated_at = NOW()
+        WHERE live_strategies.is_enabled = FALSE
         RETURNING *
       `;
+      // The earlier instrument-conflict read is outside this transaction. If
+      // another request enabled the row meanwhile, the conflict arm returns no
+      // row instead of briefly disarming it and writing a second activation
+      // event into the durable operator-stop timeline.
+      if (rows.length === 0) {
+        throw Object.assign(new Error('Assignment is already enabled'), { code: 'already_enabled' });
+      }
       // Validate the literal values that the upsert actually returned, rather
       // than request fields or a pre-upsert read. Omitted fields can preserve a
       // corrupt disabled-row value; an explicit replacement is already present
@@ -1146,6 +1154,9 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }
     if ((err as any)?.code === 'eligibility_blocked') {
       return c.json({ error: (err as any).message, code: 'eligibility_blocked' }, 422);
+    }
+    if ((err as any)?.code === 'already_enabled') {
+      return c.json({ error: (err as any).message, code: 'already_enabled' }, 409);
     }
     if (['existing_risk_limit_negative', 'existing_risk_limit_invalid', 'requested_risk_limit_nonfinite'].includes((err as any)?.code)) {
       return c.json({ error: (err as any).message, code: (err as any).code }, 422);

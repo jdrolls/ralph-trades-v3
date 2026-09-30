@@ -20,7 +20,7 @@ test('direct enable validates effective upserted risk limits before eligibility 
       if (query.includes('SELECT instrument_id FROM winners')) return Promise.resolve([{ instrument_id: 'ES.v.0' }]);
       if (query.includes('w.name as winner_name')) return Promise.resolve([]);
       if (query.includes('open_position_count')) return Promise.resolve([{ ...scenario.existing, open_position_count: 0 }]);
-      if (query.includes('INSERT INTO live_strategies')) return Promise.resolve([scenario.effective]);
+      if (query.includes('INSERT INTO live_strategies')) return Promise.resolve(scenario.effective ? [scenario.effective] : []);
       if (query.includes('live_strategy_activation_eligibility_for_values')) return Promise.resolve([{ entry_eligible: true }]);
       if (query.includes('UPDATE live_strategies SET is_enabled = TRUE')) {
         enabledUpdates += 1;
@@ -100,6 +100,17 @@ test('direct enable validates effective upserted risk limits before eligibility 
     assert.equal(repairedResult.enabledUpdates, 1, 'explicit positive replacement repairs the corrupt literal');
     assert.equal(repairedResult.queries.filter(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')).length, 1,
       'committed legacy enable must close a durable disable window');
+
+    const racedEnable = await request(
+      { sim_account_id: 7, daily_loss_limit: 250 },
+      { existing: disabled(250, null), effective: null },
+    );
+    assert.equal(racedEnable.response.status, 409, 'a concurrent enable cannot write a second activation boundary');
+    assert.equal(racedEnable.body.code, 'already_enabled');
+    assert.equal(racedEnable.enabledUpdates, 0);
+    assert.equal(racedEnable.queries.some(({ query }) => query.includes('INSERT INTO live_strategy_operator_events')), false);
+    assert.ok(racedEnable.queries.some(({ query }) => query.includes('WHERE live_strategies.is_enabled = FALSE')),
+      'the upsert checks the committed enabled state under the unique-row conflict lock');
 
     for (const effective of [disabled(0, 0), disabled(null, null), disabled(25, 50)]) {
       const literalResult = await request({ sim_account_id: 7 }, { existing: effective, effective });
