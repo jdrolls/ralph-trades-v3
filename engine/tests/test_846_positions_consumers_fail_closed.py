@@ -119,6 +119,7 @@ class _Strategy:
         self.instrument_id = instrument
         self.session = session
         self.follower_accounts = None
+        self.orphan_quarantined_at = None
 
 
 class _PendingHarness:
@@ -157,6 +158,13 @@ class _PendingHarness:
     def _mark_order_discarded(self, order_db_id):
         self.discarded_ids.append(order_db_id)
 
+    async def _flatten_with_verify(self, strategy, instrument, *args, **kwargs):
+        # This test pins the #846 degraded-read decision. Model a verified
+        # flatten at the executor seam without exercising native exit proofs.
+        return await self.ct_trader.flatten_position(
+            strategy.broker_account_name, instrument,
+        )
+
     def _quarantine_unconfirmed_entry(self, strategy, instrument, order_db_id):
         self.quarantined_ids.append(order_db_id)
         strategy.orphan_quarantined_at = datetime.utcnow()
@@ -176,7 +184,7 @@ def _pending(strategy, *, placed_seconds_ago=1, order_db_id=777, instrument="MES
         "instrument": instrument,
         "order_db_id": order_db_id,
         "quantity": 1,
-        "action": "buy",
+        "action": "Buy",
         "placed_at": datetime.utcnow() - timedelta(seconds=placed_seconds_ago),
     }
 
@@ -280,17 +288,24 @@ def test_entry_recheck_genuine_flat_quarantines_unresolved_webhook(monkeypatch):
     assert ct.calls == [False, True]
 
 
-def test_entry_recheck_late_real_position_books(monkeypatch):
-    """Genuine path preserved: recheck shows a REAL late position → it is booked
-    (routes into the #459 book path), never discarded."""
+def test_entry_recheck_late_position_without_native_identity_stays_pending(monkeypatch):
+    """A late CT position without exact NT order identity remains pending.
+
+    CT account/instrument aggregates cannot establish which submitted trip owns
+    the fill. The pending pre-send quarantine remains the entry gate until the
+    reconciler provides complete native evidence.
+    """
     strategy = _Strategy(session=None)
     ct = _ScriptedCT([[], [_pos()]])  # recheck confirms a real open position
 
     booked = []
 
     class _BookHarness(_PendingHarness):
-        def _resolve_entry_fill_price(self, strategy, price, instrument, account, action, placed_at):
-            return (price, "ct_confirmed")
+        def _resolve_entry_fill_price(
+            self, strategy, price, instrument, account, action, placed_at,
+            order_db_id=None, expected_quantity=None,
+        ):
+            return (0.0, "native_identity_unresolved")
 
         def _lookup_broker_fill_time(self, *a, **k):
             return None
@@ -301,7 +316,7 @@ def test_entry_recheck_late_real_position_books(monkeypatch):
         def _record_fill(self, *a, **k):
             return None
 
-        def _create_position(self, strategy, pending, book_price):
+        def _create_position(self, strategy, pending, book_price, fill_timestamp=None):
             booked.append((strategy.id, book_price))
 
         async def _try_save_bracket_order_ids(self, *a, **k):
@@ -311,8 +326,9 @@ def test_entry_recheck_late_real_position_books(monkeypatch):
     harness = _BookHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert booked == [(56, 100.0)], "a real late position must be booked, not discarded"
+    assert booked == [], "CT data alone must never book an unattributed entry"
     assert harness.discarded_ids == []
+    assert pending in harness._pending_orders
     assert ct.calls == [False, True]
 
 
