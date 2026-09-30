@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 MAX_BYTES = 131072
 DEADLINE_SECONDS = 12
+MAX_DIAGNOSTIC_BYTES = 128
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 CHILD = Path(__file__).resolve().parent / "ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1"
 SAFE = re.compile(r"^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$")
@@ -29,6 +30,11 @@ ALLOWED_CLASSES = frozenset({
 })
 ALLOWED_AUTOMATION_IDS = frozenset({"accountSelector", "InstrumentSelector"})
 HWND_MASK = 0xFFFFFFFF
+FAILURE_STAGES = frozenset({
+    "identity", "identity_revalidation", "automation_init", "window_binding", "tab_discovery",
+    "scope_discovery", "account_selector", "instrument_selector",
+    "row_capture", "serialization",
+})
 
 
 class ScopedInspectionError(ValueError):
@@ -99,27 +105,43 @@ def read_child(*identity: object) -> bytes:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         child = subprocess.Popen(command(*identity), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  shell=False, creationflags=flags)
     except (OSError, ValueError):
         raise ScopedInspectionError("child_start") from None
     data: list[bytes] = []
-    def drain() -> None:
-        assert child.stdout is not None
-        data.append(child.stdout.read(MAX_BYTES + 1))
-    reader = threading.Thread(target=drain, daemon=True)
-    reader.start()
+    diagnostic: list[bytes] = []
+    def drain(stream: object, target: list[bytes], limit: int) -> None:
+        assert hasattr(stream, "read")
+        target.append(stream.read(limit + 1))
+    out_reader = threading.Thread(target=drain, args=(child.stdout, data, MAX_BYTES), daemon=True)
+    err_reader = threading.Thread(target=drain, args=(child.stderr, diagnostic, MAX_DIAGNOSTIC_BYTES), daemon=True)
+    out_reader.start(); err_reader.start()
     try:
         child.wait(timeout=DEADLINE_SECONDS)
     except subprocess.TimeoutExpired:
         child.kill(); child.wait(timeout=3)
         raise ScopedInspectionError("child_timeout") from None
-    reader.join(timeout=3)
-    if reader.is_alive() or not data or len(data[0]) > MAX_BYTES:
+    out_reader.join(timeout=3); err_reader.join(timeout=3)
+    if out_reader.is_alive() or err_reader.is_alive() or not data or len(data[0]) > MAX_BYTES:
         raise ScopedInspectionError("child_output_bound")
     if child.returncode:
+        code = _failure_code(diagnostic[0] if diagnostic else b"")
+        raise ScopedInspectionError(code)
+    if diagnostic and diagnostic[0]:
         raise ScopedInspectionError("child_failure")
     return data[0]
+
+
+def _failure_code(raw: bytes) -> str:
+    """Accept only the child's fixed stage vocabulary; discard all other diagnostics."""
+    prefix = b"scoped_copier_failure:"
+    if len(raw) <= MAX_DIAGNOSTIC_BYTES and raw.startswith(prefix):
+        suffix = raw[len(prefix):]
+        for stage in FAILURE_STAGES:
+            if suffix == stage.encode("ascii"):
+                return f"child_{stage}"
+    return "child_failure"
 
 
 def _bounds(value: object) -> None:
