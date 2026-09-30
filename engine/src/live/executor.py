@@ -556,12 +556,12 @@ _RECOVERY_STALL_WARN_SECONDS = 600
 NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
 
 
-# #476: a real prop-firm balance older than this is treated as STALE for the
-# max_drawdown breaker — the balance-update timer fires Mon–Fri 13:30 + 20:05 UTC, so
+# #476: a real prop-firm balance older than this is marked STALE in
+# observational max-drawdown telemetry. The balance-update timer fires
+# Mon–Fri 13:30 + 20:05 UTC, so
 # the longest normal gap is Fri 20:05 → Mon 13:30 (~65h); a holiday-Monday pushes that
 # toward ~96h. 4.5 days leaves margin so a normal weekend is never falsely "stale",
-# while a genuinely broken update path (multi-day) is flagged and falls back to the
-# stricter breaker.
+# while a genuinely broken update path (multi-day) is flagged without vetoing entry.
 REAL_BALANCE_STALENESS_SECONDS = 4.5 * 24 * 3600  # 388800
 
 
@@ -570,12 +570,11 @@ def _compute_real_balance_stale(
     now: datetime,
     threshold_seconds: float = REAL_BALANCE_STALENESS_SECONDS,
 ) -> bool:
-    """#476: decide whether a real prop-firm balance is STALE for the max_drawdown breaker.
+    """#476: decide whether a real prop-firm balance is STALE for telemetry.
 
     Pure function (no I/O) so it is unit-testable. Returns True when the balance
-    is stale OR when its freshness cannot be proven — on a money-path circuit
-    breaker, un-checkable freshness must fail toward the *stricter* breaker, never
-    toward optimistic trust:
+    is stale OR when its freshness cannot be proven. Unknown freshness is
+    reported as stale, but does not veto a configured entry:
 
     - ``updated_at is None`` (real balance present but never timestamped) → True.
     - tz-aware ``updated_at`` (DB column is naive UTC, but be defensive) is
@@ -593,12 +592,12 @@ def _compute_real_balance_stale(
 
 
 # #829/#929/#965: a broker snapshot arrival (nt_account_snapshots.received_at)
-# older than this is treated as STALE by the firm-floor breaker → BLOCK
-# (fail-closed). A 2026-07-08 RTH fleet-wide query across all real funded
+# older than this is treated as STALE by firm-floor telemetry. A 2026-07-08 RTH
+# fleet-wide query across all real funded
 # accounts showed normal CrossTrade/NT snapshot gaps at p90 300-420s with
 # routine maxes 600-1260s, so 180s was tighter than normal delivery cadence.
 # 900s clears ordinary cadence while remaining far tighter than the multi-hour
-# outage patterns this gate must still catch (see #620/#888). This is the
+# outage patterns this diagnostic must still report (see #620/#888). This is the
 # DEFAULT; the live value is read from
 # settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
 NT_SNAPSHOT_STALENESS_SECONDS = 900.0
@@ -616,15 +615,14 @@ def _compute_snapshot_stale(
     now: datetime,
     threshold_seconds: float = NT_SNAPSHOT_STALENESS_SECONDS,
 ) -> bool:
-    """#829: decide whether an nt_account_snapshots row is STALE for the firm-floor breaker.
+    """#829: decide whether an nt_account_snapshots row is STALE for telemetry.
 
     Pure, unit-testable. Freshness is computed as ``now − received_at`` where
     ``received_at`` is the timestamp of the latest confirmed snapshot arrival in
     the DB. Idle real accounts can keep sending current account snapshots while
     NT's source-side ``observed_at`` stays old; using arrival time proves the
-    snapshot stream is alive while still failing closed if arrivals stop. Returns
-    True (stale → the caller BLOCKS) whenever freshness cannot be proven fresh,
-    so the money-path gate fails CLOSED:
+    snapshot stream is alive. Returns True when freshness cannot be proven;
+    the caller reports missing or stale evidence without vetoing entry:
 
     - ``snapshot_received_at is None`` (no snapshot / untimestamped) → True.
     - tz-aware ``snapshot_received_at`` is normalized to naive UTC before comparison.
@@ -1420,19 +1418,18 @@ class LiveStrategy:
     real_account_created_at: Optional[datetime] = None
     # #829: NT account_name of the most-at-risk prop_farm_accounts row (the SAME
     # row that supplies real_hwm / real_firm above). This is the join key into
-    # nt_account_snapshots (keyed on account_name) for the fail-closed firm-floor
-    # snapshot breaker. None for bench seats or a real row with a NULL account_name
-    # (the #553 gap) — in which case no snapshot resolves and the breaker fails
-    # CLOSED (blocks) for that real seat.
+    # nt_account_snapshots (keyed on account_name) for firm-floor telemetry.
+    # None for bench seats or a real row with a NULL account_name (the #553
+    # gap) leaves the snapshot unavailable and raises a diagnostic, not a veto.
     real_account_name: Optional[str] = None
     # #476: when prop_farm_accounts.balance_updated_at was last stamped. Naive UTC
-    # (mirrors the DB TIMESTAMP column). Drives the max_drawdown breaker's staleness
-    # guard via _compute_real_balance_stale(); None → treated as STALE (fail-safe).
+    # (mirrors the DB TIMESTAMP column). Drives observational balance freshness
+    # via _compute_real_balance_stale(); None is reported as STALE.
     real_balance_updated_at: Optional[datetime] = None
 
     # #388 (historical_pnl carry-forward): cumulative P&L carried across
     # strategy-switch / data-refresh resets of live_strategies.total_pnl.
-    # Defaults to 0.0 so the max_drawdown breaker is unchanged when absent.
+    # Defaults to 0.0 so historical P&L observation is unchanged when absent.
     historical_pnl: float = 0.0
 
     # #516: profit-target dollar amount for the linked prop_farm_accounts row,
@@ -2705,7 +2702,7 @@ class StrategyExecutor:
                            -- with the LARGEST drawdown drawn down from its high-water mark
                            -- (= smallest distance-to-floor). NULL when there is no
                            -- non-terminal prop_farm row (e.g. SimRalph bench seats), in
-                           -- which case the new risk gate is a no-op (fail-open).
+                           -- which case real-account telemetry is unavailable.
                            real_bal.current_balance AS real_balance,
                            real_bal.high_water_mark AS real_hwm,
                            real_bal.account_size AS real_account_size,
@@ -2717,7 +2714,7 @@ class StrategyExecutor:
                            real_bal.balance_updated_at AS real_balance_updated_at,
                            -- #829: NT account_name of the most-at-risk prop row —
                            -- the join key into nt_account_snapshots for the
-                           -- fail-closed firm-floor snapshot breaker.
+                           -- firm-floor snapshot telemetry.
                            real_bal.account_name AS real_account_name,
                            -- #516: profit target and account id surfaced ONLY
                            -- for status='eval' rows. NULL for every other
@@ -3088,7 +3085,8 @@ class StrategyExecutor:
         ]
         if no_mdd_ids:
             log.warning(
-                "startup_no_max_drawdown: strategy_ids=%s — max_drawdown is NULL or ≤0, no per-seat maxDD breaker will run",
+                "startup_no_max_drawdown: strategy_ids=%s — max_drawdown is NULL or ≤0, "
+                "no configured maxDD diagnostic reference; entry authority unchanged",
                 sorted(no_mdd_ids),
             )
 
@@ -21280,7 +21278,7 @@ class StrategyExecutor:
         # same session_date does NOT create duplicates.
         self._write_session_events(last_daily_reset)
 
-        # V4.1.7: Log startup risk state so operators can see if risk gate will fire
+        # V4.1.7: Log startup aggregate P&L as observation, not an entry gate.
         _startup_pnl = sum(s.daily_pnl for s in self.strategies)
         _startup_limit = self.risk.global_limits.global_daily_loss_limit
         log.info(
@@ -21688,7 +21686,7 @@ class StrategyExecutor:
                         continue
 
                     # V4.1.16: Orphan-quarantine gate. Tracked separately from
-                    # risk._disabled_strategies (which is for max_drawdown);
+                    # risk._disabled_strategies (which holds explicit operator disables);
                     # cleared by clear_orphan CLI after operator verifies the
                     # broker is flat.
                     if strategy.orphan_quarantined_at is not None:
@@ -22028,7 +22026,8 @@ class StrategyExecutor:
                             "risk_block_breakdown: %s",
                             dict(reason_counts),
                         )
-                        # Highlight global blocks — they affect all strategies
+                        # Historical global reason marker; no current #2022
+                        # can_trade path emits this as an entry refusal.
                         global_blocked = [
                             sid for sid, r in _dbg_risk_reasons.items()
                             if r == "global_daily_loss_limit"

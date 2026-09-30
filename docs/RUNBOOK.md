@@ -1535,7 +1535,7 @@ signal_pipeline: total=39 session_blocked=0 risk_blocked=7 pause_blocked=0 coold
 |-------|---------|
 | `total` | Total enabled strategies |
 | `session_blocked` | Blocked by session window (outside RTH or near close) |
-| `risk_blocked` | Blocked by risk manager (daily loss, max drawdown, or **global position limit**) |
+| `risk_blocked` | Entry stopped by a positive configured per-seat daily loss limit, `max_positions`, a lifecycle/settlement hold, operator disable, or another evidenced entry gate. Check `risk_block_breakdown` for the exact reason; max drawdown and fleet limits are diagnostic only. |
 | `pause_blocked` | In failure pause (3+ consecutive order rejections) |
 | `cooldown_blocked` | Within 15s trade cooldown |
 | `checked` | Made it to `generate_signal()` |
@@ -1544,7 +1544,7 @@ signal_pipeline: total=39 session_blocked=0 risk_blocked=7 pause_blocked=0 coold
 | `signal_found` | Entry signal generated and order placed |
 
 **Troubleshooting with pipeline log:**
-- `risk_blocked = total` → Global position limit hit. Check `RALPH_LIVE_MAX_GLOBAL_POSITIONS` in `.env` (default 10, should be 200).
+- `risk_blocked = total` → Read `risk_block_breakdown` before acting; this count alone does not identify a shared cause.
 - `session_blocked = total` → Outside trading hours or wrong day. Check VPS clock.
 - `checked = N` but `signal_found = 0` for extended periods → Bars may be stale. Check for `ibkr_stale_bars_detected` in logs.
 - No `signal_pipeline` logs at all → Main loop not running. Check heartbeat.
@@ -1555,10 +1555,10 @@ Configured in `.env` on VPS:
 
 | Setting | Default | Current | Purpose |
 |---------|---------|---------|---------|
-| `RALPH_LIVE_MAX_GLOBAL_POSITIONS` | 10 | **200** | Max total contracts across all strategies. Counts `sum(abs(current_position))`, not strategy count. |
-| `RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT` | 5000 | 5000 | Emergency shutoff if aggregate daily P&L hits -$5,000 |
+| `RALPH_LIVE_MAX_GLOBAL_POSITIONS` | 10 | **200** | Legacy fleet-position threshold for observation only; does not veto configured entries. |
+| `RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT` | 5000 | 5000 | Legacy aggregate P&L threshold for observation only; does not shut off configured entries. |
 
-> **WARNING:** `max_global_positions` counts CONTRACTS, not strategies. A strategy trading qty=2 counts as 2. With 39 strategies averaging qty=1.5, the theoretical max is ~60. Set high enough to never interfere during normal operation.
+These fleet thresholds remain visible in risk telemetry. Entry authority comes from the configured per-seat limit, lifecycle and operator state, session and position behavior, and actual broker restrictions.
 
 ### Behavior
 
