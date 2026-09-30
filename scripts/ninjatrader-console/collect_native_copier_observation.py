@@ -43,10 +43,13 @@ def _invoke(identity, nonce):
             "-ExpectedStartTicks", start_ticks, "-WindowHandle", str(hwnd)]
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=5, check=False)
+                                stderr=subprocess.PIPE, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
         raise inspector.PassiveInspectionError("native_observer_invoke") from None
-    if result.returncode != 0 or result.stdout != b'{"invoked":true}':
+    if (result.returncode == 12 and result.stdout == b''
+            and result.stderr == b'native_observer_root_binding_unverified'):
+        raise inspector.PassiveInspectionError("native_observer_root_binding_unverified")
+    if result.returncode != 0 or result.stdout != b'{"invoked":true}' or result.stderr:
         raise inspector.PassiveInspectionError("native_observer_invoke")
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:

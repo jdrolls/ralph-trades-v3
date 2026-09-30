@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'ninjatrader-console'))
 import collect_copier_structure as collector
+import collect_native_copier_observation as native_collector
 from nt_ui_lease import LeaseStore
 from record_computer_use import RecordingError
 
@@ -98,6 +99,27 @@ def test_native_observer_uses_distinct_manifest_and_recorded_owner(harness, monk
     receipt = json.loads((harness.root / (result['session_id'] + '.evidence.json')).read_text())
     assert receipt['passive_authoritative_topology'] is False
     assert receipt['passive_result'] == 'native_observer_candidate'
+
+
+def test_native_root_binding_failure_is_one_fixed_sanitized_classification(monkeypatch):
+    monkeypatch.setattr(native_collector.subprocess, 'run', lambda *_args, **_kwargs:
+                        SimpleNamespace(returncode=12, stdout=b'',
+                                        stderr=b'native_observer_root_binding_unverified'))
+    with pytest.raises(native_collector.inspector.PassiveInspectionError,
+                       match='native_observer_root_binding_unverified'):
+        native_collector._invoke(IDENTITY, '0' * 32)
+
+
+@pytest.mark.parametrize('returncode,stdout,stderr', [
+    (12, b'', b'root name: secret'),
+    (12, b'not-empty', b'native_observer_root_binding_unverified'),
+    (1, b'', b'native_observer_root_binding_unverified'),
+])
+def test_native_root_binding_rejects_unrecognized_child_diagnostics(monkeypatch, returncode, stdout, stderr):
+    monkeypatch.setattr(native_collector.subprocess, 'run', lambda *_args, **_kwargs:
+                        SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr))
+    with pytest.raises(native_collector.inspector.PassiveInspectionError, match='native_observer_invoke'):
+        native_collector._invoke(IDENTITY, '0' * 32)
 
 
 def test_unreviewed_extra_source_manifest_fails_before_preflight(harness, monkeypatch):

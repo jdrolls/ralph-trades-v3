@@ -53,7 +53,7 @@ class PassiveInspectionError(ValueError):
             'selected_content_unsupported',
             'child_start', 'validation_dialog', 'validation_owner',
             'native_observer_request', 'native_observer_invoke', 'native_observer_timeout',
-            'native_observer_response',
+            'native_observer_response', 'native_observer_root_binding_unverified',
         }:
             code = 'child_failure'
         self.code = code

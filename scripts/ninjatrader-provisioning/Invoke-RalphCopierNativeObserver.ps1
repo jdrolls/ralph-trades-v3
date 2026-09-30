@@ -22,9 +22,15 @@ try {
      $target.StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks) { throw 'identity' }
  Add-Type -AssemblyName UIAutomationClient; Add-Type -AssemblyName UIAutomationTypes
  $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]($WindowHandle -band 0xFFFFFFFFL))
- if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
+ if (-not $root) {
+   [Console]::Error.Write('native_observer_root_binding_unverified'); exit 12
+ }
+ if ([string]$root.Current.Name -cne 'ApexCopierv10.7.3') {
+   [Console]::Error.Write('native_observer_root_binding_unverified'); exit 12
+ }
+ if ($root.Current.ProcessId -ne $ExpectedProcessId -or
      $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window -or
-     [string]$root.Current.Name -cne 'ApexCopierv10.7.3' -or -not $root.Current.IsEnabled) { throw 'root' }
+     -not $root.Current.IsEnabled) { throw 'root' }
  $windowCondition=New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window)
  $topWindows=[System.Windows.Automation.AutomationElement]::RootElement.FindAll(

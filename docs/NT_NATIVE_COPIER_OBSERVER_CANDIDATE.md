@@ -16,6 +16,13 @@ before reading. Its UI-thread walk has a 750 ms budget. It emits fixed counts
 and booleans only; account names, instrument labels, filter text, control text,
 exception text, and arbitrary UI strings never leave the process.
 
+The PowerShell bridge also requires the UI Automation root `Name` to equal one
+exact reviewed literal. That runtime binding has not been verified against the
+current window, so the bridge currently returns only the fixed
+`native_observer_root_binding_unverified` classification and does not invoke the
+menu. Do not broaden the comparison or deploy this candidate until the binding
+is established from sanitized, independently reviewed evidence.
+
 The visitor examines every `Application.Current.Windows` member and every
 `TabControl.Items` item on an exact `ApexCopierWindow`, including unselected
 tab content when present in the WPF logical/visual tree. Absence of
@@ -29,9 +36,11 @@ master, and the reserved follower at ratio 1, cross OFF, copy OFF. Any unknown
 control, duplicate, unsupported row, source-set mismatch, or unstable snapshot
 fails closed.
 
-The Python parser accepts an exact response schema and nonce, enforces all
-bounds, and rejects raw extra fields or any attempt to set topology authority
-or completeness. The recorder stores the sanitized response using the existing
+The AddOn startup menu search and snapshot walks have separate fixed time and
+node/queue bounds; traversal failures fail closed. The Python parser accepts
+an exact response schema and nonce, enforces all bounds, and rejects raw extra
+fields or any attempt to set topology authority or completeness. The recorder
+stores the sanitized response using the existing
 mandatory capture, scrub, lease, artifact, and HMAC custody path. The current
 source has not been compiled against NinjaTrader's Windows-only AddOn project;
 offline Python tests do not substitute for that compile or any lifecycle gate.
