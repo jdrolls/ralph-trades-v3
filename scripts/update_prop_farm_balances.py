@@ -486,8 +486,9 @@ def send_telegram(message: str, no_telegram: bool) -> None:
 def alarm_unmeasurable_account(row: dict, skip_reason: str, args: argparse.Namespace) -> None:
     """#576 backstop: a non-terminal account with NULL current_balance that this
     run cannot populate is UNMEASURABLE. Under #2022, RiskManager.can_trade
-    records missing real-balance telemetry observationally; configured entry can
-    continue unless a positive per-seat DLL, capacity, or operator gate stops it.
+    records missing real-balance telemetry observationally. Missing balance
+    alone is not an entry veto; a positive configured per-seat DLL and all other
+    authorization, lifecycle, session/position, and broker controls still apply.
     Seat 278 (APEX2573690000057, created with NULL balance and zero
     nt_account_snapshots rows) sat out its entire first session, 2026-06-11.
 
@@ -510,16 +511,18 @@ def alarm_unmeasurable_account(row: dict, skip_reason: str, args: argparse.Names
 
     logger.error(
         "🚨 [NULL-BALANCE-UNMEASURABLE] #%s %s (%s): current_balance is NULL and %s — "
-        "balance unavailable; configured entry can continue unless a positive per-seat "
-        "DLL, capacity, or operator gate stops it. NOT auto-seeding (account may be "
+        "balance unavailable; missing balance alone is not an entry veto. Positive "
+        "configured per-seat DLL and all other authorization, lifecycle, session/position, "
+        "and broker controls still apply. NOT auto-seeding (account may be "
         "dead/blown firm-side).",
         account_id, account_name, firm, skip_reason,
     )
     send_telegram(
         f"🚨 Prop balance: {account_name} ({firm}) has NULL balance and "
         f"{skip_reason} — account is UNMEASURABLE (#576): balance unavailable; configured "
-        f"entry can continue unless a positive per-seat DLL, capacity, or operator gate "
-        f"stops it. NOT auto-seeded (a feedless account may be dead/blown). Verify firm "
+        f"entry is not vetoed by missing balance alone. Positive configured per-seat DLL and "
+        f"all other authorization, lifecycle, session/position, and broker controls "
+        f"still apply. NOT auto-seeded (a feedless account may be dead/blown). Verify firm "
         f"status and restore NT AccountItem publishing for this account, or "
         f"operator-manage close/seed only after firm verification.",
         args.no_telegram,

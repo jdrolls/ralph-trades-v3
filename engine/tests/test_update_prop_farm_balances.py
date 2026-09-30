@@ -711,7 +711,9 @@ def test_alarm_unmeasurable_never_writes(upfb, monkeypatch):
     assert "APEX2573690000057" in telegrams[0]
     assert "no NT snapshot found" in telegrams[0]
     assert "NOT auto-seeded" in telegrams[0]
-    assert "configured entry can continue" in telegrams[0]
+    assert "not vetoed by missing balance alone" in telegrams[0]
+    assert "Positive configured per-seat DLL" in telegrams[0]
+    assert "authorization, lifecycle, session/position, and broker controls" in telegrams[0]
     assert "soft-block" not in telegrams[0]
 
 
