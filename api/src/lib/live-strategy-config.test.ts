@@ -200,6 +200,18 @@ describe('daily_loss_limit / max_drawdown presence (#565)', () => {
       422,
       'nonpositive_limit',
     );
+    // PATCH is also used for already-enabled rows. A negative literal must
+    // never replace an existing positive per-seat limit while the row trades.
+    expectFail(
+      parsePatchBody({ daily_loss_limit: -10 }),
+      422,
+      'nonpositive_limit',
+    );
+    expectFail(
+      parsePatchBody({ max_drawdown: -25 }),
+      422,
+      'nonpositive_limit',
+    );
     expectFail(
       parseEnableBody({ sim_account_id: 1, daily_loss_limit: 1_000_001 }),
       422,
@@ -209,57 +221,28 @@ describe('daily_loss_limit / max_drawdown presence (#565)', () => {
 });
 
 describe('assertRealSeatLimits', () => {
-  test('real+enabled+null/0 fail', () => {
-    expectFail(assertRealSeatLimits({
+  test('real enabled seats may intentionally omit DLL and MDD', () => {
+    expect(assertRealSeatLimits({
       isRealSeat: true,
       isEnabled: true,
       dailyLossLimit: null,
-      maxDrawdown: 2500,
-    }), 422, 'real_seat_breaker_required');
-
-    expectFail(assertRealSeatLimits({
-      isRealSeat: true,
-      isEnabled: true,
-      dailyLossLimit: 500,
       maxDrawdown: null,
-    }), 422, 'real_seat_breaker_required');
-
-    expectFail(assertRealSeatLimits({
+    })).toEqual({ ok: true, value: true });
+    expect(assertRealSeatLimits({
       isRealSeat: true,
       isEnabled: true,
       dailyLossLimit: 0,
       maxDrawdown: 2500,
-    }), 422, 'real_seat_breaker_required');
+    })).toEqual({ ok: true, value: true });
   });
 
-  test('paper+null pass', () => {
-    const paper = assertRealSeatLimits({
-      isRealSeat: false,
-      isEnabled: true,
-      dailyLossLimit: null,
-      maxDrawdown: null,
-    });
-    expect(paper).toEqual({ ok: true, value: true });
-  });
-
-  test('real+enabled+positive pass', () => {
-    const armed = assertRealSeatLimits({
+  test('configured positive limits remain representable without a derived replacement', () => {
+    expect(assertRealSeatLimits({
       isRealSeat: true,
       isEnabled: true,
       dailyLossLimit: 500,
       maxDrawdown: 2500,
-    });
-    expect(armed).toEqual({ ok: true, value: true });
-  });
-
-  test('real+disabled+null pass (row cannot trade)', () => {
-    const disabled = assertRealSeatLimits({
-      isRealSeat: true,
-      isEnabled: false,
-      dailyLossLimit: null,
-      maxDrawdown: null,
-    });
-    expect(disabled).toEqual({ ok: true, value: true });
+    })).toEqual({ ok: true, value: true });
   });
 });
 

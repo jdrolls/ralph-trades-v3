@@ -1,20 +1,11 @@
 """
-Unit tests for the #829 firm-floor snapshot breaker.
+Tests for #829 snapshot evidence under the #2022 activation contract.
 
-The composite-critical gap: real live seats whose per-seat daily_loss_limit is
-NULL/0 (tradeify/bulenox/lucid/mffu/tradeday/blueguardian + Apex-intraday) have
-NO effective intraday account-floor protection in backtest-faithful mode — the
-#247 order-time gate was never built, the #387 near-floor gate is skipped in
-faithful mode (which prod runs), and the #476 real-balance breaker reads a
-~daily balance feed treated fresh for 4.5 days. #829 closes it by gating NEW
-entries on FRESH 60s nt_account_snapshots broker truth, failing CLOSED.
-
-Covers the four mandated design constraints:
-  (a) FAIL CLOSED — a missing OR stale snapshot BLOCKS entries (never skips).
-  (b) event-driven freshness (verified via _compute_snapshot_stale threshold).
-  (c) freshness computed from NOW − received_at (snapshot arrival ts).
-  (d) daily-reset boundary honored — a cross-day-stale snapshot blocks (the
-      freshness threshold is ≪ one trading day; EOD HWM ratchet owns the reset).
+The historical breaker rejected new entries near the modeled firm floor and
+when a snapshot was missing or stale. Those conditions now produce diagnostics
+and cannot veto an enabled, authorized strategy. Snapshot freshness and account
+identity remain observable; positive configured DLL, max_positions, and explicit
+operator disable still control entry.
 """
 
 import logging
@@ -63,6 +54,13 @@ ACCOUNT_SIZE = 50000
 TRAILING = 2000.0
 HWM = 52000.0
 FLOOR = HWM - TRAILING  # 50000.0
+LEGACY_FIRM_FLOOR_MARKERS = (
+    "firm_floor_config_missing",
+    "firm_floor_no_snapshot",
+    "firm_floor_stale_snapshot",
+    "firm_floor_config_error",
+    "firm_floor_snapshot_breaker",
+)
 
 
 def _armed_rm(faithful: bool = True) -> RiskManager:
@@ -97,96 +95,111 @@ def _can_trade(rm: RiskManager, **overrides):
     return rm.can_trade(**kwargs)
 
 
+@pytest.fixture
+def floor_config(monkeypatch):
+    """Keep floor arithmetic testable when optional firm-config dependencies are absent."""
+    monkeypatch.setitem(
+        sys.modules,
+        "src.core.firm_configs",
+        SimpleNamespace(
+            get_firm_config=lambda firm, size: SimpleNamespace(
+                trailing_drawdown=TRAILING, lock_drawdown_after=0.0,
+            )
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Core breaker behavior — breaching / safe / missing / stale
 # ---------------------------------------------------------------------------
 
 class TestFirmFloorSnapshotBreaker:
 
-    def test_breaching_snapshot_blocks(self):
-        """Fresh snapshot within the buffer of the firm floor → BLOCK."""
+    def test_1315_near_floor_snapshot_emits_distance_telemetry_not_veto_marker(
+        self, caplog, floor_config
+    ):
+        """#2022: a real one-contract NG signal executes despite a measured near floor."""
+        caplog.set_level(logging.ERROR)
         ok, reason = _can_trade(
             _armed_rm(),
-            snapshot_balance=50500.0,   # distance 500 <= required 1000
+            strategy_id=1315,
+            snapshot_balance=50000.0,  # floor distance 0; old 2x loss buffer vetoed
             snapshot_stale=False,
-        )
-        assert ok is False
-        assert reason == "firm_floor_snapshot_breaker"
-
-    def test_through_floor_snapshot_blocks(self):
-        """Fresh snapshot at/through the floor (distance <= 0) → BLOCK."""
-        ok, reason = _can_trade(
-            _armed_rm(),
-            snapshot_balance=49000.0,   # below the floor entirely
-            snapshot_stale=False,
-        )
-        assert ok is False
-        assert reason == "firm_floor_snapshot_breaker"
-
-    def test_safe_snapshot_allows(self):
-        """Fresh snapshot comfortably above floor+buffer → ALLOW."""
-        ok, reason = _can_trade(
-            _armed_rm(),
-            snapshot_balance=53000.0,   # distance 3000 > required 1000
-            snapshot_stale=False,
+            contract_worst_case_loss=1060.0,
         )
         assert ok is True
         assert reason == ""
+        assert "firm_floor_distance_observed" in caplog.text
+        assert "configured entry continues" in caplog.text
+        assert not any(marker in caplog.text for marker in LEGACY_FIRM_FLOOR_MARKERS)
 
-    def test_missing_snapshot_blocks_fail_closed(self):
-        """No snapshot (balance None) → BLOCK (fail-closed), NOT skip."""
+    @pytest.mark.parametrize(
+        "snapshot_balance,snapshot_stale,firm,expected_marker",
+        [
+            (49000.0, False, FIRM, "firm_floor_distance_observed"),
+            (None, True, FIRM, "firm_floor_telemetry_snapshot_missing"),
+            (53000.0, True, FIRM, "firm_floor_telemetry_stale"),
+            (53000.0, None, None, "firm_floor_telemetry_missing"),
+        ],
+    )
+    def test_floor_and_telemetry_inputs_emit_observations_not_veto_markers(
+        self, caplog, floor_config, snapshot_balance, snapshot_stale, firm, expected_marker
+    ):
+        """#2022: telemetry remains observable but cannot stop configured entry."""
+        caplog.set_level(logging.ERROR)
         ok, reason = _can_trade(
             _armed_rm(),
-            snapshot_balance=None,
-            snapshot_stale=True,
-        )
-        assert ok is False
-        assert reason == "firm_floor_no_snapshot"
-
-    def test_stale_snapshot_blocks_fail_closed(self):
-        """Stale snapshot (fresh-looking balance but snapshot_stale True) → BLOCK."""
-        ok, reason = _can_trade(
-            _armed_rm(),
-            snapshot_balance=53000.0,   # would be SAFE if trusted
-            snapshot_stale=True,        # but it is stale → must not be trusted
-        )
-        assert ok is False
-        assert reason == "firm_floor_stale_snapshot"
-
-    def test_unknown_freshness_blocks_fail_closed(self):
-        """snapshot_stale None (freshness not proven) → BLOCK."""
-        ok, reason = _can_trade(
-            _armed_rm(),
-            snapshot_balance=53000.0,
-            snapshot_stale=None,
-        )
-        assert ok is False
-        assert reason == "firm_floor_stale_snapshot"
-
-    def test_missing_firm_config_blocks_fail_closed(self):
-        """A real NULL-DLL seat reaching the gate with firm=None (unsizable floor)
-        → BLOCK (fail-closed) — opposite of #387's fail-open."""
-        ok, reason = _can_trade(
-            _armed_rm(),
-            firm=None,
-            snapshot_balance=53000.0,
-            snapshot_stale=False,
-        )
-        assert ok is False
-        assert reason == "firm_floor_config_missing"
-
-    def test_fallback_worst_case_keeps_a_cushion(self):
-        """No contract_worst_case_loss → fixed-dollar fallback cushion (500) still
-        blocks a near-floor seat (never degrades to a zero-buffer fail-open)."""
-        # fallback worst_case 500 × buffer 2.0 = 1000 required.
-        ok, reason = _can_trade(
-            _armed_rm(),
+            snapshot_balance=snapshot_balance,
+            snapshot_stale=snapshot_stale,
+            firm=firm,
             contract_worst_case_loss=None,
-            snapshot_balance=50500.0,   # distance 500 <= 1000
-            snapshot_stale=False,
         )
-        assert ok is False
+        assert ok is True
+        assert reason == ""
+        assert expected_marker in caplog.text
+        assert "configured entry continues" in caplog.text
+        assert not any(marker in caplog.text for marker in LEGACY_FIRM_FLOOR_MARKERS)
+
+    def test_config_error_emits_telemetry_not_veto_marker(self, caplog, monkeypatch):
+        """A failed floor lookup is observable without becoming an entry reason."""
+        caplog.set_level(logging.ERROR)
+        monkeypatch.setitem(
+            sys.modules,
+            "src.core.firm_configs",
+            SimpleNamespace(
+                get_firm_config=MagicMock(side_effect=RuntimeError("config unavailable"))
+            ),
+        )
+        ok, reason = _can_trade(
+            _armed_rm(), snapshot_balance=53000.0, snapshot_stale=False
+        )
+        assert (ok, reason) == (True, "")
+        assert "firm_floor_telemetry_config_error" in caplog.text
+        assert "configured entry continues" in caplog.text
+        assert not any(marker in caplog.text for marker in LEGACY_FIRM_FLOOR_MARKERS)
+
+    def test_fallback_worst_case_keeps_a_cushion(self, floor_config):
+        """The retained diagnostic decision uses the $500 fallback loss cushion."""
+        reason = _armed_rm()._firm_floor_snapshot_decision(
+            strategy_id=829, daily_loss_limit=0.0, snapshot_balance=50999.0,
+            snapshot_stale=False, high_water_mark=HWM, firm=FIRM,
+            account_size=float(ACCOUNT_SIZE), contract_worst_case_loss=None,
+            real_balance_safety_buffer=2.0,
+        )
+        # floor=50,000; fallback $500 × 2 requires $1,000 of cushion.
         assert reason == "firm_floor_snapshot_breaker"
+
+    def test_unknown_freshness_reports_diagnostic_without_veto(self, floor_config):
+        """Unknown freshness retains its diagnostic reason but cannot veto entry."""
+        rm = _armed_rm()
+        reason = rm._firm_floor_snapshot_decision(
+            strategy_id=829, daily_loss_limit=0.0, snapshot_balance=53000.0,
+            snapshot_stale=None, high_water_mark=HWM, firm=FIRM,
+            account_size=float(ACCOUNT_SIZE), contract_worst_case_loss=500.0,
+            real_balance_safety_buffer=2.0,
+        )
+        assert reason == "firm_floor_stale_snapshot"
+        assert _can_trade(rm, snapshot_balance=53000.0, snapshot_stale=None) == (True, "")
 
 
 # ---------------------------------------------------------------------------
@@ -235,35 +248,36 @@ class TestFirmFloorSnapshotScope:
 # softer snapshot soft-block (so the durable blowout record is never masked).
 # ---------------------------------------------------------------------------
 
-class TestFirmFloorPrecedence:
+class TestCoreActivationControls:
 
-    def test_maxdd_breach_disables_before_snapshot_block(self):
-        """Real seat that has breached its max_drawdown must emergency-disable
-        (max_drawdown_circuit_breaker), NOT be soft-blocked by the snapshot gate."""
+    def test_max_drawdown_is_not_an_automatic_disable(self):
+        """#2022: a drawdown value does not replace an operator decision."""
         rm = _armed_rm()
         ok, reason = _can_trade(
             rm,
             max_drawdown=2000.0,
-            current_balance=49000.0,     # real_dd = -3000 <= -2000 → breach
+            current_balance=49000.0,
             high_water_mark=52000.0,
-            snapshot_balance=50500.0,    # would be a snapshot soft-block
+            snapshot_balance=50500.0,
             snapshot_stale=False,
         )
-        assert ok is False
-        assert reason == "max_drawdown_circuit_breaker"
-        assert rm.is_disabled(829) is True
+        assert ok is True
+        assert reason == ""
+        assert rm.is_disabled(829) is False
 
-    def test_daily_loss_limit_still_wins(self):
-        """The per-seat daily_loss_limit gate (when configured) still fires first."""
+    def test_configured_daily_loss_limit_still_blocks(self):
         ok, reason = _can_trade(
-            _armed_rm(),
-            daily_loss_limit=500.0,
-            daily_pnl=-600.0,            # breaches DLL
-            snapshot_balance=53000.0,
-            snapshot_stale=False,
+            _armed_rm(), daily_loss_limit=500.0, daily_pnl=-600.0
         )
         assert ok is False
         assert reason == "daily_loss_limit"
+
+    def test_explicit_operator_disable_blocks_until_reenabled(self):
+        rm = _armed_rm()
+        rm.disable_strategy(829)
+        assert _can_trade(rm) == (False, "emergency_disabled")
+        rm.enable_strategy(829)
+        assert _can_trade(rm) == (True, "")
 
 
 # ---------------------------------------------------------------------------
@@ -313,63 +327,6 @@ class TestComputeSnapshotStale:
         now = datetime.utcnow()
         aware = (now - timedelta(seconds=30)).replace(tzinfo=timezone.utc)
         assert _compute_snapshot_stale(aware, now) is False
-
-
-# ---------------------------------------------------------------------------
-# Direct decision-method unit tests (branches not reachable via can_trade)
-# ---------------------------------------------------------------------------
-
-class TestDecisionMethodDirect:
-
-    def test_hwm_none_config_missing(self):
-        rm = _armed_rm()
-        reason = rm._firm_floor_snapshot_decision(
-            strategy_id=1,
-            daily_loss_limit=0.0,
-            snapshot_balance=53000.0,
-            snapshot_stale=False,
-            high_water_mark=None,
-            firm=FIRM,
-            account_size=float(ACCOUNT_SIZE),
-            contract_worst_case_loss=500.0,
-            real_balance_safety_buffer=2.0,
-        )
-        assert reason == "firm_floor_config_missing"
-
-    def test_positive_dll_short_circuits(self):
-        rm = _armed_rm()
-        reason = rm._firm_floor_snapshot_decision(
-            strategy_id=1,
-            daily_loss_limit=1000.0,
-            snapshot_balance=None,
-            snapshot_stale=True,
-            high_water_mark=HWM,
-            firm=FIRM,
-            account_size=float(ACCOUNT_SIZE),
-            contract_worst_case_loss=500.0,
-            real_balance_safety_buffer=2.0,
-        )
-        assert reason == ""
-
-    def test_firm_config_error_fails_closed(self):
-        """get_firm_config raising (unknown/misconfigured firm) → BLOCK, opposite
-        of #387's fail-open. Verifies the config_error branch explicitly."""
-        rm = _armed_rm()
-        with patch(
-            "src.core.firm_configs.get_firm_config", side_effect=RuntimeError("boom")
-        ):
-            reason = rm._firm_floor_snapshot_decision(
-                strategy_id=1,
-                daily_loss_limit=0.0,
-                snapshot_balance=53000.0,
-                snapshot_stale=False,
-                high_water_mark=HWM,
-                firm="some_unknown_firm",
-                account_size=float(ACCOUNT_SIZE),
-                contract_worst_case_loss=500.0,
-                real_balance_safety_buffer=2.0,
-            )
-        assert reason == "firm_floor_config_error"
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +416,7 @@ class TestReadLatestAccountSnapshot:
         with patch("src.live.executor.get_db", return_value=self._ctx(None)):
             assert method(fake, "TDFY123") is None
 
-    def test_db_exception_returns_none_fail_closed(self):
+    def test_db_exception_returns_none_for_unavailable_telemetry(self):
         method, fake = self._fake_self()
         with patch("src.live.executor.get_db", side_effect=RuntimeError("db down")):
             # Any error → None (caller treats None as no snapshot → BLOCK).

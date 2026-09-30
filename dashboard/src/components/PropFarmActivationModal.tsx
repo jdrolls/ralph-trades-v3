@@ -61,7 +61,7 @@ export function validateFastActivationDraft(draft: FastActivationDraft): string 
   if (!Number.isFinite(draft.contractSize) || draft.contractSize <= 0) return 'Contract size must be positive.';
   if (!Number.isInteger(draft.maxPositions) || draft.maxPositions < 1 || draft.maxPositions > 10) return 'Max positions must be an integer from 1 to 10.';
   if (draft.dailyLossLimit !== null && (!Number.isFinite(draft.dailyLossLimit) || draft.dailyLossLimit <= 0)) return 'Internal daily breaker must be positive when supplied.';
-  if (draft.maxDrawdown !== null && (!Number.isFinite(draft.maxDrawdown) || draft.maxDrawdown <= 0)) return 'Internal max drawdown must be positive when supplied.';
+  if (draft.maxDrawdown !== null && (!Number.isFinite(draft.maxDrawdown) || draft.maxDrawdown <= 0)) return 'Max drawdown reference must be positive when supplied.';
   if (draft.accountMode === 'existing' && (!Number.isInteger(draft.existingAccountId) || draft.existingAccountId <= 0)) return 'Choose an active prop-farm account.';
   if (draft.accountMode === 'new') {
     if (!draft.firm.trim()) return 'Firm is required.';
@@ -115,6 +115,14 @@ export function activationReceiptTone(receipt: FastActivationResponse): 'green' 
   if (receipt.outcome === 'loaded') return 'green';
   if (receipt.outcome === 'waiting_for_executor' || receipt.outcome === 'ack_timeout') return 'amber';
   return 'red';
+}
+
+export function RiskBreakerExplanation() {
+  return (
+    <p className="text-xs text-amber-300">
+      Only a positive Daily Loss Limit configured for this seat is Ralph&apos;s enforced internal money-path breaker. Max drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto. Broker and firm restrictions remain separate and authoritative.
+    </p>
+  );
 }
 
 interface Props {
@@ -387,16 +395,16 @@ export default function PropFarmActivationModal({ onClose, onCommitted }: Props)
             </fieldset>
 
             <fieldset disabled={inputDisabled} className="space-y-3 disabled:opacity-60">
-              <legend className="text-sm font-semibold text-ralph-text">Risk breakers</legend>
+              <legend className="text-sm font-semibold text-ralph-text">Daily loss breaker &amp; drawdown reference</legend>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="block text-sm text-ralph-muted">Internal daily breaker (optional)
+                <label className="block text-sm text-ralph-muted">Daily Loss Limit (internal breaker, optional)
                   <input type="number" value={dailyLossLimit ?? ''} onChange={(e) => setDailyLossLimit(e.target.value === '' ? null : Number(e.target.value))} min={1} step={100} className="mt-1 w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text" />
                 </label>
-                <label className="block text-sm text-ralph-muted">Internal max drawdown (optional)
+                <label className="block text-sm text-ralph-muted">Max drawdown reference (optional)
                   <input type="number" value={maxDrawdown ?? ''} onChange={(e) => setMaxDrawdown(e.target.value === '' ? null : Number(e.target.value))} min={1} step={100} className="mt-1 w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text" />
                 </label>
               </div>
-              <p className="text-xs text-amber-300">Do not assume a generic derived limit. If any real follower lacks a firm-modeled daily breaker (or drawdown), the server requires a positive internal breaker before it can commit.</p>
+              <RiskBreakerExplanation />
             </fieldset>
 
             <div className={activationMode === 'operator_direct' ? 'border border-amber-500/50 bg-amber-500/10 rounded p-4 space-y-3' : 'border border-ralph-border rounded p-4'}>

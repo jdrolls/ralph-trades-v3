@@ -20,8 +20,21 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 docker exec "$CONTAINER" pg_isready -U postgres -d ralph >/dev/null 2>&1 || { echo 'FAIL: isolated PostgreSQL never became ready' >&2; exit 1; }
-PORT="$(docker port "$CONTAINER" 5432/tcp | awk -F: 'NR==1 {print $NF}')"
-[[ "$PORT" =~ ^[0-9]+$ ]] || { echo 'FAIL: could not determine isolated PostgreSQL port' >&2; exit 1; }
+PORT_BINDING="$(docker port "$CONTAINER" 5432/tcp | head -n 1)"
+PORT="${PORT_BINDING##*:}"
+[[ "$PORT_BINDING" == "127.0.0.1:${PORT}" && "$PORT" =~ ^[0-9]+$ ]] || {
+  echo "FAIL: isolated PostgreSQL port is not an exact loopback binding: ${PORT_BINDING}" >&2
+  exit 1
+}
+# Prove the target identity through the pinned container before the TypeScript
+# fixture drops public. Docker's exact loopback binding above belongs only to
+# this named disposable container; no shared DATABASE_URL is consulted.
+IDENTITY="$(docker exec -e PGPASSWORD=t "$CONTAINER" psql -h 127.0.0.1 -U postgres -d ralph -Atq -c "SELECT current_database() || '|' || inet_server_port()::text")"
+[[ "$IDENTITY" == "ralph|5432" ]] || {
+  echo "FAIL: unexpected isolated PostgreSQL identity: ${IDENTITY}" >&2
+  exit 1
+}
+echo "isolated fixture database: ${IDENTITY}; host loopback port: ${PORT} (${CONTAINER})"
 
 cd "$ROOT/api"
 DATABASE_URL="postgres://postgres:t@127.0.0.1:${PORT}/ralph" bun src/lib/fast-activation.integration.ts

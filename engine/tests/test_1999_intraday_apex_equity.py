@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("ib_async")
 
 from src.live.executor import StrategyExecutor, _is_apex_intraday_eval
-from src.live.risk import RiskManager
-
 
 ACCOUNT = "APEX2573690000065"
 CREATED = datetime(2026, 9, 17, 13, 8, 48)
@@ -43,14 +42,14 @@ def test_eval_product_match_normalizes_firm_status_and_trail_type():
     assert _is_apex_intraday_eval(strategy)
 
 
-def test_incident_equity_peak_blocks_next_source_entry():
+def test_incident_equity_peak_is_reported_as_diagnostic():
     executor = _executor()
     now = datetime.utcnow()
     # Cash HWM was $50k; this broker equity peak lifted the firm floor to
     # $49,985.84. The latest equity breached it before the next copied order.
     executor._read_intraday_apex_equity = lambda *args: (49735.84, 51985.84, now)
     state, reason = executor._intraday_apex_entry_state(_strategy(), now)
-    assert state is None
+    assert state == (49735.84, 51985.84)
     assert reason == "intraday_apex_floor_breached"
 
 
@@ -80,7 +79,7 @@ def test_uninitialized_stored_hwm_uses_account_size(stored_hwm):
     strategy.real_hwm = stored_hwm
     executor._read_intraday_apex_equity = lambda *args: (49735.84, 51985.84, now)
     state, reason = executor._intraday_apex_entry_state(strategy, now)
-    assert state is None
+    assert state == (49735.84, 51985.84)
     assert reason == "intraday_apex_floor_breached"
 
 
@@ -118,10 +117,27 @@ def test_150k_eval_downward_outlier_cannot_trigger_flatten():
 
 
 @pytest.mark.parametrize("snapshot", [None, (49735.84, 51985.84, datetime(2026, 9, 22))])
-def test_missing_or_stale_equity_blocks_entry(snapshot):
+def test_missing_or_stale_equity_returns_distinct_diagnostic(snapshot):
     executor = _executor()
     executor._read_intraday_apex_equity = lambda *args: snapshot
     state, reason = executor._intraday_apex_entry_state(_strategy(), datetime.utcnow())
+    assert state is None
+    assert reason == "intraday_apex_equity_unavailable"
+
+
+def test_intraday_telemetry_uses_configured_snapshot_freshness():
+    executor = _executor()
+    now = datetime.utcnow()
+    executor._read_intraday_apex_equity = lambda *args: (
+        50000.0, 50000.0, now - timedelta(seconds=60)
+    )
+
+    with patch(
+        "src.config.get_settings",
+        return_value=SimpleNamespace(ralph_firm_floor_snapshot_max_age_seconds=30.0),
+    ):
+        state, reason = executor._intraday_apex_entry_state(_strategy(), now)
+
     assert state is None
     assert reason == "intraday_apex_equity_unavailable"
 
@@ -258,109 +274,175 @@ def test_intraday_snapshot_read_rejects_nonfinite_broker_values():
         assert executor._read_intraday_apex_equity(ACCOUNT, CREATED) is None
 
 
-def test_deferred_dispatch_rechecks_intraday_floor_before_broker_order():
+def _dispatch_fixture():
     executor = _executor()
     strategy = _strategy()
+    strategy.id = 1315
     strategy.has_real_prop_account = True
     strategy.follower_accounts = [ACCOUNT]
     strategy.real_firm = "apex"
     strategy.real_account_status = "eval"
     strategy.real_apex_trail_type = "intraday"
-    calls = []
-    executor._intraday_apex_entry_state = lambda *_args: (
-        calls.append("floor_checked") or (None, "intraday_apex_floor_breached")
-    )
-    asyncio.run(executor._send_order_now(strategy, {"action": "SELL"}, mode="next_bar_open"))
-    assert calls == ["floor_checked"]
-
-
-def test_deferred_dispatch_blocks_inside_worst_case_loss_buffer():
-    executor = _executor()
-    strategy = _strategy()
-    strategy.has_real_prop_account = True
-    strategy.follower_accounts = [ACCOUNT]
-    strategy.real_firm = "apex"
-    strategy.real_account_status = "eval"
-    strategy.real_apex_trail_type = "intraday"
-    strategy.parameters = {"sl_ticks": 5}
-    strategy.tick_size = 0.005
-    strategy.point_value = 5000
-    strategy.contract_size = 2
-    executor.risk = RiskManager.__new__(RiskManager)
-    executor.risk._last_firm_floor_log = {}
-    # $50,250 equity is ABOVE the $49,985.84 floor, but just $264.16
-    # away: less than 2x the $250 worst-case loss for this entry.
-    executor._intraday_apex_entry_state = lambda *_args: ((50250.0, 51985.84), None)
-    asyncio.run(executor._send_order_now(strategy, {"action": "SELL"}, mode="next_bar_open"))
-    assert strategy.id in executor.risk._last_firm_floor_log
-
-
-def test_open_source_is_flattened_when_follower_equity_crosses_floor():
-    executor = _executor()
-    strategy = _strategy()
-    strategy.current_position = -2
-    strategy.has_real_prop_account = True
-    strategy.follower_accounts = [ACCOUNT]
-    strategy.real_firm = "apex"
-    strategy.real_account_status = "eval"
-    strategy.real_apex_trail_type = "intraday"
-    strategy.live_instrument_id = "SI DEC26"
-    strategy.instrument_id = "SI"
-    strategy._last_entry_bar_time = datetime.utcnow()
-    executor.strategies = [strategy]
-    executor._flatten_pending = set()
-    executor.broker = "crosstrade"
-    executor._intraday_apex_entry_state = lambda *_args: (
-        None, "intraday_apex_floor_breached"
-    )
-    executor._flatten_with_verify = AsyncMock(return_value=True)
+    strategy.parameters = {"tp_ticks": 20, "sl_ticks": 106}
+    strategy.tick_size = 0.001
+    strategy.point_value = 10000
+    strategy.contract_size = 1
+    strategy.live_quantity = 1
+    strategy.live_instrument_id = "NG DEC26"
+    strategy.instrument_id = "NG"
+    strategy.entries_today = 0
+    strategy.authorization_revision = 0
+    strategy.last_signal_time = None
+    strategy.last_trade_date = None
+    executor.broker = "tradovate"
+    executor._pending_orders = []
+    executor._in_cme_maintenance_halt = Mock(return_value=False)
+    executor._check_firm_news_lockout = Mock(return_value=None)
+    executor._entry_authorization_required = Mock(return_value=False)
     executor.md_feed = SimpleNamespace(get_bars=Mock(return_value=SimpleNamespace(empty=True)))
-    executor._close_position = Mock(return_value=True)
-
-    asyncio.run(executor._flatten_intraday_apex_breaches())
-
-    executor._flatten_with_verify.assert_awaited_once_with(strategy, "SI DEC26")
-    executor._close_position.assert_called_once()
-    assert strategy._last_entry_bar_time is None
-    assert executor._flatten_pending == set()
+    executor._save_strategy_state = Mock()
+    executor._record_order = Mock(return_value=1)
+    executor._notify_trade = AsyncMock()
+    broker_send = AsyncMock(return_value=SimpleNamespace(status="Sent", order_id=42))
+    executor._execute_tradovate = broker_send
+    return executor, strategy, broker_send
 
 
-def test_missing_equity_does_not_force_flatten_open_source():
-    executor = _executor()
-    strategy = _strategy()
-    strategy.current_position = -2
-    strategy.has_real_prop_account = True
-    strategy.follower_accounts = [ACCOUNT]
-    strategy.real_firm = "apex"
-    strategy.real_account_status = "eval"
-    strategy.real_apex_trail_type = "intraday"
-    executor.strategies = [strategy]
-    executor._flatten_pending = set()
-    executor._intraday_apex_entry_state = lambda *_args: (
-        None, "intraday_apex_equity_unavailable"
+@pytest.mark.parametrize("mode", ["signal_close", "next_bar_open"])
+def test_1315_dispatch_preserves_bracket_through_former_apex_buffer(mode):
+    """#2022: telemetry cannot veto a $1,060 NG bracket near the $48k floor."""
+    executor, strategy, broker_send = _dispatch_fixture()
+    received_at = datetime.utcnow()
+    # Apex $50k evaluation: observed peak/current equity yields a $48k floor.
+    # The former dispatch-only cushion was 2 × (106 × .001 × $10,000) = $2,120,
+    # which would have vetoed this configured one-contract bracket.
+    equity_read = Mock(return_value=(50000.0, 50000.0, received_at))
+    executor._read_intraday_apex_equity = equity_read
+
+    with patch("src.live.executor.grain_can_enter", return_value=True):
+        asyncio.run(
+            executor._send_order_now(
+                strategy,
+                {"action": "Sell", "reason": "configured_signal"},
+                mode=mode,
+            )
+        )
+
+    equity_read.assert_called_once_with(ACCOUNT, CREATED)
+    broker_send.assert_awaited_once_with(strategy, "Sell", 1, 20, 106)
+    assert executor._pending_orders[0]["quantity"] == 1
+    assert executor._pending_orders[0]["broker"] == "tradovate"
+
+
+@pytest.mark.parametrize("mode", ["signal_close", "next_bar_open"])
+def test_1315_dispatch_rechecks_configured_daily_loss_at_broker_boundary(mode, caplog):
+    executor, strategy, broker_send = _dispatch_fixture()
+    strategy.daily_loss_limit = 500.0
+    strategy.daily_pnl = -490.0
+    strategy.unrealized_pnl = -10.0
+    executor._read_intraday_apex_equity = Mock(
+        return_value=(50000.0, 50000.0, datetime.utcnow())
     )
-    executor._flatten_with_verify = AsyncMock()
 
-    asyncio.run(executor._flatten_intraday_apex_breaches())
+    with patch("src.live.executor.grain_can_enter", return_value=True):
+        asyncio.run(
+            executor._send_order_now(
+                strategy, {"action": "Sell", "reason": "configured_signal"}, mode=mode
+            )
+        )
 
-    executor._flatten_with_verify.assert_not_awaited()
+    broker_send.assert_not_awaited()
+    assert executor._pending_orders == []
+    assert "daily_loss_limit_hit" in caplog.text
+    assert f"source=dispatch:{mode}" in caplog.text
 
 
-def test_apex_intraday_pa_above_locked_floor_is_not_flattened():
+def test_pending_1315_signal_cannot_dispatch_after_daily_loss_crosses(caplog):
+    executor, strategy, broker_send = _dispatch_fixture()
+    strategy.daily_loss_limit = 500.0
+    strategy.daily_pnl = -499.0
+    strategy.unrealized_pnl = 0.0
+    bar_close = pd.Timestamp("2026-09-24 14:00:00")
+    executor._pending_next_bar_entries = {
+        strategy.id: {
+            "strategy": strategy,
+            "signal": {"action": "Sell", "reason": "configured_signal"},
+            "bar_close_ts": bar_close,
+            "timeout_at_monotonic": float("inf"),
+            "timeout_seconds": 90.0,
+        }
+    }
+    executor._eval_pending_sim_accounts = set()
+    executor.md_feed.get_bars.return_value = pd.DataFrame(
+        {"close": [3.0]}, index=[bar_close + pd.Timedelta(minutes=1)]
+    )
+    # The pending signal was admitted at -499; its configured DLL is crossed
+    # while waiting for the next bar.
+    strategy.daily_pnl = -500.0
+    with patch("src.live.executor.grain_can_enter", return_value=True):
+        asyncio.run(executor._process_pending_next_bar_entries())
+
+    broker_send.assert_not_awaited()
+    assert executor._pending_next_bar_entries == {}
+    assert "daily_loss_limit_hit" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [None, (50000.0, 50000.0, datetime(2000, 1, 1))],
+    ids=["missing", "stale"],
+)
+def test_missing_or_stale_telemetry_logs_diagnostic_but_dispatches(snapshot, caplog):
+    executor, strategy, broker_send = _dispatch_fixture()
+    executor._read_intraday_apex_equity = Mock(return_value=snapshot)
+
+    with patch("src.live.executor.grain_can_enter", return_value=True):
+        asyncio.run(
+            executor._send_order_now(
+                strategy,
+                {"action": "Sell", "reason": "configured_signal"},
+            )
+        )
+
+    assert "intraday_apex_telemetry_diagnostic" in caplog.text
+    assert "intraday_apex_equity_unavailable" in caplog.text
+    assert "configured execution continues" in caplog.text
+    broker_send.assert_awaited_once_with(strategy, "Sell", 1, 20, 106)
+
+
+def test_measured_floor_breach_is_visible_without_flatten_or_disable(caplog):
     executor = _executor()
     strategy = _strategy()
-    strategy.current_position = -2
-    strategy.has_real_prop_account = True
-    strategy.follower_accounts = [ACCOUNT]
-    strategy.real_firm = "apex"
-    strategy.real_account_status = "pa_active"
-    strategy.real_apex_trail_type = "intraday"
-    executor.strategies = [strategy]
-    executor._flatten_pending = set()
-    executor._intraday_apex_entry_state = Mock(side_effect=AssertionError("eval floor used for PA"))
-    executor._flatten_with_verify = AsyncMock()
+    strategy.id = 1315
+    executor.risk = SimpleNamespace(_disabled_strategies=set())
+    executor._execute_tradovate = AsyncMock()
+    executor._read_intraday_apex_equity = Mock(
+        return_value=(47999.0, 50000.0, datetime.utcnow())
+    )
 
-    asyncio.run(executor._flatten_intraday_apex_breaches())
+    executor._report_intraday_apex_telemetry(strategy, datetime.utcnow(), source="signal")
 
-    executor._intraday_apex_entry_state.assert_not_called()
-    executor._flatten_with_verify.assert_not_awaited()
+    assert "intraday_apex_floor_breached" in caplog.text
+    assert "equity=47999.00" in caplog.text
+    assert "peak=50000.00" in caplog.text
+    assert "floor=48000.00" in caplog.text
+    assert "measured telemetry diagnostic only" in caplog.text
+    executor._execute_tradovate.assert_not_awaited()
+    assert strategy.id not in executor.risk._disabled_strategies
+
+
+def test_missing_or_stale_telemetry_is_a_visible_diagnostic_not_a_veto(caplog):
+    executor = _executor()
+    strategy = _strategy()
+    strategy.id = 1315
+    executor._intraday_apex_entry_state = Mock(
+        return_value=(None, "intraday_apex_equity_unavailable")
+    )
+
+    executor._report_intraday_apex_telemetry(
+        strategy, datetime.utcnow(), source="signal"
+    )
+
+    executor._intraday_apex_entry_state.assert_called_once()
+    assert "intraday_apex_telemetry_diagnostic" in caplog.text
+    assert "configured execution continues" in caplog.text

@@ -33,18 +33,24 @@ from contextlib import contextmanager
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _SCRIPTS_DIR = os.path.join(_REPO_ROOT, "scripts")
+_STUBBED_MODULE_NAMES = (
+    "src.database",
+    "src.database.connection",
+    "requests",
+    "sqlalchemy",
+)
+_SCRIPT_MODULE_NAMES = (
+    "update_prop_farm_balances",
+    "scripts.update_prop_farm_balances",
+)
+_MISSING_MODULE = object()
 
 
 def _install_stub_modules() -> None:
     # Drop any sibling MagicMock pollution of src.config — see candidate
     # gotcha "Sibling pytest sys.modules pollution". We need the real
     # firm_configs to be importable when the script lazily imports it.
-    for mod in [
-        "src.database",
-        "src.database.connection",
-        "requests",
-        "sqlalchemy",
-    ]:
+    for mod in _STUBBED_MODULE_NAMES:
         stub = ModuleType(mod)
         if mod == "src.database.connection":
             stub.get_db = MagicMock()  # tests inject a fake session
@@ -59,15 +65,39 @@ def _install_stub_modules() -> None:
         sys.modules[mod] = stub
 
 
+def _restore_modules(saved_modules: dict[str, object]) -> None:
+    """Restore each entry exactly, including entries absent before the fixture."""
+    for module_name, previous_module in saved_modules.items():
+        if previous_module is _MISSING_MODULE:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous_module
+
+
 @pytest.fixture(scope="module")
 def upfb():
-    """Import scripts/update_prop_farm_balances under stubs and return the module."""
-    _install_stub_modules()
-    sys.path.insert(0, _SCRIPTS_DIR)
-    if "update_prop_farm_balances" in sys.modules:
-        importlib.reload(sys.modules["update_prop_farm_balances"])
-    mod = importlib.import_module("update_prop_farm_balances")
-    return mod
+    """Import scripts/update_prop_farm_balances under isolated module stubs."""
+    module_names = _STUBBED_MODULE_NAMES + _SCRIPT_MODULE_NAMES
+    saved_modules = {
+        module_name: sys.modules.get(module_name, _MISSING_MODULE)
+        for module_name in module_names
+    }
+    saved_sys_path = list(sys.path)
+
+    try:
+        sys.path.insert(0, _SCRIPTS_DIR)
+        _install_stub_modules()
+        # Do not reload a pre-existing real module against fake dependencies:
+        # import a fresh fixture-local copy, then restore its prior binding.
+        for module_name in _SCRIPT_MODULE_NAMES:
+            sys.modules.pop(module_name, None)
+        mod = importlib.import_module("update_prop_farm_balances")
+        yield mod
+    finally:
+        _restore_modules(saved_modules)
+        # The imported script also adds engine/ to sys.path, so restore the
+        # complete pre-fixture list rather than removing only scripts/.
+        sys.path[:] = saved_sys_path
 
 
 def test_main_no_accounts_is_routine_silent(upfb, monkeypatch):
@@ -659,8 +689,8 @@ def _null_balance_row(**overrides) -> dict:
 def test_alarm_unmeasurable_never_writes(upfb, monkeypatch):
     # Forge HIGH-1: a feedless NULL-balance account may be dead/blown firm-side
     # (auto-blow needs a fresh snapshot, so it can never fire for it) — writing
-    # account_size would flip the safe soft-block into trading at real_dd=0.
-    # The backstop must be ALARM-ONLY.
+    # account_size would invent balance telemetry. The backstop must be
+    # ALARM-ONLY.
     updates: list = []
     telegrams: list[str] = []
     monkeypatch.setattr(
@@ -681,6 +711,10 @@ def test_alarm_unmeasurable_never_writes(upfb, monkeypatch):
     assert "APEX2573690000057" in telegrams[0]
     assert "no NT snapshot found" in telegrams[0]
     assert "NOT auto-seeded" in telegrams[0]
+    assert "not vetoed by missing balance alone" in telegrams[0]
+    assert "Positive configured per-seat DLL" in telegrams[0]
+    assert "authorization, lifecycle, session/position, and broker controls" in telegrams[0]
+    assert "soft-block" not in telegrams[0]
 
 
 def test_alarm_unmeasurable_logs_error_level(upfb, monkeypatch, caplog):

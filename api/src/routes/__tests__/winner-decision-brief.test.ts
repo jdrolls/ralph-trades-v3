@@ -230,24 +230,40 @@ describe('canonical L0-L3 decision matrix', () => {
   });
 });
 
-describe('#1460 stop-loss floor deployment gate', () => {
-  test('failed floor leads all blockers and suppresses deployment despite capacity and critical blockers', () => {
+describe('#1460 stop-loss floor broker-rejection risk', () => {
+  test('a failed model floor remains visible as a warning without denying an otherwise eligible deployment review', () => {
     const result = brief({
-      winner: {
-        instrument_id: 'GC.v.0', sl_floor_status: 'fail', sl_ticks: 2, min_sl_ticks: 14,
-        recent_score: 0,
-      },
-      firm: { ...firm!, available_account_count: 0, recommended_account: null },
+      winner: { instrument_id: 'GC.v.0', sl_floor_status: 'fail', sl_ticks: 2, min_sl_ticks: 14 },
+    });
+
+    const floorWarning = result.blockers.find((blocker) => blocker.code === 'sub_floor');
+    expect(floorWarning).toMatchObject({ severity: 'warning' });
+    expect(floorWarning?.message).toContain('status=fail: sl_ticks=2 is below the 14-tick floor for GC.v.0');
+    expect(floorWarning?.message).toContain('broker stop-through-rejection risk');
+    expect(result.deployment.eligible).toBe(true);
+    expect(result.next_action.kind).toBe('review_deployment');
+  });
+
+  test('an unknown model floor remains visible as a warning without a floor-only denial', () => {
+    const result = brief({ winner: { sl_floor_status: 'unknown', sl_ticks: null, min_sl_ticks: null } });
+
+    const floorWarning = result.blockers.find((blocker) => blocker.code === 'sub_floor');
+    expect(floorWarning).toMatchObject({ severity: 'warning' });
+    expect(floorWarning?.message).toContain('status=unknown');
+    expect(floorWarning?.message).toContain('sl_ticks=unknown, floor=unknown');
+    expect(result.deployment.eligible).toBe(true);
+    expect(result.next_action.kind).toBe('review_deployment');
+  });
+
+  test('a non-floor critical blocker still denies deployment when the floor warning is present', () => {
+    const result = brief({
+      winner: { sl_floor_status: 'fail', sl_ticks: 2, min_sl_ticks: 14 },
       invariantEnforced: false,
     });
 
-    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
-    expect(result.blockers[0].message).toContain('sl_ticks=2 is below the 14-tick floor for GC.v.0');
-    expect(result.blockers.map((blocker) => blocker.code)).toEqual(expect.arrayContaining([
-      'sub_floor', 'no_available_account', 'promotion_guard_unavailable', 'promotion_cap_blocked',
-    ]));
+    expect(result.blockers.find((blocker) => blocker.code === 'sub_floor')).toMatchObject({ severity: 'warning' });
+    expect(result.blockers.find((blocker) => blocker.code === 'promotion_guard_unavailable')).toMatchObject({ severity: 'critical' });
     expect(result.deployment.eligible).toBe(false);
-    expect(result.next_action.kind).toBe('none');
   });
 
   test('a sub-floor live winner retains its live-strategy navigation', () => {
@@ -257,21 +273,12 @@ describe('#1460 stop-loss floor deployment gate', () => {
       seats: [live, benchVerified],
     });
 
-    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
+    expect(result.blockers.find((blocker) => blocker.code === 'sub_floor')).toMatchObject({ severity: 'warning' });
     expect(result.deployment).toMatchObject({ eligible: false, already_live: true });
     expect(result.next_action.kind).toBe('view_live');
   });
 
-  test('unknown floor fails closed with an explicit unknown-floor blocker', () => {
-    const result = brief({ winner: { sl_floor_status: 'unknown' } });
-
-    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
-    expect(result.blockers[0].message).toContain('Stop-loss floor unknown');
-    expect(result.blockers[0].message).toContain('fail-closed');
-    expect(result.deployment.eligible).toBe(false);
-  });
-
-  test('passed floor does not add a blocker or alter otherwise eligible deployment', () => {
+  test('passed floor does not add a warning or alter otherwise eligible deployment', () => {
     const result = brief({ winner: { sl_floor_status: 'pass' } });
 
     expect(result.blockers.some((blocker) => blocker.code === 'sub_floor')).toBe(false);
@@ -279,12 +286,12 @@ describe('#1460 stop-loss floor deployment gate', () => {
     expect(result.next_action.kind).toBe('review_deployment');
   });
 
-  test.each([undefined, null])('missing floor status %p is treated as unknown and fails closed', (sl_floor_status) => {
+  test.each([undefined, null])('missing floor status %p is treated as an observable unknown-risk warning', (sl_floor_status) => {
     const result = brief({ winner: { sl_floor_status } });
 
-    expect(result.blockers[0]).toMatchObject({ code: 'sub_floor', severity: 'critical' });
-    expect(result.blockers[0].message).toContain('fail-closed');
-    expect(result.deployment.eligible).toBe(false);
+    expect(result.blockers.find((blocker) => blocker.code === 'sub_floor')).toMatchObject({ severity: 'warning' });
+    expect(result.deployment.eligible).toBe(true);
+    expect(result.next_action.kind).toBe('review_deployment');
   });
 });
 

@@ -12,7 +12,12 @@
 import { spawn } from 'node:child_process';
 import { canonicalJson, classifyDirectGates, sha256Fingerprint } from '../api/src/lib/operator-activation-policy.ts';
 import { parseFastActivation } from '../api/src/lib/fast-activation-contract.ts';
-import { activatePropFarm } from '../api/src/lib/fast-activation.ts';
+import {
+  activatePropFarm,
+  awaitOptionalTelemetry,
+  POST_COMMIT_TELEMETRY_TIMEOUT_MS,
+  resolveFastActivationRiskLimits,
+} from '../api/src/lib/fast-activation.ts';
 import type { FastActivationRequest } from '../api/src/lib/fast-activation-contract.ts';
 import type { CopierCoverage } from '../api/src/lib/copier-coverage.ts';
 import type { SQL } from '../api/src/db.ts';
@@ -197,6 +202,38 @@ function safeNumber(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
+}
+
+export function assertLegacyAssignmentRiskLimits(row: Row): void {
+  const limits = resolveFastActivationRiskLimits({
+    followers: [],
+    existingDailyLossLimit: row.daily_loss_limit,
+    existingMaxDrawdown: row.max_drawdown,
+  });
+  if (!limits.ok) {
+    throw Object.assign(new Error(limits.detail), { code: 'blocked_operational', riskCode: limits.code });
+  }
+}
+
+export async function observeLegacyStopFloorProxy(
+  db: DbClient, instrument: string, stopTicks: unknown,
+  timeoutMs = POST_COMMIT_TELEMETRY_TIMEOUT_MS,
+): Promise<string | null> {
+  const stop = safeNumber(stopTicks);
+  if (stop === null) return 'stop_floor_proxy:sl_ticks_unavailable;broker_rejection_risk';
+  try {
+    const telemetry = await awaitOptionalTelemetry(
+      db.unsafe('SELECT min_sl_ticks FROM instrument_sl_floor WHERE instrument_id=$1', [instrument]),
+      timeoutMs,
+    );
+    if (telemetry.status === 'timeout') return 'stop_floor_proxy:floor_lookup_timeout;broker_rejection_risk';
+    if (telemetry.status === 'unavailable') return 'stop_floor_proxy:floor_lookup_failed;broker_rejection_risk';
+    const floor = safeNumber(telemetry.value[0]?.min_sl_ticks);
+    if (floor === null) return 'stop_floor_proxy:floor_unavailable;broker_rejection_risk';
+    return stop < floor ? 'stop_floor_proxy:below_instrument_floor;broker_rejection_risk' : null;
+  } catch {
+    return 'stop_floor_proxy:floor_lookup_failed;broker_rejection_risk';
+  }
 }
 
 function parseJsonLine(output: string): Row | null {
@@ -397,6 +434,7 @@ async function activateOperatorLegacy(options: OperatorOptions, db: DbClient): P
   let auditRequestKey = '';
   let copierDetail: unknown = '';
   let replay = false;
+  let floorProbe: { instrument: string; stopTicks: unknown } | null = null;
   try {
     if (!options.authorize) return inputErrorResult('--authorize is required');
     if (!options.strategy || !options.master || !options.follower || !options.firm) {
@@ -546,6 +584,7 @@ async function activateOperatorLegacy(options: OperatorOptions, db: DbClient): P
           WHERE ls.id=$1 FOR UPDATE`, [assignment.id]);
       }
       if (!assignment) throw new Error('assignment could not be loaded after creation');
+      assertLegacyAssignmentRiskLimits(assignment);
       result.assignmentId = Number(assignment.id);
       const wasEnabled = assignment.is_enabled === true;
       const instrument = String(assignment.instrument_id || winner.instrument_id || '').trim();
@@ -626,15 +665,14 @@ async function activateOperatorLegacy(options: OperatorOptions, db: DbClient): P
       const currentGates = asArray(refreshed.gate_codes).filter((gate) => !['role_not_live', 'assignment_disabled'].includes(gate));
       result.warnings.push(...evidenceStatusWarnings(refreshed.edge_status, refreshed.execution_status));
       const realSeat = ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'payout_received'].includes(String(follower.status));
-      if (realSeat && (refreshed.daily_loss_limit == null || Number(refreshed.daily_loss_limit) <= 0)) result.operationalState.push('risk_limit:daily_loss_limit_non_positive');
-      if (realSeat && (refreshed.max_drawdown == null || Number(refreshed.max_drawdown) <= 0)) result.operationalState.push('risk_limit:max_drawdown_non_positive');
-      if (await tableExists(tx, 'instrument_sl_floor')) {
-        const floor = await queryOne(tx, `SELECT min_sl_ticks FROM instrument_sl_floor WHERE instrument_id=$1`, [instrument]);
-        const params = typeof winner.parameters === 'object' && winner.parameters ? winner.parameters : {};
-        const slTicks = safeNumber(params.sl_ticks ?? params.stop_loss_ticks);
-        const minTicks = safeNumber(floor?.min_sl_ticks);
-        if (minTicks == null || slTicks == null || slTicks < minTicks) result.operationalState.push('stop_floor:missing_or_below_instrument_floor');
-      } else result.operationalState.push('stop_floor:floor_table_unavailable');
+      if (realSeat && (refreshed.daily_loss_limit == null || Number(refreshed.daily_loss_limit) <= 0)) {
+        result.warnings.push('configured_daily_loss_limit_absent:no_internal_daily_limit_enforcement');
+      }
+      if (realSeat && (refreshed.max_drawdown == null || Number(refreshed.max_drawdown) <= 0)) {
+        result.warnings.push('max_drawdown_absent:not_an_activation_blocker');
+      }
+      const params = typeof winner.parameters === 'object' && winner.parameters ? winner.parameters : {};
+      floorProbe = { instrument, stopTicks: params.sl_ticks ?? params.stop_loss_ticks };
       const contract = String(verifiedRoute.resolved_contract);
       result.route.instrument = contract;
 
@@ -720,9 +758,18 @@ async function activateOperatorLegacy(options: OperatorOptions, db: DbClient): P
       return { contract };
     });
     result.enabled = true;
+    // Take the runtime-ack cutoff immediately after commit. The optional
+    // telemetry read below may take its full bounded budget; an ack arriving
+    // during that interval must still be visible to the waiter.
+    const ackCutoff = await queryOne(db, `SELECT clock_timestamp() AS observed_after`);
+    if (floorProbe) {
+      const warning = await observeLegacyStopFloorProxy(
+        db, floorProbe.instrument, floorProbe.stopTicks,
+      );
+      if (warning) result.warnings.push(warning);
+    }
     // The exact route was verified before the assignment was enabled.
     copierDetail = { status: 'verified', route: verifiedRoute };
-    const ackCutoff = await queryOne(db, `SELECT clock_timestamp() AS observed_after`);
     const runtime = await waitForRuntimeAck(
       db, result.assignmentId!, fingerprint, result.authorizationRevision!,
       String(ackCutoff?.observed_after ?? new Date().toISOString()),

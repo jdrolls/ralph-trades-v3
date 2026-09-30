@@ -1,19 +1,15 @@
-"""
-Risk Manager
+"""Live risk controls and risk telemetry.
 
-Account-level safety rails only. Does NOT modify strategy behavior.
-
-Per PRD Core Principle: "The #1 goal of live trading is to execute
-strategies exactly as they were backtested."
-
-Risk management exists to:
-- Prevent account blowup (sim account that Apex copies)
-- Enforce position limits
-- Emergency shutoff on catastrophic drawdown
+#2022 deliberately narrows *entry* authority. A configured per-strategy daily
+loss limit, position capacity, and explicit operator disable remain gates.
+Fleet limits, account floor, snapshot freshness, max-drawdown, and
+unloaded-balance observations remain fully instrumented diagnostics: they must
+never veto or automatically disable a configured entry.
 """
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -29,22 +25,19 @@ from src.live._alert_audit import (
 
 log = logging.getLogger(__name__)
 
-# #624: the reason can_trade returns when the max_drawdown circuit breaker
-# emergency-disables a seat. Shared constant so the two breaker return sites and
-# any consumer cannot drift apart. NOTE: the executor's blowout-event producer
-# does NOT match this string — it drives off the authoritative _last_cliff_detail
-# stamp (set atomically at the disable site) so an earlier-firing gate can never
-# mask the durable record. The string remains for operator-facing _dbg_risk_reasons.
+# Compatibility for consumers that render the historic breaker reason.  #2022
+# does not return this value and never writes a max-drawdown cliff stamp.
 MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON = "max_drawdown_circuit_breaker"
-
-# #829: fallback worst-case single-trade loss (dollars) used ONLY by the
-# firm-floor snapshot breaker when the caller could not size a per-contract
-# worst case (no sl_ticks). It exists so the fail-CLOSED snapshot breaker still
-# keeps a real cushion in front of the firm trailing floor instead of degrading
-# to "block only once already at/through the floor" (which would be a residual
-# fail-open on a seat with no SL-derived sizing). All current live NULL-DLL
-# seats carry sl_ticks, so this is a belt-and-suspenders default, not the norm.
 FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS = 500.0
+OBSERVATION_THROTTLE_SECONDS = 300.0
+
+
+@dataclass
+class _ObservationThrottleState:
+    """Per-condition emission and continuous-recovery timestamps."""
+
+    last_emitted_at: float
+    healthy_since: float | None = None
 
 
 def _post_unloaded_persistent_telegram(
@@ -52,21 +45,7 @@ def _post_unloaded_persistent_telegram(
     unmeasurable_for: float,
     loop: "asyncio.AbstractEventLoop | None" = None,
 ) -> None:
-    """#576 ask 3: synchronous body of the persistent unloaded-balance Telegram
-    escalation. Follows the engine's existing sync send_telegram pattern
-    (engine/src/jobs/eval_threshold_monitor.py / scripts/update_prop_farm_balances.py):
-    requests.post with explicit non-200 logging (feedback_curl_silent_telegram_failure)
-    and a broad except so a Telegram failure can NEVER break the risk gate; send
-    failures log at 🚨 ERROR (one-shot page, no retry — a lost page must clear the
-    monitor-grep threshold, SFH review).
-    Token/chat come from pydantic settings — os.environ is NOT populated from .env in
-    this process (see __init__ note on ralph_live_backtest_faithful).
-
-    #1315: `loop` is the executor's event loop, captured by the caller while it was
-    still ON that loop. This body runs on a daemon thread where
-    `asyncio.get_running_loop()` raises, so without it every `record_fire` here
-    would degrade to a logged no-op and the risk manager would stay an audit blind
-    spot — the exact gap wave 5 exists to close."""
+    """Send the bounded one-shot unloaded-balance alarm without affecting entry."""
     try:
         import requests
         from src.config import get_settings
@@ -83,34 +62,27 @@ def _post_unloaded_persistent_telegram(
             )
             return
         msg = (
-            f"\U0001f6a8 Ralph risk gate: strategy_id={strategy_id} real account balance "
-            f"NEVER loaded for {unmeasurable_for:.0f}s — seat soft-blocked the whole gap "
-            f"(max_drawdown_real_balance_unloaded_persistent). Check the balance-refresh "
-            f"pipeline / prop_farm_accounts.current_balance. (#576)"
+            f"🚨 Ralph risk telemetry: strategy_id={strategy_id} real account balance "
+            f"has not loaded for {unmeasurable_for:.0f}s "
+            f"(real_balance_telemetry_missing_persistent). Configured entries "
+            "continue; check the balance-refresh pipeline. (#2022)"
         )
-        resp = requests.post(
+        response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": msg},
-            timeout=10,
+            json={"chat_id": chat_id, "text": msg}, timeout=10,
         )
-        if getattr(resp, "status_code", None) != 200:
-            # 🚨 + ERROR (SFH review): this is a ONE-SHOT page with no retry —
-            # a lost page recreates the exact journal-only failure class #576
-            # fixes, so the failure itself must clear the 🚨/ERROR
-            # monitor-grep threshold.
+        if getattr(response, "status_code", None) != 200:
             log.error(
                 "🚨 telegram_send_non_200: status=%s body=%s — persistent unloaded-balance page LOST for strategy_id=%d",
-                getattr(resp, "status_code", "?"),
-                str(getattr(resp, "text", ""))[:200],
-                strategy_id,
+                getattr(response, "status_code", "?"), str(getattr(response, "text", ""))[:200], strategy_id,
             )
         record_fire(
             "unloaded_persistent", str(strategy_id), severity=SEVERITY_CRITICAL,
             delivery_action=ACTION_IMMEDIATE,
-            delivered=getattr(resp, "status_code", None) == 200,
+            delivered=getattr(response, "status_code", None) == 200,
             source=SOURCE_RISK, message=msg, loop=loop,
         )
-    except Exception as exc:
+    except Exception as exc:  # telemetry must never affect the caller
         log.error(
             "🚨 telegram_send_exception: %s — persistent unloaded-balance page LOST for strategy_id=%d",
             exc, strategy_id,
@@ -122,33 +94,21 @@ def _post_unloaded_persistent_telegram(
                 loop=loop,
             )
         except Exception:
+            # The error above is the observable failure; record_fire is best effort.
             pass
 
 
 def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
-    """#576 ask 3: fire-and-forget wrapper. can_trade() is sync code running ON the
-    executor's event loop, so a blocking 10s HTTP call would stall every strategy's
-    tick — the POST runs on a daemon thread instead. One-shot per seat per gap
-    (gated by _unloaded_balance_escalated at the call site), so thread volume is
-    bounded. Never raises.
-
-    #1315: the executor's loop is captured HERE, on the loop thread, and handed to
-    the worker. The worker cannot discover it itself — `get_running_loop()` raises
-    off-loop — and a `None` loop makes every `alert_fires` row from this path a
-    silent no-op. Capture failure is not fatal: the page still sends, only its
-    ledger row is skipped."""
+    """Dispatch the one-shot page off the executor loop; never raise."""
     try:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            # can_trade() called from sync test/CLI context — no loop to schedule
-            # the audit row onto. The Telegram page below is unaffected.
             loop = None
         threading.Thread(
             target=_post_unloaded_persistent_telegram,
             args=(strategy_id, unmeasurable_for, loop),
-            name=f"tg-unloaded-{strategy_id}",
-            daemon=True,
+            name=f"tg-unloaded-{strategy_id}", daemon=True,
         ).start()
     except Exception as exc:
         log.error(
@@ -159,7 +119,7 @@ def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
 
 @dataclass
 class RiskLimits:
-    """Risk limits for a live strategy."""
+    """Configured account and fleet limits."""
 
     max_positions: int = 1
     daily_loss_limit: float = 500.0
@@ -169,107 +129,57 @@ class RiskLimits:
 
 
 class RiskManager:
-    """Account-level safety rails. Does not modify strategy behavior."""
+    """Configured entry gates plus non-vetoing account-risk telemetry."""
 
     def __init__(self, global_limits: Optional[RiskLimits] = None):
         self.global_limits = global_limits or RiskLimits()
         self._disabled_strategies: set[int] = set()
         self._global_daily_pnl: float = 0.0
         self._global_position_count: int = 0
-        self._last_limit_log: dict[int, float] = {}  # strategy_id -> last log time
-        # #550: state for the "real balance not yet loaded" soft-BLOCK gate.
-        # _last_unloaded_balance_log throttles the recurring warning so the
-        # staleness gap does not spam the log every tick. _first_unloaded_balance_seen
-        # stamps when a seat FIRST became unmeasurable so we can escalate if it stays
-        # that way past _unloaded_balance_escalate_seconds (the balance feed only
-        # runs twice daily, so a NULL-balance eval / failing feed can sit unloaded
-        # for HOURS — that is operator-actionable, not a brief session-open blip).
-        # _unloaded_balance_escalated dedups the one-shot escalation. All three are
-        # cleared for a strategy the moment its real balance loads (use_real path).
-        self._last_unloaded_balance_log: dict[int, float] = {}  # strategy_id -> last log time
-        self._first_unloaded_balance_seen: dict[int, float] = {}  # strategy_id -> first-unloaded epoch
-        self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
-        self._mdd_disabled_real_warned: set[int] = set()  # strategy_ids already warned for disabled real maxDD
-        # #553: one-shot alarm for the DLL=0 stale-window residual. A real
-        # (funded/eval) seat trading on a STALE balance with NO intraday
-        # daily_loss_limit floor (DLL None or 0 — e.g. Apex intraday-trail seats
-        # where DLL=0 until #470) has NO intraday maxDD floor during the stale
-        # window: the breaker reads a stale real_dd that only refreshes on the
-        # twice-daily balance feed. Surface the broken/lagging feed before the
-        # floor silently lapses on a live trade. Deduped per strategy; re-armed
-        # when the balance comes back fresh (use_real path below).
-        self._stale_no_dll_floor_warned: set[int] = set()  # strategy_ids already warned for stale+no-DLL-floor
-        self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
-        # #624: per-strategy detail of the LAST max_drawdown cliff, stamped
-        # ATOMICALLY with disable_strategy() at the exact breaker site (real vs
-        # in-memory path) so the executor can write a durable blowout_events row
-        # with the authoritative reason / cliff_pnl / max_drawdown_threshold WITHOUT
-        # plumbing winner_id/sim_account_id into the hot can_trade signature.
-        # consume-once: the executor POPs this whenever it is present (driven off
-        # this stamp, NOT off the returned reason string — so an earlier-firing gate
-        # like daily_loss_limit can never mask the durable record). It is present
-        # ONLY on the single tick a maxDD branch runs (every later tick
-        # short-circuits to "emergency_disabled" at the top of can_trade before
-        # re-stamping), so the row is written exactly once per cliff episode. A
-        # stale, un-consumed entry is simply overwritten on the next genuine cliff.
-        self._last_cliff_detail: dict[int, dict] = {}  # strategy_id -> {reason, cliff_pnl, max_drawdown_threshold}
-        # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
-        # the backtest does not model and that therefore cause live↔backtest
-        # deviation — (1) the #387 real-balance drawdown-floor gate, (2) the
-        # cross-fleet global_position_limit, (3) the cross-fleet
-        # global_daily_loss_limit. The per-strategy gates that DO mirror the
-        # backtest (max_positions, daily_loss_limit, max_drawdown trailing kill)
-        # remain enforced so live still blows accounts exactly as backtested.
-        # Default OFF → byte-identical to prior behavior until explicitly enabled.
-        # Read through pydantic Settings (config.py has env_file=".env") — the
-        # codebase's canonical config path. os.environ is NOT populated from
-        # .env here (no load_dotenv / systemd EnvironmentFile), so reading
-        # settings is the only reliable source. Lazy import mirrors executor.py's
-        # get_settings() usage and avoids any module import-order coupling.
+        self._last_limit_log: dict[int | str, float] = {}
+        self._last_global_limit_log: dict[int | str, float] = {}
+
+        # Preserve the monitoring and helper interfaces used by operations/tests.
+        self._last_unloaded_balance_log: dict[int, float] = {}
+        self._last_real_balance_observation_log: dict[
+            tuple[int, str], _ObservationThrottleState
+        ] = {}
+        self._last_observation_failure_log: dict[tuple[int, str], float] = {}
+        self._first_unloaded_balance_seen: dict[int, float] = {}
+        self._unloaded_balance_escalated: set[int] = set()
+        self._mdd_disabled_real_warned: set[int] = set()
+        self._stale_no_dll_floor_warned: set[int] = set()
+        self._unloaded_balance_escalate_seconds: float = 900.0
+        # Kept empty under #2022. Executor consumers can continue to pop this
+        # interface safely; diagnostics are not historical blowout events.
+        self._last_cliff_detail: dict[int, dict] = {}
+        # Snapshot failures are independently throttled per reason. Each state
+        # retains its emission time through brief recoveries or reason changes,
+        # then expires only after a continuous healthy interval.
+        self._last_firm_floor_log: dict[
+            tuple[int, str], _ObservationThrottleState
+        ] = {}
+
         from src.config import get_settings
 
-        self._backtest_faithful: bool = bool(
-            getattr(get_settings(), "ralph_live_backtest_faithful", False)
+        settings = get_settings()
+        self._backtest_faithful = bool(
+            getattr(settings, "ralph_live_backtest_faithful", False)
+        )
+        # Deprecated compatibility setting: retain the arm state so the executor
+        # continues its snapshot telemetry reads. It no longer authorizes a veto.
+        self._firm_floor_breaker_enabled = (
+            getattr(settings, "ralph_firm_floor_snapshot_breaker_enabled", False) is True
         )
         if self._backtest_faithful:
             log.warning(
-                "risk_backtest_faithful_mode=ON — skipping live-only gates "
-                "(real_account_near_drawdown_floor, global_position_limit, "
-                "global_daily_loss_limit). Per-strategy gates still enforced."
+                "risk_backtest_faithful_mode=ON — fleet-limit observations remain "
+                "diagnostic-only, as in every mode."
             )
-        # #829: firm-floor snapshot breaker. The composite-critical gap the audit
-        # found is that for real seats whose per-seat DLL is NULL/0 (tradeify/
-        # bulenox/lucid/mffu/tradeday/blueguardian + Apex-intraday) there is NO
-        # effective intraday account-floor protection: the #247 order-time gate was
-        # never built, the #387 near-floor gate is SKIPPED in backtest-faithful mode
-        # (which prod runs), and the #476 real-balance breaker reads the ~daily
-        # balance feed (treated fresh for 4.5 days). This breaker closes that gap by
-        # blocking NEW entries for those seats when the FRESH 60s broker-truth
-        # snapshot (nt_account_snapshots, PR#209) shows the account at/near its firm
-        # trailing floor — and, unlike #387, it FAILS CLOSED: a missing or stale
-        # snapshot BLOCKS entries (never skips the gate). It runs in faithful mode
-        # too (real seats only), mirroring the #550b posture. The executor feeds it
-        # fresh snapshot equity + a freshness verdict computed as NOW − received_at
-        # (last confirmed snapshot arrival), read event-driven per entry attempt
-        # (≪ the 60s snapshot cadence).
-        #
-        # `is True` (not bool()) is deliberate: this arms a MONEY-PATH breaker that
-        # can halt live entries, so only an explicit real-True settings value may
-        # arm it — a stray truthy object (e.g. a MagicMock'd config in tests) must
-        # NOT silently enable it. Default OFF → byte-identical to prior behavior;
-        # armed via RALPH_FIRM_FLOOR_SNAPSHOT_BREAKER_ENABLED once live snapshot
-        # resolution is confirmed for every real NULL-DLL seat.
-        self._firm_floor_breaker_enabled: bool = (
-            getattr(get_settings(), "ralph_firm_floor_snapshot_breaker_enabled", False)
-            is True
-        )
-        # Throttle for the firm-floor breaker's block logging (per strategy).
-        self._last_firm_floor_log: dict[int, float] = {}
         if self._firm_floor_breaker_enabled:
             log.warning(
-                "risk_firm_floor_snapshot_breaker=ON — real seats with NULL/0 "
-                "daily_loss_limit are fail-CLOSED gated on fresh nt_account_snapshots "
-                "broker truth (missing/stale snapshot BLOCKS new entries)."
+                "risk_firm_floor_telemetry_deprecated=ON — snapshot telemetry "
+                "is observed only; configured entry continues (#2022)."
             )
 
     def can_trade(
@@ -295,427 +205,449 @@ class RiskManager:
         snapshot_balance: Optional[float] = None,
         snapshot_stale: Optional[bool] = None,
     ) -> tuple[bool, str]:
-        """Check if a strategy is allowed to trade.
+        """Return the configured entry decision and record account diagnostics.
 
-        Returns:
-            (can_trade, reason) - reason is empty if can_trade is True
-
-        Note: max_positions, daily_loss_limit, and max_drawdown are optional.
-        When max_positions is None, its check is skipped. When daily_loss_limit
-        or max_drawdown is None or <= 0, that per-seat breaker is disabled to
-        allow faithful backtest execution. A real (funded/eval) seat whose
-        max_drawdown is disabled emits a one-shot ERROR alarm with token
-        "🚨 real_account_max_drawdown_disabled"; the real-account breaker is
-        DISARMED for that seat but can_trade does not block it for that reason.
-
-        #387 (real-balance drawdown gate): when the linked prop-firm account's
-        live balance data is supplied (current_balance / high_water_mark / firm),
-        a NEW ADDITIVE gate blocks new entries when the account is closer to its
-        firm trailing-drawdown floor than `real_balance_safety_buffer` ×
-        worst-case-single-trade loss. This gate is FAIL-OPEN: any error in its
-        computation logs a warning and falls through to the existing gates — a
-        bug here must never halt all trading. When real-balance data is absent
-        (None), behavior is byte-identical to the prior implementation.
-
-        #388 (historical_pnl carry-forward): `historical_pnl` (default 0.0) is
-        added to `total_pnl` for the max_drawdown breaker so that a strategy's
-        cumulative P&L survives strategy-switch / data-refresh resets of
-        live_strategies.total_pnl. With the default of 0.0, behavior is
-        unchanged.
-
-        #476 (real-account max_drawdown breaker): when live real-balance data
-        is supplied and faithful mode is off, the max_drawdown breaker uses the
-        real account drawdown (`current_balance - high_water_mark`) instead of
-        phantom-prone in-memory `total_pnl + historical_pnl`. real_dd does NOT
-        add historical_pnl because the real balance already reflects account
-        history. `real_balance_stale`: True → the breaker uses the STRICTER of
-        real_dd and effective_total as a safety fallback (with a distinct
-        warning) so a broken balance-update path cannot leave the breaker blind;
-        False → trust real_dd (fresh); None → trust real_dd, but the executor
-        only passes None for bench rows (where this input is unused) — for a real
-        account it always passes a definite bool and degrades unknown freshness
-        to True (stale) rather than silently trusting it.
-
-        #550b (real-account breaker applies in faithful mode too): the
-        real-account paths above are gated on `(not faithful) OR has_real_account`,
-        not `not faithful` alone. The live executor runs faithful so pure bench
-        seats (no real account → has_real_account False) blow exactly as
-        backtested, but any seat with a real prop account (funded OR eval — both
-        carry follower_accounts) is protected by its actual account drawdown even
-        in faithful mode; otherwise faithful mode disables a funded gold seat on
-        the phantom .v.0 in-memory total_pnl (243, 2026-06-09) while the real
-        account has room. Purely additive: non-faithful mode and
-        bench-without-a-real-account in faithful are byte-identical.
-
-        #550 (open-time staleness gap): when the seat IS a real (funded/eval)
-        account (`has_real_account=True`) but its in-memory real-balance is NOT
-        yet loaded (current_balance / high_water_mark None — the session-open gap
-        before the first balance refresh, which can persist for HOURS since the
-        feed runs twice daily), the breaker SOFT-BLOCKS (returns False WITHOUT
-        disabling) — in either mode — instead of
-        falling back to the phantom-prone in-memory effective_total. This neither
-        phantom-disables a real account we cannot measure (243, 2026-06-09) NOR
-        lets it trade unprotected in a window where the #476 breaker and #387
-        floor gate are both inert; the seat auto-recovers the instant its balance
-        loads. A seat unmeasurable past `_unloaded_balance_escalate_seconds`
-        emits a one-shot ERROR alarm. `has_real_account` defaults False, so every
-        existing caller (and bench/paper seats) keeps byte-identical behavior —
-        only a seat the executor knows copies to a live prop account opts in.
+        ``max_drawdown`` and balance/floor/snapshot inputs are accepted for API and
+        reload compatibility. They are observations only: no observation path calls
+        :meth:`disable_strategy`, returns a block reason, or creates a cliff stamp.
         """
-        # Strategy has been emergency-disabled
+        # Fleet limits are alarm-level observations only. Record them before any
+        # per-seat return so a crossed fleet state remains visible even while a
+        # configured seat is independently blocked.
+        self._observe_global_limits()
+
         if strategy_id in self._disabled_strategies:
             return False, "emergency_disabled"
 
-        # Strategy daily loss limit (skip if not set or zero — faithful execution).
-        # daily_loss_limit=0 means "no limit configured"; treat same as None.
-        if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
-            now = time.time()
-            last = self._last_limit_log.get(strategy_id, 0)
-            if now - last >= 300:  # Log at most once per 5 minutes
-                log.warning(
-                    "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
-                    strategy_id,
-                    daily_pnl,
-                    -daily_loss_limit,
+        # Account evidence is observational under #2022, including when a
+        # configured gate will reject this signal. Keep it after the explicit
+        # operator-disable return above: disabled strategies intentionally do no
+        # additional signal-tick work.
+        try:
+            self._observe_real_balance(
+                strategy_id=strategy_id,
+                total_pnl=total_pnl,
+                historical_pnl=historical_pnl,
+                max_drawdown=max_drawdown,
+                daily_loss_limit=daily_loss_limit,
+                current_balance=current_balance,
+                high_water_mark=high_water_mark,
+                account_size=account_size,
+                firm=firm,
+                real_balance_stale=real_balance_stale,
+                contract_worst_case_loss=contract_worst_case_loss,
+                real_balance_safety_buffer=real_balance_safety_buffer,
+                has_real_account=has_real_account,
+            )
+        except Exception as exc:
+            self._throttled_observation_failure(
+                strategy_id, "real_balance", exc
+            )
+
+        # Preserve the broker-snapshot decision utility and logging under its
+        # compatibility arm, but intentionally discard its historical would-block
+        # reason. The data remains available to post-market diagnostics.
+        if self._firm_floor_breaker_enabled and has_real_account:
+            try:
+                self._firm_floor_snapshot_decision(
+                    strategy_id=strategy_id, daily_loss_limit=daily_loss_limit,
+                    snapshot_balance=snapshot_balance, snapshot_stale=snapshot_stale,
+                    high_water_mark=high_water_mark, firm=firm, account_size=account_size,
+                    contract_worst_case_loss=contract_worst_case_loss,
+                    real_balance_safety_buffer=real_balance_safety_buffer,
                 )
-                self._last_limit_log[strategy_id] = now
+            except Exception as exc:
+                self._throttled_observation_failure(
+                    strategy_id, "firm_floor_snapshot", exc
+                )
+
+        if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
+            self._throttled_log(
+                self._last_limit_log, strategy_id, log.warning,
+                "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
+                strategy_id, daily_pnl, -daily_loss_limit,
+            )
             return False, "daily_loss_limit"
 
-        # Strategy position limit (skip if not set — faithful execution)
         if max_positions is not None and abs(current_position) >= max_positions:
             return False, "max_positions"
 
-        # #624/#387: the near-floor soft-block is DEFERRED, not returned inline,
-        # so the max_drawdown breaker below runs FIRST. A real seat that has ALSO
-        # breached its max_drawdown must emergency-disable (and stamp the durable
-        # blowout_events cliff) rather than be soft-blocked forever by the
-        # non-latching floor gate (Forge #624 — permanent mask). We set this flag
-        # here and honor it only AFTER the breaker chain. The floor gate is
-        # LIVE-ONLY (skipped in faithful mode), so this flag is never set in the
-        # production faithful executor → behavior there is byte-identical.
-        deferred_floor_block = False
+        return True, ""
 
-        # #387: Real-balance drawdown gate (ADDITIVE, FAIL-OPEN).
-        # Blocks NEW entries when the linked prop-firm account's live balance is
-        # closer to its firm trailing-drawdown floor than a safety buffer ×
-        # worst-case single-trade loss. This is an extra protection layer in
-        # FRONT of the existing max_drawdown breaker; it never weakens an
-        # existing gate and never blocks when real-balance data is absent.
-        #
-        # FAIL-OPEN contract: ANY exception (or missing/unsizable data) here
-        # logs a warning and falls through to the existing gates below. A bug
-        # in this block must NEVER halt all trading.
-        try:
-            if (
-                not self._backtest_faithful  # LIVE-ONLY gate — skipped in faithful mode
-                and current_balance is not None
-                and high_water_mark is not None
-                and firm is not None
-                and account_size is not None
-            ):
-                from src.core.firm_configs import get_firm_config
+    @staticmethod
+    def _throttled_log(
+        ledger: dict[object, float], key: object, level_fn, message: str, *args
+    ) -> None:
+        now = time.time()
+        if now - ledger.get(key, 0.0) >= 300.0:
+            level_fn(message, *args)
+            ledger[key] = now
 
-                cfg = get_firm_config(str(firm), int(account_size))
-                # Trailing / EOD drawdown trails the high-water mark.
-                floor = float(high_water_mark) - float(cfg.trailing_drawdown)
-                distance = float(current_balance) - floor
+    def _throttled_observation_failure(
+        self, strategy_id: int, condition: str, exc: Exception
+    ) -> None:
+        """Warn at most once per observation condition without changing entry authority."""
+        self._throttled_log(
+            self._last_observation_failure_log,
+            (strategy_id, condition),
+            log.warning,
+            "risk_observation_failed: strategy_id=%d condition=%s — diagnostic only; "
+            "configured entry continues: %s",
+            strategy_id,
+            condition,
+            exc,
+        )
 
-                # Size the buffer off the worst-case single-trade loss. When the
-                # caller did not supply it, fall back to the strategy's
-                # daily_loss_limit (if positive). If neither is available we
-                # cannot size the buffer → skip the gate (fail-open).
-                if contract_worst_case_loss is not None and contract_worst_case_loss > 0:
-                    worst_case = float(contract_worst_case_loss)
-                elif daily_loss_limit is not None and daily_loss_limit > 0:
-                    worst_case = float(daily_loss_limit)
-                else:
-                    worst_case = 0.0
+    @staticmethod
+    def _throttled_observation_log(
+        ledger: dict[tuple[int, str], _ObservationThrottleState],
+        key: tuple[int, str],
+        level_fn,
+        message: str,
+        *args,
+    ) -> None:
+        """Log a diagnostic once per condition, preserving brief-recovery throttle.
 
-                if worst_case > 0:
-                    required = real_balance_safety_buffer * worst_case
-                    if distance < required:
-                        log.error(
-                            "real_account_near_drawdown_floor: strategy_id=%d firm=%s "
-                            "current_balance=%.2f floor=%.2f distance=%.2f "
-                            "buffer=%.2fx worst_case=%.2f required=%.2f",
-                            strategy_id,
-                            firm,
-                            float(current_balance),
-                            floor,
-                            distance,
-                            real_balance_safety_buffer,
-                            worst_case,
-                            required,
-                        )
-                        # #624/#387: DEFER (do not return) — let the max_drawdown
-                        # breaker below run first so a breached seat disables+records.
-                        deferred_floor_block = True
-        except Exception as exc:  # noqa: BLE001 — fail-open by design
-            log.warning(
-                "real_balance_gate_error: strategy_id=%d firm=%s — "
-                "falling through to existing gates (NOT blocking): %s",
-                strategy_id,
-                firm,
-                exc,
+        A condition's timestamp is deliberately retained while it is healthy.
+        Only 300 seconds of continuously observed health re-arms a new episode.
+        This prevents alternating observations from bypassing the page-safe
+        diagnostic throttle while retaining a bounded per-condition ledger.
+        """
+        now = time.time()
+        state = ledger.get(key)
+        if state is None:
+            level_fn(message, *args)
+            ledger[key] = _ObservationThrottleState(last_emitted_at=now)
+            return
+
+        if (
+            state.healthy_since is not None
+            and now - state.healthy_since >= OBSERVATION_THROTTLE_SECONDS
+        ):
+            level_fn(message, *args)
+            ledger[key] = _ObservationThrottleState(last_emitted_at=now)
+            return
+
+        if now - state.last_emitted_at >= OBSERVATION_THROTTLE_SECONDS:
+            level_fn(message, *args)
+            state.last_emitted_at = now
+        # An active condition ends any candidate recovery, even when this
+        # invocation is throttled.
+        state.healthy_since = None
+
+    @staticmethod
+    def _mark_observation_healthy(
+        ledger: dict[tuple[int, str], _ObservationThrottleState],
+        key: tuple[int, str],
+    ) -> None:
+        """Expire a condition only after continuously observed healthy telemetry."""
+        state = ledger.get(key)
+        if state is None:
+            return
+        now = time.time()
+        if state.healthy_since is None:
+            state.healthy_since = now
+        elif now - state.healthy_since >= OBSERVATION_THROTTLE_SECONDS:
+            ledger.pop(key, None)
+
+    def _throttled_real_balance_observation(
+        self, strategy_id: int, condition: str, message: str, *args
+    ) -> None:
+        """Emit one account-risk observation per strategy/condition every five minutes."""
+        self._throttled_observation_log(
+            self._last_real_balance_observation_log,
+            (strategy_id, condition),
+            log.error,
+            message,
+            *args,
+        )
+
+    def _clear_real_balance_observation(self, strategy_id: int, condition: str) -> None:
+        """Mark a condition healthy; sustained health re-arms its next episode."""
+        self._mark_observation_healthy(
+            self._last_real_balance_observation_log, (strategy_id, condition)
+        )
+
+    def _observe_global_limits(self) -> None:
+        """Alarm on crossed fleet limits without changing entry authority."""
+        if self._global_position_count >= self.global_limits.max_global_positions:
+            self._throttled_log(
+                self._last_global_limit_log, "position", log.error,
+                "global_position_limit_observed: global_positions=%s limit=%s — "
+                "diagnostic only; configured entries remain allowed (#2022)",
+                self._global_position_count, self.global_limits.max_global_positions,
+            )
+        if self._global_daily_pnl <= -self.global_limits.global_daily_loss_limit:
+            self._throttled_log(
+                self._last_global_limit_log, "daily_pnl", log.error,
+                "global_daily_loss_limit_observed: global_pnl=%s limit=%s — "
+                "diagnostic only; configured entries remain allowed (#2022)",
+                self._global_daily_pnl, -self.global_limits.global_daily_loss_limit,
             )
 
-        # Catastrophic drawdown - emergency disable.
-        # #388: include carried historical_pnl so a strategy-switch / data-refresh
-        # reset of live_strategies.total_pnl does not erase cumulative drawdown.
-        # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
-        effective_total = total_pnl + historical_pnl
+    @staticmethod
+    def _finite_real_balance_pair(
+        current_balance: object, high_water_mark: object
+    ) -> tuple[float, float] | None:
+        """Return a finite balance/HWM pair, or mark the telemetry unmeasurable."""
+        if current_balance is None or high_water_mark is None:
+            return None
+        try:
+            balance = float(current_balance)
+            high_water = float(high_water_mark)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(balance) or not math.isfinite(high_water):
+            return None
+        return balance, high_water
+
+    def _observe_real_balance(
+        self,
+        *,
+        strategy_id: int,
+        total_pnl: float,
+        historical_pnl: float,
+        max_drawdown: Optional[float],
+        daily_loss_limit: Optional[float],
+        current_balance: Optional[float],
+        high_water_mark: Optional[float],
+        account_size: Optional[float],
+        firm: Optional[str],
+        real_balance_stale: Optional[bool],
+        contract_worst_case_loss: Optional[float],
+        real_balance_safety_buffer: float,
+        has_real_account: bool,
+    ) -> None:
+        """Keep legacy account evidence/alarming without changing entry authority."""
         mdd_enabled = max_drawdown is not None and max_drawdown > 0
         if mdd_enabled:
-            # Re-arm the disarm alarm per episode: if the seat's maxDD comes back
-            # (hot-reload fixed the row), a LATER disarm alarms again.
             self._mdd_disabled_real_warned.discard(strategy_id)
-        # One-shot disarm alarm (#565 / Forge H4): fire for ANY real seat with a
-        # disabled max_drawdown, BEFORE the use_real split — the unloaded-balance
-        # gap (`elif has_real_account` below) can persist for HOURS, and a real
-        # seat must never sit in that window silently disarmed. Deduped per
-        # strategy via _mdd_disabled_real_warned.
-        if (
-            has_real_account
-            and not mdd_enabled
-            and strategy_id not in self._mdd_disabled_real_warned
-        ):
+        elif has_real_account and strategy_id not in self._mdd_disabled_real_warned:
             log.error(
-                "🚨 real_account_max_drawdown_disabled: strategy_id=%d — real seat has NULL/0 max_drawdown; real-account breaker DISARMED. Set a max_drawdown for funded/eval seats.",
-                strategy_id,
+                "🚨 real_account_max_drawdown_disabled: strategy_id=%d — real seat has NULL/0 "
+                "max_drawdown; diagnostic only under #2022.", strategy_id,
             )
             self._mdd_disabled_real_warned.add(strategy_id)
-        # #476: for a real (funded) account, trust the real drawdown when FRESH and
-        # only fall back to the phantom-prone effective_total when the balance is
-        # STALE. We deliberately do NOT keep effective_total as an always-on OR-gate
-        # alongside real_dd: that is exactly the phantom this fix removes (243 was
-        # disabled on a −3540 in-memory total_pnl while real_dd was −957). Intraday
-        # drawdown that the daily-cadence balance feed has not yet caught is covered
-        # by the per-strategy daily_loss_limit gate above, which the executor feeds
-        # real-time `daily_pnl + unrealized_pnl`.
-        # #550b: the real-account breaker is gated on `(not faithful) OR
-        # has_real_account`, NOT `not faithful` alone. The live executor runs in
-        # backtest-faithful mode (RALPH_LIVE_BACKTEST_FAITHFUL=true) so bench/eval
-        # seats blow exactly as backtested — but a REAL funded seat's actual account
-        # drawdown is ground truth that must protect it even in faithful mode. With
-        # the old `not faithful` gate, faithful mode disabled funded gold seat 243 on
-        # the phantom in-memory total_pnl (the .v.0 opening mark) instead of the real
-        # account — the #476 protection was dormant in prod (2026-06-09). This clause
-        # is purely ADDITIVE to faithful mode (real seats only); non-faithful mode is
-        # byte-identical (the `not faithful` disjunct already covers every seat), and
-        # bench seats in faithful mode keep effective_total (has_real_account False).
-        use_real = (
-            (not self._backtest_faithful or has_real_account)
-            and current_balance is not None
-            and high_water_mark is not None
-        )
-        if use_real:
-            # #550: the balance loaded → forget any prior unloaded-gap tracking so
-            # a future gap escalates fresh.
-            self._clear_unloaded_tracking(strategy_id)
-            real_dd = float(current_balance) - float(high_water_mark)
-            # #553 (DLL=0 stale-window residual): a REAL seat trading on a STALE
-            # balance whose only intraday floor would be daily_loss_limit, but DLL
-            # is None or 0 (e.g. Apex intraday-trail pre-#470), has NO intraday
-            # maxDD floor in this window — the breaker_value below is a stale
-            # real_dd that the twice-daily balance feed has not refreshed. This is
-            # strictly safer than the phantom-disable it replaces, but it is
-            # otherwise unmonitored; emit a one-shot operator alarm so a broken /
-            # lagging balance-refresh feed is fixed before the floor lapses on a
-            # live trade. Gated on has_real_account so non-real bench-with-balance
-            # seats (non-faithful) never alarm. Re-arms below when the balance is
-            # fresh again, so a later stale window alarms anew.
-            _no_dll_floor = daily_loss_limit is None or daily_loss_limit <= 0
-            if has_real_account and real_balance_stale is True and _no_dll_floor:
-                if strategy_id not in self._stale_no_dll_floor_warned:
-                    log.error(
-                        "🚨 real_account_stale_balance_no_intraday_floor: strategy_id=%d real_dd=%.2f daily_loss_limit=%s — real seat trading on a STALE balance with NO intraday floor (DLL None/0); check the balance-refresh feed.",
-                        strategy_id, real_dd, daily_loss_limit,
-                    )
-                    self._stale_no_dll_floor_warned.add(strategy_id)
-            elif has_real_account and real_balance_stale is False:
-                # Balance fresh again → re-arm so a future stale window re-alarms.
-                self._stale_no_dll_floor_warned.discard(strategy_id)
-            if real_balance_stale is True and not has_real_account:
-                # #476 strict-fallback for a NON-real seat (the non-faithful
-                # bench-with-balance edge): effective_total is a valid live signal,
-                # so take the STRICTER of it and the stale real_dd.
-                breaker_value = min(real_dd, effective_total)
-                if effective_total < real_dd:
-                    log.warning(
-                        "real_balance_stale_using_strict_fallback: strategy_id=%d real_dd=%.2f effective_total=%.2f balance_updated_stale=True",
-                        strategy_id, real_dd, effective_total,
-                    )
-            else:
-                # Fresh balance, OR a REAL seat with a stale balance. For a real seat
-                # we deliberately do NOT fold effective_total into the breaker even
-                # when stale (#550b / Forge HIGH): effective_total can be the gold
-                # .v.0 in-memory phantom (#472), so `min(real_dd, effective_total)`
-                # would pick the phantom (−3297 vs a healthy real_dd −957) and
-                # phantom-disable a real funded account on a stale window — the exact
-                # bug #476/#550 exist to kill. The real account drawdown is ground
-                # truth; intraday drawdown the stale balance has not yet caught is
-                # covered by the real-time daily_loss_limit gate above. A stale
-                # real_dd that itself breaches still disables below.
-                breaker_value = real_dd
-                if real_balance_stale is True:  # ⇒ has_real_account here
-                    log.warning(
-                        "real_balance_stale_real_account_trusting_real_dd: strategy_id=%d real_dd=%.2f effective_total=%.2f — NOT folding phantom-prone effective_total; daily_loss_limit covers the gap",
-                        strategy_id, real_dd, effective_total,
-                    )
 
-            if mdd_enabled and breaker_value <= -max_drawdown:
-                log.error(
-                    "max_drawdown_hit_disabling_real: strategy_id=%d real_dd=%.2f current_balance=%.2f high_water_mark=%.2f stale=%s breaker_value=%.2f max_drawdown=%s",
-                    strategy_id, real_dd, float(current_balance), float(high_water_mark), bool(real_balance_stale), breaker_value, -max_drawdown,
+        balance_pair = self._finite_real_balance_pair(
+            current_balance, high_water_mark
+        )
+        loaded = balance_pair is not None
+        invalid_telemetry = (
+            current_balance is not None
+            and high_water_mark is not None
+            and not loaded
+        )
+        if has_real_account and not loaded:
+            if invalid_telemetry:
+                self._throttled_real_balance_observation(
+                    strategy_id, "real_balance_telemetry_invalid",
+                    "real_balance_telemetry_invalid: strategy_id=%d current_balance=%r "
+                    "high_water_mark=%r — unmeasurable diagnostic only; configured entry "
+                    "continues.",
+                    strategy_id, current_balance, high_water_mark,
                 )
-                # #624: stash the authoritative cliff detail for the executor's
-                # durable blowout_events write (real-account drawdown path).
-                self._last_cliff_detail[strategy_id] = {
-                    "reason": "max_drawdown_hit_disabling_real",
-                    "cliff_pnl": float(breaker_value),
-                    "max_drawdown_threshold": float(max_drawdown),
-                }
-                self.disable_strategy(strategy_id)
-                return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
-        elif has_real_account:
-            # #550 / #550b: a real (funded/eval) seat whose in-memory real-balance is
-            # NOT yet populated (current_balance / high_water_mark are None — or,
-            # rarely, only one of the two). Reached in EITHER mode (the #550b gate is
-            # has_real_account, not `not faithful`), so a real seat is soft-blocked
-            # rather than phantom-disabled even under backtest-faithful mode. This is
-            # the session-open staleness gap before the executor's first real-balance
-            # refresh, and because the balance feed runs only twice daily it can
-            # persist for HOURS on a NULL-balance eval or a failing feed.
-            #
-            # We must NOT fall back to the phantom-prone in-memory effective_total
-            # here: that is exactly the #461/#473 gold .v.0 opening-mark phantom (243
-            # was emergency-disabled on a −3297 in-memory total_pnl one second after
-            # open while the real Apex account had ~$1,510 of room, 2026-06-09).
-            #
-            # SOFT-BLOCK (return False WITHOUT disable_strategy) — NOT allow, NOT
-            # phantom-disable:
-            #   • never persists a disable → the seat auto-recovers the moment its
-            #     balance loads and the real-dd path engages (no manual re-enable);
-            #   • never lets an UNMEASURABLE real account open new entries in the gap,
-            #     where BOTH the #476 breaker AND the #387 floor gate are inert (both
-            #     require a loaded balance) and only daily_loss_limit would remain
-            #     (which is $0 for Apex intraday-trail). Blocking entry for the gap is
-            #     strictly safer than trading an account that may already be past its
-            #     trailing floor.
-            # has_real_account is derived from a balance-INDEPENDENT union (#553):
-            # has_real_prop_account (EXISTS of any non-terminal prop row, account_name-
-            # independent) OR bool(follower_accounts), so it stays True for 243 even
-            # when current_balance is None — including a funded row with a NULL
-            # account_name that follower_accounts alone would miss. status-blown
-            # accounts are excluded from BOTH signals and fall to the phantom-disable
-            # path below (correct — terminal accounts disable).
-            mdd_display = -max_drawdown if max_drawdown is not None else None
             now = time.time()
             first = self._first_unloaded_balance_seen.setdefault(strategy_id, now)
             if (
                 now - first >= self._unloaded_balance_escalate_seconds
                 and strategy_id not in self._unloaded_balance_escalated
             ):
-                # One-shot escalation: a real seat unmeasurable well past a normal
-                # load is an operator-actionable feed fault (greppable ALARM token
-                # the post-market / live-trading monitors surface).
                 log.error(
-                    "🚨 max_drawdown_real_balance_unloaded_persistent: strategy_id=%d "
-                    "unmeasurable_for=%.0fs max_drawdown=%s — real balance never loaded; seat soft-blocked "
-                    "the whole gap. Check the balance-refresh pipeline.",
-                    strategy_id, now - first, mdd_display,
+                    "🚨 real_balance_telemetry_missing_persistent: strategy_id=%d "
+                    "unmeasurable_for=%.0fs max_drawdown=%s — diagnostic only; configured "
+                    "entry continues. Check the balance-refresh pipeline.",
+                    strategy_id, now - first, -max_drawdown if mdd_enabled else None,
                 )
                 self._unloaded_balance_escalated.add(strategy_id)
-                # #576 ask 3: page the operator — on 2026-06-11 this alarm reached
-                # only the journal and seat 278 stayed dark all session (76 blocks).
                 _send_unloaded_persistent_telegram(strategy_id, now - first)
-            else:
-                last = self._last_unloaded_balance_log.get(strategy_id, 0)
-                if now - last >= 300:  # Log at most once per 5 minutes
-                    log.warning(
-                        "max_drawdown_real_balance_unloaded: strategy_id=%d "
-                        "effective_total=%.2f max_drawdown=%s — real account balance not "
-                        "yet loaded; soft-blocking (NOT disabling) until it loads",
-                        strategy_id, effective_total, mdd_display,
+            elif not invalid_telemetry:
+                self._throttled_log(
+                    self._last_unloaded_balance_log, strategy_id, log.warning,
+                    "real_balance_telemetry_missing: strategy_id=%d effective_total=%.2f "
+                    "max_drawdown=%s — diagnostic only; configured entry continues.",
+                    strategy_id, total_pnl + historical_pnl,
+                    -max_drawdown if mdd_enabled else None,
+                )
+            return
+
+        if loaded:
+            current_balance_value, high_water_mark_value = balance_pair
+            self._clear_unloaded_tracking(strategy_id)
+            self._clear_real_balance_observation(
+                strategy_id, "real_balance_telemetry_invalid"
+            )
+            real_dd = current_balance_value - high_water_mark_value
+            effective_total = total_pnl + historical_pnl
+            # Retain the distinct stale-balance evidence which previously chose a
+            # breaker value. It now documents the competing observations only.
+            if real_balance_stale is True:
+                if has_real_account:
+                    self._clear_real_balance_observation(
+                        strategy_id, "stale_using_strict_fallback"
                     )
-                    self._last_unloaded_balance_log[strategy_id] = now
-            return False, "max_drawdown_real_balance_unloaded"
-        elif mdd_enabled and effective_total <= -max_drawdown:
-            log.error(
-                "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s "
-                "historical_pnl=%s effective_total=%s max_drawdown=%s",
-                strategy_id,
-                total_pnl,
-                historical_pnl,
-                effective_total,
-                -max_drawdown,
+                    self._throttled_observation_log(
+                        self._last_real_balance_observation_log,
+                        (strategy_id, "stale_real_account_trusting_real_dd"), log.warning,
+                        "real_balance_stale_real_account_trusting_real_dd: strategy_id=%d "
+                        "real_dd=%.2f effective_total=%.2f — diagnostic only; neither "
+                        "observation can disable entry (#2022)",
+                        strategy_id, real_dd, effective_total,
+                    )
+                else:
+                    self._clear_real_balance_observation(
+                        strategy_id, "stale_real_account_trusting_real_dd"
+                    )
+                    if effective_total < real_dd:
+                        self._throttled_observation_log(
+                            self._last_real_balance_observation_log,
+                            (strategy_id, "stale_using_strict_fallback"), log.warning,
+                            "real_balance_stale_using_strict_fallback: strategy_id=%d "
+                            "real_dd=%.2f effective_total=%.2f — diagnostic only; no entry "
+                            "veto is derived from the comparison (#2022)",
+                            strategy_id, real_dd, effective_total,
+                        )
+                    else:
+                        self._clear_real_balance_observation(
+                            strategy_id, "stale_using_strict_fallback"
+                        )
+            elif real_balance_stale is False:
+                # A measured fresh observation begins sustained recovery; it does
+                # not immediately re-arm stale diagnostics before the 300-second
+                # healthy interval has elapsed.
+                self._clear_real_balance_observation(
+                    strategy_id, "stale_real_account_trusting_real_dd"
+                )
+                self._clear_real_balance_observation(
+                    strategy_id, "stale_using_strict_fallback"
+                )
+            no_dll_floor = daily_loss_limit is None or daily_loss_limit <= 0
+            if has_real_account and real_balance_stale is True and no_dll_floor:
+                if strategy_id not in self._stale_no_dll_floor_warned:
+                    log.error(
+                        "🚨 real_account_stale_balance_no_intraday_floor: strategy_id=%d "
+                        "real_dd=%.2f daily_loss_limit=%s — diagnostic only; check the "
+                        "balance-refresh feed.", strategy_id, real_dd, daily_loss_limit,
+                    )
+                    self._stale_no_dll_floor_warned.add(strategy_id)
+            elif has_real_account and real_balance_stale is False:
+                self._stale_no_dll_floor_warned.discard(strategy_id)
+
+            real_dd_breached = mdd_enabled and real_dd <= -max_drawdown
+            if real_dd_breached:
+                self._throttled_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed_real",
+                    "max_drawdown_hit_observed_real: strategy_id=%d real_dd=%.2f "
+                    "current_balance=%.2f high_water_mark=%.2f stale=%s max_drawdown=%s "
+                    "— diagnostic only; not disabling configured entry (#2022)",
+                    strategy_id, real_dd, current_balance_value, high_water_mark_value,
+                    bool(real_balance_stale), -max_drawdown,
+                )
+            else:
+                self._clear_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed_real"
+                )
+
+            # A loaded balance remains the authoritative drawdown observation for
+            # real seats, including in backtest-faithful mode. Only bench seats
+            # retain the carried-PnL diagnostic when their balance is above its
+            # drawdown threshold. Do not emit it alongside a breached real
+            # drawdown: the real-balance observation already explains that condition.
+            if (
+                mdd_enabled
+                and not has_real_account
+                and not real_dd_breached
+                and effective_total <= -max_drawdown
+            ):
+                self._throttled_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed_effective_total",
+                    "max_drawdown_hit_observed_effective_total: strategy_id=%d "
+                    "total_pnl=%s historical_pnl=%s effective_total=%s real_dd=%.2f "
+                    "max_drawdown=%s — diagnostic only; not disabling configured entry "
+                    "(#2022)",
+                    strategy_id, total_pnl, historical_pnl, effective_total, real_dd,
+                    -max_drawdown,
+                )
+            else:
+                self._clear_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed_effective_total"
+                )
+        elif mdd_enabled:
+            effective_total = total_pnl + historical_pnl
+            if effective_total <= -max_drawdown:
+                self._throttled_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed",
+                    "max_drawdown_hit_observed: strategy_id=%d total_pnl=%s historical_pnl=%s "
+                    "effective_total=%s max_drawdown=%s — diagnostic only; not disabling "
+                    "configured entry (#2022)",
+                    strategy_id, total_pnl, historical_pnl, effective_total,
+                    -max_drawdown,
+                )
+            else:
+                self._clear_real_balance_observation(
+                    strategy_id, "max_drawdown_hit_observed"
+                )
+
+        # The old near-floor calculation is still valuable evidence. Compute it
+        # best-effort and log an observed condition rather than returning a veto.
+        if not loaded or firm is None or account_size is None:
+            return
+        try:
+            from src.core.firm_configs import get_firm_config
+            cfg = get_firm_config(str(firm), int(account_size))
+            floor = high_water_mark_value - float(cfg.trailing_drawdown)
+            worst_case = (
+                float(contract_worst_case_loss)
+                if contract_worst_case_loss is not None and contract_worst_case_loss > 0
+                else float(daily_loss_limit or 0.0)
             )
-            # #624: stash the authoritative cliff detail for the executor's durable
-            # blowout_events write (in-memory effective_total path).
-            self._last_cliff_detail[strategy_id] = {
-                "reason": "max_drawdown_hit_disabling",
-                "cliff_pnl": float(effective_total),
-                "max_drawdown_threshold": float(max_drawdown),
-            }
-            self.disable_strategy(strategy_id)
-            return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
-
-        # #624/#387: the max_drawdown breaker above did NOT trip (no breach) — now
-        # honor a deferred near-floor soft-block. Reaching here means the seat is
-        # near its trailing floor but has not breached max_drawdown, so the softer
-        # new-entry block is the correct outcome (identical to the original
-        # behavior for the non-breached case). A breached seat already returned
-        # (and recorded) above; faithful mode never sets the flag.
-        if deferred_floor_block:
-            return False, "real_account_near_drawdown_floor"
-
-        # #829: firm-floor snapshot breaker (fail-CLOSED, faithful-mode-active).
-        # Placed AFTER the max_drawdown breaker chain so a genuine maxDD breach
-        # still disables + records the durable blowout_events cliff first; this
-        # softer new-entry block only applies to a seat that survived the chain.
-        # Targets real seats whose per-seat DLL floor is inert (NULL/0) — exactly
-        # the composite-critical gap. A fresh broker snapshot showing the account
-        # at/near its firm trailing floor blocks new entries; a missing or stale
-        # snapshot ALSO blocks (fail closed — we never trade a real account whose
-        # live equity we cannot currently measure). Non-latching soft block: the
-        # seat auto-recovers the instant a fresh, safe snapshot arrives.
-        if self._firm_floor_breaker_enabled and has_real_account:
-            _firm_floor_reason = self._firm_floor_snapshot_decision(
-                strategy_id=strategy_id,
-                daily_loss_limit=daily_loss_limit,
-                snapshot_balance=snapshot_balance,
-                snapshot_stale=snapshot_stale,
-                high_water_mark=high_water_mark,
-                firm=firm,
-                account_size=account_size,
-                contract_worst_case_loss=contract_worst_case_loss,
-                real_balance_safety_buffer=real_balance_safety_buffer,
+            if worst_case > 0:
+                required = real_balance_safety_buffer * worst_case
+                distance = current_balance_value - floor
+                if distance < required:
+                    self._throttled_real_balance_observation(
+                        strategy_id, "real_account_near_drawdown_floor_observed",
+                        "real_account_near_drawdown_floor_observed: strategy_id=%d firm=%s "
+                        "current_balance=%.2f floor=%.2f distance=%.2f buffer=%.2fx "
+                        "worst_case=%.2f required=%.2f — diagnostic only; configured entries "
+                        "remain allowed (#2022)",
+                        strategy_id, firm, current_balance_value, floor, distance,
+                        real_balance_safety_buffer, worst_case, required,
+                    )
+                else:
+                    self._clear_real_balance_observation(
+                        strategy_id, "real_account_near_drawdown_floor_observed"
+                    )
+            else:
+                self._clear_real_balance_observation(
+                    strategy_id, "real_account_near_drawdown_floor_observed"
+                )
+        except Exception as exc:  # observation remains fail-open
+            self._throttled_observation_log(
+                self._last_real_balance_observation_log,
+                (strategy_id, "real_balance_gate_error"),
+                log.warning,
+                "real_balance_gate_error: strategy_id=%d firm=%s — observation failed: %s",
+                strategy_id, firm, exc,
             )
-            if _firm_floor_reason:
-                return False, _firm_floor_reason
-
-        # Global position limit (LIVE-ONLY — cross-fleet cap the backtest does
-        # not model; skipped in backtest-faithful mode).
-        if (
-            not self._backtest_faithful
-            and self._global_position_count >= self.global_limits.max_global_positions
-        ):
-            return False, "global_position_limit"
-
-        # Global daily loss limit (LIVE-ONLY — cross-fleet P&L sum the backtest
-        # does not model; skipped in backtest-faithful mode).
-        if (
-            not self._backtest_faithful
-            and self._global_daily_pnl <= -self.global_limits.global_daily_loss_limit
-        ):
-            log.error(
-                "global_daily_loss_limit_hit: global_pnl=%s limit=%s",
-                self._global_daily_pnl,
-                -self.global_limits.global_daily_loss_limit,
+        else:
+            self._clear_real_balance_observation(
+                strategy_id, "real_balance_gate_error"
             )
-            return False, "global_daily_loss_limit"
 
-        return True, ""
+    @staticmethod
+    def _finite_firm_floor_snapshot_pair(
+        snapshot_balance: object, high_water_mark: object
+    ) -> tuple[float, float] | None:
+        """Return finite snapshot telemetry, reserving ``None`` for missing inputs."""
+        try:
+            balance = float(snapshot_balance)
+            high_water = float(high_water_mark)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(balance) or not math.isfinite(high_water):
+            return None
+        return balance, high_water
 
     def _firm_floor_snapshot_decision(
         self,
@@ -730,181 +662,174 @@ class RiskManager:
         contract_worst_case_loss: Optional[float],
         real_balance_safety_buffer: float,
     ) -> str:
-        """#829: decide whether the firm-floor snapshot breaker blocks a NEW entry.
+        """Return the historical *would-block* snapshot reason for diagnostics.
 
-        Returns a non-empty block reason string to BLOCK, or "" to allow (fall
-        through to the remaining gates). Only ever called for a real seat with the
-        breaker armed. Pure w.r.t. I/O (all inputs are supplied by the executor);
-        the DB read of the snapshot happens in the executor, and freshness is
-        computed there as NOW − nt_account_snapshots.received_at (last confirmed
-        snapshot arrival).
-
-        FAIL-CLOSED contract (the whole point of #829 — the fleet's documented
-        bias is fail-OPEN: #387, #652, HFT-policy leg — this gate must not add
-        another fail-open path):
-          • DLL is a real positive floor  → return "" (a working per-seat DLL gate
-            already provides intraday protection; this breaker targets ONLY the
-            NULL/0-DLL gap, and staying out keeps DLL seats byte-identical).
-          • floor basis missing (hwm/firm/account_size None) → BLOCK. A real seat
-            reaches here only via use_real (balance + hwm both loaded), so a
-            missing firm/account_size is a genuine config hole on a real seat →
-            we do not trade an account whose floor we cannot size.
-          • no fresh snapshot (snapshot_balance None, or snapshot_stale is not
-            exactly False) → BLOCK. We never trade a real account whose live equity
-            we cannot currently measure.
-          • firm config lookup fails → BLOCK (opposite of #387's fail-open).
-          • fresh equity within `buffer × worst_case` of the firm trailing floor
-            (or at/through it) → BLOCK.
-          • otherwise → "" (allow).
-
-        Floor math: floor = high_water_mark − firm.trailing_drawdown. high_water_mark
-        is the prop_farm_accounts EOD high-water mark; every current NULL-DLL firm
-        is EOD-trailing (drawdown_type='eod'), so the floor is intraday-CONSTANT and
-        ratchets only at the firm's EOD boundary via the (separate) daily balance
-        pipeline — this intraday breaker therefore needs no within-day reset, and a
-        cross-day-stale snapshot is already blocked by the executor's freshness
-        threshold (≪ one trading day). That is how the #472/#629 daily-reset-boundary
-        caution is honored here: the reset boundary lives in the EOD HWM ratchet, and
-        the intraday gate only ever trusts current, fresh broker truth.
+        This pure decision interface is intentionally retained for post-market and
+        telemetry consumers. #2022's :meth:`can_trade` records it but never uses
+        the return value to gate, disable, flatten, or stamp a blowout event.
         """
-        # A working per-seat DLL already provides an intraday floor — this breaker
-        # exists only to cover the NULL/0-DLL gap. Leave DLL seats byte-identical.
+        def observed(
+            reason: str, message: str, *args, preserves_prior_observations: bool = False
+        ) -> str:
+            self._record_firm_floor_observation(
+                strategy_id, reason, message, *args,
+                preserves_prior_observations=preserves_prior_observations,
+            )
+            return reason
+
+        # Preserve missing-input precedence, but reject malformed present values
+        # before either the configured-DLL short circuit or any snapshot arithmetic.
+        # An invalid sample cannot be evidence of recovery for a prior alarm.
+        snapshot_pair = None
+        if high_water_mark is not None and snapshot_balance is not None:
+            snapshot_pair = self._finite_firm_floor_snapshot_pair(
+                snapshot_balance, high_water_mark
+            )
+            if snapshot_pair is None:
+                return observed(
+                    "firm_floor_snapshot_invalid",
+                    "🚨 firm_floor_telemetry_invalid: strategy_id=%d firm=%s "
+                    "snapshot_balance=%r high_water_mark=%r — unmeasurable diagnostic "
+                    "only; configured entry continues (#2022).",
+                    strategy_id, firm, snapshot_balance, high_water_mark,
+                    preserves_prior_observations=True,
+                )
+
         if daily_loss_limit is not None and daily_loss_limit > 0:
+            self._clear_firm_floor_observations(strategy_id)
             return ""
 
-        def _throttled_log(level_fn, msg: str, *args) -> None:
-            now = time.time()
-            last = self._last_firm_floor_log.get(strategy_id, 0)
-            if now - last >= 300:  # at most once per 5 minutes per strategy
-                level_fn(msg, *args)
-                self._last_firm_floor_log[strategy_id] = now
-
-        # Floor basis must be present. On a real seat that reached this point the
-        # balance/hwm loaded (use_real), so a missing firm/account_size/hwm is a
-        # config hole — fail CLOSED rather than skip.
-        if high_water_mark is None or firm is None or account_size is None:
-            _throttled_log(
-                log.error,
-                "🚨 firm_floor_config_missing: strategy_id=%d firm=%s account_size=%s hwm=%s "
-                "— real NULL-DLL seat missing firm-floor config; BLOCKING (fail-closed).",
-                strategy_id, firm, account_size, high_water_mark,
+        # A missing high-water mark means the real-balance measurement has not
+        # loaded. It is not evidence that firm configuration is absent or bad.
+        if high_water_mark is None:
+            return observed(
+                "firm_floor_high_water_mark_missing",
+                "🚨 firm_floor_telemetry_high_water_mark_missing: strategy_id=%d firm=%s "
+                "account_size=%s — diagnostic only; configured entry continues (#2022).",
+                strategy_id, firm, account_size,
             )
-            return "firm_floor_config_missing"
-
-        # Fresh broker equity is mandatory. Missing OR stale → BLOCK (fail closed).
+        if firm is None or account_size is None:
+            return observed(
+                "firm_floor_config_missing",
+                "🚨 firm_floor_telemetry_missing: strategy_id=%d firm=%s account_size=%s "
+                "— diagnostic only; configured entry continues (#2022).",
+                strategy_id, firm, account_size,
+            )
         if snapshot_balance is None:
-            _throttled_log(
-                log.error,
-                "🚨 firm_floor_no_snapshot: strategy_id=%d firm=%s — no fresh nt_account_snapshots "
-                "broker truth for a real NULL-DLL seat; BLOCKING new entries (fail-closed).",
-                strategy_id, firm,
+            return observed(
+                "firm_floor_no_snapshot",
+                "🚨 firm_floor_telemetry_snapshot_missing: strategy_id=%d firm=%s — "
+                "diagnostic only; configured entry continues (#2022).", strategy_id, firm,
             )
-            return "firm_floor_no_snapshot"
         if snapshot_stale is not False:
-            _throttled_log(
-                log.error,
-                "🚨 firm_floor_stale_snapshot: strategy_id=%d firm=%s snapshot_stale=%s — "
-                "stale/unknown-freshness broker snapshot for a real NULL-DLL seat; BLOCKING (fail-closed).",
+            return observed(
+                "firm_floor_stale_snapshot",
+                "🚨 firm_floor_telemetry_stale: strategy_id=%d firm=%s snapshot_stale=%s "
+                "— diagnostic only; configured entry continues (#2022).",
                 strategy_id, firm, snapshot_stale,
             )
-            return "firm_floor_stale_snapshot"
-
         try:
             from src.core.firm_configs import get_firm_config
-
             cfg = get_firm_config(str(firm), int(account_size))
-            floor = float(high_water_mark) - float(cfg.trailing_drawdown)
-            # #1501: Firms with lock_drawdown_after > 0 freeze the trailing
-            # floor once the balance exceeds start + trailing_dd + lock_after.
-            # After that, floor = account_size + lock_after (e.g. Bulenox $50K
-            # locks at $50,100; Trade Day locks at $50,001). Without this cap,
-            # the raw hwm - trailing_dd formula gives a floor ABOVE the real
-            # locked floor, producing false CRITICALs.
+            # ``snapshot_pair`` is finite here: missing and invalid inputs return
+            # above, before configuration lookup or arithmetic.
+            assert snapshot_pair is not None
+            snapshot_balance_value, high_water_mark_value = snapshot_pair
+            floor = high_water_mark_value - float(cfg.trailing_drawdown)
             if cfg.lock_drawdown_after > 0:
-                locked_floor = float(account_size) + float(cfg.lock_drawdown_after)
-                floor = min(floor, locked_floor)
-        except Exception as exc:  # noqa: BLE001 — fail CLOSED (opposite of #387)
-            _throttled_log(
-                log.error,
-                "🚨 firm_floor_config_error: strategy_id=%d firm=%s account_size=%s — "
-                "firm-config lookup failed; BLOCKING (fail-closed): %s",
+                floor = min(floor, float(account_size) + float(cfg.lock_drawdown_after))
+        except Exception as exc:
+            return observed(
+                "firm_floor_config_error",
+                "🚨 firm_floor_telemetry_config_error: strategy_id=%d firm=%s account_size=%s "
+                "— diagnostic only; configured entry continues: %s",
                 strategy_id, firm, account_size, exc,
             )
-            return "firm_floor_config_error"
-
-        # Size the cushion off the worst-case single-trade loss; fall back to a
-        # fixed dollar minimum so we never degrade to a zero-buffer (fail-open)
-        # "block only once already at the floor" check.
-        if contract_worst_case_loss is not None and contract_worst_case_loss > 0:
-            worst_case = float(contract_worst_case_loss)
-        else:
-            worst_case = FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS
+        worst_case = (
+            float(contract_worst_case_loss)
+            if contract_worst_case_loss is not None and contract_worst_case_loss > 0
+            else FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS
+        )
         required = real_balance_safety_buffer * worst_case
-        distance = float(snapshot_balance) - floor
-
+        distance = snapshot_balance_value - floor
         if distance <= required:
-            _throttled_log(
-                log.error,
-                "🚨 firm_floor_snapshot_breaker: strategy_id=%d firm=%s snapshot_balance=%.2f "
+            return observed(
+                "firm_floor_snapshot_breaker",
+                "🚨 firm_floor_distance_observed: strategy_id=%d firm=%s snapshot_balance=%.2f "
                 "floor=%.2f distance=%.2f buffer=%.2fx worst_case=%.2f required=%.2f "
-                "— real NULL-DLL seat at/near firm trailing floor on FRESH broker truth; "
-                "BLOCKING new entries.",
-                strategy_id, firm, float(snapshot_balance), floor, distance,
+                "— diagnostic only; configured entry continues (#2022).",
+                strategy_id, firm, snapshot_balance_value, floor, distance,
                 real_balance_safety_buffer, worst_case, required,
             )
-            return "firm_floor_snapshot_breaker"
-
+        self._clear_firm_floor_observations(strategy_id)
         return ""
 
+    def _record_firm_floor_observation(
+        self,
+        strategy_id: int,
+        reason: str,
+        message: str,
+        *args,
+        preserves_prior_observations: bool = False,
+    ) -> None:
+        """Log a firm-floor condition without letting reason changes bypass throttle.
+
+        An invalid sample is an active unmeasurable condition, not proof that a
+        stale or near-floor condition recovered. It therefore cancels any pending
+        healthy interval without re-arming or removing the prior observation.
+        """
+        key = (strategy_id, reason)
+        for existing_key in tuple(self._last_firm_floor_log):
+            if existing_key[0] != strategy_id or existing_key == key:
+                continue
+            if preserves_prior_observations:
+                self._last_firm_floor_log[existing_key].healthy_since = None
+            else:
+                self._mark_observation_healthy(self._last_firm_floor_log, existing_key)
+        self._throttled_observation_log(
+            self._last_firm_floor_log, key, log.error, message, *args
+        )
+
+    def _clear_firm_floor_observations(self, strategy_id: int) -> None:
+        """Mark snapshot conditions healthy; sustained recovery re-arms them."""
+        for key in tuple(self._last_firm_floor_log):
+            if key[0] == strategy_id:
+                self._mark_observation_healthy(self._last_firm_floor_log, key)
+
     def _clear_unloaded_tracking(self, strategy_id: int) -> None:
-        """#550: forget a seat's unloaded-balance tracking once its real balance
-        loads, so a later fresh gap (e.g. the next session open) escalates from
-        scratch rather than against a stale first-seen timestamp."""
+        """Re-arm unloaded-balance monitoring after a finite balance observation."""
         self._first_unloaded_balance_seen.pop(strategy_id, None)
         self._unloaded_balance_escalated.discard(strategy_id)
         self._last_unloaded_balance_log.pop(strategy_id, None)
 
     def disable_strategy(self, strategy_id: int) -> None:
-        """Emergency-disable a strategy."""
+        """Apply an explicit operator disable."""
         self._disabled_strategies.add(strategy_id)
         log.warning("strategy_disabled: strategy_id=%d", strategy_id)
 
     def enable_strategy(self, strategy_id: int) -> None:
-        """Re-enable a previously disabled strategy."""
+        """Re-enable a previously explicitly disabled strategy."""
         self._disabled_strategies.discard(strategy_id)
         log.info("strategy_re_enabled: strategy_id=%d", strategy_id)
 
-    def update_global_state(
-        self, total_positions: int, total_daily_pnl: float
-    ) -> None:
-        """Update global tracking state."""
+    def update_global_state(self, total_positions: int, total_daily_pnl: float) -> None:
+        """Update and observe the established cross-fleet limit state."""
         self._global_position_count = total_positions
         self._global_daily_pnl = total_daily_pnl
+        self._observe_global_limits()
 
     def reset_daily(self) -> None:
-        """Reset daily counters (call at start of new trading day)."""
         self._global_daily_pnl = 0.0
         log.info("risk_daily_reset")
 
     def is_disabled(self, strategy_id: int) -> bool:
-        """Check if a strategy has been emergency-disabled."""
         return strategy_id in self._disabled_strategies
 
     @property
     def backtest_faithful(self) -> bool:
-        """Public accessor for backtest-faithful mode (computed once at init).
-
-        Exposed so the executor can gate its own LIVE-ONLY entry gates
-        (#511: max_entries_per_day, session-close window, trade cooldown) on
-        the same flag risk.py reads, without a second get_settings() path or
-        touching the private attribute. Default False → byte-identical behavior.
-        """
         return self._backtest_faithful
 
     @property
     def firm_floor_breaker_enabled(self) -> bool:
-        """#829: public accessor for the firm-floor snapshot breaker arm state
-        (computed once at init). The executor reads this to decide whether to do
-        the per-entry-attempt nt_account_snapshots read at all — when OFF, no
-        snapshot read fires and behavior is byte-identical to the prior code."""
+        """Deprecated arm retained to preserve broker snapshot telemetry reads."""
         return self._firm_floor_breaker_enabled

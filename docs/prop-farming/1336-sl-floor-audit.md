@@ -1,3 +1,5 @@
+> **Historical for #2022 activation/deploy behavior:** The internal `instrument_sl_floor` activation and deploy-veto descriptions below are superseded by [19-ACTIVATION-CONTRACT.md](19-ACTIVATION-CONTRACT.md). Retain this audit's researched bar-noise measurements and known broker stop-through rejection as observability evidence. They are not an assertion of an exchange minimum, and they do not independently refuse activation under #2022.
+
 # Issue #1336 — bar-range term on the per-instrument `sl_ticks` floor
 
 **Status:** shipped (code) · seat retirement + engine restart are deploy actions, see [Deploy runbook](#deploy-runbook)

@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  assertLegacyAssignmentRiskLimits,
   auditOutcomeKey,
   canonicalJson,
   classifyDirectGates,
   evidenceStatusWarnings,
   finalizePostCommitResult,
+  observeLegacyStopFloorProxy,
   parseOperatorArgs,
   resolveUnique,
   sha256Fingerprint,
@@ -79,8 +81,38 @@ describe('operator activation CLI contract', () => {
 
   test('the default CLI path delegates to the shared fast-activation core', async () => {
     const source = await Bun.file(new URL('../operator-activate.ts', import.meta.url)).text();
-    expect(source).toContain("import { activatePropFarm } from '../api/src/lib/fast-activation.ts';");
+    expect(source).toContain("activatePropFarm,");
     expect(source).toContain('if (options.replace) return activateOperatorLegacy(options, db);');
     expect(source).toContain('const response = await activatePropFarm(request, options.actor, db as unknown as SQL');
+  });
+
+  test('legacy replacement rejects corrupt persisted limits but preserves intentional absence', () => {
+    for (const row of [
+      { daily_loss_limit: -10, max_drawdown: null },
+      { daily_loss_limit: null, max_drawdown: -25 },
+      { daily_loss_limit: 'Infinity', max_drawdown: null },
+      { daily_loss_limit: null, max_drawdown: 'NaN' },
+    ]) {
+      expect(() => assertLegacyAssignmentRiskLimits(row)).toThrow();
+    }
+    for (const row of [
+      { daily_loss_limit: null, max_drawdown: null },
+      { daily_loss_limit: 0, max_drawdown: 0 },
+      { daily_loss_limit: 500, max_drawdown: 2500 },
+    ]) {
+      expect(() => assertLegacyAssignmentRiskLimits(row)).not.toThrow();
+    }
+  });
+
+  test('legacy stop-floor telemetry is bounded and never throws into activation', async () => {
+    const db = (value: unknown) => ({
+      unsafe: async () => value as Array<{ min_sl_ticks: unknown }>,
+    });
+    expect(await observeLegacyStopFloorProxy(db([{ min_sl_ticks: 10 }]), 'NG', 20)).toBeNull();
+    expect(await observeLegacyStopFloorProxy(db([{ min_sl_ticks: 10 }]), 'NG', 5)).toContain('below_instrument_floor');
+    expect(await observeLegacyStopFloorProxy(db([]), 'NG', 5)).toContain('floor_unavailable');
+    expect(await observeLegacyStopFloorProxy(db([]), 'NG', null)).toContain('sl_ticks_unavailable');
+    expect(await observeLegacyStopFloorProxy({ unsafe: async () => { throw new Error('permission denied'); } }, 'NG', 5)).toContain('floor_lookup_failed');
+    expect(await observeLegacyStopFloorProxy({ unsafe: () => new Promise(() => {}) }, 'NG', 5, 5)).toContain('floor_lookup_timeout');
   });
 });
