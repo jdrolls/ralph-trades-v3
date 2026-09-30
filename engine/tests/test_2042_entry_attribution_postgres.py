@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import importlib.util
 import os
 from pathlib import Path
 import sys
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,7 +73,11 @@ def pg(monkeypatch):
                     broker_account_name text
                 );
                 CREATE TABLE live_strategies (
-                    id integer PRIMARY KEY, sim_account_id integer NOT NULL
+                    id integer PRIMARY KEY, sim_account_id integer NOT NULL,
+                    current_position integer NOT NULL DEFAULT 0,
+                    orphan_quarantined_at timestamp,
+                    orphan_recovery_suppressed boolean NOT NULL DEFAULT false,
+                    updated_at timestamp
                 );
                 CREATE TABLE live_orders (
                     id integer PRIMARY KEY, created_at timestamp without time zone NOT NULL,
@@ -125,11 +131,19 @@ def pg(monkeypatch):
     )
 
     @contextmanager
-    def db_session():
+    def db_session(*_args, **_kwargs):
         with engine.connect() as conn:
             yield conn
 
+    @contextmanager
+    def db_write_session(*_args, **_kwargs):
+        # Claim/release helpers must exercise PostgreSQL CAS and commit behavior,
+        # not a mock cursor or a SQLAlchemy connection left uncommitted.
+        with engine.begin() as conn:
+            yield conn
+
     monkeypatch.setattr(executor_mod, "get_db", db_session)
+    monkeypatch.setattr(executor_mod, "get_db_bounded", db_write_session)
     monkeypatch.setattr(reconciler.psycopg2, "connect", lambda *_a, **_kw: connect_in_schema())
     monkeypatch.setattr(reconciler, "ORPHAN_GRACE_SECONDS", 300)
     monkeypatch.setattr(reconciler, "ORPHAN_ALERT_THRESHOLD", 1000)
@@ -150,7 +164,7 @@ def _seed_accounts(pg, *, reassigned=False):
             "(2, 'Sim-B', 'Broker-B')"
         )
         cur.execute(
-            "INSERT INTO live_strategies VALUES (10, %s), (20, 1)",
+            "INSERT INTO live_strategies (id, sim_account_id) VALUES (10, %s), (20, 1)",
             (2 if reassigned else 1,),
         )
     pg.commit()
@@ -694,6 +708,139 @@ def test_short_entry_without_opposite_signed_position_still_matches(pg):
     reconciler.reconcile_once()
 
     assert _linked_rows(pg)[0][1:] == (804, "matched_order")
+
+
+_QUARANTINE_TS = datetime(2026, 9, 30, 13, 30, 7, 889433)
+
+
+def _claim_strategy(pg):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_strategies "
+            "(id,sim_account_id,current_position,orphan_quarantined_at,orphan_recovery_suppressed) "
+            "VALUES (1308,1,0,%s,FALSE)",
+            (_QUARANTINE_TS,),
+        )
+    pg.commit()
+    return SimpleNamespace(
+        id=1308,
+        current_position=0,
+        orphan_quarantined_at=_QUARANTINE_TS,
+        orphan_recovery_suppressed=False,
+        _session_close_recovery_suppressed=False,
+        _close_intent_claimed_at=None,
+        _close_intent_verified_claimed_at=None,
+        _session_close_verified_exit_price=None,
+    )
+
+
+def _claim_and_verify(executor, strategy, *, claim_token=None, price=Decimal("100")):
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "CL", allow_unconfirmed_entry_quarantine=True,
+    )
+    strategy._close_intent_verified_claimed_at = (
+        strategy._close_intent_claimed_at if claim_token is None else claim_token
+    )
+    strategy._session_close_verified_exit_price = price
+
+
+def _strategy_latches(pg):
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT current_position,orphan_quarantined_at,orphan_recovery_suppressed "
+            "FROM live_strategies WHERE id=1308"
+        )
+        return cur.fetchone()
+
+
+def test_verified_unbooked_close_releases_transferred_entry_quarantine_in_postgres(pg):
+    _seed_accounts(pg)
+    strategy = _claim_strategy(pg)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+
+    _claim_and_verify(executor, strategy)
+
+    assert strategy._close_intent_claimed_at == _QUARANTINE_TS
+    assert strategy.orphan_quarantined_at == _QUARANTINE_TS
+    assert strategy.orphan_recovery_suppressed is True
+    assert _strategy_latches(pg) == (0, _QUARANTINE_TS, True)
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is True
+    assert _strategy_latches(pg) == (0, None, False)
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert getattr(strategy, "_session_close_recovery_suppressed", False) is False
+    assert not hasattr(strategy, "_close_intent_claimed_at")
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+
+
+@pytest.mark.parametrize("proof", ["missing", "wrong_token"])
+def test_unverified_transfer_cannot_release_quarantine_or_retry_close(pg, proof):
+    _seed_accounts(pg)
+    strategy = _claim_strategy(pg)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "CL", allow_unconfirmed_entry_quarantine=True,
+    )
+    if proof == "wrong_token":
+        strategy._close_intent_verified_claimed_at = _QUARANTINE_TS + timedelta(seconds=1)
+        strategy._session_close_verified_exit_price = Decimal("100")
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert _strategy_latches(pg) == (0, _QUARANTINE_TS, True)
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "CL", allow_unconfirmed_entry_quarantine=True,
+    ) is False
+    assert _strategy_latches(pg) == (0, _QUARANTINE_TS, True)
+
+
+def test_open_ledger_prevents_verified_close_release_and_retry(pg):
+    _seed_accounts(pg)
+    strategy = _claim_strategy(pg)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_positions "
+            "(id,live_strategy_id,effective_account,contract_symbol,opened_at,closed_at,quantity) "
+            "VALUES (21866,1308,'Broker-A','CL',%s,NULL,2)",
+            (_QUARANTINE_TS,),
+        )
+    pg.commit()
+    _claim_and_verify(executor, strategy)
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert _strategy_latches(pg) == (0, _QUARANTINE_TS, True)
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "CL", allow_unconfirmed_entry_quarantine=True,
+    ) is False
+    assert _strategy_latches(pg) == (0, _QUARANTINE_TS, True)
+
+
+def test_failed_verified_release_cas_keeps_latch_and_blocks_resend(pg):
+    _seed_accounts(pg)
+    strategy = _claim_strategy(pg)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    _claim_and_verify(executor, strategy)
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_strategies SET current_position=1 WHERE id=1308")
+    pg.commit()
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert _strategy_latches(pg) == (1, _QUARANTINE_TS, True)
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+    assert executor._claim_ambiguous_close_intent(
+        strategy, "CL", allow_unconfirmed_entry_quarantine=True,
+    ) is False
+    assert _strategy_latches(pg) == (1, _QUARANTINE_TS, True)
 
 
 @pytest.mark.parametrize("corruption", ["instrument", "side", "quantity", "entry_link", "reused_filled"])
