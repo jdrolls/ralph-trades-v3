@@ -84,6 +84,136 @@ try {
    }
    return ,$items
  }
+ function Walk-Raw-Bounded($start, [int]$limit) {
+   $q=New-Object 'System.Collections.Generic.Queue[object]'
+   $q.Enqueue([pscustomobject]@{element=$start;parent_index=$null;depth=0})
+   $seen=@{}; $items=New-Object 'System.Collections.Generic.List[object]'
+   while ($q.Count -gt 0) {
+     if ($items.Count -ge $limit) { throw 'raw_bound' }
+     $entry=$q.Dequeue(); $e=$entry.element; Assert-Owned $e
+     $id=[string]::Join(',', [int[]]$e.GetRuntimeId())
+     if ($seen.ContainsKey($id)) { throw 'raw_repeat' }
+     $seen[$id]=$true
+     $index=$items.Count
+     $items.Add([pscustomobject]@{element=$e;parent_index=$entry.parent_index;depth=$entry.depth})
+     $c=$rawWalker.GetFirstChild($e)
+     while ($c) {
+       if (($items.Count + $q.Count) -ge $limit) { throw 'raw_bound' }
+       $q.Enqueue([pscustomobject]@{element=$c;parent_index=$index;depth=($entry.depth + 1)})
+       $c=$rawWalker.GetNextSibling($c)
+     }
+   }
+   return ,$items
+ }
+ function Safe-Control-Type($e) {
+   $name=[string]$e.Current.ControlType.ProgrammaticName
+   switch ($name) {
+     'ControlType.Window' {'Window'; return}
+     'ControlType.Pane' {'Pane'; return}
+     'ControlType.Custom' {'Custom'; return}
+     'ControlType.Button' {'Button'; return}
+     'ControlType.CheckBox' {'CheckBox'; return}
+     'ControlType.RadioButton' {'RadioButton'; return}
+     'ControlType.Text' {'Text'; return}
+     'ControlType.Edit' {'Edit'; return}
+     'ControlType.ComboBox' {'ComboBox'; return}
+     'ControlType.Tab' {'Tab'; return}
+     'ControlType.TabItem' {'TabItem'; return}
+     'ControlType.Group' {'Group'; return}
+     'ControlType.DataGrid' {'DataGrid'; return}
+     'ControlType.DataItem' {'DataItem'; return}
+     'ControlType.Row' {'Row'; return}
+     'ControlType.Table' {'Table'; return}
+     'ControlType.Header' {'Header'; return}
+     'ControlType.HeaderItem' {'HeaderItem'; return}
+     'ControlType.List' {'List'; return}
+     'ControlType.ListItem' {'ListItem'; return}
+     'ControlType.Tree' {'Tree'; return}
+     'ControlType.TreeItem' {'TreeItem'; return}
+     'ControlType.Menu' {'Menu'; return}
+     'ControlType.MenuItem' {'MenuItem'; return}
+     'ControlType.ToolBar' {'ToolBar'; return}
+     'ControlType.ScrollBar' {'ScrollBar'; return}
+     'ControlType.Separator' {'Separator'; return}
+     'ControlType.Image' {'Image'; return}
+     'ControlType.Hyperlink' {'Hyperlink'; return}
+     'ControlType.Document' {'Document'; return}
+     default {'Other'; return}
+   }
+ }
+ function Safe-Patterns($e) {
+   $safe=New-Object 'System.Collections.Generic.List[string]'
+   foreach ($p in $e.GetSupportedPatterns()) {
+     $label=$null
+     switch ([string]$p.ProgrammaticName) {
+       'InvokePatternIdentifiers.Pattern' {$label='Invoke'}
+       'TogglePatternIdentifiers.Pattern' {$label='Toggle'}
+       'SelectionPatternIdentifiers.Pattern' {$label='Selection'}
+       'SelectionItemPatternIdentifiers.Pattern' {$label='SelectionItem'}
+       'ValuePatternIdentifiers.Pattern' {$label='Value'}
+       'RangeValuePatternIdentifiers.Pattern' {$label='RangeValue'}
+       'TextPatternIdentifiers.Pattern' {$label='Text'}
+       'LegacyIAccessiblePatternIdentifiers.Pattern' {$label='LegacyIAccessible'}
+       'ExpandCollapsePatternIdentifiers.Pattern' {$label='ExpandCollapse'}
+       'GridPatternIdentifiers.Pattern' {$label='Grid'}
+       'GridItemPatternIdentifiers.Pattern' {$label='GridItem'}
+       'TablePatternIdentifiers.Pattern' {$label='Table'}
+       'TableItemPatternIdentifiers.Pattern' {$label='TableItem'}
+       'ScrollPatternIdentifiers.Pattern' {$label='Scroll'}
+       'ScrollItemPatternIdentifiers.Pattern' {$label='ScrollItem'}
+       'WindowPatternIdentifiers.Pattern' {$label='Window'}
+     }
+     if ($label -and -not $safe.Contains($label)) { $safe.Add($label) }
+   }
+   return $safe.ToArray()
+ }
+ function Raw-Meta($entry) {
+   $e=$entry.element; $name=[string]$e.Current.Name
+   $value=$null
+   try { $value=$e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch {}
+   $class=[string]$e.Current.ClassName; $aid=[string]$e.Current.AutomationId
+   $className=$null; $classToken=$null
+   if ($class -and $allowedClasses -contains $class) { $className=$class }
+   elseif ($class) { $classToken=Token $class }
+   $automationId=$null; $automationIdToken=$null
+   if ($aid -and $allowedAutomationIds -contains $aid) { $automationId=$aid }
+   elseif ($aid) { $automationIdToken=Token $aid }
+   $valueText=if ($null -eq $value) {''} else {[string]$value}
+   $knownTexts=@($name,$valueText)
+   $state=$null; if ($knownTexts -ccontains 'ON') {$state='ON'} elseif ($knownTexts -ccontains 'OFF') {$state='OFF'}
+   $nameKind='other'
+   if ($name.Length -eq 0) {$nameKind='empty'}
+   elseif ([string]::IsNullOrWhiteSpace($name)) {$nameKind='whitespace_only'}
+   elseif ($name -ceq 'ON') {$nameKind='exact_on'}
+   elseif ($name -ceq 'OFF') {$nameKind='exact_off'}
+   elseif ($name.Trim() -ceq 'ON') {$nameKind='space_padded_on'}
+   elseif ($name.Trim() -ceq 'OFF') {$nameKind='space_padded_off'}
+   $es=$false; foreach ($candidateText in $knownTexts) { if ($candidateText -match '^ES(?:[ -].*)?$') { $es=$true } }
+   $knownMarker=$null
+   if ($knownTexts -ccontains 'SimRalph-Test') {$knownMarker='reserved_master'}
+   elseif ($knownTexts -ccontains 'SimRalph-147') {$knownMarker='reserved_follower'}
+   elseif ($es) {$knownMarker='es_instrument'}
+   [ordered]@{
+     parent_index=$entry.parent_index; depth=[int]$entry.depth
+     control_type=(Safe-Control-Type $e); class_name=$className; class_token=$classToken
+     automation_id=$automationId; automation_id_token=$automationIdToken
+     name_token=(Token $name); value_token=if ($null -eq $value) {$null} else {Token ([string]$value)}
+     known_marker=$knownMarker; safe_name_kind=$nameKind
+     state=$state; patterns=@(Safe-Patterns $e)
+   }
+ }
+ function Tab-Meta($e) {
+   $name=[string]$e.Current.Name; $class=[string]$e.Current.ClassName; $aid=[string]$e.Current.AutomationId
+   $className=$null; $classToken=$null
+   if ($class -and $allowedClasses -contains $class) {$className=$class} elseif ($class) {$classToken=Token $class}
+   $automationId=$null; $automationIdToken=$null
+   if ($aid -and $allowedAutomationIds -contains $aid) {$automationId=$aid} elseif ($aid) {$automationIdToken=Token $aid}
+   $selected=$null; $selectionAvailable=$false
+   try {$selected=[bool]$e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected; $selectionAvailable=$true} catch {}
+   [ordered]@{name_token=(Token $name);control_type=(Safe-Control-Type $e);class_name=$className;class_token=$classToken;
+     automation_id=$automationId;automation_id_token=$automationIdToken;selection_pattern_available=$selectionAvailable;
+     selected=$selected;patterns=@(Safe-Patterns $e)}
+ }
  $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
  $failureStage='tab_discovery'
  $tabItemCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @(
@@ -99,6 +229,7 @@ try {
    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'InstrumentSelector')
  $tabItems=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabItemCondition)
  if ($tabItems.Count -gt 128) { throw 'tab_bound' }
+ $tabInventory=@(); foreach ($tabItem in $tabItems) { Assert-Owned $tabItem; $tabInventory += Tab-Meta $tabItem }
  $copierTabs=@()
  foreach ($candidate in $tabItems) {
    Assert-Owned $candidate
@@ -140,7 +271,7 @@ try {
  if ($accountMatches.Count -ne 1) { throw 'selector_ambiguity' }
  $failureStage='account_selector'
  $account=$accountMatches[0]; Assert-Owned $account
- try { $sel=@($account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()); $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $selectedMasterName=[string]$sel[0].Current.Name; $master=Token $selectedMasterName; $masterExact=($selectedMasterName -ceq 'SimRalph-test') } } catch { throw 'selector_account' }
+ try { $sel=@($account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()); $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $selectedMasterName=[string]$sel[0].Current.Name; $master=Token $selectedMasterName; $masterExact=($selectedMasterName -ceq 'SimRalph-Test') } } catch { throw 'selector_account' }
  $instrumentMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $instrumentCondition)
  if ($instrumentMatches.Count -ne 1) { throw 'selector_ambiguity' }
  $failureStage='instrument_selector'
@@ -162,14 +293,23 @@ try {
    if (-not $c.Current.IsOffscreen -and $b[2] -gt 0 -and $b[3] -gt 0) { if ($b[0] -lt -10000 -or $b[0] -gt 10000 -or $b[1] -lt -10000 -or $b[1] -gt 10000 -or $b[2] -gt 10000 -or $b[3] -gt 10000) { throw 'bounds' }; $bounds=[ordered]@{x=$b[0];y=$b[1];width=$b[2];height=$b[3]} }
    $rows += [ordered]@{name_token=(Token $label); state=$state; class_name=$class; automation_id=$aid; value_token=if ($null -eq $value) {$null} else {Token $value}; bounds=$bounds}
  }
+ $failureStage='raw_view_capture'
+ $rawWalker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+ $rawEntries=Walk-Raw-Bounded $scroll 256
+ $rawView=@(); foreach ($entry in $rawEntries) { $rawView += Raw-Meta $entry }
  $failureStage='identity_revalidation'
  Assert-Target
  if ($root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window' }
  $failureStage='serialization'
  $instrumentText=[string]$instrument
  $instrumentEs=$instrumentText -match '^ES(?:[ -].*)?$'
- $routeDiagnostic=[ordered]@{version=1;status='bounded_diagnostic_only';authoritative_route=$false;complete=$false;reserved_master_selected=[bool]$masterExact;es_instrument_selected=[bool]$instrumentEs;reserved_follower_label_count=[int]$followerLabelCount;on_state_count=[int]$onStateCount;off_state_count=[int]$offStateCount}
- $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);reserved_route_diagnostic=$routeDiagnostic;captured_at=[DateTime]::UtcNow.ToString('o')}
+ $rawMasterCount=@($rawView | Where-Object {$_.known_marker -ceq 'reserved_master'}).Count
+ $rawFollowerCount=@($rawView | Where-Object {$_.known_marker -ceq 'reserved_follower'}).Count
+ $rawEsCount=@($rawView | Where-Object {$_.known_marker -ceq 'es_instrument'}).Count
+ $rawOnCount=@($rawView | Where-Object {$_.state -ceq 'ON'}).Count
+ $rawOffCount=@($rawView | Where-Object {$_.state -ceq 'OFF'}).Count
+ $routeDiagnostic=[ordered]@{version=1;status='bounded_diagnostic_only';authoritative_route=$false;complete=$false;reserved_master_selected=[bool]$masterExact;es_instrument_selected=[bool]$instrumentEs;reserved_follower_label_count=[int]$followerLabelCount;on_state_count=[int]$onStateCount;off_state_count=[int]$offStateCount;raw_reserved_master_label_count=[int]$rawMasterCount;raw_reserved_follower_label_count=[int]$rawFollowerCount;raw_es_instrument_label_count=[int]$rawEsCount;raw_on_state_count=[int]$rawOnCount;raw_off_state_count=[int]$rawOffCount}
+ $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);raw_view=@($rawView);tab_inventory=@($tabInventory);reserved_route_diagnostic=$routeDiagnostic;captured_at=[DateTime]::UtcNow.ToString('o')}
  $json=$out|ConvertTo-Json -Depth 8 -Compress; if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 131072) { throw 'output' }; [Console]::Out.Write($json)
  $hmac.Dispose()
 } catch { [Console]::Error.Write('scoped_copier_failure:' + $failureStage); exit 1 }

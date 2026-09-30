@@ -22,7 +22,22 @@ def payload(**changes):
             "authoritative_route": False, "complete": False,
             "reserved_master_selected": True, "es_instrument_selected": True,
             "reserved_follower_label_count": 1, "on_state_count": 1, "off_state_count": 0,
+            "raw_reserved_master_label_count": 1, "raw_reserved_follower_label_count": 1,
+            "raw_es_instrument_label_count": 1, "raw_on_state_count": 1, "raw_off_state_count": 1,
         },
+        "raw_view": [{
+            "parent_index": None, "depth": 0, "control_type": "Pane",
+            "class_name": "ScrollViewer", "class_token": None,
+            "automation_id": None, "automation_id_token": None,
+            "name_token": "d" * 64, "value_token": None,
+            "known_marker": None, "safe_name_kind": "empty", "state": None,
+            "patterns": ["Scroll", "ScrollItem"],
+        }],
+        "tab_inventory": [{
+            "name_token": "e" * 64, "control_type": "TabItem", "class_name": "TabItem",
+            "class_token": None, "automation_id": None, "automation_id_token": None,
+            "selection_pattern_available": True, "selected": True, "patterns": ["SelectionItem"],
+        }],
         "rows": [{"name_token": "c" * 64, "state": "ON", "class_name": "Text",
                    "automation_id": None, "value_token": None, "bounds": None}],
         "captured_at": "2026-09-08T22:00:00+00:00",
@@ -44,7 +59,68 @@ def test_valid_scoped_result_is_always_non_authoritative():
     assert scoped._validate_route_diagnostic(data["reserved_route_diagnostic"]) == scoped.ReservedRouteDiagnostic(
         reserved_master_selected=True, es_instrument_selected=True,
         reserved_follower_label_count=1, on_state_count=1, off_state_count=0,
+        raw_reserved_master_label_count=1, raw_reserved_follower_label_count=1,
+        raw_es_instrument_label_count=1, raw_on_state_count=1, raw_off_state_count=1,
     )
+    assert data["raw_view"][0]["control_type"] == "Pane"
+    assert data["tab_inventory"][0]["selected"] is True
+
+
+def test_raw_view_validation_keeps_tree_and_pattern_facts_redacted_and_bounded():
+    root = json.loads(payload())["raw_view"][0]
+    child = dict(root, parent_index=0, depth=1, control_type="Custom",
+                 class_name=None, class_token="e" * 64, automation_id=None,
+                 automation_id_token="f" * 64, name_token="a" * 64,
+                 value_token="b" * 64, known_marker="reserved_follower",
+                 safe_name_kind="space_padded_off", state="OFF", patterns=["Toggle", "Value"])
+    value = json.loads(payload(raw_view=[root, child]))
+    assert scoped.validate(json.dumps(value).encode(), *IDENTITY)["raw_view"][1]["parent_index"] == 0
+    for invalid in (
+        [dict(root, parent_index="secret")],
+        [dict(root, control_type="ControlType.Secret")],
+        [dict(root, name_token="raw private UI text")],
+        [dict(root, patterns=["Invoke(" + "private" + ")"])],
+        [dict(root, class_name=None, class_token=None, automation_id="private-id")],
+        [root, dict(child, parent_index=1)],
+    ):
+        with pytest.raises(scoped.ScopedInspectionError):
+            scoped.validate(payload(raw_view=invalid), *IDENTITY)
+    with pytest.raises(scoped.ScopedInspectionError, match="validation_raw_view"):
+        scoped.validate(payload(raw_view=[root] * 257), *IDENTITY)
+    chain = []
+    for index in range(256):
+        chain.append(dict(root, parent_index=None if index == 0 else index - 1,
+                          depth=index, patterns=[]))
+    assert len(scoped.validate(payload(raw_view=chain), *IDENTITY)["raw_view"]) == 256
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import inspect_copier_structure as inspector
+    assert scoped._failure_code(b"scoped_copier_failure:raw_view_capture") == "child_raw_view_capture"
+    assert inspector.PassiveInspectionError("child_raw_view_capture").code == "child_raw_view_capture"
+
+
+@pytest.mark.parametrize("kind", ["empty", "whitespace_only", "exact_on", "exact_off",
+                                   "space_padded_on", "space_padded_off", "other"])
+def test_raw_view_safe_name_kind_is_a_fixed_enum(kind):
+    node = json.loads(payload())["raw_view"][0]
+    value = json.loads(payload(raw_view=[dict(node, safe_name_kind=kind)]))
+    assert scoped.validate(json.dumps(value).encode(), *IDENTITY)["raw_view"][0]["safe_name_kind"] == kind
+    invalid = json.loads(payload(raw_view=[dict(node, safe_name_kind="secret text")]))
+    with pytest.raises(scoped.ScopedInspectionError, match="validation_raw_view"):
+        scoped.validate(json.dumps(invalid).encode(), *IDENTITY)
+
+
+def test_tab_inventory_is_bounded_tokenized_and_never_selects():
+    item = json.loads(payload())["tab_inventory"][0]
+    value = json.loads(payload(tab_inventory=[item, dict(item, selected=False, name_token="f" * 64)]))
+    assert len(scoped.validate(json.dumps(value).encode(), *IDENTITY)["tab_inventory"]) == 2
+    for bad in (
+        [dict(item, name_token="SimCT route filter bx")],
+        [dict(item, selected="yes")],
+        [dict(item, patterns=["Select()"], selected=False)],
+        [item] * 129,
+    ):
+        with pytest.raises(scoped.ScopedInspectionError):
+            scoped.validate(payload(tab_inventory=bad), *IDENTITY)
 
 
 @pytest.mark.parametrize("changes", [
@@ -125,10 +201,20 @@ def test_scoped_powershell_normalizes_empty_identifiers_and_walks_nested_control
     assert "allowedClasses" in source
     assert "reserved_route_diagnostic" in source
     assert "authoritative_route=$false" in source
-    assert "-ceq 'SimRalph-test'" in source
+    assert "-ceq 'SimRalph-Test'" in source
     assert "^ES(?:[ -].*)?$" in source
     assert "reserved_follower_label_count" in source
     assert "SimRalph-147" in source
+    assert "SimRalph-Test" in source
+    assert "SimRalph-test'" not in source
+    assert "$selectedMasterName -ceq 'SimRalph-Test'" in source
+    assert "-ieq" not in source
+    assert "RawViewWalker" in source and "Walk-Raw-Bounded $scroll 256" in source
+    assert "safe_name_kind=$nameKind" in source
+    assert "$name -ceq 'ON'" in source and "$name -ceq 'OFF'" in source
+    assert "$name.Trim() -ceq 'ON'" in source and "$name.Trim() -ceq 'OFF'" in source
+    assert "Tab-Meta $tabItem" in source
+    assert "selected=$selected" in source and "selection_pattern_available=$selectionAvailable" in source
     assert not any(token in source for token in ("Invoke()", "Toggle()", "SetValue(", "Scroll("))
 
 
@@ -235,4 +321,5 @@ def test_reserved_route_diagnostic_uses_recorder_and_stays_non_authoritative(mon
     assert result["authoritative_route"] is False
     assert result["authoritative_topology"] is False
     assert "SimRalph-test" not in json.dumps(result)
+    assert "SimRalph-Test" not in json.dumps(result)
     assert "SimRalph-147" not in json.dumps(result)

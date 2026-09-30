@@ -36,7 +36,7 @@ FAILURE_STAGES = frozenset({
     "window_process_mismatch", "window_control_type_pane", "window_control_type_custom",
     "window_control_type_other", "tab_discovery",
     "scope_discovery", "account_selector", "instrument_selector",
-    "row_capture", "serialization",
+    "row_capture", "raw_view_capture", "serialization",
 })
 
 
@@ -59,6 +59,11 @@ class ReservedRouteDiagnostic:
     reserved_follower_label_count: int
     on_state_count: int
     off_state_count: int
+    raw_reserved_master_label_count: int
+    raw_reserved_follower_label_count: int
+    raw_es_instrument_label_count: int
+    raw_on_state_count: int
+    raw_off_state_count: int
     authoritative_route: bool = False
     complete: bool = False
 
@@ -66,7 +71,9 @@ class ReservedRouteDiagnostic:
 def _validate_route_diagnostic(value: object) -> ReservedRouteDiagnostic:
     required = {"version", "status", "authoritative_route", "complete",
                 "reserved_master_selected", "es_instrument_selected",
-                "reserved_follower_label_count", "on_state_count", "off_state_count"}
+                "reserved_follower_label_count", "on_state_count", "off_state_count",
+                "raw_reserved_master_label_count", "raw_reserved_follower_label_count",
+                "raw_es_instrument_label_count", "raw_on_state_count", "raw_off_state_count"}
     if (type(value) is not dict or set(value) != required or value["version"] != 1
             or value["status"] != "bounded_diagnostic_only"
             or value["authoritative_route"] is not False or value["complete"] is not False
@@ -74,7 +81,10 @@ def _validate_route_diagnostic(value: object) -> ReservedRouteDiagnostic:
             or type(value["es_instrument_selected"]) is not bool):
         raise ScopedInspectionError("validation_route_diagnostic")
     counts = ("reserved_follower_label_count", "on_state_count", "off_state_count")
-    if any(type(value[key]) is not int or not 0 <= value[key] <= 96 for key in counts):
+    raw_counts = ("raw_reserved_master_label_count", "raw_reserved_follower_label_count",
+                  "raw_es_instrument_label_count", "raw_on_state_count", "raw_off_state_count")
+    if (any(type(value[key]) is not int or not 0 <= value[key] <= 96 for key in counts)
+            or any(type(value[key]) is not int or not 0 <= value[key] <= 256 for key in raw_counts)):
         raise ScopedInspectionError("validation_route_diagnostic")
     return ReservedRouteDiagnostic(
         reserved_master_selected=value["reserved_master_selected"],
@@ -82,6 +92,11 @@ def _validate_route_diagnostic(value: object) -> ReservedRouteDiagnostic:
         reserved_follower_label_count=value["reserved_follower_label_count"],
         on_state_count=value["on_state_count"],
         off_state_count=value["off_state_count"],
+        raw_reserved_master_label_count=value["raw_reserved_master_label_count"],
+        raw_reserved_follower_label_count=value["raw_reserved_follower_label_count"],
+        raw_es_instrument_label_count=value["raw_es_instrument_label_count"],
+        raw_on_state_count=value["raw_on_state_count"],
+        raw_off_state_count=value["raw_off_state_count"],
     )
 
 
@@ -165,7 +180,7 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
     required = {"version", "status", "authoritative_topology", "complete", "process_id",
                 "session_id", "process_start_ticks", "window_handle", "selected_tab_class",
                 "master_selection_count", "master_selection_token", "instrument_token", "rows",
-                "reserved_route_diagnostic", "captured_at"}
+                "reserved_route_diagnostic", "raw_view", "tab_inventory", "captured_at"}
     if (type(data) is not dict or set(data) != required or data["version"] != 1
             or data["status"] != "scoped_discovery" or data["authoritative_topology"] is not False
             or data["complete"] is not False or data["process_id"] != process_id
@@ -199,5 +214,102 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
         if row.get("value_token") is not None and (not isinstance(row["value_token"], str) or not TOKEN.fullmatch(row["value_token"])):
             raise ScopedInspectionError("validation_redaction")
         _bounds(row.get("bounds"))
+    _validate_raw_view(data["raw_view"])
+    _validate_tab_inventory(data["tab_inventory"])
     _validate_route_diagnostic(data["reserved_route_diagnostic"])
     return data
+
+
+RAW_CONTROL_TYPES = frozenset({
+    "Window", "Pane", "Custom", "Button", "CheckBox", "RadioButton", "Text", "Edit",
+    "ComboBox", "Tab", "TabItem", "Group", "DataGrid", "DataItem", "Row", "Table",
+    "Header", "HeaderItem", "List", "ListItem", "Tree", "TreeItem", "Menu", "MenuItem",
+    "ToolBar", "ScrollBar", "Separator", "Image", "Hyperlink", "Document", "Other",
+})
+RAW_PATTERNS = frozenset({
+    "Invoke", "Toggle", "Selection", "SelectionItem", "Value", "RangeValue", "Text",
+    "LegacyIAccessible", "ExpandCollapse", "Grid", "GridItem", "Table", "TableItem",
+    "Scroll", "ScrollItem", "Window",
+})
+RAW_MARKERS = {None, "reserved_master", "reserved_follower", "es_instrument"}
+SAFE_NAME_KINDS = frozenset({
+    "empty", "whitespace_only", "exact_on", "exact_off", "space_padded_on", "space_padded_off", "other",
+})
+
+
+def _validate_raw_view(value: object) -> None:
+    if type(value) is not list or not 1 <= len(value) <= 256:
+        raise ScopedInspectionError("validation_raw_view")
+    required = {"parent_index", "depth", "control_type", "class_name", "class_token",
+                "automation_id", "automation_id_token", "name_token", "value_token",
+                "known_marker", "safe_name_kind", "state", "patterns"}
+    depths: list[int] = []
+    for index, node in enumerate(value):
+        if type(node) is not dict or set(node) != required:
+            raise ScopedInspectionError("validation_raw_view")
+        parent, depth = node["parent_index"], node["depth"]
+        if (type(depth) is not int or not 0 <= depth < 256
+                or (index == 0 and (parent is not None or depth != 0))
+                or (index > 0 and (type(parent) is not int or not 0 <= parent < index
+                                   or depth != depths[parent] + 1))):
+            raise ScopedInspectionError("validation_raw_view")
+        depths.append(depth)
+        if not isinstance(node["control_type"], str) or node["control_type"] not in RAW_CONTROL_TYPES:
+            raise ScopedInspectionError("validation_raw_view")
+        if not isinstance(node["name_token"], str) or not TOKEN.fullmatch(node["name_token"]):
+            raise ScopedInspectionError("validation_redaction")
+        if node["value_token"] is not None and (not isinstance(node["value_token"], str)
+                                                 or not TOKEN.fullmatch(node["value_token"])):
+            raise ScopedInspectionError("validation_redaction")
+        for label_key, token_key, allowed in (
+            ("class_name", "class_token", ALLOWED_CLASSES),
+            ("automation_id", "automation_id_token", ALLOWED_AUTOMATION_IDS),
+        ):
+            label, token = node[label_key], node[token_key]
+            if label is not None and (not isinstance(label, str) or label not in allowed or token is not None):
+                raise ScopedInspectionError("validation_redaction")
+            if token is not None and (label is not None or not isinstance(token, str) or not TOKEN.fullmatch(token)):
+                raise ScopedInspectionError("validation_redaction")
+        if ((node["known_marker"] is not None
+             and (not isinstance(node["known_marker"], str) or node["known_marker"] not in RAW_MARKERS))
+                or (node["state"] is not None
+                    and (not isinstance(node["state"], str) or node["state"] not in ("ON", "OFF")))
+                or not isinstance(node["safe_name_kind"], str)
+                or node["safe_name_kind"] not in SAFE_NAME_KINDS):
+            raise ScopedInspectionError("validation_raw_view")
+        patterns = node["patterns"]
+        if (type(patterns) is not list or len(patterns) > len(RAW_PATTERNS)
+                or any(not isinstance(pattern, str) or pattern not in RAW_PATTERNS for pattern in patterns)
+                or len(set(patterns)) != len(patterns)):
+            raise ScopedInspectionError("validation_raw_view")
+
+
+def _validate_tab_inventory(value: object) -> None:
+    if type(value) is not list or len(value) > 128:
+        raise ScopedInspectionError("validation_tab_inventory")
+    required = {"name_token", "control_type", "class_name", "class_token", "automation_id",
+                "automation_id_token", "selection_pattern_available", "selected", "patterns"}
+    for item in value:
+        if type(item) is not dict or set(item) != required:
+            raise ScopedInspectionError("validation_tab_inventory")
+        if not isinstance(item["name_token"], str) or not TOKEN.fullmatch(item["name_token"]):
+            raise ScopedInspectionError("validation_redaction")
+        if not isinstance(item["control_type"], str) or item["control_type"] not in RAW_CONTROL_TYPES:
+            raise ScopedInspectionError("validation_tab_inventory")
+        for label_key, token_key, allowed in (
+            ("class_name", "class_token", ALLOWED_CLASSES),
+            ("automation_id", "automation_id_token", ALLOWED_AUTOMATION_IDS),
+        ):
+            label, token = item[label_key], item[token_key]
+            if label is not None and (not isinstance(label, str) or label not in allowed or token is not None):
+                raise ScopedInspectionError("validation_redaction")
+            if token is not None and (label is not None or not isinstance(token, str) or not TOKEN.fullmatch(token)):
+                raise ScopedInspectionError("validation_redaction")
+        available, selected = item["selection_pattern_available"], item["selected"]
+        if (type(available) is not bool or (available and type(selected) is not bool)
+                or (not available and selected is not None)):
+            raise ScopedInspectionError("validation_tab_inventory")
+        patterns = item["patterns"]
+        if (type(patterns) is not list or any(not isinstance(p, str) or p not in RAW_PATTERNS for p in patterns)
+                or len(set(patterns)) != len(patterns)):
+            raise ScopedInspectionError("validation_tab_inventory")

@@ -30,7 +30,7 @@ class PassiveInspectionError(ValueError):
             'child_identity', 'child_identity_revalidation', 'child_automation_init',
             'child_window_binding', 'child_tab_discovery', 'child_scope_discovery',
             'child_account_selector', 'child_instrument_selector', 'child_row_capture',
-            'child_serialization',
+            'child_raw_view_capture', 'child_serialization',
             'child_window_fromhandle_error', 'child_window_root_missing',
             'child_window_provider_read_error', 'child_window_process_mismatch',
             'child_window_control_type_pane', 'child_window_control_type_custom',

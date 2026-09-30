@@ -123,8 +123,8 @@ def test_persisted_prior_day_breach_preserves_configured_dll_risk_gate():
     assert "HISTORICAL POLICY VETO" not in detail
 
 
-def test_main_classification_seam_keeps_a_match_when_current_stop_and_historical_marker_exist():
-    """A current permissible stop prevents retired telemetry from fabricating I."""
+def test_main_classification_seam_requires_timed_stop_before_retired_marker_is_excused():
+    """A timestampless DLL marker cannot excuse a retired policy veto."""
     strategy = (278, "mr", "ES.v.0")
     log = {
         "daily_loss_limit_strategy_ids": {278},
@@ -143,7 +143,7 @@ def test_main_classification_seam_keeps_a_match_when_current_stop_and_historical
         permissible_stop_established=M._strategy_had_risk_gate(strategy, log),
     )
 
-    assert category == "A_MATCH"
+    assert category == "I_SUPPRESSION_DIVERGENCE"
     assert "[HISTORICAL POLICY VETO]" in detail
 
     # Marker-only quiet days remain forensic Category I concerns.
@@ -565,6 +565,30 @@ def test_logged_eval_release_bounds_stale_open_durable_hold(monkeypatch):
     assert filtered == [entries[1]]
 
 
+def test_later_bounded_journal_hold_survives_unrelated_durable_episode(monkeypatch):
+    log = _parse_gate_logs(monkeypatch, """\
+2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 14:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+2026-06-22 15:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
+2026-06-22 15:05:00 WARNING src.live.executor eval_profit_take_released_below_target strategy_id=5
+""")
+
+    class DB:
+        def execute(self, query, params):
+            return self
+
+        def fetchall(self):
+            return [(5, datetime(2026, 6, 21, 10), _dt("14:00"),
+                     "released_below_target", _dt("14:05"), None)]
+
+    M.hydrate_eval_lifecycle_evidence(DB(), date(2026, 6, 22), log)
+    assert log["lifecycle_stop_windows_by_strategy"][5] == [
+        (_dt("14:00"), _dt("14:05")), (_dt("15:00"), _dt("15:05"))
+    ]
+    entries = [_e("14:02"), _e("14:30"), _e("15:02"), _e("16:00")]
+    assert M.apply_risk_gate_to_bt_entries(entries, 5, log)[0] == [entries[1], entries[3]]
+
+
 def test_malformed_eval_row_preserves_unrelated_bounded_stop(monkeypatch):
     log = _parse_gate_logs(monkeypatch, """\
 2026-06-22 14:00:00 INFO src.live.executor eval_profit_take_flattened_awaiting_settlement strategy_id=5
@@ -737,6 +761,24 @@ def test_graduated_seat_stop_is_bounded_by_reconcile_or_authorized_reactivation(
         assert filtered == [_e("16:30")]
     filtered, _ = M.apply_risk_gate_to_bt_entries([_e("15:30"), _e("16:30")], 5, log)
     assert filtered == []
+
+
+def test_malformed_graduation_row_does_not_erase_another_seat_stop():
+    class DB:
+        def execute(self, query, params):
+            return self
+
+        def fetchall(self):
+            return [
+                (5, _dt("14:00"), "passed", None, None),
+                (6, _dt("14:00"), "reconciled_below_target", None, None),
+            ]
+
+    log = {}
+    M.hydrate_graduation_disable_evidence(DB(), date(2026, 6, 22), log)
+    assert log["graduation_disable_windows_by_strategy"] == {5: [(_dt("14:00"), None)]}
+    assert M.apply_risk_gate_to_bt_entries([_e("15:00")], 5, log)[0] == []
+    assert M.apply_risk_gate_to_bt_entries([_e("15:00")], 6, log)[0] == [_e("15:00")]
 
 
 @pytest.mark.parametrize("prior_day", [False, True])
@@ -1028,6 +1070,19 @@ def test_timestampless_dll_remains_category_i_without_denying_logged_evidence():
     assert category == "I_SUPPRESSION_DIVERGENCE"
     assert "daily_loss_limit was positively logged, but its timestamp is unavailable" in detail
     assert "no permissible DLL/lifecycle stop established" not in detail
+
+
+def test_log_based_timestampless_dll_is_evidence_gap_not_stop():
+    log = {
+        "daily_loss_limit_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy_reason": {5: {}},
+    }
+    category, detail = M.classify_strategy_log_based(
+        5, "mr", "ES.v.0", [], [], log
+    )
+    assert category == "I_SUPPRESSION_DIVERGENCE"
+    assert "timestamp is unavailable" in detail
+    assert not M._strategy_had_risk_gate((5, "mr", "ES.v.0"), log)
 
 
 def test_timestamped_stop_keeps_pre_stop_missing_submission_loud():

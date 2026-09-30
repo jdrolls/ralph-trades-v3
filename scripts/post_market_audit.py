@@ -1348,7 +1348,22 @@ def hydrate_eval_lifecycle_evidence(db, target_date, log_info):
                           "journal release bounds durable hold", file=sys.stderr)
                     closed = earliest_release
             safe_spans.append((opened, closed))
-        windows[sid] = safe_spans
+        # A separate later journal episode may have no corresponding durable
+        # row yet. Preserve it only when it is positively closed and does not
+        # overlap a durable episode; an open journal marker stays untrusted.
+        def overlaps(left, right):
+            left_start = day_start if left[0] is None else _ts_naive(left[0])
+            left_end = day_end if left[1] is None else _ts_naive(left[1])
+            right_start = day_start if right[0] is None else _ts_naive(right[0])
+            right_end = day_end if right[1] is None else _ts_naive(right[1])
+            return left_start < right_end and right_start < left_end
+
+        safe_spans.extend(
+            journal for journal in bounded
+            if not any(overlaps(journal, committed) for committed in safe_spans)
+        )
+        windows[sid] = sorted(dict.fromkeys(safe_spans),
+                              key=lambda span: day_start if span[0] is None else _ts_naive(span[0]))
         log_info.setdefault("lifecycle_stop_strategy_ids", set()).add(sid)
 
 
@@ -1387,6 +1402,7 @@ def hydrate_graduation_disable_evidence(db, target_date, log_info):
         ORDER BY disabled.live_strategy_id, eat.passed_at, eat.id
     """), {"start": start, "end_dt": end}).fetchall()
     spans = defaultdict(list)
+    invalid_sids = set()
     day_start, day_end = _ts_naive(start), _ts_naive(end)
     for sid_raw, passed_at, state, completed_at, reactivated_at in rows:
         sid = int(sid_raw)
@@ -1394,19 +1410,27 @@ def hydrate_graduation_disable_evidence(db, target_date, log_info):
         closes = []
         if state == "reconciled_below_target":
             if completed_at is None:
-                raise ValueError(f"reconciled graduation for strategy {sid} lacks completion time")
+                invalid_sids.add(sid)
+                print(f"graduation_evidence_incomplete: strategy {sid} lacks completion time",
+                      file=sys.stderr)
+                continue
             closes.append(_ts_naive(completed_at))
         if reactivated_at is not None:
             closes.append(_ts_naive(reactivated_at))
         closed = min(closes) if closes else None
         if closed is not None and closed < opened:
-            raise ValueError(f"graduation for strategy {sid} closes before pass")
+            invalid_sids.add(sid)
+            print(f"graduation_evidence_incomplete: strategy {sid} closes before pass",
+                  file=sys.stderr)
+            continue
         if closed is not None and closed <= day_start:
             continue
         spans[sid].append((
             None if opened < day_start else opened,
             closed if closed is not None and closed < day_end else None,
         ))
+    for sid in invalid_sids:
+        spans.pop(sid, None)
     log_info["graduation_disable_windows_by_strategy"] = dict(spans)
     log_info.setdefault("lifecycle_stop_strategy_ids", set()).update(spans)
 
@@ -2184,20 +2208,17 @@ def _strategy_id_of(strategy):
 
 
 def _strategy_had_risk_gate(strategy, log_info) -> bool:
-    """#761 — True iff this strategy had a logged risk-gate event (daily_loss_limit /
-    emergency_disable / #581 soft-block) that apply_risk_gate_to_bt_entries may have used
-    to suppress BT entries. Used to scope the timing-aware A_MATCH tightening to ONLY
-    gate-affected strategies, so every other strategy's classification stays byte-identical."""
+    """True only when a permitted stop has enough timing evidence to replay.
+
+    A marker without a parseable DLL cutoff or durable disable window cannot
+    explain a missing submission or excuse a retired policy-veto marker.
+    """
     if not log_info:
         return False
     sid = _strategy_id_of(strategy)
     if sid is None:
         return False
-    return (
-        sid in log_info.get("daily_loss_limit_strategy_ids", set())
-        or sid in log_info.get("operator_disabled_strategy_ids", set())
-        or sid in log_info.get("lifecycle_stop_strategy_ids", set())
-    )
+    return bool(_permissible_gate_windows(log_info, sid))
 
 
 def _strategy_type_of(strategy):
@@ -3167,7 +3188,8 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
         )
 
     # D: daily_loss_limit from log
-    if strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
+    dll_logged = strategy_id in log_info.get("daily_loss_limit_strategy_ids", set())
+    if dll_logged and _risk_gate_cutoff_for_reason(log_info, strategy_id, "daily_loss_limit") is not None:
         return _apply_historical_policy_veto_context(
             "D_RISK_GATE",
             (
@@ -3175,6 +3197,15 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
                 if live_count == 0
                 else f"daily_loss_limit hit mid-session after {live_count} trade(s)"
             ),
+            (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
+            live_count=live_count,
+            broker_rejection_count=len(rejections),
+        )
+    if dll_logged and live_count == 0:
+        return _apply_historical_policy_veto_context(
+            "I_SUPPRESSION_DIVERGENCE",
+            "daily_loss_limit was logged, but its timestamp is unavailable; "
+            "the marker cannot establish when missing submissions were permitted to stop",
             (log_info.get("deprecated_policy_blocks_by_strategy") or {}).get(strategy_id, {}),
             live_count=live_count,
             broker_rejection_count=len(rejections),
