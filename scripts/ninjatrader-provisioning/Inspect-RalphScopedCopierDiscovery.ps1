@@ -26,9 +26,20 @@ try {
  Add-Type -AssemblyName UIAutomationClient
  Add-Type -AssemblyName UIAutomationTypes
  $failureStage='window_binding'
- $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
- if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
-     $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window' }
+ try { $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle) }
+ catch { $failureStage='window_fromhandle_error'; throw }
+ if (-not $root) { $failureStage='window_root_missing'; throw 'window' }
+ try {
+   $rootProcessId=[int]$root.Current.ProcessId
+   $rootControlType=$root.Current.ControlType
+ } catch { $failureStage='window_provider_read_error'; throw }
+ if ($rootProcessId -ne $ExpectedProcessId) { $failureStage='window_process_mismatch'; throw 'window' }
+ if ($rootControlType -ne [System.Windows.Automation.ControlType]::Window) {
+   if ($rootControlType -eq [System.Windows.Automation.ControlType]::Pane) { $failureStage='window_control_type_pane' }
+   elseif ($rootControlType -eq [System.Windows.Automation.ControlType]::Custom) { $failureStage='window_control_type_custom' }
+   else { $failureStage='window_control_type_other' }
+   throw 'window'
+ }
  $hmac=New-Object System.Security.Cryptography.HMACSHA256
  $safeId='^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$'
  $allowedClasses=@('ApexCopierTab','ScrollViewer','Text','Grid','TabItem','Tab','DataGrid','DataGridRow','Button','ComboBox','ListView','ListBox','ContentPresenter','Border')

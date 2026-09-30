@@ -156,6 +156,13 @@ def test_child_is_started_without_a_terminal(monkeypatch):
     (b"scoped_copier_failure:account-name", "child_failure"),
     (b"scoped_copier_failure:account_selector\nsecret", "child_failure"),
     (b"exception: private account data", "child_failure"),
+    (b"scoped_copier_failure:window_fromhandle_error", "child_window_fromhandle_error"),
+    (b"scoped_copier_failure:window_root_missing", "child_window_root_missing"),
+    (b"scoped_copier_failure:window_provider_read_error", "child_window_provider_read_error"),
+    (b"scoped_copier_failure:window_process_mismatch", "child_window_process_mismatch"),
+    (b"scoped_copier_failure:window_control_type_pane", "child_window_control_type_pane"),
+    (b"scoped_copier_failure:window_control_type_custom", "child_window_control_type_custom"),
+    (b"scoped_copier_failure:window_control_type_other", "child_window_control_type_other"),
 ])
 def test_child_failure_diagnostic_parser_is_fixed_allowlist(raw, expected):
     assert scoped._failure_code(raw) == expected
@@ -172,6 +179,23 @@ def test_read_child_maps_only_allowlisted_stage_from_stderr(monkeypatch):
     with pytest.raises(scoped.ScopedInspectionError) as exc:
         scoped.read_child(*IDENTITY)
     assert exc.value.code == "child_account_selector"
+
+
+def test_window_binding_failure_stages_are_fixed_and_passive_allowlisted():
+    source = (Path(__file__).resolve().parents[1]
+              / "ninjatrader-provisioning/Inspect-RalphScopedCopierDiscovery.ps1").read_text()
+    import inspect_copier_structure as inspector
+    for stage in (
+        "window_fromhandle_error", "window_root_missing", "window_provider_read_error",
+        "window_process_mismatch", "window_control_type_pane",
+        "window_control_type_custom", "window_control_type_other",
+    ):
+        code = f"child_{stage}"
+        assert stage in source
+        assert inspector.PassiveInspectionError(code).code == code
+    assert "ControlType]::Window" in source
+    assert "ControlType]::Pane" in source
+    assert "ControlType]::Custom" in source
 
 
 def test_rejects_unknown_row_keys():
