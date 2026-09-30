@@ -122,14 +122,43 @@ def test_db_path_wins_ct_rest_never_called():
         stack.enter_context(
             patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker"))
         )
+        # The orchestration fixture stands in for a successful exact native
+        # order/account/root/quantity/time preflight; SQL-level identity and
+        # ambiguity cases are covered by the PostgreSQL attribution suite.
+        preflight = stack.enter_context(patch.object(
+            StrategyExecutor, "_preflight_ct_entry_booking",
+            return_value={"ok": True, "already_recorded": False, "already_owned": False},
+        ))
+        update_order = stack.enter_context(patch.object(StrategyExecutor, "_update_order_fill"))
+        record_fill = stack.enter_context(patch.object(StrategyExecutor, "_record_fill"))
+        create_position = stack.enter_context(patch.object(StrategyExecutor, "_create_position"))
         stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
-        _apply_noop_post_fill(stack)
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_try_save_bracket_order_ids", new_callable=AsyncMock)
+        )
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_measure_bracket_atomicity", new_callable=AsyncMock)
+        )
+        stack.enter_context(patch.object(
+            StrategyExecutor, "_lookup_broker_fill_time",
+            return_value="2026-06-16T14:00:00",
+        ))
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
 
     ct_mock.assert_not_called()
     assert p not in ex._pending_orders
+    preflight.assert_called_once_with(strategy, p, 21050.25, "2026-06-16T14:00:00")
+    update_order.assert_called_once_with(
+        9001, fill_price=21050.25, quantity=1, fill_timestamp="2026-06-16T14:00:00",
+    )
+    record_fill.assert_called_once_with(
+        9001, 21050.25, 1, "2026-06-16T14:00:00",
+    )
+    create_position.assert_called_once_with(
+        strategy, p, 21050.25, "2026-06-16T14:00:00",
+    )
 
 
 def test_db_path_logs_detect_method_db(caplog):

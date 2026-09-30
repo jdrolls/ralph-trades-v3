@@ -93,6 +93,7 @@ def _make_executor(bar_row: dict) -> StrategyExecutor:
     ex._suppressed_today = []
     ex._flatten_pending = set()
     ex._sl_overlap_flatten_pending = set()
+    ex._sl_overlap_strict_close_preflight = AsyncMock(return_value=(True, "exact test fixture"))
     ex._sl_overlap_tasks = set()
     ex._async_sl_reject_watchers = set()
     ex._sl_reject_tasks = set()
@@ -237,15 +238,21 @@ async def test_no_overlap_keeps_designed_bracket_and_arms_watcher(caplog):
 async def test_overlap_flatten_after_fill_stamps_sl_reason_then_flattens():
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
+    strat.current_position = -1  # exact entry booker has committed the submitted short
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
+    ex._flatten_booking_price = MagicMock(return_value=(64.25, 64.25))
+    ex._close_position = MagicMock(return_value=True)
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
 
     manager = MagicMock()
     manager.attach_mock(ex._stamp_position_close_reason, "stamp")
     manager.attach_mock(ex._flatten_with_verify, "flatten")
 
     await StrategyExecutor._sl_overlap_flatten_after_fill(
-        ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
     )
 
     stamp_call = [c for c in manager.mock_calls if c[0] == "stamp"]
@@ -255,7 +262,13 @@ async def test_overlap_flatten_after_fill_stamps_sl_reason_then_flattens():
     assert manager.mock_calls.index(stamp_call[0]) < manager.mock_calls.index(flatten_call[0]), (
         "close_reason must be stamped (first-writer-wins) BEFORE the flatten"
     )
-    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
+    ex._close_position.assert_called_once_with(
+        strat, 64.25, executor_mod._EXIT_KIND_FLATTEN,
+        verified_exit_fill_price=64.25,
+    )
+    ex._flatten_with_verify.assert_awaited_once_with(
+        strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
+    )
     ex._schedule_follower_reconcile_after_master_flatten.assert_called_once_with(
         strat, "SI.v.0", "sl_overlap"
     )
@@ -282,8 +295,8 @@ async def test_overlap_flatten_timeout_no_fill_exits_without_flattening(caplog, 
 
 
 @pytest.mark.asyncio
-async def test_overlap_flatten_timeout_with_broker_position_failsafe_flattens(caplog, monkeypatch):
-    """A missed webhook must not leave an UNBRACKETED position standing."""
+async def test_overlap_flatten_timeout_with_unbooked_broker_position_pages_only(caplog, monkeypatch):
+    """A broker snapshot without exact ledger quantity must not be guessed closed."""
     monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.3)
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
@@ -297,15 +310,16 @@ async def test_overlap_flatten_timeout_with_broker_position_failsafe_flattens(ca
             ex, strat, "SI.v.0", "Sell", datetime.utcnow()
         )
 
-    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
-    # Stamped before AND after the flatten (re-stamp catches a late-created
-    # live_positions row; first-writer-wins makes the second a no-op).
-    ex._stamp_position_close_reason.assert_called_with(strat, _CLOSE_REASON_SL_OVERLAP)
-    assert ex._stamp_position_close_reason.call_count == 2
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
     assert "sl_overlap_flatten_timeout_position_found" in caplog.text
-    ex.ct_trader.get_positions.assert_awaited_once_with(
+    assert "sl_overlap_flatten_waiting_for_exact_entry_booking" in caplog.text
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+    ex.ct_trader.get_positions.assert_awaited_with(
         "SimRalph-24", raise_on_degraded=True
     )
+    assert ex.ct_trader.get_positions.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -317,6 +331,11 @@ async def test_overlap_flatten_catches_booking_during_final_sleep(caplog, monkey
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(
+        side_effect=lambda _pending: {"matched": strat.current_position == -1}
+    )
 
     def _lookup_then_book(account, base, act, since):
         # First lookups miss; the LAST one books the position (simulates the
@@ -329,10 +348,12 @@ async def test_overlap_flatten_catches_booking_during_final_sleep(caplog, monkey
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
-            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
         )
 
-    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
+    ex._flatten_with_verify.assert_awaited_once_with(
+        strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
+    )
     ex._stamp_position_close_reason.assert_called_with(strat, _CLOSE_REASON_SL_OVERLAP)
     assert "sl_overlap_flatten_triggered" in caplog.text
     assert "booked=True" in caplog.text
@@ -340,9 +361,7 @@ async def test_overlap_flatten_catches_booking_during_final_sleep(caplog, monkey
 
 @pytest.mark.asyncio
 async def test_overlap_flatten_task_crash_escalates_to_naked(caplog, monkeypatch):
-    """#1854 review round-2 HIGH-2: a crash in the wait loop itself must page
-    the naked path — it cannot just log (the seat is unbracketed and #1337 is
-    suppressed for this send)."""
+    """An entry lookup error before booking may page but cannot auto-close."""
     monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 1.0)
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
@@ -357,8 +376,9 @@ async def test_overlap_flatten_task_crash_escalates_to_naked(caplog, monkeypatch
         )
 
     ex._flatten_with_verify.assert_not_awaited()
-    ex._handle_naked_bracket.assert_called_once()
-    assert ex._handle_naked_bracket.call_args.kwargs.get("confirmed_naked") is True
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
     assert "sl_overlap_flatten_watcher_error" in caplog.text
     assert strat.id not in ex._sl_overlap_flatten_pending
 
@@ -372,6 +392,11 @@ async def test_overlap_flatten_catches_booking_during_ct_rest_call(caplog, monke
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
     ex._sl_overlap_flatten_pending.add(strat.id)
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(
+        side_effect=lambda _pending: {"matched": strat.current_position == -1}
+    )
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
 
     async def _rest_then_book(account, raise_on_degraded):
@@ -383,10 +408,12 @@ async def test_overlap_flatten_catches_booking_during_ct_rest_call(caplog, monke
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
-            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
         )
 
-    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
+    ex._flatten_with_verify.assert_awaited_once_with(
+        strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
+    )
     assert "sl_overlap_flatten_booked_during_rest_check" in caplog.text
     assert "sl_overlap_flatten_triggered" in caplog.text
 
@@ -427,13 +454,17 @@ async def test_overlap_flatten_failure_escalates_to_naked_remediation(caplog):
     """Flatten failed and the position has NO stop by design — page + re-flatten."""
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
+    strat.current_position = -1
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
     ex._flatten_with_verify = AsyncMock(return_value=False)
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
-            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
         )
 
     ex._handle_naked_bracket.assert_called_once()
@@ -447,22 +478,198 @@ async def test_overlap_flatten_exception_escalates_to_naked_remediation(caplog):
     unbracketed and #1337 was suppressed for this send."""
     ex = _make_executor(_OVERLAP_BAR)
     strat = _make_strategy()
+    strat.current_position = -1
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
     ex._flatten_with_verify = AsyncMock(side_effect=RuntimeError("ct webhook down"))
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
-            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
         )
 
-    ex._handle_naked_bracket.assert_called_once()
-    assert ex._handle_naked_bracket.call_args.kwargs.get("confirmed_naked") is True
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert pending in ex._pending_orders
     assert "sl_overlap_flatten_exception" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_overlap_flatten_timeout_ct_rest_error_pages_naked(caplog, monkeypatch):
+async def test_overlap_preclose_error_resumes_same_exact_owner_watcher(monkeypatch):
+    """A transient error before any close attempt retains the exact retry owner."""
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    strat.current_position = -1
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    ex._stamp_position_close_reason.side_effect = RuntimeError("temporary ledger read error")
+    created = []
+
+    class _FakeTask:
+        def add_done_callback(self, _callback):
+            return None
+
+    def hold_task(coro):
+        created.append(coro)
+        coro.close()
+        return _FakeTask()
+
+    monkeypatch.setattr(executor_mod.asyncio, "create_task", hold_task)
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    assert len(created) == 1
+    assert pending["_sl_overlap_watcher_retry_count"] == 1
+    assert pending in ex._pending_orders
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["snapshot_timeout", "source_read_error"])
+async def test_overlap_preflight_transient_read_retries_same_owner_then_closes_once(monkeypatch, failure):
+    """A transient preflight read failure resumes only the exact owned entry."""
+    ex = _make_real_overlap_flatten_executor()
+    ex._sl_overlap_flatten_after_fill = StrategyExecutor._sl_overlap_flatten_after_fill.__get__(
+        ex, type(ex),
+    )
+    ex._sl_overlap_strict_close_preflight = StrategyExecutor._sl_overlap_strict_close_preflight.__get__(
+        ex, type(ex),
+    )
+    ex._flatten_with_verify = AsyncMock(return_value=True)
+    strat = _make_strategy()
+    strat.current_position = -1
+    entry_time = datetime(2026, 9, 30, 14, 50, 29)
+    strat.orphan_quarantined_at = entry_time
+    strat.orphan_recovery_suppressed = False
+    proof = {
+        "matched": True, "native_instrument": "SI DEC26",
+        "effective_account": strat.broker_account_name,
+        "position_quantity": -1, "native_quantity": 1,
+        "position_price": 65.22, "native_price": 65.22,
+        "opened_at": entry_time, "native_time": entry_time,
+    }
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0", "placed_at": entry_time,
+    }
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._flatten_cross_close_risk = MagicMock(return_value=False)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    if failure == "source_read_error":
+        ex._pending_entry_open_position_match = MagicMock(side_effect=[
+            proof, {"status": "read_error"}, {"status": "read_error"}, proof, proof, proof,
+        ])
+    else:
+        ex._pending_entry_open_position_match = MagicMock(return_value=proof)
+    ex._book_verified_flatten = MagicMock(return_value=True)
+    positions = [SimpleNamespace(
+        account_name=strat.broker_account_name, instrument="SI DEC26",
+        net_pos=-1, avg_price=65.22,
+    )]
+    ex.ct_trader.get_positions = (
+        AsyncMock(return_value=positions)
+        if failure == "source_read_error"
+        else AsyncMock(side_effect=[TimeoutError("transient"), positions])
+    )
+    ex.ct_trader.get_orders = AsyncMock(return_value=[])
+    scheduled = []
+
+    class _Task:
+        def add_done_callback(self, _callback):
+            return None
+
+    def capture_task(coro):
+        scheduled.append(coro)
+        return _Task()
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(executor_mod.asyncio, "create_task", capture_task)
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", no_sleep)
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", entry_time, pending_order=pending,
+    )
+
+    assert len(scheduled) == 1
+    assert pending in ex._pending_orders
+    assert strat.orphan_recovery_suppressed is False
+    ex.ct_trader.flatten_position_with_status.assert_not_awaited()
+    assert pending.get("_sl_overlap_watcher_retry_count") == 1
+
+    await scheduled.pop()  # Retry is tied to the same source receipt and ownership.
+    ex._flatten_with_verify.assert_awaited_once_with(
+        strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
+    )
+    ex._book_verified_flatten.assert_called_once_with(strat, "SI.v.0", 0.0)
+    assert ex.ct_trader.get_positions.await_count == (1 if failure == "source_read_error" else 2)
+
+
+@pytest.mark.asyncio
+async def test_overlap_preflight_permanent_extra_order_pages_without_retry_or_send(monkeypatch):
+    """A valid source with an account-level working order remains page-only."""
+    ex = _make_real_overlap_flatten_executor()
+    ex._flatten_with_verify = AsyncMock(return_value=True)
+    ex._sl_overlap_strict_close_preflight = StrategyExecutor._sl_overlap_strict_close_preflight.__get__(
+        ex, type(ex),
+    )
+    strat = _make_strategy()
+    strat.current_position = -1
+    entry_time = datetime(2026, 9, 30, 14, 50, 29)
+    proof = {
+        "matched": True, "native_instrument": "SI DEC26",
+        "effective_account": strat.broker_account_name,
+        "position_quantity": -1, "native_quantity": 1,
+        "position_price": 65.22, "native_price": 65.22,
+        "opened_at": entry_time, "native_time": entry_time,
+    }
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0", "placed_at": entry_time,
+    }
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._pending_entry_open_position_match = MagicMock(return_value=proof)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    ex._flatten_cross_close_risk = MagicMock(return_value=False)
+    ex.ct_trader.get_positions = AsyncMock(return_value=[SimpleNamespace(
+        account_name=strat.broker_account_name, instrument="SI DEC26",
+        net_pos=-1, avg_price=65.22,
+    )])
+    ex.ct_trader.get_orders = AsyncMock(return_value=[SimpleNamespace(
+        account_name=strat.broker_account_name, instrument="NQ DEC26", status="Working",
+    )])
+    scheduled = []
+
+    def capture_task(coro):
+        scheduled.append(coro)
+        coro.close()
+        return SimpleNamespace(add_done_callback=lambda _callback: None)
+
+    monkeypatch.setattr(executor_mod.asyncio, "create_task", capture_task)
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", entry_time, pending_order=pending,
+    )
+
+    assert pending in ex._pending_orders
+    assert scheduled == []
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+
+
+@pytest.mark.asyncio
+async def test_overlap_flatten_timeout_ct_rest_error_pages_without_close_attempt(caplog, monkeypatch):
     """#1854 review HARDEN-1: a FAILED CT REST query must never be read as
     'never filled' — that silently abandons a possibly-open unbracketed seat."""
     monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.3)
@@ -477,8 +684,9 @@ async def test_overlap_flatten_timeout_ct_rest_error_pages_naked(caplog, monkeyp
         )
 
     ex._flatten_with_verify.assert_not_awaited()
-    ex._handle_naked_bracket.assert_called_once()
-    assert ex._handle_naked_bracket.call_args.kwargs.get("confirmed_naked") is True
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
     assert "sl_overlap_flatten_timeout_positions_error" in caplog.text
 
 
@@ -491,16 +699,284 @@ async def test_overlap_flatten_booked_position_flattens_immediately(caplog, monk
     strat.current_position = -1  # booked by fast-poll; webhook lagged
     ex._sl_overlap_flatten_pending.add(strat.id)
     ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
         await StrategyExecutor._sl_overlap_flatten_after_fill(
-            ex, strat, "SI.v.0", "Sell", datetime.utcnow()
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
         )
 
-    ex._flatten_with_verify.assert_awaited_once_with(strat, "SI.v.0")
+    ex._flatten_with_verify.assert_awaited_once_with(
+        strat, "SI.v.0", allow_unconfirmed_entry_quarantine=True,
+    )
     ex._stamp_position_close_reason.assert_called_with(strat, _CLOSE_REASON_SL_OVERLAP)
     assert "sl_overlap_flatten_triggered" in caplog.text
     assert "booked=True" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_overlap_runtime_quantity_without_pending_source_never_flattens(monkeypatch):
+    """A nonzero runtime position without the source row cannot authorize closeposition."""
+    ex = _make_executor(_OVERLAP_BAR)
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.1)
+    strat = _make_strategy()
+    strat.current_position = -1
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(),
+    )
+
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
+    ex._handle_naked_bracket.assert_not_called()
+    assert strat.id not in ex._sl_overlap_flatten_pending
+
+
+@pytest.mark.asyncio
+async def test_verified_overlap_close_schedules_followers_even_if_ledger_close_fails():
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    strat.current_position = -1
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._flatten_with_verify = AsyncMock(return_value=True)
+    ex._book_verified_flatten = MagicMock(return_value=False)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    ex._book_verified_flatten.assert_called_once_with(strat, "SI.v.0", 0.0)
+    ex._schedule_follower_reconcile_after_master_flatten.assert_called_once_with(
+        strat, "SI.v.0", "sl_overlap",
+    )
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_overlap_caller_transfers_entry_quarantine_through_real_close_chokepoint(monkeypatch):
+    """The real SL-overlap caller transfers only its unsuppressed entry latch.
+
+    This runs the actual `_claim_ambiguous_close_intent` and
+    `_flatten_with_verify`; the native exit adapter is stubbed at its evidence
+    boundary so the test covers caller/claim/transport ordering without DB fill
+    fixture duplication.
+    """
+    ex = _make_real_overlap_flatten_executor()
+    strat = _make_strategy()
+    strat.current_position = -1  # exact submitted order has been durably booked
+    entry_quarantine = datetime(2026, 9, 30, 14, 50, 29)
+    strat.orphan_quarantined_at = entry_quarantine
+    strat.orphan_recovery_suppressed = False
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    claim_db = _ClaimDB(rowcount=1)
+    ex._quarantine_failed_flatten = MagicMock()
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    monkeypatch.setattr(executor_mod, "get_db_bounded", lambda **_kwargs: claim_db)
+    monkeypatch.setattr(executor_mod, "log_flatten_attempt", MagicMock())
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", AsyncMock())
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    assert len(claim_db.calls) == 1
+    claim_sql, claim_params = claim_db.calls[0]
+    assert "orphan_quarantined_at = :expected_quarantined_at" in claim_sql
+    assert claim_params["expected_quarantined_at"] == entry_quarantine
+    assert claim_params["expected_position"] == -1
+    assert strat._close_intent_claimed_at == entry_quarantine
+    assert strat.orphan_quarantined_at == entry_quarantine
+    assert strat.orphan_recovery_suppressed is True
+    ex.ct_trader.flatten_position_with_status.assert_awaited_once_with(
+        strat.broker_account_name, "SI.v.0",
+    )
+    ex._session_close_has_native_exit_evidence.assert_awaited_once()
+    ex._close_position.assert_called_once_with(
+        strat, 65.22, executor_mod._EXIT_KIND_FLATTEN,
+        verified_exit_fill_price=65.22,
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlap_caller_never_transfers_suppressed_prior_close_latch(monkeypatch):
+    ex = _make_real_overlap_flatten_executor()
+    strat = _make_strategy()
+    strat.current_position = -1
+    old_claim = datetime(2026, 9, 30, 14, 50, 20)
+    strat.orphan_quarantined_at = old_claim
+    strat.orphan_recovery_suppressed = True
+    strat._session_close_recovery_suppressed = True
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=0.0)
+    claim_db = _ClaimDB(rowcount=1)
+    ex._quarantine_failed_flatten = MagicMock()
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    monkeypatch.setattr(executor_mod, "get_db_bounded", lambda **_kwargs: claim_db)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    assert claim_db.calls == []
+    ex.ct_trader.flatten_position_with_status.assert_not_awaited()
+    assert strat.orphan_quarantined_at == old_claim
+    assert strat.orphan_recovery_suppressed is True
+    assert strat._session_close_recovery_suppressed is True
+    ex._quarantine_failed_flatten.assert_not_called()
+    ex._handle_naked_bracket.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+    assert ex._notify_naked_bracket.await_args.args[2] == (
+        "SL-overlap position has a prior suppressed close claim; no closeposition was resent"
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlap_unbooked_fill_pages_without_sending_or_transferring_latch(caplog, monkeypatch):
+    """An observed fill plus broker exposure cannot substitute for exact booking."""
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.3)
+    ex = _make_real_overlap_flatten_executor()
+    strat = _make_strategy()
+    entry_quarantine = datetime(2026, 9, 30, 14, 50, 29)
+    strat.orphan_quarantined_at = entry_quarantine
+    strat.orphan_recovery_suppressed = False
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
+    ex.ct_trader.get_positions = AsyncMock(return_value=[
+        SimpleNamespace(instrument="SI DEC26", net_pos=-1),
+    ])
+    claim_db = _ClaimDB(rowcount=1)
+    monkeypatch.setattr(executor_mod, "get_db_bounded", lambda **_kwargs: claim_db)
+
+    with caplog.at_level(logging.CRITICAL, logger="src.live.executor"):
+        await StrategyExecutor._sl_overlap_flatten_after_fill(
+            ex, strat, "SI.v.0", "Sell", datetime.utcnow(),
+        )
+
+    assert "sl_overlap_flatten_waiting_for_exact_entry_booking" in caplog.text
+    assert claim_db.calls == []
+    ex.ct_trader.flatten_position_with_status.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
+    ex._notify_naked_bracket.assert_awaited_once()
+    assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
+    assert strat.current_position == 0
+    assert strat.orphan_quarantined_at == entry_quarantine
+    assert strat.orphan_recovery_suppressed is False
+
+
+@pytest.mark.asyncio
+async def test_overlap_watcher_keeps_exact_pending_order_armed_until_late_booking(monkeypatch):
+    """A delayed exact booking resumes the same watcher and closes once."""
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.1)
+    ex = _make_real_overlap_flatten_executor()
+    strat = _make_strategy()
+    strat.orphan_quarantined_at = datetime(2026, 9, 30, 14, 50, 29)
+    strat.orphan_recovery_suppressed = False
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0",
+    }
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._lookup_broker_fill_price_since_root = MagicMock(return_value=65.22)
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": False})
+    ex.ct_trader.get_positions = AsyncMock(side_effect=[
+        [SimpleNamespace(instrument="SI DEC26", net_pos=-1)],
+        [], [],
+    ])
+    claim_db = _ClaimDB(rowcount=1)
+    monkeypatch.setattr(executor_mod, "get_db_bounded", lambda **_kwargs: claim_db)
+    monkeypatch.setattr(executor_mod, "log_flatten_attempt", MagicMock())
+
+    async def _after_page_sleep(_seconds):
+        if ex._notify_naked_bracket.await_count:
+                # Simulate the normal exact-source booking path publishing the
+                # signed position and removing this pending row.
+                strat.current_position = -1
+                if pending in ex._pending_orders:
+                    ex._pending_orders.remove(pending)
+                ex._pending_entry_open_position_match.return_value = {"matched": True}
+
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", _after_page_sleep)
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    assert ex._notify_naked_bracket.await_count == 1
+    assert len(claim_db.calls) == 1
+    assert claim_db.calls[0][1]["expected_position"] == -1
+    ex.ct_trader.flatten_position_with_status.assert_awaited_once_with(
+        strat.broker_account_name, "SI.v.0",
+    )
+    assert strat.id not in ex._sl_overlap_flatten_pending
+
+
+@pytest.mark.asyncio
+async def test_overlap_flatten_refuses_shared_account_root_before_close():
+    """An exact entry still cannot authorize account-wide close across seats."""
+    ex = _make_real_overlap_flatten_executor()
+    strat = _make_strategy()
+    sibling = _make_strategy()
+    sibling.id = 1106
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0",
+    }
+    ex.strategies = [strat, sibling]
+    ex._pending_orders = [pending]
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    ex._notify_flatten_cross_close_blocked = AsyncMock(return_value=True)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    ex.ct_trader.flatten_position_with_status.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
+    ex._notify_flatten_cross_close_blocked.assert_awaited_once_with(
+        strat, "SI.v.0", "sl_overlap",
+    )
+    assert any(candidate is pending for candidate in ex._pending_orders)
+    assert strat.id not in ex._sl_overlap_flatten_pending
+
+
+@pytest.mark.asyncio
+async def test_overlap_shared_root_refusal_retains_exact_pending_owner():
+    """A shared-root refusal must keep the exact receipt visible for later review."""
+    ex = _make_executor(_OVERLAP_BAR)
+    strat = _make_strategy()
+    strat.current_position = -1
+    pending = {
+        "order_db_id": 777, "strategy": strat, "action": "Sell", "quantity": 1,
+        "instrument": "SI.v.0",
+    }
+    ex._pending_orders = []  # the fast booker may already have removed it
+    ex._sl_overlap_flatten_pending.add(strat.id)
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
+    ex._flatten_cross_close_risk = MagicMock(return_value=True)
+
+    await StrategyExecutor._sl_overlap_flatten_after_fill(
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
+    )
+
+    assert len(ex._pending_orders) == 1
+    assert ex._pending_orders[0] is pending
+    ex._flatten_with_verify.assert_not_awaited()
+    ex._stamp_position_close_reason.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -683,6 +1159,36 @@ def _fake_get_db(db):
     yield db
 
 
+class _ClaimDB:
+    def __init__(self, rowcount=1):
+        self.rowcount = rowcount
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, sql, params):
+        self.calls.append((str(sql), dict(params)))
+        return SimpleNamespace(rowcount=self.rowcount)
+
+
+def _make_real_overlap_flatten_executor():
+    ex = _make_executor(_OVERLAP_BAR)
+    ex._flatten_with_verify = StrategyExecutor._flatten_with_verify.__get__(ex, type(ex))
+    ex._flatten_booking_price = MagicMock(return_value=(65.22, 65.22))
+    ex._close_position = MagicMock(return_value=True)
+    ex._is_cme_exit_send_safe = MagicMock(return_value=True)
+    ex._session_close_has_native_exit_evidence = AsyncMock(return_value=65.22)
+    ex._clear_verified_close_intent_if_no_open_ledger = MagicMock(return_value=False)
+    ex.ct_trader.flatten_position_with_status = AsyncMock(return_value=(True, False))
+    ex.ct_trader.get_positions = AsyncMock(return_value=[])
+    ex.ct_trader.get_orders = AsyncMock(return_value=[])
+    return ex
+
+
 def test_lookup_rejected_stop_event_short_sl_side_params(monkeypatch):
     db = _FakeDB(row=None)
     monkeypatch.setattr(executor_mod, "get_db", lambda: _fake_get_db(db))
@@ -815,7 +1321,7 @@ async def test_sl_reject_pre_send_refusal_pages_and_reconciles_without_second_cl
     ex = _make_executor(_NO_OVERLAP_BAR)
     strat = _make_strategy()
 
-    async def refused_before_send(*_args):
+    async def refused_before_send(*_args, **_kwargs):
         strat._last_flatten_refused_before_send = True
         return False
 
@@ -843,14 +1349,17 @@ async def test_overlap_pre_send_refusal_pages_and_reconciles_without_second_clos
     strat.current_position = -1  # already booked: flatten path runs immediately
     ex._sl_overlap_flatten_pending.add(strat.id)
 
-    async def refused_before_send(*_args):
+    async def refused_before_send(*_args, **_kwargs):
         strat._last_flatten_refused_before_send = True
         return False
 
     ex._flatten_with_verify = AsyncMock(side_effect=refused_before_send)
+    pending = {"strategy": strat, "order_db_id": 777, "action": "Sell", "quantity": 1}
+    ex._pending_orders = [pending]
+    ex._pending_entry_open_position_match = MagicMock(return_value={"matched": True})
 
     await StrategyExecutor._sl_overlap_flatten_after_fill(
-        ex, strat, "SI.v.0", "Sell", datetime.utcnow(),
+        ex, strat, "SI.v.0", "Sell", datetime.utcnow(), pending_order=pending,
     )
 
     ex._report_failed_flatten.assert_awaited_once_with(
@@ -860,6 +1369,4 @@ async def test_overlap_pre_send_refusal_pages_and_reconciles_without_second_clos
     ex._notify_naked_bracket.assert_awaited_once()
     assert ex._notify_naked_bracket.await_args.kwargs["force_safety_page"] is True
     assert "no closeposition was sent" in ex._notify_naked_bracket.await_args.args[2]
-    ex._schedule_follower_reconcile_after_master_flatten.assert_called_once_with(
-        strat, "SI.v.0", "sl_overlap",
-    )
+    ex._schedule_follower_reconcile_after_master_flatten.assert_not_called()

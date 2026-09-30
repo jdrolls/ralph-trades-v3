@@ -138,6 +138,7 @@ class _PendingHarness:
         self._post_session_flatten_failures: dict[int, int] = {}
         self.discarded_ids: list = []
         self.quarantined_ids: list = []
+        self.deadline_pages: list = []
         # recovery hooks — return False so a genuinely-flat late recheck
         # falls through to the real discard (exercised by the positive test).
         self._entry_only_calls = 0
@@ -173,6 +174,9 @@ class _PendingHarness:
     async def _update_position_prices(self):
         return None
 
+    async def _notify_flatten_deadline_missed(self, strategy, instrument, reason, **_kwargs):
+        self.deadline_pages.append((strategy.id, instrument, reason))
+
 
 def _bind(method, harness):
     return method.__get__(harness, type(harness))
@@ -198,40 +202,39 @@ def _run_check(harness, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Site 1 — post-session pending-order gate (MEDIUM): degraded must FLATTEN
+# Site 1 — post-session pending-order gate: no close without exact entry booking
 # ---------------------------------------------------------------------------
 
 
-def test_post_session_degraded_read_flattens_fail_closed(monkeypatch):
-    """Session ended + degraded /positions read → cannot confirm flat →
-    FLATTEN (fail-closed), NOT silent discard. This is the #846 site-1 fix."""
+def test_post_session_degraded_read_keeps_unbooked_entry_pending(monkeypatch):
+    """Degraded broker data cannot authorize a close with no signed entry qty."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([_DEGRADED])
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], (
-        "a degraded post-session read must flatten (fail-closed), not discard"
-    )
+    assert ct.flatten_calls == [], "unbooked quantity cannot be flattened"
     assert ct.calls == [True], "post-session read must be strict (raise_on_degraded)"
     assert pending in harness._pending_orders
     assert harness.quarantined_ids == [777]
     assert pending["_unconfirmed_entry_quarantined"] is True
+    assert harness.deadline_pages
 
 
-def test_post_session_real_position_flattens(monkeypatch):
-    """Genuine path preserved: session ended + a real open position → flatten."""
+def test_post_session_real_position_waits_for_exact_entry_booking(monkeypatch):
+    """An account-wide position alone cannot authorize an unknown-size close."""
     strategy = _Strategy(session=_Session(active=False))
     ct = _ScriptedCT([[_pos()]])
     pending = _pending(strategy)
     harness = _PendingHarness(ct, pending)
     _run_check(harness, monkeypatch)
 
-    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert ct.flatten_calls == []
     assert pending in harness._pending_orders
     assert harness.quarantined_ids == [777]
     assert pending["_unconfirmed_entry_quarantined"] is True
+    assert harness.deadline_pages
 
 
 def test_post_session_genuine_flat_without_native_identity_stays_quarantined(monkeypatch):
