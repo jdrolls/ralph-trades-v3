@@ -36,9 +36,9 @@ master, and the reserved follower at ratio 1, cross OFF, copy OFF. Any unknown
 control, duplicate, unsupported row, source-set mismatch, or unstable snapshot
 fails closed.
 
-The AddOn startup menu search and snapshot walks have separate fixed time and
-node/queue bounds; traversal failures fail closed. The Python parser accepts
-an exact response schema and nonce, enforces all bounds, and rejects raw extra
+The AddOn startup menu search and snapshot walks have separate fixed monotonic
+time and node/queue bounds; traversal failures fail closed. The Python parser
+accepts an exact response schema and nonce, enforces all bounds, and rejects raw extra
 fields or any attempt to set topology authority or completeness. The recorder
 stores the sanitized response using the existing
 mandatory capture, scrub, lease, artifact, and HMAC custody path. The current
