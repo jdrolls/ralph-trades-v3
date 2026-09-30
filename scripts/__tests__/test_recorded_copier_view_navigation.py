@@ -238,6 +238,63 @@ def test_inventory_snapshot_timeout_records_fixed_operation_phase_without_retry(
     assert session._session['view_navigation_native_call_inflight'] is False
 
 
+def test_reconcile_only_records_one_sanitized_snapshot_and_never_selects_or_inspects():
+    session = Session()
+    bridge = Bridge(unclassified_ids={'3,4', '5,6'})
+    value = nav.reconcile_only(session, IDENTITY, bridge)
+    assert bridge.calls == [('snapshot', '')]
+    assert value['status'] == 'read_only_reconciliation'
+    assert value['prior_action_outcome'] == 'unknown_unresolved'
+    assert value['snapshot_validated'] is True
+    assert value['authoritative_topology'] is False and value['complete'] is False
+    assert value['root_runtime_id'] == ROOT
+    assert value['parent_runtime_id'] == PARENT
+    assert value['selected_runtime_id'] == '1,2'
+    assert value['tab_inventory_count'] == 3
+    assert [member['runtime_id'] for member in value['members']] == ['1,2', '3,4', '5,6']
+    assert session._session['view_navigation_reconcile_only'] is True
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_complete'] is False
+
+
+def test_reconcile_only_timeout_is_single_attempt_and_keeps_prior_state_unknown():
+    session = Session()
+    bridge = Bridge(timeout_snapshot_number=1)
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
+        nav.reconcile_only(session, IDENTITY, bridge)
+    assert bridge.calls == [('snapshot', '')]
+    assert session._session['view_navigation_failed_operation'] == 'snapshot'
+    assert session._session['view_navigation_failed_phase'] == 'reconcile_only_snapshot'
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_native_call_inflight'] is False
+
+
+def test_recorder_custody_denial_does_not_count_a_native_dispatch():
+    session = Session()
+    session.fail_safe = True
+    bridge = Bridge()
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError):
+        nav.navigate(session, IDENTITY, [], bridge)
+    assert bridge.calls == []
+    assert session._session.get('view_navigation_select_dispatch_count', 0) == 0
+    assert session._session.get('view_navigation_native_call_count', 0) == 0
+    assert session._session['view_navigation_native_call_inflight'] is False
+    assert session._session['view_navigation_failure_kind'] == 'custody_refusal'
+
+
+def test_reconcile_only_custody_denial_is_one_fail_closed_attempt():
+    session = Session()
+    session.fail_safe = True
+    bridge = Bridge()
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError):
+        nav.reconcile_only(session, IDENTITY, bridge)
+    assert bridge.calls == []
+    assert session._session.get('view_navigation_native_call_count', 0) == 0
+    assert session._session['view_navigation_failure_kind'] == 'custody_refusal'
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_native_call_inflight'] is False
+
+
 def test_all_tabitems_are_inventoried_and_realized_content_is_reclassified_after_selection():
     session = Session()
     bridge = Bridge(unclassified_ids={'3,4', '5,6'})

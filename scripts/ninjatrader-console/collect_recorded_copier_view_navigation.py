@@ -25,6 +25,7 @@ NATIVE_PHASES = frozenset({
     'initial_snapshot', 'inventory_snapshot', 'selection_dispatch',
     'inspect_selected', 'unknown_reconcile_snapshot',
     'restore_precondition_snapshot', 'restore_selection_dispatch',
+    'reconcile_only_snapshot',
 })
 MAX_TOTAL_SECONDS = 180
 RESTORE_RESERVE_SECONDS = 25
@@ -167,6 +168,78 @@ def _digest_tab(item):
     return hashlib.sha256((item['runtime_id'] + ':' + item['tab_token']).encode()).hexdigest()
 
 
+def reconcile_only(session, identity, bridge=None):
+    """Take one validated snapshot; never select or inspect any tab contents."""
+    native = bridge or _native
+    phase = 'reconcile_only_snapshot'
+    session._session['view_navigation_native_operation'] = 'snapshot'
+    session._session['view_navigation_native_phase'] = phase
+    session._session['view_navigation_native_call_inflight'] = True
+    session._session['view_navigation_native_outcome_unknown'] = True
+    session._session['view_navigation_native_call_count'] = int(
+        session._session.get('view_navigation_native_call_count', 0))
+    session._session['view_navigation_reconcile_only'] = True
+    dispatch_entered = False
+
+    def dispatch(*args, **kwargs):
+        nonlocal dispatch_entered
+        dispatch_entered = True
+        session._session['view_navigation_native_call_count'] += 1
+        return native(*args, **kwargs)
+
+    try:
+        value = session.action(dispatch, identity, 'snapshot', timeout=STEP_TIMEOUT)
+        snapshot = _fixed_snapshot(value, identity)
+    except NavigationError as exc:
+        session._session['view_navigation_failed_operation'] = 'snapshot'
+        session._session['view_navigation_failed_phase'] = phase
+        session._session['view_navigation_failure_kind'] = (
+            'timeout' if exc.code == 'native_step_timeout' else 'native_refusal')
+        if exc.code == 'native_step_timeout':
+            session._session['view_navigation_native_outcome_unknown'] = True
+        raise recorder.inspector.PassiveInspectionError(exc.code) from None
+    except Exception:
+        session._session['view_navigation_failed_operation'] = 'snapshot'
+        session._session['view_navigation_failed_phase'] = phase
+        session._session['view_navigation_failure_kind'] = (
+            'response_schema' if dispatch_entered else 'custody_refusal')
+        raise recorder.inspector.PassiveInspectionError('snapshot_schema') from None
+    finally:
+        session._session['view_navigation_native_call_inflight'] = False
+
+    selected = next(member for member in snapshot['members'] if member['selected'])
+    if not selected['copier']:
+        session._session['view_navigation_failed_operation'] = 'snapshot'
+        session._session['view_navigation_failed_phase'] = phase
+        session._session['view_navigation_failure_kind'] = 'native_refusal'
+        raise recorder.inspector.PassiveInspectionError('initial_snapshot_failed') from None
+    session._session['view_navigation_authoritative_topology'] = False
+    session._session['view_navigation_complete'] = False
+    # A later snapshot describes the current view; it cannot resolve the prior
+    # timed-out or throwing Select that led the operator to request this read.
+    session._session['view_navigation_native_outcome_unknown'] = True
+    return {
+        'status': 'read_only_reconciliation',
+        'prior_action_outcome': 'unknown_unresolved',
+        'authoritative_topology': False,
+        'complete': False,
+        'snapshot_validated': True,
+        'root_runtime_id': snapshot['root_runtime_id'],
+        'parent_runtime_id': snapshot['parent_runtime_id'],
+        'membership_digest': snapshot['membership_digest'],
+        'tab_inventory_count': len(snapshot['members']),
+        'selected_runtime_id': snapshot['selected_runtime_id'],
+        'selected_classification': selected['classification'],
+        'members': [{'runtime_id': member['runtime_id'],
+                     'classification': member['classification'],
+                     'selected': member['selected']}
+                    for member in snapshot['members']],
+        'proven_copier_tab_count': sum(member['copier'] for member in snapshot['members']),
+        'skipped_unclassified_tab_count': sum(
+            member['classification'] == 'unclassified' for member in snapshot['members']),
+    }
+
+
 def navigate(session, identity, observations=None, bridge=None):
     """Inspect proven copier views; never infer unseen content from TabItems."""
     native = bridge or _native
@@ -179,6 +252,7 @@ def navigate(session, identity, observations=None, bridge=None):
     expected_selected_runtime_id = ''
     def action(operation, *, parent='', target='', membership='', restoring=False, phase=''):
         nonlocal timeout_dispatched, select_dispatch_unknown, expected_selected_runtime_id
+        dispatch_entered = False
         if phase not in NATIVE_PHASES:
             raise NavigationError('native_phase_invalid')
         remaining = MAX_TOTAL_SECONDS - (time.monotonic() - started)
@@ -187,16 +261,24 @@ def navigate(session, identity, observations=None, bridge=None):
         session._session['view_navigation_native_operation'] = operation
         session._session['view_navigation_native_phase'] = phase
         session._session['view_navigation_native_call_inflight'] = True
-        session._session['view_navigation_native_call_count'] = int(
-            session._session.get('view_navigation_native_call_count', 0)) + 1
-        if operation == 'select':
-            session._session['view_navigation_select_dispatch_count'] = int(
-                session._session.get('view_navigation_select_dispatch_count', 0)) + 1
-            if restoring:
-                session._session['view_navigation_restore_dispatch_count'] = int(
-                    session._session.get('view_navigation_restore_dispatch_count', 0)) + 1
+
+        def dispatch(*args, **kwargs):
+            nonlocal dispatch_entered
+            # session.action performs its recorder/lease check before invoking
+            # this callback, so these counters mean the native adapter was entered.
+            dispatch_entered = True
+            session._session['view_navigation_native_call_count'] = int(
+                session._session.get('view_navigation_native_call_count', 0)) + 1
+            if operation == 'select':
+                session._session['view_navigation_select_dispatch_count'] = int(
+                    session._session.get('view_navigation_select_dispatch_count', 0)) + 1
+                if restoring:
+                    session._session['view_navigation_restore_dispatch_count'] = int(
+                        session._session.get('view_navigation_restore_dispatch_count', 0)) + 1
+            return native(*args, **kwargs)
+
         try:
-            value = session.action(native, identity, operation, parent=parent, target=target,
+            value = session.action(dispatch, identity, operation, parent=parent, target=target,
                                    membership=membership,
                                    root_runtime_id=pinned_root_runtime_id,
                                    selected_runtime_id=expected_selected_runtime_id,
@@ -224,8 +306,15 @@ def navigate(session, identity, observations=None, bridge=None):
                 session._session['view_navigation_failed_operation'] = operation
                 session._session['view_navigation_failed_phase'] = phase
                 session._session['view_navigation_failure_kind'] = 'native_refusal'
-            session._session['view_navigation_native_call_inflight'] = False
             raise
+        except Exception:
+            session._session['view_navigation_failed_operation'] = operation
+            session._session['view_navigation_failed_phase'] = phase
+            session._session['view_navigation_failure_kind'] = (
+                'native_refusal' if dispatch_entered else 'custody_refusal')
+            raise
+        finally:
+            session._session['view_navigation_native_call_inflight'] = False
         if type(value) is not dict or value.get('operation') != operation:
             session._session['view_navigation_failed_operation'] = operation
             session._session['view_navigation_failed_phase'] = phase
@@ -407,9 +496,12 @@ def navigate(session, identity, observations=None, bridge=None):
     return visited
 
 
-def _inspect_payload(identity, observations):
-    value = {'version': 1, 'status': 'recorded_view_navigation',
+def _inspect_payload(identity, observations, mode='navigate'):
+    value = {'version': 1,
+             'status': ('recorded_view_reconciliation' if mode == 'reconcile_only'
+                        else 'recorded_view_navigation'),
              'authoritative_topology': False, 'complete': False,
+             'operation_mode': mode,
              'process_id': identity[0], 'session_id': identity[1],
              'process_start_ticks': identity[2], 'window_handle': scoped._normalized_hwnd(identity[3]),
              'observations': observations, 'captured_at': datetime.now(timezone.utc).isoformat()}
@@ -419,13 +511,27 @@ def _inspect_payload(identity, observations):
     return raw
 
 
-def collect(identity, *, bridge=None):
+def collect(identity, *, bridge=None, mode='navigate'):
+    if mode not in ('navigate', 'reconcile_only'):
+        raise ValueError('invalid collector mode')
     observations = []
     def focus(session, target):
         try:
-            navigate(session, target, observations, bridge=bridge)
+            if mode == 'reconcile_only':
+                observations.append(reconcile_only(session, target, bridge=bridge))
+            else:
+                navigate(session, target, observations, bridge=bridge)
         except recorder.inspector.PassiveInspectionError as exc:
-            if not any('restore_outcome' in item for item in observations):
+            if mode == 'reconcile_only':
+                observations.append({'status': 'read_only_reconciliation_failed',
+                                     'prior_action_outcome': 'unknown_unresolved',
+                                     'authoritative_topology': False, 'complete': False,
+                                     'snapshot_validated': False})
+                session._session['view_navigation_reconcile_only'] = True
+                session._session['view_navigation_native_outcome_unknown'] = True
+                session._session['view_navigation_authoritative_topology'] = False
+                session._session['view_navigation_complete'] = False
+            elif not any('restore_outcome' in item for item in observations):
                 observations.append({'restore_outcome': 'not_attempted', 'visited_tab_digests': [],
                                      'tab_inventory_count': None,
                                      'proven_copier_tab_count': None,
@@ -440,10 +546,11 @@ def collect(identity, *, bridge=None):
                 session._session['view_navigation_complete'] = False
             raise
     result = recorder.collect(identity,
-        inspect_fn=lambda target: _inspect_payload(target, observations),
+        inspect_fn=lambda target: _inspect_payload(target, observations, mode),
         focus_fn=focus, result_kind='view_navigation', coverage='bounded_view_navigation',
         extra_source_files=EXTRA_SOURCE_FILES)
-    result['verdict'] = 'recorded_copier_view_navigation'
+    result['verdict'] = ('recorded_copier_view_reconciliation' if mode == 'reconcile_only'
+                         else 'recorded_copier_view_navigation')
     result['authoritative_topology'] = False
     result['complete'] = False
     return result
@@ -455,9 +562,12 @@ def main(argv=None):
     parser.add_argument('--session-id', required=True, type=int)
     parser.add_argument('--start-ticks', required=True)
     parser.add_argument('--window-handle', required=True, type=int)
+    parser.add_argument('--reconcile-only', action='store_true',
+                        help='Record one read-only native snapshot without selecting or inspecting tabs')
     args = parser.parse_args(argv)
     try:
-        result = collect((args.process_id, args.session_id, args.start_ticks, args.window_handle))
+        result = collect((args.process_id, args.session_id, args.start_ticks, args.window_handle),
+                         mode='reconcile_only' if args.reconcile_only else 'navigate')
         print(json.dumps(result, sort_keys=True))
         return 0
     except BaseException:
