@@ -1560,6 +1560,7 @@ class StrategyExecutor:
             context = contexts.get(route.halt_key, {})
             strategy_id = context.get("strategy_id") if isinstance(context, dict) else None
             snapshot = context.get("policy_snapshot", {}) if isinstance(context, dict) else {}
+            snapshot = {**snapshot, "halt_enabled": False}
             # Tracker callbacks can also occur during startup hydration/rearm,
             # when no live strategy observation supplied an identity. Keep that
             # unknown rather than attributing the route to a guessed strategy.
