@@ -1,11 +1,11 @@
 // Issue #1617 candidate: request-gated, read-only in-process inventory.
-// This AddOn is deliberately not deployed or compiled by this change.
+// This AddOn is not NinjaScript-compiled, loaded, or deployed by this change.
+// The isolated reference compile is for source review only.
 // It adds one fixed Tools-menu command; no observation occurs at startup.
 //
-// The current safe result is only a stable proof that the reserved master is
-// absent from every typed copier tab. If that master is present, this version
-// returns NOT_READY until the complete row binder has been independently
-// reviewed. It never claims copier topology or write authority.
+// A present-master snapshot is a bounded non-authoritative candidate only.
+// It remains blocked until source, runtime, and provenance bindings are reviewed.
+// The observer never claims copier topology or write authority.
 
 #region Using declarations
 using System;
@@ -19,6 +19,7 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using System.Windows.Interop;
 using System.Windows.Automation;
 using System.Windows.Threading;
@@ -63,7 +64,15 @@ namespace NinjaTrader.NinjaScript.AddOns
         protected override void OnWindowCreated(Window window)
         {
             if (window == null || window.GetType().FullName != "NinjaTrader.Gui.ControlCenter") return;
-            window.Dispatcher.BeginInvoke(new Action(delegate { InstallMenu(window); }), DispatcherPriority.ContextIdle);
+            try
+            {
+                window.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try { InstallMenu(window); }
+                    catch { /* Fixed fail-closed startup path; no exception text is logged. */ }
+                }), DispatcherPriority.ContextIdle);
+            }
+            catch { /* Dispatcher may be closing; no exception text is logged. */ }
         }
 
         protected override void OnWindowDestroyed(Window window)
@@ -90,7 +99,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private static MenuItem FindMenu(DependencyObject root, string exactHeader)
         {
-            foreach (DependencyObject node in Descendants(root, 4096))
+            foreach (DependencyObject node in Descendants(root, 4096, DateTime.UtcNow.AddMilliseconds(250)))
             {
                 MenuItem menu = node as MenuItem;
                 if (menu != null && String.Equals(menu.Header as string, exactHeader, StringComparison.Ordinal))
@@ -155,36 +164,35 @@ namespace NinjaTrader.NinjaScript.AddOns
                   snapshot.RowSourceSetExact && snapshot.FollowerFound && snapshot.FollowerRatioOne &&
                   snapshot.FollowerCrossOff && snapshot.FollowerCopyOff
                     ? "reserved_master_candidate" : "not_ready";
-            JObject response = new JObject {
-                ["version"] = 1,
-                ["nonce"] = nonce,
-                ["status"] = status,
-                ["inventory_stable"] = snapshot.Complete,
-                ["root_identity_matches"] = snapshot.RootMatches,
-                ["target_master_present"] = snapshot.ReservedMasterPresent,
-                ["window_count"] = snapshot.WindowCount,
-                ["apex_window_count"] = snapshot.ApexWindowCount,
-                ["tab_count"] = snapshot.TabCount,
-                ["tab_selector_count"] = snapshot.SelectorCount,
-                ["reserved_master_count"] = snapshot.ReservedMasterCount,
-                ["expected_source_count"] = snapshot.ExpectedSourceCount,
-                ["row_count"] = snapshot.RowCount,
-                ["row_source_set_exact"] = snapshot.RowSourceSetExact,
-                ["filter_empty"] = snapshot.TargetFilterEmpty,
-                ["instrument_exact"] = snapshot.TargetInstrumentExact,
-                ["target_tab_selected"] = snapshot.TargetTabSelected,
-                ["copy_on_count"] = snapshot.CopyOnCount,
-                ["copy_off_count"] = snapshot.CopyOffCount,
-                ["cross_on_count"] = snapshot.CrossOnCount,
-                ["cross_off_count"] = snapshot.CrossOffCount,
-                ["follower_found"] = snapshot.FollowerFound,
-                ["follower_ratio_one"] = snapshot.FollowerRatioOne,
-                ["follower_cross_off"] = snapshot.FollowerCrossOff,
-                ["follower_copy_on"] = snapshot.FollowerCopyOn,
-                ["follower_copy_off"] = snapshot.FollowerCopyOff,
-                ["authoritative_topology"] = false,
-                ["complete"] = false
-            };
+            JObject response = new JObject();
+            response.Add("version", 1);
+            response.Add("nonce", nonce);
+            response.Add("status", status);
+            response.Add("inventory_stable", snapshot.Complete);
+            response.Add("root_identity_matches", snapshot.RootMatches);
+            response.Add("target_master_present", snapshot.ReservedMasterPresent);
+            response.Add("window_count", snapshot.WindowCount);
+            response.Add("apex_window_count", snapshot.ApexWindowCount);
+            response.Add("tab_count", snapshot.TabCount);
+            response.Add("tab_selector_count", snapshot.SelectorCount);
+            response.Add("reserved_master_count", snapshot.ReservedMasterCount);
+            response.Add("expected_source_count", snapshot.ExpectedSourceCount);
+            response.Add("row_count", snapshot.RowCount);
+            response.Add("row_source_set_exact", snapshot.RowSourceSetExact);
+            response.Add("filter_empty", snapshot.TargetFilterEmpty);
+            response.Add("instrument_exact", snapshot.TargetInstrumentExact);
+            response.Add("target_tab_selected", snapshot.TargetTabSelected);
+            response.Add("copy_on_count", snapshot.CopyOnCount);
+            response.Add("copy_off_count", snapshot.CopyOffCount);
+            response.Add("cross_on_count", snapshot.CrossOnCount);
+            response.Add("cross_off_count", snapshot.CrossOffCount);
+            response.Add("follower_found", snapshot.FollowerFound);
+            response.Add("follower_ratio_one", snapshot.FollowerRatioOne);
+            response.Add("follower_cross_off", snapshot.FollowerCrossOff);
+            response.Add("follower_copy_on", snapshot.FollowerCopyOn);
+            response.Add("follower_copy_off", snapshot.FollowerCopyOff);
+            response.Add("authoritative_topology", false);
+            response.Add("complete", false);
             byte[] bytes = new UTF8Encoding(false).GetBytes(response.ToString(Formatting.None));
             using (FileStream output = new FileStream(ResponsePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
@@ -274,18 +282,20 @@ namespace NinjaTrader.NinjaScript.AddOns
                 AssemblyProof();
                 foreach (Window window in windows)
                 {
+                    CheckDeadline(_deadlineUtc);
                     result.Identity.Add(window);
                     ApexWindow apex = window as ApexWindow;
                     if (apex == null || apex.GetType() != typeof(ApexWindow)) continue;
                     result.ApexWindowCount++;
                     result.Identity.Add(apex);
                     if (new WindowInteropHelper(apex).Handle == expectedRoot) matchingRoots++;
-                    List<TabControl> tabControls = Descendants(apex, MaxNodes).OfType<TabControl>().ToList();
+                    List<TabControl> tabControls = Descendants(apex, MaxNodes, _deadlineUtc).OfType<TabControl>().ToList();
                     if (tabControls.Count != 1) { result.Complete = false; continue; }
                     result.Identity.Add(tabControls[0]);
                     List<ApexTab> tabs = new List<ApexTab>();
                     foreach (object tabItem in tabControls[0].Items)
                     {
+                        CheckDeadline(_deadlineUtc);
                         result.Identity.Add(tabItem);
                         ApexTab tab = ExactTabContent(tabItem);
                         if (tab == null) { result.Complete = false; continue; }
@@ -295,9 +305,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                     result.TabCount += tabs.Count;
                     foreach (ApexTab tab in tabs)
                     {
+                        CheckDeadline(_deadlineUtc);
                         result.Identity.Add(tab);
-                        List<AccountSelector> accounts = Descendants(tab, MaxNodes).OfType<AccountSelector>().ToList();
-                        List<InstrumentSelector> instruments = Descendants(tab, MaxNodes).OfType<InstrumentSelector>().ToList();
+                        List<AccountSelector> accounts = Descendants(tab, MaxNodes, _deadlineUtc).OfType<AccountSelector>().ToList();
+                        List<InstrumentSelector> instruments = Descendants(tab, MaxNodes, _deadlineUtc).OfType<InstrumentSelector>().ToList();
                         if (accounts.Count != 1 || instruments.Count != 1) { result.Complete = false; continue; }
                         result.SelectorCount += 2;
                         result.Identity.Add(accounts[0]);
@@ -347,11 +358,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private static void InspectTargetTab(ApexTab tab, TabControl tabs, Instrument instrument, Snapshot result)
         {
-            List<ScrollViewer> viewers = Descendants(tab, MaxNodes).OfType<ScrollViewer>().ToList();
+            List<ScrollViewer> viewers = Descendants(tab, MaxNodes, _deadlineUtc).OfType<ScrollViewer>().ToList();
             if (viewers.Count != 1 || viewers[0].Content == null) { result.Complete = false; return; }
             ScrollViewer viewer = viewers[0];
             result.Identity.Add(viewer);
-            List<DependencyObject> tabNodes = Descendants(tab, MaxNodes).ToList();
+            List<DependencyObject> tabNodes = Descendants(tab, MaxNodes, _deadlineUtc).ToList();
             if (tabNodes.Any(n => n is VirtualizingPanel)) { result.Complete = false; return; }
             List<TextBox> outsideBoxes = tabNodes.OfType<TextBox>().Where(box => !IsWithin(box, viewer)).ToList();
             if (outsideBoxes.Count != 1) { result.Complete = false; return; }
@@ -363,6 +374,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             HashSet<string> nativeNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (Account account in Account.All)
             {
+                CheckDeadline(_deadlineUtc);
                 if (account == null || account.ConnectionStatus != ConnectionStatus.Connected ||
                     String.Equals(account.Name, ReservedMaster, StringComparison.Ordinal)) continue;
                 if (String.IsNullOrEmpty(account.Name) || String.IsNullOrEmpty(account.DisplayName) ||
@@ -375,11 +387,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             result.ExpectedSourceCount = expected.Count;
 
             List<RowState> rows = new List<RowState>();
-            foreach (Panel panel in Descendants(viewer, MaxNodes).OfType<Panel>())
+            foreach (Panel panel in Descendants(viewer, MaxNodes, _deadlineUtc).OfType<Panel>())
             {
+                CheckDeadline(_deadlineUtc);
                 Dictionary<int, List<DependencyObject>> byGridRow = new Dictionary<int, List<DependencyObject>>();
                 foreach (DependencyObject child in panel.Children)
                 {
+                    CheckDeadline(_deadlineUtc);
                     if (!(child is TextBox) && !(child is Button) && !(child is TextBlock)) continue;
                     int rowIndex = Grid.GetRow((UIElement)child);
                     if (!byGridRow.ContainsKey(rowIndex)) byGridRow[rowIndex] = new List<DependencyObject>();
@@ -387,6 +401,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 foreach (KeyValuePair<int, List<DependencyObject>> rowGroup in byGridRow.OrderBy(entry => entry.Key))
                 {
+                    CheckDeadline(_deadlineUtc);
                     List<DependencyObject> relevant = rowGroup.Value;
                     if (relevant.Count != 5 || !(relevant[0] is TextBox) || !(relevant[1] is Button) ||
                         !(relevant[2] is TextBlock) || !(relevant[3] is Button) || !(relevant[4] is Button))
@@ -418,7 +433,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 result.SemanticRows.Add(row.NativeAccountName + "\0" + row.Account + "\0" + row.Ratio + "\0" +
                     (row.CrossOn ? "ON" : "OFF") + "\0" + (row.CopyOn ? "ON" : "OFF"));
             result.RowCount = rows.Count;
-            result.RowSourceSetExact = rows.Count == expected.Count && actual.SetEquals(expected);
+            result.RowSourceSetExact = rows.Count == expected.Count && actual.SetEquals(expected.Keys);
             result.CopyOnCount = rows.Count(row => row.CopyOn);
             result.CopyOffCount = rows.Count - result.CopyOnCount;
             result.CrossOnCount = rows.Count(row => row.CrossOn);
@@ -439,7 +454,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             for (int depth = 0; depth < 128 && cursor != null; depth++)
             {
                 if (Object.ReferenceEquals(cursor, ancestor)) return true;
-                cursor = VisualTreeHelper.GetParent(cursor) ?? LogicalTreeHelper.GetParent(cursor);
+                DependencyObject visualParent = null;
+                if (cursor is Visual || cursor is Visual3D)
+                    visualParent = VisualTreeHelper.GetParent(cursor);
+                cursor = visualParent ?? LogicalTreeHelper.GetParent(cursor);
             }
             return false;
         }
@@ -478,32 +496,56 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
-        private static IEnumerable<DependencyObject> Descendants(DependencyObject root, int limit)
+        private static IEnumerable<DependencyObject> Descendants(DependencyObject root, int limit, DateTime deadlineUtc)
         {
             if (root == null) yield break;
             Stack<DependencyObject> pending = new Stack<DependencyObject>();
             HashSet<DependencyObject> seen = new HashSet<DependencyObject>();
-            pending.Push(root);
+            HashSet<DependencyObject> queued = new HashSet<DependencyObject>();
+            Enqueue(root, pending, queued, limit, deadlineUtc);
             int count = 0;
             while (pending.Count > 0)
             {
-                if (DateTime.UtcNow > _deadlineUtc) throw new InvalidOperationException();
+                CheckDeadline(deadlineUtc);
                 DependencyObject node = pending.Pop();
                 if (!seen.Add(node)) continue;
                 if (++count > limit) throw new InvalidOperationException();
                 yield return node;
-                int childCount = VisualTreeHelper.GetChildrenCount(node);
-                for (int index = childCount - 1; index >= 0; --index)
-                    pending.Push(VisualTreeHelper.GetChild(node, index));
+                if (node is Visual || node is Visual3D)
+                {
+                    int childCount = VisualTreeHelper.GetChildrenCount(node);
+                    for (int index = childCount - 1; index >= 0; --index)
+                    {
+                        CheckDeadline(deadlineUtc);
+                        Enqueue(VisualTreeHelper.GetChild(node, index), pending, queued, limit, deadlineUtc);
+                    }
+                }
                 foreach (object logicalChild in LogicalTreeHelper.GetChildren(node))
-                    if (logicalChild is DependencyObject) pending.Push((DependencyObject)logicalChild);
+                    if (logicalChild is DependencyObject)
+                        Enqueue((DependencyObject)logicalChild, pending, queued, limit, deadlineUtc);
                 ContentControl content = node as ContentControl;
-                if (content != null && content.Content is DependencyObject) pending.Push((DependencyObject)content.Content);
+                if (content != null && content.Content is DependencyObject)
+                    Enqueue((DependencyObject)content.Content, pending, queued, limit, deadlineUtc);
                 ItemsControl items = node as ItemsControl;
                 if (items != null)
                     foreach (object item in items.Items)
-                        if (item is DependencyObject) pending.Push((DependencyObject)item);
+                        if (item is DependencyObject)
+                            Enqueue((DependencyObject)item, pending, queued, limit, deadlineUtc);
             }
+        }
+
+        private static void Enqueue(DependencyObject child, Stack<DependencyObject> pending,
+                                    HashSet<DependencyObject> queued, int limit, DateTime deadlineUtc)
+        {
+            CheckDeadline(deadlineUtc);
+            if (child == null || !queued.Add(child)) return;
+            if (queued.Count > limit) throw new InvalidOperationException();
+            pending.Push(child);
+        }
+
+        private static void CheckDeadline(DateTime deadlineUtc)
+        {
+            if (DateTime.UtcNow > deadlineUtc) throw new InvalidOperationException();
         }
 
         private static string ExactString(JObject obj, string key, int max)
