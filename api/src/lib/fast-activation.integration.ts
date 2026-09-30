@@ -281,11 +281,20 @@ async function main(): Promise<void> {
     apply(target, context, args) {
       if (String(args[0]?.[0]).includes('SELECT ls.sim_account_id, w.id AS winner_id')) {
         return (async () => {
-          const assignment = (await db`SELECT id FROM live_strategies WHERE is_enabled=TRUE`)[0];
-          assert(assignment?.id, 'activation is committed before optional telemetry');
+          const assignment = (await db`
+            SELECT ls.id, live_strategy_configuration_fingerprint(ls.id) AS fingerprint,
+                   auth.authorization_revision
+            FROM live_strategies ls
+            JOIN live_strategy_execution_authorizations auth ON auth.live_strategy_id = ls.id
+            WHERE ls.is_enabled=TRUE
+            ORDER BY auth.authorization_revision DESC
+            LIMIT 1
+          `)[0];
+          assert(assignment?.id && assignment.fingerprint && assignment.authorization_revision,
+            'activation and exact authorization are committed before optional telemetry');
           await db`INSERT INTO live_strategy_runtime_acknowledgements
             (live_strategy_id, configuration_fingerprint, authorization_revision, state, observed_at)
-            VALUES (${assignment.id}, 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'loaded', clock_timestamp())`;
+            VALUES (${assignment.id}, ${assignment.fingerprint}, ${assignment.authorization_revision}, 'loaded', clock_timestamp())`;
           await Bun.sleep(50);
           return Reflect.apply(target, context, args);
         })();
