@@ -496,33 +496,11 @@ class Settings(BaseSettings):
     # with correct alert + manual flatten outcome.
     ralph_auto_flatten_follower_divergence: bool = Field(default=False)
 
-    # Issue #1432: N consecutive FIRED follower-divergence alerts (each behind
-    # the 30-min dedup window) on one (strategy, follower) pair with no resolve
-    # halt NEW entries on the source seat. The halt clears automatically when the
-    # divergence resolves. Set 0 or negative to restore pre-#1432 alert-only
-    # behavior. Default ON at 3 because a dead real-money mirror can persist for
-    # hours without this safety gate.
-    ralph_follower_divergence_halt_streak: int = Field(default=3)
     # #1432: retained alert streaks older than this reset before the next alert;
     # 0 disables expiry so a retained incident never ages out.
     ralph_follower_divergence_streak_ttl_minutes: int = Field(default=180)
-    # #1432 / #1967: quiet dwell before an unproven flat read can release a
-    # halt.  Default sticky: an all-flat read proves only that the source trade
-    # ended, not that the copier recovered.  A non-zero override retains the
-    # legacy timed release; the normal proof-bearing release is an informative
-    # broker-to-broker match while the source is non-flat.
-    ralph_follower_divergence_halt_clear_minutes: int = Field(default=0)
-
-    # #1659: durable source/follower copy-episode detector. Observe-only by
-    # default: the episode/audit path records a source-only round trip but cannot
-    # block any route until this explicit gate is armed. The implementation must
-    # scope an armed halt to the exact source/follower/contract/trade route;
-    # exits, flattening, protection, and reconciliation are never gated.
-    ralph_copy_episode_route_halt_enabled: bool = Field(default=False)
-    # Explicit source-account allowlist for staged containment. Comma-separated
-    # exact account names let operators arm one known incident without enabling
-    # every route globally; exact follower/contract gating still applies.
-    ralph_copy_episode_route_halt_source_allowlist: str = Field(default="")
+    # Copy divergence and copy-episode state are evidence/alerting only; neither
+    # is an autonomous source-entry lock.
     ralph_copy_episode_exit_debounce_seconds: float = Field(default=5.0, ge=0)
 
     # #575: Auto-flatten a naked position when a bracket entry FILLS but the

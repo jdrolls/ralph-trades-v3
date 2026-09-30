@@ -42,11 +42,6 @@ Environment=PYTHONUNBUFFERED=1
 Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
-# #2000: legacy Bulenox pilot sources. #2023 will retire this entry veto.
-# #2028's Tradeify-3 addition was based on stale saved copier XML and is
-# removed pending the owner-directed activation-policy change.
-Environment=RALPH_COPY_EPISODE_ROUTE_HALT_SOURCE_ALLOWLIST=SimCT-Bulenox-1,SimCT-Bulenox-3
-
 ExecStart=/home/ubuntu/live/ralph-trades-v3/engine/.venv/bin/python -m src.live
 
 # #1499: Fire the unit-failure observer on every non-clean stop. The executor

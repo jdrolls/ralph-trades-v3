@@ -1557,6 +1557,7 @@ class StrategyExecutor:
             context = contexts.get(route.halt_key, {})
             strategy_id = context.get("strategy_id") if isinstance(context, dict) else None
             snapshot = context.get("policy_snapshot", {}) if isinstance(context, dict) else {}
+            snapshot = {**snapshot, "halt_enabled": False}
             # Tracker callbacks can also occur during startup hydration/rearm,
             # when no live strategy observation supplied an identity. Keep that
             # unknown rather than attributing the route to a guessed strategy.
@@ -1648,14 +1649,17 @@ class StrategyExecutor:
             self._copy_episode_tracker = tracker
             self._copy_episode_halts_hydrated = False
             self._copy_episode_halt_load_failed = False
+            log.info(
+                "copy_episode_entry_policy: observation_only; persisted route halts are historical evidence"
+            )
         return tracker
 
     def _hydrate_copy_episode_halts(self, *, force: bool = False) -> bool:
-        """Load durable halts before normal-entry dispatch; DB uncertainty blocks.
+        """Load durable route history and open episodes for observation only.
 
         ``load_active_copy_route_halts`` historically returns an empty set for a
-        read failure, so use its strict mode here rather than mistaking failure
-        for a verified absence of active route halts.
+        read failure, so use its strict mode to distinguish an unavailable read
+        from a verified empty baseline. Either result never controls entry.
         """
         tracker = self._copy_episode_state()
         if (getattr(self, "_copy_episode_halts_hydrated", False)
@@ -1692,13 +1696,13 @@ class StrategyExecutor:
                 "containment_hydration", "halted_route_observed", follower=route.follower_account,
                 source_account=route.source_account, canonical_contract=route.canonical_contract,
                 before={}, after={"halted": True, "halted_routes": len(halted_routes)},
-                # `enabled` is the observed restored route state. Do not claim
-                # that the current effective halt policy is enabled.
-                policy_snapshot={"bindings": [{
+                # Historical state is incident evidence, not current route
+                # permission. Keep the old binding identity for attribution.
+                policy_snapshot={"halt_enabled": False, "bindings": [{
                     "source_account": route.source_account,
                     "follower_account": route.follower_account,
                     "canonical_contract": route.canonical_contract,
-                    "enabled": True,
+                    "enabled": False,
                 }]},
             )
         return True
@@ -1753,155 +1757,11 @@ class StrategyExecutor:
         return value if isinstance(value, str) and value.strip() else None
 
     def _copy_episode_halts_enabled(self, strategy=None) -> bool:
-        """Return whether #1659 containment, rather than observation, is armed."""
-        override = getattr(self, "_copy_episode_halt_enabled", None)
-        if isinstance(override, bool):
-            return override
-        try:
-            from src.config import get_settings
-            settings = get_settings()
-            if bool(settings.ralph_copy_episode_route_halt_enabled):
-                return True
-            source = getattr(strategy, "broker_account_name", "") if strategy is not None else ""
-            allowlist = getattr(settings, "ralph_copy_episode_route_halt_source_allowlist", "")
-            return bool(source and source in {item.strip() for item in allowlist.split(",") if item.strip()})
-        except Exception:
-            return False
+        """Copy episodes are observation-only; historical halt policy is retired."""
+        return False
 
     def _copy_episode_entry_permitted(self, strategy, canonical_contract: str) -> tuple[bool, str | None]:
-        """Gate only a *new normal source entry* on exact durable route state."""
-        followers = getattr(strategy, "follower_accounts", None)
-        source = getattr(strategy, "broker_account_name", None)
-        if not isinstance(source, str) or not source.strip() or not isinstance(followers, (list, tuple)):
-            if not isinstance(followers, (list, tuple)) or followers:
-                return False, "copy_episode_topology_unverified"
-            if not self._copy_episode_halts_enabled(strategy):
-                return True, None
-            return False, "copy_episode_topology_unverified"
-        if not followers and not self._copy_episode_halts_enabled(strategy):
-            # Sim-only/no-follower seats do not participate in copy containment.
-            # Keep their existing observe-only behavior even if the shared halt
-            # store is unavailable.
-            return True, None
-        if followers and (not isinstance(canonical_contract, str) or not canonical_contract.strip()):
-            return False, "copy_episode_contract_unverified"
-        if len(followers) != 1 or not isinstance(followers[0], str) or not followers[0].strip():
-            # Rejected-entry halts remain authoritative for every exact route,
-            # including legacy multi-follower seats that #1659 cannot observe.
-            if not self._copy_episode_halts_enabled(strategy):
-                if not self._hydrate_copy_episode_halts():
-                    return False, "copy_episode_reject_state_unavailable"
-                tracker = self._copy_episode_state()
-                valid_followers = []
-                for follower in followers:
-                    if not isinstance(follower, str) or not follower.strip():
-                        continue
-                    valid_followers.append(follower)
-                    route = CopyRouteKey(source, follower, canonical_contract)
-                    if tracker.is_rejected_entry_halted(route):
-                        return False, "copy_episode_follower_entry_rejected"
-                    if tracker.halt_persistence_failed_for(route):
-                        return False, "copy_episode_reject_state_unavailable"
-                if len(valid_followers) != len(followers):
-                    return False, "copy_episode_topology_unverified"
-                if not getattr(self, "_copy_entry_reject_recovery_enabled", True):
-                    return True, None
-                for follower in valid_followers:
-                    route = CopyRouteKey(source, follower, canonical_contract)
-                    try:
-                        recovered = self._lookup_recent_copy_entry_rejection(
-                            route, max_age_seconds=_COPY_ENTRY_REJECT_RECOVERY_LOOKBACK_S,
-                            strategy_id=getattr(strategy, "id", None),
-                        )
-                    except Exception as exc:
-                        log.error("copy_entry_reject_recovery_unavailable: %s", type(exc).__name__)
-                        tracker.arm_route_unavailable(CopyRoute(
-                            source, follower, canonical_contract, "recovery-unavailable",
-                        ))
-                        return False, "copy_episode_reject_state_unavailable"
-                    if recovered is not None:
-                        event_time = recovered.get("nt_time")
-                        event_iso = event_time.isoformat() if hasattr(event_time, "isoformat") else event_time
-                        tracker.arm_rejected_entry_halt(
-                            CopyRoute(source, follower, canonical_contract,
-                                      _COPY_REJECT_UNKNOWN_SOURCE_TRADE),
-                            evidence={"event": {**recovered, "nt_time": event_iso},
-                                      "nt_time": event_iso, "source_entry_at": event_iso,
-                                      "source_entry_at_kind": "follower_reject_time",
-                                      "source_trade_id_kind": "unknown",
-                                      "recovered_after_restart": True},
-                            persist=lambda r, e: persist_rejected_entry_route_halt(get_db, r, e, logger=log),
-                        )
-                        return False, "copy_episode_follower_entry_rejected"
-                return True, None
-            return False, f"copy_episode_topology_not_one_to_one: fanout={len(followers)}"
-        if not isinstance(canonical_contract, str) or not canonical_contract.strip():
-            return False, "copy_episode_contract_unverified"
-        if not self._hydrate_copy_episode_halts():
-            # A durable-state read failure is global: no route can prove that it
-            # is safe while active halts are unavailable.
-            return False, "copy_episode_halt_state_unavailable"
-        route = CopyRouteKey(source, followers[0], canonical_contract)
-        tracker = self._copy_episode_state()
-        # This containment is always armed: a broker rejection can mean the
-        # follower is liquidation-only even while #1659 remains shadow-only.
-        if tracker.is_rejected_entry_halted(route):
-            return False, "copy_episode_follower_entry_rejected"
-        if tracker.halt_persistence_failed_for(route):
-            return False, (
-                "copy_episode_halt_persistence_unavailable"
-                if self._copy_episode_halts_enabled(strategy)
-                else "copy_episode_reject_state_unavailable"
-            )
-        if tracker.halt_persistence_failed:
-            if not self._hydrate_copy_episode_halts(force=True):
-                return False, "copy_episode_halt_state_unavailable"
-        if tracker.has_pending_exit(route) and self._copy_episode_halts_enabled(strategy):
-            return False, "copy_episode_episode_pending"
-        if tracker.is_halted(route) and self._copy_episode_halts_enabled(strategy):
-            return False, "copy_episode_route_halted"
-        # Recover a rejection that landed after a CT send but before an
-        # executor restart. The native event is authoritative and the join
-        # excludes events that predate a verified operator rearm.
-        if not getattr(self, "_copy_entry_reject_recovery_enabled", True):
-            return True, None
-        try:
-            recovered = self._lookup_recent_copy_entry_rejection(
-                route, max_age_seconds=_COPY_ENTRY_REJECT_RECOVERY_LOOKBACK_S,
-                strategy_id=getattr(strategy, "id", None),
-            )
-        except Exception as exc:
-            log.error("copy_entry_reject_recovery_unavailable: %s", type(exc).__name__)
-            return False, "copy_episode_reject_state_unavailable"
-        if recovered is not None:
-            evidence = {
-                "event": {**recovered, "nt_time": recovered.get("nt_time").isoformat() if hasattr(recovered.get("nt_time"), "isoformat") else recovered.get("nt_time")},
-                "nt_time": recovered.get("nt_time").isoformat() if hasattr(recovered.get("nt_time"), "isoformat") else recovered.get("nt_time"),
-                "source_entry_at": recovered.get("nt_time").isoformat() if hasattr(recovered.get("nt_time"), "isoformat") else recovered.get("nt_time"),
-                "source_entry_at_kind": "follower_reject_time",
-                "source_trade_id_kind": "unknown",
-                "recovered_after_restart": True,
-            }
-            tracker.arm_rejected_entry_halt(
-                CopyRoute(route.source_account, route.follower_account, route.canonical_contract,
-                          _COPY_REJECT_UNKNOWN_SOURCE_TRADE),
-                evidence=evidence,
-                persist=lambda r, e: persist_rejected_entry_route_halt(get_db, r, e, logger=log),
-            )
-            return False, "copy_episode_follower_entry_rejected"
-        if not self._copy_episode_halts_enabled(strategy):
-            return True, None
-        # A failed armed halt write is route-local only after a strict reload
-        # proves durable halt state is still readable. If that reload fails,
-        # containment must fail closed for every route rather than silently
-        # treating a global durable-state outage as one route's write failure.
-        if tracker.halt_persistence_failed:
-            if not self._hydrate_copy_episode_halts(force=True):
-                return False, "copy_episode_halt_state_unavailable"
-            if tracker.halt_persistence_failed_for(route):
-                return False, "copy_episode_halt_persistence_unavailable"
-        if tracker.is_halted(route):
-            return False, "copy_episode_route_halted"
+        """Historical copy-episode state is evidence only and never gates entries."""
         return True, None
 
     def _lookup_recent_copy_entry_rejection(
@@ -1964,7 +1824,7 @@ class StrategyExecutor:
         return {"order_id": row[0], "order_action": row[1], "order_type": row[2], "nt_time": row[3], "native_reason": row[4]}
 
     def _copy_episode_entry_block_reason(self, strategy, canonical_contract: str) -> str | None:
-        """Return an auditable normal-entry block reason, if containment applies."""
+        """Compatibility seam: historical copy state never blocks an entry."""
         permitted, reason = self._copy_episode_entry_permitted(strategy, canonical_contract)
         return None if permitted else reason
 
@@ -1976,7 +1836,10 @@ class StrategyExecutor:
         of equality only when that read succeeded; otherwise this method does
         nothing rather than manufacturing a follower fill/pass.
         """
-        if self._copy_episode_halts_enabled(strategy) and not getattr(self, "_copy_episode_halts_hydrated", False):
+        # Hydration restores read-only history and open episode continuity. If
+        # it fails, this observation cannot safely attribute an ongoing trade;
+        # entry permission remains independent and a later observation retries.
+        if not getattr(self, "_copy_episode_halts_hydrated", False):
             if not self._hydrate_copy_episode_halts():
                 return
         if getattr(self, "_last_follower_check_ok", False) is not True:
@@ -2144,13 +2007,12 @@ class StrategyExecutor:
             finally:
                 self._copy_episode_policy_context = {}
             if (
-                halt_enabled
-                and not was_missed
+                not was_missed
                 and episode is not None
                 and episode.state in ("follower_missed_roundtrip", "follower_early_exit")
             ):
-                # The chokepoint is deliberately best-effort and can never undo
-                # the already-applied in-memory/durable route containment.
+                # Preserve the audited/deduplicated critical alert even though
+                # route containment is retired. Delivery failures stay isolated.
                 await notify_missed_roundtrip(
                     episode,
                     lambda item: self._notify_copy_episode_missed_roundtrip(strategy, item),
@@ -2391,8 +2253,8 @@ class StrategyExecutor:
         # the async SL-reject watchers (GC guard, same pattern as #658).
         self._sl_overlap_tasks: set["asyncio.Task[None]"] = set()
         self._async_sl_reject_watchers: set["asyncio.Task[None]"] = set()
-        # #2020: retain follower entry-reject watchers so liquidation-only
-        # accounts become durable route halts even while #1659 is shadow-only.
+        # #2020/#2023: retain native follower rejection evidence. Persisted
+        # incident records do not control current entry permission.
         self._copy_entry_reject_watchers: set["asyncio.Task[None]"] = set()
         self._copy_entry_reject_recovery_enabled = True
         # #1379: retain copy-aware post-master-flatten reconciliation tasks.
@@ -2470,8 +2332,8 @@ class StrategyExecutor:
         self._follower_divergence_streak: dict[tuple[int, str], int] = {}
         # Issue #1432: monotonic time of each pair's most recent fired alert.
         self._follower_divergence_streak_ts: dict[tuple[int, str], float] = {}
-        # Issue #1432: strategy_id -> human-readable halt reason. Presence == new entries
-        # are halted for that seat. Cleared on the divergence resolve transition.
+        # Legacy incident metadata retained for reload/audit compatibility only;
+        # it has no entry-authorization consumer.
         self._copy_leg_halted: dict[int, str] = {}
         # Issue #1432: monotonic time of a seat's most recent fired divergence.
         self._copy_leg_halt_last_divergence: dict[int, float] = {}
@@ -4206,12 +4068,9 @@ class StrategyExecutor:
         for sid, timestamp in saved_copy_leg_halt_last_divergence.items():
             if sid in new_strategy_map:
                 self._copy_leg_halt_last_divergence[sid] = timestamp
-        # Issue #1432: evict copy-leg state for seats that vanished from the reload,
-        # so a removed strategy cannot leave a latent halt or retained alert
-        # timestamp behind. PRUNE, never rebuild-from-snapshot: `load_strategies()`
-        # above is an await, and a concurrent follower-divergence task can arm a
-        # halt inside that window. Replacing the live dicts with the pre-await
-        # snapshot would silently discard that halt and re-open the entry gate.
+        # Prune legacy incident metadata for seats removed during reload. Keep
+        # surviving records available for historical attribution; neither value
+        # controls entry permission.
         self._follower_divergence_streak = {
             key: streak
             for key, streak in self._follower_divergence_streak.items()
@@ -7001,8 +6860,8 @@ class StrategyExecutor:
                     _since_ts = _placed_at
             # #2020: CrossTrade's Sent acknowledgement does not include the
             # follower's NT result. Watch the authoritative local NT feed and
-            # durably halt the exact source/follower/contract route on a copied
-            # entry rejection. This is independent of the #1659 shadow flag.
+            # persist evidence for the exact source/follower/contract route on a
+            # copied entry rejection. This never changes entry permission.
             _copy_followers = getattr(strategy, "follower_accounts", None)
             if self.broker == "crosstrade" and isinstance(_copy_followers, (list, tuple)):
                 for _follower in _copy_followers:
@@ -7926,13 +7785,13 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, instrument: str, action: str,
         since_ts: datetime, source_trade_id: str, follower_account: str,
     ) -> None:
-        """#2020: contain a copied follower entry rejected by NT.
+        """#2020/#2023: record a copied follower entry rejected by NT.
 
         A CrossTrade ``Sent`` response says nothing about the follower's NT
         account.  A persisted ``Copied`` entry rejection is authoritative
-        evidence that this exact route may be liquidation-only.  The route is
-        halted even when the #1659 episode detector is observe-only; only the
-        existing documented operator rearm can clear it.
+        evidence that this exact route may be liquidation-only. Persist that
+        evidence for operator action; the historical record never gates an
+        activated strategy or requires rearm for its next entry.
         """
         waited_s = 0.0
         had_successful_read = False
@@ -7993,8 +7852,8 @@ class StrategyExecutor:
                     waited_s += _COPY_ENTRY_REJECT_POLL_INTERVAL_S
                     continue
                 log.critical(
-                    "copy_follower_entry_rejected_route_halted: strategy_id=%d source=%s follower=%s "
-                    "instrument=%s order_id=%s native_reason=%s",
+                    "copy_follower_entry_rejected_observed: strategy_id=%d source=%s follower=%s "
+                    "instrument=%s order_id=%s native_reason=%s entry_policy=observation_only",
                     strategy.id, strategy.broker_account_name, follower_account,
                     instrument, event.get("order_id"), event.get("native_reason"),
                 )
@@ -9176,9 +9035,7 @@ class StrategyExecutor:
                 strategy.id, strategy.broker_account_name, follower,
                 instrument, sim_pos, follower_pos,
             )
-            # Issue #1432: count only FIRED alerts, never the 5-min poll ticks
-            # suppressed by the 30-min Postgres dedup window. A persistent dead
-            # copy leg then halts fresh source entries without touching exits.
+            # Retain bounded fired-alert observations for incident diagnostics.
             key = (strategy.id, follower)
             now = time.monotonic()
             ttl_minutes = getattr(
@@ -9195,40 +9052,6 @@ class StrategyExecutor:
             self._follower_divergence_streak[key] = streak
             self._follower_divergence_streak_ts[key] = now
             self._copy_leg_halt_last_divergence[strategy.id] = now
-            halt_streak = getattr(settings, "ralph_follower_divergence_halt_streak", 3)
-            if (
-                halt_streak > 0
-                and streak >= halt_streak
-                and strategy.id not in self._copy_leg_halted
-            ):
-                self._copy_leg_halted[strategy.id] = (
-                    f"follower={follower} streak={streak} instrument={instrument}"
-                )
-                self._record_containment(
-                    "legacy_copy_leg_halt", "activated", strategy=strategy, follower=follower,
-                    before={"halted": False, "streak": streak - 1},
-                    after={"halted": True, "streak": streak, "cause": "consecutive_unresolved_divergence"},
-                    halt_enabled=self._copy_episode_halts_enabled(strategy),
-                )
-                log.error(
-                    "copy_leg_halt_activated: strategy_id=%d sim=%s follower=%s "
-                    "instrument=%s streak=%d — NEW ENTRIES HALTED until divergence resolves",
-                    strategy.id, strategy.broker_account_name, follower, instrument, streak,
-                )
-                self._record_rejection_event(
-                    event_type="follower_divergence_halt",
-                    strategy_id=strategy.id,
-                    sim_account=strategy.broker_account_name,
-                    follower_account=follower,
-                    instrument=instrument,
-                    sim_pos=sim_pos,
-                    follower_pos=follower_pos,
-                    reason="consecutive_unresolved_divergence",
-                    action_taken=f"new_entries_halted_streak_{streak}",
-                )
-                asyncio.ensure_future(
-                    self._notify_copy_leg_halt(strategy, follower, streak, halted=True)
-                )
             is_naked_follower = sim_pos == 0 and follower_pos != 0
             if is_naked_follower:
                 asyncio.ensure_future(
@@ -9831,8 +9654,8 @@ class StrategyExecutor:
             f"Source trade: {escaped_trade_id}\n"
             f"Source entry: {episode.source_entry_at.isoformat()}\n"
             f"Source exit: {episode.source_exit_at.isoformat() if episode.source_exit_at else 'unobserved'}\n\n"
-            "New source entries for this exact route are halted. Exits and protection remain available. "
-            "A documented verified rearm is required."
+            "This copy episode is recorded as incident evidence; source entries remain enabled under normal risk controls. "
+            "Investigate copier connectivity, route configuration, and execution evidence."
         )
         delivered = False
         try:
@@ -9906,27 +9729,26 @@ class StrategyExecutor:
         )
         if halted:
             msg = (
-                "\U0001f6a8 <b>CRITICAL — Copy-Leg Halted</b>\n\n"
+                "\U0001f6a8 <b>Historical Copy-Leg Halt Notice</b>\n\n"
                 f"Strategy: {strategy_name} (id={strategy.id})\n"
                 f"Sim account: {strategy.broker_account_name}\n"
                 f"Follower account: {follower_account}\n"
                 f"Instrument: {instrument}\n"
                 f"Unresolved fired-alert streak: {streak}\n\n"
-                "NEW source entries are halted. The follower is probably disconnected "
+                "This describes a historical incident record; current source entries are not disabled. "
+                "The follower may be disconnected "
                 "or missing from the NT Copier's per-instrument list — check its "
                 "connection on <code>nt-windows</code>, then the copier instrument "
-                "selection (gotcha #103 / issue #1243). New entries resume "
-                "automatically once the divergence resolves. Set "
-                "RALPH_FOLLOWER_DIVERGENCE_HALT_STREAK=0 to disable this halt."
+                "selection (gotcha #103 / issue #1243)."
             )
         else:
             msg = (
-                "✅ <b>Ralph Copy-Leg Halt Cleared</b>\n\n"
+                "✅ <b>Historical Copy-Leg Incident Resolved</b>\n\n"
                 f"Strategy: {strategy_name} (id={strategy.id})\n"
                 f"Sim account: {strategy.broker_account_name}\n"
                 f"Resolved follower account(s): {follower_account}\n"
                 f"Instrument: {instrument}\n\n"
-                "The follower divergence resolved; new source entries are re-enabled."
+                "The follower divergence resolved. This historical incident record never controls current entry permission."
             )
         delivered = False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -17953,13 +17775,12 @@ class StrategyExecutor:
                     follower=follower, before={"active": True}, after={"active": False},
                 )
 
-        # Issue #1432: an unread/failed CT poll must not disarm the halt; the
-        # next successful, informative poll will clear it if the divergence is
-        # genuinely gone. A matching flat read proves nothing about the copy leg.
+        # A matching flat read still proves nothing about copier health. Keep
+        # alert-dedup transition behavior independent from current entry policy.
         # The pre-existing acknowledge(...) dedup-reset path above has the same
         # blind spot, but changing it alters #783/#252 dedup behavior and is
-        # deliberately out of scope here. A multi-follower seat remains halted
-        # until ALL followers are clear.
+        # deliberately out of scope here. Historical multi-follower incident
+        # metadata clears only when all followers are clear; entries are unaffected.
         clear_reason: Optional[str] = None
         if (
             not now_divergent_followers
@@ -21388,7 +21209,6 @@ class StrategyExecutor:
                 _dbg_risk_blocked = 0
                 _dbg_pause_blocked = 0
                 _dbg_cooldown_blocked = 0
-                _dbg_copy_leg_halt_blocked = 0
                 _dbg_has_position = 0
                 _dbg_signal_checked = 0
                 # V4.1.7: Track which risk gate blocked each strategy
@@ -21897,23 +21717,6 @@ class StrategyExecutor:
                         _dbg_pause_blocked += 1
                         continue
 
-                    # Issue #1432: copy-leg halt — this seat's real-money mirror leg has been
-                    # divergent across N consecutive dedup-surviving alerts with no resolve, so
-                    # stop opening NEW positions. Exits, reconcile and flatten are unaffected;
-                    # the halt clears itself the moment the divergence resolves.
-                    _legacy_halt = self._copy_leg_halted.get(strategy.id)
-                    _halt_reason = _legacy_halt or self._copy_episode_entry_block_reason(
-                        strategy,
-                        self._copy_episode_canonical_contract(strategy),
-                    )
-                    if _halt_reason:
-                        _dbg_copy_leg_halt_blocked += 1
-                        # Keep the marker's reason a stable parser contract;
-                        # detailed halt context remains in the existing logs.
-                        _gate_reason = "copy_leg_halted" if _legacy_halt else _halt_reason
-                        self._log_entry_gate_blocked(strategy, _gate_reason)
-                        continue
-
                     # #511: LIVE-ONLY pre-entry gates — trade cooldown, max-entries-per-day,
                     # and the 30-min-to-close no-entry window. None of the three has a
                     # backtest equivalent, so they are folded behind backtest-faithful mode
@@ -22004,12 +21807,12 @@ class StrategyExecutor:
                     _frm = getattr(self, "_feature_rebuild_ms", 0.0)
                     log.info(
                         "signal_pipeline: total=%d session_blocked=%d risk_blocked=%d "
-                        "pause_blocked=%d cooldown_blocked=%d copy_leg_halt_blocked=%d checked=%d "
+                        "pause_blocked=%d cooldown_blocked=%d checked=%d "
                         "has_position=%d no_signal=%d signal_found=%d "
                         "feature_rebuilds=%d feature_cache_hits=%d feature_watermark_skips=%d "
                         "feature_rebuild_ms=%.1f",
                         len(self.strategies), _dbg_session_blocked, _dbg_risk_blocked,
-                        _dbg_pause_blocked, _dbg_cooldown_blocked, _dbg_copy_leg_halt_blocked,
+                        _dbg_pause_blocked, _dbg_cooldown_blocked,
                         _dbg_signal_checked,
                         _dbg_has_position, _dbg_signal_none, _dbg_signal_found,
                         _fr, _fch, _fws, _frm,
