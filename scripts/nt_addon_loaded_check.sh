@@ -150,9 +150,40 @@ if (Test-Path \$dll) {
     Write-Output ("DLLSTR|" + \$n + "|" + \$found)
   }
 } else { Write-Output "DLL_MTIME|MISSING" }
+if ('$ADDON' -eq 'tick-heartbeat') {
+  \$authState = 'access_error'
+  \$authUsable = \$false
+  try {
+    \$token = [Environment]::GetEnvironmentVariable('RALPH_NT_WEBHOOK_TOKEN', 'User')
+    if (\$null -eq \$token) { \$authState = 'missing' }
+    else {
+      \$token = \$token.Trim()
+      if ([string]::IsNullOrWhiteSpace(\$token)) { \$authState = 'missing' }
+      elseif (\$token -ceq 'REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN' -or
+              \$token -ieq 'your-token-here' -or \$token -ieq 'placeholder') { \$authState = 'invalid' }
+      elseif ((\$token.ToCharArray() | Where-Object { [char]::IsControl(\$_) }).Count -gt 0) { \$authState = 'invalid' }
+      else { \$authState = 'usable'; \$authUsable = \$true }
+    }
+  } catch { \$authState = 'access_error' }
+  Write-Output ("AUTH_CONFIG|" + \$authUsable)
+  Write-Output ("AUTH_CONFIG_STATE|" + \$authState)
+  try { Write-Output ("AUTH_USER_SID|" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) }
+  catch { Write-Output "AUTH_USER_SID|ERROR" }
+}
 \$procs = @(Get-Process NinjaTrader -ErrorAction SilentlyContinue)
 if (\$procs.Count -eq 0) { Write-Output "NTPROC|none" }
-else { foreach (\$p in \$procs) { Write-Output ("NTPROC|" + \$p.Id + "|" + (Epoch \$p.StartTime)) } }
+else {
+  foreach (\$p in \$procs) {
+    if ('$ADDON' -eq 'tick-heartbeat') {
+      \$ownerSid = 'ERROR'
+      try {
+        \$owner = Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter ("ProcessId=" + \$p.Id)) -MethodName GetOwnerSid
+        if (\$owner.ReturnValue -eq 0 -and \$owner.Sid) { \$ownerSid = \$owner.Sid }
+      } catch { }
+      Write-Output ("NTPROC|" + \$p.Id + "|" + (Epoch \$p.StartTime) + "|" + \$ownerSid)
+    } else { Write-Output ("NTPROC|" + \$p.Id + "|" + (Epoch \$p.StartTime)) }
+  }
+}
 Write-Output "PROBE_END"
 PS
 }
@@ -225,12 +256,12 @@ grep -q '^NTPROC|' <<<"$PROBE" || die "probe payload missing NTPROC"
   || die "probe payload DLL_MTIME is not an integer or MISSING"
 
 # ---------------------------------------------------------------- assertions
-A1=fail A2=fail A3=fail
+A1=fail A2=fail A3=fail A4=pass
 declare -a REASONS=()
 
 # A1 — the copy step
 if [[ "$CS_SHA" == "MISSING" ]]; then
-  REASONS+=("A1 source_current: AddOns\\RalphFillsExporter.cs is absent on $NT_ADDON_HOST")
+  REASONS+=("A1 source_current: AddOns\\$REMOTE_CS_NAME is absent on $NT_ADDON_HOST")
 elif [[ "$CS_SHA" == "$EXPECT_SHA" ]]; then
   A1=pass
 else
@@ -265,7 +296,7 @@ elif grep -qx 'NTPROC|none' <<<"$PROBE"; then
   REASONS+=("A3 process_loaded: no NinjaTrader process is running")
 else
   stale=()
-  while IFS='|' read -r _ pid start; do
+  while IFS='|' read -r _ pid start _owner_sid; do
     [[ "${start:-}" =~ ^[0-9]+$ ]] || die "malformed NTPROC row for pid ${pid:-?}: start='${start:-}' is not an integer"
     cutoff="$DLL_MTIME"
     [[ "$ADDON" == tick-heartbeat && "$CS_MTIME" != MISSING && "$CS_MTIME" -gt "$cutoff" ]] && cutoff="$CS_MTIME"
@@ -280,14 +311,48 @@ else
   fi
 fi
 
+# A4 — heartbeat configuration must be available to the same Windows User
+# that owns NinjaTrader. The probe never emits the credential itself.
+if [[ "$ADDON" == tick-heartbeat ]]; then
+  AUTH_CONFIG="$(field AUTH_CONFIG)"
+  AUTH_STATE="$(field AUTH_CONFIG_STATE)"
+  AUTH_USER_SID="$(field AUTH_USER_SID)"
+  [[ -n "$AUTH_CONFIG" ]] || die "probe payload missing AUTH_CONFIG"
+  [[ -n "$AUTH_STATE" ]] || die "probe payload missing AUTH_CONFIG_STATE"
+  [[ -n "$AUTH_USER_SID" ]] || die "probe payload missing AUTH_USER_SID"
+  [[ "$AUTH_CONFIG" == True || "$AUTH_CONFIG" == False ]] || die "probe payload AUTH_CONFIG is not boolean"
+  case "$AUTH_STATE" in
+    access_error) die "heartbeat auth configuration operational failure: $AUTH_STATE" ;;
+    missing|invalid) [[ "$AUTH_CONFIG" == False ]] || die "probe payload AUTH_CONFIG contradicts its state" ;;
+    usable) [[ "$AUTH_CONFIG" == True ]] || die "probe payload AUTH_CONFIG contradicts its state" ;;
+    *) die "probe payload AUTH_CONFIG_STATE is invalid" ;;
+  esac
+  [[ "$AUTH_USER_SID" =~ ^S-[0-9-]+$ ]] || die "probe payload AUTH_USER_SID is invalid"
+  if [[ "$AUTH_CONFIG" != True ]]; then
+    A4=fail
+    REASONS+=("A4 configuration_ready: heartbeat token is $AUTH_STATE for the probed Windows User")
+  else
+    owner_bad=()
+    while IFS='|' read -r _ pid _start owner_sid; do
+      [[ -n "${owner_sid:-}" ]] || die "probe payload missing owner SID for pid ${pid:-?}"
+      [[ "$owner_sid" =~ ^S-[0-9-]+$ ]] || { owner_bad+=("pid $pid owner SID unavailable"); continue; }
+      [[ "$owner_sid" == "$AUTH_USER_SID" ]] || owner_bad+=("pid $pid is owned by a different Windows User")
+    done < <(grep '^NTPROC|[0-9]' <<<"$PROBE")
+    if [[ ${#owner_bad[@]} -gt 0 ]]; then
+      A4=fail
+      REASONS+=("A4 configuration_ready: ${owner_bad[*]} — User-scoped token cannot be proven to be NinjaTrader's token")
+    fi
+  fi
+fi
+
 VERDICT=loaded
-[[ "$A1" == pass && "$A2" == pass && "$A3" == pass ]] || VERDICT=drift
+[[ "$A1" == pass && "$A2" == pass && "$A3" == pass && "$A4" == pass ]] || VERDICT=drift
 
 # ------------------------------------------------------------------- reporting
 if $JSON; then
   esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-  printf '{"verdict":"%s","addon":"%s","host":"%s","expected_version":"%s","expected_sha256":"%s","deployed_sha256":"%s","assertions":{"source_current":"%s","assembly_compiled":"%s","process_loaded":"%s"},"reasons":[' \
-    "$VERDICT" "$ADDON" "$(esc "$NT_ADDON_HOST")" "$(esc "$EXPECT_VERSION")" "$EXPECT_SHA" "$(esc "$CS_SHA")" "$A1" "$A2" "$A3"
+  printf '{"verdict":"%s","addon":"%s","host":"%s","expected_version":"%s","expected_sha256":"%s","deployed_sha256":"%s","assertions":{"source_current":"%s","assembly_compiled":"%s","process_loaded":"%s","configuration_ready":"%s"},"reasons":[' \
+    "$VERDICT" "$ADDON" "$(esc "$NT_ADDON_HOST")" "$(esc "$EXPECT_VERSION")" "$EXPECT_SHA" "$(esc "$CS_SHA")" "$A1" "$A2" "$A3" "$A4"
   for i in "${!REASONS[@]}"; do
     [[ $i -gt 0 ]] && printf ','
     printf '"%s"' "$(esc "${REASONS[$i]}")"
@@ -301,6 +366,7 @@ else
   echo "  A1 source_current      : $A1"
   echo "  A2 assembly_compiled   : $A2"
   echo "  A3 process_loaded      : $A3"
+  [[ "$ADDON" == tick-heartbeat ]] && echo "  A4 configuration_ready : $A4"
   echo "  VERDICT                : $VERDICT"
   for r in "${REASONS[@]}"; do echo "  ! $r"; done
 fi

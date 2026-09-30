@@ -56,7 +56,11 @@ Expected values are derived from the selected repo source at run time — bumpin
 `RalphTickHeartbeatExporter.cs`, requires its heartbeat markers in the compiled DLL, and
 requires the running NinjaTrader process to have started after both the DLL and the deployed
 heartbeat source were written. This prevents an old DLL with a matching version from passing
-(#1977). The fills check keeps its existing lifecycle assertions.
+(#1977). It also checks A4, a boolean-only read of the Windows User
+`RALPH_NT_WEBHOOK_TOKEN` configuration using the AddOn's trim/placeholder/control-character
+rules, and verifies the NinjaTrader process owner SID matches the probed Windows User SID.
+Missing/malformed probe fields or a configuration access error are operational failures;
+missing, invalid, or mismatched User configuration is a drift verdict. The fills check keeps its existing lifecycle assertions.
 
 ## Deploy procedure
 

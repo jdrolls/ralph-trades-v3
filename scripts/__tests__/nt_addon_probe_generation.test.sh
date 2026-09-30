@@ -14,7 +14,7 @@ out="${PROBE_CAPTURE:?}"
 cmd="${*: -1}"
 b64="${cmd##*EncodedCommand }"
 printf '%s' "$b64" | base64 -d | iconv -f UTF-16LE -t UTF-8 >"$out"
-printf 'PROBE|v1\nCS_SHA|MISSING\nCS_MTIME|MISSING\nDLL_MTIME|MISSING\nNTPROC|none\nPROBE_END\n'
+printf 'PROBE|v1\nCS_SHA|MISSING\nCS_MTIME|MISSING\nDLL_MTIME|MISSING\nAUTH_CONFIG|True\nAUTH_CONFIG_STATE|usable\nAUTH_USER_SID|S-1-5-21\nNTPROC|none\nPROBE_END\n'
 STUB
 chmod +x "$stub"
 
