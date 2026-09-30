@@ -714,6 +714,7 @@ def test_graduated_seat_stop_is_bounded_by_reconcile_or_authorized_reactivation(
             sql = str(query)
             assert "unnest(eat.disabled_strategy_ids)" in sql
             assert "live_strategy_operator_events" in sql
+            assert "live_strategies_audit" in sql
             return self
 
         def fetchall(self):
@@ -736,6 +737,40 @@ def test_graduated_seat_stop_is_bounded_by_reconcile_or_authorized_reactivation(
         assert filtered == [_e("16:30")]
     filtered, _ = M.apply_risk_gate_to_bt_entries([_e("15:30"), _e("16:30")], 5, log)
     assert filtered == []
+
+
+@pytest.mark.parametrize("prior_day", [False, True])
+def test_legacy_reenable_bounds_graduation_disable_without_operator_event(prior_day):
+    passed = datetime(2026, 6, 21, 20) if prior_day else _dt("14:00")
+    enabled = datetime(2026, 6, 21, 22) if prior_day else _dt("15:00")
+
+    class DB:
+        def execute(self, query, params):
+            sql = str(query)
+            assert "FROM live_strategies_audit a" in sql
+            assert "a.before_state->>'is_enabled' = 'false'" in sql
+            assert "a.after_state->>'is_enabled' = 'true'" in sql
+            assert "a.changed_at > (eat.passed_at AT TIME ZONE 'UTC')" in sql
+            return self
+
+        def fetchall(self):
+            # The legacy API supplied no operator activation event. The SQL
+            # returns the earliest durable row-audit reactivation instead.
+            return [(5, passed, "passed", None, enabled)]
+
+    log = {"lifecycle_stop_windows_by_strategy": {}}
+    M.hydrate_graduation_disable_evidence(DB(), date(2026, 6, 22), log)
+    later = [_e("16:00")]
+    assert M.apply_risk_gate_to_bt_entries(later, 5, log)[0] == later
+    category, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), later, [], log, 1
+    )
+    assert category is None, detail
+    assert M.classify_strategy_log_based(5, "mr", "ES.v.0", [], [], log)[0] != "D_RISK_GATE"
+    if prior_day:
+        assert log["graduation_disable_windows_by_strategy"] == {}
+    else:
+        assert log["graduation_disable_windows_by_strategy"][5] == [(passed, enabled)]
 
 
 def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
