@@ -28,6 +28,19 @@ describe('fast activation contract', () => {
     expect(parseFastActivation({ ...normal, account: { ...normal.account, drawdown_type: 'unknown' } }).ok).toBe(false);
   });
 
+  test('allows omitted risk limits but rejects invalid explicit risk limits', () => {
+    const { daily_loss_limit: _dailyLossLimit, max_drawdown: _maxDrawdown, ...configWithoutRiskLimits } = normal.config;
+    expect(parseFastActivation({ ...normal, config: configWithoutRiskLimits }).ok).toBe(true);
+
+    for (const riskLimit of ['daily_loss_limit', 'max_drawdown'] as const) {
+      for (const value of [null, NaN, Infinity, -1, 0]) {
+        const parsed = parseFastActivation({ ...normal, config: { ...normal.config, [riskLimit]: value } });
+        expect(parsed.ok).toBe(false);
+        if (!parsed.ok) expect(parsed.code).toBe('invalid_request');
+      }
+    }
+  });
+
   test('canonical request digest and durable ledger classification are deterministic', () => {
     const parsed = parseFastActivation(normal);
     if (!parsed.ok) throw new Error(parsed.error);

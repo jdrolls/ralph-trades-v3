@@ -290,21 +290,21 @@ export function validateContractSize(
   return ok(size);
 }
 
-export function assertRealSeatLimits(args: {
+/**
+ * Compatibility helper for callers that still pass real-seat context.
+ *
+ * Activation no longer invents or requires internal DLL/MDD breakers: a
+ * configured positive daily_loss_limit remains enforceable, while NULL/0
+ * represents an intentionally absent limit. The database trigger formerly
+ * enforcing these fields is removed by the #2022 forward migration.
+ */
+export function assertRealSeatLimits(_args: {
   isRealSeat: boolean;
   isEnabled: boolean;
   dailyLossLimit: number | null;
   maxDrawdown: number | null;
 }): ParseResult<true> {
-  if (!args.isRealSeat || !args.isEnabled) return ok(true);
-  const dllOk = args.dailyLossLimit != null && args.dailyLossLimit > 0;
-  const mddOk = args.maxDrawdown != null && args.maxDrawdown > 0;
-  if (dllOk && mddOk) return ok(true);
-  return fail(
-    422,
-    'Real seats require daily_loss_limit and max_drawdown both set and > 0',
-    'real_seat_breaker_required',
-  );
+  return ok(true);
 }
 
 /**

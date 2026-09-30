@@ -5,6 +5,7 @@ import PropFarmActivationModal, {
   activationReceiptTone,
   buildFastActivationRequest,
   isPendingActivationReceipt,
+  RiskBreakerExplanation,
   validateFastActivationDraft,
 } from './PropFarmActivationModal';
 import { createSubmitGuard } from './EnableLiveModal';
@@ -81,6 +82,14 @@ describe('PropFarmActivationModal receipt and submit guard', () => {
     expect(isPendingActivationReceipt({ ...base, outcome: 'waiting_for_executor' })).toBe(true);
     expect(isPendingActivationReceipt({ ...base, outcome: 'blocked', committed: false })).toBe(false);
     expect(activationReceiptTone({ ...base, outcome: 'conflict', committed: false })).toBe('red');
+  });
+
+  test('renders the daily-loss breaker and drawdown-reference distinction', () => {
+    const html = renderToStaticMarkup(React.createElement(RiskBreakerExplanation));
+    expect(html).toContain('Only a positive Daily Loss Limit configured for this seat is Ralph');
+    expect(html).toContain('enforced internal money-path breaker.');
+    expect(html).toContain('Max drawdown is stored for reference and telemetry, not an additional firm-floor or Ralph entry veto.');
+    expect(html).toContain('Broker and firm restrictions remain separate and authoritative.');
   });
 
   test('renders a labelled dialog while its attended activation inventory loads', () => {

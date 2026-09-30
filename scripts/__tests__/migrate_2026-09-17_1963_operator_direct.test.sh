@@ -130,6 +130,9 @@ UPDATE live_strategies SET is_enabled=true WHERE id BETWEEN 196310 AND 196318;
 # Drive the actual Bun orchestrator against the isolated database and a Copier
 # fixture. No executor is running, so the deterministic expected result is a
 # one-second timeout *after* enablement. A replay must retain assignment/auth IDs.
+# Give the selected winner a measured stop so the optional floor SELECT really
+# runs; this fixture intentionally has no floor table.
+psql_q "UPDATE winners SET parameters='{\"sl_ticks\":10}'::jsonb WHERE name='Edge rejected';" >/dev/null
 COPIER_XML="${TMPDIR:-/tmp}/operator-direct-1963-$$-$RANDOM.xml"
 cat >"$COPIER_XML" <<'XML'
 <Workspace><ApexCopierRootNode><Controls><account>Broker-101</account><instrument>ES DEC26</instrument></Controls><Account1><account>Follower-101</account><onoff>true</onoff></Account1></ApexCopierRootNode></Workspace>
@@ -140,6 +143,7 @@ CLI_OUT=$(DATABASE_URL="postgres://postgres:t@127.0.0.1:${HOST_PORT}/ralph" POST
 CLI_RC=$?
 set +e
 [ "$CLI_RC" -eq 1 ] && [ "$(printf '%s' "$CLI_OUT" | jq -r '.verdict')" = "timeout" ] && [ "$(printf '%s' "$CLI_OUT" | jq -r '.enabled')" = "true" ] && pass "CLI enables exact assignment before bounded ACK timeout" || fail "CLI integration result was unexpected: rc=$CLI_RC output=$CLI_OUT"
+[ "$(printf '%s' "$CLI_OUT" | jq -r '.warnings[]?' | rg -c '^stop_floor_proxy:floor_lookup_failed;broker_rejection_risk$')" = "1" ] && pass "missing optional floor table is reported after commit without veto" || fail "missing floor telemetry did not produce a distinct warning: $CLI_OUT"
 CLI_ASSIGNMENT=$(printf '%s' "$CLI_OUT" | jq -r '.assignmentId')
 CLI_REVISION=$(printf '%s' "$CLI_OUT" | jq -r '.authorizationRevision')
 # A prior matching ACK must not satisfy a new invocation/re-enable attempt.
@@ -161,8 +165,16 @@ CLI_REENABLE=$(DATABASE_URL="postgres://postgres:t@127.0.0.1:${HOST_PORT}/ralph"
   "$HOME/.bun/bin/bun" "$REPO_ROOT/scripts/operator-activate.ts" --strategy "Edge rejected" --master "Broker-101" --follower "Follower-101" --firm apex --authorize --replace --timeout-seconds 1 --copier-xml-file "$COPIER_XML")
 CLI_REENABLE_RC=$?
 set +e
-rm -f "$COPIER_XML"
 [ "$CLI_REENABLE_RC" -eq 1 ] && [ "$(printf '%s' "$CLI_REENABLE" | jq -r '.enabled')" = "true" ] && [ "$(psql_q "SELECT count(*) FROM live_strategy_operator_events WHERE live_strategy_id=${CLI_ASSIGNMENT} AND action='activate_direct'")" = "2" ] && pass "re-enabling a disabled replay records a fresh deployment event" || fail "re-enable audit was missing: $CLI_REENABLE"
+psql_try "UPDATE live_strategies SET is_enabled=false,daily_loss_limit=-10 WHERE id=${CLI_ASSIGNMENT};" >/dev/null
+set +e
+CLI_CORRUPT=$(DATABASE_URL="postgres://postgres:t@127.0.0.1:${HOST_PORT}/ralph" POSTGRES_HOST=127.0.0.1 POSTGRES_PORT="$HOST_PORT" POSTGRES_DB=ralph POSTGRES_USER=postgres POSTGRES_PASSWORD=t \
+  "$HOME/.bun/bin/bun" "$REPO_ROOT/scripts/operator-activate.ts" --strategy "Edge rejected" --master "Broker-101" --follower "Follower-101" --firm apex --authorize --replace --timeout-seconds 1 --copier-xml-file "$COPIER_XML")
+CLI_CORRUPT_RC=$?
+set +e
+[ "$CLI_CORRUPT_RC" -eq 1 ] && [ "$(printf '%s' "$CLI_CORRUPT" | jq -r '.verdict')" = "blocked_operational" ] && [ "$(printf '%s' "$CLI_CORRUPT" | jq -r '.operationalState[]?' | rg -c 'existing daily_loss_limit or max_drawdown cannot be negative')" = "1" ] && [ "$(psql_q "SELECT is_enabled FROM live_strategies WHERE id=${CLI_ASSIGNMENT}")" = "f" ] && pass "legacy replacement rejects corrupt persisted DLL before enablement" || fail "legacy replacement enabled or misclassified corrupt DLL: $CLI_CORRUPT"
+psql_q "UPDATE live_strategies SET daily_loss_limit=500 WHERE id=${CLI_ASSIGNMENT};" >/dev/null
+rm -f "$COPIER_XML"
 
 OUT=$(psql_try "INSERT INTO live_strategy_execution_authorizations(authorization_tier,live_strategy_id,authorization_revision,idempotency_key,winner_id,sim_account_id,allowed_gate_codes,edge_status_snapshot,execution_status_snapshot,configuration_snapshot,configuration_fingerprint,actor,reason) SELECT 'operator_direct',id,2,'direct-operational-1963',winner_id,sim_account_id,ARRAY['broker_not_ready'],(SELECT edge_status FROM winners WHERE id=winner_id),execution_status,live_strategy_configuration_snapshot(id),live_strategy_configuration_fingerprint(id),'operator','bad direct' FROM live_strategies WHERE id=196302;")
 [ $? -ne 0 ] && pass "direct authorization rejects operational gate" || fail "direct authorization accepted operational gate"
