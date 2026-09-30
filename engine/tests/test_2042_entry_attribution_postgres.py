@@ -556,3 +556,14 @@ def test_missing_immutable_order_account_never_follows_current_seat(pg, missing_
         cur.execute("UPDATE nt_executions SET matched_order_id=701 WHERE execution_id='x-no-pin'")
     pg.commit()
     assert _entry_evidence(701)["status"] == "live_order_identity_mismatch"
+
+
+@pytest.mark.parametrize("requested_quantity", [-1, 1.5])
+def test_corrupted_pending_quantity_cannot_book_a_valid_native_order(pg, requested_quantity):
+    _seed_accounts(pg)
+    _order(pg, 711, T0)
+    _fill(pg, "x-pending-quantity", "NT-PENDING-QTY", T0, 100.0, order_link=711)
+    _event(pg, "NT-PENDING-QTY", T0)
+    evidence = _entry_evidence(711, qty=requested_quantity)
+    assert evidence["status"] == "missing_identity"
+    assert "price" not in evidence
