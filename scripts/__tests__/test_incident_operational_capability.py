@@ -663,7 +663,10 @@ def test_proposal_target_and_operation_scope_must_match():
     (CapabilityOperation.BROKER_FLATTEN, OperationScope(account_id="SIM101", instrument="ES 12-26", quantity=1)),
     (CapabilityOperation.COPIER_CONTAIN, OperationScope(instrument="MNQ 09-26", feed="primary")),
     (CapabilityOperation.COPIER_RESUME, OperationScope(instrument="MNQ 09-26", feed="primary")),
-    (CapabilityOperation.COPIER_REPAIR, OperationScope(copier_id="sim-topology-a")),
+    (CapabilityOperation.COPIER_REPAIR, OperationScope(
+        host="nt-windows", account_id="SimRalph-147", instrument="ES 12-26",
+        copier_id="test-only:1617:SimRalph-test:ES:SimRalph-147",
+    )),
 ])
 def test_every_closed_operation_has_an_exact_scope_shape(operation, scope):
     assert capability._valid_scope(operation, scope) is True
@@ -679,10 +682,35 @@ def test_scoped_feed_operations_cannot_select_an_unbound_provider(operation):
     assert capability._valid_scope(operation, scope) is False
 
 
-def test_copier_repair_requires_provider_to_remain_unbound():
+def test_copier_repair_requires_exact_reserved_route_scope():
+    exact = OperationScope(
+        host="nt-windows", account_id="SimRalph-147", instrument="ES 12-26",
+        copier_id="test-only:1617:SimRalph-test:ES:SimRalph-147",
+    )
+    assert capability._valid_scope(CapabilityOperation.COPIER_REPAIR, exact) is True
+    for field, value in (
+        ("host", "nt-01"),
+        ("account_id", "SimRalph-146"),
+        ("instrument", "ES"),
+        ("copier_id", "test-only:1617:SimRalph-test:ES:SimRalph-146"),
+    ):
+        assert capability._valid_scope(
+            CapabilityOperation.COPIER_REPAIR, replace(exact, **{field: value})
+        ) is False
+
+
+def test_copier_repair_rejects_unbound_and_extra_scope_fields():
+    exact = OperationScope(
+        host="nt-windows", account_id="SimRalph-147", instrument="ES 12-26",
+        copier_id="test-only:1617:SimRalph-test:ES:SimRalph-147",
+    )
     assert capability._valid_scope(
         CapabilityOperation.COPIER_REPAIR,
-        OperationScope(copier_id="sim-topology-a", provider="other-provider"),
+        replace(exact, provider="ninjatrader"),
+    ) is False
+    assert capability._valid_scope(
+        CapabilityOperation.COPIER_REPAIR,
+        replace(exact, feed="primary"),
     ) is False
 
 
