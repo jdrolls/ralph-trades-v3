@@ -338,7 +338,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                         {
                             result.ReservedMasterPresent = true;
                             result.ReservedMasterCount++;
-                            if (!Object.ReferenceEquals(ExactTabContent(tabControls[0].SelectedItem), tab)) { result.Complete = false; continue; }
+                            if (!Object.ReferenceEquals(ExactTabContent(tabControls[0].SelectedItem, apexAssembly), tab)) { result.Complete = false; continue; }
                             result.TargetTabSelected = true;
                             InspectTargetTab(tab, tabControls[0], instruments[0].Instrument, result);
                         }

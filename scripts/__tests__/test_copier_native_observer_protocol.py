@@ -183,3 +183,32 @@ def test_menu_bridge_uses_fresh_native_root_and_structural_guard_without_title_i
     assert source.index('$null=Assert-FreshRoot $rootRuntimeId', source.index('$structureBeforeInvoke=Get-StructuralSignature')) < source.index('$pattern.Invoke()')
     assert source.count('$pattern.Invoke()') == 1
     assert '.Select()' not in source and '.SetValue(' not in source
+
+
+def test_menu_bridge_revalidates_exact_nt_process_identity_before_every_root_check():
+    source = (Path(__file__).resolve().parents[2] / "scripts/ninjatrader-provisioning/Invoke-RalphCopierNativeObserver.ps1").read_text()
+    definition = re.search(r"function Assert-Target\s*\{(?P<body>.*?)\n\s*\}", source, re.S)
+    assert definition is not None
+    for proof in ("Get-Process -Id $ExpectedProcessId", "ProcessName -cne 'NinjaTrader'",
+                  "SessionId -ne $ExpectedSessionId", "StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks"):
+        assert proof in definition.group("body")
+    assert source.count("Assert-Target") >= 2
+    assert source.index("function Assert-Target") < source.index("function Assert-FreshRoot")
+
+
+def test_native_observer_exact_selected_tab_binding_supplies_loaded_vendor_assembly():
+    source = (Path(__file__).resolve().parents[2] / "services/nt-webhook/RalphCopierNativeObserver.cs").read_text()
+    assert "ExactTabContent(tabControls[0].SelectedItem, apexAssembly)" in source
+    signature = re.search(r"private static DependencyObject ExactTabContent\(([^)]*)\)", source)
+    assert signature is not None
+    assert signature.group(1).count("Assembly apexAssembly") == 1
+
+
+def test_powershell_target_guard_runtime_regression_extracts_only_guard_function():
+    root = Path(__file__).resolve().parents[2]
+    test_source = (root / "scripts/__tests__/Test-NativeObserverTargetGuard.ps1").read_text()
+    assert "Parser]::ParseFile($sourcePath" in test_source
+    assert "FunctionDefinitionAst" in test_source and "Name -ceq 'Assert-Target'" in test_source
+    assert "Invoke-Expression $matches[0].Extent.Text" in test_source
+    assert "function Get-Process" in test_source
+    assert "observer_guard_accepted_changed_identity" in test_source

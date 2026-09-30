@@ -19,9 +19,12 @@ public static class NativeMenuBridge {
 '@
 try {
  if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -ne $ExpectedSessionId) { throw 'identity' }
- $target=Get-Process -Id $ExpectedProcessId -ErrorAction Stop
- if ($target.ProcessName -cne 'NinjaTrader' -or $target.SessionId -ne $ExpectedSessionId -or
-     $target.StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks) { throw 'identity' }
+ function Assert-Target {
+   $target=Get-Process -Id $ExpectedProcessId -ErrorAction Stop
+   if ($target.ProcessName -cne 'NinjaTrader' -or $target.SessionId -ne $ExpectedSessionId -or
+       $target.StartTime.ToUniversalTime().Ticks.ToString() -cne $ExpectedStartTicks) { throw 'identity' }
+ }
+ Assert-Target
  Add-Type -AssemblyName UIAutomationClient; Add-Type -AssemblyName UIAutomationTypes
  $expectedHwnd=[IntPtr]($WindowHandle -band 0xFFFFFFFFL)
  $guardWatch=[Diagnostics.Stopwatch]::StartNew()
