@@ -644,9 +644,10 @@ def test_split_native_entry_with_exact_live_order_link_can_close_and_book_pnl():
         )
         for row in entry_rows
     ]
-    def lookup(lifetime_rows):
+    def lookup(lifetime_rows, events=None):
         cm, _ = _patched_closure_proof_db(
-            [exit_fill], [close_event, entry_event], lifetime_rows=lifetime_rows,
+            [exit_fill], [close_event, entry_event] if events is None else events,
+            lifetime_rows=lifetime_rows,
             linked_entry_rows=linked_entry_rows,
             native_entry_cluster_rows=native_entry_cluster_rows,
         )
@@ -671,6 +672,12 @@ def test_split_native_entry_with_exact_live_order_link_can_close_and_book_pnl():
     assert bound_evidence[0]["status"] == "matched", bound_evidence
 
     assert exit_price == 103.25
+    # Identical duplicate Filled deliveries are still non-unique lifecycle
+    # evidence and must not authorize a native exit or P&L booking.
+    assert lookup(
+        [*entry_rows, exit_fill],
+        events=[close_event, entry_event, entry_event],
+    ) == 0.0
     # A same-contract extra entry from a different native/source order makes
     # the durable position ambiguous, even when the exact split order itself
     # has enough quantity to compose the exit.

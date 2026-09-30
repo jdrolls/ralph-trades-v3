@@ -16395,7 +16395,10 @@ class StrategyExecutor:
                     str(event.instrument or "").strip().upper(),
                     str(event.account or "").strip().casefold(), event_time,
                 ))
-            if invalid_lifecycle or len(lifecycle_signatures) != 1:
+            # Even byte-for-byte duplicate Filled rows are not a unique proof:
+            # they can be retries or reused native IDs. Reconciliation must
+            # provide exactly one durable Filled lifecycle event for this order.
+            if invalid_lifecycle or len(lifecycle) != 1 or len(lifecycle_signatures) != 1:
                 return {"status": "native_lifecycle_unverified", "count": len(rows)}
             return {
                 "status": "matched", "price": total_value / total_quantity,
