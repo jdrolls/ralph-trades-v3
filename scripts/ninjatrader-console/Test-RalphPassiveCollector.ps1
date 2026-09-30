@@ -8,13 +8,15 @@ param(
  [switch]$Scoped,
  [switch]$ViewNavigation,
  [switch]$ErrorInspection,
- [switch]$NativeObserver
+ [switch]$NativeObserver,
+ [switch]$NativeCapture
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 try {
- if (($ErrorInspection -and ($Scoped -or $ViewNavigation -or $NativeObserver)) -or
-     ($NativeObserver -and ($Scoped -or $ViewNavigation))) { throw 'mutually_exclusive_manifest_modes' }
+ if (($ErrorInspection -and ($Scoped -or $ViewNavigation -or $NativeObserver -or $NativeCapture)) -or
+     ($NativeObserver -and ($Scoped -or $ViewNavigation -or $NativeCapture)) -or
+     ($NativeCapture -and ($Scoped -or $ViewNavigation))) { throw 'mutually_exclusive_manifest_modes' }
  Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -69,6 +71,19 @@ public static class RalphPassiveConsoleNative {
      'ninjatrader-console\Test-RalphPassiveCollector.ps1',
      'ninjatrader-provisioning\Invoke-RalphCopierNativeObserver.ps1')
    $paths += Join-Path (Join-Path $root 'passive-collector\addons') 'RalphCopierNativeObserver.cs'
+ }
+ if ($NativeCapture) {
+   $sourceNames += @('copier_native_observer_protocol.py','copier_native_capture_v1.py',
+     'copier_observation_store.py','migrate_2026-09-30_1617_native_capture_v1.sql',
+     'ninjatrader-console\collect_native_copier_observation.py',
+     'ninjatrader-console\collect_native_copier_preaction_capture.py',
+     'ninjatrader-console\nt_ui_lease.py','ninjatrader-console\record_computer_use.py',
+     'ninjatrader-console\nt_recovery_drill.py','ninjatrader-console\collect_copier_structure.py',
+     'ninjatrader-console\Test-RalphPassiveCollector.ps1',
+     'ninjatrader-provisioning\Invoke-RalphCopierNativeObserver.ps1')
+   $paths += @((Join-Path $root 'native-observer'),(Join-Path $root 'passive-collector\addons'))
+   $paths += (Join-Path (Join-Path $root 'passive-collector\addons') 'RalphCopierNativeObserver.cs')
+   $paths += (Join-Path (Join-Path $root 'passive-collector\addons') 'RalphNativeCaptureSigner.cs')
  }
  foreach ($name in $sourceNames) { $paths += Join-Path (Join-Path $root 'passive-collector\scripts') $name }
  foreach ($path in $paths) {

@@ -42,6 +42,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string ResponseTempPath = @"C:\ProgramData\RalphSharedConsole\native-observer\response.json.tmp";
         private const string RequestOwner = "copier-native-observation";
         private const string ApexAssemblyName = "Apex.Phoenix.NT8";
+        private const string NativeObserverId = "ralph-native-copier-observer";
+        private const string NativeObserverHost = "nt-windows";
+        private const string NativeObserverSession = "administrator-interactive-console";
         private const string ApexWindowTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierWindow";
         private const string ApexTabTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierTab";
         private static readonly Guid ApexAssemblyMvid = new Guid("b136c905-d8b2-4f13-8fcd-ffbf3bb8e66a");
@@ -133,7 +136,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (info.Length < 2 || info.Length > 2048 || (DateTime.UtcNow - info.LastWriteTimeUtc).TotalSeconds > 5) return;
 
             JObject request = JObject.Parse(File.ReadAllText(RequestPath, Encoding.UTF8));
-            string[] requestFields = { "version", "nonce", "process_id", "session_id", "start_ticks", "window_handle", "owner", "lease_generation" };
+            string[] baseRequestFields = { "version", "nonce", "process_id", "session_id", "start_ticks", "window_handle", "owner", "lease_generation" };
+            string[] captureRequestFields = { "version", "nonce", "process_id", "session_id", "start_ticks", "window_handle", "owner", "lease_generation",
+                "phase", "copier_id", "durable_intent_id", "execution_claim_id", "pre_action_observation_id", "grant_id", "lease_id",
+                "action_plan_digest", "desired_topology_digest", "exclusion_attestation_digest" };
+            bool captureRequest = ExactString(request, "phase", 32) == "pre_action";
+            string[] requestFields = captureRequest ? captureRequestFields : baseRequestFields;
             if (!request.Properties().Select(p => p.Name).OrderBy(s => s, StringComparer.Ordinal)
                     .SequenceEqual(requestFields.OrderBy(s => s, StringComparer.Ordinal), StringComparer.Ordinal)) return;
             string nonce = ExactString(request, "nonce", 32);
@@ -141,6 +149,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 ExactInt(request, "version") != 1 || ExactInt(request, "process_id") != Process.GetCurrentProcess().Id ||
                 ExactInt(request, "session_id") != Process.GetCurrentProcess().SessionId ||
                 ExactLong(request, "lease_generation") < 1 || ExactString(request, "owner", 64) != RequestOwner || !LeaseMatches(request)) return;
+            if (captureRequest && !ValidCaptureRequest(request)) return;
 
             long startTicks;
             using (Process process = Process.GetCurrentProcess())
@@ -158,7 +167,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             // produce multiple snapshots for one request.
             File.Delete(RequestPath);
             _deadlineTimestamp = DeadlineAfterMilliseconds(750);
-            Snapshot snapshot = CaptureInventory(new IntPtr(hwnd), ExactInt(request, "session_id"));
+            Snapshot snapshot = CaptureInventory(new IntPtr(hwnd), ExactInt(request, "session_id"),
+                captureRequest ? request : null);
             CheckDeadline(_deadlineTimestamp);
             if (!LeaseMatches(request)) throw new InvalidOperationException();
             string status = snapshot.Complete && snapshot.RootMatches && !snapshot.ReservedMasterPresent
@@ -168,7 +178,17 @@ namespace NinjaTrader.NinjaScript.AddOns
                   snapshot.RowSourceSetExact && snapshot.FollowerFound && snapshot.FollowerRatioOne &&
                   snapshot.FollowerCrossOff && snapshot.FollowerCopyOff
                     ? "reserved_master_candidate" : "not_ready";
-            JObject response = new JObject();
+            JObject response;
+            if (!captureRequest) response = new JObject();
+            else if (status != "reserved_master_candidate")
+                response = CaptureRefusal(nonce, "capture_not_ready");
+            else
+            {
+                try { response = BuildSignedPreActionCapture(request, snapshot, status, nonce, hwnd, startTicks); }
+                catch { response = CaptureRefusal(nonce, "signer_unavailable"); }
+            }
+            if (!captureRequest)
+            {
             response.Add("version", 1);
             response.Add("nonce", nonce);
             response.Add("status", status);
@@ -197,6 +217,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             response.Add("follower_copy_off", snapshot.FollowerCopyOff);
             response.Add("authoritative_topology", false);
             response.Add("complete", false);
+            }
             byte[] bytes = new UTF8Encoding(false).GetBytes(response.ToString(Formatting.None));
             bool ownsTemporary = false;
             try
@@ -217,6 +238,94 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (ownsTemporary && File.Exists(ResponseTempPath)) File.Delete(ResponseTempPath);
             }
+        }
+
+        private static bool ValidCaptureRequest(JObject request)
+        {
+            string[] uuidFields = { "durable_intent_id", "execution_claim_id", "grant_id", "lease_id" };
+            foreach (string field in uuidFields)
+            {
+                string value = ExactString(request, field, 36);
+                Guid parsed;
+                if (value == null || !Guid.TryParseExact(value, "D", out parsed) ||
+                    !String.Equals(parsed.ToString("D"), value, StringComparison.Ordinal)) return false;
+            }
+            string[] digestFields = { "action_plan_digest", "desired_topology_digest", "exclusion_attestation_digest" };
+            foreach (string field in digestFields)
+            {
+                string value = ExactString(request, field, 64);
+                if (value == null || value.Length != 64 || value.Any(ch => !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))) return false;
+            }
+            string observation = ExactString(request, "pre_action_observation_id", 256);
+            return ExactString(request, "phase", 32) == "pre_action" &&
+                   ExactString(request, "copier_id", 64) == "test-only:1617:SimRalph-test:ES:SimRalph-147" &&
+                   observation != null && observation.Length > 0 &&
+                   observation.All(ch => Char.IsLetterOrDigit(ch) || ch == '.' || ch == '_' || ch == ':' || ch == '-');
+        }
+
+        private static JObject BuildSignedPreActionCapture(JObject request, Snapshot snapshot,
+                                                            string status, string nonce, long hwnd,
+                                                            long startTicks)
+        {
+            if (status != "reserved_master_candidate" || !snapshot.Complete || !snapshot.RootMatches ||
+                !snapshot.RowSourceSetExact || String.IsNullOrEmpty(snapshot.SourceRosterDigest))
+                throw new InvalidOperationException();
+            JObject capture = new JObject();
+            capture.Add("protocol", "ralph-copier-native-capture-v1");
+            capture.Add("phase", "pre_action");
+            capture.Add("copier_id", ExactString(request, "copier_id", 64));
+            capture.Add("durable_intent_id", ExactString(request, "durable_intent_id", 36));
+            capture.Add("execution_claim_id", ExactString(request, "execution_claim_id", 36));
+            capture.Add("pre_action_observation_id", ExactString(request, "pre_action_observation_id", 256));
+            capture.Add("grant_id", ExactString(request, "grant_id", 36));
+            capture.Add("lease_id", ExactString(request, "lease_id", 36));
+            capture.Add("lease_generation", ExactLong(request, "lease_generation"));
+            capture.Add("nonce", nonce);
+            capture.Add("action_plan_digest", ExactString(request, "action_plan_digest", 64));
+            capture.Add("desired_topology_digest", ExactString(request, "desired_topology_digest", 64));
+            capture.Add("exclusion_attestation_digest", ExactString(request, "exclusion_attestation_digest", 64));
+            capture.Add("observer_key_id", RalphNativeCaptureSigner.KeyId);
+            capture.Add("observer_id", NativeObserverId);
+            capture.Add("observer_host", NativeObserverHost);
+            capture.Add("observer_session_id", NativeObserverSession);
+            capture.Add("native_pid", Process.GetCurrentProcess().Id);
+            capture.Add("native_process_start_ticks", startTicks);
+            capture.Add("native_root_hwnd", hwnd);
+            capture.Add("native_session_id", Process.GetCurrentProcess().SessionId);
+            capture.Add("captured_at", DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff+00:00", CultureInfo.InvariantCulture));
+            capture.Add("replay_id", "native-" + nonce);
+            capture.Add("apex_assembly_sha256", ApexAssemblySha256);
+            capture.Add("status", status);
+            capture.Add("inventory_stable", snapshot.Complete);
+            capture.Add("target_master_present", snapshot.ReservedMasterPresent);
+            capture.Add("reserved_master_count", snapshot.ReservedMasterCount);
+            capture.Add("target_tab_selected", snapshot.TargetTabSelected);
+            capture.Add("filter_empty", snapshot.TargetFilterEmpty);
+            capture.Add("instrument_exact", snapshot.TargetInstrumentExact);
+            capture.Add("expected_source_count", snapshot.ExpectedSourceCount);
+            capture.Add("row_count", snapshot.RowCount);
+            capture.Add("row_source_set_exact", snapshot.RowSourceSetExact);
+            capture.Add("follower_found", snapshot.FollowerFound);
+            capture.Add("follower_ratio_one", snapshot.FollowerRatioOne);
+            capture.Add("follower_cross_off", snapshot.FollowerCrossOff);
+            capture.Add("follower_copy_off", snapshot.FollowerCopyOff);
+            capture.Add("source_roster_digest", snapshot.SourceRosterDigest);
+            capture.Add("authoritative_topology", false);
+            capture.Add("signature", RalphNativeCaptureSigner.Sign(capture));
+            return capture;
+        }
+
+        private static JObject CaptureRefusal(string nonce, string code)
+        {
+            if (code != "capture_not_ready" && code != "signer_unavailable")
+                throw new InvalidOperationException();
+            JObject value = new JObject();
+            value.Add("protocol", "ralph-copier-native-capture-v1");
+            value.Add("phase", "pre_action");
+            value.Add("nonce", nonce);
+            value.Add("failure_code", code);
+            value.Add("authoritative_topology", false);
+            return value;
         }
 
         private static bool LeaseMatches(JObject request)
@@ -262,15 +371,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             public bool FollowerCrossOff;
             public bool FollowerCopyOn;
             public bool FollowerCopyOff;
+            public string SourceRosterDigest;
             public readonly List<object> Identity = new List<object>();
             public readonly List<string> SemanticRows = new List<string>();
         }
 
-        private static Snapshot CaptureInventory(IntPtr expectedRoot, int expectedSessionId)
+        private static Snapshot CaptureInventory(IntPtr expectedRoot, int expectedSessionId, JObject captureRequest)
         {
             Assembly apexAssembly = AssemblyProof();
-            Snapshot first = ReadInventory(expectedRoot, expectedSessionId, apexAssembly);
-            Snapshot second = ReadInventory(expectedRoot, expectedSessionId, apexAssembly);
+            Snapshot first = ReadInventory(expectedRoot, expectedSessionId, apexAssembly, captureRequest);
+            Snapshot second = ReadInventory(expectedRoot, expectedSessionId, apexAssembly, captureRequest);
             first.Complete = first.Complete && second.Complete &&
                 first.RootMatches && second.RootMatches &&
                 first.WindowCount == second.WindowCount && first.ApexWindowCount == second.ApexWindowCount &&
@@ -283,12 +393,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 first.TargetInstrumentExact == second.TargetInstrumentExact && first.RowSourceSetExact == second.RowSourceSetExact &&
                 first.FollowerFound == second.FollowerFound && first.FollowerRatioOne == second.FollowerRatioOne &&
                 first.FollowerCrossOff == second.FollowerCrossOff && first.FollowerCopyOn == second.FollowerCopyOn &&
-                first.FollowerCopyOff == second.FollowerCopyOff && SameIdentity(first.Identity, second.Identity) &&
+                first.FollowerCopyOff == second.FollowerCopyOff &&
+                String.Equals(first.SourceRosterDigest, second.SourceRosterDigest, StringComparison.Ordinal) &&
+                SameIdentity(first.Identity, second.Identity) &&
                 first.SemanticRows.SequenceEqual(second.SemanticRows, StringComparer.Ordinal);
             return first;
         }
 
-        private static Snapshot ReadInventory(IntPtr expectedRoot, int expectedSessionId, Assembly apexAssembly)
+        private static Snapshot ReadInventory(IntPtr expectedRoot, int expectedSessionId, Assembly apexAssembly,
+                                              JObject captureRequest)
         {
             Snapshot result = new Snapshot();
             try
@@ -419,6 +532,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             if (expected.Count > MaxRows) { result.Complete = false; return; }
             result.ExpectedSourceCount = expected.Count;
+            if (captureRequest != null)
+                result.SourceRosterDigest = RalphNativeCaptureSigner.DigestRoster(expected.Values,
+                    ExactString(captureRequest, "durable_intent_id", 36),
+                    ExactString(captureRequest, "execution_claim_id", 36),
+                    ExactString(captureRequest, "nonce", 32));
 
             List<RowState> rows = new List<RowState>();
             foreach (Panel panel in Descendants(viewer, MaxNodes, _deadlineTimestamp).OfType<Panel>())
