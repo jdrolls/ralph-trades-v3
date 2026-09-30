@@ -351,8 +351,10 @@ VERDICT=loaded
 # ------------------------------------------------------------------- reporting
 if $JSON; then
   esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-  printf '{"verdict":"%s","addon":"%s","host":"%s","expected_version":"%s","expected_sha256":"%s","deployed_sha256":"%s","assertions":{"source_current":"%s","assembly_compiled":"%s","process_loaded":"%s","configuration_ready":"%s"},"reasons":[' \
-    "$VERDICT" "$ADDON" "$(esc "$NT_ADDON_HOST")" "$(esc "$EXPECT_VERSION")" "$EXPECT_SHA" "$(esc "$CS_SHA")" "$A1" "$A2" "$A3" "$A4"
+  printf '{"verdict":"%s","addon":"%s","host":"%s","expected_version":"%s","expected_sha256":"%s","deployed_sha256":"%s","assertions":{"source_current":"%s","assembly_compiled":"%s","process_loaded":"%s"' \
+    "$VERDICT" "$ADDON" "$(esc "$NT_ADDON_HOST")" "$(esc "$EXPECT_VERSION")" "$EXPECT_SHA" "$(esc "$CS_SHA")" "$A1" "$A2" "$A3"
+  [[ "$ADDON" == tick-heartbeat ]] && printf ',"configuration_ready":"%s"' "$A4"
+  printf '},"reasons":['
   for i in "${!REASONS[@]}"; do
     [[ $i -gt 0 ]] && printf ','
     printf '"%s"' "$(esc "${REASONS[$i]}")"
