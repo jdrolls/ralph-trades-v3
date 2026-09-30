@@ -108,8 +108,11 @@ def _native_cluster_fits_order(cur, exec_row, params, order):
         total_quantity = 0
         order_time = _utc_naive(order["created_at"])
         expected_account = str(exec_row["account"] or "").strip().casefold()
+        pinned_account = str(order.get("effective_account") or "").strip().casefold()
         expected_instrument = str(exec_row["instrument"] or "").strip().upper()
         expected_side = exec_row["side"]
+        if not expected_account or not pinned_account or pinned_account != expected_account:
+            return False
         for row in cluster:
             quantity = int(row["linked_quantity"])
             fill_time = _utc_naive(row["nt_time"])
@@ -192,18 +195,12 @@ SELECT ne.quantity AS linked_quantity, ne.account, ne.instrument, ne.side,
 """
 
 ORDER_MATCH_SQL = """
-SELECT o.id, o.created_at, o.quantity AS order_quantity
+SELECT o.id, o.created_at, o.quantity AS order_quantity, o.effective_account
   FROM live_orders o
   JOIN live_strategies ls ON ls.id = o.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
- WHERE (
-       (NULLIF(BTRIM(o.effective_account), '') IS NOT NULL
-        AND LOWER(BTRIM(o.effective_account)) = LOWER(%(account)s))
-       OR
-       (NULLIF(BTRIM(o.effective_account), '') IS NULL
-        AND (LOWER(sa.name) = LOWER(%(account)s)
-             OR LOWER(sa.broker_account_name) = LOWER(%(account)s)))
-   )
+ WHERE NULLIF(BTRIM(o.effective_account), '') IS NOT NULL
+   AND LOWER(BTRIM(o.effective_account)) = LOWER(%(account)s)
    AND split_part(split_part(o.contract_symbol, '.', 1), ' ', 1) = %(root)s
    AND o.action = %(action)s
    AND LOWER(o.status) NOT IN ('rejected', 'failed', 'discarded', 'cancelled', 'canceled')
@@ -326,6 +323,10 @@ def try_match_to_order(cur, exec_row):
     native_order_id = str(exec_row.get("order_id") or "").strip()
     if not action:
         return None
+    if native_order_id == "0":
+        # Ralph's producer uses zero when no native NT order ID is available.
+        # It is never an identity, even if malformed lifecycle data contains 0.
+        return ("ambiguous", None)
     params = {
         "native_order_id": native_order_id,
         "account": exec_row["account"],
@@ -349,10 +350,7 @@ def try_match_to_order(cur, exec_row):
         linked_order_id = next(iter(linked_order_ids))
         first = siblings[0]
         for sibling in siblings:
-            order_account = (
-                sibling["effective_account"] or sibling["sim_broker_account_name"]
-                or sibling["sim_account_name"] or ""
-            )
+            order_account = str(sibling["effective_account"] or "").strip().casefold()
             if (
                 str(sibling["account"] or "").strip().casefold()
                     != str(exec_row["account"]).strip().casefold()
@@ -364,8 +362,8 @@ def try_match_to_order(cur, exec_row):
                 or sibling["action"] != action
                 or str(sibling["contract_symbol"] or "").replace(".v.0", "").split(" ", 1)[0]
                     != base_symbol(exec_row["instrument"])
-                or order_account.strip().casefold()
-                    != str(exec_row["account"]).strip().casefold()
+                or not order_account
+                or order_account != str(exec_row["account"]).strip().casefold()
                 or sibling["order_quantity"] != first["order_quantity"]
                 or sibling["created_at"] != first["created_at"]
             ):
@@ -475,10 +473,8 @@ def try_match_to_order(cur, exec_row):
                     and str(row["status"] or "").casefold() == "filled"
                     and str(row["account"] or "").strip().casefold()
                         == str(exec_row["account"]).strip().casefold()
-                    and str(
-                        row["effective_account"] or row["sim_broker_account_name"]
-                        or row["sim_account_name"] or ""
-                    ).strip().casefold() == str(exec_row["account"]).strip().casefold()
+                    and str(row["effective_account"] or "").strip().casefold()
+                        == str(exec_row["account"]).strip().casefold()
                     and base_symbol(row["instrument"] or "")
                         == base_symbol(exec_row["instrument"])
                     and str(row["instrument"] or "").strip().upper()
