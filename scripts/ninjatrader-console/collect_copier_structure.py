@@ -33,10 +33,15 @@ SCOPED_SOURCE_FILES = ('inspect_scoped_copier_discovery.py',
 VIEW_NAVIGATION_SOURCE_FILES = SCOPED_SOURCE_FILES + (
     'ninjatrader-console/collect_recorded_copier_view_navigation.py',
     'ninjatrader-provisioning/Inspect-RalphCopierViewNavigation.ps1',)
+ERROR_INSPECTION_SOURCE_FILES = ('inspect_known_nt_error.py',
+                       'ninjatrader-provisioning/Inspect-RalphKnownNtError.ps1',
+                       'ninjatrader-console/collect_known_nt_error.py')
 
 
-def native_preflight(identity, *, scoped=False, view_navigation=False):
+def native_preflight(identity, *, scoped=False, view_navigation=False, error_inspection=False):
     """Must precede even status(): a session-0 lease probe mutates the latch."""
+    if error_inspection and (scoped or view_navigation):
+        raise RecordingError('preflight modes are mutually exclusive')
     inspector.command(*identity)  # Same exact numeric identity validation.
     if sys.platform != 'win32' or SCRIPTS != CODE:
         raise RecordingError('collector requires its protected Windows installation')
@@ -48,6 +53,8 @@ def native_preflight(identity, *, scoped=False, view_navigation=False):
         if not scoped:
             raise RecordingError('view navigation requires scoped preflight')
         argv.append('-ViewNavigation')
+    if error_inspection:
+        argv.append('-ErrorInspection')
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -101,13 +108,18 @@ def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounde
 
 
 def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
-            coverage='bounded_prefix', extra_source_files=()):
+            coverage='bounded_prefix', extra_source_files=(), artifact_name='copier-structure.json'):
     extras = tuple(extra_source_files)
-    if extras and extras not in (SCOPED_SOURCE_FILES, VIEW_NAVIGATION_SOURCE_FILES):
-        raise RecordingError('collector source manifest is not the reviewed scoped set')
+    if artifact_name not in ('copier-structure.json', 'known-nt-error.json'):
+        raise RecordingError('collector artifact name is not a reviewed fixed name')
+    if extras and extras not in (SCOPED_SOURCE_FILES, VIEW_NAVIGATION_SOURCE_FILES,
+                                 ERROR_INSPECTION_SOURCE_FILES):
+        raise RecordingError('collector source manifest is not a reviewed fixed set')
     if extras:
         if extras == VIEW_NAVIGATION_SOURCE_FILES:
             native_preflight(identity, scoped=True, view_navigation=True)
+        elif extras == ERROR_INSPECTION_SOURCE_FILES:
+            native_preflight(identity, error_inspection=True)
         else:
             native_preflight(identity, scoped=True)
     else:
@@ -155,7 +167,7 @@ def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic
             raise RecordingError('passive inspection failed') from None
         # action() checks BEFORE its callback. This separate action therefore
         # checks lease/capture again after the bounded inspector has returned.
-        target = handle[0].metadata_path.with_name('copier-structure.json')
+        target = handle[0].metadata_path.with_name(artifact_name)
         digest = session.action(_save_structure, target, raw)
         structure.append(target)
         # Check again after filesystem publication, before marking success.

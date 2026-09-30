@@ -80,7 +80,7 @@ def test_scoped_collection_requests_scoped_acl_preflight(harness, monkeypatch):
 
 def test_unreviewed_extra_source_manifest_fails_before_preflight(harness, monkeypatch):
     monkeypatch.setattr(collector, 'native_preflight', lambda *_args, **_kwargs: pytest.fail('preflight must not run'))
-    with pytest.raises(RecordingError, match='reviewed scoped set'):
+    with pytest.raises(RecordingError, match='reviewed fixed set'):
         collector.collect(IDENTITY, extra_source_files=('future.py',))
 
 

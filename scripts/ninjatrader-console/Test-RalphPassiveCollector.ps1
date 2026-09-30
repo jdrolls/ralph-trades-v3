@@ -6,11 +6,13 @@ param(
  [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{16,19}$')][string]$ExpectedStartTicks,
  [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle,
  [switch]$Scoped,
- [switch]$ViewNavigation
+ [switch]$ViewNavigation,
+ [switch]$ErrorInspection
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 try {
+ if ($ErrorInspection -and ($Scoped -or $ViewNavigation)) { throw 'mutually_exclusive_manifest_modes' }
  Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -47,6 +49,11 @@ public static class RalphPassiveConsoleNative {
    if (-not $Scoped) { throw 'view_navigation_requires_scoped_manifest' }
    $sourceNames += @('ninjatrader-console\collect_recorded_copier_view_navigation.py',
      'ninjatrader-provisioning\Inspect-RalphCopierViewNavigation.ps1')
+ }
+ if ($ErrorInspection) {
+   $sourceNames += @('inspect_known_nt_error.py',
+     'ninjatrader-provisioning\Inspect-RalphKnownNtError.ps1',
+     'ninjatrader-console\collect_known_nt_error.py')
  }
  foreach ($name in $sourceNames) { $paths += Join-Path (Join-Path $root 'passive-collector\scripts') $name }
  foreach ($path in $paths) {

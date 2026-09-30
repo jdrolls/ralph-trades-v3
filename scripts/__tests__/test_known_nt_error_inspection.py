@@ -1,0 +1,236 @@
+"""Hermetic tests for fixed, read-only NinjaTrader error observation."""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS / 'ninjatrader-console'))
+sys.path.insert(0, str(SCRIPTS))
+import collect_copier_structure as recorder
+import collect_known_nt_error as collector
+import inspect_known_nt_error as observer
+
+IDENTITY = (42, 3, '638900000000000000', 123)
+TOKEN = 'a' * 64
+
+
+def _window(kind, **changes):
+    value = {
+        'window_kind': kind, 'is_passed_window': False, 'is_scope_root': False,
+        'is_visible': True, 'window_enabled': True, 'window_metadata_available': True,
+        'window_token': TOKEN, 'title_is_fixed_error': kind == 'error',
+        'modal_status': 'unavailable', 'owner_chain_proven': False,
+        'button_probe_status': 'not_applicable', 'ok_button_present': False,
+        'ok_button_enabled': False, 'classification': 'unknown',
+        'account_token': None, 'message_token': None,
+    }
+    value.update(changes)
+    return value
+
+
+def _observation(windows=None, *, passed_kind='error', passed_scope=False,
+                 scope_kind='apex_copier_v10_7_3', scope_verified=True):
+    windows = list(windows if windows is not None else [])
+    if not windows:
+        apex = _window('apex_copier_v10_7_3', is_scope_root=scope_verified)
+        error = _window('error', is_passed_window=True, modal_status='unavailable',
+                        button_probe_status='inspected', ok_button_present=True,
+                        ok_button_enabled=True,
+                        classification='known_administrators_only_order_error',
+                        account_token=TOKEN, message_token='b' * 64)
+        windows = [apex, error] if scope_verified else [error]
+    root_status = 'verified' if passed_scope else 'unsupported'
+    if root_status != 'verified' and scope_kind == 'ambiguous':
+        root_status = 'ambiguous'
+    passed = next(w for w in windows if w['is_passed_window'])
+    root = next((w for w in windows if w['is_scope_root']), None)
+    return {
+        'version': 1, 'status': 'bounded_read_only_inspection', 'authoritative': False,
+        'complete': False, 'process_id': IDENTITY[0], 'session_id': IDENTITY[1],
+        'process_start_ticks': IDENTITY[2], 'window_handle': IDENTITY[3],
+        'root_kind': passed_kind, 'root_status': root_status,
+        'scope_root_kind': scope_kind, 'scope_root_verified': scope_verified,
+        'root_is_verified': passed_scope,
+        'scope_root_hwnd': 456 if scope_verified else None,
+        'scope_root_title_kind': scope_kind,
+        'root_enabled': passed['window_enabled'], 'window_count': len(windows),
+        'windows': windows, 'captured_at': datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _error(**changes):
+    defaults = dict(button_probe_status='inspected', ok_button_present=True,
+                    ok_button_enabled=True,
+                    classification='known_administrators_only_order_error',
+                    account_token=TOKEN, message_token='b' * 64)
+    defaults.update(changes)
+    return _window('error', **defaults)
+
+
+def test_exact_known_message_shape_and_bounded_near_miss_rejection():
+    assert observer.classify_known_message(
+        'SimRalph-147, Order can be placed by administrators only') == (
+            'known_administrators_only_order_error', 'SimRalph-147')
+    assert observer.classify_known_message(
+        'SimRalph-147, Order can be placed by administrators only\r\naffected Order: Buy 2 Market') == (
+            'known_administrators_only_order_error', 'SimRalph-147')
+    near_misses = (
+        'SimRalph-147, order can be placed by administrators only',
+        'SimRalph-147, Order can be placed by administrators only\naffected Order: Buy 2 Market',
+        'SimRalph-147, Order can be placed by administrators only\r\naffected Order: Sell 2 Market',
+        'SimRalph-147, Order can be placed by administrators only extra',
+        'SimRalph-147, Order can be placed by administrators only\r\n\r\naffected Order: Buy 2 Market',
+        'SimRalph-147, Order can be placed by administrators only\r\naffected Order: Buy 2 Market\r\nprivate suffix',
+        ' SimRalph-147, Order can be placed by administrators only',
+    )
+    for message in near_misses:
+        assert observer.classify_known_message(message) == ('unknown', None)
+
+
+def test_error_passed_as_bootstrap_root_keeps_modal_even_if_apex_scope_is_resolved():
+    value = _observation()
+    raw = json.dumps(value, separators=(',', ':')).encode()
+    parsed = observer.validate(raw, *IDENTITY)
+    assert parsed['root_kind'] == 'error'
+    assert parsed['root_status'] == 'unsupported' and not parsed['root_is_verified']
+    assert parsed['scope_root_verified'] and parsed['scope_root_kind'] == 'apex_copier_v10_7_3'
+    assert any(w['window_kind'] == 'error' and w['classification'] ==
+               'known_administrators_only_order_error' for w in parsed['windows'])
+    assert 'SimRalph-147' not in raw.decode()
+    assert not ({'message', 'account', 'class_name', 'class_id', 'runtime_id', 'hwnd'} &
+                set(parsed['windows'][0]))
+
+
+def test_apex_bootstrap_can_be_verified_without_suppressing_error_candidate():
+    apex = _window('apex_copier_v10_7_3', is_passed_window=True, is_scope_root=True)
+    err = _error(modal_status='modal', owner_chain_proven=True)
+    value = _observation([apex, err], passed_kind='apex_copier_v10_7_3', passed_scope=True)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY)
+    assert parsed['root_is_verified'] and parsed['windows'][1]['owner_chain_proven']
+
+
+def test_unproven_nonmodal_error_candidate_is_preserved_as_diagnostic():
+    value = _observation([_window('apex_copier_v10_7_3', is_scope_root=True),
+                          _error(is_passed_window=True, modal_status='nonmodal', owner_chain_proven=False)])
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY)
+    assert parsed['windows'][1]['modal_status'] == 'nonmodal'
+    assert not parsed['windows'][1]['owner_chain_proven']
+
+
+def test_unsupported_root_without_resolved_scope_still_reports_all_visible_candidates():
+    value = _observation([_error(is_passed_window=True, modal_status='unavailable')],
+                         passed_kind='error', scope_kind='none', scope_verified=False)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY)
+    assert parsed['root_status'] == 'unsupported'
+    assert parsed['scope_root_hwnd'] is None
+    assert parsed['windows'][0]['window_kind'] == 'error'
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda v: v.update(process_id=43),
+    lambda v: v.update(complete=True),
+    lambda v: v.update(root_is_verified=True),
+    lambda v: v.update(scope_root_hwnd='456'),
+    lambda v: v['windows'][0].update(window_token='raw title'),
+    lambda v: v['windows'][1].update(account_token=None),
+    lambda v: v['windows'][1].update(is_visible=False),
+    lambda v: v['windows'][1].update(window_kind='Error'),
+    lambda v: v['windows'].pop(),
+])
+def test_schema_rejects_identity_authority_raw_or_incomplete_evidence(mutate):
+    value = _observation()
+    mutate(value)
+    with pytest.raises(observer.KnownErrorInspectionError):
+        observer.validate(json.dumps(value).encode(), *IDENTITY)
+
+
+def test_fixed_preflight_manifest_contains_exact_observer_sources():
+    assert collector.EXTRA_SOURCE_FILES == recorder.ERROR_INSPECTION_SOURCE_FILES
+    assert collector.EXTRA_SOURCE_FILES == (
+        'inspect_known_nt_error.py',
+        'ninjatrader-provisioning/Inspect-RalphKnownNtError.ps1',
+        'ninjatrader-console/collect_known_nt_error.py',
+    )
+    preflight = recorder.PREFLIGHT.read_text()
+    for name in collector.EXTRA_SOURCE_FILES:
+        assert name.replace('/', '\\') in preflight
+    assert '[switch]$ErrorInspection' in preflight
+    assert 'mutually_exclusive_manifest_modes' in preflight
+    command = observer.command(*IDENTITY)
+    assert command[5] == str(observer.CHILD)
+    assert command[-8:] == ['-ExpectedProcessId', '42', '-ExpectedSessionId', '3',
+                            '-ExpectedStartTicks', IDENTITY[2], '-WindowHandle', '123']
+    assert 'Operation' not in command and 'Message' not in command and 'Path' not in command
+
+
+def test_collector_uses_mandatory_recorder_and_fixed_diagnostic_artifact(monkeypatch):
+    calls = []
+    monkeypatch.setattr(recorder, 'collect', lambda identity, **kwargs: (
+        calls.append((identity, kwargs)) or {
+            'verdict': 'recorded_diagnostic_sample', 'authoritative_topology': False,
+            'evidence_hmac_sha256': TOKEN}))
+    result = collector.collect(IDENTITY, inspect_fn=lambda _: b'ignored')
+    identity, options = calls[0]
+    assert identity == IDENTITY
+    assert options['result_kind'] == 'known_error_inspection'
+    assert options['coverage'] == 'bounded_owned_modal_inspection'
+    assert options['extra_source_files'] == collector.EXTRA_SOURCE_FILES
+    assert options['artifact_name'] == 'known-nt-error.json'
+    assert options['inspect_fn'] is not None and 'focus_fn' not in options
+    assert result['authoritative'] is False and result['complete'] is False
+
+
+def test_error_preflight_selects_only_its_exact_manifest(monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    monkeypatch.setattr(recorder, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(recorder, 'SCRIPTS', recorder.CODE)
+    monkeypatch.setattr(recorder, 'assert_protected_root', lambda _root: calls.append('protected_root'))
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout=b'{"console_and_acl_verified":true}')
+    monkeypatch.setattr(recorder.subprocess, 'run', run)
+    recorder.native_preflight(IDENTITY, error_inspection=True)
+    argv, kwargs = calls[0]
+    assert argv[5] == str(recorder.PREFLIGHT)
+    assert argv[-1] == '-ErrorInspection' and '-Scoped' not in argv
+    assert kwargs['timeout'] == 5 and kwargs['stdin'] == recorder.subprocess.DEVNULL
+    assert calls[-1] == 'protected_root'
+    with pytest.raises(recorder.RecordingError, match='mutually exclusive'):
+        recorder.native_preflight(IDENTITY, scoped=True, error_inspection=True)
+    with pytest.raises(recorder.RecordingError, match='mutually exclusive'):
+        recorder.native_preflight(IDENTITY, scoped=True, view_navigation=True, error_inspection=True)
+
+
+def test_fixed_powershell_observer_is_read_only_and_resolves_known_roots():
+    source = observer.CHILD.read_text()
+    for forbidden in ('.Invoke()', 'InvokePattern', '.Select()', '.SetFocus()', 'SetValue(',
+                      'Toggle()', 'Scroll(', 'SendKeys', 'SetCursorPos', 'mouse_event',
+                      'CloseMainWindow', '.Close()', 'Set-Acl', 'Set-Content',
+                      'GetClassName', 'class_id', 'ClassId'):
+        assert forbidden not in source
+    assert 'EnumWindows' in source and 'Handles.Count >= 256' in source
+    assert 'WindowPattern]::Pattern).Current.IsModal' in source
+    assert 'GW_OWNER' in source
+    assert "'ApexCopierv10.7.3'" in source and "'Apex Copier v10.7.3'" in source
+    assert "($title -ceq 'Error')" in source
+    assert "-ceq 'OK'" in source
+    assert 'scope_root_hwnd' in source and 'scope_root_title_kind' in source
+    assert 'known_administrators_only_order_error' in source
+    assert "affected Order: Buy 2 Market" in source
+    assert 'MainWindowHandle' not in source
+    assert 'evidence-hmac.key' not in source
+    assert 'RandomNumberGenerator' in source and 'app-ui-unknown-v1:' in source
+
+
+def test_collector_cli_has_only_fixed_numeric_identity_arguments(monkeypatch, capsys):
+    monkeypatch.setattr(collector, 'collect', lambda _:
+                        (_ for _ in ()).throw(RuntimeError('private window text')))
+    assert collector.main(['--process-id', '42', '--session-id', '3', '--start-ticks', IDENTITY[2],
+                           '--window-handle', '123']) == 2
+    assert 'private window text' not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        collector.main(['--command', 'dismiss'])
