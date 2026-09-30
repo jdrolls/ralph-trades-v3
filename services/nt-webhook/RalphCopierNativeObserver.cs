@@ -521,7 +521,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private static Assembly AssemblyProof()
         {
             List<Assembly> matches = AppDomain.CurrentDomain.GetAssemblies()
-                .Where(assembly => String.Equals(assembly.GetName().Name, ApexAssemblyName, StringComparison.Ordinal))
+                .Where(candidate => String.Equals(candidate.GetName().Name, ApexAssemblyName, StringComparison.Ordinal))
                 .ToList();
             if (matches.Count != 1) throw new InvalidOperationException();
             Assembly assembly = matches[0];

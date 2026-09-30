@@ -204,6 +204,12 @@ def test_native_observer_exact_selected_tab_binding_supplies_loaded_vendor_assem
     assert signature.group(1).count("Assembly apexAssembly") == 1
 
 
+def test_native_observer_assembly_discovery_does_not_shadow_selected_local():
+    source = (Path(__file__).resolve().parents[2] / "services/nt-webhook/RalphCopierNativeObserver.cs").read_text()
+    assert ".Where(candidate => String.Equals(candidate.GetName().Name, ApexAssemblyName, StringComparison.Ordinal))" in source
+    assert "Assembly assembly = matches[0];" in source
+
+
 def test_observer_response_is_published_only_after_complete_temp_file_flush():
     source = (Path(__file__).resolve().parents[2] / "services/nt-webhook/RalphCopierNativeObserver.cs").read_text()
     assert "ResponseTempPath = @\"C:\\ProgramData\\RalphSharedConsole\\native-observer\\response.json.tmp\"" in source
