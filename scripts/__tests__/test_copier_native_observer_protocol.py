@@ -146,3 +146,40 @@ def test_native_tree_walk_caps_every_enumerated_child_before_type_filtering():
     for body, type_check in ((logical.group(1), "if (logicalChild is DependencyObject)"),
                              (items.group(1), "if (item is DependencyObject)")):
         assert body.index("CountChild(ref examinedChildren, limit, deadlineTimestamp);") < body.index(type_check)
+
+
+def test_addon_typed_root_binds_exact_window_runtime_handle_pid_session_and_visibility():
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "services/nt-webhook/RalphCopierNativeObserver.cs").read_text()
+    assert 'window.GetType().FullName != ApexWindowTypeName' in source
+    assert 'window.GetType().Assembly != apexAssembly' in source
+    assert 'window.GetType().Module.ModuleVersionId != ApexAssemblyMvid' in source
+    assert 'apexHandle == expectedRoot' in source
+    assert 'nativePid == (uint)Process.GetCurrentProcess().Id' in source
+    assert 'apex.IsVisible && apex.IsEnabled' in source
+    assert 'Process.GetCurrentProcess().SessionId == expectedSessionId' in source
+    assert 'matchingRoots == 1 && expectedRootVisibleAndEnabled' in source
+    assert 'ApexAssemblyMvid = new Guid("b136c905-d8b2-4f13-8fcd-ffbf3bb8e66a")' in source
+    assert 'ApexAssemblySha256 = "21be78bad0a98aa8622db2f3cf0454bd779ec16bf6cb9a9af58d91bc74ba0a47"' in source
+    assert 'using ApexWindow =' not in source and 'using ApexTab =' not in source
+    assert 'GetField(' not in source and 'MethodInfo' not in source
+
+
+def test_menu_bridge_uses_fresh_native_root_and_structural_guard_without_title_identity():
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "scripts/ninjatrader-provisioning/Invoke-RalphCopierNativeObserver.ps1").read_text()
+    assert '$root.Current.Name' not in source
+    assert 'IsWindowVisible($expectedHwnd)' in source
+    assert '$liveRoot.Current.NativeWindowHandle' in source
+    assert '$liveRoot.Current.ProcessId -ne $ExpectedProcessId' in source
+    assert 'Get-StructuralSignature' in source
+    assert "ClassNameProperty,'ApexCopierTab'" in source
+    assert '[System.Windows.Automation.ControlType]::TabItem' in source
+    assert 'if ($selected.Count -ne 1' in source
+    assert 'if ($provenGroups.Count -ne 1)' in source
+    assert '$structureBeforeInvoke=Get-StructuralSignature' in source
+    assert '$structureBeforeInvoke -cne $structureBefore' in source
+    assert 'Assert-FreshRoot $rootRuntimeId' in source
+    assert source.index('$null=Assert-FreshRoot $rootRuntimeId', source.index('$structureBeforeInvoke=Get-StructuralSignature')) < source.index('$pattern.Invoke()')
+    assert source.count('$pattern.Invoke()') == 1
+    assert '.Select()' not in source and '.SetValue(' not in source

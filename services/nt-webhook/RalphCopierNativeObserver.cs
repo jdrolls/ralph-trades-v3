@@ -14,6 +14,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
@@ -28,8 +29,6 @@ using Newtonsoft.Json.Linq;
 using NinjaTrader.Cbi;
 using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
-using ApexWindow = NinjaTrader.Gui.NinjaScript.ApexCopierWindow;
-using ApexTab = NinjaTrader.Gui.NinjaScript.ApexCopierTab;
 using System.Runtime.InteropServices;
 #endregion
 
@@ -41,6 +40,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string RequestPath = @"C:\ProgramData\RalphSharedConsole\native-observer\request.json";
         private const string ResponsePath = @"C:\ProgramData\RalphSharedConsole\native-observer\response.json";
         private const string RequestOwner = "copier-native-observation";
+        private const string ApexAssemblyName = "Apex.Phoenix.NT8";
+        private const string ApexWindowTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierWindow";
+        private const string ApexTabTypeName = "NinjaTrader.Gui.NinjaScript.ApexCopierTab";
+        private static readonly Guid ApexAssemblyMvid = new Guid("b136c905-d8b2-4f13-8fcd-ffbf3bb8e66a");
         private const string ApexAssemblySha256 = "21be78bad0a98aa8622db2f3cf0454bd779ec16bf6cb9a9af58d91bc74ba0a47";
         private const string MenuHeader = "Ralph read-only scoped observation";
         private const string MenuName = "RalphScopedObserve1617";
@@ -144,7 +147,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (ExactString(request, "start_ticks", 19) != startTicks.ToString(CultureInfo.InvariantCulture)) return;
             long hwnd;
             if (!Int64.TryParse(ExactString(request, "window_handle", 20), NumberStyles.None,
-                                CultureInfo.InvariantCulture, out hwnd) || hwnd <= 0) return;
+                                CultureInfo.InvariantCulture, out hwnd) || hwnd <= 0 || hwnd > UInt32.MaxValue) return;
             IntPtr actualHwnd = new WindowInteropHelper(sourceWindow).Handle;
             uint actualPid;
             if (actualHwnd == IntPtr.Zero ||
@@ -154,7 +157,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             // produce multiple snapshots for one request.
             File.Delete(RequestPath);
             _deadlineTimestamp = DeadlineAfterMilliseconds(750);
-            Snapshot snapshot = CaptureInventory(new IntPtr(hwnd));
+            Snapshot snapshot = CaptureInventory(new IntPtr(hwnd), ExactInt(request, "session_id"));
             CheckDeadline(_deadlineTimestamp);
             if (!LeaseMatches(request)) throw new InvalidOperationException();
             string status = snapshot.Complete && snapshot.RootMatches && !snapshot.ReservedMasterPresent
@@ -248,10 +251,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             public readonly List<string> SemanticRows = new List<string>();
         }
 
-        private static Snapshot CaptureInventory(IntPtr expectedRoot)
+        private static Snapshot CaptureInventory(IntPtr expectedRoot, int expectedSessionId)
         {
-            Snapshot first = ReadInventory(expectedRoot);
-            Snapshot second = ReadInventory(expectedRoot);
+            Assembly apexAssembly = AssemblyProof();
+            Snapshot first = ReadInventory(expectedRoot, expectedSessionId, apexAssembly);
+            Snapshot second = ReadInventory(expectedRoot, expectedSessionId, apexAssembly);
             first.Complete = first.Complete && second.Complete &&
                 first.RootMatches && second.RootMatches &&
                 first.WindowCount == second.WindowCount && first.ApexWindowCount == second.ApexWindowCount &&
@@ -269,7 +273,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             return first;
         }
 
-        private static Snapshot ReadInventory(IntPtr expectedRoot)
+        private static Snapshot ReadInventory(IntPtr expectedRoot, int expectedSessionId, Assembly apexAssembly)
         {
             Snapshot result = new Snapshot();
             try
@@ -279,31 +283,43 @@ namespace NinjaTrader.NinjaScript.AddOns
                 result.WindowCount = windows.Count;
                 result.Complete = true;
                 int matchingRoots = 0;
-                AssemblyProof();
+                bool expectedRootVisibleAndEnabled = false;
                 foreach (Window window in windows)
                 {
                     CheckDeadline(_deadlineTimestamp);
                     result.Identity.Add(window);
-                    ApexWindow apex = window as ApexWindow;
-                    if (apex == null || apex.GetType() != typeof(ApexWindow)) continue;
+                    if (window == null || window.GetType().FullName != ApexWindowTypeName ||
+                        window.GetType().Assembly != apexAssembly ||
+                        window.GetType().Module.ModuleVersionId != ApexAssemblyMvid) continue;
+                    Window apex = window;
                     result.ApexWindowCount++;
                     result.Identity.Add(apex);
-                    if (new WindowInteropHelper(apex).Handle == expectedRoot) matchingRoots++;
+                    IntPtr apexHandle = new WindowInteropHelper(apex).Handle;
+                    if (apexHandle == expectedRoot)
+                    {
+                        matchingRoots++;
+                        uint nativePid;
+                        bool nativeWindowMatches = GetWindowThreadProcessId(apexHandle, out nativePid) != 0 &&
+                            nativePid == (uint)Process.GetCurrentProcess().Id && IsWindow(apexHandle) && IsWindowVisible(apexHandle);
+                        expectedRootVisibleAndEnabled = nativeWindowMatches && apex.IsVisible && apex.IsEnabled &&
+                            Process.GetCurrentProcess().SessionId == expectedSessionId;
+                        if (!expectedRootVisibleAndEnabled) result.Complete = false;
+                    }
                     List<TabControl> tabControls = Descendants(apex, MaxNodes, _deadlineTimestamp).OfType<TabControl>().ToList();
                     if (tabControls.Count != 1) { result.Complete = false; continue; }
                     result.Identity.Add(tabControls[0]);
-                    List<ApexTab> tabs = new List<ApexTab>();
+                    List<DependencyObject> tabs = new List<DependencyObject>();
                     foreach (object tabItem in tabControls[0].Items)
                     {
                         CheckDeadline(_deadlineTimestamp);
                         result.Identity.Add(tabItem);
-                        ApexTab tab = ExactTabContent(tabItem);
+                        DependencyObject tab = ExactTabContent(tabItem, apexAssembly);
                         if (tab == null) { result.Complete = false; continue; }
                         tabs.Add(tab);
                     }
                     if (tabs.Count > MaxTabs) return new Snapshot();
                     result.TabCount += tabs.Count;
-                    foreach (ApexTab tab in tabs)
+                    foreach (DependencyObject tab in tabs)
                     {
                         CheckDeadline(_deadlineTimestamp);
                         result.Identity.Add(tab);
@@ -328,7 +344,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                         }
                     }
                 }
-                result.RootMatches = matchingRoots == 1;
+                result.RootMatches = matchingRoots == 1 && expectedRootVisibleAndEnabled;
                 result.Complete = result.Complete && result.RootMatches;
                 if (result.ApexWindowCount == 0 || result.TabCount == 0) result.Complete = false;
             }
@@ -336,14 +352,17 @@ namespace NinjaTrader.NinjaScript.AddOns
             return result;
         }
 
-        private static ApexTab ExactTabContent(object item)
+        private static DependencyObject ExactTabContent(object item, Assembly apexAssembly)
         {
-            ApexTab direct = item as ApexTab;
-            if (direct != null) return direct.GetType() == typeof(ApexTab) ? direct : null;
+            DependencyObject direct = item as DependencyObject;
+            if (direct != null && direct.GetType().FullName == ApexTabTypeName &&
+                direct.GetType().Assembly == apexAssembly && direct.GetType().Module.ModuleVersionId == ApexAssemblyMvid) return direct;
             TabItem wrapper = item as TabItem;
             if (wrapper == null || wrapper.GetType() != typeof(TabItem)) return null;
-            ApexTab content = wrapper.Content as ApexTab;
-            return content != null && content.GetType() == typeof(ApexTab) ? content : null;
+            DependencyObject content = wrapper.Content as DependencyObject;
+            return content != null && content.GetType().FullName == ApexTabTypeName &&
+                content.GetType().Assembly == apexAssembly && content.GetType().Module.ModuleVersionId == ApexAssemblyMvid
+                ? content : null;
         }
 
         private sealed class RowState
@@ -356,7 +375,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             public bool CopyOn;
         }
 
-        private static void InspectTargetTab(ApexTab tab, TabControl tabs, Instrument instrument, Snapshot result)
+        private static void InspectTargetTab(DependencyObject tab, TabControl tabs, Instrument instrument, Snapshot result)
         {
             List<ScrollViewer> viewers = Descendants(tab, MaxNodes, _deadlineTimestamp).OfType<ScrollViewer>().ToList();
             if (viewers.Count != 1 || viewers[0].Content == null) { result.Complete = false; return; }
@@ -484,9 +503,20 @@ namespace NinjaTrader.NinjaScript.AddOns
             return true;
         }
 
-        private static void AssemblyProof()
+        private static Assembly AssemblyProof()
         {
-            string location = typeof(ApexWindow).Assembly.Location;
+            List<Assembly> matches = AppDomain.CurrentDomain.GetAssemblies()
+                .Where(assembly => String.Equals(assembly.GetName().Name, ApexAssemblyName, StringComparison.Ordinal))
+                .ToList();
+            if (matches.Count != 1) throw new InvalidOperationException();
+            Assembly assembly = matches[0];
+            AssemblyName identity = assembly.GetName();
+            if (identity.Version != new Version(0, 0, 0, 0) ||
+                !String.IsNullOrEmpty(identity.CultureName) ||
+                (identity.GetPublicKeyToken() ?? new byte[0]).Length != 0 ||
+                assembly.ManifestModule.ModuleVersionId != ApexAssemblyMvid)
+                throw new InvalidOperationException();
+            string location = assembly.Location;
             using (FileStream stream = File.OpenRead(location))
             using (SHA256 sha = SHA256.Create())
             {
@@ -494,6 +524,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (!String.Equals(actual, ApexAssemblySha256, StringComparison.Ordinal))
                     throw new InvalidOperationException();
             }
+            return assembly;
         }
 
         private static IEnumerable<DependencyObject> Descendants(DependencyObject root, int limit, long deadlineTimestamp)
@@ -598,5 +629,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindowVisible(IntPtr hwnd);
     }
 }

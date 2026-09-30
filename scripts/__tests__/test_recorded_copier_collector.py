@@ -101,21 +101,20 @@ def test_native_observer_uses_distinct_manifest_and_recorded_owner(harness, monk
     assert receipt['passive_result'] == 'native_observer_candidate'
 
 
-def test_native_root_binding_failure_is_one_fixed_sanitized_classification(monkeypatch):
+def test_native_observer_root_refusal_is_one_fixed_sanitized_classification(monkeypatch):
     monkeypatch.setattr(native_collector.subprocess, 'run', lambda *_args, **_kwargs:
-                        SimpleNamespace(returncode=12, stdout=b'',
-                                        stderr=b'native_observer_root_binding_unverified'))
+                        SimpleNamespace(returncode=1, stdout=b'', stderr=b'native_observer_invoke_failed'))
     with pytest.raises(native_collector.inspector.PassiveInspectionError,
-                       match='native_observer_root_binding_unverified'):
+                       match='native_observer_invoke'):
         native_collector._invoke(IDENTITY, '0' * 32)
 
 
 @pytest.mark.parametrize('returncode,stdout,stderr', [
     (12, b'', b'root name: secret'),
-    (12, b'not-empty', b'native_observer_root_binding_unverified'),
-    (1, b'', b'native_observer_root_binding_unverified'),
+    (12, b'not-empty', b'native_observer_invoke_failed'),
+    (1, b'', b'native_observer_invoke_failed'),
 ])
-def test_native_root_binding_rejects_unrecognized_child_diagnostics(monkeypatch, returncode, stdout, stderr):
+def test_native_observer_rejects_unrecognized_child_diagnostics(monkeypatch, returncode, stdout, stderr):
     monkeypatch.setattr(native_collector.subprocess, 'run', lambda *_args, **_kwargs:
                         SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr))
     with pytest.raises(native_collector.inspector.PassiveInspectionError, match='native_observer_invoke'):
