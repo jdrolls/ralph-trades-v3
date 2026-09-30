@@ -1,0 +1,399 @@
+"""PostgreSQL regressions for native entry-fill ownership (#2042).
+
+Run against the guarded ephemeral database with ``RALPH_TEST_PG=docker``. Every
+test gets its own schema; the reconciler and executor issue their production SQL
+against the same small set of real PostgreSQL relations.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import uuid
+
+import pytest
+
+pytest.importorskip("psycopg2")
+pytest.importorskip("sqlalchemy")
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_file(module_name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+from src.live import executor as executor_mod  # noqa: E402
+
+reconciler = _load_file(
+    "_issue_2042_reconciler", ROOT / "services" / "nt-webhook" / "reconciler.py"
+)
+
+import psycopg2  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.engine import URL  # noqa: E402
+
+_guarded_connect = psycopg2.connect
+UTC = timezone.utc
+T0 = datetime(2026, 9, 30, 15, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def pg(monkeypatch):
+    if os.environ.get("RALPH_TEST_PG") != "docker":
+        pytest.skip("run with RALPH_TEST_PG=docker for isolated PostgreSQL coverage")
+    schema = "t2042_" + uuid.uuid4().hex
+    dbname = os.environ["POSTGRES_DB"]
+    user = os.environ["POSTGRES_USER"]
+    password = os.environ["POSTGRES_PASSWORD"]
+    host = os.environ["POSTGRES_HOST"]
+    port = int(os.environ["POSTGRES_PORT"])
+    options = f"-c search_path={schema},public"
+    control = _guarded_connect(
+        dbname=dbname, user=user, password=password, host=host, port=port
+    )
+    control.autocommit = True
+    try:
+        with control.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA "{schema}"')
+            cur.execute(f'SET search_path TO "{schema}", public')
+            cur.execute("""
+                CREATE TABLE sim_accounts (
+                    id integer PRIMARY KEY, name text NOT NULL,
+                    broker_account_name text
+                );
+                CREATE TABLE live_strategies (
+                    id integer PRIMARY KEY, sim_account_id integer NOT NULL
+                );
+                CREATE TABLE live_orders (
+                    id integer PRIMARY KEY, created_at timestamp without time zone NOT NULL,
+                    live_strategy_id integer NOT NULL, contract_symbol text NOT NULL,
+                    action text NOT NULL, quantity integer NOT NULL,
+                    effective_account text, entry_timing_mode text,
+                    status text NOT NULL DEFAULT 'Filled'
+                );
+                CREATE TABLE live_positions (
+                    id integer PRIMARY KEY, live_strategy_id integer NOT NULL,
+                    effective_account text, contract_symbol text NOT NULL,
+                    opened_at timestamp without time zone NOT NULL,
+                    closed_at timestamp without time zone,
+                    quantity integer NOT NULL, stop_order_id text, take_profit_order_id text
+                );
+                CREATE TABLE nt_executions (
+                    id bigserial PRIMARY KEY, execution_id text NOT NULL,
+                    order_id text, account text NOT NULL, instrument text NOT NULL,
+                    side text NOT NULL, price numeric, quantity numeric,
+                    nt_time timestamptz NOT NULL, received_at timestamptz NOT NULL,
+                    raw_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+                    reconciled_at timestamptz, classification text,
+                    matched_order_id integer, matched_position_id integer,
+                    entry_timing_mode text
+                );
+                CREATE TABLE nt_order_events (
+                    id bigserial PRIMARY KEY, order_id text NOT NULL,
+                    account text NOT NULL, instrument text NOT NULL,
+                    order_action text NOT NULL, order_state text NOT NULL,
+                    quantity numeric NOT NULL, nt_time timestamptz NOT NULL
+                );
+            """)
+        control.commit()
+    except Exception:
+        control.close()
+        raise
+
+    def connect_in_schema():
+        return _guarded_connect(
+            dbname=dbname, user=user, password=password, host=host, port=port,
+            options=options,
+        )
+
+    engine = create_engine(
+        URL.create(
+            "postgresql+psycopg2", username=user, password=password,
+            host=host, port=port, database=dbname,
+        ),
+        connect_args={"options": options},
+        pool_pre_ping=True,
+    )
+
+    @contextmanager
+    def db_session():
+        with engine.connect() as conn:
+            yield conn
+
+    monkeypatch.setattr(executor_mod, "get_db", db_session)
+    monkeypatch.setattr(reconciler.psycopg2, "connect", lambda *_a, **_kw: connect_in_schema())
+    monkeypatch.setattr(reconciler, "ORPHAN_GRACE_SECONDS", 300)
+    monkeypatch.setattr(reconciler, "ORPHAN_ALERT_THRESHOLD", 1000)
+
+    try:
+        yield control
+    finally:
+        engine.dispose()
+        with control.cursor() as cur:
+            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        control.close()
+
+
+def _seed_accounts(pg, *, reassigned=False):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sim_accounts VALUES (1, 'Sim-A', 'Broker-A'), "
+            "(2, 'Sim-B', 'Broker-B')"
+        )
+        cur.execute(
+            "INSERT INTO live_strategies VALUES (10, %s), (20, 1)",
+            (2 if reassigned else 1,),
+        )
+    pg.commit()
+
+
+def _order(pg, oid, created, *, qty=1, root="SI", account="Broker-A", sid=10):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_orders "
+            "(id, created_at, live_strategy_id, contract_symbol, action, quantity, effective_account, entry_timing_mode) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,'fast')",
+            (oid, created.replace(tzinfo=None), sid, f"{root}.v.0", "Buy", qty, account),
+        )
+    pg.commit()
+
+
+def _fill(pg, xid, native_id, when, price, qty=1, *, root="SI", account="Broker-A", order_link=None):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO nt_executions "
+            "(execution_id, order_id, account, instrument, side, price, quantity, nt_time, received_at, matched_order_id) "
+            "VALUES (%s,%s,%s,%s,'Long',%s,%s,%s,%s,%s)",
+            (xid, native_id, account, f"{root} DEC26", price, qty, when,
+             datetime.now(UTC), order_link),
+        )
+    pg.commit()
+
+
+def _event(pg, native_id, when, qty=1, *, root="SI", account="Broker-A"):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO nt_order_events "
+            "(order_id, account, instrument, order_action, order_state, quantity, nt_time) "
+            "VALUES (%s,%s,%s,'Buy','Filled',%s,%s)",
+            (native_id, account, f"{root} DEC26", qty, when),
+        )
+    pg.commit()
+
+
+def _entry_evidence(order_id, *, account="Broker-A", root="SI", qty=1, strategy_id=10):
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    return executor._lookup_bound_entry_fills(
+        order_id, account, root, "Buy", qty, strategy_id
+    )
+
+
+def _linked_rows(pg):
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT id, matched_order_id, classification FROM nt_executions ORDER BY id"
+        )
+        return cur.fetchall()
+
+
+def test_two_same_side_trips_split_fills_and_broker_clock_skew_stay_with_order(pg):
+    """Nearby same-side trips cannot share the old ±120s price window."""
+    _seed_accounts(pg)
+    _order(pg, 101, T0, qty=2)
+    _order(pg, 102, T0 + timedelta(seconds=80), qty=1)
+    # Native broker time precedes each Ralph dispatch/created_at timestamp.
+    _fill(pg, "x-101a", "NT-101", T0 - timedelta(seconds=8), 100.0)
+    _fill(pg, "x-101b", "NT-101", T0 - timedelta(seconds=5), 102.0)
+    _fill(pg, "x-102", "NT-102", T0 + timedelta(seconds=72), 300.0)
+    _event(pg, "NT-101", T0 - timedelta(seconds=5), qty=2)
+    _event(pg, "NT-102", T0 + timedelta(seconds=72))
+
+    reconciler.reconcile_once()
+
+    rows = _linked_rows(pg)
+    assert [(row[1], row[2]) for row in rows] == [
+        (101, "matched_order"), (101, "matched_order"), (102, "matched_order")
+    ]
+    first = _entry_evidence(101, qty=2)
+    second = _entry_evidence(102)
+    assert first["status"] == "matched"
+    assert first["native_order_id"] == "NT-101"
+    assert first["quantity"] == 2
+    assert first["price"] == pytest.approx(101.0)
+    assert first["nt_time"] == T0 - timedelta(seconds=8)
+    assert second["status"] == "matched"
+    assert second["native_order_id"] == "NT-102"
+    assert second["price"] == pytest.approx(300.0)
+    # The linked price is the broker basis consumed by P&L: (exit-entry)*qty*PV.
+    assert (103.0 - first["price"]) * first["quantity"] * 10 == pytest.approx(40.0)
+
+
+def test_multiple_native_order_ids_linked_to_one_live_order_fail_closed(pg):
+    _seed_accounts(pg)
+    _order(pg, 201, T0, qty=2)
+    _fill(pg, "x-201a", "NT-A", T0, 100.0, order_link=201)
+    _fill(pg, "x-201b", "NT-B", T0 + timedelta(seconds=1), 101.0, order_link=201)
+    _event(pg, "NT-A", T0, qty=2)
+    _event(pg, "NT-B", T0 + timedelta(seconds=1), qty=2)
+
+    evidence = _entry_evidence(201, qty=2)
+    assert evidence["status"] == "ambiguous_native_order"
+    assert "price" not in evidence
+    assert _entry_evidence(None, qty=2)["status"] == "missing_identity"
+    assert _entry_evidence(999, qty=2)["status"] == "unmatched"
+
+
+def test_one_native_order_id_linked_to_two_source_orders_is_ambiguous(pg):
+    _seed_accounts(pg)
+    _order(pg, 211, T0)
+    _order(pg, 212, T0 + timedelta(seconds=10))
+    _fill(pg, "x-shared-a", "NT-SHARED", T0, 100.0, order_link=211)
+    _fill(pg, "x-shared-b", "NT-SHARED", T0 + timedelta(seconds=10), 101.0, order_link=212)
+    _event(pg, "NT-SHARED", T0, qty=1)
+
+    first = _entry_evidence(211)
+    second = _entry_evidence(212)
+    assert first["status"] == "native_cluster_ambiguous"
+    assert second["status"] == "native_cluster_ambiguous"
+    assert "price" not in first and "price" not in second
+
+
+def test_late_extra_partial_for_full_native_order_cannot_fall_into_next_trip(pg):
+    _seed_accounts(pg)
+    _order(pg, 221, T0)
+    _order(pg, 222, T0 + timedelta(seconds=20))
+    _fill(pg, "x-full", "NT-FULL", T0, 100.0, order_link=221)
+    with pg.cursor() as cur:
+        cur.execute(
+            "UPDATE nt_executions SET reconciled_at=%s, classification='matched_order' "
+            "WHERE execution_id='x-full'",
+            (datetime.now(UTC),),
+        )
+    _fill(pg, "x-late-extra", "NT-FULL", T0 + timedelta(seconds=20), 999.0)
+    _event(pg, "NT-FULL", T0, qty=1)
+
+    reconciler.reconcile_once()
+
+    rows = _linked_rows(pg)
+    assert rows[0][1:] == (221, "matched_order")
+    assert rows[1][1:] == (None, None)
+    assert _entry_evidence(222)["status"] == "unmatched"
+
+
+@pytest.mark.parametrize(
+    ("price_sql", "quantity", "expected_status"),
+    [("'NaN'", 1, "live_order_identity_mismatch"), ("100.0", 0.5, "invalid_fill_quantity")],
+)
+def test_nonfinite_price_or_fractional_fill_quantity_is_not_bookable(
+    pg, price_sql, quantity, expected_status,
+):
+    _seed_accounts(pg)
+    _order(pg, 231, T0)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO nt_executions "
+            "(execution_id, order_id, account, instrument, side, price, quantity, nt_time, received_at, matched_order_id) "
+            f"VALUES ('x-invalid', 'NT-INVALID', 'Broker-A', 'SI DEC26', 'Long', {price_sql}, %s, %s, %s, 231)",
+            (quantity, T0, datetime.now(UTC)),
+        )
+    _event(pg, "NT-INVALID", T0, qty=1)
+
+    evidence = _entry_evidence(231)
+    assert evidence["status"] == expected_status
+    assert "price" not in evidence
+
+
+def test_lifecycle_fill_quantity_must_equal_live_order_quantity(pg):
+    _seed_accounts(pg)
+    _order(pg, 241, T0, qty=2)
+    _fill(pg, "x-lifecycle-short", "NT-SHORT", T0, 100.0, 2, order_link=241)
+    _event(pg, "NT-SHORT", T0, qty=1)
+
+    evidence = _entry_evidence(241, qty=2)
+    assert evidence["status"] == "native_lifecycle_unverified"
+    assert "price" not in evidence
+
+
+def test_ambiguous_same_side_order_candidates_remain_unlinked(pg):
+    _seed_accounts(pg)
+    _order(pg, 251, T0)
+    _order(pg, 252, T0 + timedelta(seconds=1))
+    _fill(pg, "x-ambiguous", "NT-AMB", T0 + timedelta(milliseconds=500), 100.0)
+    _event(pg, "NT-AMB", T0 + timedelta(milliseconds=500))
+
+    reconciler.reconcile_once()
+
+    row = _linked_rows(pg)[0]
+    assert row[1] is None
+    assert row[2] is None  # younger than orphan grace; ambiguity stays unresolved
+    assert _entry_evidence(251)["status"] == "unmatched"
+    assert _entry_evidence(252)["status"] == "unmatched"
+
+
+def test_unmatched_fill_recovers_when_its_order_arrives_within_grace(pg):
+    _seed_accounts(pg)
+    _fill(pg, "x-late-order", "NT-LATE", T0 - timedelta(seconds=3), 100.0)
+
+    reconciler.reconcile_once()
+    row = _linked_rows(pg)[0]
+    assert row[1:] == (None, None)
+
+    _order(pg, 271, T0, qty=1)
+    _event(pg, "NT-LATE", T0 - timedelta(seconds=3))
+    reconciler.reconcile_once()
+
+    row = _linked_rows(pg)[0]
+    assert row[1:] == (271, "matched_order")
+    assert _entry_evidence(271)["status"] == "matched"
+
+
+def test_si_entry_rejects_linked_sil_execution(pg):
+    _seed_accounts(pg)
+    _order(pg, 301, T0, root="SI")
+    _fill(pg, "x-301", "NT-SIL", T0, 28.5, root="SIL", order_link=301)
+    _event(pg, "NT-SIL", T0, root="SIL")
+
+    evidence = _entry_evidence(301, root="SI")
+    assert evidence["status"] == "live_order_identity_mismatch"
+    assert "price" not in evidence
+
+
+def test_reconciler_root_match_does_not_treat_sil_as_si(pg):
+    _seed_accounts(pg)
+    _order(pg, 311, T0, root="SI")
+    _order(pg, 312, T0, root="SIL")
+    _fill(pg, "x-311", "NT-SI", T0, 28.5, root="SI")
+    _event(pg, "NT-SI", T0, root="SI")
+
+    reconciler.reconcile_once()
+
+    row = _linked_rows(pg)[0]
+    assert row[1:] == (311, "matched_order")
+    assert _entry_evidence(311, root="SI")["status"] == "matched"
+    assert _entry_evidence(312, root="SIL")["status"] == "unmatched"
+
+
+def test_pinned_effective_account_survives_strategy_account_reassignment(pg):
+    """Current seat assignment cannot rewrite the account on an existing order."""
+    _seed_accounts(pg, reassigned=True)  # strategy now points at Sim-B
+    _order(pg, 401, T0, account="Broker-A")
+    _fill(pg, "x-401", "NT-401", T0 - timedelta(seconds=4), 100.0)
+    _event(pg, "NT-401", T0 - timedelta(seconds=4))
+
+    reconciler.reconcile_once()
+
+    row = _linked_rows(pg)[0]
+    assert row[1:] == (401, "matched_order")
+    evidence = _entry_evidence(401, account="Broker-A")
+    assert evidence["status"] == "matched"
+    assert evidence["price"] == pytest.approx(100.0)
+    assert _entry_evidence(401, account="Broker-B")["status"] == "live_order_identity_mismatch"
