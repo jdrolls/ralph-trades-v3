@@ -19,11 +19,23 @@ from this authenticated pre-action capture; any later terminal capture must
 match that immutable commitment. The standalone Python verifier separately
 requires expected values from its caller and never derives them from the same
 payload.
-The member tokens are HMAC-SHA256 values over a fixed domain tag, durable
-intent ID, execution claim ID, attempt nonce, and native account name; the
-canonical roster digest is SHA-256 over sorted member-token hex lines. This
-keeps the same account names comparable across captures for one claim while
-preventing stable cross-attempt account identifiers from being emitted.
+The roster digest matches the post-action v2 canonical model. It contains the
+fixed target member `{"identity":"SimRalph-147","kind":"target"}` and each
+non-target account as `{"identity":"<opaque hex>","kind":"other"}`. A
+non-target identity is HMAC-SHA256 over the domain tag
+`copier-observer-post-action-v2/other-identity`, durable intent ID, execution
+claim ID, attempt nonce, and native account name, separated by NUL bytes. The
+members are sorted by `kind` and `identity`; compact UTF-8 JSON with sorted
+object keys is then SHA-256 hashed. This keeps the roster comparable across
+pre- and post-action snapshots within one claim without emitting native names
+or stable cross-attempt identifiers.
+
+The AddOn reads its actual `Assembly.GetExecutingAssembly()` location hash and
+manifest-module MVID and checks them against a protected owner-installed
+activation receipt. Its source digest and the receipt digest are signed in the
+capture. The guarded ingestion compares all four AddOn artifact fields against
+the owner-enrolled native key row before appending the capture. No artifact
+hash or MVID is hardcoded as the current compiled AddOn identity.
 
 After verifying the signed capture against the locked current claim, exact
 reserved scope, pre-action observation, and fresh risk/grant/lease state, the
@@ -31,14 +43,17 @@ database function derives the immutable terminalizer `attempt_context` row from
 the signed payload. No caller-supplied context fields are used for that insert.
 The capture remains read-only evidence; this insert does not issue a dispatch
 permit, report action completion, attest to queue drain, or enable
-`COPIER_REPAIR`. Key rows are not seeded and this source preparation does not
-yet include the AddOn key-custody integration or a typed synchronous copier
-executor. Until both are independently implemented and reviewed, the ingestion
-function has no usable signing key and the capability remains unavailable.
+`COPIER_REPAIR`. Key rows and activation receipts are not seeded. The source
+defines protected key and build-receipt validation, but provisioning and the
+typed synchronous copier executor remain separate reviewed gates. The
+capability remains unavailable.
 Unknown or late UI callbacks remain unresolved; no claim-age timer is treated
 as proof of drain.
 
 The disposable PostgreSQL suite applies this migration twice after the v2
 terminal receipt migration. It verifies signature interoperability, claim and
-observation binding, one-use replay behavior, and that the capability role
-cannot read or insert native keys. It never calls a live database or host.
+observation binding, revoked pre-action key rejection and row-lock protection
+against concurrent revocation, one-use replay behavior, and that the
+capability role cannot read or insert native keys. It also checks that a v2
+terminal receipt uses the roster commitment inserted by signed native capture.
+It never calls a live database or host.

@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Event, Thread
+import time
 from uuid import UUID
 
 import pytest
@@ -48,6 +50,7 @@ def test_signed_native_capture_is_append_only_exactly_claim_bound_and_capability
                          KEY.expected_activation_receipt_digest, SECRET))
             cur.execute("""SELECT i.execution_claimed_at,i.grant_id,i.lease_id,i.owner_id,
                        o.observation_id,o.repair_plan_digest,o.desired_topology_digest,
+                       o.observer_key_id,
                        o.exclusion_attestation_digest
                   FROM public.production_capability_intents i
                   JOIN public.production_capability_copier_observations o ON o.durable_intent_id=i.intent_id
@@ -55,7 +58,8 @@ def test_signed_native_capture_is_append_only_exactly_claim_bound_and_capability
             context = cur.fetchone()
         admin.commit()
         assert context is not None
-        (claimed_at, grant_id, lease_id, _owner, observation_id, plan, desired, exclusions) = context
+        (claimed_at, grant_id, lease_id, _owner, observation_id, plan, desired,
+         preaction_key_id, exclusions) = context
         capture = {
             "protocol": native.PROTOCOL, "phase": "pre_action", "copier_id": native.COPIER_ID,
             "durable_intent_id": str(INTENT), "execution_claim_id": str(CLAIM),
@@ -81,6 +85,21 @@ def test_signed_native_capture_is_append_only_exactly_claim_bound_and_capability
         }
         capture["signature"] = native.sign_native_capture(capture, SECRET)
         encoded = json.dumps(capture, sort_keys=True, separators=(",", ":"))
+        # A revoked pre-action key must reject capture even though the native
+        # capture's own signature remains valid.
+        with admin.cursor() as cur:
+            cur.execute("UPDATE public.production_capability_copier_observer_keys SET active=false WHERE key_id=%s",
+                        (preaction_key_id,))
+        admin.commit()
+        with cap.cursor() as cur:
+            cur.execute("SELECT public.production_capability_record_copier_native_capture_v1(%s::jsonb,%s)",
+                        (encoded, capture["signature"]))
+            assert cur.fetchone()[0] is False
+        cap.rollback()
+        with admin.cursor() as cur:
+            cur.execute("UPDATE public.production_capability_copier_observer_keys SET active=true WHERE key_id=%s",
+                        (preaction_key_id,))
+        admin.commit()
         with cap.cursor() as cur:
             cur.execute("""SELECT has_table_privilege(current_user,
                 'public.production_capability_copier_native_observer_keys_v1','SELECT'),
@@ -90,7 +109,44 @@ def test_signed_native_capture_is_append_only_exactly_claim_bound_and_capability
             cur.execute("SELECT public.production_capability_record_copier_native_capture_v1(%s::jsonb,%s)",
                         (encoded, capture["signature"]))
             assert cur.fetchone()[0] is True
+            # The successful ingestion retains the pre-action key FOR SHARE
+            # until commit, so concurrent revocation waits for the transaction.
+            updater_ready = Event()
+            updater_done = Event()
+            updater_pid = []
+            def revoke_preaction_key():
+                connection = psycopg2.connect(ADMIN_DSN)
+                try:
+                    with connection.cursor() as revoke:
+                        revoke.execute("SELECT pg_backend_pid()")
+                        updater_pid.append(revoke.fetchone()[0])
+                        updater_ready.set()
+                        revoke.execute("UPDATE public.production_capability_copier_observer_keys SET active=false WHERE key_id=%s",
+                                       (preaction_key_id,))
+                    connection.commit()
+                finally:
+                    connection.close()
+                    updater_done.set()
+            updater = Thread(target=revoke_preaction_key, daemon=True)
+            updater.start()
+            assert updater_ready.wait(2)
+            deadline = time.monotonic() + 3
+            blocked = False
+            while time.monotonic() < deadline:
+                with admin.cursor() as monitor:
+                    monitor.execute("SELECT cardinality(pg_blocking_pids(%s)) > 0", (updater_pid[0],))
+                    blocked = bool(monitor.fetchone()[0])
+                if blocked:
+                    break
+                time.sleep(0.02)
+            assert blocked
             cap.commit()
+            updater.join(timeout=3)
+            assert updater_done.is_set()
+            with admin.cursor() as restore:
+                restore.execute("UPDATE public.production_capability_copier_observer_keys SET active=true WHERE key_id=%s",
+                                (preaction_key_id,))
+            admin.commit()
             # Unique intent/claim/nonce/replay makes resubmission non-idempotent.
             cur.execute("SELECT public.production_capability_record_copier_native_capture_v1(%s::jsonb,%s)",
                         (encoded, capture["signature"]))

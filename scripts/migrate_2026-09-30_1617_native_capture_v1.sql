@@ -260,6 +260,12 @@ BEGIN
   IF NOT FOUND OR c.durable_intent_id IS DISTINCT FROM i.intent_id
      OR c.execution_claim_id IS DISTINCT FROM i.execution_claim_id OR c.owner_id IS DISTINCT FROM i.owner_id
      OR c.copier_id IS DISTINCT FROM i.scope->>'copier_id' THEN RETURN false; END IF;
+  -- Reuse the pre-action guard so its observer-key row is checked and held
+  -- FOR SHARE in this transaction. A concurrent key revocation cannot race
+  -- successful capture ingestion.
+  IF COALESCE(public.production_capability_revalidate_copier_execution(
+       i.intent_id,i.execution_claim_id,i.owner_id,c.observation_id),false) IS NOT TRUE
+     THEN RETURN false; END IF;
   SELECT * INTO o FROM public.production_capability_copier_observations
    WHERE observation_id=c.observation_id FOR SHARE;
   IF NOT FOUND OR o.durable_intent_id IS DISTINCT FROM i.intent_id
