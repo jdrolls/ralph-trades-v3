@@ -37,6 +37,9 @@ def _make_executor() -> StrategyExecutor:
     ex._update_order_fill = MagicMock(return_value=None)
     ex._record_fill = MagicMock(return_value=None)
     ex._create_position = MagicMock(return_value=None)
+    ex._pending_entry_open_position_match = MagicMock(return_value={
+        "status": "open_position_count_mismatch", "count": 0,
+    })
     return ex
 
 

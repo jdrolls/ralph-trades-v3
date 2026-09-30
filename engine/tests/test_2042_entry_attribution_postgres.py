@@ -885,6 +885,10 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     _seed_accounts(pg)
     claim_time = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
     exit_time = datetime.now(UTC) + timedelta(seconds=1)
+    entry_time = claim_time - timedelta(minutes=1)
+    _order(pg, 900, entry_time, qty=1, action="Sell")
+    _fill(pg, "x-sl-entry", "NT-SL-ENTRY", entry_time, 65.22, order_link=900, side="Short")
+    _event(pg, "NT-SL-ENTRY", entry_time, action="SellShort")
     with pg.cursor() as cur:
         cur.execute("""
             ALTER TABLE live_strategies
@@ -905,11 +909,19 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
             INSERT INTO live_positions
               (id, live_strategy_id, effective_account, contract_symbol, opened_at,
                quantity, avg_entry_price, entry_v0_mark, stop_order_id)
-            VALUES (901,10,'Broker-A','SI.v.0',%s,-1,65.0,65.0,'NT-SL');
+            VALUES (901,10,'Broker-A','SI.v.0',%s,-1,65.22,65.0,'NT-SL');
             INSERT INTO nt_order_events
               (order_id, account, instrument, order_action, order_state, quantity, nt_time)
             VALUES ('NT-SL-EXIT','Broker-A','SI DEC26','BuyToCover','Filled',1,%s);
-        """, (claim_time, claim_time - timedelta(minutes=1), exit_time))
+        """, (claim_time, entry_time.replace(tzinfo=None), exit_time))
+        cur.execute("""
+            ALTER TABLE live_orders
+              ADD COLUMN avg_fill_price numeric,
+              ADD COLUMN filled_quantity integer,
+              ADD COLUMN filled_at timestamptz;
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (900,1,65.22,%s);
+        """, (entry_time,))
     pg.commit()
 
     class _CT:
@@ -943,7 +955,11 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     executor.ct_trader = _CT()
     executor.broker = "crosstrade"
     executor.running = True
-    executor._pending_orders = []
+    pending_order = {
+        "strategy": None, "instrument": "SI.v.0", "order_db_id": 900,
+        "quantity": 1, "action": "Sell", "placed_at": entry_time.replace(tzinfo=None),
+    }
+    executor._pending_orders = [pending_order]
     executor._flatten_pending = set()
     executor._sl_overlap_flatten_pending = {10}
     executor._is_cme_exit_send_safe = lambda **_kwargs: True
@@ -953,6 +969,7 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     executor._schedule_follower_reconcile_after_master_flatten = lambda *_args: None
     strategy = SimpleNamespace(
         id=10, current_position=-1, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", live_instrument_id="SI.v.0", contract_symbol="SI",
         orphan_quarantined_at=claim_time,
         orphan_recovery_suppressed=False,
         _session_close_recovery_suppressed=False,
@@ -963,11 +980,14 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
         session=None, daily_pnl=0.0, total_pnl=0.0, last_trade_date=None,
         last_signal_time=None, parameters={}, tick_size=0.005, point_value=5.0,
     )
+    pending_order["strategy"] = strategy
+    owner_check = executor._pending_entry_open_position_match(pending_order)
+    assert owner_check.get("matched"), owner_check
     assert asyncio.run(executor._session_close_has_native_exit_evidence(
         strategy, "SI", datetime.now(UTC),
     )) == 64.25
     asyncio.run(executor._sl_overlap_flatten_after_fill(
-        strategy, "SI.v.0", "Sell", datetime.now(UTC),
+        strategy, "SI.v.0", "Sell", datetime.now(UTC), pending_order=pending_order,
     ))
 
     assert strategy.current_position == 0
@@ -987,7 +1007,7 @@ def test_sl_overlap_native_exit_claim_closes_ledger_and_releases_same_latch(pg, 
     assert row[1] is None and row[2] is False
     assert row[3] is not None
     assert float(row[4]) == 64.25
-    assert float(row[5]) == 3.75
+    assert float(row[5]) == 4.85
 
 
 def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkeypatch):
@@ -1248,10 +1268,11 @@ def test_post_session_does_not_assign_older_open_row_to_new_pending_trip(
         assert cur.fetchone() == (1, 1, Decimal(str(old_position_price)))
 
 
+@pytest.mark.parametrize("broker_exposure", [True, False], ids=["broker-open", "broker-flat"])
 def test_post_session_recovery_cannot_adopt_older_same_basis_trip_while_runtime_is_flat(
-    pg, monkeypatch,
+    pg, monkeypatch, broker_exposure,
 ):
-    """Exact new entry evidence cannot make _create_position adopt an older row for close."""
+    """Exact new entry evidence cannot adopt or mutate an older row before ownership proof."""
     import asyncio
     from unittest.mock import AsyncMock, MagicMock
     from types import SimpleNamespace
@@ -1298,7 +1319,10 @@ def test_post_session_recovery_cannot_adopt_older_same_basis_trip_while_runtime_
 
         async def get_positions(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
-            return [SimpleNamespace(instrument="SI DEC26", net_pos=-1)]
+            return (
+                [SimpleNamespace(instrument="SI DEC26", net_pos=-1)]
+                if broker_exposure else []
+            )
 
         async def flatten_position_with_status(self, _account, _instrument):
             self.flatten_calls += 1
@@ -1340,9 +1364,9 @@ def test_post_session_recovery_cannot_adopt_older_same_basis_trip_while_runtime_
     executor.strategies = [strategy]
     executor._pending_orders = [pending]
 
-    # Exact new native evidence is available, but current runtime is flat. The
-    # real recovery path writes the receipt and _create_position hits the old
-    # open row's duplicate guard, so caller ownership validation must stop close.
+    # Exact new native evidence is available, but the same-basis older row has a
+    # different native entry timestamp and only the old source receipt. Recovery
+    # must reject before mutating order/fill/position state.
     assert executor._lookup_bound_entry_fills(
         701, "Broker-A", "SI", "Sell", 1, 10,
     )["status"] == "matched"
@@ -1354,7 +1378,7 @@ def test_post_session_recovery_cannot_adopt_older_same_basis_trip_while_runtime_
     assert executor.ct_trader.flatten_calls == 0
     executor._book_verified_flatten.assert_not_called()
     executor._notify_flatten_deadline_missed.assert_awaited()
-    assert strategy.current_position == -1
+    assert strategy.current_position == 0
     assert strategy.orphan_quarantined_at is not None
     assert strategy.orphan_recovery_suppressed is False
     with pg.cursor() as cur:
@@ -1364,8 +1388,283 @@ def test_post_session_recovery_cannot_adopt_older_same_basis_trip_while_runtime_
               FROM live_positions WHERE live_strategy_id=10
         """)
         assert cur.fetchone() == (1, 1, old_entry.replace(tzinfo=None), Decimal("101.0"))
+        cur.execute("SELECT COUNT(*) FROM live_fills WHERE live_order_id=701")
+        assert cur.fetchone() == (0,)
+        cur.execute("SELECT status, avg_fill_price, filled_quantity, filled_at FROM live_orders WHERE id=701")
+        assert cur.fetchone() == ("Filled", None, None, None)
+
+
+def test_sl_overlap_rejects_same_basis_runtime_quantity_from_older_trip(pg, monkeypatch):
+    """A same-signed runtime quantity is not ownership proof for the SL close."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    old_entry = T0
+    new_entry = T0 + timedelta(seconds=80)
+    _order(pg, 700, old_entry, qty=1, action="Sell")
+    _fill(pg, "x-old-sl-overlap", "NT-OLD-OVERLAP", old_entry, 101.0,
+          order_link=700, side="Short")
+    _event(pg, "NT-OLD-OVERLAP", old_entry, action="Sell")
+    _order(pg, 701, new_entry, qty=1, action="Sell")
+    _fill(pg, "x-new-sl-overlap", "NT-NEW-OVERLAP", new_entry, 101.0,
+          order_link=701, side="Short")
+    _event(pg, "NT-NEW-OVERLAP", new_entry, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_positions ADD COLUMN avg_entry_price numeric;
+            UPDATE live_strategies SET current_position=-1 WHERE id=10;
+            INSERT INTO live_positions
+              (id, live_strategy_id, effective_account, contract_symbol, opened_at,
+               quantity, avg_entry_price)
+            VALUES (905,10,'Broker-A','SI',%s,-1,101.0);
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (700,1,101.0,%s);
+        """, (old_entry.replace(tzinfo=None), old_entry))
+    pg.commit()
+
+    class _CT:
+        async def get_positions(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            return [SimpleNamespace(instrument="SI DEC26", net_pos=-1)]
+
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.01)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor.running = True
+    executor.ct_trader = _CT()
+    executor._pending_orders = []
+    executor._flatten_pending = set()
+    executor._sl_overlap_flatten_pending = {10}
+    executor._lookup_broker_fill_price_since_root = lambda *_args: 101.0
+    executor._flatten_with_verify = AsyncMock(return_value=True)
+    executor._stamp_position_close_reason = MagicMock()
+    executor._schedule_follower_reconcile_after_master_flatten = MagicMock()
+    executor._handle_naked_bracket = MagicMock()
+    async def stop_after_page(*_args, **_kwargs):
+        executor.running = False
+    executor._notify_naked_bracket = AsyncMock(side_effect=stop_after_page)
+    strategy = SimpleNamespace(
+        id=10, current_position=-1, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", live_instrument_id="SI.v.0", contract_symbol="SI",
+        orphan_quarantined_at=None, orphan_recovery_suppressed=False,
+        _session_close_recovery_suppressed=False,
+    )
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 701,
+        "quantity": 1, "action": "Sell", "placed_at": new_entry.replace(tzinfo=None),
+    }
+    executor._pending_orders = [pending]
+
+    assert executor._lookup_bound_entry_fills(701, "Broker-A", "SI", "Sell", 1, 10)["status"] == "matched"
+    assert executor._pending_entry_open_position_match(pending)["status"] == "open_position_time_mismatch"
+    asyncio.run(executor._sl_overlap_flatten_after_fill(
+        strategy, "SI.v.0", "Sell", new_entry, pending_order=pending,
+    ))
+
+    assert pending in executor._pending_orders
+    executor._flatten_with_verify.assert_not_awaited()
+    executor._stamp_position_close_reason.assert_not_called()
+    executor._schedule_follower_reconcile_after_master_flatten.assert_not_called()
+    with pg.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM live_fills WHERE live_order_id=701")
+        assert cur.fetchone() == (0,)
         cur.execute("""
             SELECT orphan_quarantined_at IS NOT NULL, orphan_recovery_suppressed
               FROM live_strategies WHERE id=10
         """)
-        assert cur.fetchone() == (True, False)
+        assert cur.fetchone() == (False, False)
+
+
+def test_generic_broker_flat_retry_requires_native_exit_and_uses_its_price(pg, monkeypatch):
+    """After a failed paired SL close, generic polling defers bars until native proof lands."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+    import pandas as pd
+
+    _seed_accounts(pg)
+    now = datetime.now(UTC)
+    entry_time = now - timedelta(minutes=1)
+    _order(pg, 800, entry_time, qty=1, action="Sell")
+    _fill(pg, "x-generic-retry-entry", "NT-GENERIC-ENTRY", entry_time, 65.0,
+          order_link=800, side="Short")
+    _event(pg, "NT-GENERIC-ENTRY", entry_time, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_positions ADD COLUMN avg_entry_price numeric;
+            ALTER TABLE live_orders
+              ADD COLUMN order_type text NOT NULL DEFAULT 'bracket',
+              ADD COLUMN filled_quantity integer,
+              ADD COLUMN avg_fill_price numeric,
+              ADD COLUMN filled_at timestamptz;
+            UPDATE live_strategies SET current_position=-1,
+                orphan_quarantined_at=%s, orphan_recovery_suppressed=TRUE WHERE id=10;
+            INSERT INTO live_positions
+              (id, live_strategy_id, effective_account, contract_symbol, opened_at,
+               quantity, avg_entry_price)
+            VALUES (990,10,'Broker-A','SI',%s,-1,65.0);
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (800,1,65.0,%s);
+            UPDATE live_orders SET filled_quantity=1, avg_fill_price=65.0,
+                filled_at=%s, status='Filled' WHERE id=800;
+        """, (now.replace(tzinfo=None), entry_time.replace(tzinfo=None), entry_time, entry_time))
+    pg.commit()
+
+    class _CT:
+        async def get_positions(self, _account=None, *, raise_on_degraded=False):
+            assert raise_on_degraded
+            return []
+
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    async def no_sleep(_seconds):
+        return None
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", no_sleep)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor.strategies = []
+    executor._pending_orders = []
+    executor._flatten_pending = set()
+    executor.ct_trader = _CT()
+    executor._market_safety_now = lambda: now
+    executor._cme_market_open_status = lambda **_kwargs: True
+    executor._notify_reconcile_mismatch = AsyncMock(return_value=None)
+    executor._notify_flatten_deadline_missed = AsyncMock(return_value=True)
+    executor._update_position_prices = AsyncMock(return_value=None)
+    executor._close_position = MagicMock(return_value=True)
+    executor.md_feed = SimpleNamespace(
+        get_bars=MagicMock(return_value=pd.DataFrame({"Close": [100.0]})),
+    )
+    strategy = SimpleNamespace(
+        id=10, current_position=-1, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", live_instrument_id="SI.v.0", contract_symbol="SI",
+        _session_close_recovery_suppressed=True,
+        parameters={}, tick_size=0.005, point_value=5.0,
+    )
+    executor.strategies = [strategy]
+
+    # Without an exit fill, the real generic broker-flat gate defers before a
+    # bar read or ledger close, preserving the prior suppression claim.
+    asyncio.run(executor._check_fills_crosstrade())
+    assert executor._close_position.call_count == 0
+    assert executor.md_feed.get_bars.call_count == 0
+    with pg.cursor() as cur:
+        cur.execute("SELECT closed_at FROM live_positions WHERE id=990")
+        assert cur.fetchone() == (None,)
+        cur.execute("SELECT orphan_recovery_suppressed FROM live_strategies WHERE id=10")
+        assert cur.fetchone() == (True,)
+
+    exit_time = now + timedelta(seconds=1)
+    _fill(pg, "x-generic-retry-exit", "NT-GENERIC-EXIT", exit_time, 64.25,
+          order_link=None, side="Long")
+    _event(pg, "NT-GENERIC-EXIT", exit_time, action="BuyToCover")
+    executor._market_safety_now = lambda: now + timedelta(seconds=31)
+    asyncio.run(executor._check_fills_crosstrade())
+
+    executor._close_position.assert_called_once_with(
+        strategy, 64.25, executor_mod._EXIT_KIND_BRACKET,
+        verified_exit_fill_price=64.25,
+    )
+    assert executor.md_feed.get_bars.call_count == 1
+    with pg.cursor() as cur:
+        cur.execute("SELECT orphan_recovery_suppressed FROM live_strategies WHERE id=10")
+        assert cur.fetchone() == (True,)
+
+
+def test_create_position_refuses_cross_trade_duplicate_with_different_native_entry_time(pg, monkeypatch):
+    """The duplicate-row guard independently refuses an older same-basis trip."""
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    old_entry = T0
+    new_entry = T0 + timedelta(seconds=80)
+    _order(pg, 850, old_entry, action="Sell")
+    _fill(pg, "x-create-old", "NT-CREATE-OLD", old_entry, 101.0,
+          order_link=850, side="Short")
+    _event(pg, "NT-CREATE-OLD", old_entry, action="Sell")
+    _order(pg, 851, new_entry, action="Sell")
+    _fill(pg, "x-create-new", "NT-CREATE-NEW", new_entry, 101.0,
+          order_link=851, side="Short")
+    _event(pg, "NT-CREATE-NEW", new_entry, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_positions ADD COLUMN avg_entry_price numeric;
+            INSERT INTO live_positions
+              (id, live_strategy_id, effective_account, contract_symbol, opened_at,
+               quantity, avg_entry_price)
+            VALUES (991,10,'Broker-A','SI',%s,-1,101.0);
+            INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+            VALUES (850,1,101.0,%s), (851,1,101.0,%s);
+        """, (old_entry.replace(tzinfo=None), old_entry, new_entry))
+    pg.commit()
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor.strategies = []
+    strategy = SimpleNamespace(
+        id=10, current_position=0, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", contract_symbol="SI",
+    )
+
+    with pytest.raises(RuntimeError, match="ownership proof failed|not proven"):
+        executor._create_position(
+            strategy,
+            {
+                "order_db_id": 851, "instrument": "SI.v.0", "quantity": 1,
+                "action": "Sell",
+            },
+            101.0, new_entry.isoformat(),
+        )
+
+    assert strategy.current_position == 0
+    with pg.cursor() as cur:
+        cur.execute("SELECT current_position FROM live_strategies WHERE id=10")
+        assert cur.fetchone() == (0,)
+        cur.execute("SELECT COUNT(*), MAX(opened_at), MAX(avg_entry_price) FROM live_positions WHERE live_strategy_id=10")
+        assert cur.fetchone() == (1, old_entry.replace(tzinfo=None), Decimal("101.0"))
+
+
+@pytest.mark.parametrize(
+    ("submitted_quantity", "submitted_price"),
+    [(2, 101.0), (1, 102.0)],
+    ids=["wrong-quantity", "wrong-price"],
+)
+def test_create_position_requires_native_quantity_and_price_for_new_row(
+    pg, monkeypatch, submitted_quantity, submitted_price,
+):
+    """A valid identity link cannot authorize caller-supplied fill economics."""
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    _order(pg, 852, T0, action="Sell", qty=1)
+    _fill(pg, "x-create-price-qty", "NT-CREATE-PRICE-QTY", T0, 101.0,
+          order_link=852, side="Short")
+    _event(pg, "NT-CREATE-PRICE-QTY", T0, action="Sell")
+    pg.commit()
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.broker = "crosstrade"
+    executor.strategies = []
+    strategy = SimpleNamespace(
+        id=10, current_position=0, broker_account_name="Broker-A",
+        instrument_id="SI.v.0", contract_symbol="SI",
+    )
+
+    with pytest.raises(RuntimeError):
+        executor._create_position(
+            strategy,
+            {
+                "order_db_id": 852, "instrument": "SI.v.0",
+                "quantity": submitted_quantity, "action": "Sell",
+            },
+            submitted_price, T0.isoformat(),
+        )
+
+    assert strategy.current_position == 0
+    with pg.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM live_positions WHERE live_strategy_id=10")
+        assert cur.fetchone() == (0,)
+        cur.execute("SELECT current_position FROM live_strategies WHERE id=10")
+        assert cur.fetchone() == (0,)

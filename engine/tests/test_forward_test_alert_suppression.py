@@ -895,6 +895,50 @@ async def test_deadline_page_failure_remains_retryable_and_dedup_is_post_success
     assert record_fire.call_args.kwargs["delivered"] is True
 
 
+@pytest.mark.asyncio
+async def test_entry_identity_and_ledger_failure_pages_have_distinct_subjects_and_titles(
+    executor: StrategyExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Distinct safety causes must not consume the generic deadline dedup slot."""
+    from src.live import _alert_dedup
+
+    strat = _full_strat("SimCT-Apex-1")
+    sends = AsyncMock(return_value=True)
+    executor._send_telegram = sends
+    has_fired_once = AsyncMock(return_value=False)
+    record_fired_once = AsyncMock()
+    record_fire = MagicMock()
+    monkeypatch.setattr(_alert_dedup, "has_fired_once", has_fired_once)
+    monkeypatch.setattr(_alert_dedup, "record_fired_once", record_fired_once)
+    monkeypatch.setattr("src.live.executor.record_fire", record_fire)
+
+    assert await executor._notify_flatten_deadline_missed(
+        strat, "MES.v.0", "native entry ownership unavailable",
+        alert_class="entry_identity_unresolved",
+    )
+    assert await executor._notify_flatten_deadline_missed(
+        strat, "MES.v.0", "verified broker close but ledger write failed",
+        alert_class="ledger_booking_failed",
+    )
+    assert await executor._notify_flatten_deadline_missed(
+        strat, "MES.v.0", "session close deadline reached",
+    )
+
+    messages = [call.args[0] for call in sends.await_args_list]
+    assert "entry identity unresolved" in messages[0].lower()
+    assert "ledger repair" in messages[1].lower()
+    assert "deadline missed" in messages[2].lower()
+    alert_types = [call.args[0] for call in record_fire.call_args_list]
+    subjects = [call.args[1] for call in record_fire.call_args_list]
+    assert alert_types == [
+        "entry_identity_unresolved_safety",
+        "verified_close_ledger_booking_failed_safety",
+        "session_flatten_deadline_safety",
+    ]
+    assert len(set(subjects)) == 3
+    assert record_fired_once.await_count == 3
+
+
 def test_notify_post_session_flatten_stuck_suppressed_on_simralph(
     executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
 ) -> None:
