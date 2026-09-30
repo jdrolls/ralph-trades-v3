@@ -38,6 +38,12 @@ read/write failures never gate a new source entry. Normal strategy,
 graduation/payout, daily-loss, explicit-disable, and broker position controls
 continue to govern entries and positions.
 
+The later #2020 copied-entry rejection latch follows this same policy. Native
+rejections and persisted rejection incidents remain authoritative evidence for
+operator action, but historical rejection rows and unavailable observation reads
+do not create a separate rearm dependency. A new broker rejection still reports
+the real failed order outcome; activation does not turn that rejection into a fill.
+
 For historical diagnosis, old executor journals may contain
 `copy_leg_halt_activated` and `copy_leg_halt_cleared`; new divergence does not
 emit halt transitions. Existing `nt_rejection_events.event_type='follower_divergence_halt'`

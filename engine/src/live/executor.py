@@ -2255,8 +2255,8 @@ class StrategyExecutor:
         # the async SL-reject watchers (GC guard, same pattern as #658).
         self._sl_overlap_tasks: set["asyncio.Task[None]"] = set()
         self._async_sl_reject_watchers: set["asyncio.Task[None]"] = set()
-        # #2020: retain follower entry-reject watchers so liquidation-only
-        # accounts become durable route halts even while #1659 is shadow-only.
+        # #2020/#2023: retain native follower rejection evidence. Persisted
+        # incident records do not control current entry permission.
         self._copy_entry_reject_watchers: set["asyncio.Task[None]"] = set()
         self._copy_entry_reject_recovery_enabled = True
         # #1379: retain copy-aware post-master-flatten reconciliation tasks.
@@ -6797,8 +6797,8 @@ class StrategyExecutor:
                     _since_ts = _placed_at
             # #2020: CrossTrade's Sent acknowledgement does not include the
             # follower's NT result. Watch the authoritative local NT feed and
-            # durably halt the exact source/follower/contract route on a copied
-            # entry rejection. This is independent of the #1659 shadow flag.
+            # persist evidence for the exact source/follower/contract route on a
+            # copied entry rejection. This never changes entry permission.
             _copy_followers = getattr(strategy, "follower_accounts", None)
             if self.broker == "crosstrade" and isinstance(_copy_followers, (list, tuple)):
                 for _follower in _copy_followers:
@@ -7722,13 +7722,13 @@ class StrategyExecutor:
         self, strategy: LiveStrategy, instrument: str, action: str,
         since_ts: datetime, source_trade_id: str, follower_account: str,
     ) -> None:
-        """#2020: contain a copied follower entry rejected by NT.
+        """#2020/#2023: record a copied follower entry rejected by NT.
 
         A CrossTrade ``Sent`` response says nothing about the follower's NT
         account.  A persisted ``Copied`` entry rejection is authoritative
-        evidence that this exact route may be liquidation-only.  The route is
-        halted even when the #1659 episode detector is observe-only; only the
-        existing documented operator rearm can clear it.
+        evidence that this exact route may be liquidation-only. Persist that
+        evidence for operator action; the historical record never gates an
+        activated strategy or requires rearm for its next entry.
         """
         waited_s = 0.0
         had_successful_read = False
@@ -7789,8 +7789,8 @@ class StrategyExecutor:
                     waited_s += _COPY_ENTRY_REJECT_POLL_INTERVAL_S
                     continue
                 log.critical(
-                    "copy_follower_entry_rejected_route_halted: strategy_id=%d source=%s follower=%s "
-                    "instrument=%s order_id=%s native_reason=%s",
+                    "copy_follower_entry_rejected_observed: strategy_id=%d source=%s follower=%s "
+                    "instrument=%s order_id=%s native_reason=%s entry_policy=observation_only",
                     strategy.id, strategy.broker_account_name, follower_account,
                     instrument, event.get("order_id"), event.get("native_reason"),
                 )
