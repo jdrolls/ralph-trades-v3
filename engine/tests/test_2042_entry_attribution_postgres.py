@@ -884,7 +884,7 @@ def test_saved_bracket_id_identity_conflict_stays_unlinked(pg, corruption):
         "valid", "wrong_contract", "extra_position", "unrelated_order",
         "wrong_basis", "wrong_account", "flat_position", "wrong_quantity",
         "degraded_position_read", "boolean_true_primary", "extra_false_position",
-        "boolean_true_basis",
+        "boolean_true_basis", "booker_removes_receipt_during_terminal_wait",
     ],
 )
 def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, monkeypatch, preflight_case):
@@ -953,7 +953,9 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
         async def get_positions(self, _account=None, *, raise_on_degraded=False):
             assert raise_on_degraded
             self.position_reads += 1
-            if self.position_reads != 1:
+            if (self.position_reads != 1
+                    and not (preflight_case == "booker_removes_receipt_during_terminal_wait"
+                             and self.position_reads <= 3)):
                 return []
             if preflight_case == "degraded_position_read":
                 raise RuntimeError("degraded account snapshot")
@@ -1030,6 +1032,37 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     pending_order["strategy"] = strategy
     owner_check = executor._pending_entry_open_position_match(pending_order)
     assert owner_check.get("matched"), owner_check
+    unrelated_pending = {
+        "strategy": None, "instrument": "NQ.v.0", "order_db_id": 999,
+        "quantity": 1, "action": "Buy", "placed_at": entry_time.replace(tzinfo=None),
+    }
+    if preflight_case == "booker_removes_receipt_during_terminal_wait":
+        executor._pending_orders.append(unrelated_pending)
+        monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.0)
+        executor._lookup_broker_fill_price_since_root = lambda *_a, **_kw: 0.0
+        ownership_ready = False
+        original_ownership = executor._pending_entry_open_position_match
+        original_terminal = executor._sl_overlap_no_fill_terminal_proven
+
+        def delayed_ownership(pending, *, allow_flat_runtime=False):
+            if pending is pending_order and not ownership_ready:
+                return {"status": "source_booker_in_flight"}
+            return original_ownership(pending, allow_flat_runtime=allow_flat_runtime)
+
+        async def book_during_terminal_wait(pending):
+            nonlocal ownership_ready
+            result = await original_terminal(pending)
+            if pending is pending_order:
+                executor._pending_orders[:] = [
+                    candidate for candidate in executor._pending_orders
+                    if candidate is not pending
+                ]
+                ownership_ready = True
+            return result
+
+        executor._pending_entry_open_position_match = delayed_ownership
+        executor._sl_overlap_no_fill_terminal_proven = book_during_terminal_wait
+        monkeypatch.setattr(executor_mod, "_SL_OVERLAP_FILL_WAIT_S", 0.0)
     assert asyncio.run(executor._session_close_has_native_exit_evidence(
         strategy, "SI", datetime.now(UTC),
     )) == 64.25
@@ -1037,7 +1070,7 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
         strategy, "SI.v.0", entry_action, datetime.now(UTC), pending_order=pending_order,
     ))
 
-    if preflight_case != "valid":
+    if preflight_case not in {"valid", "booker_removes_receipt_during_terminal_wait"}:
         assert strategy.current_position == (1 if long_entry else -1)
         assert strategy.orphan_recovery_suppressed is False
         assert strategy._close_intent_claimed_at is None
@@ -1055,6 +1088,14 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     assert strategy._close_intent_verified_claimed_at is None
     assert strategy._session_close_verified_exit_price is None
     assert executor._sl_overlap_flatten_pending == set()
+    if preflight_case == "booker_removes_receipt_during_terminal_wait":
+        assert all(candidate is not pending_order for candidate in executor._pending_orders)
+        assert any(candidate is unrelated_pending for candidate in executor._pending_orders)
+        executor._pending_orders = [unrelated_pending]
+        asyncio.run(executor._check_fills_crosstrade())
+        assert all(candidate is not pending_order for candidate in executor._pending_orders)
+        assert strategy.current_position == 0
+        assert strategy.orphan_quarantined_at is None
     with pg.cursor() as cur:
         cur.execute("""
             SELECT ls.current_position, ls.orphan_quarantined_at,
@@ -1069,6 +1110,119 @@ def test_sl_overlap_native_exit_claim_requires_sole_exact_account_position(pg, m
     assert row[3] is not None
     assert float(row[4]) == 64.25
     assert float(row[5]) == 4.85
+
+
+def test_flat_runtime_ownership_permission_is_call_scoped_under_concurrent_pg_reads(pg, monkeypatch):
+    """A booker's flat-runtime exception cannot leak through a shared pending dict to the SL watcher."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    _seed_accounts(pg)
+    entry_time = T0
+    _order(pg, 890, entry_time, qty=1, action="Sell")
+    _fill(pg, "x-flat-runtime-owner", "NT-FLAT-RUNTIME-OWNER", entry_time, 101.0,
+          order_link=890, side="Short")
+    _event(pg, "NT-FLAT-RUNTIME-OWNER", entry_time, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("""
+            ALTER TABLE live_positions ADD COLUMN avg_entry_price numeric;
+            ALTER TABLE live_orders
+              ADD COLUMN avg_fill_price numeric,
+              ADD COLUMN filled_quantity integer,
+              ADD COLUMN filled_at timestamptz;
+            UPDATE live_orders SET status='Filled', avg_fill_price=101.0,
+                   filled_quantity=1, filled_at=%s WHERE id=890;
+            UPDATE live_strategies SET current_position=0 WHERE id=10;
+            INSERT INTO live_positions
+              (id,live_strategy_id,effective_account,contract_symbol,opened_at,quantity,avg_entry_price)
+            VALUES (891,10,'Broker-A','SI.v.0',%s,-1,101.0);
+            INSERT INTO live_fills (live_order_id,quantity,price,filled_at)
+            VALUES (890,1,101.0,%s);
+        """, (entry_time, entry_time.replace(tzinfo=None), entry_time.replace(tzinfo=None)))
+    pg.commit()
+
+    monkeypatch.setattr(executor_mod, "get_db", executor_mod.get_db_bounded)
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    strategy = SimpleNamespace(
+        id=10, current_position=0, broker_account_name="Broker-A", instrument_id="SI.v.0",
+    )
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 890,
+        "quantity": 1, "action": "Sell", "placed_at": entry_time.replace(tzinfo=None),
+    }
+    start = Barrier(2)
+
+    def watcher_proof():
+        start.wait()
+        return executor._pending_entry_open_position_match(pending)
+
+    def booker_preflight():
+        start.wait()
+        return executor._preflight_ct_entry_booking(
+            strategy, pending, 101.0, entry_time.isoformat(),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        watcher = pool.submit(watcher_proof)
+        booker = pool.submit(booker_preflight)
+        watcher_result, booker_result = watcher.result(), booker.result()
+
+    assert watcher_result["status"] == "strategy_position_mismatch"
+    assert booker_result == {"ok": True, "already_recorded": True, "already_owned": True}
+    assert "_allow_flat_runtime_for_ownership_check" not in pending
+
+
+def test_ct_rest_booking_refusal_does_not_run_follower_reconcile(pg, monkeypatch):
+    """A native preflight refusal restores pending but is not a booked bracket for followers."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    _seed_accounts(pg)
+    _order(pg, 892, T0, qty=1, action="Sell")
+    with pg.cursor() as cur:
+        cur.execute("UPDATE live_orders SET status='Sent' WHERE id=892")
+    pg.commit()
+
+    class _CT:
+        async def get_positions(self, _account=None, *, raise_on_degraded=False):
+            return [SimpleNamespace(instrument="SI DEC26", avg_price=101.0, net_pos=-1)]
+
+    import src.config as config
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(ralph_event_driven_fills=False))
+    monkeypatch.setattr(executor_mod.asyncio, "sleep", AsyncMock())
+    executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
+    executor.ct_trader = _CT()
+    executor.broker = "crosstrade"
+    executor._pending_orders = []
+    executor._consecutive_failures = {}
+    executor._record_fill_detection_metrics = lambda **_kwargs: None
+    executor._resolve_entry_fill_price = lambda *_args, **_kwargs: (101.0, "broker_nt")
+    executor._lookup_broker_fill_time = lambda *_args, **_kwargs: T0.isoformat()
+    follower_check = AsyncMock()
+    executor._post_bracket_follower_check = follower_check
+    strategy = SimpleNamespace(
+        id=10, broker_account_name="Broker-A", instrument_id="SI.v.0",
+        follower_accounts=[{"account_name": "Sim-Follower"}],
+    )
+    pending = {
+        "strategy": strategy, "instrument": "SI.v.0", "order_db_id": 892,
+        "quantity": 1, "action": "Sell", "placed_at": T0.replace(tzinfo=None),
+    }
+    executor._pending_orders.append(pending)
+
+    asyncio.run(executor._fast_poll_after_send(pending))
+
+    assert executor._pending_orders == [pending]
+    follower_check.assert_not_awaited()
+    with pg.cursor() as cur:
+        cur.execute("SELECT status FROM live_orders WHERE id=892")
+        assert cur.fetchone() == ("Sent",)
+        cur.execute("SELECT COUNT(*) FROM live_fills WHERE live_order_id=892")
+        assert cur.fetchone() == (0,)
+        cur.execute("SELECT COUNT(*) FROM live_positions WHERE live_strategy_id=10")
+        assert cur.fetchone() == (0,)
 
 
 def test_post_session_verified_flatten_closes_paired_ledger_in_caller(pg, monkeypatch):

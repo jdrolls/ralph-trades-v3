@@ -7456,6 +7456,17 @@ class StrategyExecutor:
                 self._pending_orders.append(pending_order)
             return await exact_entry_owns_open_row()
 
+        def remove_owned_pending_after_verified_close() -> None:
+            """Remove only this receipt object after native/P&L close commit."""
+            if pending_order is None:
+                return
+            # Other seats can have value-equal dictionaries; source ownership is
+            # object identity, so preserve every other pending receipt.
+            self._pending_orders[:] = [
+                candidate for candidate in self._pending_orders
+                if candidate is not pending_order
+            ]
+
         try:
             # Check for an already-booked position first, then poll native fill
             # evidence. A fill observation arms the wait; the exact source order
@@ -7725,6 +7736,7 @@ class StrategyExecutor:
                         "sl_overlap_flatten_success: strategy_id=%d instrument=%s",
                         strategy.id, instrument,
                     )
+                    remove_owned_pending_after_verified_close()
                 else:
                     if self.broker == "crosstrade" and getattr(
                         strategy, "_last_flatten_refused_before_send", False,
@@ -17474,9 +17486,10 @@ class StrategyExecutor:
                 "order_db_id": order_db_id,
                 "quantity": order_info.get("quantity"),
                 "action": action,
-                "_allow_flat_runtime_for_ownership_check": True,
             }
-            existing_ownership = self._pending_entry_open_position_match(preflight_pending)
+            existing_ownership = self._pending_entry_open_position_match(
+                preflight_pending, allow_flat_runtime=True,
+            )
             if existing_ownership.get("status") == "open_position_count_mismatch":
                 try:
                     existing_count = int(existing_ownership.get("count", -1))
@@ -18208,6 +18221,7 @@ class StrategyExecutor:
                 lag_from_placed_s=_lag_from_placed,
                 fill_source=fill_source,
             )
+            position_booked = False
             try:
                 _bft = self._lookup_broker_fill_time(
                     account, base_symbol, action, pending["placed_at"],
@@ -18238,6 +18252,7 @@ class StrategyExecutor:
                         pending["order_db_id"], book_price, pending["quantity"], _bft,
                     )
                 self._create_position(strategy, pending, book_price, _bft)
+                position_booked = True
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, account)
                 self._consecutive_failures[strategy.id] = 0
@@ -18252,6 +18267,8 @@ class StrategyExecutor:
                 )
                 if pending not in self._pending_orders:
                     self._pending_orders.append(pending)
+                if not position_booked:
+                    return
             # V4.1.28 (issue #102): post-bracket follower divergence check.
             if strategy.follower_accounts:
                 asyncio.create_task(self._post_bracket_follower_check(strategy))
@@ -18667,7 +18684,9 @@ class StrategyExecutor:
             )
         return False
 
-    def _pending_entry_open_position_match(self, pending: dict) -> dict:
+    def _pending_entry_open_position_match(
+        self, pending: dict, *, allow_flat_runtime: bool = False,
+    ) -> dict:
         """Read-only proof that an exact pending native entry owns the open row.
 
         ``live_positions`` has no source-order FK. For a position booked before
@@ -18731,7 +18750,7 @@ class StrategyExecutor:
             if (
                 int(getattr(strategy, "current_position", 0) or 0) != expected_quantity
                 and not (
-                    pending.get("_allow_flat_runtime_for_ownership_check")
+                    allow_flat_runtime
                     and int(getattr(strategy, "current_position", 0) or 0) == 0
                 )
             ):
@@ -18864,11 +18883,9 @@ class StrategyExecutor:
         ):
             return {"ok": False, "status": "fill_economics_mismatch"}
 
-        pending["_allow_flat_runtime_for_ownership_check"] = True
-        try:
-            ownership = self._pending_entry_open_position_match(pending)
-        finally:
-            pending.pop("_allow_flat_runtime_for_ownership_check", None)
+        ownership = self._pending_entry_open_position_match(
+            pending, allow_flat_runtime=True,
+        )
         if ownership.get("matched"):
             # The ownership helper validates the single durable receipt too.
             return {"ok": True, "already_recorded": True, "already_owned": True}
