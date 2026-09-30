@@ -190,6 +190,37 @@ def _event(pg, native_id, when, qty=1, *, root="SI", account="Broker-A"):
     pg.commit()
 
 
+def _bracket_position(pg, *, position_id=801, qty=2, root="SI", order_id="NT-BRACKET"):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO live_positions "
+            "(id, live_strategy_id, effective_account, contract_symbol, opened_at, "
+            "closed_at, quantity, stop_order_id) "
+            "VALUES (%s,10,'Broker-A',%s,%s,%s,%s,%s)",
+            (position_id, f"{root}.v.0", T0.replace(tzinfo=None),
+             (T0 + timedelta(seconds=10)).replace(tzinfo=None), qty, order_id),
+        )
+    pg.commit()
+
+
+def _bracket_exit(pg, *, native_id="NT-BRACKET", when=T0 + timedelta(seconds=10),
+                  qty=2, instrument="SI DEC26", account="Broker-A"):
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO nt_executions "
+            "(execution_id, order_id, account, instrument, side, price, quantity, "
+            "nt_time, received_at) VALUES ('x-bracket',%s,%s,%s,'Short',100,%s,%s,%s)",
+            (native_id, account, instrument, qty, when, datetime.now(UTC)),
+        )
+        cur.execute(
+            "INSERT INTO nt_order_events "
+            "(order_id, account, instrument, order_action, order_state, quantity, nt_time) "
+            "VALUES (%s,%s,%s,'Sell','Filled',%s,%s)",
+            (native_id, account, instrument, qty, when),
+        )
+    pg.commit()
+
+
 def _entry_evidence(order_id, *, account="Broker-A", root="SI", qty=1, strategy_id=10):
     executor = executor_mod.StrategyExecutor.__new__(executor_mod.StrategyExecutor)
     return executor._lookup_bound_entry_fills(
@@ -581,3 +612,45 @@ def test_reused_filled_lifecycle_without_extra_execution_stays_ambiguous(pg):
         cur.execute("UPDATE nt_executions SET matched_order_id=721 WHERE execution_id='x-filled-reuse'")
     pg.commit()
     assert _entry_evidence(721)["status"] == "native_lifecycle_unverified"
+
+
+def test_saved_bracket_id_requires_unique_full_native_exit_proof(pg):
+    _seed_accounts(pg)
+    _bracket_position(pg)
+    _bracket_exit(pg)
+
+    reconciler.reconcile_once()
+
+    assert _linked_rows(pg)[0][2] == "matched_position"
+    with pg.cursor() as cur:
+        cur.execute("SELECT matched_position_id FROM nt_executions WHERE execution_id='x-bracket'")
+        assert cur.fetchone()[0] == 801
+
+
+@pytest.mark.parametrize("corruption", ["instrument", "side", "quantity", "entry_link", "reused_filled"])
+def test_saved_bracket_id_identity_conflict_stays_unlinked(pg, corruption):
+    _seed_accounts(pg)
+    _bracket_position(pg, qty=1 if corruption == "quantity" else 2)
+    _bracket_exit(pg, instrument="MCL DEC26" if corruption == "instrument" else "SI DEC26",
+                  qty=2)
+    with pg.cursor() as cur:
+        if corruption == "side":
+            cur.execute("UPDATE nt_executions SET side='Long' WHERE execution_id='x-bracket'")
+        elif corruption == "entry_link":
+            cur.execute("UPDATE nt_executions SET matched_order_id=999 WHERE execution_id='x-bracket'")
+        elif corruption == "reused_filled":
+            cur.execute(
+                "INSERT INTO nt_order_events "
+                "(order_id, account, instrument, order_action, order_state, quantity, nt_time) "
+                "VALUES ('NT-BRACKET','Broker-A','SI DEC26','Sell',' fill ',2,%s)",
+                (T0 + timedelta(seconds=11),),
+            )
+    pg.commit()
+
+    reconciler.reconcile_once()
+
+    row = _linked_rows(pg)[0]
+    if corruption == "entry_link":
+        assert row[1:] == (999, None)
+    else:
+        assert row[1:] == (None, None)
