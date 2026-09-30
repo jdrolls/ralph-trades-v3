@@ -141,7 +141,11 @@ class DurableCopierObservationStore:
     def revalidate(self, durable_intent_id: UUID, execution_claim_id: UUID, owner_id: str,
                    observation_id: str) -> None:
         """Check the exact claim once; this method does not retain DB locks."""
-        args = self._revalidation_args(durable_intent_id, execution_claim_id, owner_id, observation_id)
+        if type(durable_intent_id) is not UUID or type(execution_claim_id) is not UUID \
+                or not isinstance(owner_id, str) or not owner_id.strip() \
+                or not isinstance(observation_id, str) or not observation_id.strip():
+            raise ValueError("execution claim and owner are required")
+        args = (durable_intent_id, execution_claim_id, owner_id.strip(), observation_id.strip())
         connection = self._connection_factory()
         try:
             with connection.cursor() as cursor:
