@@ -653,7 +653,6 @@ def reconcile_once():
                 # Try entry-fill match against live_orders
                 order_match = try_match_to_order(cur, row)
                 if order_match == ("ambiguous", None):
-                    stats["ambiguous_entry"] += 1
                     # Keep the exact bracket-order-ID exit path available, but
                     # do not let a fuzzy time-window position match consume a
                     # fill whose entry source is ambiguous.
@@ -673,12 +672,18 @@ def reconcile_once():
                             row["account"], row["instrument"],
                         )
                         stats["matched_position"] += 1
+                        log.warning(
+                            "ambiguous_entry_exit_resolved: exec_id=%d position_id=%d "
+                            "match_type=%s — entry source remains ambiguous; exact exit link persisted",
+                            row["id"], position_id, match_type,
+                        )
                     else:
+                        stats["ambiguous_entry"] += 1
                         stats["still_pending"] += 1
-                    log.warning(
-                        "ambiguous_entry_fill: exec_id=%d account=%s instrument=%s native_order_id=%s — leaving unreconciled",
-                        row["id"], row["account"], row["instrument"], row["order_id"],
-                    )
+                        log.warning(
+                            "ambiguous_entry_fill: exec_id=%d account=%s instrument=%s native_order_id=%s — leaving unreconciled",
+                            row["id"], row["account"], row["instrument"], row["order_id"],
+                        )
                     conn.commit()
                     continue
                 if order_match is not None:
