@@ -17,6 +17,7 @@ psycopg2 = pytest.importorskip("psycopg2")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import copier_observation_store as store_module
 import copier_post_action_receipt_v2 as v2
+import copier_native_capture_v1 as native_capture
 
 INTENT = UUID("11111111-1111-1111-1111-111111111111")
 CLAIM = UUID("55555555-5555-5555-5555-555555555555")
@@ -56,11 +57,27 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
         (claimed_at, replay_key, grant_id, lease_id, observation_id, desired, exclusions,
          plan, key_id, observer_id, host, session_id) = row
         action_at = claimed_at + timedelta(milliseconds=1)
-        other = v2.NonTargetFollowerState("e" * 64)
+        with conn.cursor() as cur:
+            cur.execute("SELECT prepared_at,recorded_at FROM public.production_capability_copier_attempt_context_v2 WHERE intent_id=%s",
+                        (str(INTENT),))
+            prepared = cur.fetchone()
+        if prepared is not None:
+            action_at = max(action_at, prepared[0] + timedelta(milliseconds=1),
+                            prepared[1] + timedelta(milliseconds=1))
+        other_identity = native_capture.native_other_identity_hmac(
+            "NativeOther", bytes.fromhex("33" * 32), durable_intent_id=INTENT,
+            execution_claim_id=CLAIM, nonce="1" * 32)
+        other = v2.NonTargetFollowerState(other_identity)
+        with conn.cursor() as cur:
+            cur.execute("""SELECT source_roster_count,source_roster_digest
+                FROM public.production_capability_copier_attempt_context_v2 WHERE intent_id=%s""",
+                        (str(INTENT),))
+            native_context = cur.fetchone()
+        assert native_context == (2, v2.post_action_roster_digest((other,)))
         receipt = v2.CopierPostActionReceiptV2(
             copier_id=v2.COPIER_ID, durable_intent_id=INTENT, execution_claim_id=CLAIM,
             attempt_claimed_at=claimed_at, pre_action_observation_id=observation_id,
-            grant_id=UUID(str(grant_id)), lease_id=UUID(str(lease_id)), lease_generation=1,
+            grant_id=UUID(str(grant_id)), lease_id=UUID(str(lease_id)), lease_generation=21,
             nonce="1" * 32, action_plan_digest=plan,
             desired_topology_digest=desired, exclusion_attestation_digest=exclusions,
             observer_key_id=key_id, observer_id=observer_id, observer_host=host,
@@ -71,7 +88,7 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
             capture_started_at=action_at + timedelta(milliseconds=1),
             capture_completed_at=action_at + timedelta(milliseconds=2),
             other_followers=(other,), source_roster_count=2,
-            source_roster_digest=v2.post_action_roster_digest((other,)),
+            source_roster_digest=native_context[1],
             post_topology_digest=v2.post_action_topology_digest((other,)),
         )
         secret = bytes.fromhex("11" * 32)
@@ -91,7 +108,8 @@ def _seed_attempt_and_completion(receipt):
                 lease_generation,nonce,action_plan_digest,desired_topology_digest,
                 exclusion_attestation_digest,native_pid,native_process_start_ticks,
                 native_root_hwnd,native_session_id,source_roster_count,source_roster_digest,prepared_at,recorded_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (intent_id) DO NOTHING""", (
                     str(receipt.durable_intent_id),str(receipt.execution_claim_id),
                     receipt.pre_action_observation_id,str(receipt.grant_id),str(receipt.lease_id),
                     receipt.lease_generation,receipt.nonce,receipt.action_plan_digest,
@@ -149,10 +167,35 @@ def test_post_action_v2_hmac_and_terminalizer_are_atomic_and_one_shot():
     finally:
         conn.close()
     receipt, observation_id, action_at, _ = _receipt()
-    # Capability SQL cannot synthesize its own independent attempt/action proof.
-    no_context = _attempt(_store(), receipt, observation_id, action_at)
-    assert no_context.startswith("refused:RuntimeError:copier terminal receipt refused"), no_context
+    # A signed pre-action native capture supplies attempt context. The terminal
+    # path still refuses until independent executor completion is recorded.
+    no_completion = _attempt(_store(), receipt, observation_id, action_at)
+    assert no_completion.startswith("refused:RuntimeError:copier terminal receipt refused"), no_completion
     _seed_attempt_and_completion(receipt)
+    check = _admin()
+    try:
+        with check.cursor() as cur:
+            cur.execute("""SELECT a.execution_claim_id,a.pre_action_observation_id,a.grant_id,a.lease_id,
+                       a.lease_generation,a.nonce,a.action_plan_digest,a.desired_topology_digest,
+                       a.exclusion_attestation_digest,a.native_pid,a.native_process_start_ticks,
+                       a.native_root_hwnd,a.native_session_id,a.source_roster_count,a.source_roster_digest,
+                       a.prepared_at,a.recorded_at,e.action_receipt_sha256,e.action_completed_at,e.recorded_at
+                  FROM public.production_capability_copier_attempt_context_v2 a
+                  JOIN public.production_capability_copier_executor_completions_v2 e USING (intent_id)
+                 WHERE a.intent_id=%s""", (str(INTENT),))
+            bound = cur.fetchone()
+        assert bound is not None
+        expected = (receipt.execution_claim_id, receipt.pre_action_observation_id, receipt.grant_id,
+                    receipt.lease_id, receipt.lease_generation, receipt.nonce, receipt.action_plan_digest,
+                    receipt.desired_topology_digest, receipt.exclusion_attestation_digest, receipt.native_pid,
+                    receipt.native_process_start_ticks, receipt.native_root_hwnd, receipt.native_session_id,
+                    receipt.source_roster_count, receipt.source_roster_digest)
+        assert bound[:15] == expected, (bound[:15], expected)
+        assert bound[15] <= bound[16] <= receipt.action_completed_at <= bound[19]
+        assert bound[17] == receipt.action_receipt_sha256
+        assert bound[18] == receipt.action_completed_at
+    finally:
+        check.close()
     secret = bytes.fromhex("11" * 32)
     wrong_contexts = (
         replace(receipt, native_pid=receipt.native_pid + 1),

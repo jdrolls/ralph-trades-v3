@@ -48,14 +48,23 @@ NATIVE_OBSERVER_SOURCE_FILES = (
     'ninjatrader-provisioning/Invoke-RalphCopierNativeObserver.ps1',
     '@addon/RalphCopierNativeObserver.cs',
 )
+NATIVE_CAPTURE_SOURCE_FILES = NATIVE_OBSERVER_SOURCE_FILES + (
+    'ninjatrader-console/collect_native_copier_preaction_capture.py',
+    'copier_native_capture_v1.py',
+    'copier_observation_store.py',
+    'migrate_2026-09-30_1617_native_capture_v1.sql',
+)
 
 
-def native_preflight(identity, *, scoped=False, view_navigation=False, error_inspection=False, native_observer=False):
+def native_preflight(identity, *, scoped=False, view_navigation=False, error_inspection=False,
+                     native_observer=False, native_capture=False):
     """Must precede even status(): a session-0 lease probe mutates the latch."""
-    if error_inspection and (scoped or view_navigation or native_observer):
+    if error_inspection and (scoped or view_navigation or native_observer or native_capture):
         raise RecordingError('preflight modes are mutually exclusive')
-    if native_observer and (scoped or view_navigation or error_inspection):
+    if native_observer and (scoped or view_navigation or error_inspection or native_capture):
         raise RecordingError('native observer has a separate reviewed source manifest')
+    if native_capture and (scoped or view_navigation or error_inspection or native_observer):
+        raise RecordingError('native capture has a separate reviewed source manifest')
     inspector.command(*identity)  # Same exact numeric identity validation.
     if sys.platform != 'win32' or SCRIPTS != CODE:
         raise RecordingError('collector requires its protected Windows installation')
@@ -71,6 +80,8 @@ def native_preflight(identity, *, scoped=False, view_navigation=False, error_ins
         argv.append('-ErrorInspection')
     if native_observer:
         argv.append('-NativeObserver')
+    if native_capture:
+        argv.append('-NativeCapture')
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -145,7 +156,8 @@ def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic
     if artifact_name == 'known-window-candidate.json' and result_kind != 'known_error_candidate_metadata':
         raise RecordingError('candidate artifact requires candidate metadata result')
     if extras and extras not in (SCOPED_SOURCE_FILES, VIEW_NAVIGATION_SOURCE_FILES,
-                                 ERROR_INSPECTION_SOURCE_FILES, NATIVE_OBSERVER_SOURCE_FILES):
+                                 ERROR_INSPECTION_SOURCE_FILES, NATIVE_OBSERVER_SOURCE_FILES,
+                                 NATIVE_CAPTURE_SOURCE_FILES):
         raise RecordingError('collector source manifest is not a reviewed fixed set')
     if extras:
         if extras == VIEW_NAVIGATION_SOURCE_FILES:
@@ -154,6 +166,8 @@ def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic
             native_preflight(identity, error_inspection=True)
         elif extras == NATIVE_OBSERVER_SOURCE_FILES:
             native_preflight(identity, native_observer=True)
+        elif extras == NATIVE_CAPTURE_SOURCE_FILES:
+            native_preflight(identity, native_capture=True)
         else:
             native_preflight(identity, scoped=True)
     else:

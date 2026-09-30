@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 import re
 from typing import Any, Callable
 from uuid import UUID
@@ -33,6 +34,7 @@ _REVALIDATE_SQL = """SELECT public.production_capability_revalidate_copier_execu
 _SET_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '750ms'"
 _SET_STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '2500ms'"
 _TERMINAL_RECEIPT_SQL = "SELECT public.production_capability_record_copier_terminal_receipt_v2(%s::jsonb,%s,%s,%s)"
+_NATIVE_CAPTURE_SQL = "SELECT public.production_capability_record_copier_native_capture_v1(%s::jsonb,%s)"
 _SAFE_OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_OBSERVATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 
@@ -168,6 +170,36 @@ class DurableCopierObservationStore:
                 # It may be a replay, intent collision, stale evidence, or any
                 # other refusal introduced by the database contract.
                 raise RuntimeError("copier observation record refused")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def record_native_capture(self, capture: dict[str, Any]) -> None:
+        """Submit only the closed native pre-action envelope to its DB verifier.
+
+        The database function verifies the HMAC using its separately provisioned
+        key and binds the capture to locked claim/grant/lease/observation rows.
+        This method does not authenticate a signer, establish topology authority,
+        create a dispatch permit, or imply that any later action completed.
+        """
+        from copier_native_capture_v1 import sanitize_native_capture_for_database
+
+        sanitized = sanitize_native_capture_for_database(capture)
+        payload = json.dumps(sanitized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        connection = self._connection_factory()
+        try:
+            if getattr(connection, "autocommit", False) is True:
+                raise ValueError("native capture recording requires a transaction")
+            with connection.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '750ms'")
+                cursor.execute("SET LOCAL statement_timeout = '2500ms'")
+                cursor.execute(_NATIVE_CAPTURE_SQL, (payload, sanitized["signature"]))
+                recorded = _strict_bool(cursor.fetchone()[0])
+            if not recorded:
+                raise RuntimeError("native copier capture refused")
             connection.commit()
         except Exception:
             connection.rollback()

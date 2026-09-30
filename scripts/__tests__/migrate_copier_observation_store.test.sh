@@ -49,6 +49,8 @@ admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_observ
 admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_observation_key_execution_lock.sql" >/dev/null
 admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_terminal_receipt_v2.sql" >/dev/null
 admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_terminal_receipt_v2.sql" >/dev/null
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_native_capture_v1.sql" >/dev/null
+admin -v expected_database="$DB" < "$ROOT/scripts/migrate_2026-09-30_1617_native_capture_v1.sql" >/dev/null
 admin -c "CREATE ROLE ralph_capability_login LOGIN PASSWORD '$CAP_LOGIN_PW'; GRANT ralph_production_capability TO ralph_capability_login;" >/dev/null
 admin -c "INSERT INTO public.production_capability_copier_observer_keys(key_id,observer_id,observer_host,observer_session_id,secret) VALUES ('observer-key-1','observer-a','host-a','session-a',decode(repeat('11',32),'hex'));" >/dev/null
 
@@ -329,6 +331,11 @@ UPDATE public.production_capability_risk_attestations SET observed_at=clock_time
 UPDATE public.production_capability_copier_observations SET observed_at='$TERM_TIME'::timestamptz, observer_signature='$TERM_SIG' WHERE observation_id='$OBS';
 SET session_replication_role = origin;
 SQL
+COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \
+  COPIER_OBSERVER_ADMIN_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=postgres password=$PW" \
+  python3 -m pytest -q "$ROOT/scripts/__tests__/test_copier_native_capture_pg.py" || fail 'native capture PostgreSQL integration'
+pass 'native capture signature, exact claim binding, replay rejection, and key ACL integration'
+
 COPIER_OBSERVER_PG_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=ralph_capability_login password=$CAP_LOGIN_PW" \
   COPIER_OBSERVER_ADMIN_DSN="host=127.0.0.1 port=$PORT dbname=$DB user=postgres password=$PW" \
   python3 -m pytest -q "$ROOT/scripts/__tests__/test_copier_terminal_receipt_pg.py" || fail 'terminal receipt PostgreSQL integration'
