@@ -92,6 +92,7 @@ def _patched_closure_proof_db(
                     row_order_id = getattr(row, "id", None)
                 if (
                     not (bypass_event_order_time and "FROM nt_order_events" in sql)
+                    and "FROM live_positions" not in sql
                     and (params.get("native_order_id") is not None or params.get("order_id") is not None)
                     and str(row_order_id or "").strip() != str(
                     params.get("native_order_id", params.get("order_id"))

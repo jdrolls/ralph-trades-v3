@@ -16320,11 +16320,16 @@ class StrategyExecutor:
                            effective_account, stop_order_id, take_profit_order_id
                       FROM live_positions
                      WHERE LOWER(BTRIM(COALESCE(effective_account, ''))) IN (:account, '')
-                       AND contract_symbol LIKE :instrument_like
-                       AND opened_at <= :latest_native_time + INTERVAL '120 seconds'
+                       AND split_part(split_part(UPPER(BTRIM(contract_symbol)), '.', 1), ' ', 1) = :root
+                       AND (
+                           opened_at <= :latest_native_time + INTERVAL '120 seconds'
+                           OR stop_order_id = :native_order_id
+                           OR take_profit_order_id = :native_order_id
+                       )
                 """), {
                     "account": normalized_account,
-                    "instrument_like": root + "%",
+                    "root": root.upper(),
+                    "native_order_id": candidate_native_id,
                     "latest_native_time": max_time.replace(tzinfo=None),
                 }).fetchall()
             entry_sign = 1 if action == "Buy" else -1
