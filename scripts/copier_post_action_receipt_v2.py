@@ -26,6 +26,7 @@ INSTRUMENT = "ES 12-26"
 FOLLOWER = "SimRalph-147"
 MAX_NON_TARGET_FOLLOWERS = 1023
 MAX_RECEIPT_AGE_SECONDS = 60
+MAX_CLAIM_TO_CAPTURE_SECONDS = 30
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _NONCE = re.compile(r"^[0-9a-f]{32}$")
@@ -81,6 +82,7 @@ class _AttemptBinding:
     copier_id: str
     durable_intent_id: UUID
     execution_claim_id: UUID
+    attempt_claimed_at: datetime
     pre_action_observation_id: str
     grant_id: UUID
     lease_id: UUID
@@ -93,6 +95,9 @@ class _AttemptBinding:
     observer_id: str
     observer_host: str
     observer_session_id: str
+    native_pid: int
+    native_process_start_ticks: int
+    native_root_hwnd: int
     action_receipt_sha256: str
     replay_id: str
     signature: str | None = None
@@ -102,7 +107,9 @@ class _AttemptBinding:
 class CopierPostActionReceiptV2(_AttemptBinding):
     """Authenticated complete state after the exact reserved route repair."""
 
-    observed_at: datetime = datetime.min.replace(tzinfo=timezone.utc)
+    action_completed_at: datetime = datetime.min.replace(tzinfo=timezone.utc)
+    capture_started_at: datetime = datetime.min.replace(tzinfo=timezone.utc)
+    capture_completed_at: datetime = datetime.min.replace(tzinfo=timezone.utc)
     target_master: str = MASTER
     target_instrument: str = INSTRUMENT
     target_follower: str = FOLLOWER
@@ -151,6 +158,7 @@ def _binding_payload(receipt: PostActionReceiptV2) -> dict[str, object]:
         "copier_id": receipt.copier_id,
         "durable_intent_id": str(receipt.durable_intent_id),
         "execution_claim_id": str(receipt.execution_claim_id),
+        "attempt_claimed_at": _utc(receipt.attempt_claimed_at).isoformat(timespec="microseconds"),
         "exclusion_attestation_digest": receipt.exclusion_attestation_digest,
         "grant_id": str(receipt.grant_id),
         "lease_generation": receipt.lease_generation,
@@ -160,6 +168,9 @@ def _binding_payload(receipt: PostActionReceiptV2) -> dict[str, object]:
         "observer_id": receipt.observer_id,
         "observer_key_id": receipt.observer_key_id,
         "observer_session_id": receipt.observer_session_id,
+        "native_pid": receipt.native_pid,
+        "native_process_start_ticks": receipt.native_process_start_ticks,
+        "native_root_hwnd": receipt.native_root_hwnd,
         "pre_action_observation_id": receipt.pre_action_observation_id,
         "protocol_version": PROTOCOL_VERSION,
         "replay_id": receipt.replay_id,
@@ -181,8 +192,10 @@ def canonical_post_action_payload(receipt: PostActionReceiptV2) -> bytes:
     else:
         _fail("receipt_type")
     common = _binding_payload(receipt)
-    common["observed_at"] = _utc(receipt.observed_at).isoformat(timespec="microseconds")
     if type(receipt) is CopierPostActionReceiptV2:
+        common["action_completed_at"] = _utc(receipt.action_completed_at).isoformat(timespec="microseconds")
+        common["capture_started_at"] = _utc(receipt.capture_started_at).isoformat(timespec="microseconds")
+        common["capture_completed_at"] = _utc(receipt.capture_completed_at).isoformat(timespec="microseconds")
         other = [{"identity_hmac": row.identity_hmac, "state": row.state}
                  for row in receipt.other_followers]
         common.update({
@@ -200,6 +213,7 @@ def canonical_post_action_payload(receipt: PostActionReceiptV2) -> bytes:
         })
     elif type(receipt) is CopierPostActionUnknownV2:
         common.update({"phase": "post_action", "kind": "unknown",
+                      "observed_at": _utc(receipt.observed_at).isoformat(timespec="microseconds"),
                       "reason": receipt.reason.value, "complete": receipt.complete})
     else:
         _fail("receipt_type")
@@ -217,6 +231,8 @@ def _validate_binding(receipt: PostActionReceiptV2) -> None:
         _fail("attempt_identity")
     if type(receipt.lease_generation) is not int or receipt.lease_generation < 1:
         _fail("lease_generation")
+    if _utc(receipt.attempt_claimed_at) is None:
+        _fail("attempt_claimed_at")
     if type(receipt.nonce) is not str or _NONCE.fullmatch(receipt.nonce) is None:
         _fail("nonce")
     if any(not _valid_digest(v) for v in (
@@ -228,8 +244,18 @@ def _validate_binding(receipt: PostActionReceiptV2) -> None:
         receipt.observer_key_id, receipt.observer_id, receipt.observer_host, receipt.observer_session_id,
     )):
         _fail("observer_identity")
-    if _utc(receipt.observed_at) is None:
+    if any(type(value) is not int or value < 1 for value in (
+        receipt.native_pid, receipt.native_process_start_ticks, receipt.native_root_hwnd,
+    )):
+        _fail("native_process_identity")
+    if type(receipt) is CopierPostActionUnknownV2 and _utc(receipt.observed_at) is None:
         _fail("timestamp")
+    if type(receipt) is CopierPostActionReceiptV2 and any(
+        _utc(value) is None for value in (
+            receipt.action_completed_at, receipt.capture_started_at, receipt.capture_completed_at,
+        )
+    ):
+        _fail("capture_timestamps")
     if receipt.signature is not None and (type(receipt.signature) is not str or _HEX64.fullmatch(receipt.signature) is None):
         _fail("signature")
 
@@ -247,6 +273,14 @@ def _validate_complete(receipt: CopierPostActionReceiptV2) -> None:
         _fail("target_controls")
     if receipt.complete is not True or receipt.captured_after_completion is not True:
         _fail("incomplete_snapshot")
+    claim_at = _utc(receipt.attempt_claimed_at)
+    action_at = _utc(receipt.action_completed_at)
+    capture_start = _utc(receipt.capture_started_at)
+    capture_end = _utc(receipt.capture_completed_at)
+    if action_at < claim_at or capture_start < action_at or capture_end < capture_start:
+        _fail("capture_precedes_completion")
+    if (capture_end - claim_at).total_seconds() > MAX_CLAIM_TO_CAPTURE_SECONDS:
+        _fail("claim_capture_deadline")
     if type(receipt.other_followers) is not tuple or len(receipt.other_followers) > MAX_NON_TARGET_FOLLOWERS:
         _fail("follower_bounds")
     if any(type(row) is not NonTargetFollowerState or not _valid_digest(row.identity_hmac)
@@ -342,11 +376,17 @@ class HmacPostActionReceiptVerifier:
 
     def verify(self, receipt: PostActionReceiptV2, *, now: datetime,
                expected_intent_id: UUID, expected_execution_claim_id: UUID,
+               expected_attempt_claimed_at: datetime,
                expected_pre_action_observation_id: str, expected_grant_id: UUID,
                expected_lease_id: UUID, expected_lease_generation: int,
                expected_nonce: str, expected_action_plan_digest: str,
                expected_desired_topology_digest: str,
-               expected_exclusion_attestation_digest: str) -> PostActionVerification:
+               expected_exclusion_attestation_digest: str,
+               expected_action_receipt_sha256: str,
+               expected_native_pid: int, expected_native_process_start_ticks: int,
+               expected_native_root_hwnd: int,
+               expected_source_roster_count: int,
+               expected_source_roster_digest: str) -> PostActionVerification:
         if type(receipt) is CopierPostActionReceiptV2:
             _validate_complete(receipt)
             outcome = PostActionOutcome.COMPLETE
@@ -356,20 +396,57 @@ class HmacPostActionReceiptVerifier:
         else:
             _fail("receipt_type")
         sample = _utc(now)
-        observed = _utc(receipt.observed_at)
-        if (sample is None or observed is None or observed > sample
-                or (sample - observed).total_seconds() > MAX_RECEIPT_AGE_SECONDS):
+        claimed_at = _utc(receipt.attempt_claimed_at)
+        if (sample is None or claimed_at is None or claimed_at > sample):
             _fail("timestamp_window")
+        if type(receipt) is CopierPostActionReceiptV2:
+            captured_at = _utc(receipt.capture_completed_at)
+            if (captured_at is None or captured_at > sample
+                    or (sample - captured_at).total_seconds() > MAX_RECEIPT_AGE_SECONDS):
+                _fail("timestamp_window")
+        else:
+            captured_at = _utc(receipt.observed_at)
+            if (captured_at is None or captured_at > sample
+                    or (sample - captured_at).total_seconds() > MAX_RECEIPT_AGE_SECONDS):
+                _fail("timestamp_window")
+        if (type(expected_attempt_claimed_at) is not datetime
+                or _utc(expected_attempt_claimed_at) != claimed_at
+                or type(expected_intent_id) is not UUID
+                or type(expected_execution_claim_id) is not UUID
+                or type(expected_grant_id) is not UUID or type(expected_lease_id) is not UUID
+                or type(expected_lease_generation) is not int or expected_lease_generation < 1
+                or type(expected_native_pid) is not int or expected_native_pid < 1
+                or type(expected_native_process_start_ticks) is not int or expected_native_process_start_ticks < 1
+                or type(expected_native_root_hwnd) is not int or expected_native_root_hwnd < 1
+                or type(expected_source_roster_count) is not int
+                or not 1 <= expected_source_roster_count <= MAX_NON_TARGET_FOLLOWERS + 1
+                or not _valid_digest(expected_source_roster_digest)
+                or not _valid_digest(expected_action_receipt_sha256)
+                or not _valid_digest(expected_action_plan_digest)
+                or not _valid_digest(expected_desired_topology_digest)
+                or not _valid_digest(expected_exclusion_attestation_digest)
+                or type(expected_nonce) is not str or _NONCE.fullmatch(expected_nonce) is None
+                or not _valid_token(expected_pre_action_observation_id)):
+            _fail("expected_context")
         if (receipt.durable_intent_id, receipt.execution_claim_id, receipt.pre_action_observation_id,
             receipt.grant_id, receipt.lease_id, receipt.lease_generation, receipt.nonce,
             receipt.action_plan_digest, receipt.desired_topology_digest,
-            receipt.exclusion_attestation_digest) != (
+            receipt.exclusion_attestation_digest, receipt.attempt_claimed_at,
+            receipt.action_receipt_sha256, receipt.native_pid, receipt.native_process_start_ticks,
+            receipt.native_root_hwnd) != (
             expected_intent_id, expected_execution_claim_id, expected_pre_action_observation_id,
             expected_grant_id, expected_lease_id, expected_lease_generation, expected_nonce,
             expected_action_plan_digest, expected_desired_topology_digest,
-            expected_exclusion_attestation_digest,
+            expected_exclusion_attestation_digest, expected_attempt_claimed_at,
+            expected_action_receipt_sha256, expected_native_pid, expected_native_process_start_ticks,
+            expected_native_root_hwnd,
         ):
             _fail("attempt_binding")
+        if type(receipt) is CopierPostActionReceiptV2 and (
+            receipt.source_roster_count != expected_source_roster_count
+            or receipt.source_roster_digest != expected_source_roster_digest
+        ):
+            _fail("expected_source_roster")
         key = self._keys.get(receipt.observer_key_id)
         if key is None or (receipt.observer_id, receipt.observer_host, receipt.observer_session_id) != (
             key.observer_id, key.host, key.session_id,
