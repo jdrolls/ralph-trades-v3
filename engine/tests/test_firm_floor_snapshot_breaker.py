@@ -1,20 +1,11 @@
 """
-Unit tests for the #829 firm-floor snapshot breaker.
+Tests for #829 snapshot evidence under the #2022 activation contract.
 
-The composite-critical gap: real live seats whose per-seat daily_loss_limit is
-NULL/0 (tradeify/bulenox/lucid/mffu/tradeday/blueguardian + Apex-intraday) have
-NO effective intraday account-floor protection in backtest-faithful mode — the
-#247 order-time gate was never built, the #387 near-floor gate is skipped in
-faithful mode (which prod runs), and the #476 real-balance breaker reads a
-~daily balance feed treated fresh for 4.5 days. #829 closes it by gating NEW
-entries on FRESH 60s nt_account_snapshots broker truth, failing CLOSED.
-
-Covers the four mandated design constraints:
-  (a) FAIL CLOSED — a missing OR stale snapshot BLOCKS entries (never skips).
-  (b) event-driven freshness (verified via _compute_snapshot_stale threshold).
-  (c) freshness computed from NOW − received_at (snapshot arrival ts).
-  (d) daily-reset boundary honored — a cross-day-stale snapshot blocks (the
-      freshness threshold is ≪ one trading day; EOD HWM ratchet owns the reset).
+The historical breaker rejected new entries near the modeled firm floor and
+when a snapshot was missing or stale. Those conditions now produce diagnostics
+and cannot veto an enabled, authorized strategy. Snapshot freshness and account
+identity remain observable; positive configured DLL, max_positions, and explicit
+operator disable still control entry.
 """
 
 import logging
@@ -198,7 +189,7 @@ class TestFirmFloorSnapshotBreaker:
         # floor=50,000; fallback $500 × 2 requires $1,000 of cushion.
         assert reason == "firm_floor_snapshot_breaker"
 
-    def test_unknown_freshness_blocks_fail_closed(self, floor_config):
+    def test_unknown_freshness_reports_diagnostic_without_veto(self, floor_config):
         """Unknown freshness retains its diagnostic reason but cannot veto entry."""
         rm = _armed_rm()
         reason = rm._firm_floor_snapshot_decision(
@@ -425,7 +416,7 @@ class TestReadLatestAccountSnapshot:
         with patch("src.live.executor.get_db", return_value=self._ctx(None)):
             assert method(fake, "TDFY123") is None
 
-    def test_db_exception_returns_none_fail_closed(self):
+    def test_db_exception_returns_none_for_unavailable_telemetry(self):
         method, fake = self._fake_self()
         with patch("src.live.executor.get_db", side_effect=RuntimeError("db down")):
             # Any error → None (caller treats None as no snapshot → BLOCK).

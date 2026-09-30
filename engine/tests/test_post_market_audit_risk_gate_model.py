@@ -724,7 +724,48 @@ def test_failed_operator_query_does_not_abort_lifecycle_evidence_read():
         lambda: pending.pop(0), date(2026, 6, 22), log
     )
     assert not pending and all(session.closed for session in sessions)
+    assert log["operator_disable_windows_by_strategy"] == {}
     assert log["lifecycle_stop_windows_by_strategy"][5] == [(_dt("14:00"), _dt("14:05"))]
+
+
+def test_failed_operator_ledger_read_cannot_turn_journal_marker_into_session_stop():
+    class Session:
+        def __init__(self, name):
+            self.name = name
+
+        def execute(self, query, params):
+            if self.name == "operator":
+                raise RuntimeError("operator ledger unavailable")
+            return self
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    sessions = iter(Session(name) for name in ("operator", "eval", "graduation"))
+    log = {
+        "operator_disabled_strategy_ids": {5},
+        "risk_gate_cutoff_ts_by_strategy_reason": {
+            5: {"operator_disable": _dt("14:00")}
+        },
+    }
+    M.hydrate_permissible_stop_evidence(
+        lambda: next(sessions), date(2026, 6, 22), log
+    )
+    entries = [_e("15:00")]
+    filtered, note = M.apply_risk_gate_to_bt_entries(entries, 5, log)
+    category, detail = M._permissible_stop_assessment(
+        (5, "mr", "ES.v.0"), entries, [], log, 1
+    )
+    log_category, _ = M.classify_strategy_log_based(
+        5, "mr", "ES.v.0", [], [], log
+    )
+    assert log["operator_disable_windows_by_strategy"] == {}
+    assert filtered == entries and note is None
+    assert category is None and detail is None
+    assert log_category != "D_RISK_GATE"
 
 
 @pytest.mark.parametrize("activation_action", ["activate_normal", "activate_direct"])
@@ -859,6 +900,8 @@ def test_timestamped_stop_keeps_pre_stop_missing_submission_loud():
 def test_logged_session_wide_operator_or_lifecycle_stop_is_risk_gate(stop_key, expected_detail):
     entries = [_e("14:00"), _e("14:30"), _e("15:00")]
     log = {stop_key: {5}, "risk_gate_cutoff_ts_by_strategy": {}}
+    if stop_key == "operator_disabled_strategy_ids":
+        log["operator_disable_windows_by_strategy"] = {5: [(None, None)]}
 
     category, detail = M.classify_divergence(
         (5, "mr", "ES.v.0"), entries, [], [], 1, log
@@ -883,7 +926,7 @@ def test_no_permissible_stop_keeps_missing_submissions_unexplained():
 def test_explicit_operator_disable_with_timestamp_suppresses_after():
     log = {
         "operator_disabled_strategy_ids": {5},
-        "risk_gate_cutoff_ts_by_strategy": {5: _dt("14:30")},
+        "operator_disable_windows_by_strategy": {5: [(_dt("14:30"), None)]},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
     assert [str(e["time"].time()) for e in out] == ["14:00:00", "14:30:00"]
@@ -893,7 +936,7 @@ def test_explicit_operator_disable_with_timestamp_suppresses_after():
 def test_explicit_operator_disable_without_timestamp_drops_all_session_wide():
     log = {
         "operator_disabled_strategy_ids": {5},
-        "risk_gate_cutoff_ts_by_strategy": {},  # positively logged disable, no timestamp
+        "operator_disable_windows_by_strategy": {5: [(None, None)]},
     }
     out, note = M.apply_risk_gate_to_bt_entries(ENTRIES, 5, log)
     assert out == [] and "session-wide" in note

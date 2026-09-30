@@ -436,12 +436,9 @@ class Settings(BaseSettings):
     ralph_live_tick_interval_ms: int = Field(default=1000)
     ralph_live_max_global_positions: int = Field(default=10)
     ralph_live_global_daily_loss_limit: float = Field(default=5000)
-    # #453 follow-up — backtest-faithful mode: when true, the live RiskManager
-    # SKIPS the three LIVE-ONLY gates the backtest does not model
-    # (real_account_near_drawdown_floor, global_position_limit,
-    # global_daily_loss_limit) so live execution matches the backtest
-    # signal-for-signal. Per-strategy gates that DO mirror the backtest
-    # (max_positions, daily_loss_limit, max_drawdown trailing kill) stay enforced.
+    # #453 compatibility setting. Under the #2022 activation contract, fleet
+    # limits, firm-floor distance, and max drawdown are diagnostics in every
+    # mode. Positive configured per-seat DLL and max_positions remain gates.
     ralph_live_backtest_faithful: bool = Field(default=False)
     # #516: dollar buffer added on top of (account_size + profit_target) before
     # the executor's real-time eval-take fires. Avoids flattening on a marginal

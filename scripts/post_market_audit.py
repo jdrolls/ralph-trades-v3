@@ -1354,7 +1354,9 @@ def hydrate_permissible_stop_evidence(session_factory, target_date, log_info):
         try:
             hydrator(db, target_date, log_info)
         except Exception as exc:
-            if name == "eval_lifecycle":
+            if name == "operator_disable":
+                log_info["operator_disable_windows_by_strategy"] = {}
+            elif name == "eval_lifecycle":
                 log_info["lifecycle_stop_windows_by_strategy"] = {}
             elif name == "graduation_disable":
                 log_info["graduation_disable_windows_by_strategy"] = {}
@@ -2160,17 +2162,14 @@ def _permissible_gate_windows(log_info, strategy_id):
     earlier graduation, and a reactivation ends only its own disable window.
     """
     windows = []
-    operator_windows = (log_info.get("operator_disable_windows_by_strategy") or {}).get(
-        strategy_id
+    # The durable operator ledger is required to establish the end of a disable.
+    # A lone journal marker cannot prove the strategy stayed disabled afterward.
+    windows.extend(
+        ("operator_disable", start, end)
+        for start, end in (
+            log_info.get("operator_disable_windows_by_strategy") or {}
+        ).get(strategy_id, [])
     )
-    if operator_windows is not None:
-        windows.extend(("operator_disable", start, end) for start, end in operator_windows)
-    elif strategy_id in log_info.get("operator_disabled_strategy_ids", set()):
-        windows.append((
-            "operator_disable",
-            _risk_gate_cutoff_for_reason(log_info, strategy_id, "operator_disable"),
-            None,
-        ))
     lifecycle_windows = log_info.get("lifecycle_stop_windows_by_strategy")
     if lifecycle_windows is not None:
         windows.extend(
@@ -3061,8 +3060,8 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
     # D: only explicit operator/lifecycle stops and configured DLL remain
     # permissible under the activation contract. Historical maxDD markers are
     # handled below as deprecated policy evidence, never as D_RISK_GATE.
-    operator_windows = log_info.get("operator_disable_windows_by_strategy")
-    operator_still_disabled = operator_windows is None or any(
+    operator_windows = log_info.get("operator_disable_windows_by_strategy") or {}
+    operator_still_disabled = any(
         end is None for _, end in operator_windows.get(strategy_id, [])
     )
     if strategy_id in log_info.get("operator_disabled_strategy_ids", set()) and operator_still_disabled:
