@@ -12945,7 +12945,12 @@ class StrategyExecutor:
             )
             return False
         strategy.orphan_quarantined_at = strategy.orphan_quarantined_at or now
-        strategy._close_intent_claimed_at = now
+        # For a transferred entry quarantine, the existing timestamp is the
+        # database CAS token. Keep the runtime token identical to the persisted
+        # value so the later verified close can clear this exact claim.
+        strategy._close_intent_claimed_at = (
+            strategy.orphan_quarantined_at if transfer_entry_quarantine else now
+        )
         return True
 
     def _release_unexecuted_close_intent(self, strategy: LiveStrategy) -> bool:
@@ -13049,6 +13054,86 @@ class StrategyExecutor:
         strategy.orphan_recovery_suppressed = False
         if hasattr(strategy, "_session_close_recovery_suppressed"):
             delattr(strategy, "_session_close_recovery_suppressed")
+        return True
+
+    def _clear_verified_close_intent_if_no_open_ledger(
+        self, strategy: LiveStrategy,
+    ) -> bool:
+        """Release a zero-position close latch only from its one-call fill proof.
+
+        This path handles a verified broker close for an unbooked pending entry:
+        there is no open ledger row to close, but a durable close claim still
+        needs to be released. Consume the native proof before any DB work so a
+        failed read/CAS cannot authorize a later, unrelated clear.
+        """
+        from sqlalchemy import text
+
+        claimed_at = getattr(strategy, "_close_intent_claimed_at", None)
+        verified_claim = getattr(strategy, "_close_intent_verified_claimed_at", None)
+        verified_price = getattr(strategy, "_session_close_verified_exit_price", None)
+        strategy._close_intent_verified_claimed_at = None
+        strategy._session_close_verified_exit_price = None
+        try:
+            valid_price = (
+                verified_price is not None
+                and math.isfinite(float(verified_price))
+                and float(verified_price) > 0
+            )
+        except (TypeError, ValueError):
+            valid_price = False
+        if (
+            claimed_at is None or verified_claim != claimed_at or not valid_price
+            or int(getattr(strategy, "current_position", 0) or 0) != 0
+            or not getattr(strategy, "orphan_recovery_suppressed", False)
+            or not getattr(strategy, "_session_close_recovery_suppressed", False)
+        ):
+            log.critical(
+                "verified_close_intent_release_missing_proof: strategy_id=%d",
+                strategy.id,
+            )
+            return False
+
+        try:
+            with get_db_bounded(
+                statement_timeout=PRE_SEND_STATEMENT_TIMEOUT,
+                lock_timeout=PRE_SEND_LOCK_TIMEOUT,
+            ) as db:
+                result = db.execute(
+                    text("""
+                        UPDATE live_strategies ls
+                        SET orphan_quarantined_at = NULL,
+                            orphan_recovery_suppressed = FALSE,
+                            updated_at = NOW()
+                        WHERE ls.id = :id
+                          AND ls.current_position = 0
+                          AND ls.orphan_quarantined_at = :claimed_at
+                          AND ls.orphan_recovery_suppressed = TRUE
+                          AND NOT EXISTS (
+                              SELECT 1 FROM live_positions lp
+                              WHERE lp.live_strategy_id = ls.id AND lp.closed_at IS NULL
+                          )
+                    """),
+                    {"id": strategy.id, "claimed_at": claimed_at},
+                )
+            if getattr(result, "rowcount", None) != 1:
+                log.critical(
+                    "verified_close_intent_release_not_confirmed: strategy_id=%d",
+                    strategy.id,
+                )
+                return False
+        except Exception as exc:  # noqa: BLE001 — failed CAS keeps the safety latch
+            log.critical(
+                "verified_close_intent_release_failed: strategy_id=%d error_type=%s",
+                strategy.id, type(exc).__name__,
+            )
+            return False
+
+        strategy.orphan_quarantined_at = None
+        strategy.orphan_recovery_suppressed = False
+        if hasattr(strategy, "_session_close_recovery_suppressed"):
+            delattr(strategy, "_session_close_recovery_suppressed")
+        if hasattr(strategy, "_close_intent_claimed_at"):
+            delattr(strategy, "_close_intent_claimed_at")
         return True
 
     async def _flatten_with_verify(
@@ -13270,7 +13355,7 @@ class StrategyExecutor:
                         strategy, "_close_intent_claimed_at", None,
                     )
                     if not strategy.current_position:
-                        self._clear_close_intent_if_no_open_ledger(strategy)
+                        self._clear_verified_close_intent_if_no_open_ledger(strategy)
                     log_flatten_attempt(
                         strategy_id=strategy.id,
                         instrument=ct_instrument,

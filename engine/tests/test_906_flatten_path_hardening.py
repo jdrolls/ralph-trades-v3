@@ -152,6 +152,11 @@ class _PendingHarness:
         )
         # The post-session path uses the production strict send+verify chokepoint.
         self._flatten_with_verify = ex_mod.StrategyExecutor._flatten_with_verify.__get__(self, type(self))
+        self._clear_verified_close_intent_if_no_open_ledger = (
+            ex_mod.StrategyExecutor._clear_verified_close_intent_if_no_open_ledger.__get__(
+                self, type(self),
+            )
+        )
         self._quarantine_failed_flatten = ex_mod.StrategyExecutor._quarantine_failed_flatten.__get__(
             self, type(self),
         )
@@ -209,12 +214,10 @@ class _PendingHarness:
         ):
             return False
         strategy.orphan_recovery_suppressed = True
-        strategy.orphan_quarantined_at = datetime.utcnow()
-        return True
-
-    def _clear_close_intent_if_no_open_ledger(self, strategy):
-        strategy.orphan_recovery_suppressed = False
-        strategy.orphan_quarantined_at = None
+        strategy._session_close_recovery_suppressed = True
+        if strategy.orphan_quarantined_at is None:
+            strategy.orphan_quarantined_at = datetime.utcnow()
+        strategy._close_intent_claimed_at = strategy.orphan_quarantined_at
         return True
 
 
@@ -222,6 +225,9 @@ def _run_check(harness, monkeypatch):
     async def _no_sleep(_s):
         return None
     monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        ex_mod, "get_db_bounded", lambda **_kwargs: _ScriptedDB(rowcount=1),
+    )
     check = ex_mod.StrategyExecutor._check_fills_crosstrade.__get__(harness, type(harness))
     asyncio.run(check())
 
@@ -409,6 +415,7 @@ def test_close_intent_can_atomically_transfer_entry_quarantine(monkeypatch):
         strategy, "MES.v.0", allow_unconfirmed_entry_quarantine=True,
     ) is True
     assert strategy.orphan_recovery_suppressed is True
+    assert strategy._close_intent_claimed_at == strategy.orphan_quarantined_at
     assert db.params["id"] == strategy.id
     assert db.params["expected_quarantined_at"] == strategy.orphan_quarantined_at
     assert db.params["expected_position"] == 0
@@ -432,6 +439,56 @@ class _ScriptedDB:
         self.sql = str(statement)
         self.params = params
         return type("Result", (), {"rowcount": self.rowcount})()
+
+
+def test_verified_zero_ledger_close_releases_only_matching_claim(monkeypatch):
+    strategy = _Strategy(current_position=0)
+    claim = datetime.utcnow()
+    strategy.orphan_quarantined_at = claim
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim
+    strategy._close_intent_verified_claimed_at = claim
+    strategy._session_close_verified_exit_price = 104.25
+    db = _ScriptedDB(rowcount=1)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: db)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is True
+    assert db.params == {"id": strategy.id, "claimed_at": claim}
+    assert "orphan_quarantined_at = :claimed_at" in db.sql
+    assert "orphan_recovery_suppressed = TRUE" in db.sql
+    assert "ls.current_position = 0" in db.sql
+    assert "NOT EXISTS" in db.sql and "lp.closed_at IS NULL" in db.sql
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.orphan_recovery_suppressed is False
+    assert not hasattr(strategy, "_session_close_recovery_suppressed")
+    assert not hasattr(strategy, "_close_intent_claimed_at")
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+
+
+def test_verified_zero_ledger_close_cas_miss_consumes_proof_and_keeps_latch(monkeypatch):
+    strategy = _Strategy(current_position=0)
+    claim = datetime.utcnow()
+    strategy.orphan_quarantined_at = claim
+    strategy.orphan_recovery_suppressed = True
+    strategy._session_close_recovery_suppressed = True
+    strategy._close_intent_claimed_at = claim
+    strategy._close_intent_verified_claimed_at = claim
+    strategy._session_close_verified_exit_price = 104.25
+    db = _ScriptedDB(rowcount=0)
+    monkeypatch.setattr(ex_mod, "get_db_bounded", lambda **_kwargs: db)
+    executor = ex_mod.StrategyExecutor.__new__(ex_mod.StrategyExecutor)
+
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert strategy.orphan_quarantined_at == claim
+    assert strategy.orphan_recovery_suppressed is True
+    assert strategy._session_close_recovery_suppressed is True
+    assert strategy._close_intent_verified_claimed_at is None
+    assert strategy._session_close_verified_exit_price is None
+    assert executor._clear_verified_close_intent_if_no_open_ledger(strategy) is False
+    assert db.params == {"id": strategy.id, "claimed_at": claim}
 
 
 # ---------------------------------------------------------------------------
