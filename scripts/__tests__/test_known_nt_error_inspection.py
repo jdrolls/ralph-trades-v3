@@ -154,6 +154,17 @@ def test_unknown_candidate_classes_are_hmac_tokens_not_raw_names():
     assert parsed['candidate_metadata']['uia_class_kind'] == 'other'
 
 
+@pytest.mark.parametrize('public_title_length', [17, 19])
+def test_unknown_uia_name_form_accepts_length_equal_to_public_title(public_title_length):
+    value = _observation()
+    value['candidate_metadata'] = _candidate(uia_name_title_form='other',
+                                             uia_name_length=public_title_length,
+                                             uia_name_empty=False)
+    parsed = observer.validate(json.dumps(value).encode(), *IDENTITY, WINDOW_CANDIDATE)
+    assert parsed['candidate_metadata']['uia_name_title_form'] == 'other'
+    assert parsed['candidate_metadata']['uia_name_length'] == public_title_length
+
+
 @pytest.mark.parametrize('candidate_handle', [0, -1, 0x100000000, True, '57083020'])
 def test_candidate_command_rejects_nonexact_or_out_of_range_handles(candidate_handle):
     with pytest.raises(observer.KnownErrorInspectionError, match='candidate_identity'):
@@ -170,7 +181,6 @@ def test_candidate_command_rejects_nonexact_or_out_of_range_handles(candidate_ha
     {'uia_name_empty': True},
     {'uia_name_length': -1},
     {'uia_name_title_form': ['compact']},
-    {'uia_name_title_form': 'other'},
     {'apex_copier_tab_with_owning_tab_item_count': 2},
     {'compact_title_text_match_count': 17, 'traversed_node_count': 16},
     {'native_title_form': 'ApexCopierv10.7.3'},

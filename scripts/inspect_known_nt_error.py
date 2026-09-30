@@ -173,8 +173,6 @@ def validate(raw: bytes, process_id: int, session_id: int, start_ticks: str, win
                 or (candidate["uia_name_title_form"] == "empty" and candidate["uia_name_length"] != 0)
                 or (candidate["uia_name_title_form"] == "compact" and candidate["uia_name_length"] != len("ApexCopierv10.7.3"))
                 or (candidate["uia_name_title_form"] == "spaced" and candidate["uia_name_length"] != len("Apex Copier v10.7.3"))
-                or (candidate["uia_name_title_form"] == "other" and candidate["uia_name_length"] in
-                    {len("ApexCopierv10.7.3"), len("Apex Copier v10.7.3")})
                 or not 0 <= candidate["apex_copier_tab_count"] <= 128
                 or not 0 <= candidate["apex_copier_tab_with_owning_tab_item_count"] <= candidate["apex_copier_tab_count"]
                 or not 0 <= candidate["compact_title_text_match_count"] <= candidate["traversed_node_count"]
