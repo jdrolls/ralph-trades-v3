@@ -502,6 +502,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             Stack<DependencyObject> pending = new Stack<DependencyObject>();
             HashSet<DependencyObject> seen = new HashSet<DependencyObject>();
             HashSet<DependencyObject> queued = new HashSet<DependencyObject>();
+            int examinedChildren = 0;
             Enqueue(root, pending, queued, limit, deadlineTimestamp);
             int count = 0;
             while (pending.Count > 0)
@@ -516,22 +517,38 @@ namespace NinjaTrader.NinjaScript.AddOns
                     int childCount = VisualTreeHelper.GetChildrenCount(node);
                     for (int index = childCount - 1; index >= 0; --index)
                     {
-                        CheckDeadline(deadlineTimestamp);
+                        CountChild(ref examinedChildren, limit, deadlineTimestamp);
                         Enqueue(VisualTreeHelper.GetChild(node, index), pending, queued, limit, deadlineTimestamp);
                     }
                 }
                 foreach (object logicalChild in LogicalTreeHelper.GetChildren(node))
+                {
+                    CountChild(ref examinedChildren, limit, deadlineTimestamp);
                     if (logicalChild is DependencyObject)
                         Enqueue((DependencyObject)logicalChild, pending, queued, limit, deadlineTimestamp);
+                }
                 ContentControl content = node as ContentControl;
-                if (content != null && content.Content is DependencyObject)
-                    Enqueue((DependencyObject)content.Content, pending, queued, limit, deadlineTimestamp);
+                if (content != null && content.Content != null)
+                {
+                    CountChild(ref examinedChildren, limit, deadlineTimestamp);
+                    if (content.Content is DependencyObject)
+                        Enqueue((DependencyObject)content.Content, pending, queued, limit, deadlineTimestamp);
+                }
                 ItemsControl items = node as ItemsControl;
                 if (items != null)
                     foreach (object item in items.Items)
+                    {
+                        CountChild(ref examinedChildren, limit, deadlineTimestamp);
                         if (item is DependencyObject)
                             Enqueue((DependencyObject)item, pending, queued, limit, deadlineTimestamp);
+                    }
             }
+        }
+
+        private static void CountChild(ref int examinedChildren, int limit, long deadlineTimestamp)
+        {
+            CheckDeadline(deadlineTimestamp);
+            if (++examinedChildren > limit) throw new InvalidOperationException();
         }
 
         private static void Enqueue(DependencyObject child, Stack<DependencyObject> pending,
