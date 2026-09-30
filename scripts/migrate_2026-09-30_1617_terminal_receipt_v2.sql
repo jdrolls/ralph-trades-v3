@@ -156,6 +156,67 @@ CREATE TABLE IF NOT EXISTS public.production_capability_copier_terminal_receipts
   UNIQUE (observer_id, replay_id)
 );
 
+-- These owner-only append-only rows are the independent pre-dispatch context
+-- and authenticated executor result that bind terminal payloads to the actual
+-- permit. No capability/runtime INSERT API is granted in this preparation.
+CREATE TABLE IF NOT EXISTS public.production_capability_copier_attempt_context_v2 (
+  intent_id uuid PRIMARY KEY,
+  execution_claim_id uuid NOT NULL UNIQUE,
+  pre_action_observation_id text NOT NULL,
+  grant_id uuid NOT NULL,
+  lease_id uuid NOT NULL,
+  lease_generation bigint NOT NULL CHECK (lease_generation BETWEEN 1 AND 999999999),
+  nonce text NOT NULL CHECK (nonce ~ '^[0-9a-f]{32}$'),
+  action_plan_digest text NOT NULL CHECK (action_plan_digest ~ '^[0-9a-f]{64}$'),
+  desired_topology_digest text NOT NULL CHECK (desired_topology_digest ~ '^[0-9a-f]{64}$'),
+  exclusion_attestation_digest text NOT NULL CHECK (exclusion_attestation_digest ~ '^[0-9a-f]{64}$'),
+  native_pid integer NOT NULL CHECK (native_pid > 0),
+  native_process_start_ticks bigint NOT NULL CHECK (native_process_start_ticks > 0),
+  native_root_hwnd bigint NOT NULL CHECK (native_root_hwnd > 0),
+  native_session_id integer NOT NULL CHECK (native_session_id > 0),
+  source_roster_count integer NOT NULL CHECK (source_roster_count BETWEEN 1 AND 1024),
+  source_roster_digest text NOT NULL CHECK (source_roster_digest ~ '^[0-9a-f]{64}$'),
+  prepared_at timestamptz NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS public.production_capability_copier_executor_completions_v2 (
+  intent_id uuid PRIMARY KEY,
+  execution_claim_id uuid NOT NULL UNIQUE,
+  action_receipt_sha256 text NOT NULL CHECK (action_receipt_sha256 ~ '^[0-9a-f]{64}$'),
+  action_completed_at timestamptz NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS public.production_capability_copier_dispatch_drains_v2 (
+  intent_id uuid PRIMARY KEY,
+  execution_claim_id uuid NOT NULL UNIQUE,
+  latest_dispatch_permit_at timestamptz NOT NULL,
+  confirmed_drained_at timestamptz NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+DO $$
+DECLARE t text;
+DECLARE trigger_base text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'production_capability_copier_attempt_context_v2',
+    'production_capability_copier_executor_completions_v2',
+    'production_capability_copier_dispatch_drains_v2'
+  ] LOOP
+    trigger_base := CASE t
+      WHEN 'production_capability_copier_attempt_context_v2' THEN 'cap1617_attempt'
+      WHEN 'production_capability_copier_executor_completions_v2' THEN 'cap1617_executor'
+      ELSE 'cap1617_drain' END;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname=trigger_base || '_mut'
+                   AND tgrelid=('public.' || t)::regclass) THEN
+      EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.production_capability_copier_append_only()',trigger_base || '_mut',t);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname=trigger_base || '_trunc'
+                   AND tgrelid=('public.' || t)::regclass) THEN
+      EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.production_capability_copier_append_only()',trigger_base || '_trunc',t);
+    END IF;
+  END LOOP;
+END $$;
+
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='production_capability_copier_terminal_receipts_no_mutation'
@@ -187,6 +248,9 @@ DECLARE
   observation_claim public.production_capability_copier_observation_claims%ROWTYPE;
   observation_row public.production_capability_copier_observations%ROWTYPE;
   key_row public.production_capability_copier_observer_keys%ROWTYPE;
+  attempt_context public.production_capability_copier_attempt_context_v2%ROWTYPE;
+  executor_completion public.production_capability_copier_executor_completions_v2%ROWTYPE;
+  dispatch_drain public.production_capability_copier_dispatch_drains_v2%ROWTYPE;
   kill_active boolean;
   now_at timestamptz;
   action_at timestamptz;
@@ -311,7 +375,7 @@ BEGIN
 
   -- Stable row-lock order: kill switch, grant, lease, exact intent, observation
   -- claim, observation, observer key. SUCCESS requires current authority; the
-  -- post-quiescence UNKNOWN branch may terminalize a stale claim but cannot
+  -- drain-bound UNKNOWN branch may terminalize a stale claim but cannot
   -- authorize or assert a copier state.
   SELECT is_active INTO kill_active FROM public.production_capability_kill_switch WHERE singleton FOR UPDATE;
   SELECT * INTO intent_row FROM public.production_capability_intents WHERE intent_id = v_intent_id;
@@ -380,6 +444,51 @@ BEGIN
      OR observation_row.observer_host IS DISTINCT FROM p_receipt->>'observer_host'
      OR observation_row.observer_session_id IS DISTINCT FROM p_receipt->>'observer_session_id'
      THEN RETURN false; END IF;
+  now_at := clock_timestamp();
+  SELECT * INTO attempt_context FROM public.production_capability_copier_attempt_context_v2
+   WHERE intent_id = v_intent_id FOR SHARE;
+  IF NOT FOUND OR attempt_context.execution_claim_id IS DISTINCT FROM v_claim_id
+     OR attempt_context.pre_action_observation_id IS DISTINCT FROM p_receipt->>'pre_action_observation_id'
+     OR attempt_context.grant_id IS DISTINCT FROM grant_row.grant_id
+     OR attempt_context.lease_id IS DISTINCT FROM lease_row.lease_id
+     OR attempt_context.lease_generation IS DISTINCT FROM (p_receipt->>'lease_generation')::bigint
+     OR attempt_context.nonce IS DISTINCT FROM p_receipt->>'nonce'
+     OR attempt_context.action_plan_digest IS DISTINCT FROM p_receipt->>'action_plan_digest'
+     OR attempt_context.desired_topology_digest IS DISTINCT FROM p_receipt->>'desired_topology_digest'
+     OR attempt_context.exclusion_attestation_digest IS DISTINCT FROM p_receipt->>'exclusion_attestation_digest'
+     OR attempt_context.native_pid IS DISTINCT FROM (p_receipt->>'native_pid')::integer
+     OR attempt_context.native_process_start_ticks IS DISTINCT FROM (p_receipt->>'native_process_start_ticks')::bigint
+     OR attempt_context.native_root_hwnd IS DISTINCT FROM (p_receipt->>'native_root_hwnd')::bigint
+     OR attempt_context.native_session_id IS DISTINCT FROM (p_receipt->>'native_session_id')::integer
+     OR attempt_context.prepared_at < attempt_at OR attempt_context.prepared_at > now_at
+     OR attempt_context.recorded_at < attempt_at OR attempt_context.recorded_at > now_at
+     THEN RETURN false; END IF;
+  IF kind = 'complete' THEN
+    SELECT * INTO executor_completion FROM public.production_capability_copier_executor_completions_v2
+     WHERE intent_id = v_intent_id FOR SHARE;
+    IF NOT FOUND OR executor_completion.execution_claim_id IS DISTINCT FROM v_claim_id
+       OR executor_completion.action_receipt_sha256 IS DISTINCT FROM p_expected_action_receipt_sha256
+       OR executor_completion.action_completed_at IS DISTINCT FROM p_expected_action_completed_at
+       OR executor_completion.recorded_at < executor_completion.action_completed_at
+       OR executor_completion.recorded_at > now_at
+       OR attempt_context.prepared_at > action_at
+       OR attempt_context.recorded_at > action_at
+       OR attempt_context.source_roster_count IS DISTINCT FROM (p_receipt->>'source_roster_count')::integer
+       OR attempt_context.source_roster_digest IS DISTINCT FROM p_receipt->>'source_roster_digest'
+       THEN RETURN false; END IF;
+  ELSE
+    SELECT * INTO dispatch_drain FROM public.production_capability_copier_dispatch_drains_v2
+     WHERE intent_id = v_intent_id FOR SHARE;
+    IF NOT FOUND OR dispatch_drain.execution_claim_id IS DISTINCT FROM v_claim_id
+       OR attempt_context.prepared_at > dispatch_drain.latest_dispatch_permit_at
+       OR attempt_context.recorded_at > dispatch_drain.latest_dispatch_permit_at
+       OR dispatch_drain.latest_dispatch_permit_at < attempt_at
+       OR dispatch_drain.latest_dispatch_permit_at > attempt_at + interval '30 seconds'
+       OR dispatch_drain.confirmed_drained_at < greatest(
+            attempt_at + interval '30 seconds', dispatch_drain.latest_dispatch_permit_at)
+       OR dispatch_drain.confirmed_drained_at > now_at
+       THEN RETURN false; END IF;
+  END IF;
   now_at := clock_timestamp();
   IF kind = 'complete' AND (
        kill_active IS DISTINCT FROM false
@@ -470,6 +579,9 @@ BEGIN
        OR observed_at IS NULL OR observed_at > now_at
        OR observed_at < attempt_at + interval '30 seconds'
        OR observed_at < now_at - interval '60 seconds'
+       OR observed_at < dispatch_drain.confirmed_drained_at
+       OR dispatch_drain.recorded_at < dispatch_drain.confirmed_drained_at
+       OR dispatch_drain.recorded_at > now_at
        OR p_expected_action_completed_at IS NOT NULL
        OR p_expected_action_receipt_sha256 IS DISTINCT FROM p_receipt->>'action_receipt_sha256'
        OR (p_receipt->>'action_receipt_sha256' IS NULL AND p_receipt->>'reason' <> 'dispatch_outcome_unknown')
@@ -511,7 +623,10 @@ BEGIN
   RETURN true;
 END $$;
 
-REVOKE ALL ON TABLE public.production_capability_copier_terminal_receipts
+REVOKE ALL ON TABLE public.production_capability_copier_terminal_receipts,
+  public.production_capability_copier_attempt_context_v2,
+  public.production_capability_copier_executor_completions_v2,
+  public.production_capability_copier_dispatch_drains_v2
   FROM PUBLIC, ralph, ralph_production_capability, ralph_production_executor;
 REVOKE ALL ON FUNCTION public.production_capability_canonical_json_v2(jsonb),
   public.production_capability_record_copier_terminal_receipt_v2(jsonb,text,text,timestamptz)

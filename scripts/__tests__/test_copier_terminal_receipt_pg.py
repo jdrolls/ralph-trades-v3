@@ -55,7 +55,8 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
         assert row is not None
         (claimed_at, replay_key, grant_id, lease_id, observation_id, desired, exclusions,
          plan, key_id, observer_id, host, session_id) = row
-        action_at = claimed_at + timedelta(milliseconds=100)
+        action_at = claimed_at + timedelta(milliseconds=1)
+        other = v2.NonTargetFollowerState("e" * 64)
         receipt = v2.CopierPostActionReceiptV2(
             copier_id=v2.COPIER_ID, durable_intent_id=INTENT, execution_claim_id=CLAIM,
             attempt_claimed_at=claimed_at, pre_action_observation_id=observation_id,
@@ -67,10 +68,11 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
             native_process_start_ticks=639263650860576173, native_root_hwnd=5899850,
             native_session_id=3, action_receipt_sha256="d" * 64,
             replay_id="post-action-" + str(replay_key), action_completed_at=action_at,
-            capture_started_at=action_at + timedelta(milliseconds=100),
-            capture_completed_at=action_at + timedelta(milliseconds=200),
-            source_roster_count=1, source_roster_digest=v2.post_action_roster_digest(()),
-            post_topology_digest=v2.post_action_topology_digest(()),
+            capture_started_at=action_at + timedelta(milliseconds=1),
+            capture_completed_at=action_at + timedelta(milliseconds=2),
+            other_followers=(other,), source_roster_count=2,
+            source_roster_digest=v2.post_action_roster_digest((other,)),
+            post_topology_digest=v2.post_action_topology_digest((other,)),
         )
         secret = bytes.fromhex("11" * 32)
         signed = replace(receipt, signature=v2.sign_post_action_receipt(receipt, secret))
@@ -79,18 +81,48 @@ def _receipt() -> tuple[v2.CopierPostActionReceiptV2, str, object, str]:
         conn.close()
 
 
+def _seed_attempt_and_completion(receipt):
+    """Owner-only setup mirrors future independently reviewed producers."""
+    conn = _admin()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO public.production_capability_copier_attempt_context_v2(
+                intent_id,execution_claim_id,pre_action_observation_id,grant_id,lease_id,
+                lease_generation,nonce,action_plan_digest,desired_topology_digest,
+                exclusion_attestation_digest,native_pid,native_process_start_ticks,
+                native_root_hwnd,native_session_id,source_roster_count,source_roster_digest,prepared_at,recorded_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (
+                    str(receipt.durable_intent_id),str(receipt.execution_claim_id),
+                    receipt.pre_action_observation_id,str(receipt.grant_id),str(receipt.lease_id),
+                    receipt.lease_generation,receipt.nonce,receipt.action_plan_digest,
+                    receipt.desired_topology_digest,receipt.exclusion_attestation_digest,
+                    receipt.native_pid,receipt.native_process_start_ticks,receipt.native_root_hwnd,
+                    receipt.native_session_id,receipt.source_roster_count,receipt.source_roster_digest,
+                    receipt.attempt_claimed_at+timedelta(microseconds=500),
+                    receipt.attempt_claimed_at+timedelta(microseconds=750)))
+            cur.execute("""INSERT INTO public.production_capability_copier_executor_completions_v2(
+                intent_id,execution_claim_id,action_receipt_sha256,action_completed_at,recorded_at)
+                VALUES (%s,%s,%s,%s,%s)""", (
+                    str(receipt.durable_intent_id),str(receipt.execution_claim_id),
+                    receipt.action_receipt_sha256,receipt.action_completed_at,
+                    receipt.action_completed_at+timedelta(microseconds=500)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _store():
     return store_module.DurableCopierObservationStore(_cap)
 
 
-def _attempt(store, receipt, observation_id, action_at, barrier=None):
+def _attempt(store, receipt, observation_id, action_at, barrier=None, expected_sha="d" * 64, expected_completed_at=None):
     try:
         if barrier:
             barrier.wait(timeout=3)
         with store.copier_terminal_fence(INTENT, CLAIM, "owner-1", observation_id) as fence:
             fence.record_complete_receipt(
-                receipt, expected_action_receipt_sha256="d" * 64,
-                expected_action_completed_at=action_at,
+                receipt, expected_action_receipt_sha256=expected_sha,
+                expected_action_completed_at=expected_completed_at or action_at,
             )
         return "accepted"
     except Exception as exc:
@@ -100,7 +132,51 @@ def _attempt(store, receipt, observation_id, action_at, barrier=None):
 def test_post_action_v2_hmac_and_terminalizer_are_atomic_and_one_shot():
     if not CAP_DSN or not ADMIN_DSN:
         pytest.skip("requires the disposable copier observation fixture")
+    conn = _admin()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""SET session_replication_role=replica;
+                UPDATE public.production_capability_intents
+                   SET execution_claimed_at=clock_timestamp()-interval '2 seconds'
+                 WHERE intent_id=%s;
+                UPDATE public.production_capability_risk_attestations SET observed_at=clock_timestamp()
+                 WHERE risk_attestation_id='risk-1';
+                UPDATE public.production_capability_copier_observations
+                   SET observed_at=(SELECT execution_claimed_at FROM public.production_capability_intents WHERE intent_id=%s)
+                 WHERE durable_intent_id=%s;
+                SET session_replication_role=origin""",(str(INTENT),str(INTENT),str(INTENT)))
+        conn.commit()
+    finally:
+        conn.close()
     receipt, observation_id, action_at, _ = _receipt()
+    # Capability SQL cannot synthesize its own independent attempt/action proof.
+    no_context = _attempt(_store(), receipt, observation_id, action_at)
+    assert no_context.startswith("refused:RuntimeError:copier terminal receipt refused"), no_context
+    _seed_attempt_and_completion(receipt)
+    secret = bytes.fromhex("11" * 32)
+    wrong_contexts = (
+        replace(receipt, native_pid=receipt.native_pid + 1),
+        replace(receipt, native_session_id=receipt.native_session_id + 1),
+        replace(receipt, native_process_start_ticks=receipt.native_process_start_ticks + 1),
+        replace(receipt, native_root_hwnd=receipt.native_root_hwnd + 1),
+        replace(receipt, lease_generation=receipt.lease_generation + 1),
+        replace(receipt, nonce="2" * 32),
+        replace(receipt, other_followers=(), source_roster_count=1,
+                source_roster_digest=v2.post_action_roster_digest(()),
+                post_topology_digest=v2.post_action_topology_digest(())),
+    )
+    for altered in wrong_contexts:
+        altered = replace(altered, signature=v2.sign_post_action_receipt(replace(altered, signature=None), secret))
+        assert _attempt(_store(), altered, observation_id, action_at).startswith(
+            "refused:RuntimeError:copier terminal receipt refused")
+    wrong_hash = replace(receipt, action_receipt_sha256="f" * 64, signature=None)
+    wrong_hash = replace(wrong_hash, signature=v2.sign_post_action_receipt(wrong_hash, secret))
+    assert _attempt(_store(), wrong_hash, observation_id, action_at, expected_sha="f" * 64).startswith(
+        "refused:RuntimeError:copier terminal receipt refused")
+    wrong_completion = replace(receipt, action_completed_at=action_at + timedelta(milliseconds=1), signature=None)
+    wrong_completion = replace(wrong_completion, signature=v2.sign_post_action_receipt(wrong_completion, secret))
+    assert _attempt(_store(), wrong_completion, observation_id, action_at, expected_completed_at=wrong_completion.action_completed_at).startswith(
+        "refused:RuntimeError:copier terminal receipt refused")
     admin = _admin()
     with admin.cursor() as cur:
         payload = v2.canonical_post_action_payload(receipt).decode("utf-8")
@@ -171,14 +247,18 @@ def test_post_action_v2_hmac_and_terminalizer_are_atomic_and_one_shot():
             cur.execute("""SELECT has_function_privilege('ralph_production_capability',
                        'public.production_capability_record_receipt(text,uuid,uuid,text,text,text,jsonb)','EXECUTE'),
                        has_function_privilege('ralph_production_capability',
-                       'public.production_capability_record_copier_terminal_receipt_v2(jsonb,text,text,timestamptz)','EXECUTE')""")
-            assert cur.fetchone() == (False, True)
+                       'public.production_capability_record_copier_terminal_receipt_v2(jsonb,text,text,timestamptz)','EXECUTE'),
+                       has_table_privilege('ralph_production_capability',
+                       'public.production_capability_copier_attempt_context_v2','INSERT'),
+                       has_table_privilege('ralph_production_executor',
+                       'public.production_capability_copier_attempt_context_v2','INSERT')""")
+            assert cur.fetchone() == (False, True, False, False)
         final.commit()
     finally:
         final.close()
 
 
-def test_unknown_is_post_quiescence_only_and_serializes_with_claim_recovery():
+def test_unknown_requires_protected_drain_and_serializes_with_claim_recovery():
     if not CAP_DSN or not ADMIN_DSN:
         pytest.skip("requires the disposable copier observation fixture")
     complete, observation_id, _, _ = _receipt()
@@ -187,6 +267,9 @@ def test_unknown_is_post_quiescence_only_and_serializes_with_claim_recovery():
         with admin.cursor() as cur:
             cur.execute("""SET session_replication_role=replica;
                 DELETE FROM public.production_capability_copier_terminal_receipts WHERE intent_id=%s;
+                DELETE FROM public.production_capability_copier_attempt_context_v2 WHERE intent_id=%s;
+                DELETE FROM public.production_capability_copier_executor_completions_v2 WHERE intent_id=%s;
+                DELETE FROM public.production_capability_copier_dispatch_drains_v2 WHERE intent_id=%s;
                 DELETE FROM public.production_capability_receipts WHERE intent_id=%s;
                 UPDATE public.production_capability_intents
                    SET execution_state='claimed',execution_claimed_at=clock_timestamp()-interval '31 seconds'
@@ -195,7 +278,7 @@ def test_unknown_is_post_quiescence_only_and_serializes_with_claim_recovery():
                    SET observed_at=(SELECT execution_claimed_at FROM public.production_capability_intents WHERE intent_id=%s)
                  WHERE observation_id=%s;
                 SET session_replication_role=origin""",
-                (str(INTENT),str(INTENT),str(INTENT),str(INTENT),observation_id))
+                (str(INTENT),str(INTENT),str(INTENT),str(INTENT),str(INTENT),str(INTENT),str(INTENT),observation_id))
             cur.execute("""SELECT execution_claimed_at,grant_id,lease_id,replay_key
                              FROM public.production_capability_intents WHERE intent_id=%s""", (str(INTENT),))
             claimed_at, grant_id, lease_id, replay_key = cur.fetchone()
@@ -217,11 +300,33 @@ def test_unknown_is_post_quiescence_only_and_serializes_with_claim_recovery():
         reason=v2.PostActionUnknownReason.DISPATCH_OUTCOME_UNKNOWN,
     )
     unknown = replace(unknown, signature=v2.sign_post_action_receipt(unknown, bytes.fromhex("11" * 32)))
-    # A premature signed UNKNOWN is rejected by the SQL 30-second quiescence gate.
+    admin = _admin()
+    try:
+        with admin.cursor() as cur:
+            cur.execute("""INSERT INTO public.production_capability_copier_attempt_context_v2(
+                intent_id,execution_claim_id,pre_action_observation_id,grant_id,lease_id,
+                lease_generation,nonce,action_plan_digest,desired_topology_digest,
+                exclusion_attestation_digest,native_pid,native_process_start_ticks,
+                native_root_hwnd,native_session_id,source_roster_count,source_roster_digest,prepared_at,recorded_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (
+                    str(INTENT),str(CLAIM),observation_id,str(grant_id),str(lease_id),1,"1"*32,
+                    "a"*64,"a"*64,"a"*64,11732,639263650860576173,5899850,3,1,
+                    v2.post_action_roster_digest(()),claimed_at+timedelta(seconds=1),
+                    claimed_at+timedelta(seconds=1.5)))
+            cur.execute("""INSERT INTO public.production_capability_copier_dispatch_drains_v2(
+                intent_id,execution_claim_id,latest_dispatch_permit_at,confirmed_drained_at,recorded_at)
+                VALUES (%s,%s,%s,%s,%s)""", (
+                    str(INTENT),str(CLAIM),claimed_at+timedelta(seconds=30),
+                    claimed_at+timedelta(seconds=30,milliseconds=100),
+                    claimed_at+timedelta(seconds=30,milliseconds=200)))
+        admin.commit()
+    finally:
+        admin.close()
+    # A premature signed UNKNOWN is rejected by the SQL protected drain-time gate.
     early = replace(unknown, observed_at=claimed_at + timedelta(seconds=1), signature=None)
     early = replace(early, signature=v2.sign_post_action_receipt(early, bytes.fromhex("11" * 32)))
     with pytest.raises(RuntimeError, match="copier terminal receipt refused"):
-        _store().record_quiescent_unknown(early)
+        _store().record_drained_unknown(early)
 
     admin = _admin()
     try:
@@ -237,7 +342,7 @@ def test_unknown_is_post_quiescence_only_and_serializes_with_claim_recovery():
 
     def terminalize():
         try:
-            _store().record_quiescent_unknown(unknown)
+            _store().record_drained_unknown(unknown)
             return "terminal"
         except Exception:
             return "refused"

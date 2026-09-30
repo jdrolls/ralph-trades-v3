@@ -220,12 +220,12 @@ class DurableCopierObservationStore:
         finally:
             connection.close()
 
-    def record_quiescent_unknown(self, receipt: CopierPostActionUnknownV2) -> None:
-        """Record a signed non-success only after the DB-enforced 30s quiescence.
+    def record_drained_unknown(self, receipt: CopierPostActionUnknownV2) -> None:
+        """Record a signed unresolved outcome only with protected drain evidence.
 
-        This uses a new short transaction after any dispatch fence has ended.
-        The fixed wrapper rejects early submissions and never upgrades UNKNOWN
-        into a successful copier state.
+        This uses a new short transaction. The DB requires a separate append-only
+        permit/drain row from a future reviewed executor source; claim age alone
+        is not accepted as proof that an external handler has drained.
         """
         from copier_post_action_receipt_v2 import _validate_unknown
 
