@@ -376,22 +376,12 @@ class Settings(BaseSettings):
     ralph_data_refresh_time: str = Field(default="18:00")
     ralph_data_backfill_days: int = Field(default=365)
 
-    # #829: firm-floor snapshot breaker. When True, the live RiskManager gates
-    # NEW entries on real seats whose per-seat daily_loss_limit is NULL/0 against
-    # the FRESH 60s nt_account_snapshots broker truth (PR#209), failing CLOSED
-    # (missing/stale snapshot BLOCKS). Closes the composite-critical gap where
-    # such seats have no effective intraday account-floor protection in
-    # backtest-faithful mode (#247 unbuilt, #387 skipped in faithful, #476 on
-    # ~daily balances). Default OFF → byte-identical until explicitly armed, after
-    # live snapshot resolution is confirmed for every real NULL-DLL seat.
+    # #2022: retained for startup/reload and broker-snapshot telemetry compatibility.
+    # This former breaker arm is deprecated: it enables observed would-block
+    # diagnostics only and cannot veto a configured entry.
     ralph_firm_floor_snapshot_breaker_enabled: bool = Field(default=False)
-    # #829/#929: a broker snapshot arrival older than this (NOW − received_at,
-    # seconds) is treated as STALE by the firm-floor breaker → BLOCK (fail-closed).
-    # Empirically, real-account RTH gaps run p90 300-420s / max 600-1260s; 900s
-    # clears normal cadence while still catching genuine multi-hour outages. Far
-    # tighter than any firm daily-reset boundary, so a cross-day-stale snapshot is
-    # always blocked (the #472/#629 boundary is owned by the EOD HWM ratchet in
-    # the daily balance pipeline, not by this intraday gate).
+    # Snapshot telemetry freshness threshold. Keep 900s: changing it would alter
+    # the existing operator alarm threshold, not merely retire entry vetoes.
     ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=900.0)
 
     # V4.0: Performance Monitoring
@@ -446,12 +436,9 @@ class Settings(BaseSettings):
     ralph_live_tick_interval_ms: int = Field(default=1000)
     ralph_live_max_global_positions: int = Field(default=10)
     ralph_live_global_daily_loss_limit: float = Field(default=5000)
-    # #453 follow-up — backtest-faithful mode: when true, the live RiskManager
-    # SKIPS the three LIVE-ONLY gates the backtest does not model
-    # (real_account_near_drawdown_floor, global_position_limit,
-    # global_daily_loss_limit) so live execution matches the backtest
-    # signal-for-signal. Per-strategy gates that DO mirror the backtest
-    # (max_positions, daily_loss_limit, max_drawdown trailing kill) stay enforced.
+    # #453 compatibility setting. Under the #2022 activation contract, fleet
+    # limits, firm-floor distance, and max drawdown are diagnostics in every
+    # mode. Positive configured per-seat DLL and max_positions remain gates.
     ralph_live_backtest_faithful: bool = Field(default=False)
     # #516: dollar buffer added on top of (account_size + profit_target) before
     # the executor's real-time eval-take fires. Avoids flattening on a marginal
