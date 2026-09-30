@@ -31,7 +31,10 @@ ALLOWED_CLASSES = frozenset({
 ALLOWED_AUTOMATION_IDS = frozenset({"accountSelector", "InstrumentSelector"})
 HWND_MASK = 0xFFFFFFFF
 FAILURE_STAGES = frozenset({
-    "identity", "identity_revalidation", "automation_init", "window_binding", "tab_discovery",
+    "identity", "identity_revalidation", "automation_init", "window_binding",
+    "window_fromhandle_error", "window_root_missing", "window_provider_read_error",
+    "window_process_mismatch", "window_control_type_pane", "window_control_type_custom",
+    "window_control_type_other", "tab_discovery",
     "scope_discovery", "account_selector", "instrument_selector",
     "row_capture", "serialization",
 })
