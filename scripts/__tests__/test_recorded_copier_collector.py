@@ -78,6 +78,28 @@ def test_scoped_collection_requests_scoped_acl_preflight(harness, monkeypatch):
     assert calls == [True]
 
 
+def test_native_observer_uses_distinct_manifest_and_recorded_owner(harness, monkeypatch):
+    calls = []
+    owners = []
+    original_acquire = harness.lease.acquire
+    monkeypatch.setattr(harness.lease, 'acquire', lambda owner: (owners.append(owner), original_acquire(owner))[1])
+    monkeypatch.setattr(collector, 'native_preflight',
+                        lambda identity, native_observer=False: calls.append((identity, native_observer)))
+    monkeypatch.setattr(collector, 'source_digests', lambda *args: {'native-source': 'e' * 64})
+    result = collector.collect(
+        IDENTITY,
+        inspect_fn=lambda identity: b'{"status":"target_master_absent","authoritative_topology":false}',
+        extra_source_files=collector.NATIVE_OBSERVER_SOURCE_FILES,
+        owner='copier-native-observation',
+        result_kind='native_observer_candidate',
+    )
+    assert calls == [(IDENTITY, True)]
+    assert owners == ['copier-native-observation']
+    receipt = json.loads((harness.root / (result['session_id'] + '.evidence.json')).read_text())
+    assert receipt['passive_authoritative_topology'] is False
+    assert receipt['passive_result'] == 'native_observer_candidate'
+
+
 def test_unreviewed_extra_source_manifest_fails_before_preflight(harness, monkeypatch):
     monkeypatch.setattr(collector, 'native_preflight', lambda *_args, **_kwargs: pytest.fail('preflight must not run'))
     with pytest.raises(RecordingError, match='reviewed fixed set'):

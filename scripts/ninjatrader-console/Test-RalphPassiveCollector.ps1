@@ -7,12 +7,14 @@ param(
  [Parameter(Mandatory=$true)][ValidateRange(1,9223372036854775807)][long]$WindowHandle,
  [switch]$Scoped,
  [switch]$ViewNavigation,
- [switch]$ErrorInspection
+ [switch]$ErrorInspection,
+ [switch]$NativeObserver
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 try {
- if ($ErrorInspection -and ($Scoped -or $ViewNavigation)) { throw 'mutually_exclusive_manifest_modes' }
+ if (($ErrorInspection -and ($Scoped -or $ViewNavigation -or $NativeObserver)) -or
+     ($NativeObserver -and ($Scoped -or $ViewNavigation))) { throw 'mutually_exclusive_manifest_modes' }
  Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -37,6 +39,9 @@ public static class RalphPassiveConsoleNative {
           (Join-Path $root 'passive-collector'),(Join-Path $root 'passive-collector\scripts'),
           (Join-Path $root 'passive-collector\scripts\ninjatrader-console'),
           (Join-Path $root 'passive-collector\scripts\ninjatrader-provisioning'))
+ if ($NativeObserver) {
+   $paths += @((Join-Path $root 'native-observer'),(Join-Path $root 'passive-collector\addons'))
+ }
  $sourceNames=@('inspect_copier_structure.py','ninjatrader-provisioning\Inspect-RalphCopierStructure.ps1',
  'ninjatrader-console\collect_copier_structure.py','ninjatrader-console\Test-RalphPassiveCollector.ps1',
  'ninjatrader-console\nt_ui_lease.py','ninjatrader-console\record_computer_use.py','ninjatrader-console\nt_recovery_drill.py')
@@ -54,6 +59,16 @@ public static class RalphPassiveConsoleNative {
    $sourceNames += @('inspect_known_nt_error.py',
      'ninjatrader-provisioning\Inspect-RalphKnownNtError.ps1',
      'ninjatrader-console\collect_known_nt_error.py')
+ }
+ if ($NativeObserver) {
+   $sourceNames += @('copier_native_observer_protocol.py',
+     'inspect_copier_structure.py',
+     'ninjatrader-console\collect_native_copier_observation.py',
+     'ninjatrader-console\nt_ui_lease.py','ninjatrader-console\record_computer_use.py',
+     'ninjatrader-console\nt_recovery_drill.py','ninjatrader-console\collect_copier_structure.py',
+     'ninjatrader-console\Test-RalphPassiveCollector.ps1',
+     'ninjatrader-provisioning\Invoke-RalphCopierNativeObserver.ps1')
+   $paths += Join-Path (Join-Path $root 'passive-collector\addons') 'RalphCopierNativeObserver.cs'
  }
  foreach ($name in $sourceNames) { $paths += Join-Path (Join-Path $root 'passive-collector\scripts') $name }
  foreach ($path in $paths) {

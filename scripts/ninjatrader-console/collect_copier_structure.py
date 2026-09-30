@@ -36,12 +36,26 @@ VIEW_NAVIGATION_SOURCE_FILES = SCOPED_SOURCE_FILES + (
 ERROR_INSPECTION_SOURCE_FILES = ('inspect_known_nt_error.py',
                        'ninjatrader-provisioning/Inspect-RalphKnownNtError.ps1',
                        'ninjatrader-console/collect_known_nt_error.py')
+NATIVE_OBSERVER_SOURCE_FILES = (
+    'inspect_copier_structure.py',
+    'copier_native_observer_protocol.py',
+    'ninjatrader-console/collect_native_copier_observation.py',
+    'ninjatrader-console/nt_ui_lease.py',
+    'ninjatrader-console/record_computer_use.py',
+    'ninjatrader-console/nt_recovery_drill.py',
+    'ninjatrader-console/collect_copier_structure.py',
+    'ninjatrader-console/Test-RalphPassiveCollector.ps1',
+    'ninjatrader-provisioning/Invoke-RalphCopierNativeObserver.ps1',
+    '@addon/RalphCopierNativeObserver.cs',
+)
 
 
-def native_preflight(identity, *, scoped=False, view_navigation=False, error_inspection=False):
+def native_preflight(identity, *, scoped=False, view_navigation=False, error_inspection=False, native_observer=False):
     """Must precede even status(): a session-0 lease probe mutates the latch."""
-    if error_inspection and (scoped or view_navigation):
+    if error_inspection and (scoped or view_navigation or native_observer):
         raise RecordingError('preflight modes are mutually exclusive')
+    if native_observer and (scoped or view_navigation or error_inspection):
+        raise RecordingError('native observer has a separate reviewed source manifest')
     inspector.command(*identity)  # Same exact numeric identity validation.
     if sys.platform != 'win32' or SCRIPTS != CODE:
         raise RecordingError('collector requires its protected Windows installation')
@@ -55,6 +69,8 @@ def native_preflight(identity, *, scoped=False, view_navigation=False, error_ins
         argv.append('-ViewNavigation')
     if error_inspection:
         argv.append('-ErrorInspection')
+    if native_observer:
+        argv.append('-NativeObserver')
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -68,7 +84,13 @@ def native_preflight(identity, *, scoped=False, view_navigation=False, error_ins
 def source_digests(extra_source_files=()):
     result = {}
     for relative in SOURCE_FILES + tuple(extra_source_files):
-        path = SCRIPTS / relative
+        if relative.startswith('@addon/'):
+            if SCRIPTS == CODE:
+                path = ROOT / 'passive-collector' / 'addons' / Path(relative).name
+            else:
+                path = SCRIPTS.parent / 'services' / 'nt-webhook' / Path(relative).name
+        else:
+            path = SCRIPTS / relative
         if path.is_symlink() or _windows_reparse_point(path) or not path.is_file() or path.stat().st_size > 524288:
             raise RecordingError('collector source provenance unavailable')
         result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -108,18 +130,21 @@ def _complete(session, digest, result_kind='diagnostic_sample', coverage='bounde
 
 
 def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic_sample',
-            coverage='bounded_prefix', extra_source_files=(), artifact_name='copier-structure.json'):
+            coverage='bounded_prefix', extra_source_files=(), artifact_name='copier-structure.json',
+            owner='copier-passive-discovery'):
     extras = tuple(extra_source_files)
-    if artifact_name not in ('copier-structure.json', 'known-nt-error.json'):
+    if artifact_name not in ('copier-structure.json', 'known-nt-error.json', 'native-copier-observer.json'):
         raise RecordingError('collector artifact name is not a reviewed fixed name')
     if extras and extras not in (SCOPED_SOURCE_FILES, VIEW_NAVIGATION_SOURCE_FILES,
-                                 ERROR_INSPECTION_SOURCE_FILES):
+                                 ERROR_INSPECTION_SOURCE_FILES, NATIVE_OBSERVER_SOURCE_FILES):
         raise RecordingError('collector source manifest is not a reviewed fixed set')
     if extras:
         if extras == VIEW_NAVIGATION_SOURCE_FILES:
             native_preflight(identity, scoped=True, view_navigation=True)
         elif extras == ERROR_INSPECTION_SOURCE_FILES:
             native_preflight(identity, error_inspection=True)
+        elif extras == NATIVE_OBSERVER_SOURCE_FILES:
+            native_preflight(identity, native_observer=True)
         else:
             native_preflight(identity, scoped=True)
     else:
@@ -146,7 +171,7 @@ def collect(identity, *, inspect_fn=None, focus_fn=None, result_kind='diagnostic
             values['metadata'].append(structure[0])
         return values
     session = recorder.session('issue-1617', run_id, artifacts, True,
-                               owner='copier-passive-discovery', heartbeat_interval=.25)
+                               owner=owner, heartbeat_interval=.25)
     # The existing broker owns capture shutdown and lease release on every exit.
     with session:
         handle.append(session._session['handle'])  # Same artifact access as #1631 helper.
