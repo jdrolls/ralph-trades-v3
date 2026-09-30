@@ -567,3 +567,17 @@ def test_corrupted_pending_quantity_cannot_book_a_valid_native_order(pg, request
     evidence = _entry_evidence(711, qty=requested_quantity)
     assert evidence["status"] == "missing_identity"
     assert "price" not in evidence
+
+
+def test_reused_filled_lifecycle_without_extra_execution_stays_ambiguous(pg):
+    _seed_accounts(pg)
+    _order(pg, 721, T0)
+    _fill(pg, "x-filled-reuse", "NT-FILLED-REUSE", T0, 100.0)
+    _event(pg, "NT-FILLED-REUSE", T0)
+    _event(pg, "NT-FILLED-REUSE", T0 + timedelta(seconds=1))
+    reconciler.reconcile_once()
+    assert _linked_rows(pg)[0][1:] == (None, None)
+    with pg.cursor() as cur:
+        cur.execute("UPDATE nt_executions SET matched_order_id=721 WHERE execution_id='x-filled-reuse'")
+    pg.commit()
+    assert _entry_evidence(721)["status"] == "native_lifecycle_unverified"
