@@ -106,6 +106,7 @@ class Recorder:
 
 class Backend:
     def __init__(self, *, compile_error=False): self.calls = []; self.compile_error = compile_error
+    def bind_effect_fence(self, callback): self.fence = callback
     def preflight(self, scope): self.calls.append("preflight")
     def backup(self, scope): self.calls.append("backup")
     def migrate_auth(self, scope): self.calls.append("migrate_auth")

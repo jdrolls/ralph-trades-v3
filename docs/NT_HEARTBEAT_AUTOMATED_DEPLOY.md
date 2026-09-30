@@ -10,7 +10,7 @@ to run on another operating system, over a non-console session, or while the
 shared UI lease is unavailable. It uses the real `LeaseStore`,
 `ComputerUseRecorder`/desktop screenshot and OCR capture, `NativeWindowsProbe`,
 `NativeCrossTradeReader`, `NativeRiskReader`, and fixed Windows UI backend.
-Every UI operation is sent through the recorder session and the backend uses
+Every UI operation is sent through the recorder session. Native source/backup writes, registry credential writes, and WPF Expand/Invoke/Close also require a bound final fence after preparation: authority and risk checks run first, then the real recorder checks the lease/capture immediately before mutation. An unbound native adapter refuses effects. The backend uses
 only fixed NinjaTrader selectors. There is no shell, SSH, taskkill, arbitrary
 URL, arbitrary file path, or caller-supplied UI command.
 

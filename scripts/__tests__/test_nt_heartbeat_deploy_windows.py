@@ -27,6 +27,7 @@ class Probe:
         self.errors = []
         self.t = 10
         self.proc = [{"pid": 44, "start_ticks": 4, "session": "2", "user_sid": "S-1-5-21"}]
+        self._fence = None
 
     def inspect_path(self, path):
         result = {"exists": path in self.files, "ancestors": self.ancestors.get(path, []), "mtime": self.mtimes.get(path, 1)}
@@ -38,10 +39,15 @@ class Probe:
     def atomic_replace(self, source, target, *, expected_sha):
         data = self.files[source]
         if hashlib.sha256(data).hexdigest() != expected_sha: raise DeployError("source pin mismatch")
+        if self._fence: self._fence()
         self.files[target] = data
-    def copy_file(self, source, target): self.files[target] = self.files[source]
+    def copy_file(self, source, target):
+        if self._fence: self._fence()
+        self.files[target] = self.files[source]
     def read_user_env(self, name): return self.env.get(name)
-    def set_user_env(self, name, value): self.env[name] = value
+    def set_user_env(self, name, value):
+        if self._fence: self._fence()
+        self.env[name] = value
     def write_receipt(self, path, receipt): self.receipt = dict(receipt)
     def processes(self): return list(self.proc)
     def identity(self): return {"machine_hostname": "NINJATRADER-JDR", "user_sid": "S-1-5-21"}
@@ -53,6 +59,7 @@ class Probe:
     def sleep(self, seconds): self.t += seconds
     def input_hashes(self): return {"fills_sha": "b" * 64, "all_custom_sha": "c" * 64}
     def runtime_receipt(self, pid): return getattr(self, "runtime", None)
+    def bind_effect_fence(self, callback): self._fence = callback
 
 
 class UI:
@@ -76,7 +83,7 @@ def scope(p):
 
 
 def ready(p):
-    b = Backend(p, timeout=1); b.ui = UI(); s = scope(p); b.preflight(s); return b, s
+    b = Backend(p, timeout=1); b.bind_effect_fence(lambda: None); b.ui = UI(); s = scope(p); b.preflight(s); return b, s
 
 
 def test_scope_is_exact_and_hashes_are_pinned():
@@ -217,11 +224,13 @@ def test_native_ui_uses_direct_automation_patterns():
         def descendants(self, control_type=None): return [n for n in self.nodes if control_type is None or n.element_info.control_type == control_type]
     expand, invoke = Pattern(), Pattern()
     root = Root([Node("New", expand)])
-    deploy.NativeNinjaTraderSession._expand_unique(root, "New", "MenuItem")
-    deploy.NativeNinjaTraderSession._invoke_unique(Root([Node("NinjaScript Editor", invoke)]), "NinjaScript Editor", "MenuItem")
+    ui = deploy.NativeNinjaTraderSession(44, "2"); ui.bind_effect_fence(lambda: None)
+    ui._expand_unique(root, "New", "MenuItem")
+    ui._invoke_unique(Root([Node("NinjaScript Editor", invoke)]), "NinjaScript Editor", "MenuItem")
     assert expand.calls == ["expand"] and invoke.calls == ["invoke"]
     close = Pattern()
     session = deploy.NativeNinjaTraderSession(44, "2")
+    session.bind_effect_fence(lambda: None)
     session._control_center = lambda: Root([Node("Close", close, "Button")])
     assert session.ui_close_owned_window() is True
     assert close.calls == ["invoke"]
@@ -232,7 +241,7 @@ def test_native_ui_uses_direct_automation_patterns():
         def __init__(self):
             super().__init__("New", None)
     with pytest.raises(DeployError, match="ExpandCollapsePattern"):
-        deploy.NativeNinjaTraderSession._expand_unique(Root([NoPattern()]), "New", "MenuItem")
+        ui._expand_unique(Root([NoPattern()]), "New", "MenuItem")
 
 
 def test_verify_rejects_foreign_ninjatrader_process():
@@ -264,6 +273,7 @@ def test_verify_accepts_actual_four_field_runtime_receipt():
 
 def test_native_atomic_replace_rechecks_bytes_before_any_target_write(tmp_path):
     native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    native.bind_effect_fence(lambda: None)
     native.assert_protected_root = lambda path: None
     source, target = tmp_path / "stage", tmp_path / "active"
     source.write_bytes(b"changed-after-preflight"); target.write_bytes(b"old")
@@ -272,6 +282,17 @@ def test_native_atomic_replace_rechecks_bytes_before_any_target_write(tmp_path):
     assert target.read_bytes() == b"old"
     native.atomic_replace(str(source), str(target), expected_sha=hashlib.sha256(source.read_bytes()).hexdigest())
     assert source.read_bytes() == target.read_bytes() == b"changed-after-preflight"
+
+
+def test_native_effect_fence_refusal_happens_after_read_before_write(tmp_path):
+    native = deploy.NativeWindowsProbe.__new__(deploy.NativeWindowsProbe)
+    native.assert_protected_root = lambda path: None
+    source, target = tmp_path / "stage", tmp_path / "active"
+    source.write_bytes(b"reviewed"); target.write_bytes(b"old")
+    native.bind_effect_fence(lambda: (_ for _ in ()).throw(DeployError("lease takeover")))
+    with pytest.raises(DeployError, match="lease takeover"):
+        native.atomic_replace(str(source), str(target), expected_sha=hashlib.sha256(b"reviewed").hexdigest())
+    assert target.read_bytes() == b"old"
 
 
 def test_protected_directory_requires_inheritable_restricted_acl():

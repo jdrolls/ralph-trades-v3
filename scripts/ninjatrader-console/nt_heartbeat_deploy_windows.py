@@ -129,6 +129,16 @@ class NativeWindowsProbe:
             self._psutil = psutil
         except ImportError as exc:
             raise DeployError("native maintenance dependencies unavailable") from exc
+        self._effect_fence = None
+
+    def bind_effect_fence(self, callback: Callable[[], None]) -> None:
+        if not callable(callback): raise DeployError("effect fence must be callable")
+        self._effect_fence = callback
+
+    def _effect(self, operation: Callable[[], Any]) -> Any:
+        if not callable(getattr(self, "_effect_fence", None)): raise DeployError("effect fence unavailable")
+        self._effect_fence()
+        return operation()
 
     def inspect_path(self, path: str) -> Mapping[str, Any]:
         p = Path(path)
@@ -169,8 +179,8 @@ class NativeWindowsProbe:
         try:
             with os.fdopen(fd, "wb") as out:
                 self.assert_protected_root(temporary)
-                out.write(data); out.flush(); os.fsync(out.fileno())
-            os.replace(temporary, target)
+                self._effect(lambda: out.write(data)); out.flush(); os.fsync(out.fileno())
+            self._effect(lambda: os.replace(temporary, target))
         finally:
             if os.path.exists(temporary): os.unlink(temporary)
     def copy_file(self, source: str, target: str) -> None:
@@ -180,7 +190,8 @@ class NativeWindowsProbe:
         self.assert_protected_root(str(dst.parent))
         with open(source, "rb") as src, open(dst, "xb") as out:
             self.assert_protected_root(str(dst))  # empty-file ACL before secret bytes
-            shutil.copyfileobj(src, out); out.flush(); os.fsync(out.fileno())
+            data = src.read()
+            self._effect(lambda: out.write(data)); out.flush(); os.fsync(out.fileno())
         self.assert_protected_root(str(dst))
 
     def assert_protected_root(self, path: str) -> None:
@@ -208,7 +219,7 @@ class NativeWindowsProbe:
     def set_user_env(self, name: str, value: str) -> None:
         import winreg
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+            self._effect(lambda: winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value))
     def write_receipt(self, path: str, receipt: Mapping[str, Any]) -> None: raise DeployError("receipts are read-only")
     def runtime_receipt(self, pid: int) -> Mapping[str, Any] | None:
         import ctypes
@@ -363,6 +374,15 @@ class Backend:
         self._launched = False
         self.ui = None
         self._dll_sha: str | None = None
+        self._effect_fence = None
+
+    def bind_effect_fence(self, callback: Callable[[], None]) -> None:
+        if not callable(callback): raise DeployError("effect fence must be callable")
+        self._effect_fence = callback
+        binder = getattr(self.p, "bind_effect_fence", None)
+        if not callable(binder): raise DeployError("probe effect fence unavailable")
+        binder(callback)
+        if self.ui is not None and hasattr(self.ui, "bind_effect_fence"): self.ui.bind_effect_fence(callback)
 
     def _require(self, scope: Scope) -> None:
         if self._scope is None or scope != self._scope: raise DeployError("scope changed")
@@ -397,6 +417,7 @@ class Backend:
         if VERSION.search(staged.decode("utf-8")) is None or VERSION.search(staged.decode("utf-8")).group(1) != s.version:
             raise DeployError("artifact version mismatch")
         self.ui = NativeNinjaTraderSession(s.pid, s.session) if self.ui is None else self.ui
+        if self._effect_fence is not None and hasattr(self.ui, "bind_effect_fence"): self.ui.bind_effect_fence(self._effect_fence)
         self.ui.prepare_actions()  # reject existing/unsaved editor before any effect
         return MappingProxyType({"staged_sha": staged_sha, "active_sha": active_sha,
                                  "fills_sha": s.fills_sha, "all_custom_sha": s.all_custom_sha})
@@ -556,6 +577,16 @@ class NativeNinjaTraderSession:
         self.pid, self.session = pid, session
         self._window = None
         self._control = None
+        self._effect_fence = None
+
+    def bind_effect_fence(self, callback: Callable[[], None]) -> None:
+        if not callable(callback): raise DeployError("effect fence must be callable")
+        self._effect_fence = callback
+
+    def _effect(self, operation: Callable[[], Any]) -> Any:
+        if not callable(self._effect_fence): raise DeployError("effect fence unavailable")
+        self._effect_fence()
+        return operation()
 
     def _editor(self):
         if self._window is None:
@@ -583,24 +614,23 @@ class NativeNinjaTraderSession:
         return ["open_new", "open_editor", "compile"]
 
     @staticmethod
-    def _invoke_unique(root, title, kind):
+    def _find_unique(root, title, kind):
         matches = [n for n in root.descendants(control_type=kind)
                    if n.window_text() == title and n.is_visible() and n.is_enabled()]
         if len(matches) != 1: raise DeployError("native action selector unavailable or ambiguous")
-        pattern = getattr(matches[0], "iface_invoke", None)
+        return matches[0]
+
+    def _invoke_unique(self, root, title, kind):
+        pattern = getattr(self._find_unique(root, title, kind), "iface_invoke", None)
         if pattern is None or not callable(getattr(pattern, "Invoke", None)):
             raise DeployError("InvokePattern unavailable")
-        pattern.Invoke()
+        self._effect(pattern.Invoke)
 
-    @staticmethod
-    def _expand_unique(root, title, kind):
-        matches = [n for n in root.descendants(control_type=kind)
-                   if n.window_text() == title and n.is_visible() and n.is_enabled()]
-        if len(matches) != 1: raise DeployError("native action selector unavailable or ambiguous")
-        pattern = getattr(matches[0], "iface_expand_collapse", None)
+    def _expand_unique(self, root, title, kind):
+        pattern = getattr(self._find_unique(root, title, kind), "iface_expand_collapse", None)
         if pattern is None or not callable(getattr(pattern, "Expand", None)):
             raise DeployError("ExpandCollapsePattern unavailable")
-        pattern.Expand()
+        self._effect(pattern.Expand)
 
     def ui_action(self, name: str) -> bool:
         if name == "open_new": self._expand_unique(self._control_center(), "New", "MenuItem")
@@ -615,7 +645,7 @@ class NativeNinjaTraderSession:
             pattern = getattr(buttons[0], "iface_invoke", None)
             if pattern is None or not callable(getattr(pattern, "Invoke", None)):
                 raise DeployError("InvokePattern unavailable")
-            pattern.Invoke()
+            self._effect(pattern.Invoke)
         else: raise DeployError("unsupported native UI action")
         return True
 
@@ -640,5 +670,5 @@ class NativeNinjaTraderSession:
         pattern = getattr(buttons[0], "iface_invoke", None)
         if pattern is None or not callable(getattr(pattern, "Invoke", None)):
             raise DeployError("InvokePattern unavailable")
-        pattern.Invoke()
+        self._effect(pattern.Invoke)
         return True

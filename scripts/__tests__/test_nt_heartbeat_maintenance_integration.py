@@ -16,7 +16,7 @@ from test_nt_heartbeat_maintenance import Client, request, SECRET
 from test_nt_heartbeat_deploy_windows import Probe, SOURCE_OLD
 
 
-def lifecycle(tmp_path, *, compile_failure=False, takeover=False, delay_launch=False, launch_takeover=False):
+def lifecycle(tmp_path, *, compile_failure=False, takeover=False, delay_launch=False, launch_takeover=False, takeover_risk=False, source_takeover=False):
     probe = Probe()
     probe.t = 200
     probe.files[STAGED] = (ROOT / "services/nt-webhook/RalphTickHeartbeatExporter.cs").read_bytes()
@@ -29,6 +29,8 @@ def lifecycle(tmp_path, *, compile_failure=False, takeover=False, delay_launch=F
         offline = False
         def get_accounts(self, **kwargs):
             assert not self.offline, "risk REST must not run after NT closes"
+            if takeover_risk and "compile" in ui.calls and not self.offline and self.n >= 1:
+                lease.state = HUMAN_OWNED
             return super().get_accounts(**kwargs)
     client = NativeClient()
     class Lease:
@@ -39,6 +41,12 @@ def lifecycle(tmp_path, *, compile_failure=False, takeover=False, delay_launch=F
         def heartbeat(self, generation): pass
         def release(self, generation): self.released = True
     lease = Lease()
+    original_atomic_replace = probe.atomic_replace
+    def fenced_atomic_replace(source, target, *, expected_sha):
+        if source_takeover and target == ACTIVE:
+            lease.state = HUMAN_OWNED
+        return original_atomic_replace(source, target, expected_sha=expected_sha)
+    probe.atomic_replace = fenced_atomic_replace
     class Handle:
         alive = True
         def is_alive(self): return self.alive
@@ -140,6 +148,21 @@ def test_launch_hash_takeover_blocks_popen(tmp_path):
     execute, probe, ui, lease, sessions = lifecycle(tmp_path, launch_takeover=True)
     with pytest.raises(policy.MaintenanceUnknown): execute()
     assert "close" in ui.calls and probe.actions == []
+
+
+def test_takeover_during_final_native_risk_read_blocks_close_and_launch(tmp_path):
+    execute, probe, ui, lease, sessions = lifecycle(tmp_path, takeover_risk=True)
+    with pytest.raises(policy.MaintenanceUnknown):
+        execute()
+    assert "compile" in ui.calls and "close" not in ui.calls and probe.actions == []
+
+
+def test_takeover_at_source_write_fence_preserves_old_source(tmp_path):
+    execute, probe, ui, lease, sessions = lifecycle(tmp_path, source_takeover=True)
+    with pytest.raises(policy.MaintenanceUnknown):
+        execute()
+    assert probe.files[ACTIVE] == SOURCE_OLD
+    assert "close" not in ui.calls and probe.actions == []
     assert lease.released
     assert json.loads((tmp_path / "journal").read_text().splitlines()[-1])["event"] == "unknown"
 

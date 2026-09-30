@@ -440,10 +440,15 @@ class GuardedSession:
         self.session, self.authorize, self.backend, self.target = session, authorize, backend, target
 
     def action(self, callback):
-        def guarded():
-            self.authorize()
-            return callback()
-        return self.session.action(guarded)
+        # Run authorization/risk reads first, then re-enter the recorder so a
+        # takeover during those reads is caught immediately before the effect.
+        self.authorize()
+        return self.session.action(callback)
+
+    def final_authorize(self):
+        """Fence a backend's last native effect after expensive preparation."""
+        self.authorize()
+        self.session.action(lambda: None)
 
     def ui_action(self, name):
         self.backend.assert_identity(self.target)
@@ -491,6 +496,10 @@ def execute_maintenance(grant, *, secret: bytes, journal: AppendOnlyJournal,
     try:
         with recorder as recorded:
             guarded = GuardedSession(recorded, authorize_effect, backend, target)
+            binder = getattr(backend, "bind_effect_fence", None)
+            if not callable(binder):
+                raise PolicyError("backend effect fence unavailable")
+            binder(guarded.final_authorize)
             guarded.action(lambda: backend.preflight(target))
             for stage in ("backup", "migrate_auth", "replace_source"):
                 guarded.action(lambda stage=stage: getattr(backend, stage)(target))
