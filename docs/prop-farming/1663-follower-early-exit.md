@@ -1,5 +1,10 @@
 # Issue #1663: follower early exit evidence and containment
 
+> **Current policy (issue #2023):** This document records the original
+> investigation and rollout proposal. Copy-episode and legacy halt state is now
+> observation-only historical evidence; it is never an entry lock and does not
+> require rearm. Divergence alerts and broker position management remain active.
+
 ## Finding
 
 Issue #1663 remains relevant to the current build. The September 2 MYM
@@ -37,11 +42,12 @@ second settled observation arrived before inspection. An episode must eventually
 classify after its bounded window without treating a later flat read as proof of
 a copied round trip.
 
-PR #1669 deliberately left `RALPH_COPY_EPISODE_ROUTE_HALT_ENABLED=false` in
-production. The default remains false in `engine/src/config.py`, and the
-production systemd unit does not set an override. This is an intentional
-observe-only gate, not a failed migration. The #1659 episode and route-halt
-tables are installed with the expected schema and grants.
+At the time of the original investigation, PR #1669 left the route-halt policy
+observe-only. Issue #2023 later retired autonomous copy-route and legacy entry
+halts entirely. Historical halt tables may still contain incident records, but
+they do not represent current permission state. The executor may hydrate these
+rows as read-only historical evidence and to recover open episode continuity;
+hydration never controls entry permission.
 
 The exact route currently passes the copier coverage check:
 
@@ -52,48 +58,29 @@ GATE: copier-coverage mirrorable master=SimCT-Bulenox-1 instrument=MYM checked=1
 At the time of this investigation both accounts were flat and had no MYM
 working orders. No live state was modified for this investigation.
 
-## Fix and rollout design
+## Historical fix and rollout proposal
 
-The implementation extends the durable episode state machine to retain
+The original implementation extends the durable episode state machine to retain
 follower exit timing and classify a follower exit before the source exit as a
-terminal execution-fidelity failure. A bounded timing allowance covers
-ordinary copier entry/exit lag; the September 2 multi-thousand-second lead is
-outside that allowance. The terminal record retains the supplied order identities, observation timestamps,
-canonical instrument key, and evidence window. Broker IDs are not invented when
-the settled position observer has no native order evidence.
+terminal execution-fidelity failure. The terminal record retains supplied order
+identities, observation timestamps, canonical instrument key, and evidence
+window. Broker IDs are not invented when the settled position observer has no
+native order evidence.
 
-Containment arms only the exact source/follower/contract route and block
-new entries for that route. Existing exits, protective orders, flattening, and
-reconciliation must remain available. The detector must not blindly flatten a
-follower or submit a catch-up order. Existing orphan and in-flight trade guards
-remain necessary while the episode settles.
+The proposal below was superseded by issue #2023 and is retained only as
+historical context; do not use it as current deployment or operator guidance.
 
-Release verification:
-
-1. Add hermetic early-exit and delayed-settlement regression tests, including
-   the 53283 source/follower TP case and a normal bounded-lag pass.
-2. Apply and verify the forward migration
-   `scripts/migrate_2026-09-08_1663_follower_exit.sql` before enabling the policy.
-3. Re-run the exact-route copier coverage gate immediately before deployment.
-4. Deploy with a reviewed scoped source allowlist for
-   `SimCT-Bulenox-1`/`BX-M103090070163`/`MYM`, using `RALPH_COPY_EPISODE_ROUTE_HALT_SOURCE_ALLOWLIST=SimCT-Bulenox-1`,
-   while retaining the global default off for unrelated routes.
-5. Verify route-halt persistence and that an armed halt blocks only new route
-   entries while source/follower exits and protective behavior still run.
-
-The route is not claimed to be armed or rearmed by this document. A durable
-halt may be rearmed only after documented operator verification of copier
-configuration, account flatness, and native order evidence using the existing
-`rearm_copy_route_halt` helper. No automatic flat-state acknowledgement is a
-valid rearm.
+At the time, the route was not claimed to be armed or rearmed. The rearm
+procedure described in the original proposal is historical; current entry
+permission never depends on rearming a copy-route halt.
 
 
-The existing runtime canonical route key is `MYM.v.0`; the native executions
-use `MYM SEP26`. Historical containment must use the runtime key to reach the
-entry gate. The source allowlist selects which seats enforce policy; each
-durable halt still selects one source, follower, and canonical instrument.
+At the time of the proposal, the existing runtime canonical route key was
+`MYM.v.0`; the native executions used `MYM SEP26`. The old design relied on
+that runtime key to reach its entry gate and used a source allowlist to select
+seats. This policy is retired; those rows now serve only as historical evidence.
 
-This change extends the existing unattended episode and route-halt database
-writers to early-exit incidents. It does not write `live_strategies` or
-`prop_farm_accounts`, and introduces no deployment trigger. Arming policy and
-recording the verified historical incident are attended deployment operations.
+The original proposal extended the unattended episode and route-halt database
+writers to early-exit incidents. It did not write `live_strategies` or
+`prop_farm_accounts`, and introduced no deployment trigger. These statements
+describe the historical proposal, not current containment behavior.

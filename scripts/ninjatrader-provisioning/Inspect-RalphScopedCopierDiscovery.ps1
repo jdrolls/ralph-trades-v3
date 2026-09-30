@@ -9,6 +9,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
+$failureStage='identity'
 try {
  if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -ne $ExpectedSessionId) { throw 'identity' }
  function Assert-Target {
@@ -21,11 +22,24 @@ try {
  }
  $WindowHandle=Normalize-Hwnd $WindowHandle
  Assert-Target
+ $failureStage='automation_init'
  Add-Type -AssemblyName UIAutomationClient
  Add-Type -AssemblyName UIAutomationTypes
- $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
- if (-not $root -or $root.Current.ProcessId -ne $ExpectedProcessId -or
-     $root.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { throw 'window' }
+ $failureStage='window_binding'
+ try { $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle) }
+ catch { $failureStage='window_fromhandle_error'; throw }
+ if (-not $root) { $failureStage='window_root_missing'; throw 'window' }
+ try {
+   $rootProcessId=[int]$root.Current.ProcessId
+   $rootControlType=$root.Current.ControlType
+ } catch { $failureStage='window_provider_read_error'; throw }
+ if ($rootProcessId -ne $ExpectedProcessId) { $failureStage='window_process_mismatch'; throw 'window' }
+ if ($rootControlType -ne [System.Windows.Automation.ControlType]::Window) {
+   if ($rootControlType -eq [System.Windows.Automation.ControlType]::Pane) { $failureStage='window_control_type_pane' }
+   elseif ($rootControlType -eq [System.Windows.Automation.ControlType]::Custom) { $failureStage='window_control_type_custom' }
+   else { $failureStage='window_control_type_other' }
+   throw 'window'
+ }
  $hmac=New-Object System.Security.Cryptography.HMACSHA256
  $safeId='^[A-Za-z_#][A-Za-z0-9_.:#-]{0,127}$'
  $allowedClasses=@('ApexCopierTab','ScrollViewer','Text','Grid','TabItem','Tab','DataGrid','DataGridRow','Button','ComboBox','ListView','ListBox','ContentPresenter','Border')
@@ -71,6 +85,7 @@ try {
    return ,$items
  }
  $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+ $failureStage='tab_discovery'
  $tabItemCondition=New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList @(
    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
    [System.Windows.Automation.ControlType]::TabItem)
@@ -114,6 +129,7 @@ try {
  }
  if ($copierTabs.Count -ne 1) { throw 'selected_tab' }
  $tab=$copierTabs[0].tab; $apex=@($copierTabs[0].apex)
+ $failureStage='scope_discovery'
  $scrollMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $scrollCondition)
  if ($scrollMatches.Count -gt 8) { throw 'scroll_bound' }
  foreach ($match in $scrollMatches) { Assert-Owned $match }
@@ -122,12 +138,15 @@ try {
  $master=$null; $masterExact=$false; $masterCount=0; $instrument=$null
  $accountMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $accountCondition)
  if ($accountMatches.Count -ne 1) { throw 'selector_ambiguity' }
+ $failureStage='account_selector'
  $account=$accountMatches[0]; Assert-Owned $account
  try { $sel=@($account.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()); $masterCount=$sel.Count; if ($sel.Count -eq 1) { Assert-Owned $sel[0]; $selectedMasterName=[string]$sel[0].Current.Name; $master=Token $selectedMasterName; $masterExact=($selectedMasterName -ceq 'SimRalph-test') } } catch { throw 'selector_account' }
  $instrumentMatches=$apex[0].FindAll([System.Windows.Automation.TreeScope]::Descendants, $instrumentCondition)
  if ($instrumentMatches.Count -ne 1) { throw 'selector_ambiguity' }
+ $failureStage='instrument_selector'
  $instrumentNode=$instrumentMatches[0]; Assert-Owned $instrumentNode
  try { $instrument=$instrumentNode.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { throw 'selector_instrument' }
+ $failureStage='row_capture'
  $rows=@(); $rowItems=Walk-Bounded $scroll 96
  $followerLabelCount=0; $onStateCount=0; $offStateCount=0
  foreach ($c in $rowItems) {
@@ -143,11 +162,14 @@ try {
    if (-not $c.Current.IsOffscreen -and $b[2] -gt 0 -and $b[3] -gt 0) { if ($b[0] -lt -10000 -or $b[0] -gt 10000 -or $b[1] -lt -10000 -or $b[1] -gt 10000 -or $b[2] -gt 10000 -or $b[3] -gt 10000) { throw 'bounds' }; $bounds=[ordered]@{x=$b[0];y=$b[1];width=$b[2];height=$b[3]} }
    $rows += [ordered]@{name_token=(Token $label); state=$state; class_name=$class; automation_id=$aid; value_token=if ($null -eq $value) {$null} else {Token $value}; bounds=$bounds}
  }
- Assert-Target; if ($root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window' }
+ $failureStage='identity_revalidation'
+ Assert-Target
+ if ($root.Current.NativeWindowHandle -ne $WindowHandle) { throw 'window' }
+ $failureStage='serialization'
  $instrumentText=[string]$instrument
  $instrumentEs=$instrumentText -match '^ES(?:[ -].*)?$'
  $routeDiagnostic=[ordered]@{version=1;status='bounded_diagnostic_only';authoritative_route=$false;complete=$false;reserved_master_selected=[bool]$masterExact;es_instrument_selected=[bool]$instrumentEs;reserved_follower_label_count=[int]$followerLabelCount;on_state_count=[int]$onStateCount;off_state_count=[int]$offStateCount}
  $out=[ordered]@{version=1;status='scoped_discovery';authoritative_topology=$false;complete=$false;process_id=$ExpectedProcessId;session_id=$ExpectedSessionId;process_start_ticks=$ExpectedStartTicks;window_handle=$WindowHandle;selected_tab_class='ApexCopierTab';master_selection_count=$masterCount;master_selection_token=$master;instrument_token=if ($null -eq $instrument) {$null} else {Token $instrument};rows=@($rows);reserved_route_diagnostic=$routeDiagnostic;captured_at=[DateTime]::UtcNow.ToString('o')}
  $json=$out|ConvertTo-Json -Depth 8 -Compress; if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 131072) { throw 'output' }; [Console]::Out.Write($json)
  $hmac.Dispose()
-} catch { [Console]::Error.Write('scoped_copier_discovery_failed'); exit 1 }
+} catch { [Console]::Error.Write('scoped_copier_failure:' + $failureStage); exit 1 }

@@ -1,5 +1,11 @@
 # Issue #2000: CL follower early exit
 
+> **Current policy (#2023):** This is the historical incident and rollout record,
+> not current operator instructions. Existing unrearmed route rows remain evidence;
+> they do not veto entries, and no rearm is required to resume an enabled strategy.
+> Do not repeat the SQL, allowlist, or restart steps below. Continue investigating
+> copier divergence through alerts, native fills, and position reconciliation.
+
 On 2026-09-22, strategy 1308's source `SimCT-Bulenox-3` earned $3,720 on
 two CL positions while active follower `BX103090-09` earned $160 in the
 post-market fill reconstruction. The $3,560 net / $3,680 gross divergence is
