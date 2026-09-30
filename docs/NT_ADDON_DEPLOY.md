@@ -1,4 +1,4 @@
-# Deploying `RalphFillsExporter.cs` to nt-windows
+# Deploying Ralph NinjaTrader AddOns to nt-windows
 
 Issue [#1360](https://github.com/jdrolls/ralph-trades-v3/issues/1360). Drift mechanism: [#1534](https://github.com/jdrolls/ralph-trades-v3/issues/1534).
 
@@ -28,7 +28,8 @@ reported `v2026-05-13-issue220` while the file was something else entirely.
 ## Checking whether the merged AddOn is actually loaded
 
 ```bash
-scripts/nt_addon_loaded_check.sh              # from the Mac
+scripts/nt_addon_loaded_check.sh              # fills (default)
+scripts/nt_addon_loaded_check.sh --addon tick-heartbeat  # heartbeat AddOn (#1977)
 NT_ADDON_SSH_JUMP=ralph-live scripts/nt_addon_loaded_check.sh   # from a box with no MagicDNS
 scripts/nt_addon_loaded_check.sh --json       # for automation
 ```
@@ -50,12 +51,16 @@ because AddOns are instantiated
 from the compiled DLL at startup only: on 2026-08-07 the DLL was rebuilt at 18:13 while the
 running process had started at 09:10, so even the hand-applied #1500 work was never live.
 
-Expected values are derived from `services/nt-webhook/RalphFillsExporter.cs` at run time —
-bumping `ADDON_VERSION` cannot stale the checker.
+Expected values are derived from the selected repo source at run time — bumping
+`ADDON_VERSION` cannot stale the checker. `--addon tick-heartbeat` checks
+`RalphTickHeartbeatExporter.cs`, requires its heartbeat markers in the compiled DLL, and
+requires the running NinjaTrader process to have started after both the DLL and the deployed
+heartbeat source were written. This prevents an old DLL with a matching version from passing
+(#1977). The fills check keeps its existing lifecycle assertions.
 
 ## Deploy procedure
 
-**Market-closed window with an explicit approved request.** Jonathan has authorized full agent operation only through the reviewed typed capability boundary; this document does not authorize a shell, SSH, or arbitrary UI command. Restarting NinjaTrader interrupts the Apex Copier, so a typed NinjaTrader lifecycle request still requires exact host/account scope, lease, risk/copy/slippage gates, and durable receipts. The checked-in capability executor is unavailable, and this document is not evidence of a live agent drill. Steps 3 and 4 are GUI-only; NinjaScript has no compile CLI.
+**Market-closed window with an explicit approved request.** Jonathan has authorized full agent operation only through the reviewed typed capability boundary; this document does not authorize a shell, SSH, or arbitrary UI command. Restarting NinjaTrader interrupts the Apex Copier, so a typed NinjaTrader lifecycle request still requires exact host/account scope, lease, risk/copy/slippage gates, and durable receipts. The checked-in capability executor is unavailable, and this document is not evidence of a live agent drill. Compilation and restart use the attended NinjaTrader GUI; NinjaScript has no compile CLI.
 
 1. **Confirm the drift.** `scripts/nt_addon_loaded_check.sh` — note which assertions fail.
 2. **Stage** the repo file to `C:\ralph-deploy\RalphFillsExporter.cs` and verify sha256
@@ -75,12 +80,56 @@ bumping `ADDON_VERSION` cannot stale the checker.
 
 Rollback: copy the `.bak-YYYYMMDD` file back, F5, restart.
 
+### Heartbeat exporter (#1977)
+
+The heartbeat exporter uses the same closed-market, attended procedure, with
+`RalphTickHeartbeatExporter.cs` as the selected file. Before replacing the old source,
+preserve its working credential in the **same Windows user's** User environment. The
+following snippet is for the attended Administrator console; it prints no credential:
+
+```powershell
+$oldPath = Join-Path $env:USERPROFILE 'Documents\NinjaTrader 8\bin\Custom\AddOns\RalphTickHeartbeatExporter.cs'
+$oldSource = [IO.File]::ReadAllText($oldPath)
+$match = [regex]::Match($oldSource, 'private const string AUTH_TOKEN\s*=\s*"([^"]+)"')
+if (-not $match.Success -or $match.Groups[1].Value -notmatch '^[0-9a-fA-F]{64}$') {
+    throw 'Existing heartbeat credential cannot be migrated; obtain approved local provisioning.'
+}
+[Environment]::SetEnvironmentVariable('RALPH_NT_WEBHOOK_TOKEN', $match.Groups[1].Value, 'User')
+if ([Environment]::GetEnvironmentVariable('RALPH_NT_WEBHOOK_TOKEN', 'User') -cne $match.Groups[1].Value) {
+    throw 'User credential provisioning verification failed.'
+}
+Remove-Variable oldSource, match
+```
+
+Back up the old source, copy the unmodified merged source from
+`C:\ralph-deploy\RalphTickHeartbeatExporter.cs`, compare its SHA-256 against the merged
+repo source, F5 compile successfully, then restart NinjaTrader. Do not alter the fills
+exporter. The credential remains outside git and outside the compiled assembly.
+
+After restart, run all three read-only receipts:
+
+```bash
+scripts/nt_addon_parity.py --json
+scripts/nt_addon_loaded_check.sh --addon tick-heartbeat --json
+scripts/nt_addon_loaded_check.sh --addon fills --json
+```
+
+Each must exit `0`. Source/assembly/process parity alone does not prove authentication or
+feed health: also require fresh `nt_marketdata` / `IBKR` QM heartbeat receipts, advancing
+`last_tick_utc` when Last trades occur, and no fleet-burst `telemetry_capacity` drops in an
+open-market sample. Do not close #1977 before these live receipts. If authentication fails,
+restore the old source from its backup, F5 compile, restart, and verify the old telemetry
+resumes; retain the failed deployment evidence.
+
 ## Pre-flight before a market-closed window
 
 Cheap to do ahead of time, from ralph-live:
 
-- The `AUTH_TOKEN` literal in the staged file matches prod `RALPH_NT_WEBHOOK_TOKEN` in
-  `services/nt-webhook/.env`, or every fill POSTs a 401.
+- For the fills exporter, verify its locally provisioned authentication matches the webhook configuration without printing either value.
+- For the heartbeat exporter on `nt-windows`, the NinjaTrader Windows User environment contains
+  `RALPH_NT_WEBHOOK_TOKEN` with the approved value before F5/restart. The heartbeat AddOn
+  fails closed when that User-scoped setting is absent; never paste a production token into
+  the checked-in source or print it during staging.
 - Webhook and snapshot endpoints resolve to ralph-live / `100.92.182.40`; the retired dora
   box `100.82.174.29` appears nowhere.
 - Braces and parens balance.
@@ -118,9 +167,12 @@ B64=$(iconv -f UTF-8 -t UTF-16LE < script.ps1 | base64 | tr -d '\n')
 ssh ralph-live "ssh nt-windows 'powershell -NoProfile -EncodedCommand $B64'"
 ```
 
-`RalphTickHeartbeatExporter.cs` is deployed the same way and is **also drifted** (box 20,410
-bytes @ 2026-07-13 vs repo 17,851). This checker does not cover it — `scripts/nt_addon_parity.py`
-does (#1534).
+`RalphTickHeartbeatExporter.cs` is deployed the same way. Use
+`scripts/nt_addon_loaded_check.sh --addon tick-heartbeat` to verify source hash, compiled
+version/markers, and process freshness. The heartbeat source must retain the host's approved
+credential provisioning; do not substitute or print credentials while staging it. The AddOn
+reads the token from the Windows User environment, so the checked-in source and deployed
+source can remain byte-for-byte identical while the runtime credential stays host-local.
 
 ## The scheduled sibling — `nt_addon_parity.py` (#1534)
 

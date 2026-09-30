@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nt_addon_loaded_check.sh — is the merged RalphFillsExporter actually LOADED
+# nt_addon_loaded_check.sh — is the merged NT AddOn actually LOADED
 # in the running NinjaTrader on nt-windows? (issue #1360)
 #
 # WHY THIS EXISTS
@@ -32,7 +32,7 @@
 # ADDON_VERSION cannot stale this checker.
 #
 # Usage:
-#   scripts/nt_addon_loaded_check.sh [--json] [--probe-out FILE]
+#   scripts/nt_addon_loaded_check.sh [--addon fills|tick-heartbeat] [--json] [--probe-out FILE]
 #   scripts/nt_addon_loaded_check.sh --from-probe FILE [--json]   # offline replay
 #
 # Env:
@@ -52,7 +52,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_CS="${NT_ADDON_REPO_CS:-$REPO_ROOT/services/nt-webhook/RalphFillsExporter.cs}"
+ADDON="fills"
 
 SSH_BIN="${SSH_BIN:-ssh}"
 NT_ADDON_HOST="${NT_ADDON_HOST:-nt-windows}"
@@ -73,6 +73,7 @@ die() { echo "ERROR: $*" >&2; exit 2; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --addon)      [[ $# -ge 2 ]] || die "--addon needs fills or tick-heartbeat"; ADDON="$2"; shift 2 ;;
     --json)       JSON=true; shift ;;
     --from-probe) [[ $# -ge 2 ]] || die "--from-probe needs a FILE"; FROM_PROBE="$2"; shift 2 ;;
     --probe-out)  [[ $# -ge 2 ]] || die "--probe-out needs a FILE";  PROBE_OUT="$2";  shift 2 ;;
@@ -80,6 +81,19 @@ while [[ $# -gt 0 ]]; do
     *)            die "unknown argument: $1" ;;
   esac
 done
+
+case "$ADDON" in
+  fills)
+    REPO_CS="${NT_ADDON_REPO_CS:-$REPO_ROOT/services/nt-webhook/RalphFillsExporter.cs}"
+    REMOTE_CS_NAME='RalphFillsExporter.cs'
+    ;;
+  tick-heartbeat)
+    REPO_CS="${NT_ADDON_REPO_CS:-$REPO_ROOT/services/nt-webhook/RalphTickHeartbeatExporter.cs}"
+    REMOTE_CS_NAME='RalphTickHeartbeatExporter.cs'
+    REQUIRED_MARKERS=("HEARTBEAT_TICK_SKIPPED reason=batch_in_flight counters_preserved=true" HEARTBEAT_POSTED RALPH_NT_WEBHOOK_TOKEN)
+    ;;
+  *) die "invalid --addon '$ADDON' (expected fills or tick-heartbeat)" ;;
+esac
 
 # ---------------------------------------------------------------- expectations
 [[ -r "$REPO_CS" ]] || die "repo addon source not readable: $REPO_CS"
@@ -108,7 +122,7 @@ build_probe_script() {
   cat <<PS
 \$ErrorActionPreference='Stop'
 function Epoch(\$t) { [int64]((\$t.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds) }
-\$cs  = "\$env:USERPROFILE\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphFillsExporter.cs"
+\$cs  = "\$env:USERPROFILE\Documents\NinjaTrader 8\bin\Custom\AddOns\$REMOTE_CS_NAME"
 \$dll = "\$env:USERPROFILE\Documents\NinjaTrader 8\bin\Custom\NinjaTrader.Custom.dll"
 Write-Output "PROBE|v1"
 Write-Output ("CS_PATH|" + \$cs)
@@ -117,7 +131,7 @@ if (Test-Path \$cs) {
   Write-Output ("CS_SHA|" + (Get-FileHash \$cs -Algorithm SHA256).Hash.ToLower())
   Write-Output ("CS_SIZE|" + \$i.Length)
   Write-Output ("CS_MTIME|" + (Epoch \$i.LastWriteTime))
-} else { Write-Output "CS_SHA|MISSING" }
+} else { Write-Output "CS_SHA|MISSING"; Write-Output "CS_MTIME|MISSING" }
 Write-Output ("DLL_PATH|" + \$dll)
 if (Test-Path \$dll) {
   \$d = Get-Item \$dll
@@ -191,8 +205,11 @@ grep -qx 'PROBE_END' <<<"$PROBE" || die "probe payload truncated — no PROBE_EN
 field() { grep -m1 "^$1|" <<<"$PROBE" | cut -d'|' -f2-; }
 
 CS_SHA="$(field CS_SHA)"
+CS_MTIME="$(field CS_MTIME)"
 DLL_MTIME="$(field DLL_MTIME)"
 [[ -n "$CS_SHA"    ]] || die "probe payload missing CS_SHA"
+[[ -n "$CS_MTIME" || "$ADDON" == fills ]] || die "probe payload missing CS_MTIME"
+[[ -n "$CS_MTIME" ]] || CS_MTIME=MISSING
 [[ -n "$DLL_MTIME" ]] || die "probe payload missing DLL_MTIME"
 grep -q '^NTPROC|' <<<"$PROBE" || die "probe payload missing NTPROC"
 
@@ -202,6 +219,8 @@ grep -q '^NTPROC|' <<<"$PROBE" || die "probe payload missing NTPROC"
 # file, so treat every numeric field as untrusted and reject it here.
 [[ "$CS_SHA" == "MISSING" || "$CS_SHA" =~ ^[0-9a-f]{64}$ ]] \
   || die "probe payload CS_SHA is not a sha256 or MISSING"
+[[ "$CS_MTIME" == "MISSING" || "$CS_MTIME" =~ ^[0-9]+$ ]] \
+  || die "probe payload CS_MTIME is not an integer or MISSING"
 [[ "$DLL_MTIME" == "MISSING" || "$DLL_MTIME" =~ ^[0-9]+$ ]] \
   || die "probe payload DLL_MTIME is not an integer or MISSING"
 
@@ -228,10 +247,14 @@ else
       missing+=("$n")
     fi
   done
-  if [[ ${#missing[@]} -eq 0 ]]; then
+  if [[ ${#missing[@]} -eq 0 && ( "$ADDON" == fills || ( "$CS_MTIME" != MISSING && "$CS_MTIME" -le "$DLL_MTIME" ) ) ]]; then
     A2=pass
   else
-    REASONS+=("A2 assembly_compiled: NinjaTrader.Custom.dll lacks [${missing[*]}] — NinjaScript F5 was never pressed after the copy")
+    [[ ${#missing[@]} -gt 0 ]] && REASONS+=("A2 assembly_compiled: NinjaTrader.Custom.dll lacks [${missing[*]}] — NinjaScript F5 was never pressed after the copy")
+    [[ "$ADDON" == tick-heartbeat && "$CS_MTIME" != MISSING && "$CS_MTIME" -gt "$DLL_MTIME" ]] && \
+      REASONS+=("A2 assembly_compiled: heartbeat source is newer than NinjaTrader.Custom.dll — NinjaScript F5 was never pressed after the copy")
+    [[ "$ADDON" == tick-heartbeat && "$CS_MTIME" == MISSING ]] && \
+      REASONS+=("A2 assembly_compiled: heartbeat source modification time is missing")
   fi
 fi
 
@@ -244,8 +267,10 @@ else
   stale=()
   while IFS='|' read -r _ pid start; do
     [[ "${start:-}" =~ ^[0-9]+$ ]] || die "malformed NTPROC row for pid ${pid:-?}: start='${start:-}' is not an integer"
-    if (( start <= DLL_MTIME )); then
-      stale+=("pid $pid started $(( (DLL_MTIME - start) / 60 ))m before its own DLL")
+    cutoff="$DLL_MTIME"
+    [[ "$ADDON" == tick-heartbeat && "$CS_MTIME" != MISSING && "$CS_MTIME" -gt "$cutoff" ]] && cutoff="$CS_MTIME"
+    if (( start <= cutoff )); then
+      stale+=("pid $pid started before the compiled $ADDON AddOn was current")
     fi
   done < <(grep '^NTPROC|[0-9]' <<<"$PROBE")
   if [[ ${#stale[@]} -eq 0 ]]; then
@@ -261,15 +286,15 @@ VERDICT=loaded
 # ------------------------------------------------------------------- reporting
 if $JSON; then
   esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-  printf '{"verdict":"%s","host":"%s","expected_version":"%s","expected_sha256":"%s","deployed_sha256":"%s","assertions":{"source_current":"%s","assembly_compiled":"%s","process_loaded":"%s"},"reasons":[' \
-    "$VERDICT" "$(esc "$NT_ADDON_HOST")" "$(esc "$EXPECT_VERSION")" "$EXPECT_SHA" "$(esc "$CS_SHA")" "$A1" "$A2" "$A3"
+  printf '{"verdict":"%s","addon":"%s","host":"%s","expected_version":"%s","expected_sha256":"%s","deployed_sha256":"%s","assertions":{"source_current":"%s","assembly_compiled":"%s","process_loaded":"%s"},"reasons":[' \
+    "$VERDICT" "$ADDON" "$(esc "$NT_ADDON_HOST")" "$(esc "$EXPECT_VERSION")" "$EXPECT_SHA" "$(esc "$CS_SHA")" "$A1" "$A2" "$A3"
   for i in "${!REASONS[@]}"; do
     [[ $i -gt 0 ]] && printf ','
     printf '"%s"' "$(esc "${REASONS[$i]}")"
   done
   printf ']}\n'
 else
-  echo "NT addon load check — host=$NT_ADDON_HOST"
+  echo "NT addon load check — addon=$ADDON host=$NT_ADDON_HOST"
   echo "  expected ADDON_VERSION : $EXPECT_VERSION"
   echo "  expected .cs sha256    : $EXPECT_SHA"
   echo "  deployed .cs sha256    : $CS_SHA"

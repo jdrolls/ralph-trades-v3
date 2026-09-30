@@ -224,8 +224,29 @@ def test_resolve_provider_logs_all_failure_cases():
 
 
 def test_addon_version_bumped():
-    # Must be bumped for the #1977 heartbeat backpressure deployment.
-    assert "v2026-09-19-issue1977-heartbeat-backpressure" in _CS
+    # Must be bumped for the #1977 auth-parity deployment.
+    assert 'private const string ADDON_VERSION = "v2026-09-30-issue1977-auth-parity";' in _CS
+
+
+def test_addon_reads_only_user_scoped_token_and_fails_closed_without_it():
+    # The Windows User scope is the deterministic contract shared by the
+    # provisioned token and a restarted NinjaTrader process. A source literal,
+    # process-scope fallback, or permissive placeholder would reintroduce the
+    # exact source/runtime parity failure tracked by #1977.
+    assert 'private const string AUTH_TOKEN_ENV = "RALPH_NT_WEBHOOK_TOKEN";' in _CS
+    assert "EnvironmentVariableTarget.User" in _CS
+    assert "Environment.GetEnvironmentVariable(" in _CS
+    assert "string.IsNullOrWhiteSpace(token)" in _CS
+    assert 'token.Equals("REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN", StringComparison.Ordinal)' in _CS
+    assert "catch (Exception)" in _CS
+    assert "char.IsControl(ch)" in _CS
+    assert "Configure blocked" in _CS
+    assert "exporter inactive" in _CS
+    assert "if (!_configured)" in _CS
+    assert "Active blocked" in _CS
+    assert "EnvironmentVariableTarget.Process" not in _CS
+    assert 'private const string AUTH_TOKEN       = ' not in _CS
+    assert 'new AuthenticationHeaderValue("Bearer", authToken)' in _CS
 
 
 def test_addon_tracks_and_emits_quote_snapshot_evidence_without_changing_last_clock():
