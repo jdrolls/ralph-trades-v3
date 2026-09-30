@@ -195,6 +195,7 @@ def _seed_prior_exit(
     event_instrument="QM NOV26", matched_position=21990,
     mixed_extra=False, foreign_native_collision=False, complete_exit=False,
     execution_time=PRIOR_EXIT_EXECUTED, filled_time=PRIOR_EXIT_FILLED,
+    position_opened_at=None,
 ):
     with pg.cursor() as cur:
         cur.execute("""
@@ -204,7 +205,7 @@ def _seed_prior_exit(
             VALUES (21990,10,%s,%s,%s,%s,%s,NULL,NULL)
         """, (
             position_account, position_contract,
-            (SOURCE_CREATED - timedelta(minutes=43)).replace(tzinfo=None),
+            (position_opened_at or SOURCE_CREATED - timedelta(minutes=43)).replace(tzinfo=None),
             closed_at.replace(tzinfo=None) if closed_at else None,
             position_qty,
         ))
@@ -287,6 +288,45 @@ def test_split_current_entry_rejects_prior_close_overlapping_earlier_piece(pg):
     )
 
     assert _try_match(pg, "current-entry-exec-later") == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("opened_at", [
+    PRIOR_POSITION_CLOSED + timedelta(microseconds=1),
+    CURRENT_EXECUTED + timedelta(milliseconds=1),
+])
+def test_prior_position_open_time_must_precede_close_and_new_entry(pg, opened_at):
+    _seed_current_entry(pg)
+    _seed_prior_exit(pg, position_opened_at=opened_at)
+
+    assert _try_match(pg) == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("extra_quantity", [0, -1])
+def test_nonpositive_extra_position_execution_invalidates_exit_cluster(pg, extra_quantity):
+    _seed_current_entry(pg)
+    _seed_prior_exit(pg)
+    _exec(
+        pg, "NT-QM-OTHER-EXIT", PRIOR_EXIT_EXECUTED + timedelta(milliseconds=10),
+        execution_id=f"bad-linked-sibling-{extra_quantity}",
+        qty=extra_quantity, matched_position=21990,
+    )
+
+    assert _try_match(pg) == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("malformed_account", ["Sim-Test\t", "Sim-Test\n"])
+def test_native_id_collision_with_non_sql_trimmed_account_whitespace_fails_closed(
+    pg, malformed_account,
+):
+    _seed_current_entry(pg)
+    _seed_prior_exit(pg)
+    _exec(
+        pg, "NT-QM-PRIOR-EXIT", PRIOR_EXIT_EXECUTED,
+        execution_id="malformed-account-native-id-collision",
+        account=malformed_account, matched_position=21990,
+    )
+
+    assert _try_match(pg) == ("ambiguous", None)
 
 
 @pytest.mark.parametrize("case", [

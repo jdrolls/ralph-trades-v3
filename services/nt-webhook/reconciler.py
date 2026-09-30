@@ -65,6 +65,16 @@ def _normalized_action(action: str) -> str:
     return str(action or "").replace("_", "").replace(" ", "").strip().casefold()
 
 
+def _normalized_account(account: str) -> str:
+    """Normalize account values consistently with SQL BTRIM (ASCII spaces only)."""
+    return str(account or "").strip(" ").casefold()
+
+
+def _has_non_sql_account_whitespace(account: str) -> bool:
+    """Reject tabs/newlines that PostgreSQL BTRIM does not normalize."""
+    return any(char.isspace() and char != " " for char in str(account or ""))
+
+
 # Micro/standard alias map — kept for reference only; NOT used for instr_like.
 # The executor stores the actual traded instrument in live_orders/live_positions
 # (e.g., "MES.v.0" for a contract_size=0.5 ES strategy), so instr_like must use
@@ -276,8 +286,14 @@ def _is_proven_closed_position_exit_competitor(
     full entry-cluster/lifecycle validation.
     """
     native_order_id = str(competing_event.get("order_id") or "").strip()
-    account = str(current_exec_row.get("account") or "").strip()
-    if not native_order_id or native_order_id == "0" or not account:
+    raw_account = str(current_exec_row.get("account") or "")
+    account = raw_account.strip(" ")
+    if (
+        not native_order_id
+        or native_order_id == "0"
+        or not account
+        or _has_non_sql_account_whitespace(raw_account)
+    ):
         return False
 
     current_native_order_id = str(current_exec_row.get("order_id") or "").strip()
@@ -291,7 +307,7 @@ def _is_proven_closed_position_exit_competitor(
     if not current_cluster:
         return False
     current_entry_times = []
-    expected_account = account.casefold()
+    expected_account = _normalized_account(account)
     expected_instrument = _normalized_instrument(current_exec_row.get("instrument"))
     expected_side = str(current_exec_row.get("side") or "").strip().casefold()
     try:
@@ -305,7 +321,8 @@ def _is_proven_closed_position_exit_competitor(
                 or not math.isfinite(price)
                 or price <= 0
                 or row_time is None
-                or str(row["account"] or "").strip().casefold() != expected_account
+                or _has_non_sql_account_whitespace(row["account"])
+                or _normalized_account(row["account"]) != expected_account
                 or _normalized_instrument(row["instrument"]) != expected_instrument
                 or str(row["side"] or "").strip().casefold() != expected_side
             ):
@@ -322,7 +339,8 @@ def _is_proven_closed_position_exit_competitor(
         {"native_order_id": native_order_id},
     )
     if any(
-        str(row["account"] or "").strip().casefold() != account.casefold()
+        _has_non_sql_account_whitespace(row["account"])
+        or _normalized_account(row["account"]) != _normalized_account(account)
         for row in cur.fetchall()
     ):
         return False
@@ -331,7 +349,8 @@ def _is_proven_closed_position_exit_competitor(
         {"native_order_id": native_order_id},
     )
     if any(
-        str(row["account"] or "").strip().casefold() != account.casefold()
+        _has_non_sql_account_whitespace(row["account"])
+        or _normalized_account(row["account"]) != _normalized_account(account)
         for row in cur.fetchall()
     ):
         return False
@@ -350,6 +369,7 @@ def _is_proven_closed_position_exit_competitor(
     ):
         return False
     position_id = next(iter(position_ids))
+    native_exit_ids = {row["execution_row_id"] for row in cluster}
 
     try:
         cluster_quantity = 0
@@ -364,7 +384,8 @@ def _is_proven_closed_position_exit_competitor(
                 or not math.isfinite(price)
                 or price <= 0
                 or row_time is None
-                or str(row["account"] or "").strip().casefold() != account.casefold()
+                or _has_non_sql_account_whitespace(row["account"])
+                or _normalized_account(row["account"]) != _normalized_account(account)
             ):
                 return False
             cluster_quantity += quantity
@@ -388,6 +409,51 @@ def _is_proven_closed_position_exit_competitor(
     position = cur.fetchone()
     if position is None:
         return False
+    if (
+        _has_non_sql_account_whitespace(position["effective_account"])
+        or _normalized_account(position["effective_account"]) != _normalized_account(account)
+    ):
+        return False
+
+    # Aggregate capacity alone is not proof of exclusive ownership: a zero or
+    # negative linked sibling can cancel valid quantities in SUM(quantity).
+    # Require every execution assigned to this position to be a valid member
+    # of this exact native exit cluster.
+    cur.execute("""
+        SELECT id, order_id, account, instrument, side, price, quantity,
+               nt_time, matched_order_id
+          FROM nt_executions
+         WHERE matched_position_id = %(position_id)s
+         ORDER BY nt_time ASC NULLS LAST, id ASC
+    """, {"position_id": position_id})
+    linked_executions = cur.fetchall()
+    if not linked_executions or {
+        row["id"] for row in linked_executions
+    } != native_exit_ids:
+        return False
+    for row in linked_executions:
+        try:
+            quantity = int(row["quantity"])
+            price = float(row["price"])
+            row_time = _utc_naive(row["nt_time"])
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if (
+            row["quantity"] != quantity
+            or quantity <= 0
+            or not math.isfinite(price)
+            or price <= 0
+            or row_time is None
+            or str(row["order_id"] or "").strip() != native_order_id
+            or _has_non_sql_account_whitespace(row["account"])
+            or _normalized_account(row["account"]) != _normalized_account(account)
+            or _normalized_instrument(row["instrument"])
+                != _normalized_instrument(cluster[0]["instrument"])
+            or str(row["side"] or "").strip().casefold()
+                != str(cluster[0]["side"] or "").strip().casefold()
+            or row["matched_order_id"] is not None
+        ):
+            return False
 
     position_contract = _normalized_instrument(
         str(position["contract_symbol"] or "").replace(".v.0", "")
@@ -403,6 +469,7 @@ def _is_proven_closed_position_exit_competitor(
 
     try:
         position_quantity = int(position["quantity"])
+        position_opened = _utc_naive(position["opened_at"])
         closed_at = _utc_naive(position["closed_at"])
         source_created_at = _utc_naive(current_order["created_at"])
     except (TypeError, ValueError, OverflowError):
@@ -410,8 +477,11 @@ def _is_proven_closed_position_exit_competitor(
     if (
         position_quantity == 0
         or position["quantity"] != position_quantity
+        or position_opened is None
         or closed_at is None
         or source_created_at is None
+        or position_opened >= closed_at
+        or position_opened >= earliest_current_entry_at
         # One native exit cluster must close the complete old position. This
         # also rejects an otherwise-valid partial exit followed by another
         # linked cluster.
