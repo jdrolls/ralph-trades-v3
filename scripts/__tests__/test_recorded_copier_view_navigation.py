@@ -24,9 +24,15 @@ class Session:
                                                                   'generation': 5, 'rdp_latched': False}})()
         self.fail_safe = False
         self.fail_after_select = False
+        self.action_metadata = []
 
     def action(self, callback, *args, **kwargs):
         self.calls.append(args[1] if len(args) > 1 and args[1] in ('snapshot', 'select', 'inspect') else 'artifact')
+        self.action_metadata.append({
+            'operation': self._session.get('view_navigation_native_operation'),
+            'phase': self._session.get('view_navigation_native_phase'),
+            'inflight': self._session.get('view_navigation_native_call_inflight'),
+        })
         if self.fail_safe:
             raise RecordingError('lease lost')
         result = callback(*args, **kwargs)
@@ -48,7 +54,8 @@ def _item(index, selected, copier=True):
 class Bridge:
     def __init__(self, timeout_target=None, mutate=None, timeout_visible=False,
                  timeout_operation='select', unclassified_ids=(), materialize_on_select=True,
-                 unsupported_ids=(), fail_select_stage=None, dispatch_throw_visible=False):
+                 unsupported_ids=(), fail_select_stage=None, dispatch_throw_visible=False,
+                 timeout_snapshot_number=None):
         self.current = '1,2'
         self.items = [_item(1, True), _item(3, False), _item(5, False)]
         self.calls = []
@@ -63,14 +70,17 @@ class Bridge:
         self.fail_select_stage = fail_select_stage
         self.dispatch_throw_visible = dispatch_throw_visible
         self.snapshot_count = 0
+        self.timeout_snapshot_number = timeout_snapshot_number
         self.rotate_tokens = False
 
     def __call__(self, identity, operation, *, parent='', target='', membership='',
                  root_runtime_id='', selected_runtime_id='', original_runtime_id='',
-                 restoring=False, timeout=6):
+                 restoring=False, phase='', timeout=6):
         self.calls.append((operation, target))
         if operation == 'snapshot':
             self.snapshot_count += 1
+            if self.snapshot_count == self.timeout_snapshot_number:
+                raise nav.NavigationError('native_step_timeout')
             if self.mutate == 'membership' and self.snapshot_count == 2:
                 self.items.append(_item(9, False))
                 self.mutate = None
@@ -176,6 +186,15 @@ def test_timeout_visible_target_is_not_acknowledged_and_never_triggers_another_s
     assert all(operation != 'select' for operation, _ in bridge.calls[timeout_index + 1:])
     assert observations[-1]['restore_outcome'] == 'unresolved'
     assert session._session['view_navigation_select_state'] == 'unknown_after_timeout'
+    assert session._session['view_navigation_failed_operation'] == 'select'
+    assert session._session['view_navigation_failed_phase'] == 'selection_dispatch'
+    assert session._session['view_navigation_failure_kind'] == 'timeout'
+    assert session._session['view_navigation_select_dispatch_count'] == 1
+    select_record = next(item for item in session.action_metadata if item['operation'] == 'select')
+    assert select_record == {'operation': 'select', 'phase': 'selection_dispatch', 'inflight': True}
+    # The subprocess has exited; the native outcome remains unknown separately.
+    assert session._session['view_navigation_native_call_inflight'] is False
+    assert session._session['view_navigation_native_outcome_unknown'] is True
     assert session._session['view_navigation_complete'] is False
 
 
@@ -201,6 +220,79 @@ def test_inspect_timeout_is_sticky_and_suppresses_restoration():
     assert bridge.current == '3,4'
     assert not any(operation == 'select' for operation, _ in bridge.calls[bridge.calls.index(('inspect', '3,4')) + 1:])
     assert observations[-1]['restore_outcome'] == 'unresolved'
+    assert session._session['view_navigation_failed_operation'] == 'inspect'
+    assert session._session['view_navigation_failed_phase'] == 'inspect_selected'
+    assert session._session['view_navigation_failure_kind'] == 'timeout'
+
+
+def test_inventory_snapshot_timeout_records_fixed_operation_phase_without_retry():
+    session = Session()
+    bridge = Bridge(timeout_snapshot_number=2)
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
+        nav.navigate(session, IDENTITY, [], bridge)
+    assert bridge.calls == [('snapshot', ''), ('snapshot', '')]
+    assert session._session['view_navigation_failed_operation'] == 'snapshot'
+    assert session._session['view_navigation_failed_phase'] == 'inventory_snapshot'
+    assert session._session['view_navigation_failure_kind'] == 'timeout'
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_native_call_inflight'] is False
+
+
+def test_reconcile_only_records_one_sanitized_snapshot_and_never_selects_or_inspects():
+    session = Session()
+    bridge = Bridge(unclassified_ids={'3,4', '5,6'})
+    value = nav.reconcile_only(session, IDENTITY, bridge)
+    assert bridge.calls == [('snapshot', '')]
+    assert value['status'] == 'read_only_reconciliation'
+    assert value['prior_action_outcome'] == 'unknown_unresolved'
+    assert value['snapshot_validated'] is True
+    assert value['authoritative_topology'] is False and value['complete'] is False
+    assert value['root_runtime_id'] == ROOT
+    assert value['parent_runtime_id'] == PARENT
+    assert value['selected_runtime_id'] == '1,2'
+    assert value['tab_inventory_count'] == 3
+    assert [member['runtime_id'] for member in value['members']] == ['1,2', '3,4', '5,6']
+    assert session._session['view_navigation_reconcile_only'] is True
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_complete'] is False
+
+
+def test_reconcile_only_timeout_is_single_attempt_and_keeps_prior_state_unknown():
+    session = Session()
+    bridge = Bridge(timeout_snapshot_number=1)
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError, match='native_step_timeout'):
+        nav.reconcile_only(session, IDENTITY, bridge)
+    assert bridge.calls == [('snapshot', '')]
+    assert session._session['view_navigation_failed_operation'] == 'snapshot'
+    assert session._session['view_navigation_failed_phase'] == 'reconcile_only_snapshot'
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_native_call_inflight'] is False
+
+
+def test_recorder_custody_denial_does_not_count_a_native_dispatch():
+    session = Session()
+    session.fail_safe = True
+    bridge = Bridge()
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError):
+        nav.navigate(session, IDENTITY, [], bridge)
+    assert bridge.calls == []
+    assert session._session.get('view_navigation_select_dispatch_count', 0) == 0
+    assert session._session.get('view_navigation_native_call_count', 0) == 0
+    assert session._session['view_navigation_native_call_inflight'] is False
+    assert session._session['view_navigation_failure_kind'] == 'custody_refusal'
+
+
+def test_reconcile_only_custody_denial_is_one_fail_closed_attempt():
+    session = Session()
+    session.fail_safe = True
+    bridge = Bridge()
+    with pytest.raises(nav.recorder.inspector.PassiveInspectionError):
+        nav.reconcile_only(session, IDENTITY, bridge)
+    assert bridge.calls == []
+    assert session._session.get('view_navigation_native_call_count', 0) == 0
+    assert session._session['view_navigation_failure_kind'] == 'custody_refusal'
+    assert session._session['view_navigation_native_outcome_unknown'] is True
+    assert session._session['view_navigation_native_call_inflight'] is False
 
 
 def test_all_tabitems_are_inventoried_and_realized_content_is_reclassified_after_selection():
@@ -355,6 +447,10 @@ def test_select_provider_throw_with_visible_target_is_sticky_unknown_and_never_r
     assert bridge.calls[select_index + 1:] == [('snapshot', '')]
     assert observations[-1]['restore_outcome'] == 'unresolved'
     assert session._session['view_navigation_select_state'] == 'unknown_after_dispatch'
+    assert session._session['view_navigation_failed_operation'] == 'select'
+    assert session._session['view_navigation_failed_phase'] == 'selection_dispatch'
+    assert session._session['view_navigation_failure_kind'] == 'dispatch_throw'
+    assert session._session['view_navigation_select_dispatch_count'] == 1
     assert session._session['view_navigation_complete'] is False
 
 

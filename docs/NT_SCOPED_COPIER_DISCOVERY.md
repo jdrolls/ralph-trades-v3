@@ -154,6 +154,16 @@ The collector does not create tabs, call buttons, scroll, or write account,
 instrument, filter, ratio, cross-trade, or armed values. Its result remains
 diagnostic-only and incomplete.
 
+Use `--reconcile-only` after an ambiguous selection timeout or dispatch error
+when a fresh snapshot is needed before deciding on any later action. This mode
+performs exactly one snapshot, requires the same full initial structural proof,
+and records the current root/parent and bounded member runtime IDs, selected
+member, membership digest, and classification counts. It never selects a tab,
+inspects copier fields, restores a prior selection, or treats the snapshot as
+acknowledgement of the prior action. The output keeps that prior outcome marked
+`unknown_unresolved`; topology and completeness remain false. An unsupported
+selected view or snapshot timeout fails closed.
+
 The invocation still requires a fresh preflight of NinjaTrader PID, session,
 UTC start ticks, and the exact structurally verified copier root HWND from the
 active Administrator console. Resolve that HWND from fresh bounded native
@@ -183,6 +193,10 @@ identity preflight in the preceding procedure:
   --start-ticks $Nt.StartTime.ToUniversalTime().Ticks.ToString() `
   --window-handle $CopierRootHwnd
 ```
+
+For the one-snapshot reconciliation path, use the same fixed invocation with
+`--reconcile-only` appended. Do not run ordinary navigation after an ambiguous
+selection until the unresolved state has been reviewed.
 
 Afterward recheck the same PID, session, start ticks, and HWND and confirm the
 shared lease is free. Accept only the sanitized recorded-navigation result,
